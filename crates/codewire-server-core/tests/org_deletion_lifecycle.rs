@@ -2141,6 +2141,10 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // keeping the run record until its automation or org is deleted
             // (0073, #6750).
             "automation_runs:set_null",
+            // Deleting an environment clears its leased blank PVC slot link so
+            // the reconciler's orphan sweep can tear down any remnant PVC
+            // without blocking organization deletion (0111, #7414).
+            "blank_pvc_slots:set_null",
             "confidential_activation_slots:cascade",
             "confidential_storage_keys:cascade",
             "environment_access:cascade",

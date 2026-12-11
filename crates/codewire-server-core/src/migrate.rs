@@ -57,6 +57,7 @@ mod tests {
     mod billing_rate_cards;
     mod billing_session_pause;
     mod binding_user_token_confirmation;
+    mod blank_pvc_slots;
     mod bound_credentials;
     mod cloud_activation;
     mod confidential_activation_slots;
@@ -154,9 +155,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0110.
+    // (which equals the 41-migration history it replaced), 0002 to 0111.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "7787369153e97978cbd08b407c4d7ff05d60a05f92b4cca7782a5586249894b0";
+        "4a379658458494c8a7057e23c2f08720e267d03f289c056273b8bc2c60773980";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -398,6 +399,8 @@ mod tests {
     const APPLIED_BILLING_RATE_CARD_GVISOR_MULTIPLIER_CHECKSUM: &str = "09af43a442c68c5d12381d413dc0d02dfdb1cb93297e7348bfee0389c3bfac0771b291392864c8af066769018176fca1";
     // SHA-384 of 0110_host_credential_bridge_admission.sql (#3609).
     const APPLIED_HOST_CREDENTIAL_BRIDGE_ADMISSION_CHECKSUM: &str = "37370da273a2e4bad272d40bf179b67394ea4cb7342ea6ec630a777442d3f15ed6c3ef7254028c3caa993cb34aead944";
+    // SHA-384 of 0111_blank_pvc_slots.sql (#7414).
+    const APPLIED_BLANK_PVC_SLOTS_CHECKSUM: &str = "e0af33991caa25e77cb880e13ae8a3a2b62dbab62165882de0c6b2f55112867412ad1cd5bf82d64200dd848887c55b6d";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1591,6 +1594,7 @@ mod tests {
             (108, APPLIED_MESH_PEER_MESSAGING_CHECKSUM),
             (109, APPLIED_BILLING_RATE_CARD_GVISOR_MULTIPLIER_CHECKSUM),
             (110, APPLIED_HOST_CREDENTIAL_BRIDGE_ADMISSION_CHECKSUM),
+            (111, APPLIED_BLANK_PVC_SLOTS_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1858,8 +1862,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 110
-                    && first.iter().map(|migration| migration.0).eq(1..=110)
+                first.len() == 111
+                    && first.iter().map(|migration| migration.0).eq(1..=111)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

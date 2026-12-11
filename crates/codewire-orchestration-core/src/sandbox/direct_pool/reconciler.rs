@@ -360,6 +360,24 @@ pub async fn reconcile_once(
         }
     }
 
+    // 6. Reconcile opt-in pre-provisioned blank workspace PVCs for direct cold creates (#7414).
+    match super::blank_pvc::reconcile_blank_pvc_pool(
+        client,
+        pool,
+        cfg,
+        namespace,
+        &nodes,
+        wanted.draining,
+    )
+    .await
+    {
+        Ok(true) => wrote = true,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(namespace, error = %error, "blank pvc pool reconcile failed");
+        }
+    }
+
     Ok(if wrote {
         PoolPass::Wrote
     } else {

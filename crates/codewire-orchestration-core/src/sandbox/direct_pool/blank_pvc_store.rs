@@ -1,0 +1,210 @@
+//! PostgreSQL backing store for `blank_pvc_slots` (#7414).
+//!
+//! Pre-provisioned empty workspace PVCs (`cw-bpool-<gib>gi-<8hex>-workspace`)
+//! are keyed by `(namespace, storage_class, size_gib)` so direct cold creates
+//! (e.g. `oci-pull` custom images and non-pooled cold shapes) can atomically
+//! lease an already-`Bound` PVC via `FOR UPDATE SKIP LOCKED` and skip on-demand
+//! CSI provisioning latency.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+
+/// Closed lifecycle state of one row in `public.blank_pvc_slots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlankPvcState {
+    Provisioning,
+    Ready,
+    Claimed,
+    Draining,
+}
+
+impl BlankPvcState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::Ready => "ready",
+            Self::Claimed => "claimed",
+            Self::Draining => "draining",
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "provisioning" => Ok(Self::Provisioning),
+            "ready" => Ok(Self::Ready),
+            "claimed" => Ok(Self::Claimed),
+            "draining" => Ok(Self::Draining),
+            other => anyhow::bail!("unknown blank_pvc_slots.state {other:?}"),
+        }
+    }
+}
+
+/// Typed row decoded from `public.blank_pvc_slots`.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct BlankPvcSlotRow {
+    pub pvc_uid: String,
+    pub namespace: String,
+    pub pvc_name: String,
+    pub storage_class: String,
+    pub size_gib: i32,
+    pub node_name: String,
+    pub state: String,
+    pub claimed_environment_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl BlankPvcSlotRow {
+    pub fn slot_state(&self) -> anyhow::Result<BlankPvcState> {
+        BlankPvcState::parse(&self.state)
+    }
+}
+
+/// Inputs required to record a freshly created blank PVC slot.
+pub struct NewBlankPvcSlot<'a> {
+    pub pvc_uid: &'a str,
+    pub namespace: &'a str,
+    pub pvc_name: &'a str,
+    pub storage_class: &'a str,
+    pub size_gib: i32,
+    pub node_name: &'a str,
+}
+
+/// Leased ready blank PVC returned atomically to a direct cold create.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct LeasedBlankPvc {
+    pub pvc_uid: String,
+    pub pvc_name: String,
+    pub node_name: String,
+}
+
+/// Insert a newly created blank PVC in `'provisioning'` state.
+pub async fn insert_provisioning_pvc(
+    pool: &PgPool,
+    slot: &NewBlankPvcSlot<'_>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO blank_pvc_slots
+               (pvc_uid, namespace, pvc_name, storage_class, size_gib, node_name, state)
+           VALUES ($1, $2, $3, $4, $5, $6, 'provisioning')
+           ON CONFLICT (pvc_uid) DO NOTHING"#,
+    )
+    .bind(slot.pvc_uid)
+    .bind(slot.namespace)
+    .bind(slot.pvc_name)
+    .bind(slot.storage_class)
+    .bind(slot.size_gib)
+    .bind(slot.node_name)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Promote a `'provisioning'` blank PVC to `'ready'` once Kubernetes reports
+/// `status.phase == "Bound"`.
+pub async fn promote_blank_pvc_ready(pool: &PgPool, pvc_uid: &str) -> anyhow::Result<bool> {
+    let result = sqlx::query(
+        r#"UPDATE blank_pvc_slots
+              SET state = 'ready', updated_at = now()
+            WHERE pvc_uid = $1 AND state = 'provisioning'"#,
+    )
+    .bind(pvc_uid)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Atomically claim one `'ready'` blank PVC matching `(namespace, storage_class,
+/// size_gib)` for `environment_id`. Returns `None` when the pool has no ready
+/// PVC for that size.
+pub async fn lease_ready_blank_pvc(
+    pool: &PgPool,
+    namespace: &str,
+    storage_class: &str,
+    size_gib: i32,
+    environment_id: &str,
+) -> anyhow::Result<Option<LeasedBlankPvc>> {
+    let leased: Option<LeasedBlankPvc> = sqlx::query_as(
+        r#"UPDATE blank_pvc_slots
+              SET state = 'claimed',
+                  claimed_environment_id = $4,
+                  updated_at = now()
+            WHERE pvc_uid = (
+                SELECT pvc_uid
+                  FROM blank_pvc_slots
+                 WHERE namespace = $1
+                   AND storage_class = $2
+                   AND size_gib = $3
+                   AND state = 'ready'
+                 ORDER BY created_at ASC, pvc_uid ASC
+                 FOR UPDATE SKIP LOCKED
+                 LIMIT 1
+            )
+           RETURNING pvc_uid, pvc_name, node_name"#,
+    )
+    .bind(namespace)
+    .bind(storage_class)
+    .bind(size_gib)
+    .bind(environment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(leased)
+}
+
+/// Mark a `'provisioning'` or `'ready'` blank PVC as `'draining'` so no create
+/// can lease it while the reconciler tears it down.
+pub async fn mark_blank_pvc_draining(pool: &PgPool, pvc_uid: &str) -> anyhow::Result<bool> {
+    let result = sqlx::query(
+        r#"UPDATE blank_pvc_slots
+              SET state = 'draining', updated_at = now()
+            WHERE pvc_uid = $1 AND state IN ('provisioning', 'ready')"#,
+    )
+    .bind(pvc_uid)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Delete a blank PVC slot row once its Kubernetes PVC is gone.
+pub async fn delete_blank_pvc_row(pool: &PgPool, pvc_uid: &str) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM blank_pvc_slots WHERE pvc_uid = $1")
+        .bind(pvc_uid)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// List all blank PVC slot rows in `namespace`.
+pub async fn list_blank_pvc_slots(
+    pool: &PgPool,
+    namespace: &str,
+) -> anyhow::Result<Vec<BlankPvcSlotRow>> {
+    let rows = sqlx::query_as(
+        r#"SELECT pvc_uid, namespace, pvc_name, storage_class, size_gib, node_name,
+                  state, claimed_environment_id, created_at, updated_at
+             FROM blank_pvc_slots
+            WHERE namespace = $1
+            ORDER BY created_at ASC"#,
+    )
+    .bind(namespace)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// List active `workspace_pvc_uid` values currently bound in
+/// `sandbox_environment_backend` for `namespace` so orphan sweeps never delete
+/// a blank PVC owned by a live environment.
+pub async fn list_backend_pvc_uids(pool: &PgPool, namespace: &str) -> anyhow::Result<Vec<String>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        r#"SELECT workspace_pvc_uid
+             FROM sandbox_environment_backend
+            WHERE namespace = $1
+              AND workspace_pvc_uid IS NOT NULL
+              AND length(btrim(workspace_pvc_uid)) > 0"#,
+    )
+    .bind(namespace)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

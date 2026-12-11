@@ -1,0 +1,648 @@
+//! Pre-provisioned blank PVC pool rendering and reconciliation (#7414).
+//!
+//! Opt-in via `CODEWIRE_BLANK_PVC_POOL_SPEC` (comma-separated `<size_gib>:<count>`,
+//! e.g. `"151:4,129:2"`). Maintains already-`Bound` empty PVCs
+//! (`cw-bpool-<size_gib>gi-<8hex>-workspace`) distributed evenly across healthy
+//! runtime nodes via `volume.kubernetes.io/selected-node` so direct cold creates
+//! (such as `oci-pull` custom images) skip 8–16s of on-demand CSI provisioning.
+//!
+//! Strict tenant isolation: a blank PVC is never mounted while in the pool,
+//! moves one-way (`provisioning -> ready -> claimed`), and is destroyed with
+//! its single claiming environment — never returned to the pool.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Toleration};
+use k8s_openapi::api::node::v1::RuntimeClass;
+use k8s_openapi::jiff::Timestamp;
+use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
+use serde_json::json;
+use sqlx::PgPool;
+
+use super::blank_pvc_store::{
+    BlankPvcSlotRow, BlankPvcState, NewBlankPvcSlot, delete_blank_pvc_row, insert_provisioning_pvc,
+    list_backend_pvc_uids, list_blank_pvc_slots, mark_blank_pvc_draining, promote_blank_pvc_ready,
+};
+use super::{MANAGED_BY_CODEWIRE, MANAGED_BY_LABEL};
+use crate::runtime::kubernetes::warm_pools::node_unfit;
+use crate::sandbox::LABEL_TYPE;
+use crate::sandbox::template::RUNTIME_CLASS_STANDARD;
+use crate::worker_config::SandboxWorkerCfg;
+
+/// Opt-in comma-separated `<size_gib>:<count>` target list (empty/unset disables pooling).
+pub const BLANK_PVC_POOL_SPEC_ENV: &str = "CODEWIRE_BLANK_PVC_POOL_SPEC";
+
+/// Blank PVC name prefix pinned by `codewire-orchestration-direct-warm-pool-pvc` VAP.
+pub const BLANK_PVC_PREFIX: &str = "cw-bpool-";
+
+/// `codewire.sh/type` label value for pre-provisioned blank pool PVCs.
+pub const BLANK_PVC_TYPE: &str = "blank-pvc-pool";
+
+/// Label recording the integer GiB size pinned in the blank PVC name and spec.
+pub const BLANK_PVC_SIZE_LABEL: &str = "codewire.sh/blank-pvc-size-gib";
+
+/// Standard Kubernetes annotation triggering immediate CSI binding on
+/// `WaitForFirstConsumer` StorageClasses for the selected runtime node.
+pub const SELECTED_NODE_ANNOTATION: &str = "volume.kubernetes.io/selected-node";
+
+const MAX_BLANK_PVC_CREATES_PER_PASS: usize = 2;
+const MAX_CONCURRENT_PROVISIONING: usize = 4;
+const MAX_TARGET_PER_SIZE: usize = 64;
+const MAX_SIZE_GIB: i32 = 4096;
+const PROVISIONING_STUCK_AGE: Duration = Duration::from_secs(3 * 60);
+const ORPHAN_GRACE: Duration = Duration::from_secs(60);
+
+/// Parse `CODEWIRE_BLANK_PVC_POOL_SPEC` (e.g. `"151:4,129:2"`) into a map of
+/// `size_gib -> target_count`. Invalid entries are skipped with a warning.
+pub fn parse_blank_pvc_pool_spec(raw: &str) -> BTreeMap<i32, usize> {
+    let mut targets = BTreeMap::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((size_raw, count_raw)) = trimmed.split_once(':') else {
+            tracing::warn!(entry = trimmed, "ignoring malformed blank PVC pool entry");
+            continue;
+        };
+        let Ok(size_gib) = size_raw.trim().parse::<i32>() else {
+            tracing::warn!(entry = trimmed, "ignoring invalid blank PVC pool size_gib");
+            continue;
+        };
+        let Ok(count) = count_raw.trim().parse::<usize>() else {
+            tracing::warn!(entry = trimmed, "ignoring invalid blank PVC pool count");
+            continue;
+        };
+        if !(1..=MAX_SIZE_GIB).contains(&size_gib) || count > MAX_TARGET_PER_SIZE {
+            tracing::warn!(
+                entry = trimmed,
+                size_gib,
+                count,
+                "ignoring out-of-bounds blank PVC pool entry"
+            );
+            continue;
+        }
+        if count > 0 {
+            targets.insert(size_gib, count);
+        }
+    }
+    targets
+}
+
+/// Active blank PVC pool targets from the process environment.
+pub fn configured_blank_pvc_targets() -> BTreeMap<i32, usize> {
+    std::env::var(BLANK_PVC_POOL_SPEC_ENV)
+        .ok()
+        .map(|raw| parse_blank_pvc_pool_spec(&raw))
+        .unwrap_or_default()
+}
+
+/// Generate a fresh blank PVC name `cw-bpool-<size_gib>gi-<8hex>-workspace`.
+pub fn generate_blank_pvc_name(size_gib: i32) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        (1..=MAX_SIZE_GIB).contains(&size_gib),
+        "blank PVC size_gib {size_gib} out of bounds"
+    );
+    let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    Ok(format!("{BLANK_PVC_PREFIX}{size_gib}gi-{hex}-workspace"))
+}
+
+/// Whether `name` matches `^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$`.
+pub fn is_blank_pvc_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(BLANK_PVC_PREFIX) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix("-workspace") else {
+        return false;
+    };
+    let Some((size_part, suffix)) = rest.split_once("gi-") else {
+        return false;
+    };
+    let valid_size = !size_part.is_empty()
+        && size_part.len() <= 10
+        && !size_part.starts_with('0')
+        && size_part.bytes().all(|b| b.is_ascii_digit());
+    let valid_suffix = suffix.len() == 8
+        && suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    valid_size && valid_suffix
+}
+
+/// Extract `(storage_class, size_gib)` from a fresh (no `dataSource`) rendered
+/// direct workspace PVC so direct cold-create can attempt a blank-pool lease.
+pub fn blank_pvc_lease_key(pvc: &PersistentVolumeClaim) -> Option<(String, i32)> {
+    let spec = pvc.spec.as_ref()?;
+    if spec.data_source.is_some() || spec.data_source_ref.is_some() {
+        return None;
+    }
+    let storage_class = spec
+        .storage_class_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let storage_qty = spec.resources.as_ref()?.requests.as_ref()?.get("storage")?;
+    let gib_str = storage_qty.0.strip_suffix("Gi")?;
+    let size_gib = gib_str.parse::<i32>().ok()?;
+    if size_gib <= 0 {
+        return None;
+    }
+    Some((storage_class, size_gib))
+}
+
+/// Render a pre-provisioned blank workspace PVC matching
+/// `codewire-orchestration-direct-warm-pool-pvc` VAP.
+pub fn render_blank_pvc(
+    namespace: &str,
+    storage_class: &str,
+    size_gib: i32,
+    node_name: &str,
+    pvc_name: &str,
+) -> anyhow::Result<PersistentVolumeClaim> {
+    anyhow::ensure!(
+        is_blank_pvc_name(pvc_name),
+        "invalid blank PVC name {pvc_name:?}"
+    );
+    anyhow::ensure!(
+        !storage_class.trim().is_empty(),
+        "blank PVC requires a non-empty storageClassName"
+    );
+    anyhow::ensure!(
+        !node_name.trim().is_empty(),
+        "blank PVC requires a non-empty selected node name"
+    );
+    let pvc_json = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": pvc_name,
+            "namespace": namespace,
+            "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
+                LABEL_TYPE: BLANK_PVC_TYPE,
+                BLANK_PVC_SIZE_LABEL: size_gib.to_string(),
+            },
+            "annotations": {
+                SELECTED_NODE_ANNOTATION: node_name,
+            },
+        },
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "storageClassName": storage_class,
+            "resources": {
+                "requests": {
+                    "storage": format!("{size_gib}Gi"),
+                },
+            },
+        },
+    });
+    serde_json::from_value(pvc_json)
+        .map_err(|err| anyhow::anyhow!("deserialize blank pool PVC {pvc_name}: {err}"))
+}
+
+/// Reconcile pre-provisioned blank PVCs for `namespace` on the leader tick.
+/// Returns `true` when any blank PVC was created, promoted, or torn down.
+pub async fn reconcile_blank_pvc_pool(
+    client: &kube::Client,
+    pool: &PgPool,
+    cfg: &SandboxWorkerCfg,
+    namespace: &str,
+    nodes_by_name: &BTreeMap<String, Node>,
+    draining: bool,
+) -> anyhow::Result<bool> {
+    let targets = if draining {
+        BTreeMap::new()
+    } else {
+        configured_blank_pvc_targets()
+    };
+    let existing_rows = list_blank_pvc_slots(pool, namespace).await?;
+    if targets.is_empty() && existing_rows.is_empty() {
+        return Ok(false);
+    }
+    let mut wrote = false;
+
+    let storage_class = cfg.workspace_storage_class.trim();
+    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
+    let rc_api: Api<RuntimeClass> = Api::all(client.clone());
+    let label_selector = ListParams::default().labels(&format!("{LABEL_TYPE}={BLANK_PVC_TYPE}"));
+    let (live_list, backend_uids, standard_rc) = tokio::try_join!(
+        async {
+            pvcs_api
+                .list(&label_selector)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        list_backend_pvc_uids(pool, namespace),
+        async {
+            rc_api
+                .get_opt(RUNTIME_CLASS_STANDARD)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+    )?;
+    let tolerations: Vec<Toleration> = standard_rc
+        .and_then(|rc| rc.scheduling)
+        .and_then(|s| s.tolerations)
+        .unwrap_or_default();
+    let live_by_uid: BTreeMap<String, &PersistentVolumeClaim> = live_list
+        .items
+        .iter()
+        .filter_map(|pvc| pvc.metadata.uid.as_deref().map(|uid| (uid.to_owned(), pvc)))
+        .collect();
+    let backend_uid_set: BTreeSet<String> = backend_uids.into_iter().collect();
+
+    let fit_nodes: Vec<String> = nodes_by_name
+        .iter()
+        .filter(|(_, node)| !node_unfit(Some(node), &tolerations))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let fit_node_set: BTreeSet<&str> = fit_nodes.iter().map(String::as_str).collect();
+
+    let now = chrono::Utc::now();
+    let mut kept_per_size: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut active_per_node: BTreeMap<String, usize> = BTreeMap::new();
+    let mut concurrent_provisioning = 0usize;
+    let mut recorded_uids: BTreeSet<String> = BTreeSet::new();
+
+    for row in &existing_rows {
+        recorded_uids.insert(row.pvc_uid.clone());
+        let state = row.slot_state()?;
+        let live = live_by_uid.get(&row.pvc_uid).copied();
+        let age = now
+            .signed_duration_since(row.created_at)
+            .to_std()
+            .unwrap_or_default();
+
+        match state {
+            BlankPvcState::Provisioning => {
+                let unfit = !fit_node_set.contains(row.node_name.as_str())
+                    || row.storage_class != storage_class
+                    || !targets.contains_key(&row.size_gib);
+                let Some(pvc) = live else {
+                    delete_blank_pvc_row(pool, &row.pvc_uid).await?;
+                    continue;
+                };
+                if pvc.metadata.deletion_timestamp.is_some()
+                    || unfit
+                    || age >= PROVISIONING_STUCK_AGE
+                {
+                    if drain_and_delete_row(pool, &pvcs_api, row, Some(pvc)).await {
+                        wrote = true;
+                    }
+                    continue;
+                }
+                if pvc_is_bound(pvc) {
+                    if promote_blank_pvc_ready(pool, &row.pvc_uid).await? {
+                        wrote = true;
+                        tracing::info!(
+                            pvc = %row.pvc_name,
+                            size_gib = row.size_gib,
+                            node = %row.node_name,
+                            "blank pvc pool: promoted Bound PVC to ready"
+                        );
+                    }
+                    *kept_per_size.entry(row.size_gib).or_default() += 1;
+                    *active_per_node.entry(row.node_name.clone()).or_default() += 1;
+                } else {
+                    concurrent_provisioning += 1;
+                    *kept_per_size.entry(row.size_gib).or_default() += 1;
+                    *active_per_node.entry(row.node_name.clone()).or_default() += 1;
+                }
+            }
+            BlankPvcState::Ready => {
+                let Some(pvc) = live else {
+                    delete_blank_pvc_row(pool, &row.pvc_uid).await?;
+                    continue;
+                };
+                let target = targets.get(&row.size_gib).copied().unwrap_or(0);
+                let already_kept = kept_per_size.get(&row.size_gib).copied().unwrap_or(0);
+                let unfit = !fit_node_set.contains(row.node_name.as_str())
+                    || row.storage_class != storage_class
+                    || !pvc_is_bound(pvc)
+                    || pvc.metadata.deletion_timestamp.is_some();
+                if unfit || already_kept >= target {
+                    if drain_and_delete_row(pool, &pvcs_api, row, Some(pvc)).await {
+                        wrote = true;
+                    }
+                    continue;
+                }
+                *kept_per_size.entry(row.size_gib).or_default() += 1;
+                *active_per_node.entry(row.node_name.clone()).or_default() += 1;
+            }
+            BlankPvcState::Draining => {
+                if let Some(pvc) = live {
+                    if pvc.metadata.deletion_timestamp.is_none() {
+                        // Best-effort teardown; next reconcile pass retries if still present.
+                        let _ = delete_pvc_with_uid(&pvcs_api, &row.pvc_name, &row.pvc_uid).await;
+                        wrote = true;
+                    }
+                } else {
+                    delete_blank_pvc_row(pool, &row.pvc_uid).await?;
+                    wrote = true;
+                }
+            }
+            BlankPvcState::Claimed => {
+                let updated_age = now
+                    .signed_duration_since(row.updated_at)
+                    .to_std()
+                    .unwrap_or_default();
+                if row.claimed_environment_id.is_none()
+                    && !backend_uid_set.contains(&row.pvc_uid)
+                    && updated_age >= ORPHAN_GRACE
+                {
+                    if let Some(pvc) = live {
+                        if pvc.metadata.deletion_timestamp.is_none() {
+                            // Best-effort orphan teardown; next reconcile pass retries if still present.
+                            let _ =
+                                delete_pvc_with_uid(&pvcs_api, &row.pvc_name, &row.pvc_uid).await;
+                            wrote = true;
+                        }
+                    } else {
+                        delete_blank_pvc_row(pool, &row.pvc_uid).await?;
+                        wrote = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Sweep unrecorded orphaned cw-bpool-* PVCs older than ORPHAN_GRACE.
+    let now_ts = Timestamp::now();
+    for pvc in &live_list.items {
+        let Some(uid) = pvc.metadata.uid.as_deref() else {
+            continue;
+        };
+        let Some(name) = pvc.metadata.name.as_deref() else {
+            continue;
+        };
+        if recorded_uids.contains(uid)
+            || backend_uid_set.contains(uid)
+            || pvc.metadata.deletion_timestamp.is_some()
+        {
+            continue;
+        }
+        let old_enough = pvc
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .and_then(|ts| now_ts.duration_since(ts.0).try_into().ok())
+            .is_some_and(|age: Duration| age >= ORPHAN_GRACE);
+        if old_enough {
+            tracing::info!(pvc = name, uid, "blank pvc pool: deleting orphaned PVC");
+            // Best-effort orphan sweep; next reconcile pass retries if still present.
+            let _ = delete_pvc_with_uid(&pvcs_api, name, uid).await;
+            wrote = true;
+        }
+    }
+
+    if targets.is_empty() || storage_class.is_empty() || fit_nodes.is_empty() {
+        return Ok(wrote);
+    }
+
+    let mut created = 0usize;
+    for (&size_gib, &target) in &targets {
+        let mut have = kept_per_size.get(&size_gib).copied().unwrap_or(0);
+        while have < target
+            && created < MAX_BLANK_PVC_CREATES_PER_PASS
+            && concurrent_provisioning < MAX_CONCURRENT_PROVISIONING
+        {
+            let node_name = pick_least_loaded_node(&fit_nodes, &active_per_node);
+            let pvc_name = generate_blank_pvc_name(size_gib)?;
+            let pvc_obj =
+                render_blank_pvc(namespace, storage_class, size_gib, &node_name, &pvc_name)?;
+            match pvcs_api.create(&PostParams::default(), &pvc_obj).await {
+                Ok(created_pvc) => {
+                    let Some(pvc_uid) = created_pvc.metadata.uid.filter(|u| !u.is_empty()) else {
+                        tracing::warn!(pvc = %pvc_name, "created blank PVC missing UID");
+                        break;
+                    };
+                    if let Err(err) = insert_provisioning_pvc(
+                        pool,
+                        &NewBlankPvcSlot {
+                            pvc_uid: &pvc_uid,
+                            namespace,
+                            pvc_name: &pvc_name,
+                            storage_class,
+                            size_gib,
+                            node_name: &node_name,
+                        },
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            pvc = %pvc_name,
+                            error = %err,
+                            "blank pvc pool: failed to record provisioning slot; deleting PVC"
+                        );
+                        // Best-effort rollback of unrecorded PVC; orphan sweep cleans up if delete fails.
+                        let _ = delete_pvc_with_uid(&pvcs_api, &pvc_name, &pvc_uid).await;
+                        break;
+                    }
+                    tracing::info!(
+                        pvc = %pvc_name,
+                        size_gib,
+                        node = %node_name,
+                        "blank pvc pool: created pre-provisioned PVC"
+                    );
+                    have += 1;
+                    created += 1;
+                    wrote = true;
+                    concurrent_provisioning += 1;
+                    *active_per_node.entry(node_name).or_default() += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        pvc = %pvc_name,
+                        size_gib,
+                        node = %node_name,
+                        error = %err,
+                        "blank pvc pool: failed to create PVC"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(wrote)
+}
+
+fn pvc_is_bound(pvc: &PersistentVolumeClaim) -> bool {
+    pvc.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Bound")
+}
+
+fn pick_least_loaded_node(
+    fit_nodes: &[String],
+    active_per_node: &BTreeMap<String, usize>,
+) -> String {
+    fit_nodes
+        .iter()
+        .min_by_key(|name| (active_per_node.get(*name).copied().unwrap_or(0), *name))
+        .cloned()
+        .expect("fit_nodes checked non-empty before pick_least_loaded_node")
+}
+
+async fn drain_if_transitioned<F, Fut>(
+    pvc_name: &str,
+    mark_draining: Result<bool, anyhow::Error>,
+    teardown: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    match mark_draining {
+        Ok(true) => {
+            teardown().await;
+            true
+        }
+        Ok(false) => {
+            // A concurrent `lease_ready_blank_pvc` transitioned the slot out of
+            // `provisioning`/`ready` (e.g. `ready -> claimed`); never touch its PVC.
+            tracing::debug!(
+                pvc = pvc_name,
+                "blank pvc pool: skipping teardown after concurrent state transition"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(pvc = pvc_name, error = %err, "blank pvc pool: mark draining failed");
+            false
+        }
+    }
+}
+
+async fn drain_and_delete_row(
+    pool: &PgPool,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    row: &BlankPvcSlotRow,
+    live: Option<&PersistentVolumeClaim>,
+) -> bool {
+    let marked = mark_blank_pvc_draining(pool, &row.pvc_uid).await;
+    drain_if_transitioned(&row.pvc_name, marked, || async {
+        if let Some(pvc) = live {
+            if pvc.metadata.deletion_timestamp.is_none() {
+                // Best-effort teardown; Draining arm retries on next reconcile pass if still present.
+                let _ = delete_pvc_with_uid(pvcs_api, &row.pvc_name, &row.pvc_uid).await;
+            }
+        } else {
+            // Best-effort DB cleanup; next reconcile pass deletes the row once PVC is absent.
+            let _ = delete_blank_pvc_row(pool, &row.pvc_uid).await;
+        }
+    })
+    .await
+}
+
+async fn delete_pvc_with_uid(
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    name: &str,
+    uid: &str,
+) -> anyhow::Result<()> {
+    let params = DeleteParams {
+        preconditions: Some(Preconditions {
+            uid: Some(uid.to_owned()),
+            resource_version: None,
+        }),
+        ..DeleteParams::default()
+    };
+    match pvcs_api.delete(name, &params).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.code == 404 || status.code == 409 => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_blank_pvc_pool_spec_accepts_valid_entries_and_ignores_invalid() {
+        let parsed = parse_blank_pvc_pool_spec("151:4, 129:2, 0:3, bad, 122:0, 5000:1, 23:1");
+        assert_eq!(parsed, BTreeMap::from([(23, 1), (129, 2), (151, 4)]));
+        assert!(parse_blank_pvc_pool_spec("").is_empty());
+    }
+
+    #[test]
+    fn blank_pvc_name_validation_and_rendering_match_vap_contract() {
+        let name = generate_blank_pvc_name(151).unwrap();
+        assert!(is_blank_pvc_name(&name));
+        assert!(!is_blank_pvc_name("cw-bpool-0gi-a1b2c3d4-workspace"));
+        assert!(!is_blank_pvc_name("cw-dpool-151gi-a1b2c3d4-workspace"));
+        assert!(!is_blank_pvc_name("cw-bpool-151gi-A1B2C3D4-workspace"));
+
+        let pvc = render_blank_pvc("dev-sandboxes", "linstor-local", 151, "node-1", &name).unwrap();
+        assert_eq!(
+            blank_pvc_lease_key(&pvc),
+            Some(("linstor-local".to_owned(), 151))
+        );
+        assert_eq!(
+            pvc.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(SELECTED_NODE_ANNOTATION))
+                .map(String::as_str),
+            Some("node-1")
+        );
+        assert_eq!(
+            pvc.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(BLANK_PVC_SIZE_LABEL))
+                .map(String::as_str),
+            Some("151")
+        );
+    }
+
+    #[test]
+    fn blank_pvc_lease_key_returns_none_when_datasource_is_set() {
+        let name = generate_blank_pvc_name(129).unwrap();
+        let mut pvc =
+            render_blank_pvc("dev-sandboxes", "linstor-local", 129, "node-1", &name).unwrap();
+        pvc.spec.as_mut().unwrap().data_source =
+            Some(k8s_openapi::api::core::v1::TypedLocalObjectReference {
+                api_group: Some("snapshot.storage.k8s.io".to_owned()),
+                kind: "VolumeSnapshot".to_owned(),
+                name: "cw-snap-00000000-0000-0000-0000-000000000001".to_owned(),
+            });
+        assert_eq!(blank_pvc_lease_key(&pvc), None);
+    }
+
+    #[tokio::test]
+    async fn drain_if_transitioned_skips_teardown_when_slot_was_concurrently_claimed() {
+        let mut torn_down = false;
+        let drained =
+            drain_if_transitioned("cw-bpool-151gi-a1b2c3d4-workspace", Ok(false), || async {
+                torn_down = true;
+            })
+            .await;
+        assert!(!drained);
+        assert!(
+            !torn_down,
+            "concurrently claimed slot must not have its PVC torn down"
+        );
+
+        let mut err_torn_down = false;
+        let err_drained = drain_if_transitioned(
+            "cw-bpool-151gi-a1b2c3d4-workspace",
+            Err(anyhow::anyhow!("db unavailable")),
+            || async {
+                err_torn_down = true;
+            },
+        )
+        .await;
+        assert!(!err_drained);
+        assert!(!err_torn_down);
+
+        let mut ok_torn_down = false;
+        let ok_drained =
+            drain_if_transitioned("cw-bpool-151gi-a1b2c3d4-workspace", Ok(true), || async {
+                ok_torn_down = true;
+            })
+            .await;
+        assert!(ok_drained);
+        assert!(ok_torn_down);
+    }
+}

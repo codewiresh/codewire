@@ -56,9 +56,10 @@ use crate::sandbox::direct_pool::attest::{
     pod_is_ready, pod_is_started_with_images, pod_terminally_failed,
     workspace_pool_revision_env_matches,
 };
+use crate::sandbox::direct_pool::blank_pvc::is_blank_pvc_name;
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, DirectSlotObjects, StartIdentity, pod_live_identity,
-    render_direct_slot_objects,
+    pool_name_from_slot_name, render_direct_slot_objects, set_pod_workspace_pvc_claim,
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::{TemplateOpts, render_sandbox_template};
@@ -527,19 +528,29 @@ pub(crate) async fn render_and_prepare_direct_slot(
             slot.pvc_name
         );
     }
-    let pool_name = pvc
+    let pool_name = if let Some(label_pool) = pvc
         .metadata
         .labels
         .as_ref()
         .and_then(|l| l.get(DIRECT_WARM_POOL_LABEL))
         .filter(|s| !s.is_empty())
         .cloned()
-        .ok_or_else(|| {
+    {
+        label_pool
+    } else if is_blank_pvc_name(slot.pvc_name) {
+        pool_name_from_slot_name(slot.slot_name).ok_or_else(|| {
             anyhow::anyhow!(
-                "retained direct workspace PVC {} missing pool label",
+                "direct slot {} cannot derive pool name for blank PVC {}",
+                slot.slot_name,
                 slot.pvc_name
             )
-        })?;
+        })?
+    } else {
+        anyhow::bail!(
+            "retained direct workspace PVC {} missing pool label",
+            slot.pvc_name
+        );
+    };
 
     let intent =
         load_environment_rendering_intent(ctx, env, authority.operation_generation()).await?;
@@ -554,7 +565,7 @@ pub(crate) async fn render_and_prepare_direct_slot(
     let revision = pool_revision(&template["spec"]);
     let expected_runtime = expected_runtime_facts_from_template(&template);
 
-    let objects = render_direct_slot_objects(
+    let mut objects = render_direct_slot_objects(
         slot.ns,
         &pool_name,
         &revision,
@@ -566,12 +577,16 @@ pub(crate) async fn render_and_prepare_direct_slot(
             operation_generation: authority.operation_generation(),
         }),
     )?;
-    anyhow::ensure!(
-        objects.pvc_name == slot.pvc_name,
-        "direct slot PVC name mismatch: rendered {} vs recorded {}",
-        objects.pvc_name,
-        slot.pvc_name
-    );
+    if objects.pvc_name != slot.pvc_name {
+        anyhow::ensure!(
+            is_blank_pvc_name(slot.pvc_name),
+            "direct slot PVC name mismatch: rendered {} vs recorded {}",
+            objects.pvc_name,
+            slot.pvc_name
+        );
+        set_pod_workspace_pvc_claim(&mut objects.pod, slot.pvc_name)?;
+        objects.pvc_name = slot.pvc_name.to_owned();
+    }
 
     Ok(PreparedDirectSlot {
         pool_name,

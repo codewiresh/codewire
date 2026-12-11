@@ -5,6 +5,8 @@
 //! of routing through `SandboxWarmPool` / `SandboxClaim`.
 
 pub mod attest;
+pub mod blank_pvc;
+pub mod blank_pvc_store;
 pub mod reconciler;
 pub mod store;
 #[cfg(test)]
@@ -350,6 +352,42 @@ fn render_direct_slot_objects_inner(
         pvc,
         pod,
     })
+}
+
+/// Derive the `cw-pool-...` name encoded in a `cw-dpool-<rest>-<8hex>` slot name.
+pub fn pool_name_from_slot_name(slot_name: &str) -> Option<String> {
+    let rest = slot_name.strip_prefix(DIRECT_SLOT_PREFIX)?;
+    let (pool_body, suffix) = rest.rsplit_once('-')?;
+    if suffix.len() != 8
+        || !suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let pool_name = format!("{WARM_POOL_NAME_PREFIX}{pool_body}");
+    is_warm_pool_name(&pool_name).then_some(pool_name)
+}
+
+/// Point the rendered Pod's `workspace` PVC volume at an existing claim name
+/// (such as a leased pre-provisioned blank PVC or a preserved PVC on
+/// Start-from-stopped).
+pub fn set_pod_workspace_pvc_claim(pod: &mut Pod, pvc_name: &str) -> anyhow::Result<()> {
+    let volumes = pod
+        .spec
+        .as_mut()
+        .and_then(|spec| spec.volumes.as_mut())
+        .ok_or_else(|| anyhow::anyhow!("direct Pod missing spec.volumes"))?;
+    let workspace = volumes
+        .iter_mut()
+        .find(|v| v.name == WORKSPACE_VOLUME_NAME)
+        .ok_or_else(|| anyhow::anyhow!("direct Pod missing workspace volume"))?;
+    let claim = workspace
+        .persistent_volume_claim
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("direct Pod workspace volume is not a PVC"))?;
+    claim.claim_name = pvc_name.to_owned();
+    Ok(())
 }
 
 fn attach_workspace_pvc_volume(pod_spec: &mut Value, pvc_name: &str) -> anyhow::Result<()> {

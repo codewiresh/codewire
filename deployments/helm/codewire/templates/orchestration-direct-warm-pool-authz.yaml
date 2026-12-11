@@ -425,8 +425,8 @@ spec:
         dyn(v.persistentVolumeClaim).all(k, k in ['claimName', 'readOnly']) &&
         (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly) &&
         has(v.persistentVolumeClaim.claimName) &&
-        (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace'))))))
-      message: a direct Pod mounts only allowed volumes and its exact 1:1 workspace PVC (<pod>-workspace, or workspace-<pod> for clearing)
+        (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace' || (variables.isStartMode && v.persistentVolumeClaim.claimName.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$')))))))
+      message: a direct Pod mounts only allowed volumes and its workspace PVC (<pod>-workspace, cw-bpool-<gib>gi-<hex>-workspace in start mode, or workspace-<pod> for clearing)
     # Dedicated tokenless codewire-sandbox ServiceAccount.
     - expression: >-
         !variables.isCreate || (
@@ -784,6 +784,9 @@ spec:
     - name: isClearingPvc
       expression: >-
         request.name.matches('^workspace-cw-(snap|ckpt|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$')
+    - name: isBlankPoolPvc
+      expression: >-
+        request.name.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$')
   validations:
     - expression: >-
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
@@ -797,13 +800,24 @@ spec:
         object.metadata.labels['codewire.sh/type'] == 'snapshot-clearing' &&
         'codewire.sh/snapshot-id' in object.metadata.labels &&
         request.name.endsWith('-' + object.metadata.labels['codewire.sh/snapshot-id'] + '-clear')
+        ) : (variables.isBlankPoolPvc ? (
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/blank-pvc-size-gib']) &&
+        'codewire.sh/type' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/type'] == 'blank-pvc-pool' &&
+        'codewire.sh/blank-pvc-size-gib' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/blank-pvc-size-gib'].matches('^[1-9][0-9]{0,9}$') &&
+        request.name.startsWith('cw-bpool-' + object.metadata.labels['codewire.sh/blank-pvc-size-gib'] + 'gi-') &&
+        has(object.metadata.annotations) &&
+        object.metadata.annotations.all(k, k == 'volume.kubernetes.io/selected-node') &&
+        'volume.kubernetes.io/selected-node' in object.metadata.annotations &&
+        size(object.metadata.annotations['volume.kubernetes.io/selected-node']) > 0
         ) : (
         request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$') &&
         object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool']) &&
         'codewire.sh/direct-warm-pool' in object.metadata.labels &&
         object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$') &&
-        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')))
-      message: direct PVCs keep exact cw-dpool-<slot>-workspace or workspace-cw-(snap|ckpt|fork)-<uuid>-clear naming, zero ownerReferences, required labels, and no identity, confidential or agent-sandbox warm-pool labels
+        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-'))))
+      message: direct PVCs keep exact cw-dpool-<slot>-workspace, cw-bpool-<gib>gi-<hex>-workspace, or workspace-cw-(snap|ckpt|fork)-<uuid>-clear naming, zero ownerReferences, required labels, and no identity, confidential or agent-sandbox warm-pool labels
     - expression: >-
         (variables.isClearingPvc ? (
         has(object.spec.dataSource) &&
@@ -811,12 +825,17 @@ spec:
         has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
         has(object.spec.dataSource.name) &&
         object.spec.dataSource.name == request.name.substring(10, size(request.name) - 6) + '-raw'
+        ) : (variables.isBlankPoolPvc ? (
+        !has(object.spec.dataSource) &&
+        has(object.spec.resources) && has(object.spec.resources.requests) &&
+        'storage' in object.spec.resources.requests &&
+        string(object.spec.resources.requests['storage']) == object.metadata.labels['codewire.sh/blank-pvc-size-gib'] + 'Gi'
         ) : (
         (!has(object.spec.dataSource) ||
         (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' &&
         has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
         has(object.spec.dataSource.name) &&
-        object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))))) &&
+        object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')))))) &&
         (!has(object.spec.dataSourceRef) || (has(object.spec.dataSource) &&
         has(object.spec.dataSourceRef.apiGroup) && object.spec.dataSourceRef.apiGroup == object.spec.dataSource.apiGroup &&
         has(object.spec.dataSourceRef.kind) && object.spec.dataSourceRef.kind == object.spec.dataSource.kind &&

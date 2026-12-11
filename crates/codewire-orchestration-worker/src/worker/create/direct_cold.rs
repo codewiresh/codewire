@@ -53,10 +53,12 @@ use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
     pod_is_ready, pod_terminally_failed, workspace_pool_revision_env_matches,
 };
+use crate::sandbox::direct_pool::blank_pvc::blank_pvc_lease_key;
+use crate::sandbox::direct_pool::blank_pvc_store::{delete_blank_pvc_row, lease_ready_blank_pvc};
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, StartIdentity, cold_pool_name, direct_claim_name,
     direct_cold_create_enabled, generate_slot_name, is_direct_claim_name, pod_live_identity,
-    render_direct_cold_slot_objects,
+    render_direct_cold_slot_objects, set_pod_workspace_pvc_claim,
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::{
@@ -443,7 +445,7 @@ async fn create_fresh_direct_cold_slot(
     let env_id = env.id.as_str();
     let pool_name = cold_pool_name(intent.shape, &revision)?;
     let slot_name = generate_slot_name(&pool_name)?;
-    let objects = render_direct_cold_slot_objects(
+    let mut objects = render_direct_cold_slot_objects(
         &placement.namespace,
         &pool_name,
         &revision,
@@ -456,23 +458,23 @@ async fn create_fresh_direct_cold_slot(
         },
     )?;
 
-    // Run access-stack setup in parallel with PVC + Pod creation without holding
-    // an open Postgres transaction across kube-apiserver latency.
-    let ((pvc_uid, pod_uid), ()) = await_external_mutation(async {
+    // Run access-stack setup in parallel with PVC acquisition (pre-provisioned
+    // blank PVC lease when available, falling back to on-demand PVC create) +
+    // Pod creation without holding an open Postgres transaction across kube-apiserver latency.
+    let ((pvc_name, pvc_uid, pod_uid, leased_blank), ()) = await_external_mutation(async {
         let pod_pvc_fut = async {
-            let created_pvc = pvcs_api
-                .create(&PostParams::default(), &objects.pvc)
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("create direct cold PVC {}: {err}", objects.pvc_name)
-                })?;
-            let pvc_uid = created_pvc
-                .metadata
-                .uid
-                .filter(|u| !u.is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("created direct cold PVC {} missing UID", objects.pvc_name)
-                })?;
+            let (pvc_name, pvc_uid, leased_blank) = acquire_direct_cold_pvc(
+                authority.pool(),
+                pvcs_api,
+                &placement.namespace,
+                env_id,
+                &objects.pvc_name,
+                &objects.pvc,
+            )
+            .await?;
+            if leased_blank {
+                set_pod_workspace_pvc_claim(&mut objects.pod, &pvc_name)?;
+            }
             match pods_api.create(&PostParams::default(), &objects.pod).await {
                 Ok(created_pod) => {
                     let pod_uid = created_pod
@@ -485,10 +487,14 @@ async fn create_fresh_direct_cold_slot(
                                 objects.slot_name
                             )
                         })?;
-                    Ok((pvc_uid, pod_uid))
+                    Ok((pvc_name, pvc_uid, pod_uid, leased_blank))
                 }
                 Err(err) => {
-                    let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+                    // Best-effort cleanup of the newly created or leased PVC; reconciler sweeps any remnant.
+                    let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+                    if leased_blank {
+                        let _ = delete_blank_pvc_row(authority.pool(), &pvc_uid).await;
+                    }
                     Err(anyhow::anyhow!(
                         "create direct cold Pod {}: {err}",
                         objects.slot_name
@@ -524,7 +530,10 @@ async fn create_fresh_direct_cold_slot(
         let _ = tx.rollback().await;
         if is_authority_lost(&error) {
             let _ = delete_with_uid(pods_api, &objects.slot_name, &pod_uid).await;
-            let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+            let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            if leased_blank {
+                let _ = delete_blank_pvc_row(authority.pool(), &pvc_uid).await;
+            }
             let _ = runtime.delete_access(placement, env_id).await;
         }
         return Err(error);
@@ -560,7 +569,7 @@ async fn create_fresh_direct_cold_slot(
     .bind(&claim_name)
     .bind(&pod_uid)
     .bind(&objects.slot_name)
-    .bind(&objects.pvc_name)
+    .bind(&pvc_name)
     .bind(&pvc_uid)
     .bind(env_id)
     .bind(uuid::Uuid::new_v4().simple().to_string())
@@ -584,7 +593,8 @@ async fn create_fresh_direct_cold_slot(
     tracing::info!(
         env = env_id,
         slot = %objects.slot_name,
-        pvc = %objects.pvc_name,
+        pvc = %pvc_name,
+        leased_blank,
         snapshot = ?opts.workspace_source_snapshot,
         "create: created direct cold Pod + PVC"
     );
@@ -594,11 +604,74 @@ async fn create_fresh_direct_cold_slot(
         revision,
         slot_name: objects.slot_name,
         pod_uid,
-        pvc_name: objects.pvc_name,
+        pvc_name,
         pvc_uid,
         opts,
         expected_runtime,
     })
+}
+
+/// Lease a pre-provisioned `Bound` blank PVC matching `pvc_template` when one
+/// is available; otherwise create `default_pvc_name` on demand.
+async fn acquire_direct_cold_pvc(
+    pool: &sqlx::PgPool,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    namespace: &str,
+    env_id: &str,
+    default_pvc_name: &str,
+    pvc_template: &PersistentVolumeClaim,
+) -> anyhow::Result<(String, String, bool)> {
+    if let Some((storage_class, size_gib)) = blank_pvc_lease_key(pvc_template) {
+        match lease_ready_blank_pvc(pool, namespace, &storage_class, size_gib, env_id).await {
+            Ok(Some(leased)) => {
+                let live_ok = pvcs_api
+                    .get_opt(&leased.pvc_name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|pvc| {
+                        attest_bound_direct_pvc(&pvc, &leased.pvc_name, &leased.pvc_uid).is_ok()
+                    });
+                if live_ok {
+                    tracing::info!(
+                        env = env_id,
+                        pvc = %leased.pvc_name,
+                        size_gib,
+                        node = %leased.node_name,
+                        "create: leased pre-provisioned blank PVC"
+                    );
+                    return Ok((leased.pvc_name, leased.pvc_uid, true));
+                }
+                tracing::warn!(
+                    env = env_id,
+                    pvc = %leased.pvc_name,
+                    "create: leased blank PVC failed live Bound check; deleting and falling back to fresh PVC"
+                );
+                // Never return a touched/stale blank PVC to the pool; tear down and fall back.
+                let _ = delete_with_uid(pvcs_api, &leased.pvc_name, &leased.pvc_uid).await;
+                let _ = delete_blank_pvc_row(pool, &leased.pvc_uid).await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    env = env_id,
+                    error = %err,
+                    "create: blank PVC pool lease failed; falling back to fresh PVC"
+                );
+            }
+        }
+    }
+
+    let created_pvc = pvcs_api
+        .create(&PostParams::default(), pvc_template)
+        .await
+        .map_err(|err| anyhow::anyhow!("create direct cold PVC {default_pvc_name}: {err}"))?;
+    let pvc_uid = created_pvc
+        .metadata
+        .uid
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("created direct cold PVC {default_pvc_name} missing UID"))?;
+    Ok((default_pvc_name.to_owned(), pvc_uid, false))
 }
 
 #[allow(clippy::too_many_arguments)]
