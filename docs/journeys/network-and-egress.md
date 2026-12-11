@@ -1047,8 +1047,23 @@ Issue: #7479. `SPEC.md` "Boundary signals" defines it.
 - **Gotchas:** the raw dial needs root in the VM, which privileged
   Docker-in-Docker gives. Without `--interface eth0` the dial takes the
   workload's ordinary route through the daemon's stream, and only the first
-  proof moves.
-- **Observed:** not yet observed.
+  proof moves. At VM start and checkpoint restore, the guest daemon's own
+  lockdown self-check probes `eth0` once over TCP (`address_not_allowed`,
+  `"count":1`) and once over UDP (`udp_not_carried`, `"count":1`) before
+  serving; an idle Sandbox writes nothing thereafter.
+- **Observed:** on Dev, 2026-12-11, Dev source b670c688db (#7479 comment
+  162991):
+  - `codewire_egress_refusals_total` rose to `1` under `protected_address` and
+    `tcp` with one `egress protected-address refusals stored` `WARN` line for
+    the metadata dial, and to `4` under `name_not_allowed` and `dns` with no
+    line for `not-allowed.example`;
+  - raw `eth0` probes wrote `standard runtime: egress-refusal` lines with
+    `"count":1` for `protected_address`/`tcp`, `udp_not_carried`/`udp` and
+    `spoofed_source`/`udp`, and the 100-dial loop within one 10 s interval
+    wrote one line with `"count":100`;
+  - no metric label or log line carried an address, port or hostname, operator
+    alerts forwarded through Alertmanager to ntfy, and exact-name cleanup
+    removed the scratch Sandbox and its Pod.
 
 ## `refusal-in-environment`: an agent finds out why a connection failed
 

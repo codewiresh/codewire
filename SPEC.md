@@ -2742,7 +2742,7 @@ not yet observed.
 
 ### Boundary signals
 
-Target, not shipped (#7479): an operator is told when a hosted Sandbox's
+An operator is told when a hosted Sandbox's
 egress boundary refuses its traffic, not only the Sandbox's members. The
 node's own network and process monitoring can't see these refusals: the
 guest's traffic leaves through a network stack inside its Pod, so only
