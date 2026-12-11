@@ -234,6 +234,7 @@ async fn recover_direct_setup_phase(
         &ops.env,
         &slot,
         ops.authority,
+        None,
     )
     .await?;
 

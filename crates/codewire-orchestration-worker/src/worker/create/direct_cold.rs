@@ -95,7 +95,7 @@ pub(super) struct DirectColdOutcome {
 /// non-`standard` profiles, only digest-pinned images are admitted by the
 /// direct Pod policy; on `standard`, `pod-runtime` is always digest-pinned even
 /// when `CODEWIRE_IMAGE_SOURCE=oci-pull` boots a custom user image.
-pub(super) fn can_direct_cold_create(
+pub(crate) fn can_direct_cold_create(
     cfg: &SandboxWorkerCfg,
     env: &EnvironmentRow,
     intent: &RenderingIntent,

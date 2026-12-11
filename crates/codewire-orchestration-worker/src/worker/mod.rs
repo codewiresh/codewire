@@ -43,6 +43,7 @@ pub mod port_dns;
 pub mod postgres_secrets;
 pub mod resize;
 pub mod restore;
+mod restore_direct;
 #[cfg(test)]
 mod sandbox_stopped_database_tests;
 pub mod scripts;

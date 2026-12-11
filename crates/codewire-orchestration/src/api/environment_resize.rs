@@ -179,7 +179,7 @@ fn active_daemon_session(state: i32) -> bool {
     )
 }
 
-/// state, type, runtime_profile, image, namespace, cpu, memory, disk, claim name, claim UID, PVC UID.
+/// state, type, runtime_profile, image, namespace, cpu, memory, disk, claim name, claim UID, PVC name, PVC UID.
 type ResizePlanRow = (
     String,
     String,
@@ -189,6 +189,7 @@ type ResizePlanRow = (
     i32,
     i32,
     i32,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -203,7 +204,8 @@ async fn build_resize_plan(
     let row: Option<ResizePlanRow> = sqlx::query_as(
         "SELECT state, type, e.runtime_profile, e.project_spec->>'image', b.namespace,
                 e.cpu_millicores, e.memory_mb, e.disk_gb,
-                b.sandbox_claim_name, b.sandbox_claim_uid, b.workspace_pvc_uid
+                b.sandbox_claim_name, b.sandbox_claim_uid,
+                b.workspace_pvc_name, b.workspace_pvc_uid
            FROM environments e
            LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id
           WHERE e.id = $1 AND e.org_id = $2",
@@ -223,6 +225,7 @@ async fn build_resize_plan(
         disk_gb,
         claim_name,
         claim_uid,
+        recorded_pvc_name,
         recorded_pvc_uid,
     )) = row
     else {
@@ -296,16 +299,9 @@ async fn build_resize_plan(
                 .as_ref()
                 .is_some_and(|rt| rt.uses_oci_pull(img))
         });
-    if claim_name
+    let is_direct = claim_name
         .as_deref()
-        .is_some_and(crate::sandbox::direct_pool::is_direct_claim_name)
-    {
-        return Err(coded(
-            StatusCode::PRECONDITION_FAILED,
-            "resize_unsupported",
-            "resizing a direct warm-pool environment is not supported yet",
-        ));
-    }
+        .is_some_and(crate::sandbox::direct_pool::is_direct_claim_name);
 
     let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
         &runtime_profile,
@@ -348,11 +344,10 @@ async fn build_resize_plan(
     };
 
     let storage = if params.desired_resources.disk_gb > previous.disk_gb || pvc_grows {
-        // The shared resolver: the recorded Claim and PVC UIDs, never a name.
         let volume = VolumeRef {
             claim_name: claim_name.unwrap_or_default(),
             claim_uid: claim_uid.unwrap_or_default(),
-            recorded_pvc_name: None,
+            recorded_pvc_name,
             recorded_pvc_uid,
         };
         let (runtime, placement) = target.as_ref().expect("runtime required for disk growth");
@@ -398,6 +393,14 @@ async fn build_resize_plan(
         params.desired_resources,
         pod.as_ref(),
     )?;
+    if is_direct
+        && environment_state == "running"
+        && compute_changed
+        && execution_mode == EnvironmentResizeExecutionMode::InPlace
+    {
+        execution_mode = EnvironmentResizeExecutionMode::Restart;
+        reason = "direct workspace Pods require replacement for CPU or memory changes".into();
+    }
     if environment_state == "running"
         && storage
             .as_ref()

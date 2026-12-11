@@ -325,11 +325,14 @@ pub async fn handle_environment_resize(
     };
     let backend = load_backend_row(&ctx.pool, environment_id).await?;
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
-        return Err(TerminalResizeFailure {
-            code: "resize_unsupported",
-            message: "resizing a direct warm-pool environment is not supported yet".to_owned(),
-        }
-        .into());
+        return handle_direct_environment_resize(
+            ctx,
+            environment_id,
+            &operation,
+            &backend,
+            authority,
+        )
+        .await;
     }
     let runtime = require_runtime(ctx)?;
     let placement = Placement::new(&backend.namespace);
@@ -592,6 +595,218 @@ pub async fn handle_environment_resize(
     .await
 }
 
+/// Resize a direct Pod + PVC environment (`direct-<env_id>`): direct Pods have
+/// no `Sandbox` or `SandboxClaim` CR, so PVC growth patches the retained PVC
+/// directly and any running compute change or restart-required storage growth
+/// recreates the direct Pod on its retained slot + PVC with desired resources.
+async fn handle_direct_environment_resize(
+    ctx: &WorkerContext,
+    environment_id: &str,
+    operation: &EnvironmentResizeOperation,
+    backend: &super::env_data::BackendRow,
+    authority: &ActivityAuthority,
+) -> anyhow::Result<()> {
+    let runtime = require_runtime(ctx)?;
+    let placement = Placement::new(&backend.namespace);
+
+    let pod_state = if operation.previous_state == "running" {
+        Some(runtime.resize_state(&placement, environment_id).await?)
+    } else {
+        None
+    };
+    let (mut execution_mode, reason) = classify_direct_execution_mode(
+        &operation.previous_state,
+        operation.last_applied_resources,
+        operation.desired_resources,
+        pod_state.as_ref(),
+    )?;
+    if execution_mode == EnvironmentResizeExecutionMode::Restart
+        && operation.disruption_policy != EnvironmentResizeDisruptionPolicy::AllowRestart
+    {
+        return Err(TerminalResizeFailure {
+            code: "restart_consent_required",
+            message: format!(
+                "resize now requires workspace Pod replacement: {reason}; submit a new request with allow-restart consent"
+            ),
+        }
+        .into());
+    }
+    let mut sessions_enforced = false;
+    if execution_mode == EnvironmentResizeExecutionMode::Restart {
+        enforce_session_policy(
+            ctx,
+            authority,
+            operation,
+            &backend.namespace,
+            execution_mode,
+        )
+        .await?;
+        sessions_enforced = true;
+    }
+    set_operation_state(authority, &operation.id, "applying").await?;
+
+    let (runtime_profile, image): (String, Option<String>) = sqlx::query_as(
+        "SELECT runtime_profile, project_spec->>'image' FROM environments WHERE id = $1",
+    )
+    .bind(environment_id)
+    .fetch_optional(&ctx.pool)
+    .await?
+    .unwrap_or_default();
+    let oci_pull = runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        && image.as_deref().is_some_and(|img| {
+            ctx.sandbox_cfg
+                .standard_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.uses_oci_pull(img))
+        });
+    let previous_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
+        &runtime_profile,
+        operation.last_applied_resources.disk_gb,
+        operation.last_applied_resources.memory_mb,
+        oci_pull,
+    );
+    let desired_pvc_gb = crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
+        &runtime_profile,
+        operation.desired_resources.disk_gb,
+        operation.desired_resources.memory_mb,
+        oci_pull,
+    )
+    .max(previous_pvc_gb);
+    let mut storage_needs_post_restart_wait = false;
+    if operation.desired_resources.disk_gb != operation.last_applied_resources.disk_gb
+        || desired_pvc_gb > previous_pvc_gb
+    {
+        authority
+            .run_external_mutation(
+                RESIZE_MUTATION_STATES,
+                runtime.grow_volume(&placement, &workspace_pvc_anchor(backend), desired_pvc_gb),
+            )
+            .await?;
+        if operation.previous_state == "running" {
+            match authority
+                .run_while_authoritative_for_states(
+                    RESIZE_MUTATION_STATES,
+                    runtime.wait_volume_growth(
+                        &placement,
+                        &workspace_pvc_anchor(backend),
+                        desired_pvc_gb,
+                        STORAGE_RESIZE_TIMEOUT,
+                    ),
+                )
+                .await?
+            {
+                VolumeGrowth::Applied => {
+                    checkpoint_storage_applied(authority, operation).await?;
+                }
+                VolumeGrowth::RequiresPodRestart => {
+                    execution_mode = EnvironmentResizeExecutionMode::Restart;
+                    storage_needs_post_restart_wait = true;
+                    if operation.disruption_policy
+                        != EnvironmentResizeDisruptionPolicy::AllowRestart
+                    {
+                        return Err(TerminalResizeFailure {
+                            code: "restart_consent_required",
+                            message: "Kubernetes requires workspace Pod replacement to finish filesystem expansion; the volume has grown and its filesystem grows when the workspace Pod is next replaced: stop and start the environment to finish it".into(),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+
+    if execution_mode == EnvironmentResizeExecutionMode::Restart && !sessions_enforced {
+        enforce_session_policy(
+            ctx,
+            authority,
+            operation,
+            &backend.namespace,
+            execution_mode,
+        )
+        .await?;
+    }
+
+    if operation.previous_state != "running" {
+        return complete_resize(authority, operation, None, None, execution_mode, false).await;
+    }
+
+    if execution_mode == EnvironmentResizeExecutionMode::InPlace {
+        return complete_resize(
+            authority,
+            operation,
+            None,
+            None,
+            EnvironmentResizeExecutionMode::InPlace,
+            false,
+        )
+        .await;
+    }
+
+    set_operation_state(authority, &operation.id, "restarting").await?;
+    let mut env = load_environment(&ctx.pool, environment_id).await?;
+    env.cpu_millicores = operation.desired_resources.cpu_millicores;
+    env.memory_mb = operation.desired_resources.memory_mb;
+    env.disk_gb = operation.desired_resources.disk_gb;
+    let recreated = super::lifecycle::direct::recreate_direct_pod_and_bind(
+        ctx,
+        &env,
+        backend,
+        authority,
+        RESIZE_MUTATION_STATES,
+        None,
+        false,
+        None,
+    )
+    .await?;
+    if storage_needs_post_restart_wait {
+        authority
+            .run_while_authoritative_for_states(
+                RESIZE_MUTATION_STATES,
+                runtime.wait_volume_capacity(
+                    &placement,
+                    &workspace_pvc_anchor(backend),
+                    desired_pvc_gb,
+                    STORAGE_RESIZE_TIMEOUT,
+                ),
+            )
+            .await?;
+        checkpoint_storage_applied(authority, operation).await?;
+    }
+    complete_resize(
+        authority,
+        operation,
+        Some(&recreated.slot_name),
+        Some(&recreated.pod_ip),
+        EnvironmentResizeExecutionMode::Restart,
+        true,
+    )
+    .await
+}
+
+/// Classify the execution mode for a direct Pod + PVC environment. Direct Pods
+/// are immutable on UPDATE (no `/resize` subresource), so any CPU or memory
+/// change while running requires recreating the direct Pod on its retained PVC.
+fn classify_direct_execution_mode(
+    previous_state: &str,
+    previous: EnvironmentResources,
+    desired: EnvironmentResources,
+    pod: Option<&crate::runtime::ResizeState>,
+) -> anyhow::Result<(EnvironmentResizeExecutionMode, String)> {
+    let compute_changed = desired.cpu_millicores != previous.cpu_millicores
+        || desired.memory_mb != previous.memory_mb;
+    let (mut execution_mode, mut reason) =
+        classify_execution_mode(previous_state, previous, desired, pod)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if previous_state == "running"
+        && compute_changed
+        && execution_mode == EnvironmentResizeExecutionMode::InPlace
+    {
+        execution_mode = EnvironmentResizeExecutionMode::Restart;
+        reason = "direct workspace Pods require replacement for CPU or memory changes".into();
+    }
+    Ok((execution_mode, reason))
+}
+
 /// Run the environment's active resize. A terminal failure, or any failure
 /// on the final attempt, ends the operation through
 /// [`mark_environment_resize_failed`]; any other failure returns for a retry,
@@ -711,33 +926,40 @@ pub async fn mark_environment_resize_failed(
         let runtime = require_runtime(ctx).ok()?;
         Some((runtime, Placement::new(&backend.namespace)))
     });
-    let live = match (live_compute_pod_uid(&operation), &target) {
-        (None, _) => None,
-        (Some(_), None) => Some(FailedLiveResize::Unknown(
-            "the sandbox runtime is unavailable".into(),
-        )),
-        (Some(pod_uid), Some((runtime, placement))) => Some(
-            authority
-                .run_while_authoritative_for_states(RESIZE_MUTATION_STATES, async {
-                    Ok(runtime
-                        .settle_failed_resize(
-                            placement,
-                            environment_id,
-                            pod_uid,
-                            (
-                                operation.last_applied_resources.cpu_millicores,
-                                operation.last_applied_resources.memory_mb,
-                            ),
-                            (
-                                operation.desired_resources.cpu_millicores,
-                                operation.desired_resources.memory_mb,
-                            ),
-                            LIVE_RESIZE_WITHDRAW_TIMEOUT,
-                        )
-                        .await)
-                })
-                .await?,
-        ),
+    let is_direct = backend
+        .as_ref()
+        .is_some_and(|b| crate::sandbox::direct_pool::is_direct_claim_name(&b.claim_name));
+    let live = if is_direct {
+        None
+    } else {
+        match (live_compute_pod_uid(&operation), &target) {
+            (None, _) => None,
+            (Some(_), None) => Some(FailedLiveResize::Unknown(
+                "the sandbox runtime is unavailable".into(),
+            )),
+            (Some(pod_uid), Some((runtime, placement))) => Some(
+                authority
+                    .run_while_authoritative_for_states(RESIZE_MUTATION_STATES, async {
+                        Ok(runtime
+                            .settle_failed_resize(
+                                placement,
+                                environment_id,
+                                pod_uid,
+                                (
+                                    operation.last_applied_resources.cpu_millicores,
+                                    operation.last_applied_resources.memory_mb,
+                                ),
+                                (
+                                    operation.desired_resources.cpu_millicores,
+                                    operation.desired_resources.memory_mb,
+                                ),
+                                LIVE_RESIZE_WITHDRAW_TIMEOUT,
+                            )
+                            .await)
+                    })
+                    .await?,
+            ),
+        }
     };
     let storage_requested = operation.desired_resources.disk_gb
         > operation.last_applied_resources.disk_gb
@@ -766,7 +988,8 @@ pub async fn mark_environment_resize_failed(
     }
 
     let mut failure_message = format!("{message}{}", failed_live_resize_note(live.as_ref()));
-    if let Some((runtime, placement)) = &target
+    if !is_direct
+        && let Some((runtime, placement)) = &target
         && let Err(error) = authority
             .run_external_mutation(
                 RESIZE_MUTATION_STATES,
@@ -1009,5 +1232,65 @@ mod tests {
         let failure = terminal_failure(&error).unwrap();
         assert_eq!(failure.code, "active_sessions");
         assert_eq!(failure.message, "stop sessions");
+    }
+
+    #[test]
+    fn direct_execution_mode_forces_restart_for_running_compute_and_keeps_stopped_apply_on_start() {
+        let previous = EnvironmentResources {
+            cpu_millicores: 2_000,
+            memory_mb: 4_096,
+            disk_gb: 20,
+        };
+        let bigger_compute = EnvironmentResources {
+            cpu_millicores: 4_000,
+            memory_mb: 8_192,
+            disk_gb: 20,
+        };
+        let bigger_disk = EnvironmentResources {
+            cpu_millicores: 2_000,
+            memory_mb: 4_096,
+            disk_gb: 40,
+        };
+        let live_runc_pod = crate::runtime::ResizeState {
+            identity: Incarnation {
+                name: "cw-dpool-2000m-4096mi-20gi-abcd1234-11223344".into(),
+                uid: "pod-uid-1".into(),
+            },
+            restart_count: 0,
+            live_resize_compatible: true,
+            incompatibility_reason: None,
+            runtime_class_name: "runc".into(),
+        };
+        let standard_pod = crate::runtime::ResizeState {
+            runtime_class_name: "standard".into(),
+            live_resize_compatible: false,
+            incompatibility_reason: Some("VM runtime requires restart".into()),
+            ..live_runc_pod.clone()
+        };
+
+        // Even if a direct Pod reports live_compatible, running compute changes require Restart.
+        let (mode, _) = classify_direct_execution_mode(
+            "running",
+            previous,
+            bigger_compute,
+            Some(&live_runc_pod),
+        )
+        .unwrap();
+        assert_eq!(mode, EnvironmentResizeExecutionMode::Restart);
+
+        // Disk-only on standard VM requires Restart; on runc allows InPlace.
+        let (mode, _) =
+            classify_direct_execution_mode("running", previous, bigger_disk, Some(&standard_pod))
+                .unwrap();
+        assert_eq!(mode, EnvironmentResizeExecutionMode::Restart);
+        let (mode, _) =
+            classify_direct_execution_mode("running", previous, bigger_disk, Some(&live_runc_pod))
+                .unwrap();
+        assert_eq!(mode, EnvironmentResizeExecutionMode::InPlace);
+
+        // Stopped direct environment always classifies as ApplyOnStart.
+        let (mode, _) =
+            classify_direct_execution_mode("stopped", previous, bigger_compute, None).unwrap();
+        assert_eq!(mode, EnvironmentResizeExecutionMode::ApplyOnStart);
     }
 }

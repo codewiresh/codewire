@@ -46,7 +46,7 @@ use crate::snapshot_records::{
     self, LiveRestoreTarget, SnapshotRecord, plan_checkpoint_live_restore,
 };
 
-const RESTORE_MUTATION_STATES: &[&str] = &["restoring"];
+pub(super) const RESTORE_MUTATION_STATES: &[&str] = &["restoring"];
 const CHECKPOINT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Durable snapshot of `sandbox_environment_backend` captured at restore
@@ -79,8 +79,8 @@ impl PreviousBackendSnapshot {
 }
 
 #[derive(Debug, Clone, FromRow)]
-struct ActiveRestoreOperation {
-    id: String,
+pub(super) struct ActiveRestoreOperation {
+    pub(super) id: String,
     environment_id: String,
     org_id: String,
     checkpoint_id: String,
@@ -90,8 +90,8 @@ struct ActiveRestoreOperation {
     allow_cold_fallback: bool,
     operation_generation: i64,
     previous_backend: Option<serde_json::Value>,
-    staged_claim_name: Option<String>,
-    staged_pvc_name: Option<String>,
+    pub(super) staged_claim_name: Option<String>,
+    pub(super) staged_pvc_name: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -197,7 +197,7 @@ async fn load_active_restore(
     .await?)
 }
 
-async fn set_restore_state(
+pub(super) async fn set_restore_state(
     authority: &ActivityAuthority,
     operation_id: &str,
     state: &str,
@@ -300,11 +300,12 @@ pub(super) async fn execute_environment_restore_with(
         set_restore_state(authority, &op.id, "staging").await?;
     }
 
-    // Steps 3–4: stage `sandbox-<env_id>-r<gen>` backed by `cw-ckpt-<id>`, wait
-    // for bind + readiness, and reconcile runtime identity.
+    // Steps 3–4: stage a fresh direct Pod+PVC or `sandbox-<env_id>-r<gen>`
+    // backed by `cw-ckpt-<id>`, wait for bind + readiness, and reconcile identity.
     let staged = stage_and_wait_restored_claim(
         pool,
         sandbox_cfg,
+        kube,
         runtime,
         cluster_ctx,
         &placement,
@@ -327,12 +328,13 @@ pub(super) async fn execute_environment_restore_with(
     )
     .await?;
 
-    if let Err(error) = authority
-        .run_external_mutation(
-            RESTORE_MUTATION_STATES,
-            runtime.set_claim_vm_restore_generation(&placement, &staged.claim_name, None),
-        )
-        .await
+    if !staged.is_direct
+        && let Err(error) = authority
+            .run_external_mutation(
+                RESTORE_MUTATION_STATES,
+                runtime.set_claim_vm_restore_generation(&placement, &staged.claim_name, None),
+            )
+            .await
     {
         tracing::warn!(
             environment_id,
@@ -342,11 +344,14 @@ pub(super) async fn execute_environment_restore_with(
         );
     }
 
-    let pod_ip = runtime
-        .claim_member_address(&placement, &staged.claim_name)
-        .await
-        .ok()
-        .filter(|ip| !ip.trim().is_empty());
+    let pod_ip = match staged.pod_ip {
+        Some(ip) if !ip.trim().is_empty() => Some(ip),
+        _ => runtime
+            .claim_member_address(&placement, &staged.claim_name)
+            .await
+            .ok()
+            .filter(|ip| !ip.trim().is_empty()),
+    };
 
     // Step 6 (Commit): transition Sandbox -> running, op -> succeeded, emit audit.
     commit_restore(
@@ -366,16 +371,19 @@ pub(super) async fn execute_environment_restore_with(
     Ok(())
 }
 
-struct StagedRestoreIncarnation {
-    claim_name: String,
-    pod_name: String,
-    pvc_name: Option<String>,
+pub(super) struct StagedRestoreIncarnation {
+    pub(super) claim_name: String,
+    pub(super) pod_name: String,
+    pub(super) pod_ip: Option<String>,
+    pub(super) pvc_name: Option<String>,
+    pub(super) is_direct: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn stage_and_wait_restored_claim(
     pool: &PgPool,
     sandbox_cfg: &super::create::SandboxWorkerCfg,
+    kube: Option<&kube::Client>,
     runtime: &dyn RuntimeDriver,
     cluster_ctx: Option<&WorkerContext>,
     placement: &Placement,
@@ -387,15 +395,6 @@ async fn stage_and_wait_restored_claim(
     authority: &ActivityAuthority,
 ) -> anyhow::Result<StagedRestoreIncarnation> {
     let environment_id = env.id.as_str();
-    let staged_claim_name = op
-        .staged_claim_name
-        .clone()
-        .unwrap_or_else(|| restore_claim_name(environment_id, op.operation_generation));
-    // Persist the planned staged claim name BEFORE creating any K8s resource
-    // so a crash or error mid-claim still cleans up the staged incarnation.
-    if op.staged_claim_name.as_deref() != Some(staged_claim_name.as_str()) {
-        record_planned_staged_claim(authority, &op.id, &staged_claim_name).await?;
-    }
     let mut intent = environment_rendering_intent(
         image_ref,
         template_base,
@@ -406,6 +405,25 @@ async fn stage_and_wait_restored_claim(
     intent.identity.source_capture_kind = Some(CaptureKind::Checkpoint);
     intent.identity.vm_restore_generation = planned_live_gen;
     runtime.check_rendering(&intent)?;
+
+    if let (Some(kube), Some(ctx)) = (kube, cluster_ctx)
+        && super::create::direct_cold::can_direct_cold_create(sandbox_cfg, env, &intent)
+    {
+        return super::restore_direct::stage_and_wait_restored_direct_slot(
+            ctx, kube, runtime, placement, env, op, &intent, authority,
+        )
+        .await;
+    }
+
+    let staged_claim_name = op
+        .staged_claim_name
+        .clone()
+        .unwrap_or_else(|| restore_claim_name(environment_id, op.operation_generation));
+    // Persist the planned staged claim name BEFORE creating any K8s resource
+    // so a crash or error mid-claim still cleans up the staged incarnation.
+    if op.staged_claim_name.as_deref() != Some(staged_claim_name.as_str()) {
+        record_planned_staged_claim(authority, &op.id, &staged_claim_name).await?;
+    }
 
     let mut claim_opts = environment_claim_opts(
         image_ref,
@@ -494,7 +512,9 @@ async fn stage_and_wait_restored_claim(
     Ok(StagedRestoreIncarnation {
         claim_name: staged_claim.name,
         pod_name,
+        pod_ip: None,
         pvc_name,
+        is_direct: false,
     })
 }
 

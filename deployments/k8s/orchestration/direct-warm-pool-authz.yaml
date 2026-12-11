@@ -878,7 +878,7 @@ spec:
         (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' &&
         has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
         has(object.spec.dataSource.name) &&
-        object.spec.dataSource.name.matches('^cw-((snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ocicache-[0-9a-f]{16})$'))))))) &&
+        object.spec.dataSource.name.matches('^cw-((snap|ckpt|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ocicache-[0-9a-f]{16})$'))))))) &&
         (!has(object.spec.dataSourceRef) || (has(object.spec.dataSource) &&
         has(object.spec.dataSourceRef.apiGroup) && object.spec.dataSourceRef.apiGroup == object.spec.dataSource.apiGroup &&
         has(object.spec.dataSourceRef.kind) && object.spec.dataSourceRef.kind == object.spec.dataSource.kind &&

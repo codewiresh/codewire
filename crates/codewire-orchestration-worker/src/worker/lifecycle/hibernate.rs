@@ -382,6 +382,41 @@ pub(super) async fn finalize_start_restore(
     pod_name: &str,
     plan: &StartRestorePlan,
 ) {
+    finalize_start_restore_inner(
+        runtime, authority, states, placement, env_id, pod_name, plan, true,
+    )
+    .await;
+}
+
+/// Clears the hibernated mark after a direct warm-Pod start. Direct Pods have
+/// no `Sandbox` CR to strip `CODEWIRE_VM_RESTORE_GENERATION` from because each
+/// start renders a fresh Pod from the current `StartRestorePlan`.
+pub(super) async fn finalize_start_restore_direct(
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    states: &[&str],
+    placement: &Placement,
+    env_id: &str,
+    pod_name: &str,
+    plan: &StartRestorePlan,
+) {
+    finalize_start_restore_inner(
+        runtime, authority, states, placement, env_id, pod_name, plan, false,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_start_restore_inner(
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    states: &[&str],
+    placement: &Placement,
+    env_id: &str,
+    pod_name: &str,
+    plan: &StartRestorePlan,
+    clear_sandbox_cr: bool,
+) {
     let fallback_reason: Option<String> = match plan {
         StartRestorePlan::ColdStart => None,
         StartRestorePlan::ExpiredFallback { reason } => Some((*reason).to_owned()),
@@ -409,7 +444,8 @@ pub(super) async fn finalize_start_restore(
 
     // Strip any restore generation from the Sandbox CR so future stops/starts
     // never reuse a consumed generation.
-    if matches!(plan, StartRestorePlan::Restore { .. })
+    if clear_sandbox_cr
+        && matches!(plan, StartRestorePlan::Restore { .. })
         && let Err(error) = runtime
             .set_vm_restore_generation(placement, env_id, None)
             .await

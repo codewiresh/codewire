@@ -54,7 +54,7 @@ use crate::sandbox::{
 };
 use crate::start_metrics::{self, CreateMilestone, StartPath, StartProfile, StartStage};
 
-mod direct_cold;
+pub(super) mod direct_cold;
 pub mod direct_warm;
 pub(super) mod front_door_hosts;
 pub mod inline_warm;

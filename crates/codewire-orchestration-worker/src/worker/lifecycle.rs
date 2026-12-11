@@ -807,6 +807,7 @@ pub async fn handle_environment_start(
             payload,
             setup_identity,
             activity_ctx,
+            &restore_plan,
         ))
         .await;
     }

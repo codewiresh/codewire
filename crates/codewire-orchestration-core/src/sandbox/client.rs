@@ -4222,11 +4222,11 @@ impl SandboxClient {
         recorded_pvc_name: Option<&str>,
         timeout: Duration,
     ) -> anyhow::Result<()> {
+        let is_direct = crate::sandbox::direct_pool::is_direct_claim_name(claim_name)
+            || claim_name.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX);
         let mut sandbox_names = BTreeSet::new();
         let mut pvc_names = BTreeSet::new();
-        if !claim_name.trim().is_empty()
-            && !crate::sandbox::direct_pool::is_direct_claim_name(claim_name)
-        {
+        if !claim_name.trim().is_empty() && !is_direct {
             if let Ok(claim) = self.claims.get(claim_name).await
                 && let Some(bound_sb) = claim_bound_sandbox_name(&claim)
             {
@@ -4249,7 +4249,7 @@ impl SandboxClient {
             {
                 pvc_names.insert(pvc);
             }
-            if !crate::sandbox::direct_pool::is_direct_claim_name(claim_name) {
+            if !is_direct {
                 delete_dynamic(&self.sandboxes(), name).await?;
             }
             match self.pods().delete(name, &DeleteParams::default()).await {
@@ -4277,7 +4277,7 @@ impl SandboxClient {
         loop {
             let mut remaining = Vec::new();
             if !claim_name.trim().is_empty()
-                && !crate::sandbox::direct_pool::is_direct_claim_name(claim_name)
+                && !is_direct
                 && self.claims.get_opt(claim_name).await?.is_some()
             {
                 remaining.push(format!("SandboxClaim/{claim_name}"));

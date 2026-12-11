@@ -41,7 +41,7 @@ use super::super::{JobPayload, WorkerContext};
 use super::{
     DELETED_TIMEOUT, RUNNING_MUTATION_STATES, RUNNING_RUNTIME_RECOVERY_POLL,
     RUNNING_RUNTIME_RECOVERY_TIMEOUT, START_MUTATION_STATES, STOP_MUTATION_STATES,
-    await_reconcile_or_cancel, is_lifecycle_control_loss, observe_resume_stage,
+    await_reconcile_or_cancel, hibernate, is_lifecycle_control_loss, observe_resume_stage,
     record_environment_error, stage_meta, start_runtime_is_ready,
 };
 use crate::lifecycle::{PgLifecycleStore, Service};
@@ -97,22 +97,64 @@ pub(super) async fn stop_direct_environment(
         runtime.invalidate_pod_attestation(pod_uid);
     }
 
-    if !backend.pod_name.trim().is_empty()
-        && let Err(error) = delete_direct_pod_and_wait_absent(
-            kube,
-            &backend.namespace,
-            &backend.pod_name,
-            backend.pod_uid.as_deref(),
-            env_id,
-            authority,
-            STOP_MUTATION_STATES,
-            DELETED_TIMEOUT,
-        )
+    let stored_hibernate = hibernate::load_hibernate_state(&ctx.pool, env_id)
         .await
-    {
-        record_environment_error(svc, authority, env_id, &format!("{error:#}")).await?;
-        return Err(error);
-    }
+        .ok();
+    let armed_hibernate = hibernate::arm_pre_stop_hibernate(
+        ctx,
+        runtime,
+        &env.runtime_profile,
+        &backend.namespace,
+        env_id,
+        &backend.pod_name,
+        stored_hibernate
+            .as_ref()
+            .and_then(|s| s.stop_reason.as_deref()),
+    )
+    .await;
+
+    let hibernated_outcome = if !backend.pod_name.trim().is_empty() {
+        let stop_timeout = hibernate::scale_down_timeout(armed_hibernate.as_ref(), DELETED_TIMEOUT);
+        let scaled_down_token = tokio_util::sync::CancellationToken::new();
+        let (delete_result, outcome) = tokio::join!(
+            async {
+                let result = delete_direct_pod_and_wait_absent(
+                    kube,
+                    &backend.namespace,
+                    &backend.pod_name,
+                    backend.pod_uid.as_deref(),
+                    env_id,
+                    authority,
+                    STOP_MUTATION_STATES,
+                    stop_timeout,
+                )
+                .await;
+                scaled_down_token.cancel();
+                result
+            },
+            async {
+                if let Some(armed) = armed_hibernate.as_ref() {
+                    hibernate::observe_hibernate_during_scale_down(
+                        runtime,
+                        &placement,
+                        env_id,
+                        armed,
+                        scaled_down_token.clone(),
+                    )
+                    .await
+                } else {
+                    None
+                }
+            }
+        );
+        if let Err(error) = delete_result {
+            record_environment_error(svc, authority, env_id, &format!("{error:#}")).await?;
+            return Err(error);
+        }
+        outcome
+    } else {
+        None
+    };
 
     release_workspace_binding(runtime, authority, STOP_MUTATION_STATES).await?;
 
@@ -129,6 +171,10 @@ pub(super) async fn stop_direct_environment(
             "environment.stop (direct): failed to delete access stack, continuing"
         );
     }
+
+    // Record hibernate metadata (or discard any parked hibernate CA on fallback)
+    // before transitioning to `stopped` so SSE observers never flash plain `stopped` (#7009, #7010).
+    hibernate::finalize_stop_hibernate(&ctx.pool, authority, env_id, hibernated_outcome).await;
 
     if let Err(error) = svc.complete_stop(env_id).await {
         if error
@@ -517,6 +563,7 @@ pub(crate) async fn render_and_prepare_direct_slot(
     env: &EnvironmentRow,
     slot: &DirectSlotAnchor<'_>,
     authority: &ActivityAuthority,
+    vm_restore_generation: Option<u64>,
 ) -> anyhow::Result<PreparedDirectSlot> {
     let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), slot.ns);
     let pvc = pvcs_api.get_opt(slot.pvc_name).await?.ok_or_else(|| {
@@ -552,8 +599,9 @@ pub(crate) async fn render_and_prepare_direct_slot(
         );
     };
 
-    let intent =
+    let mut intent =
         load_environment_rendering_intent(ctx, env, authority.operation_generation()).await?;
+    intent.identity.vm_restore_generation = vm_restore_generation;
     runtime.check_rendering(&intent)?;
     if let Err(reason) = runtime.check_runtime_profile(&intent) {
         anyhow::bail!(reason);
@@ -718,6 +766,7 @@ pub(crate) async fn recreate_direct_pod_and_bind(
     states: &[&str],
     activity_ctx: Option<&ActivityContext>,
     observe_resume: bool,
+    vm_restore_generation: Option<u64>,
 ) -> anyhow::Result<RecreatedDirectPod> {
     let env_id = env.id.as_str();
     let ns = backend.namespace.as_str();
@@ -775,8 +824,16 @@ pub(crate) async fn recreate_direct_pod_and_bind(
         pvc_name,
         pvc_uid,
     };
-    let prepared =
-        render_and_prepare_direct_slot(ctx, kube, runtime, env, &slot, authority).await?;
+    let prepared = render_and_prepare_direct_slot(
+        ctx,
+        kube,
+        runtime,
+        env,
+        &slot,
+        authority,
+        vm_restore_generation,
+    )
+    .await?;
 
     // Ensure access stack exists before creating/binding the Pod (#6836).
     await_or_cancel(
@@ -929,10 +986,14 @@ pub(super) async fn start_direct_environment(
     payload: &JobPayload,
     setup_identity: SetupActivityIdentity,
     activity_ctx: ActivityContext,
+    restore_plan: &hibernate::StartRestorePlan,
 ) -> anyhow::Result<()> {
     let env_id = env.id.as_str();
     let ns = backend.namespace.as_str();
+    let placement = Placement::new(ns);
     let profile = start_profile(&ctx.sandbox_cfg, env);
+    let vm_restore_generation =
+        hibernate::prepare_start_restore_generation(&ctx.pool, env_id, restore_plan).await;
 
     let recreated = match recreate_direct_pod_and_bind(
         ctx,
@@ -942,6 +1003,7 @@ pub(super) async fn start_direct_environment(
         START_MUTATION_STATES,
         Some(&activity_ctx),
         true,
+        vm_restore_generation,
     )
     .await
     {
@@ -967,6 +1029,20 @@ pub(super) async fn start_direct_environment(
             error = %error,
             "environment.start (direct): mark started failed"
         );
+    }
+    if env.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        && let Ok(runtime) = ctx.require_runtime()
+    {
+        hibernate::finalize_start_restore_direct(
+            runtime,
+            authority,
+            &["running"],
+            &placement,
+            env_id,
+            &recreated.slot_name,
+            restore_plan,
+        )
+        .await;
     }
     if let Some(ttl) = env.ttl_seconds
         && let Err(error) = svc.schedule_shutdown_after_ttl(env_id, ttl).await
