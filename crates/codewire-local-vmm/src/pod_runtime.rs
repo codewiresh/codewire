@@ -331,6 +331,7 @@ pub async fn run_confidential_with_tailnet(
         .start_network_worker(&executable, BOOT_TIMEOUT)
         .await
     {
+        running.log_boot_diagnostics("start-network-worker");
         let _ = running.stop(STOP_TIMEOUT).await;
         return Err(error.into());
     }
@@ -344,6 +345,7 @@ pub async fn run_confidential_with_tailnet(
             )
             .await
         {
+            running.log_boot_diagnostics("send-hosted-settings");
             let _ = running.stop(STOP_TIMEOUT).await;
             return Err(error.into());
         }
@@ -354,6 +356,7 @@ pub async fn run_confidential_with_tailnet(
             )
             .await
         {
+            running.log_boot_diagnostics("send-hosted-tokens");
             let _ = running.stop(STOP_TIMEOUT).await;
             return Err(error.into());
         }
@@ -363,6 +366,7 @@ pub async fn run_confidential_with_tailnet(
         match hosted::open_direct_published_ports(&running.paths().vsock_socket).await {
             Ok(tasks) => tasks,
             Err(error) => {
+                running.log_boot_diagnostics("open-published-ports");
                 let _ = running.stop(STOP_TIMEOUT).await;
                 return Err(error);
             }
@@ -377,6 +381,7 @@ pub async fn run_confidential_with_tailnet(
     {
         Ok(stage) => stage,
         Err(error) => {
+            running.log_boot_diagnostics("terminal-stage");
             for task in published_tasks {
                 task.abort();
             }
@@ -385,6 +390,7 @@ pub async fn run_confidential_with_tailnet(
         }
     };
     if stage.is_failure() {
+        running.log_boot_diagnostics("guest-failed");
         for task in published_tasks {
             task.abort();
         }
@@ -392,12 +398,14 @@ pub async fn run_confidential_with_tailnet(
         return Err(PodRuntimeError::GuestFailed(format!("{stage:?}")));
     }
     if let Err(error) = mark_ready(&paths.run_directory) {
+        running.log_boot_diagnostics("mark-ready");
         for task in published_tasks {
             task.abort();
         }
         let _ = running.stop(STOP_TIMEOUT).await;
         return Err(error.into());
     }
+    running.clear_boot_diagnostics();
     eprintln!(
         "confidential runtime: SEV-SNP guest is ready after {} ms (workspace_mode={workspace_mode})",
         started.elapsed().as_millis(),

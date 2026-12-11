@@ -6,14 +6,18 @@
 //! clean shutdown. Suspend, hibernate, and VM snapshot/checkpoint APIs are
 //! intentionally absent at the type level.
 
+use std::collections::VecDeque;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codewire_egress_policy::CompiledPolicy;
 use codewire_egress_policy::intercept::InterceptSet;
 use codewire_vmm_guest_probe::hosted_control::{HostedMessage, HostedWorkspaceInit};
 use codewire_vmm_guest_probe::{GuestBootStage, NetworkKey, Seed};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -22,7 +26,7 @@ use super::{
     NetworkProgressAttemptError, NetworkProgressGoal, NetworkStackLaunch, NetworkWorkerMode,
     NetworkWorkerProcess, RunnerError, SIGNAL_STOP_TIMEOUT, Signal, StartupOwnership, boot_seed,
     hosted, kill_and_reap, network_stack_attach_timeout, preflight, signal_or_observe_exit,
-    spawn_cloud_hypervisor, spawn_network_stack_processes, stop_egress_broker_process,
+    spawn_cloud_hypervisor_piped, spawn_network_stack_processes, stop_egress_broker_process,
     stop_network_worker_process, vmm_start_exit, wait_for_endpoints,
     wait_for_network_progress_attempt,
 };
@@ -53,6 +57,213 @@ pub struct ConfidentialSnpLaunchRequest {
     pub udp_peers: Vec<SocketAddrV4>,
 }
 
+/// Maximum bytes retained in RAM per confidential boot diagnostic stream
+/// (`stdout` serial + `stderr` VMM output). Hostile guest serial bytes never
+/// touch the host filesystem and cannot grow host memory beyond this bound.
+const MAX_DIAGNOSTIC_CAPTURE_BYTES: usize = 8 * 1024;
+/// Maximum sanitized bytes emitted to `pod-runtime` stderr on boot failure per
+/// stream.
+const MAX_DIAGNOSTIC_EMIT_BYTES: usize = 4 * 1024;
+/// Maximum sanitized characters per emitted diagnostic line.
+const MAX_DIAGNOSTIC_LINE_CHARS: usize = 256;
+/// Brief flush window after VMM termination so final stderr/serial bytes drain
+/// from the OS pipe before failure diagnostics are logged.
+const DIAGNOSTIC_FLUSH_WAIT: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct BoundedDiagnosticRing {
+    retaining: AtomicBool,
+    bytes: Mutex<VecDeque<u8>>,
+    cap: usize,
+}
+
+impl BoundedDiagnosticRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            retaining: AtomicBool::new(true),
+            bytes: Mutex::new(VecDeque::with_capacity(cap.min(1024))),
+            cap,
+        }
+    }
+
+    fn push_slice(&self, chunk: &[u8]) {
+        if !self.retaining.load(Ordering::Acquire) || self.cap == 0 || chunk.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.bytes.lock() else {
+            return;
+        };
+        if !self.retaining.load(Ordering::Acquire) {
+            return;
+        }
+        let slice = if chunk.len() >= self.cap {
+            guard.clear();
+            &chunk[chunk.len() - self.cap..]
+        } else {
+            let overflow = guard
+                .len()
+                .saturating_add(chunk.len())
+                .saturating_sub(self.cap);
+            for _ in 0..overflow {
+                guard.pop_front();
+            }
+            chunk
+        };
+        guard.extend(slice.iter().copied());
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let Ok(guard) = self.bytes.lock() else {
+            return Vec::new();
+        };
+        guard.iter().copied().collect()
+    }
+
+    fn stop_and_clear(&self) {
+        self.retaining.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.bytes.lock() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+}
+
+/// Continuously drains Cloud Hypervisor `stdout` (serial) and `stderr` pipes
+/// into fixed-size in-memory ring buffers during pre-ready confidential boot.
+struct ConfidentialBootDiagnostics {
+    serial: Arc<BoundedDiagnosticRing>,
+    stderr: Arc<BoundedDiagnosticRing>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ConfidentialBootDiagnostics {
+    fn attach(child: &mut tokio::process::Child) -> Self {
+        let serial = Arc::new(BoundedDiagnosticRing::new(MAX_DIAGNOSTIC_CAPTURE_BYTES));
+        let stderr = Arc::new(BoundedDiagnosticRing::new(MAX_DIAGNOSTIC_CAPTURE_BYTES));
+        let mut tasks = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            tasks.push(spawn_pipe_drainer(stdout, Arc::clone(&serial)));
+        }
+        if let Some(err) = child.stderr.take() {
+            tasks.push(spawn_pipe_drainer(err, Arc::clone(&stderr)));
+        }
+        Self {
+            serial,
+            stderr,
+            tasks,
+        }
+    }
+
+    fn clear(&self) {
+        self.serial.stop_and_clear();
+        self.stderr.stop_and_clear();
+    }
+
+    fn log_on_failure(&self, stage: &str) {
+        let stderr_bytes = self.stderr.snapshot();
+        let serial_bytes = self.serial.snapshot();
+        for line in sanitize_diagnostic_lines(
+            &stderr_bytes,
+            MAX_DIAGNOSTIC_EMIT_BYTES,
+            MAX_DIAGNOSTIC_LINE_CHARS,
+        ) {
+            eprintln!("confidential-vmm-stderr[{stage}]: {line}");
+        }
+        for line in sanitize_diagnostic_lines(
+            &serial_bytes,
+            MAX_DIAGNOSTIC_EMIT_BYTES,
+            MAX_DIAGNOSTIC_LINE_CHARS,
+        ) {
+            eprintln!("confidential-boot-serial[{stage}]: {line}");
+        }
+    }
+}
+
+impl Drop for ConfidentialBootDiagnostics {
+    fn drop(&mut self) {
+        self.clear();
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn spawn_pipe_drainer<R>(
+    mut reader: R,
+    ring: Arc<BoundedDiagnosticRing>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = [0_u8; 1024];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => ring.push_slice(&buf[..count]),
+            }
+        }
+    })
+}
+
+fn sanitize_diagnostic_lines(
+    raw: &[u8],
+    max_total_bytes: usize,
+    max_line_chars: usize,
+) -> Vec<String> {
+    let tail = if raw.len() > max_total_bytes {
+        &raw[raw.len() - max_total_bytes..]
+    } else {
+        raw
+    };
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut truncated = false;
+    for &byte in tail {
+        match byte {
+            b'\r' => {}
+            b'\n' => {
+                if truncated {
+                    current.push_str("...[truncated]");
+                }
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                }
+                truncated = false;
+            }
+            b'\t' => {
+                if current.len() < max_line_chars {
+                    current.push(' ');
+                } else {
+                    truncated = true;
+                }
+            }
+            0x20..=0x7e => {
+                if current.len() < max_line_chars {
+                    current.push(byte as char);
+                } else {
+                    truncated = true;
+                }
+            }
+            other => {
+                let escaped = format!("\\x{other:02x}");
+                if current.len() + escaped.len() <= max_line_chars {
+                    current.push_str(&escaped);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    if truncated {
+        current.push_str("...[truncated]");
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 /// Live handle to a confidential AMD SEV-SNP Cloud Hypervisor VM.
 ///
 /// Unlike [`super::RunningVm`], this handle exposes no pause, suspend,
@@ -70,6 +281,7 @@ pub struct ConfidentialRunningVm {
     network_policy: CompiledPolicy,
     udp_peers: Vec<SocketAddrV4>,
     network_worker: Option<NetworkWorkerProcess>,
+    diagnostics: ConfidentialBootDiagnostics,
     _lock: VmLock,
 }
 
@@ -150,13 +362,16 @@ impl CloudHypervisorRunner {
         };
         let command = vm_config.command()?;
 
-        let vmm = spawn_cloud_hypervisor(&command, &paths.vm_dir)?;
+        let mut vmm = spawn_cloud_hypervisor_piped(&command, &paths.vm_dir)?;
+        let diagnostics = ConfidentialBootDiagnostics::attach(&mut vmm);
         let mut startup = StartupOwnership::new(vmm);
         let pid = startup.child_mut().id().ok_or(RunnerError::Spawn)?;
         let process = match LiveProcess::capture_child(pid, command.program()) {
             Ok(process) => process,
             Err(error) => {
                 startup.terminate_unadmitted(pid).await?;
+                tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
+                diagnostics.log_on_failure("capture-child");
                 return Err(error.into());
             }
         };
@@ -167,11 +382,15 @@ impl CloudHypervisorRunner {
                 Ok(pair) => pair,
                 Err(error) => {
                     startup.terminate_admitted().await?;
+                    tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
+                    diagnostics.log_on_failure("wait-endpoints");
                     return Err(error);
                 }
             };
         if let Err(error) = api.ping().await {
             startup.terminate_admitted().await?;
+            tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
+            diagnostics.log_on_failure("api-ping");
             return Err(error.into());
         }
 
@@ -188,6 +407,7 @@ impl CloudHypervisorRunner {
             network_policy: request.network_policy,
             udp_peers: request.udp_peers,
             network_worker: None,
+            diagnostics,
             _lock: lock,
         })
     }
@@ -197,6 +417,19 @@ impl ConfidentialRunningVm {
     #[must_use]
     pub fn paths(&self) -> &VmPaths {
         &self.paths
+    }
+
+    /// Emits the bounded, sanitized pre-ready serial and VMM stderr ring
+    /// buffers to `pod-runtime` stderr when confidential boot fails.
+    pub fn log_boot_diagnostics(&self, stage: &str) {
+        self.diagnostics.log_on_failure(stage);
+    }
+
+    /// Stops retaining boot diagnostics and clears the in-memory ring buffers
+    /// once the confidential guest is ready so no post-boot guest bytes are
+    /// retained.
+    pub fn clear_boot_diagnostics(&self) {
+        self.diagnostics.clear();
     }
 
     /// Waits for the guest's early boot progress (`RootMounted`) and attaches
@@ -405,5 +638,42 @@ impl ConfidentialRunningVm {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_diagnostic_ring_retains_tail_and_clears_when_stopped() {
+        let ring = BoundedDiagnosticRing::new(8);
+        ring.push_slice(b"012345");
+        assert_eq!(ring.snapshot(), b"012345");
+        ring.push_slice(b"6789ab");
+        assert_eq!(ring.snapshot(), b"456789ab");
+        ring.push_slice(b"cdefghijkl");
+        assert_eq!(ring.snapshot(), b"efghijkl");
+
+        ring.stop_and_clear();
+        assert!(ring.snapshot().is_empty());
+        ring.push_slice(b"ignored-after-ready");
+        assert!(ring.snapshot().is_empty());
+    }
+
+    #[test]
+    fn sanitize_diagnostic_lines_escapes_control_bytes_and_enforces_bounds() {
+        let raw = b"ok\x1b[31mred\n\r\tline2\n0123456789abcdef";
+        let lines = sanitize_diagnostic_lines(raw, 64, 12);
+        assert_eq!(
+            lines,
+            vec![
+                "ok\\x1b[31mre...[truncated]".to_owned(),
+                " line2".to_owned(),
+                "0123456789ab...[truncated]".to_owned(),
+            ]
+        );
+        let tail_only = sanitize_diagnostic_lines(b"old-line\nnew-line\n", 9, 64);
+        assert_eq!(tail_only, vec!["new-line".to_owned()]);
     }
 }

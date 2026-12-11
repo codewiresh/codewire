@@ -233,7 +233,10 @@ impl ConfidentialSnpVmConfig {
                 display(&self.vsock_socket)?
             ),
         );
-        push_option(&mut arguments, "--serial", "null");
+        // Write serial output to Cloud Hypervisor's piped stdout (drained into
+        // an in-memory bounded ring buffer by the supervisor, never a host
+        // file) so firmware and kernel boot failures remain diagnosable.
+        push_option(&mut arguments, "--serial", "tty");
         push_option(&mut arguments, "--console", "off");
         push_option(&mut arguments, "--rng", "src=/dev/urandom");
         push_option(&mut arguments, "--seccomp", "true");
@@ -405,7 +408,7 @@ fn validate_flag_value(flag: &'static str, value: &str) -> Result<(), CloudHyper
             }
             Ok(())
         }
-        "--serial" if value != "null" => Err(CloudHypervisorConfigError::InvalidFlagValue { flag }),
+        "--serial" if value != "tty" => Err(CloudHypervisorConfigError::InvalidFlagValue { flag }),
         "--console" if value != "off" => Err(CloudHypervisorConfigError::InvalidFlagValue { flag }),
         "--rng" if value != "src=/dev/urandom" => {
             Err(CloudHypervisorConfigError::InvalidFlagValue { flag })
@@ -470,6 +473,8 @@ mod tests {
             vec!["size=4096M,shared=off,mergeable=off"]
         );
         assert_eq!(values(args, "--cpus"), vec!["boot=4,max=4"]);
+        assert_eq!(values(args, "--serial"), vec!["tty"]);
+        assert_eq!(values(args, "--console"), vec!["off"]);
         let cmdline = values(args, "--cmdline")[0];
         assert!(cmdline.contains("codewire.hosted_broker=1"));
         assert!(cmdline.contains("codewire.confidential=1"));
@@ -576,6 +581,20 @@ mod tests {
         assert!(matches!(
             shared_mem.validate_allowlist(),
             Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--memory" })
+        ));
+
+        // Tampering `--serial` to a host file sink must fail allowlist validation.
+        let mut serial_file = valid.clone();
+        let serial_idx = serial_file
+            .arguments
+            .iter()
+            .position(|arg| arg == "--serial")
+            .unwrap()
+            + 1;
+        serial_file.arguments[serial_idx] = OsString::from("file=/tmp/serial.log");
+        assert!(matches!(
+            serial_file.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--serial" })
         ));
 
         // Tampering `--igvm` to `path=...` must fail allowlist validation.

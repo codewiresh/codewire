@@ -4024,6 +4024,16 @@ fn spawn_cloud_hypervisor(
 }
 
 #[cfg(target_os = "linux")]
+fn spawn_cloud_hypervisor_piped(
+    command: &CommandSpec,
+    working_directory: &Path,
+) -> Result<tokio::process::Child, RunnerError> {
+    let mut process = cloud_hypervisor_process(command, working_directory)?;
+    process.stdout(Stdio::piped()).stderr(Stdio::piped());
+    process.spawn().map_err(|_| RunnerError::Spawn)
+}
+
+#[cfg(target_os = "linux")]
 async fn start_direct_share(
     executable: &Path,
     share: &PreparedDirectShare,
