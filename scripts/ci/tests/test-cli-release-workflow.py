@@ -28,7 +28,6 @@ import ci_runner_fixtures as runners  # noqa: E402
 
 # The exact runs-on values: runner labels are repository Actions variables.
 TRUSTED_LIGHT = runners.TRUSTED_LIGHT
-TRUSTED_MEDIUM = runners.TRUSTED_MEDIUM
 UNTRUSTED_LIGHT = runners.UNTRUSTED_LIGHT
 MACOS = runners.MACOS
 HEAVY = runners.HEAVY
@@ -439,7 +438,7 @@ def check(text, ci_text):
     # The local VM runtime every release cw embeds (#2539, #2733): built from the release
     # source's own scripts, slow parts included on a cache miss, by jobs with
     # no capability; only the publishing job records the parts it built.
-    need("    needs: [release-selection]\n    runs-on: " + TRUSTED_MEDIUM + "\n" in runtime,
+    need("    needs: [release-selection]\n    runs-on: " + TRUSTED_LIGHT + "\n" in runtime,
          "the runtime's Linux side does not follow release selection on a protected runner")
     # Both kernels, guest roots and cw runtimes fit; a wedged build cannot hold
     # a release near the protected pool's 330-minute limit (#2733).
@@ -1192,8 +1191,8 @@ MUTATIONS = {
     "signing without build": lambda t: t.replace("    needs: [release-selection, pack-runtime, build-release]",
                                                  "    needs: [release-selection, pack-runtime]", 1),
     "OIDC in runtime build": lambda t: t.replace(
-        "    needs: [release-selection]\n    runs-on: " + TRUSTED_MEDIUM + "\n",
-        "    needs: [release-selection]\n    runs-on: " + TRUSTED_MEDIUM + "\n    enable-openid-connect: true\n", 1),
+        "    needs: [release-selection]\n    runs-on: " + TRUSTED_LIGHT + "\n",
+        "    needs: [release-selection]\n    runs-on: " + TRUSTED_LIGHT + "\n    enable-openid-connect: true\n", 1),
     "release skips uncached parts": lambda t: t.replace(
         'TMPDIR="$work/tmp" LOCAL_RUNTIME_JOB_CONTAINER',
         'TMPDIR="$work/tmp" LOCAL_RUNTIME_NO_BUILD=1 LOCAL_RUNTIME_JOB_CONTAINER', 1),
@@ -1527,7 +1526,7 @@ def check_dry_run(text, release):
     need("    needs: [protected-main, superseded]\n    if: needs.superseded.outputs.superseded == 'false'\n"
          "    runs-on: " + MACOS + "\n" in helper_build,
          "the helper build does not wait for the main-only guard on the protected Mac runner")
-    need("    needs: [protected-main, superseded]\n" in runtime and "    runs-on: " + TRUSTED_MEDIUM + "\n" in runtime,
+    need("    needs: [protected-main, superseded]\n" in runtime and "    runs-on: " + TRUSTED_LIGHT + "\n" in runtime,
          "the runtime's Linux side does not wait for the main-only guard on a protected runner")
     # Forgejo keeps every queued run. Only the newest queued commit needs the
     # protected builders and the Mac; the checked-in rule says when an older
@@ -1977,8 +1976,8 @@ DRY_RUN_MUTATIONS = {
     "every crate starts a dry run": lambda t: re.sub(
         r"(      - 'crates/[^']+'\n)+", "      - 'crates/**'\n", t, count=1),
     "runtime builds a superseded commit": lambda t: t.replace(
-        "    if: needs.superseded.outputs.superseded == 'false'\n    runs-on: " + TRUSTED_MEDIUM + "\n",
-        "    runs-on: " + TRUSTED_MEDIUM + "\n", 1),
+        "    if: needs.superseded.outputs.superseded == 'false'\n    runs-on: " + TRUSTED_LIGHT + "\n",
+        "    runs-on: " + TRUSTED_LIGHT + "\n", 1),
     "supersession before the guard": lambda t: t.replace(
         "    name: Skip a superseded commit\n    needs: [protected-main]\n",
         "    name: Skip a superseded commit\n", 1),

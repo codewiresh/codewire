@@ -314,7 +314,7 @@ jobs:
     # OIDC, signing, mirror or R2 write capability exists in this job.
     name: Build the local runtime's Linux side
     needs: [release-selection]
-    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM' }}
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     # Both kernels (about 20 min, side by side, when not cached), then each
     # target's guest root and cw runtime beside the other's (about 25 min):
     # bounded well below the pool's limit, so a wedged build cannot hold a

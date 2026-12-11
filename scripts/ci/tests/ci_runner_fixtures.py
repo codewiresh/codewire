@@ -26,7 +26,6 @@ def by_trust_or_docker(trusted: str, docker_untrusted: str, parallel_untrusted: 
 
 UNTRUSTED_LIGHT = one("CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT")
 TRUSTED_LIGHT = one("CODEWIRE_CI_RUNNER_TRUSTED_LIGHT")
-TRUSTED_MEDIUM = one("CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM")
 # The small jobs every run starts and ends on (the gate, selection, the
 # verdict, the Dev delivery start): a main push runs them on the trusted light
 # runner, where they do not wait behind pull requests' gates (infra#1534).
