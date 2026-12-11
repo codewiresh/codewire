@@ -784,7 +784,7 @@
   document.addEventListener("submit", (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !document.getElementById("environment-list")) return;
-    if (!form.closest("#organization-content, .cw-org-content")) return;
+    if (!form.closest("#organization-content, .cw-org-content, dialog[data-inventory-stop-dialog]")) return;
     const match = listLifecyclePath.exec(new URL(form.action, window.location.origin).pathname);
     if (!match) return;
     const action = match[1];
@@ -797,6 +797,11 @@
     if (openDialog instanceof HTMLDialogElement) openDialog.close();
     const openMenu = form.closest("details[open]");
     if (openMenu instanceof HTMLDetailsElement) openMenu.open = false;
+    // Shared and per-row confirmation dialogs sit outside the row's details.cw-menu;
+    // close the originating row's open menu so refreshRow runs immediately (#7436).
+    liveRow(list, envId)?.querySelectorAll("details[open]").forEach((details) => {
+      if (details instanceof HTMLDetailsElement) details.open = false;
+    });
     if (action === "delete") applyOptimisticDeleting(list, envId);
     const body = new URLSearchParams();
     for (const [key, val] of new FormData(form).entries()) {

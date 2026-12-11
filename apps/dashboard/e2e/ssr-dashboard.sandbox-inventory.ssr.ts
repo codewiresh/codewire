@@ -951,3 +951,41 @@ test("sandboxes list hydrates immediately from sessionStorage SWR cache with fre
   });
   expect(await page.evaluate((key) => window.sessionStorage.getItem(key), cachedKey)).toBeNull();
 });
+
+test("submitting shared inventory stop dialog closes the row menu so refreshRow runs immediately (#7436)", async ({ page }) => {
+  const { asked, rows } = await openLiveInventory(page);
+  const stoppingRow = await page.locator(`tr[data-environment-id="${quietMesa}"]`).evaluate((row) =>
+    row.outerHTML
+      .replace('data-environment-state="running"', 'data-environment-state="stopping"')
+      .replace(">Running<", ">Stopping<"));
+  rows.set(quietMesa, { status: 200, body: stoppingRow });
+
+  let stopPosts = 0;
+  await page.route("**/example-org/_actions/sandboxes/stop", async (route) => {
+    stopPosts += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ status: "stopping" }),
+    });
+  });
+
+  const row = page.locator(`tr[data-environment-id="${quietMesa}"]`);
+  const menu = row.locator("details.cw-menu");
+  await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  await expect(menu).toHaveJSProperty("open", true);
+  await row.getByRole("button", { name: "Stop", exact: true }).click();
+
+  const dialog = page.locator("dialog[data-inventory-stop-dialog]");
+  await expect(dialog).toBeVisible();
+  await expect(menu).toHaveJSProperty("open", true);
+
+  await dialog.getByRole("button", { name: "Stop Sandbox", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(menu).toHaveJSProperty("open", false);
+
+  await expect.poll(() => stopPosts).toBe(1);
+  await expect.poll(() => asked).toEqual([quietMesa]);
+  await expect(page.locator(`tr[data-environment-id="${quietMesa}"]`)).toHaveAttribute("data-environment-state", "stopping");
+  await expect(page.locator("[data-inventory-status]")).toHaveText("Stopping quiet-mesa…");
+});

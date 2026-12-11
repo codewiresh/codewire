@@ -6370,6 +6370,112 @@ mod tests {
     }
 
     #[test]
+    fn shared_inventory_stop_dialog_closes_originating_row_menu_on_submit() {
+        let organization = test_organization();
+        let env_id = "00000000-0000-4000-8000-000000000074";
+        let page = EnvironmentsPageView {
+            environments: vec![crate::view::EnvironmentRow {
+                id: env_id.into(),
+                created_by: "user-1".into(),
+                visibility: "private",
+                lifecycle_only: false,
+                name: "stop-menu-test".into(),
+                state: "running",
+                state_tone: "success",
+                state_symbol: "●",
+                stop_reason: "",
+                idle_stop_seconds: 0,
+                suspended: false,
+                suspended_at: String::new(),
+                hibernated: false,
+                hibernate_reason: "",
+                hibernated_at: String::new(),
+                idle_hibernate_seconds: 0,
+                hibernate_fallback_reason: String::new(),
+                preset_name: String::new(),
+                isolation_tier: "standard",
+                last_event: String::new(),
+                created: String::new(),
+                deletion_state: "unscheduled",
+                shutdown_at: None,
+                shutdown_at_label: "Not currently scheduled".into(),
+                ttl_label: "—".into(),
+                cost: String::new(),
+                running_seconds: 0,
+                running_time: String::new(),
+                resources: String::new(),
+                cpu_millicores: 1000,
+                memory_mb: 2048,
+                disk_gb: 10,
+                hourly_rate: String::new(),
+                can_start: false,
+                can_stop: true,
+                can_destroy: true,
+                setup_running: false,
+                setup_failure: String::new(),
+                status_message: String::new(),
+                status_tone: "info",
+                status_code: String::new(),
+                desired_state: "started",
+                confidential_actions_allowed: true,
+                vscode_url: "https://vscode.invalid".into(),
+                ports: Vec::new(),
+                sources: None,
+                network_policy: String::new(),
+                mesh_network: None,
+                tailscale: None,
+                credential_attention: Vec::new(),
+            }],
+            environments_loading: false,
+            create_form: default_create_form("csrf-stop".into(), false),
+            source_editor: None,
+            port_panel: None,
+            trust_summary: None,
+            resize_confirmation: None,
+            resize_operation: None,
+            search: String::new(),
+            state: "all".into(),
+            message: String::new(),
+            error: String::new(),
+            start: None,
+        };
+        let html = OrganizationEnvironmentsContentTemplate {
+            organization: &organization,
+            page: &page,
+        }
+        .render()
+        .expect("organization environments content");
+
+        assert!(html.contains(&format!(
+            "<tr data-environment-id=\"{env_id}\" data-environment-name=\"stop-menu-test\""
+        )));
+        assert!(html.contains("<details class=\"cw-menu cw-row-menu\">"));
+        assert!(html.contains(&format!(
+            "data-inventory-stop data-environment-id=\"{env_id}\""
+        )));
+        let stop_dialog = html
+            .split("<dialog class=\"cw-dialog\" data-dialog data-inventory-stop-dialog")
+            .nth(1)
+            .and_then(|tail| tail.split("</dialog>").next())
+            .expect("shared inventory stop dialog");
+        assert!(stop_dialog.contains(&format!(
+            "action=\"/{}/_actions/sandboxes/stop\"",
+            organization.slug
+        )));
+        assert!(stop_dialog.contains("<input type=\"hidden\" name=\"environment_id\">"));
+
+        let environments_script =
+            include_str!("../../../../packages/codewire-design/environments.js");
+        assert!(environments_script.contains(
+            "form.closest(\"#organization-content, .cw-org-content, dialog[data-inventory-stop-dialog]\")"
+        ));
+        assert!(
+            environments_script
+                .contains("liveRow(list, envId)?.querySelectorAll(\"details[open]\")")
+        );
+    }
+
+    #[test]
     fn save_preset_draft_ignores_stale_source_selection_errors() {
         let submission = EnvironmentSubmission::parse(
             b"image=ghcr.io%2Fcodewiresh%2Fworkspace%40sha256%3Aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&save_preset=true&preset_name=Team",
