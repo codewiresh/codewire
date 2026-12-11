@@ -10,7 +10,104 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 mkdir -p "$ROOT/.tmp"
 TMP="$(mktemp -d "$ROOT/.tmp/pre-push-worktree.XXXXXX")"
-trap 'chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+bg_pids=()
+gpg_root=""
+environment_ok_tmp=""
+noexec_dir=""
+cleaned_up=0
+
+track_pid() {
+  bg_pids+=("$1")
+}
+
+untrack_pid() {
+  local target="$1" pid
+  local -a remaining=()
+  for pid in ${bg_pids[@]+"${bg_pids[@]}"}; do
+    [ "$pid" = "$target" ] || remaining+=("$pid")
+  done
+  if [ "${#remaining[@]}" -gt 0 ]; then
+    bg_pids=("${remaining[@]}")
+  else
+    bg_pids=()
+  fi
+}
+
+stop_pids() {
+  local pid child
+  local -a pids=("$@") children=()
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  if command -v pgrep >/dev/null 2>&1; then
+    for pid in "${pids[@]}"; do
+      while IFS= read -r child; do
+        [ -z "$child" ] || children+=("$child")
+      done < <(pgrep -P "$pid" 2>/dev/null || true)
+    done
+  fi
+  for pid in "${pids[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+    kill -CONT "$pid" 2>/dev/null || true
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.05
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+    untrack_pid "$pid"
+  done
+  for child in ${children[@]+"${children[@]}"}; do
+    if kill -0 "$child" 2>/dev/null; then
+      kill -TERM "$child" 2>/dev/null || true
+      kill -CONT "$child" 2>/dev/null || true
+      for _ in $(seq 1 50); do
+        kill -0 "$child" 2>/dev/null || break
+        sleep 0.05
+      done
+      kill -0 "$child" 2>/dev/null && kill -KILL "$child" 2>/dev/null || true
+    fi
+  done
+}
+
+remove_signing_keys() { # stop both keys' agents, then delete their homes
+  local home
+  [ -n "$gpg_root" ] || return 0
+  for home in release other; do
+    [ ! -d "$gpg_root/$home" ] || GNUPGHOME="$gpg_root/$home" gpgconf --kill all 2>/dev/null || true
+  done
+  rm -rf "$gpg_root"
+  gpg_root=""
+}
+
+cleanup() {
+  [ "$cleaned_up" -eq 0 ] || return 0
+  cleaned_up=1
+  local -a pending=()
+  [ "${#bg_pids[@]}" -eq 0 ] || pending=("${bg_pids[@]}")
+  if [ "${#pending[@]}" -gt 0 ]; then
+    stop_pids "${pending[@]}"
+  fi
+  remove_signing_keys
+  [ -z "$environment_ok_tmp" ] || rm -rf -- "$environment_ok_tmp" || true
+  [ -z "$noexec_dir" ] || rm -rf -- "$noexec_dir" || true
+  chmod -R u+w "$TMP" 2>/dev/null || true
+  rm -rf "$TMP" || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+start_slot_holder() { # SLOT_DIR -> starts a sleep 300 slot holder; sets REPLY to its PID
+  env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$1" CODEWIRE_CPU_SLOT_ONLY=1 \
+    CODEWIRE_CPU_DISK_FLOOR_GB=0 \
+    "$ROOT/scripts/dev/workstation-cpu.sh" build -- sleep 300 &
+  REPLY=$!
+  track_pid "$REPLY"
+}
 # The hook reads push refs from any non-terminal stdin. Cases that push refs
 # pipe them in explicitly; every other invocation must see EOF.
 exec </dev/null
@@ -22,6 +119,36 @@ fail() {
   printf '[test-pre-push-worktree] ERROR: %s\n' "$*" >&2
   exit 1
 }
+
+# Self-test mode for verifying EXIT/INT/TERM cleanup while build slots are held
+# and a stopped waiter is in line, without duplicating the fixture setup above.
+if [ -n "${PREFLIGHT_TEST_TRAP_MODE:-}" ]; then
+  slots="$TMP/build-slots"
+  for _ in 1 2 3; do start_slot_holder "$slots"; done
+  for _ in $(seq 1 600); do
+    [ "$(cat "$slots"/[123].holder 2>/dev/null | grep -c 'sleep 300')" -eq 3 ] && break
+    sleep 0.1
+  done
+  [ "$(cat "$slots"/[123].holder | grep -c 'sleep 300')" -eq 3 ] || fail 'trap case holders did not take the three slots'
+  env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
+    CODEWIRE_CPU_DISK_FLOOR_GB=0 \
+    "$ROOT/scripts/dev/workstation-cpu.sh" build -- true &
+  stopped_waiter=$!
+  track_pid "$stopped_waiter"
+  for _ in $(seq 1 600); do
+    [ "$(find "$slots/queue" -type f 2>/dev/null | wc -l)" -eq 1 ] && break
+    sleep 0.1
+  done
+  [ "$(find "$slots/queue" -type f 2>/dev/null | wc -l)" -eq 1 ] || fail 'trap case waiter took no ticket'
+  kill -STOP "$stopped_waiter"
+  printf '%s\n' "$slots" >"${PREFLIGHT_TEST_TRAP_SLOTS_FILE:?}.tmp"
+  mv "${PREFLIGHT_TEST_TRAP_SLOTS_FILE}.tmp" "$PREFLIGHT_TEST_TRAP_SLOTS_FILE"
+  case "$PREFLIGHT_TEST_TRAP_MODE" in
+    fail) fail 'intentional failure while build slots are held' ;;
+    signal) while :; do sleep 0.1; done ;;
+    *) fail "unknown PREFLIGHT_TEST_TRAP_MODE: $PREFLIGHT_TEST_TRAP_MODE" ;;
+  esac
+fi
 
 assert_contains() {
   local name="$1" output="$2" expected="$3"
@@ -170,14 +297,6 @@ signing_key() { # HOME_DIR: a throwaway OpenPGP signing key; prints its fingerpr
 }
 # GnuPG sockets live in GNUPGHOME, so keep it short.
 gpg_root="$(mktemp -d "$ORIGINAL_TMPDIR/ppw-gpg.XXXXXX")"
-remove_signing_keys() { # stop both keys' agents, then delete their homes
-  local home
-  for home in release other; do
-    [ ! -d "$gpg_root/$home" ] || GNUPGHOME="$gpg_root/$home" gpgconf --kill all 2>/dev/null || true
-  done
-  rm -rf "$gpg_root"
-}
-trap 'remove_signing_keys; chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 release_key="$(signing_key "$gpg_root/release")"
 other_key="$(signing_key "$gpg_root/other")"
 export GNUPGHOME="$gpg_root/release"
@@ -259,7 +378,6 @@ if output="$(push refs/tags/libs/other/v1.0.0)"; then fail "module_tag_other_lib
 assert_contains module_tag_other_library "$output" 'is not checked out here'
 remove_signing_keys
 unset GNUPGHOME
-trap 'chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 # The retired merge qualification flags are gone.
 for retired in --for-merge --emit-receipt; do
   if (cd "$repo" && scripts/dev/preflight.sh "$retired" >/dev/null 2>&1); then
@@ -307,6 +425,7 @@ assert_contains slice_failure "$output" 'preflight: codewire-cpu run failed; run
 if command -v flock >/dev/null 2>&1; then
   ( exec 9>>"$PREFLIGHT_LOCK_FILE"; flock 9; exec sleep 120 ) &
   lock_holder=$!
+  track_pid "$lock_holder"
   for _ in $(seq 1 600); do flock -n "$PREFLIGHT_LOCK_FILE" true 2>/dev/null || break; sleep 0.1; done
   printf 'push check rust-clippy in /elsewhere (pid %s, since 00:00:00Z)\n' "$lock_holder" > "$PREFLIGHT_LOCK_FILE.holder"
   output="$(PREFLIGHT_LOCK_WAIT_SECONDS=2 PREFLIGHT_LOCK_REPORT_SECONDS=1 \
@@ -329,8 +448,7 @@ if command -v flock >/dev/null 2>&1; then
     fail "a light push waited for the lock: $output"
   assert_not_contains lock_light "$output" 'is waiting for'
   git -C "$repo" checkout -q -
-  kill "$lock_holder" 2>/dev/null || true
-  wait "$lock_holder" 2>/dev/null || true
+  stop_pids "$lock_holder"
   output="$(on_workstation git -C "$repo" push -q origin HEAD:refs/heads/unlocked 2>&1)" ||
     fail "a heavy push failed once the lock was free: $output"
   assert_contains lock_holder "$(cat "$PREFLIGHT_LOCK_FILE.holder")" 'push check rust-clippy in '
@@ -340,6 +458,7 @@ if command -v flock >/dev/null 2>&1; then
   # offers `build` and runs the command it is given; the lock is held again.
   ( exec 9>>"$PREFLIGHT_LOCK_FILE"; flock 9; exec sleep 120 ) &
   lock_holder=$!
+  track_pid "$lock_holder"
   for _ in $(seq 1 600); do flock -n "$PREFLIGHT_LOCK_FILE" true 2>/dev/null || break; sleep 0.1; done
   cp "$TMP/bin/codewire-cpu" "$TMP/codewire-cpu.without-build"
   cat > "$TMP/bin/codewire-cpu" <<EOF
@@ -358,8 +477,7 @@ EOF
   assert_not_contains slot_no_lock "$output" 'is waiting for'
   grep -q '^build -- cargo clippy ' "$cpu_log" ||
     fail "a heavy push step did not run in a build slot: $(cat "$cpu_log")"
-  kill "$lock_holder" 2>/dev/null || true
-  wait "$lock_holder" 2>/dev/null || true
+  stop_pids "$lock_holder"
   mv "$TMP/codewire-cpu.without-build" "$TMP/bin/codewire-cpu"
 else
   printf '[test-pre-push-worktree] note: no flock here; workstation lock cases skipped\n'
@@ -429,9 +547,19 @@ if command -v flock >/dev/null 2>&1; then
   # less free than the workstation's floor. The disk cases below set their own.
   export CODEWIRE_CPU_DISK_FLOOR_GB=0
   slots="$TMP/build-slots"
-  build_slot() {
-    env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
-      "$ROOT/scripts/dev/workstation-cpu.sh" build -- "$@"
+  slot_waiter=(env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1
+    "$ROOT/scripts/dev/workstation-cpu.sh" build --)
+  build_slot() { "${slot_waiter[@]}" "$@"; }
+  slot_survivors() { # SLOT_DIR -> prints "PID CMD" for any live process using SLOT_DIR
+    local dir="$1" path pid cmd
+    [ -d /proc ] || return 0
+    while IFS= read -r path; do
+      pid="${path#/proc/}"
+      pid="${pid%/environ}"
+      [ "$pid" != "$$" ] || continue
+      cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+      printf '%s %s\n' "$pid" "$cmd"
+    done < <(env -u CODEWIRE_CPU_SLOT_DIR grep -lFzx -- "CODEWIRE_CPU_SLOT_DIR=$dir" /proc/[0-9]*/environ 2>/dev/null || true)
   }
   [ "$(printf 'input\n' | build_slot sh -c 'cat; echo "slot=$CODEWIRE_CPU_SLOT"')" = $'input\nslot=1' ] ||
     fail 'a build did not get its input and the first free slot'
@@ -450,36 +578,41 @@ if command -v flock >/dev/null 2>&1; then
   ignored="$(build_slot awk '/^SigIgn:/ {print $2}' /proc/self/status)"
   [ "$(( 0x$ignored & 0x6 ))" -eq 0 ] ||
     fail "a build's command ignores SIGINT or SIGQUIT (SigIgn $ignored), so a Ctrl-C would leave its children running"
-  build_slot sh -c 'sleep 300 >/dev/null 2>&1 &'
+  build_slot sh -c 'sleep 300 </dev/null >/dev/null 2>&1 & echo "$!" >"$1"' sh "$TMP/detached.pid"
+  detached_pid="$(cat "$TMP/detached.pid")"
+  track_pid "$detached_pid"
+  kill -0 "$detached_pid" 2>/dev/null || fail 'the detached background process did not stay running'
   flock -n "$slots/1.lock" true || fail 'a process the command left behind kept its slot'
+  stop_pids "$detached_pid"
   [ "$(CODEWIRE_CPU_SLOT=1 "$ROOT/scripts/dev/workstation-cpu.sh" build -- sh -c 'echo "$CODEWIRE_CPU_SLOT"')" = 1 ] ||
     fail 'a command started inside a slot did not run in it'
   # A signal to a running build goes on to its command, and the build still
   # waits for the command to end and exits with the command's own status, not
   # with the status of the wait the signal cut short.
-  env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
-    "$ROOT/scripts/dev/workstation-cpu.sh" build -- \
+  "${slot_waiter[@]}" \
     sh -c 'trap "exit 5" TERM; echo ready >"$1"; while :; do sleep 0.1; done' sh "$TMP/signalled-ready" &
   signalled_build=$!
+  track_pid "$signalled_build"
   for _ in $(seq 1 300); do [ -s "$TMP/signalled-ready" ] && break; sleep 0.1; done # a hang guard
   [ -s "$TMP/signalled-ready" ] || fail 'the build to be signalled did not start its command'
   kill -TERM "$signalled_build"
   if wait "$signalled_build" 2>/dev/null; then status=0; else status=$?; fi
+  untrack_pid "$signalled_build"
   [ "$status" -eq 5 ] || fail "a signalled build exited $status, not with the status its command ended with"
   flock -n "$slots/1.lock" true || fail 'a signalled build kept its slot'
   holders=() # each is the build itself, not a subshell around it, so a signal reaches it
   for _ in 1 2 3; do
-    env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
-      "$ROOT/scripts/dev/workstation-cpu.sh" build -- sleep 300 &
-    holders+=("$!")
+    start_slot_holder "$slots"
+    holders+=("$REPLY")
   done
   for _ in $(seq 1 600); do # a hang guard, not a time budget
     [ "$(cat "$slots"/[123].holder 2>/dev/null | grep -c 'sleep 300')" -eq 3 ] && break
     sleep 0.1
   done
   [ "$(cat "$slots"/[123].holder | grep -c 'sleep 300')" -eq 3 ] || fail 'three builds did not take the three slots'
-  build_slot sh -c 'echo ran' >"$TMP/fourth.out" 2>"$TMP/fourth.err" &
+  "${slot_waiter[@]}" sh -c 'echo ran' >"$TMP/fourth.out" 2>"$TMP/fourth.err" &
   fourth=$!
+  track_pid "$fourth"
   for _ in $(seq 1 600); do # a hang guard, not a time budget
     grep -Eq 'waited [0-9]+s for one of 3 build slots, 1 in line \(1: pid ' "$TMP/fourth.err" 2>/dev/null && break
     sleep 0.1
@@ -488,36 +621,40 @@ if command -v flock >/dev/null 2>&1; then
   grep -Eq 'waited [0-9]+s for one of 3 build slots, 1 in line \(1: pid ' "$TMP/fourth.err" ||
     fail "a fourth build did not say whom it waits for: $(cat "$TMP/fourth.err")"
   [ ! -s "$TMP/fourth.out" ] || fail 'a fourth build ran beside three'
-  kill -TERM "${holders[1]}"
-  wait "${holders[1]}" 2>/dev/null || true
+  stop_pids "${holders[1]}"
   wait "$fourth" || fail 'the waiting build failed once a slot was free'
+  untrack_pid "$fourth"
   [ "$(cat "$TMP/fourth.out")" = ran ] || fail 'the waiting build did not run in the freed slot'
   # Waiters are served in arrival order, and --first goes to the head: with
   # two slots still held and the third taken again, a second waiter that
   # arrives later runs after the first, and a --first waiter before both.
-  env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
-    "$ROOT/scripts/dev/workstation-cpu.sh" build -- sleep 300 &
-  holders[1]=$!
+  start_slot_holder "$slots"
+  holders[1]=$REPLY
   for _ in $(seq 1 600); do # a hang guard, not a time budget
     [ "$(cat "$slots"/[123].holder | grep -c 'sleep 300')" -eq 3 ] && ! flock -n "$slots/1.lock" true &&
       ! flock -n "$slots/2.lock" true && ! flock -n "$slots/3.lock" true && break
     sleep 0.1
   done
   : >"$TMP/order"
-  build_slot sh -c "echo early >>'$TMP/order'" &
+  "${slot_waiter[@]}" sh -c "echo early >>'$TMP/order'" &
   early=$!
+  track_pid "$early"
   for _ in $(seq 1 600); do [ "$(find "$slots/queue" -type f | wc -l)" -eq 1 ] && break; sleep 0.1; done
-  build_slot sh -c "echo late >>'$TMP/order'" &
+  "${slot_waiter[@]}" sh -c "echo late >>'$TMP/order'" &
   late=$!
+  track_pid "$late"
   for _ in $(seq 1 600); do [ "$(find "$slots/queue" -type f | wc -l)" -eq 2 ] && break; sleep 0.1; done
   env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
     "$ROOT/scripts/dev/workstation-cpu.sh" build --first -- sh -c "echo first >>'$TMP/order'" &
   urgent=$!
+  track_pid "$urgent"
   for _ in $(seq 1 600); do [ "$(find "$slots/queue" -type f | wc -l)" -eq 3 ] && break; sleep 0.1; done
   [ ! -s "$TMP/order" ] || fail "a waiter ran while every slot was held: $(cat "$TMP/order")"
-  kill -TERM "${holders[1]}"
-  wait "${holders[1]}" 2>/dev/null || true
+  stop_pids "${holders[1]}"
   wait "$urgent" "$early" "$late" || fail 'a queued build failed'
+  untrack_pid "$urgent"
+  untrack_pid "$early"
+  untrack_pid "$late"
   [ "$(tr '\n' ' ' <"$TMP/order")" = 'first early late ' ] ||
     fail "builds were not served --first, then in arrival order: $(tr '\n' ' ' <"$TMP/order")"
   [ "$(find "$slots/queue" -type f | wc -l)" -eq 0 ] || fail 'a served build left its ticket in the queue'
@@ -526,29 +663,33 @@ if command -v flock >/dev/null 2>&1; then
   # time set to nothing it passes nobody: the two already in line run first.
   # The holder is started as a command, not through build_slot: in the
   # background a function is a subshell, and stopping it would leave the build.
-  env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
-    "$ROOT/scripts/dev/workstation-cpu.sh" build -- sleep 300 &
-  holders[1]=$!
+  start_slot_holder "$slots"
+  holders[1]=$REPLY
   for _ in $(seq 1 600); do # a hang guard, not a time budget
     ! flock -n "$slots/1.lock" true && ! flock -n "$slots/2.lock" true && ! flock -n "$slots/3.lock" true && break
     sleep 0.1
   done
   : >"$TMP/order"
-  build_slot sh -c "echo early >>'$TMP/order'" &
+  "${slot_waiter[@]}" sh -c "echo early >>'$TMP/order'" &
   early=$!
+  track_pid "$early"
   for _ in $(seq 1 600); do [ "$(find "$slots/queue" -type f | wc -l)" -eq 1 ] && break; sleep 0.1; done
-  build_slot sh -c "echo late >>'$TMP/order'" &
+  "${slot_waiter[@]}" sh -c "echo late >>'$TMP/order'" &
   late=$!
+  track_pid "$late"
   for _ in $(seq 1 600); do [ "$(find "$slots/queue" -type f | wc -l)" -eq 2 ] && break; sleep 0.1; done
   env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1 \
     CODEWIRE_CPU_FIRST_AHEAD_SECONDS=0 \
     "$ROOT/scripts/dev/workstation-cpu.sh" build --first -- sh -c "echo first >>'$TMP/order'" &
   urgent=$!
+  track_pid "$urgent"
   for _ in $(seq 1 600); do [ "$(find "$slots/queue" -type f | wc -l)" -eq 3 ] && break; sleep 0.1; done
   [ ! -s "$TMP/order" ] || fail "a waiter ran while every slot was held: $(cat "$TMP/order")"
-  kill -TERM "${holders[1]}"
-  wait "${holders[1]}" 2>/dev/null || true
+  stop_pids "${holders[1]}"
   wait "$urgent" "$early" "$late" || fail 'a queued build failed'
+  untrack_pid "$urgent"
+  untrack_pid "$early"
+  untrack_pid "$late"
   [ "$(tr '\n' ' ' <"$TMP/order")" = 'early late first ' ] ||
     fail "a --first build passed builds that had waited longer than its bound: $(tr '\n' ' ' <"$TMP/order")"
   # The bound is a plain number of seconds, at most a day: a word would count
@@ -624,12 +765,10 @@ if command -v flock >/dev/null 2>&1; then
   # were cleared away takes a new ticket and is still served.
   # Started as a command, not through a function: in the background a function
   # is a subshell, and a signal sent to it would not reach the build.
-  slot_waiter=(env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1
-    "$ROOT/scripts/dev/workstation-cpu.sh" build --)
   in_line() { [ "$(find "$slots/queue" -type f 2>/dev/null | wc -l)" -eq "$1" ]; }
   until_true() { for _ in $(seq 1 600); do "$@" && return 0; sleep 0.1; done; return 1; } # a hang guard
-  "${slot_waiter[@]}" sleep 300 &
-  holders[1]=$!
+  start_slot_holder "$slots"
+  holders[1]=$REPLY
   until_true eval '! flock -n "$slots/1.lock" true && ! flock -n "$slots/2.lock" true && ! flock -n "$slots/3.lock" true' ||
     fail 'the three slots were not all held again'
   # While a waiter's signal traps, or the forwarding trap of a running build,
@@ -659,28 +798,33 @@ if command -v flock >/dev/null 2>&1; then
   for stop in TERM:143 INT:130 HUP:129; do
     env --default-signal=INT "${slot_waiter[@]}" true &
     quitter=$!
+    track_pid "$quitter"
     until_true in_line 1 || fail 'a waiter took no ticket'
     kill "-${stop%%:*}" "$quitter"
     if wait "$quitter" 2>/dev/null; then stopped_with=0; else stopped_with=$?; fi
+    untrack_pid "$quitter"
     [ "$stopped_with" -eq "${stop##*:}" ] ||
       fail "a waiter stopped by ${stop%%:*} exited $stopped_with, not ${stop##*:}"
     until_true in_line 0 || fail "a waiter stopped by ${stop%%:*} left its ticket or its draft in the line"
   done
   "${slot_waiter[@]}" true &
   stopped=$!
+  track_pid "$stopped"
   until_true in_line 1 || fail 'the waiter to be stopped took no ticket'
   kill -STOP "$stopped"
   "${slot_waiter[@]}" sh -c "echo behind >'$TMP/behind'" &
   behind=$!
+  track_pid "$behind"
   until_true in_line 2 || fail 'the waiter behind the stopped one took no ticket'
   rm -rf "$slots/queue"
   until_true in_line 1 || fail 'a waiter whose ticket was cleared away took no new one'
-  kill -TERM "${holders[1]}"
-  wait "${holders[1]}" 2>/dev/null || true
+  stop_pids "${holders[1]}"
   wait "$behind" || fail 'the waiter behind a stopped head failed'
+  untrack_pid "$behind"
   [ "$(cat "$TMP/behind")" = behind ] || fail 'a stopped head blocked the waiter behind it'
   kill -CONT "$stopped"
   wait "$stopped" || fail 'a continued waiter was not served'
+  untrack_pid "$stopped"
   # A waiter whose queue is cleared again between writing its ticket's draft
   # and moving it into place keeps waiting and is served (#6531): this mv
   # removes the queue first, once.
@@ -691,21 +835,21 @@ if [ ! -e '$TMP/race-fired' ]; then : >'$TMP/race-fired'; rm -rf '$slots/queue';
 exec env PATH=/usr/bin:/bin mv "\$@"
 RACE
   chmod +x "$TMP/race-bin/mv"
-  "${slot_waiter[@]}" sleep 300 &
-  holders[1]=$!
+  start_slot_holder "$slots"
+  holders[1]=$REPLY
   until_true eval '! flock -n "$slots/2.lock" true' || fail 'slot 2 was not held again'
   env PATH="$TMP/race-bin:$PATH" "${slot_waiter[@]}" sh -c "echo raced >'$TMP/raced'" &
   raced=$!
+  track_pid "$raced"
   until_true test -e "$TMP/race-fired" || fail 'the racing mv never ran'
   until_true in_line 1 || fail 'a waiter whose queue went between its draft and its mv took no ticket'
   kill -0 "$raced" 2>/dev/null || fail 'a waiter whose queue went between its draft and its mv exited'
-  kill -TERM "${holders[1]}"
-  wait "${holders[1]}" 2>/dev/null || true
+  stop_pids "${holders[1]}"
   wait "$raced" || fail 'a waiter whose queue went between its draft and its mv was not served'
+  untrack_pid "$raced"
   [ "$(cat "$TMP/raced")" = raced ] || fail 'the raced waiter did not run its build'
   in_line 0 || fail 'a served waiter left its ticket in the line'
-  kill -TERM "${holders[0]}" "${holders[2]}"
-  wait "${holders[0]}" "${holders[2]}" 2>/dev/null || true
+  stop_pids "${holders[0]}" "${holders[2]}"
   for _ in $(seq 1 600); do # a hang guard, not a time budget
     [ "$(cat "$slots"/[123].holder | grep -c 'sleep 300')" -eq 3 ] || break
     flock -n "$slots/1.lock" true && flock -n "$slots/2.lock" true && flock -n "$slots/3.lock" true && break
@@ -714,6 +858,39 @@ RACE
   flock -n "$slots/1.lock" true && flock -n "$slots/3.lock" true || fail 'a stopped build kept its slot'
   grep -Eq "^[0-9T:Z-]+	[123]	[0-9]+	[0-9]+	0	.*	sh -c echo ran\$" "$slots/times.tsv" ||
     fail "the waiting build's wait and run time were not logged: $(cat "$slots/times.tsv")"
+  # Neither a passing run nor one cut short by failure or INT/TERM may leave
+  # build-slot holders or detached background commands running (#6534).
+  [ "${#bg_pids[@]}" -eq 0 ] || fail "passing build-slot cases left tracked background PIDs: ${bg_pids[*]}"
+  survivors="$(slot_survivors "$slots")"
+  [ -z "$survivors" ] || fail "passing build-slot cases left processes running: $survivors"
+  trap_slots_file="$TMP/trap-fail.slots"
+  if PREFLIGHT_TEST_TRAP_MODE=fail PREFLIGHT_TEST_TRAP_SLOTS_FILE="$trap_slots_file" \
+    bash "$0" >/dev/null 2>&1; then
+    fail 'intentional build-slot failure unexpectedly passed'
+  fi
+  [ -s "$trap_slots_file" ] || fail 'intentional build-slot failure never reached the held slots'
+  trap_slots_dir="$(cat "$trap_slots_file")"
+  [ ! -e "$trap_slots_dir" ] || fail "a failed run left its temporary slot directory behind: $trap_slots_dir"
+  survivors="$(slot_survivors "$trap_slots_dir")"
+  [ -z "$survivors" ] || fail "a failed run left build-slot processes running: $survivors"
+  for sig in TERM INT; do
+    trap_slots_file="$TMP/trap-${sig}.slots"
+    env --default-signal=INT PREFLIGHT_TEST_TRAP_MODE=signal PREFLIGHT_TEST_TRAP_SLOTS_FILE="$trap_slots_file" \
+      bash "$0" >/dev/null 2>&1 &
+    sig_child=$!
+    track_pid "$sig_child"
+    until_true test -s "$trap_slots_file" || fail "the $sig trap case never reached the held slots"
+    kill "-$sig" "$sig_child"
+    if wait "$sig_child" 2>/dev/null; then sig_status=0; else sig_status=$?; fi
+    untrack_pid "$sig_child"
+    expected_sig_status=$([ "$sig" = INT ] && echo 130 || echo 143)
+    [ "$sig_status" -eq "$expected_sig_status" ] ||
+      fail "a run stopped by $sig exited $sig_status, not $expected_sig_status"
+    trap_slots_dir="$(cat "$trap_slots_file")"
+    [ ! -e "$trap_slots_dir" ] || fail "a run stopped by $sig left its temporary slot directory behind: $trap_slots_dir"
+    survivors="$(slot_survivors "$trap_slots_dir")"
+    [ -z "$survivors" ] || fail "a run stopped by $sig left build-slot processes running: $survivors"
+  done
 else
   printf '[test-pre-push-worktree] note: no flock here; build slot cases skipped\n'
 fi
@@ -778,10 +955,6 @@ for short_root in /var/tmp "${HOME:-}/.cache" "$ORIGINAL_TMPDIR"; do
   fi
   rm -rf -- "$candidate"
 done
-cleanup_environment_tmp() {
-  [ -z "$environment_ok_tmp" ] || rm -rf -- "$environment_ok_tmp"
-}
-trap 'cleanup_environment_tmp; chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 run_environment() {
   env -u RUSTUP_TOOLCHAIN -u PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH \
@@ -848,6 +1021,7 @@ if [ -w /dev/shm ] && findmnt -no OPTIONS /dev/shm 2>/dev/null | grep -qw noexec
   assert_environment_fails noexec 'does not allow executing files (noexec mount)' \
     env TMPDIR="$noexec_dir" "$precheck"
   rm -rf -- "$noexec_dir"
+  noexec_dir=""
 else
   printf '[test-pre-push-worktree] note: no writable noexec mount here; noexec probe case skipped\n'
 fi
