@@ -6202,6 +6202,22 @@ working_directory: /workspace/github
             custom_digest
         );
 
+        for (input, expected) in [
+            ("localhost:5000/team/img:1", "localhost:5000/team/img:1"),
+            ("127.0.0.1:5000/img", "127.0.0.1:5000/img:latest"),
+            (
+                "registry.example:5000/a/b:tag",
+                "registry.example:5000/a/b:tag",
+            ),
+            ("localhost/img", "localhost/img:latest"),
+        ] {
+            assert_eq!(
+                canonical_native_workspace_image(input).unwrap(),
+                expected,
+                "input={input}"
+            );
+        }
+
         let invalid = codewire_project::ProjectSpec {
             image: "https://registry.example/workspace:latest".to_owned(),
             ..codewire_project::ProjectSpec::default()

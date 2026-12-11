@@ -832,21 +832,49 @@ fn find_preset_rejects_same_precedence_slug_ambiguity() {
 
 #[test]
 fn expand_image_ref_matches_go_direct_preset_shorthand() {
-    assert_eq!(
-        expand_image_ref("workspace"),
-        CANONICAL_WORKSPACE_IMAGE
-    );
-    assert_eq!(
-        expand_image_ref("workspace:v2"),
-        "ghcr.io/codewiresh/workspace:v2"
-    );
-    assert_eq!(expand_image_ref("go"), "docker.io/library/go:latest");
-    assert_eq!(expand_image_ref("node:20"), "docker.io/library/node:20");
-    assert_eq!(
-        expand_image_ref("ghcr.io/codewiresh/base:latest"),
-        "ghcr.io/codewiresh/base:latest"
-    );
-    assert_eq!(expand_image_ref("noel/app:v1"), "docker.io/noel/app:v1");
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let registry_digest = format!("registry.example/a/b@{digest}");
+    let port_digest = format!("localhost:5000/a/b@{digest}");
+    let port_tag_digest = format!("registry.example:5000/a/b:tag@{digest}");
+    let ubuntu_digest = format!("ubuntu@{digest}");
+    let ubuntu_digest_expected = format!("docker.io/library/ubuntu@{digest}");
+    let user_digest = format!("user/img@{digest}");
+    let user_digest_expected = format!("docker.io/user/img@{digest}");
+    let workspace_digest = format!("workspace@{digest}");
+    let workspace_digest_expected = format!("ghcr.io/codewiresh/workspace@{digest}");
+
+    for (input, expected) in [
+        ("workspace", CANONICAL_WORKSPACE_IMAGE),
+        ("workspace:v2", "ghcr.io/codewiresh/workspace:v2"),
+        (&workspace_digest, &workspace_digest_expected),
+        ("base", "ghcr.io/codewiresh/base:latest"),
+        ("go", "docker.io/library/go:latest"),
+        ("node:20", "docker.io/library/node:20"),
+        ("ubuntu", "docker.io/library/ubuntu:latest"),
+        ("ubuntu:24.04", "docker.io/library/ubuntu:24.04"),
+        (&ubuntu_digest, &ubuntu_digest_expected),
+        ("user/img:1", "docker.io/user/img:1"),
+        ("user/img", "docker.io/user/img:latest"),
+        (&user_digest, &user_digest_expected),
+        ("noel/app:v1", "docker.io/noel/app:v1"),
+        (
+            "ghcr.io/codewiresh/base:latest",
+            "ghcr.io/codewiresh/base:latest",
+        ),
+        ("localhost:5000/x:1", "localhost:5000/x:1"),
+        ("127.0.0.1:5000/x", "127.0.0.1:5000/x:latest"),
+        (
+            "registry.example:5000/a/b:tag",
+            "registry.example:5000/a/b:tag",
+        ),
+        ("localhost/x", "localhost/x:latest"),
+        ("localhost/x:1", "localhost/x:1"),
+        (&registry_digest, &registry_digest),
+        (&port_digest, &port_digest),
+        (&port_tag_digest, &port_tag_digest),
+    ] {
+        assert_eq!(expand_image_ref(input), expected, "input={input}");
+    }
 }
 
 #[test]

@@ -881,23 +881,44 @@ pub(crate) fn expand_image_ref(image: &str) -> String {
     if image == "workspace" {
         return CANONICAL_WORKSPACE_IMAGE.to_string();
     }
-    let (name, tag) = match image.split_once(':') {
-        Some((name, tag)) => (name, Some(tag)),
+    let (without_digest, digest) = match image.split_once('@') {
+        Some((before, after)) => (before, Some(after)),
         None => (image, None),
     };
-
-    let mut reference = if let Some((first, _)) = name.split_once('/') {
-        if first.contains('.') || first.contains(':') {
-            return image.to_string();
+    let (name, tag) = match without_digest.rfind(':') {
+        Some(colon) if without_digest.rfind('/').is_none_or(|slash| colon > slash) => {
+            (&without_digest[..colon], Some(&without_digest[colon + 1..]))
         }
-        format!("docker.io/{name}")
-    } else if matches!(name, "base" | "workspace") {
-        format!("ghcr.io/codewiresh/{name}")
-    } else {
-        format!("docker.io/library/{name}")
+        _ => (without_digest, None),
     };
-    reference.push(':');
-    reference.push_str(tag.unwrap_or("latest"));
+
+    let mut reference = match name.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
+            name.to_owned()
+        }
+        Some(_) => format!("docker.io/{name}"),
+        None if matches!(name, "base" | "workspace") => format!("ghcr.io/codewiresh/{name}"),
+        None => format!("docker.io/library/{name}"),
+    };
+    match (tag, digest) {
+        (Some(tag), Some(digest)) => {
+            reference.push(':');
+            reference.push_str(tag);
+            reference.push('@');
+            reference.push_str(digest);
+        }
+        (None, Some(digest)) => {
+            reference.push('@');
+            reference.push_str(digest);
+        }
+        (Some(tag), None) => {
+            reference.push(':');
+            reference.push_str(tag);
+        }
+        (None, None) => {
+            reference.push_str(":latest");
+        }
+    }
     reference
 }
 
