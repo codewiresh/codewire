@@ -10,10 +10,13 @@
 //! 2. A placeholder beside another credential is refused, as on every route.
 //! 3. A request with no placeholder-shaped value is forwarded as it was sent,
 //!    on any path, with no lease and nothing of the broker's in it. A hosted
-//!    broker forwards nothing untouched: such a request is refused, or, on
-//!    Git's smart-HTTP grammar at `github.com` where the binding selects the
-//!    `github` slot, answered with GitHub's own challenge, so Git asks its
-//!    credential helper for the placeholder (`runtime/untouched.rs`, #4001).
+//!    broker forwards nothing untouched except unauthenticated `GET`/`HEAD`
+//!    public release downloads on `github.com` where the binding selects the
+//!    `github` slot (`runtime/untouched.rs`, #7612): every other such request
+//!    is refused, or, on Git's smart-HTTP grammar at `github.com` where the
+//!    binding selects the `github` slot, answered with GitHub's own challenge,
+//!    so Git asks its credential helper for the placeholder (`runtime/untouched.rs`,
+//!    #4001).
 //! 4. A placeholder-shaped value on a request outside the route's grammar
 //!    (Git fetch and push, and the API operations the route grants) is
 //!    refused without a lease, whoever's placeholder it looks like. It is
@@ -202,7 +205,20 @@ where
         body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         let target = forward_target(host, &request.path, request.query.as_deref())?;
-        self.untouched_forward_allowed(&target, false)?;
+        let public_release_download = self
+            .untouched_forwards
+            .allows_public_github_release_download(
+                host,
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                &request.headers,
+                &request.body,
+                body_stream.is_some(),
+            );
+        if !public_release_download {
+            self.untouched_forward_allowed(&target, false)?;
+        }
         let response = timing::timed(
             Phase::Provider,
             self.upstream.forward_github(BrokerUpstreamRequest {

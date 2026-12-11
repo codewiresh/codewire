@@ -8,7 +8,9 @@
 //!
 //! GraphQL uses the selected token's provider permissions, not a repository or
 //! field-level policy. REST routes below exclude admin, Actions writes,
-//! secrets, apps, and release assets; Actions reads are GET only (#5737). Smart HTTP supports fetch/push only: no dumb HTTP, LFS,
+//! secrets, apps, release writes, and release asset downloads
+//! (`/releases/assets/{id}`); Actions reads (#5737) and release metadata reads
+//! (#7612) are GET only. Smart HTTP supports fetch/push only: no dumb HTTP, LFS,
 //! redirects, arbitrary hosts, or credential-helper token disclosure.
 //! A whole request body is capped at 4 MiB and its response at 256 MiB. A Git
 //! POST whose body streams from the bridge (#4280) has no request or response
@@ -606,6 +608,18 @@ pub(crate) fn classify_request(
             }
             ["repos", _, _, "check-runs", id, "annotations"] if numeric_id(id) => m == "GET",
             ["repos", _, _, "actions", "runs" | "jobs", _, "logs"] => log_download(method, path),
+            // Read-only release metadata, GET only: no release writes and never
+            // `/releases/assets/{id}` (which downloads private binaries or
+            // redirects to a short-lived signed URL) (#7612).
+            ["repos", _, _, "releases"] => m == "GET",
+            ["repos", _, _, "releases", "latest"] => m == "GET" && query.is_none_or(str::is_empty),
+            ["repos", _, _, "releases", "tags", tag @ ..] if (1..=4).contains(&tag.len()) => {
+                m == "GET" && query.is_none_or(str::is_empty)
+            }
+            ["repos", _, _, "releases", id] if numeric_id(id) => {
+                m == "GET" && query.is_none_or(str::is_empty)
+            }
+            ["repos", _, _, "releases", id, "assets"] if numeric_id(id) => m == "GET",
             _ => false,
         };
         if admitted {

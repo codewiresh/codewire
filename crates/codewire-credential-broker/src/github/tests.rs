@@ -311,7 +311,7 @@ fn finite_routes_bind_exact_operations_and_never_normalize_path_aliases() {
     for path in [
         "/repos/owner/repo/actions",
         "/repos/owner/repo/secrets",
-        "/repos/owner/repo/releases",
+        "/repos/owner/repo/releases/assets/7",
         "/admin",
         "/applications",
         "/user/keys",
@@ -395,16 +395,58 @@ fn finite_routes_bind_exact_operations_and_never_normalize_path_aliases() {
             "{path}"
         );
     }
-    // Still refused, as before: arbitrary REST and release uploads.
-    for (method, path) in [
-        (Method::GET, "/repos/owner/repo/contents/README.md"),
-        (Method::GET, "/repos/owner/repo/releases/tags/v1"),
-        (Method::POST, "/repos/owner/repo/releases/1/assets"),
-        (Method::GET, "/rate_limit"),
+    // Read-only release metadata reads (#7612): GET only, bounded query.
+    for (path, query) in [
+        ("/repos/owner/repo/releases", None),
+        ("/repos/owner/repo/releases", Some("page=2&per_page=30")),
+        ("/repos/owner/repo/releases/latest", None),
+        ("/repos/owner/repo/releases/tags/v0.11.0", None),
+        ("/repos/owner/repo/releases/tags/kustomize/v5.6.0", None),
+        ("/repos/owner/repo/releases/42", None),
+        ("/repos/owner/repo/releases/42/assets", None),
+        ("/repos/owner/repo/releases/42/assets", Some("per_page=50")),
+    ] {
+        assert_eq!(
+            classify_request("github-api", &Method::GET, path, query),
+            Ok(GitHubOperation::Rest),
+            "{path} {query:?}"
+        );
+    }
+    // Still refused: arbitrary REST, release writes, release asset downloads,
+    // malformed release IDs and unexpected queries on single-release endpoints.
+    for (method, path, query) in [
+        (Method::GET, "/repos/owner/repo/contents/README.md", None),
+        (Method::GET, "/repos/owner/repo/releases/assets/1", None),
+        (Method::GET, "/repos/owner/repo/releases/assets", None),
+        (Method::GET, "/repos/owner/repo/releases/tags", None),
+        (Method::GET, "/repos/owner/repo/releases/0", None),
+        (Method::GET, "/repos/owner/repo/releases/01", None),
+        (
+            Method::GET,
+            "/repos/owner/repo/releases/latest",
+            Some("page=1"),
+        ),
+        (
+            Method::GET,
+            "/repos/owner/repo/releases/tags/v1",
+            Some("page=1"),
+        ),
+        (Method::GET, "/repos/owner/repo/releases/42", Some("page=1")),
+        (Method::POST, "/repos/owner/repo/releases", None),
+        (Method::PATCH, "/repos/owner/repo/releases/42", None),
+        (Method::DELETE, "/repos/owner/repo/releases/42", None),
+        (Method::POST, "/repos/owner/repo/releases/1/assets", None),
+        (Method::DELETE, "/repos/owner/repo/releases/assets/1", None),
+        (
+            Method::POST,
+            "/repos/owner/repo/releases/generate-notes",
+            None,
+        ),
+        (Method::GET, "/rate_limit", None),
     ] {
         assert!(
-            classify_request("github-api", &method, path, None).is_err(),
-            "{path}"
+            classify_request("github-api", &method, path, query).is_err(),
+            "{method} {path} {query:?}"
         );
     }
 }

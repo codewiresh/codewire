@@ -1790,7 +1790,10 @@ Issue: #3999. Hosted Sandboxes follow with #4001.
   - an anonymous clone of a public repository;
   - the user's own token, on a path the routes serve and on one they don't;
   - a placeholder-shaped value on a path the routes don't serve, Git LFS's
-    batch request among them;
+    batch request and `/repos/OWNER/REPO/releases/assets/1` among them;
+  - an unauthenticated public release asset download from
+    `https://github.com/koalaman/shellcheck/releases/download/…` and a
+    read-only `gh api repos/koalaman/shellcheck/releases/tags/…` call (#7612);
   - a request body over 4 MiB to `api.github.com`, with the placeholder and
     with the user's own token;
   - a VM whose profile has no GitHub connection;
@@ -1810,6 +1813,8 @@ Issue: #3999. Hosted Sandboxes follow with #4001.
   env -u GH_TOKEN git -c credential.helper= clone https://github.com/git/git.git ../public --depth 1
   curl -sS -o /dev/null -w '%{http_code}\n' -H "Authorization: token $OWN_TOKEN" https://api.github.com/user
   curl -sS -o /dev/null -w '%{http_code}\n' -H "Authorization: token $OWN_TOKEN" https://api.github.com/rate_limit
+  curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz -o /tmp/shellcheck.tar.xz
+  gh api repos/koalaman/shellcheck/releases/tags/v0.11.0 --jq .tag_name
   curl -sS -w '\n%{http_code}\n' -H "Authorization: token $GH_TOKEN" https://api.github.com/rate_limit
   git lfs install --local && git lfs track '*.bin' && head -c 100 /dev/urandom > a.bin \
     && git add .gitattributes a.bin && git commit -qm lfs && git push
@@ -1833,6 +1838,21 @@ Issue: #3999. Hosted Sandboxes follow with #4001.
     `https://github.com/` Git dependencies via the `git` CLI instead of
     embedded `libgit2` (not yet observed on a fresh rollout; observed failing
     without it and passing with it on Production `v0.4.68`);
+  - an unauthenticated `curl -fsSL` download of a public release asset
+    (`https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz`)
+    receives GitHub's `302` through the front door with zero lease and zero
+    credential injected, then fetches the asset directly from
+    `release-assets.githubusercontent.com` / `objects.githubusercontent.com`
+    through the environment's own egress; `gh api repos/koalaman/shellcheck/releases/tags/v0.11.0`
+    returns the release metadata JSON (`200`), while release asset download
+    API paths (`/repos/…/releases/assets/{id}`), release writes, and any
+    placeholder on `/releases/download/…` stay refused `403 placeholder_outside_route`,
+    and any foreign credential or cookie on `/releases/download/…` stays
+    refused `403 selected_credential_only` in a hosted Sandbox (#7612;
+    not yet observed on Dev/Production or a local VM; base symptom observed
+    on Production `v0.4.68` where unauthenticated `curl` returned `403
+    selected_credential_only` and `gh api …/releases/tags/v0.11.0` returned
+    `403 placeholder_outside_route`);
   - the anonymous clone succeeds, and the credential broker's log shows no
     lease for it;
   - the user's own token gets GitHub's own answer on both paths (200), with no

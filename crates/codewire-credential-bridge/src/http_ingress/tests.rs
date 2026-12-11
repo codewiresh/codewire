@@ -190,6 +190,52 @@ fn provider_families_keep_provider_relative_paths_and_queries() {
             "/repos/owner/repo/check-runs/7/annotations",
             None,
         ),
+        // Read-only release metadata (#7612).
+        (
+            "GET",
+            "/repos/owner/repo/releases?per_page=10",
+            Some("api.github.com"),
+            "github",
+            "github-api",
+            "/repos/owner/repo/releases",
+            Some("per_page=10"),
+        ),
+        (
+            "GET",
+            "/repos/owner/repo/releases/latest",
+            Some("api.github.com"),
+            "github",
+            "github-api",
+            "/repos/owner/repo/releases/latest",
+            None,
+        ),
+        (
+            "GET",
+            "/repos/koalaman/shellcheck/releases/tags/v0.11.0",
+            Some("api.github.com"),
+            "github",
+            "github-api",
+            "/repos/koalaman/shellcheck/releases/tags/v0.11.0",
+            None,
+        ),
+        (
+            "GET",
+            "/repos/owner/repo/releases/42",
+            Some("api.github.com"),
+            "github",
+            "github-api",
+            "/repos/owner/repo/releases/42",
+            None,
+        ),
+        (
+            "GET",
+            "/repos/owner/repo/releases/42/assets",
+            Some("api.github.com"),
+            "github",
+            "github-api",
+            "/repos/owner/repo/releases/42/assets",
+            None,
+        ),
         // The API root `gh auth status` reads: GET only, with no query.
         (
             "GET",
@@ -434,6 +480,22 @@ fn rejected_routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> 
         (
             "GET",
             "/repos/owner/repo/releases/assets/7",
+            Some("api.github.com"),
+        ),
+        ("POST", "/repos/owner/repo/releases", Some("api.github.com")),
+        (
+            "POST",
+            "/repos/owner/repo/releases/42/assets",
+            Some("api.github.com"),
+        ),
+        (
+            "DELETE",
+            "/repos/owner/repo/releases/42",
+            Some("api.github.com"),
+        ),
+        (
+            "GET",
+            "/repos/owner/repo/releases/tags",
             Some("api.github.com"),
         ),
         (

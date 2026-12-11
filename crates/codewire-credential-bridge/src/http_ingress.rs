@@ -397,6 +397,19 @@ fn github_api_family(method: &Method, parts: &[&str], query: Option<&str>) -> bo
             method == Method::GET
         }
         ["repos", _, _, "check-runs", _, "annotations"] => method == Method::GET,
+        // Read-only release metadata (`gh release list/view`, `gh api .../releases/...`),
+        // GET only; never `/releases/assets/{id}` (#7612).
+        ["repos", _, _, "releases"] | ["repos", _, _, "releases", "latest"] => {
+            method == Method::GET
+        }
+        ["repos", _, _, "releases", "tags", tail @ ..] if (1..=4).contains(&tail.len()) => {
+            method == Method::GET
+        }
+        ["repos", _, _, "releases", id] | ["repos", _, _, "releases", id, "assets"]
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            method == Method::GET
+        }
         _ => false,
     }
 }

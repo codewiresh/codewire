@@ -1720,10 +1720,14 @@ What works is what the closed operations admit: `gh pr create`, `gh pr list`,
 commands; `gh api user`, `gh auth status` (the API root) and `gh repo view`
 (the repository's README, see
 [the exception below](#accepted-exception-the-readme-download-url-token)); and
-the issue and pull request REST calls; and `gh run list`, `gh run view` and
+the issue and pull request REST calls; read-only release metadata
+(`GET /repos/{owner}/{repo}/releases`, `/releases/latest`, `/releases/tags/{tag}`,
+`/releases/{id}`, and `/releases/{id}/assets` for `gh release list`,
+`gh release view` and `gh api`, with no signed download URLs, no mutations, and
+`/releases/assets/{id}` still excluded, #7612); and `gh run list`, `gh run view` and
 `gh run view --log`, which read a repository's workflow runs, jobs and job
 logs ([the Actions reads below](#actions-reads-and-the-one-redirect-the-broker-follows),
-#5737). Anything else, such as a re-run, release uploads
+#5737). Anything else, such as a re-run, release uploads, `/releases/assets/{id}`
 or `gh api` for another REST path, fails with HTTP 403 and
 `request_not_forwarded` ([Refusals](#refusals-an-agent-or-a-person-can-read-5057)). `gh` finds the repository from an SSH origin (`git@github.com:owner/repo`). In a
 checkout whose origin is `https://github.com/...`, Git reports the rewritten
@@ -4585,23 +4589,54 @@ a Pod, so a live Pod is always on it.
 - **GitHub, hosted.** Built and on (`GITHUB_INTERCEPTED`, #4001). With
   GitHub's hosts bound, the broker's rule for them is the local one above,
   with two differences:
-  - A request with no placeholder-shaped value is never forwarded, since the
-    credential service forwards nothing untouched. A Git request instead
-    gets GitHub's own challenge: 401 with
-    `WWW-Authenticate: Basic realm="GitHub"` and a fixed body, built by the
-    credential service, with no lease and no upstream call. Git then asks
-    its credential helper, which answers with the placeholder. The challenge
-    is given only when all of these hold:
-    - the host is `github.com`, never `api.github.com`;
-    - the request is on Git's smart-HTTP grammar: `GET …/info/refs` with
-      `service=git-upload-pack` or `service=git-receive-pack`, or
-      `POST …/git-upload-pack` or `POST …/git-receive-pack`;
-    - the binding selects the `github` slot.
+  - A request with no placeholder-shaped value is never forwarded untouched,
+    with two narrow `github.com`-only exceptions when the binding selects the
+    `github` slot:
+    1. **Git smart-HTTP challenge (#4001).** A Git request on `github.com`
+       (never `api.github.com`) gets GitHub's own challenge: 401 with
+       `WWW-Authenticate: Basic realm="GitHub"` and a fixed body, built by the
+       credential service, with no lease and no upstream call. Git then asks
+       its credential helper, which answers with the placeholder. The challenge
+       is given only when all of these hold:
+       - the host is `github.com`, never `api.github.com`;
+       - the request is on Git's smart-HTTP grammar: `GET …/info/refs` with
+         `service=git-upload-pack` or `service=git-receive-pack`, or
+         `POST …/git-upload-pack` or `POST …/git-receive-pack`;
+       - the binding selects the `github` slot.
 
-    The image's Git predates `http.proactiveAuth`, so without the challenge
-    its first `info/refs` request would fail. An anonymous clone of a public
-    repository therefore uses the GitHub connection in a Sandbox. Every other
-    request with no placeholder is refused as now (`selected_credential_only`).
+       The image's Git predates `http.proactiveAuth`, so without the challenge
+       its first `info/refs` request would fail. An anonymous clone of a public
+       repository therefore uses the GitHub connection in a Sandbox.
+    2. **Unauthenticated public release downloads (#7612).** Because every
+       personal credential profile attaches GitHub, `github.com` is always
+       intercepted and installers (`curl -fsSL`, `cargo-binstall`, `mise`,
+       `asdf`) download public release tarballs without credentials. A request
+       is forwarded unauthenticated to `github.com` — with no lease, no
+       credential read or injected, and no redirect followed by the broker —
+       only when all of these hold:
+       - the binding selects the `github` slot and `cw-egress` has already
+         admitted `github.com:443` under the Sandbox's network policy;
+       - the host is `github.com`, never `api.github.com`;
+       - the method is `GET` or `HEAD`, with an empty body (and no streamed
+         body) and no query string;
+       - the request carries zero credential headers (`Authorization`,
+         `x-api-key`, `x-goog-api-key`, `Proxy-Authorization`, `Cookie`);
+       - the path matches one of the public release download forms with safe,
+         non-traversal segments: `/<owner>/<repo>/releases/download/<tag…>/<asset>`,
+         `/<owner>/<repo>/releases/latest/download/<asset>`, or
+         `/<owner>/<repo>/releases/latest`.
+
+       GitHub answers with a `302 Found` to `release-assets.githubusercontent.com`
+       or `objects.githubusercontent.com` (or `404` for a private repository,
+       since zero credentials are sent). The guest client follows the redirect
+       through the Sandbox's own egress under its network policy, so no private
+       repository credential is leaked or over-scoped and asset bytes do not
+       stream through the credential service. Any request on those paths
+       carrying a foreign credential or cookie stays refused
+       (`selected_credential_only`), and any request carrying a placeholder
+       stays refused (`placeholder_outside_route`, zero lease).
+    Every other request with no placeholder is refused as now
+    (`selected_credential_only`).
   - Network policy: hosted policies are not enforced yet, and the loopback
     route serves GitHub whatever the policy says. The bound hosts serve it
     the same way, so binding them widens nothing. When hosted enforcement

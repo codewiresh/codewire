@@ -140,7 +140,22 @@ async fn every_other_request_without_a_placeholder_is_refused() {
         ),
         git("POST", "/owner/repo.git/git-upload-pack/x", "", &[]),
         git("POST", "/owner/repo.git/info/lfs/objects/batch", "", &[]),
-        git("GET", "/owner/repo/releases/download/v1/a.tar.gz", "", &[]),
+        git("GET", "/owner/repo/archive/refs/heads/main.zip", "", &[]),
+        git("GET", "/owner/repo/releases/tag/v1", "", &[]),
+        git(
+            "GET",
+            "/owner/repo/releases/download/v1/a.tar.gz",
+            "token=1",
+            &[],
+        ),
+        github(
+            "api.github.com",
+            "GET",
+            "/repos/koalaman/shellcheck/releases/tags/v0.11.0",
+            "",
+            &[],
+            b"",
+        ),
     ] {
         let target = format!(
             "{}{}?{}",
@@ -168,6 +183,183 @@ async fn every_other_request_without_a_placeholder_is_refused() {
     for recorded in [selecting, not_selecting] {
         assert_eq!(recorded.leases(), 0);
         assert!(recorded.outbound().is_empty());
+    }
+}
+
+/// Public GitHub release downloads without any credential header are forwarded
+/// unauthenticated on a hosted broker whose binding selects the `github` slot,
+/// with zero lease and zero broker token injected (#7612).
+#[tokio::test]
+async fn unauthenticated_public_release_downloads_are_forwarded_without_a_lease() {
+    for (method, path) in [
+        (
+            "GET",
+            "/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz",
+        ),
+        (
+            "HEAD",
+            "/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz",
+        ),
+        (
+            "GET",
+            "/kubernetes-sigs/kustomize/releases/download/kustomize/v5.6.0/kustomize_v5.6.0_linux_amd64.tar.gz",
+        ),
+        ("GET", "/owner/repo/releases/latest/download/tool.tar.gz"),
+        ("GET", "/owner/repo/releases/latest"),
+        ("GET", "/owner/repo/releases/download/v1.0/a%20file.tar.gz"),
+    ] {
+        let recorded = ours();
+        let broker = challenging(&recorded);
+        let (status, _, _) = collect(
+            broker
+                .execute_front_door(git(method, path, "", &[]))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}");
+        assert_eq!(recorded.leases(), 0, "{method} {path}");
+        assert_eq!(recorded.forwarded(), 1, "{method} {path}");
+        let outbound = recorded.outbound();
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(outbound[0].1, format!("https://github.com{path}"));
+        assert!(header(&outbound[0], "authorization").is_empty());
+        assert!(header(&outbound[0], "cookie").is_empty());
+        assert!(!carries(
+            &outbound[0],
+            std::str::from_utf8(crate::http_test_support::TOKEN).unwrap()
+        ));
+    }
+}
+
+/// On a hosted broker, release download paths carrying any foreign credential
+/// or cookie stay refused `selected_credential_only`, carrying any placeholder
+/// stay refused `placeholder_outside_route`, unselected bindings stay refused,
+/// and network policy refusal still wins before anything is sent (#7612).
+#[tokio::test]
+async fn release_downloads_with_credentials_or_unselected_binding_stay_refused() {
+    let path =
+        "/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz";
+    for headers in [
+        vec![("authorization", format!("Bearer {USERS_TOKEN}"))],
+        vec![("authorization", basic(USERS_TOKEN))],
+        vec![("cookie", "user_session=1".to_owned())],
+        vec![("x-api-key", USERS_TOKEN.to_owned())],
+    ] {
+        let recorded = ours();
+        let broker = challenging(&recorded);
+        let refused = broker
+            .execute_front_door(git("GET", path, "", &headers))
+            .await;
+        assert_eq!(
+            refused.err(),
+            Some(BrokerRequestError::SelectedCredentialOnly),
+            "{headers:?}"
+        );
+        assert_eq!(recorded.leases(), 0);
+        assert!(recorded.outbound().is_empty());
+    }
+    for placeholder in [OURS, THEIRS] {
+        for cred in [format!("Bearer {placeholder}"), basic(placeholder)] {
+            let recorded = ours();
+            let broker = challenging(&recorded);
+            let (status, _, body) = collect(
+                broker
+                    .execute_front_door(git("GET", path, "", &[("authorization", cred)]))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(contains(&body, "Git LFS is not served"));
+            assert_eq!(recorded.leases(), 0);
+            assert!(recorded.outbound().is_empty());
+        }
+    }
+    // Unselected github slot stays refused.
+    let recorded = ours();
+    let unselected = recorded
+        .broker_without_answer()
+        .with_untouched_forwards_refused();
+    assert_eq!(
+        unselected
+            .execute_front_door(git("GET", path, "", &[]))
+            .await
+            .err(),
+        Some(BrokerRequestError::SelectedCredentialOnly)
+    );
+    assert_eq!(recorded.leases(), 0);
+    assert!(recorded.outbound().is_empty());
+
+    // Network policy refusing GitHub still blocks before forwarding.
+    let recorded = ours();
+    let denied = challenging(&recorded).with_network_policy_allowing_github(false);
+    let (status, _, body) = collect(
+        denied
+            .execute_front_door(git("GET", path, "", &[]))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(contains(&body, "network policy"));
+    assert_eq!(recorded.leases(), 0);
+    assert!(recorded.outbound().is_empty());
+}
+
+/// Authenticated read-only release metadata on `api.github.com` is served with
+/// this environment's placeholder, while release asset downloads and release
+/// writes remain refused `placeholder_outside_route` without a lease (#7612).
+#[tokio::test]
+async fn authenticated_release_metadata_is_served_while_asset_downloads_and_writes_stay_refused() {
+    let auth = [("authorization", format!("token {OURS}"))];
+    for (path, query) in [
+        ("/repos/koalaman/shellcheck/releases", "per_page=10&page=1"),
+        ("/repos/koalaman/shellcheck/releases/latest", ""),
+        ("/repos/koalaman/shellcheck/releases/tags/v0.11.0", ""),
+        (
+            "/repos/kubernetes-sigs/kustomize/releases/tags/kustomize/v5.6.0",
+            "",
+        ),
+        ("/repos/koalaman/shellcheck/releases/42", ""),
+        ("/repos/koalaman/shellcheck/releases/42/assets", "page=1"),
+    ] {
+        let recorded = ours();
+        let broker = challenging(&recorded);
+        let (status, _, _) = collect(
+            broker
+                .execute_front_door(github("api.github.com", "GET", path, query, &auth, b""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(recorded.leases(), 1, "{path}");
+        assert_eq!(recorded.forwarded(), 0, "{path}");
+        assert!(!carries(&recorded.outbound()[0], OURS));
+    }
+    for (method, path) in [
+        ("GET", "/repos/koalaman/shellcheck/releases/assets/7"),
+        ("POST", "/repos/koalaman/shellcheck/releases"),
+        ("PATCH", "/repos/koalaman/shellcheck/releases/42"),
+        ("DELETE", "/repos/koalaman/shellcheck/releases/42"),
+        ("POST", "/repos/koalaman/shellcheck/releases/42/assets"),
+        ("POST", "/repos/koalaman/shellcheck/releases/generate-notes"),
+    ] {
+        let recorded = ours();
+        let broker = challenging(&recorded);
+        let (status, _, body) = collect(
+            broker
+                .execute_front_door(github("api.github.com", method, path, "", &auth, b""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "placeholder_outside_route", "{method} {path}");
+        assert_eq!(recorded.leases(), 0, "{method} {path}");
+        assert!(recorded.outbound().is_empty(), "{method} {path}");
     }
 }
 

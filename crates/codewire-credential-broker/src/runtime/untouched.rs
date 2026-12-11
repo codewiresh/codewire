@@ -10,18 +10,27 @@
 //! here with the URL it would dial, never a name the request gives, and a
 //! refused request is answered the same whatever it carried.
 //!
-//! One exception, hosted only: where the binding selects the `github` slot,
-//! a Git smart-HTTP request to `github.com` that carries no placeholder gets
-//! GitHub's own challenge instead of the refusal, so Git asks its credential
-//! helper, which answers with the placeholder (#4001; docs/dev/
-//! SECRETS-AND-CREDENTIALS.md, "GitHub, hosted"). Nothing is leased for it
-//! and nothing is sent upstream.
+//! Two exceptions, hosted only, where the binding selects the `github` slot:
+//!
+//! 1. A Git smart-HTTP request to `github.com` that carries no placeholder gets
+//!    GitHub's own challenge instead of the refusal, so Git asks its credential
+//!    helper, which answers with the placeholder (#4001; docs/dev/
+//!    SECRETS-AND-CREDENTIALS.md, "GitHub, hosted"). Nothing is leased for it
+//!    and nothing is sent upstream.
+//! 2. An unauthenticated `GET` or `HEAD` to `github.com`'s public release
+//!    download paths (`/<owner>/<repo>/releases/download/<tag…>/<asset>`,
+//!    `/<owner>/<repo>/releases/latest/download/<asset>`, or
+//!    `/<owner>/<repo>/releases/latest`), with no query, no body and zero
+//!    credential headers, is forwarded without a lease or credential so public
+//!    release installers receive GitHub's `302` and fetch the asset through the
+//!    Sandbox's own egress (#7612).
 
 use std::collections::BTreeSet;
 
-use http::Method;
+use http::{HeaderMap, Method};
 use url::Url;
 
+use super::swap::CREDENTIAL_HEADERS;
 use super::{BrokerRequestError, OpenAiBroker};
 use crate::network::RouteHost;
 
@@ -103,6 +112,140 @@ impl UntouchedForwards {
         ) && host == RouteHost::GitHub
             && git_smart_http(method, path, query)
     }
+
+    /// Whether an unauthenticated public GitHub release download may be
+    /// forwarded without a lease or credential on a hosted broker whose
+    /// binding selects the `github` slot (#7612; docs/dev/
+    /// SECRETS-AND-CREDENTIALS.md, "GitHub, hosted"). Locally this returns
+    /// `false` so [`Self::check`] keeps enforcing the local network policy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn allows_public_github_release_download(
+        &self,
+        host: RouteHost,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: &[u8],
+        streamed_body: bool,
+    ) -> bool {
+        matches!(
+            self,
+            Self::Refused {
+                git_challenge: true
+            }
+        ) && host == RouteHost::GitHub
+            && matches!(*method, Method::GET | Method::HEAD)
+            && query.is_none_or(str::is_empty)
+            && body.is_empty()
+            && !streamed_body
+            && !CREDENTIAL_HEADERS
+                .iter()
+                .any(|name| headers.contains_key(name))
+            && public_github_release_path(path)
+    }
+}
+
+/// Public GitHub release download paths admitted unauthenticated on
+/// `github.com` (#7612):
+/// - `/<owner>/<repo>/releases/download/<tag...>/<asset>` (1..=6 tag segments)
+/// - `/<owner>/<repo>/releases/latest/download/<asset>`
+/// - `/<owner>/<repo>/releases/latest`
+pub(crate) fn public_github_release_path(path: &str) -> bool {
+    if path.len() > 2048 || !path.starts_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = path[1..].split('/').collect();
+    match parts.as_slice() {
+        [owner, repo, "releases", "latest"] => {
+            valid_github_repo_segment(owner) && valid_github_repo_segment(repo)
+        }
+        [owner, repo, "releases", "latest", "download", asset] => {
+            valid_github_repo_segment(owner)
+                && valid_github_repo_segment(repo)
+                && valid_release_path_segment(asset)
+        }
+        [owner, repo, "releases", "download", tail @ ..] if (2..=7).contains(&tail.len()) => {
+            valid_github_repo_segment(owner)
+                && valid_github_repo_segment(repo)
+                && tail.iter().all(|part| valid_release_path_segment(part))
+        }
+        _ => false,
+    }
+}
+
+fn valid_github_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && !matches!(segment, "." | "..")
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_release_path_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment.len() > 256 {
+        return false;
+    }
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' {
+            let (Some(&hi), Some(&lo)) = (bytes.get(index + 1), bytes.get(index + 2)) else {
+                return false;
+            };
+            let (Some(hi), Some(lo)) = (hex_nibble(hi), hex_nibble(lo)) else {
+                return false;
+            };
+            let value = (hi << 4) | lo;
+            if value < 0x20 || value == 0x7f || matches!(value, b'/' | b'\\') {
+                return false;
+            }
+            decoded.push(value);
+            index += 3;
+        } else {
+            if !is_safe_release_raw_byte(byte) {
+                return false;
+            }
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    decoded.as_slice() != b"." && decoded.as_slice() != b".."
+}
+
+fn is_safe_release_raw_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'_'
+                | b'.'
+                | b'~'
+                | b'+'
+                | b'@'
+                | b':'
+                | b','
+                | b'('
+                | b')'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b';'
+                | b'='
+        )
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The services Git's smart HTTP names: fetch and push.
@@ -181,208 +324,4 @@ impl<P, U> OpenAiBroker<P, U> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn url(raw: &str) -> Url {
-        Url::parse(raw).unwrap()
-    }
-
-    #[test]
-    fn a_broker_started_without_an_answer_refuses_every_untouched_forward() {
-        assert_eq!(
-            UntouchedForwards::default()
-                .check(&url("https://api.anthropic.com/v1/messages"), false),
-            Err(BrokerRequestError::NameNotAllowed)
-        );
-    }
-
-    #[test]
-    fn only_a_named_host_on_443_is_forwarded() {
-        let rule = UntouchedForwards::AllowedHosts(["api.anthropic.com".to_owned()].into());
-        assert_eq!(
-            rule.check(&url("https://api.anthropic.com/v1/messages"), false),
-            Ok(())
-        );
-        assert_eq!(
-            rule.check(&url("https://API.Anthropic.com/v1/messages"), false),
-            Ok(())
-        );
-        for refused in [
-            "https://chatgpt.com/backend-api/codex",
-            "https://api.anthropic.com:8443/v1/messages",
-            "http://api.anthropic.com/v1/messages",
-        ] {
-            assert_eq!(
-                rule.check(&url(refused), false),
-                Err(BrokerRequestError::NameNotAllowed),
-                "{refused}"
-            );
-        }
-    }
-
-    /// A `*.` entry lets through only a routed forward to a name exactly one
-    /// label under a routed suffix; it never stands in for an exact host, and
-    /// one for any other suffix counts for nothing.
-    #[test]
-    fn a_routed_suffix_entry_allows_only_a_routed_forward_one_label_under_it() {
-        let rule = UntouchedForwards::AllowedHosts(
-            ["*.chatgpt.com".to_owned(), "*.example.com".to_owned()].into(),
-        );
-        assert_eq!(
-            rule.check(
-                &url("https://a.chatgpt.com/backend-api/codex/responses"),
-                true
-            ),
-            Ok(())
-        );
-        for (target, routed) in [
-            ("https://a.chatgpt.com/backend-api/codex/responses", false),
-            ("https://a.b.chatgpt.com/backend-api/codex/responses", true),
-            ("https://chatgpt.com/backend-api/codex/responses", true),
-            ("https://a.example.com/", true),
-            (
-                "https://a.chatgpt.com:8443/backend-api/codex/responses",
-                true,
-            ),
-        ] {
-            assert_eq!(
-                rule.check(&url(target), routed),
-                Err(BrokerRequestError::NameNotAllowed),
-                "{target} {routed}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_hosted_broker_refuses_whatever_is_allowed() {
-        for git_challenge in [false, true] {
-            for target in [
-                "https://api.anthropic.com/v1/messages",
-                "https://github.com/owner/repo.git/info/refs?service=git-upload-pack",
-            ] {
-                assert_eq!(
-                    UntouchedForwards::Refused { git_challenge }.check(&url(target), false),
-                    Err(BrokerRequestError::SelectedCredentialOnly)
-                );
-            }
-        }
-    }
-
-    /// GitHub's challenge needs every condition: a hosted broker whose
-    /// binding selects the `github` slot, `github.com`, and Git's smart-HTTP
-    /// grammar exactly. Each request here fails exactly one of them.
-    #[test]
-    fn only_gits_smart_http_to_github_com_is_challenged_and_only_when_github_is_selected() {
-        let selected = UntouchedForwards::Refused {
-            git_challenge: true,
-        };
-        let challenged = |forwards: &UntouchedForwards, host, method, path, query| {
-            forwards.challenges_git(host, &method, path, query)
-        };
-        let grammar = [
-            (
-                Method::GET,
-                "/owner/repo.git/info/refs",
-                Some("service=git-upload-pack"),
-            ),
-            (
-                Method::GET,
-                "/owner/repo/info/refs",
-                Some("service=git-receive-pack"),
-            ),
-            (Method::POST, "/owner/repo.git/git-upload-pack", None),
-            (Method::POST, "/owner/repo.git/git-receive-pack", None),
-        ];
-        for (method, path, query) in grammar.clone() {
-            assert!(
-                challenged(&selected, RouteHost::GitHub, method.clone(), path, query),
-                "{method} {path}"
-            );
-            // Never on the API's host.
-            assert!(!challenged(
-                &selected,
-                RouteHost::GitHubApi,
-                method.clone(),
-                path,
-                query
-            ));
-            // Never unless the binding selects the github slot, and never on
-            // a broker that may forward.
-            for other in [
-                UntouchedForwards::Refused {
-                    git_challenge: false,
-                },
-                UntouchedForwards::AllowedHosts(["github.com".to_owned()].into()),
-                UntouchedForwards::default(),
-            ] {
-                assert!(!challenged(
-                    &other,
-                    RouteHost::GitHub,
-                    method.clone(),
-                    path,
-                    query
-                ));
-            }
-        }
-        for (method, path, query) in [
-            // A service Git does not fetch or push with, or none.
-            (
-                Method::GET,
-                "/owner/repo.git/info/refs",
-                Some("service=git-upload-archive"),
-            ),
-            (
-                Method::GET,
-                "/owner/repo.git/info/refs",
-                Some("service=git-upload-pack&x=1"),
-            ),
-            (
-                Method::GET,
-                "/owner/repo.git/info/refs",
-                Some("x=1&service=git-upload-pack"),
-            ),
-            (Method::GET, "/owner/repo.git/info/refs", Some("service=")),
-            (Method::GET, "/owner/repo.git/info/refs", Some("")),
-            (Method::GET, "/owner/repo.git/info/refs", None),
-            // An extra path suffix, or none before the suffix.
-            (
-                Method::GET,
-                "/owner/repo.git/info/refs/x",
-                Some("service=git-upload-pack"),
-            ),
-            (
-                Method::GET,
-                "/owner/repo.git/info/refsx",
-                Some("service=git-upload-pack"),
-            ),
-            (Method::GET, "/info/refs", Some("service=git-upload-pack")),
-            (Method::POST, "/owner/repo.git/git-upload-pack/x", None),
-            (Method::POST, "/git-receive-pack", None),
-            (Method::POST, "/owner/repo.git/info/lfs/objects/batch", None),
-            // A query on a POST, or the other method for a path.
-            (
-                Method::POST,
-                "/owner/repo.git/git-upload-pack",
-                Some("service=git-upload-pack"),
-            ),
-            (
-                Method::POST,
-                "/owner/repo.git/info/refs",
-                Some("service=git-upload-pack"),
-            ),
-            (Method::GET, "/owner/repo.git/git-upload-pack", None),
-            (Method::PUT, "/owner/repo.git/git-receive-pack", None),
-            (
-                Method::HEAD,
-                "/owner/repo.git/info/refs",
-                Some("service=git-upload-pack"),
-            ),
-        ] {
-            assert!(
-                !challenged(&selected, RouteHost::GitHub, method.clone(), path, query),
-                "{method} {path} {query:?}"
-            );
-        }
-    }
-}
+mod tests;
