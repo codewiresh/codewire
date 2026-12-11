@@ -13,7 +13,9 @@ use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 
 mod batch;
-pub use batch::{take_for_user_batched, take_for_user_batched_for_tier};
+pub use batch::{
+    take_for_user_batched, take_for_user_batched_for_tier, take_for_user_batched_with_default,
+};
 
 /// Organization billing tier that selects a tier-aware limit's fallback code
 /// default when neither `rate_limit_overrides` nor `rate_limit_settings`
@@ -450,6 +452,18 @@ pub async fn max_in_force_for_tier(
     user_id: Option<&str>,
     tier: DefaultTier,
 ) -> Result<i32, sqlx::Error> {
+    max_in_force_with_default(connection, limit, user_id, limit.default_max_for_tier(tier)).await
+}
+
+/// The count in force for `limit` with an explicit fallback `default_max`
+/// (#7536): `user_id`'s override where the limit is counted per user, else the
+/// admin's global count, else `default_max`.
+pub async fn max_in_force_with_default(
+    connection: &mut PgConnection,
+    limit: &Limit,
+    user_id: Option<&str>,
+    default_max: i32,
+) -> Result<i32, sqlx::Error> {
     let user_id = user_id.filter(|_| limit.per_user);
     let set: Option<i32> = sqlx::query_scalar(
         r#"SELECT COALESCE(
@@ -461,7 +475,7 @@ pub async fn max_in_force_for_tier(
     .bind(limit.name)
     .fetch_one(connection)
     .await?;
-    Ok(set.unwrap_or_else(|| limit.default_max_for_tier(tier)))
+    Ok(set.unwrap_or(default_max))
 }
 
 /// Counts one request by `user_id` against a per-user `limit`, at the count
@@ -484,7 +498,19 @@ pub async fn take_for_user_with_tier(
     user_id: &str,
     tier: DefaultTier,
 ) -> Result<Decision, sqlx::Error> {
-    batch::take_one_for_user(connection, limit, user_id, limit.default_max_for_tier(tier)).await
+    take_for_user_with_default(connection, limit, user_id, limit.default_max_for_tier(tier)).await
+}
+
+/// Counts one request by `user_id` against a per-user `limit` using an
+/// explicit `default_max` (#7536) when neither a per-user override nor a
+/// global setting is configured.
+pub async fn take_for_user_with_default(
+    connection: &mut PgConnection,
+    limit: &Limit,
+    user_id: &str,
+    default_max: i32,
+) -> Result<Decision, sqlx::Error> {
+    batch::take_one_for_user(connection, limit, user_id, default_max).await
 }
 
 /// Counts one request against a limit with no per-user count, such as the

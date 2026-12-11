@@ -429,33 +429,37 @@ Deleting the row returns the default.
 
 ### Sandbox creation limits
 
-Orchestration bounds cloud Sandbox creation per user with two fixed-window
-counters (`sandbox_create` per minute and `sandbox_create_hourly` per hour)
-backed by PostgreSQL (#3297, #7338). The default cap depends on the target
-organization's billing state stored in PostgreSQL (zero Stripe API calls on
-the create path):
+Orchestration bounds cloud Sandbox creation and starts per user with fixed-window
+counters (`sandbox_create` per minute, `sandbox_create_hourly` per hour, and
+`sandbox_start` per minute) backed by PostgreSQL (#3297, #7338, #7536). The
+default cap depends on the target organization's billing plan and card state in
+PostgreSQL (`organizations` joined to `billing_plan_definitions`, with zero
+Stripe API calls on the create or start path):
 
-- **Free / no-card organizations** (no saved payment card, no active paid plan,
-  and not billing-exempt): **10 creates/minute** and **60 creates/hour**.
-- **Paid, card-on-file, or billing-exempt organizations** — organizations with
-  a saved payment card (`organizations.has_payment_method = true`), an active
-  paid plan (`payg`, `pro`, or `max` in status `active`, `trialing`, or
-  `past_due`), `billing_exempt = true`, or `rate_card = 'unlimited'`:
-  **120 creates/minute** and **1,000 creates/hour**.
+| Plan / State | `sandbox_create` (/min) | `sandbox_create_hourly` (/hr) | `sandbox_start` (/min) |
+|---|---|---|---|
+| **Free / no card** (no saved card, no active plan, not exempt) | 10 | 60 | 10 |
+| **Pay as you go (`payg`)** or saved card with no active plan | 20 | 200 | 20 |
+| **Pro (`pro`)** | 120 | 1,200 | 120 |
+| **Max (`max`)** | 360 | 4,500 | 360 |
+| **Ultra (`ultra`)**, `billing_exempt = true`, or `rate_card = 'unlimited'` | 720 | 15,000 | 720 |
 
-`codewire-billing` keeps `organizations.has_payment_method` synced with Stripe
-whenever a card setup finishes, a card is removed, saved cards are listed, or
-payment methods are reconciled from Stripe. If the tier lookup or counter read
-fails, orchestration fails closed with `503 rate_limit_unavailable`.
+Active plan statuses are `active`, `trialing`, and `past_due`; canceled,
+incomplete, unpaid, or paused plans without a saved card fall back to the free
+defaults. `codewire-billing` keeps `organizations.has_payment_method` synced
+with Stripe whenever a card setup finishes, a card is removed, saved cards are
+listed, or payment methods are reconciled from Stripe. If the tier lookup or
+counter read fails, orchestration fails closed with `503 rate_limit_unavailable`.
 
 Effective cap precedence (highest wins):
 
 1. Per-user `rate_limit_overrides` row for `(user_id, name)` — can raise a
-   specific user above the tier default or throttle an individual user below it.
+   specific user above the plan default or throttle an individual user below it.
 2. Global `rate_limit_settings` row for `name`.
-3. Paid / card-on-file / billing-exempt tier default (120/min, 1,000/hr) when
-   the target organization qualifies.
-4. Free default (10/min, 60/hr).
+3. Organization's plan / card-on-file / billing-exempt default from
+   `billing_plan_definitions` (or `payg` fallback for card-on-file without a
+   plan, or `ultra` cap for billing-exempt / `unlimited`).
+4. Free default (10/min creates, 60/hr creates, 10/min starts).
 
 To set a per-user override in SQL:
 

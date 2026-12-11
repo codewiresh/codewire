@@ -38,10 +38,37 @@ pub(crate) struct PublicPlanLimits {
     pub(crate) max_memory_gib: i32,
     pub(crate) max_disk_gib: i32,
     pub(crate) max_team_members: Option<i32>,
+    pub(crate) max_creates_per_minute: i32,
+    pub(crate) max_creates_per_hour: i32,
+    pub(crate) max_starts_per_minute: i32,
+}
+
+fn plan_rate_limit_defaults(plan_key: &str) -> (i32, i32, i32) {
+    match plan_key {
+        "payg" => (20, 200, 20),
+        "pro" => (120, 1_200, 120),
+        "ultra" => (720, 15_000, 720),
+        _ => (360, 4_500, 360),
+    }
+}
+
+fn format_thousands(n: i32) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 impl PublicPlanLimits {
     pub(crate) fn fallback_for(plan_key: &str) -> Self {
+        let (max_creates_per_minute, max_creates_per_hour, max_starts_per_minute) =
+            plan_rate_limit_defaults(plan_key);
         match plan_key {
             "payg" => Self {
                 plan_key: "payg".to_owned(),
@@ -50,6 +77,9 @@ impl PublicPlanLimits {
                 max_memory_gib: 16,
                 max_disk_gib: DEFAULT_DISK_GB as i32,
                 max_team_members: Some(1),
+                max_creates_per_minute,
+                max_creates_per_hour,
+                max_starts_per_minute,
             },
             "pro" => Self {
                 plan_key: "pro".to_owned(),
@@ -58,6 +88,9 @@ impl PublicPlanLimits {
                 max_memory_gib: 16,
                 max_disk_gib: DEFAULT_DISK_GB as i32,
                 max_team_members: Some(5),
+                max_creates_per_minute,
+                max_creates_per_hour,
+                max_starts_per_minute,
             },
             "ultra" => Self {
                 plan_key: "ultra".to_owned(),
@@ -66,6 +99,9 @@ impl PublicPlanLimits {
                 max_memory_gib: codewire_project::compute_defaults::HOSTED_MAX_MEMORY_GIB as i32,
                 max_disk_gib: codewire_project::compute_defaults::HOSTED_MAX_DISK_GIB as i32,
                 max_team_members: None,
+                max_creates_per_minute,
+                max_creates_per_hour,
+                max_starts_per_minute,
             },
             _ => Self {
                 plan_key: "max".to_owned(),
@@ -74,8 +110,31 @@ impl PublicPlanLimits {
                 max_memory_gib: codewire_project::compute_defaults::HOSTED_MAX_MEMORY_GIB as i32,
                 max_disk_gib: codewire_project::compute_defaults::HOSTED_MAX_DISK_GIB as i32,
                 max_team_members: None,
+                max_creates_per_minute,
+                max_creates_per_hour,
+                max_starts_per_minute,
             },
         }
+    }
+
+    pub(crate) fn create_rate_card_line(&self) -> String {
+        format!(
+            "Up to {} creates/min · {}/hr",
+            format_thousands(self.max_creates_per_minute),
+            format_thousands(self.max_creates_per_hour),
+        )
+    }
+
+    pub(crate) fn create_rate_table_cell(&self) -> String {
+        format!(
+            "{} / min · {} / hr",
+            format_thousands(self.max_creates_per_minute),
+            format_thousands(self.max_creates_per_hour),
+        )
+    }
+
+    pub(crate) fn start_rate_table_cell(&self) -> String {
+        format!("{} / min", format_thousands(self.max_starts_per_minute))
     }
 
     pub(crate) fn sandboxes_card_line(&self) -> String {
@@ -211,13 +270,20 @@ async fn read(state: &AppState) -> Option<Rates> {
     let plans = response
         .plans
         .into_iter()
-        .map(|plan| PublicPlanLimits {
-            plan_key: plan.plan_key,
-            max_concurrent_sandboxes: plan.max_concurrent_sandboxes,
-            max_vcpu: plan.max_vcpu,
-            max_memory_gib: plan.max_memory_gib,
-            max_disk_gib: plan.max_disk_gib,
-            max_team_members: plan.max_team_members,
+        .map(|plan| {
+            let (max_creates_per_minute, max_creates_per_hour, max_starts_per_minute) =
+                plan_rate_limit_defaults(&plan.plan_key);
+            PublicPlanLimits {
+                plan_key: plan.plan_key,
+                max_concurrent_sandboxes: plan.max_concurrent_sandboxes,
+                max_vcpu: plan.max_vcpu,
+                max_memory_gib: plan.max_memory_gib,
+                max_disk_gib: plan.max_disk_gib,
+                max_team_members: plan.max_team_members,
+                max_creates_per_minute,
+                max_creates_per_hour,
+                max_starts_per_minute,
+            }
         })
         .collect();
     Some(Rates {
@@ -543,6 +609,13 @@ mod tests {
         assert!(html.contains("$0.05 per vCPU-hour"));
         assert!(html.contains(r#"data-pricing-cost="total">$0.2232</output>"#));
         assert!(html.contains("Up to 75 concurrent sandboxes"));
+        assert!(html.contains("Up to 120 creates/min · 1,200/hr"));
+        assert!(html.contains("Up to 360 creates/min · 4,500/hr"));
+        assert!(html.contains("Up to 720 creates/min · 15,000/hr"));
+        assert!(html.contains("20 / min · 200 / hr"));
+        assert!(html.contains("120 / min · 1,200 / hr"));
+        assert!(html.contains("360 / min · 4,500 / hr"));
+        assert!(html.contains("720 / min · 15,000 / hr"));
         assert!(html.contains("Up to 12 vCPU · 24 GB RAM · 160 GB disk"));
         assert!(html.contains("Up to 8 teammates"));
         assert!(!html.contains("Prices can’t be shown right now."));

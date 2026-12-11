@@ -69,13 +69,7 @@ pub(crate) async fn start_environment_core(
                 }
             }
 
-            take_user_rate_limit(
-                &state.pool,
-                &rate_limit::SANDBOX_START,
-                &user.user_id,
-                "sandbox starts",
-            )
-            .await?;
+            crate::api::create::take_start_limit(&state.pool, &user.user_id, org_id).await?;
 
             // Starting resumes compute allocation: the quota is checked and
             // the start intent recorded under the organization row lock.

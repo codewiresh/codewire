@@ -793,37 +793,47 @@ Issue: #6659, #7412.
       was admitted (`rc=0`).
   - Production: not yet observed.
 
-## 17. `billing-create-rate-limits`: paid and card-on-file sandbox creation rate limits
+## 17. `billing-create-rate-limits`: plan-based sandbox creation and start rate limits
 
-Issue: #7338. The configuration and precedence rules are in
+Issues: #7338, #7536. The configuration and precedence rules are in
 [`docs/CONFIGURATION.md`](../CONFIGURATION.md#sandbox-creation-limits).
 
 - **Entry points:** `cw create --cloud`, `POST /organizations/{org_id}/environments`,
-  and `CreateEnvironment` on the Connect API.
+  `CreateEnvironment` on the Connect API, `cw start --cloud`,
+  `POST /organizations/{org_id}/environments/{id}/start`, and `StartEnvironment`.
 - **States to exercise:**
   - free organization with no saved card, no active paid plan, and no billing
-    exemption: stays capped at 10 sandbox creates a minute (`sandbox_create`)
-    and 60 an hour (`sandbox_create_hourly`);
-  - organization with a saved card on file (`organizations.has_payment_method = true`),
-    an active paid plan (`payg`, `pro`, or `max`), `billing_exempt = true`, or
-    the `unlimited` rate card: defaults automatically to 120 creates a minute
-    and 1,000 an hour, admitting a 100-way concurrent burst without manual
-    `rate_limit_overrides` SQL;
+    exemption: stays capped at 10 sandbox creates a minute (`sandbox_create`),
+    60 an hour (`sandbox_create_hourly`), and 10 starts a minute (`sandbox_start`);
+  - Pay as you go (`payg`) or an organization with a saved card on file
+    (`organizations.has_payment_method = true`) and no active paid plan:
+    defaults to 20 creates a minute, 200 an hour, and 20 starts a minute;
+  - Pro (`pro`): defaults to 120 creates a minute, 1,200 an hour, and 120
+    starts a minute (admitting a 100-way concurrent burst without manual
+    `rate_limit_overrides` SQL);
+  - Max (`max`): defaults to 360 creates a minute, 4,500 an hour, and 360
+    starts a minute;
+  - Ultra (`ultra`), `billing_exempt = true`, or the `unlimited` rate card:
+    defaults to 720 creates a minute, 15,000 an hour, and 720 starts a minute;
   - removing the last saved card from an organization with no active paid plan:
     refreshes `organizations.has_payment_method = false` so subsequent creates
-    return to the 10/min and 60/hr defaults;
+    and starts return to the 10/min, 60/hr, and 10/min defaults;
   - per-user `rate_limit_overrides` and global `rate_limit_settings` rows:
-    per-user overrides take highest precedence (both raising above 120/min and
-    throttling a paid user below 10/min), followed by global
-    `rate_limit_settings`, followed by the organization's tier default.
+    per-user overrides take highest precedence (both raising above the plan
+    default and throttling a paid user below 10/min), followed by global
+    `rate_limit_settings`, followed by the organization's plan/tier default.
 - **Driving it:** on Dev, issue more than 10 sandbox creates in a minute against
-  a free/no-card organization (expecting 429 `rate_limited` after 10), then run
-  a burst above 10 (up to 100 concurrent creates) against a paid/card-on-file
-  organization without any `rate_limit_overrides` row.
+  a free/no-card organization (expecting 429 `rate_limited` after 10), then
+  exercise creates and starts above 10/min against `payg`/card-on-file (20/min),
+  `pro` (120/min, including a 100-way concurrent burst), `max` (360/min), and
+  `ultra`/exempt (720/min) organizations without any `rate_limit_overrides` row.
+  Also inspect `/pricing` to confirm each plan card and the comparison table
+  display the matching creation and start rate limits.
 - **Proof:** the free organization refuses the 11th create with "at most 10
-  sandbox creates a minute"; the paid/card-on-file organization admits up to
-  120/min and 1,000/hr with zero Stripe API calls on the create path, and an
-  explicit `rate_limit_overrides` row still overrides the effective cap.
+  sandbox creates a minute"; each paid plan admits up to its configured
+  `billing_plan_definitions` create and start rates with zero Stripe API calls
+  on the create/start path; `/pricing` matches the live limits; and an explicit
+  `rate_limit_overrides` row still overrides the effective cap.
 - **Observed:**
   - Dev, 2026-12-07, Dev running source `2176b94711` (`codewire/deploy`
     `1e3e126c37`, `services` `sha256:acc5f6c8dae2`, migration `0103` applied,
@@ -859,10 +869,12 @@ Issue: #7338. The configuration and precedence rules are in
       `walk-7338-paid-01`..`15`) confirmed `state = destroyed` in Postgres and
       `cw ls --cloud` returned `[]` (0 active/non-destroyed sandboxes
       remaining) in both organizations.
-    - Not yet observed live on Dev (covered by Postgres DB/unit tests in
-      #7339): removing the last saved card to return to 10/min, hourly 60 vs.
-      1,000 cap exhaustion, 100-way concurrent burst, and explicit
-      `rate_limit_overrides` precedence.
+    - Not yet observed live on Dev (#7536): per-plan create and start caps
+      (`payg` 20/200/20, `pro` 120/1,200/120, `max` 360/4,500/360, `ultra` and
+      exempt 720/15,000/720), `/pricing` displaying the creation and start rate
+      rows, removing the last saved card to return to 10/60/10, hourly cap
+      exhaustion, 100-way concurrent burst, and explicit `rate_limit_overrides`
+      precedence.
   - Production: not yet observed.
 
 ## 18. `billing-signup-credit`: $20 free compute on signup without adding a card

@@ -308,7 +308,21 @@ pub async fn take_for_user_batched_for_tier(
     user_id: &str,
     tier: DefaultTier,
 ) -> Result<Decision, sqlx::Error> {
-    let default_max = limit.default_max_for_tier(tier);
+    take_for_user_batched_with_default(pool, limit, user_id, limit.default_max_for_tier(tier)).await
+}
+
+/// Counts one request by `user_id` against `limit`, using an explicit
+/// `default_max` (for example, a plan-based cap from
+/// `billing_plan_definitions`, #7536) when neither `rate_limit_overrides` nor
+/// `rate_limit_settings` specifies a count. Concurrent in-process bursts for
+/// the same `(pool, limit, user_id)` coalesce into a single atomic Postgres
+/// increment while evaluating each waiter against its own `default_max`.
+pub async fn take_for_user_batched_with_default(
+    pool: &PgPool,
+    limit: &Limit,
+    user_id: &str,
+    default_max: i32,
+) -> Result<Decision, sqlx::Error> {
     let key = BatchKey {
         pool_id: pool_identity(pool),
         limit_name: limit.name,

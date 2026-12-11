@@ -44,7 +44,7 @@ async fn oci_image_cache_entries_enforces_invariants_and_rolls_back_cleanly() ->
             fp_0113 == PREV_FINGERPRINT_0113,
             "unexpected 0113 fingerprint: {fp_0113}"
         );
-        ensure_schema(&test_db.url).await?;
+        through(114).run(&pool).await?;
 
         // 2. Insert a valid pending entry and reject malformed key/snapshot/state rows.
         sqlx::query(

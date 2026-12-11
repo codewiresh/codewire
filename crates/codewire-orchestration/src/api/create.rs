@@ -30,7 +30,7 @@ use crate::worker::create::SandboxWorkerCfg;
 pub(crate) mod environment_name;
 mod rate_limits;
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use rate_limits::take_create_limits;
+pub(crate) use rate_limits::{take_create_limits, take_start_limit};
 
 /// Confidential volumes keep their own, smaller limit: the guest-encrypted
 /// raw-block profile is sized at create and never expands. A confidential
@@ -1397,18 +1397,21 @@ struct CreateOrgAdmissionRow {
     max_memory_mb: Option<i32>,
     plan_key: Option<String>,
     plan_max_concurrent_sandboxes: Option<i32>,
+    plan_creates_per_minute: Option<i32>,
+    plan_creates_per_hour: Option<i32>,
+    plan_starts_per_minute: Option<i32>,
 }
 
 struct CreateOrgAdmissionContext {
-    rate_limit_tier: codewire_server_core::rate_limit::DefaultTier,
+    rate_limits: rate_limits::SandboxRateLimits,
     quota_row: crate::quota::OrgQuotaRow,
 }
 
-/// Loads live organization membership, rate-limit billing tier, and quota rows
+/// Loads live organization membership, plan rate-limit defaults, and quota rows
 /// in one Postgres round-trip instead of three separate queries before
-/// `insert_environment` (#7140). Preserves exact `org_not_found` and fail-closed
-/// `DefaultTier::Free` semantics; `insert_environment_attempt` still re-locks
-/// `organizations` and `org_members` atomically at write time.
+/// `insert_environment` (#7140, #7536). Preserves exact `org_not_found` and
+/// fail-closed `SandboxRateLimits::FREE` semantics; `insert_environment_attempt`
+/// still re-locks `organizations` and `org_members` atomically at write time.
 async fn load_create_org_admission_context(
     pool: &PgPool,
     user: &AuthUser,
@@ -1433,7 +1436,10 @@ async fn load_create_org_admission_context(
                   q.max_cpu_millicores,
                   q.max_memory_mb,
                   d.plan_key,
-                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes
+                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes,
+                  pd.max_creates_per_minute AS plan_creates_per_minute,
+                  pd.max_creates_per_hour AS plan_creates_per_hour,
+                  pd.max_starts_per_minute AS plan_starts_per_minute
              FROM org_members m
              JOIN organizations o ON o.id = m.org_id
              LEFT JOIN environment_quotas q ON q.org_id = o.id
@@ -1441,6 +1447,7 @@ async fn load_create_org_admission_context(
                ON os.org_id = o.id
               AND os.status IN ('active', 'trialing', 'past_due')
              LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+             LEFT JOIN billing_plan_definitions pd ON pd.plan_key = o.billing_plan
             WHERE m.org_id = $1 AND m.user_id = $2"#,
     )
     .bind(org_id)
@@ -1454,19 +1461,22 @@ async fn load_create_org_admission_context(
             "organization not found",
         ));
     };
-    let rate_limit_tier = if row.org_active {
-        rate_limits::classify_create_rate_limit_tier(
+    let rate_limits = if row.org_active {
+        rate_limits::classify_sandbox_rate_limits(
             &row.billing_plan,
             &row.billing_status,
             row.billing_exempt,
             row.has_payment_method,
             &row.rate_card,
+            row.plan_creates_per_minute,
+            row.plan_creates_per_hour,
+            row.plan_starts_per_minute,
         )
     } else {
-        codewire_server_core::rate_limit::DefaultTier::Free
+        rate_limits::SandboxRateLimits::FREE
     };
     Ok(CreateOrgAdmissionContext {
-        rate_limit_tier,
+        rate_limits,
         quota_row: crate::quota::OrgQuotaRow {
             rate_card: row.rate_card,
             max_concurrent_environments: row.max_concurrent_environments,
@@ -1762,7 +1772,7 @@ pub(crate) async fn create_environment_core(
         }
     };
 
-    rate_limits::take_create_limits_for_tier(pool, &user.user_id, org_admission.rate_limit_tier)
+    rate_limits::take_create_limits_with_defaults(pool, &user.user_id, org_admission.rate_limits)
         .await?;
 
     ensure_current_platform_runtime_support(&body)?;

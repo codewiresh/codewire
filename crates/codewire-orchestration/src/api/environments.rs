@@ -1045,16 +1045,31 @@ pub(crate) async fn take_user_rate_limit_for_tier(
     tier: rate_limit::DefaultTier,
     what: &str,
 ) -> AppResult<()> {
-    let decision = rate_limit::take_for_user_batched_for_tier(pool, limit, user_id, tier)
+    take_user_rate_limit_with_default(pool, limit, user_id, limit.default_max_for_tier(tier), what)
         .await
-        .map_err(|error| {
-            tracing::error!(%error, limit = limit.name, "rate limit unavailable");
-            coded(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "rate_limit_unavailable",
-                "request limits are temporarily unavailable; try again shortly",
-            )
-        })?;
+}
+
+/// As [`take_user_rate_limit`], using an explicit fallback `default_max`
+/// (such as a per-plan cap from `billing_plan_definitions`, #7536) when
+/// neither a per-user override nor a global admin setting applies.
+pub(crate) async fn take_user_rate_limit_with_default(
+    pool: &PgPool,
+    limit: &rate_limit::Limit,
+    user_id: &str,
+    default_max: i32,
+    what: &str,
+) -> AppResult<()> {
+    let decision =
+        rate_limit::take_for_user_batched_with_default(pool, limit, user_id, default_max)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, limit = limit.name, "rate limit unavailable");
+                coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "rate_limit_unavailable",
+                    "request limits are temporarily unavailable; try again shortly",
+                )
+            })?;
     if decision.allowed {
         Ok(())
     } else {

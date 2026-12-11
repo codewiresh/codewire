@@ -146,6 +146,7 @@
         <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>{{ payg_limits.sandboxes_card_line() }}</li>
+          <li>{{ payg_limits.create_rate_card_line() }}</li>
           <li>{{ payg_limits.machine_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
@@ -174,6 +175,7 @@
         <ul class="pricing-feats">
           <li>$100/mo included compute allowance</li>
           <li>{{ pro_limits.sandboxes_card_line() }}</li>
+          <li>{{ pro_limits.create_rate_card_line() }}</li>
           <li>{{ pro_limits.machine_card_line() }}</li>
           <li>{{ pro_limits.teammates_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
@@ -204,6 +206,7 @@
         <ul class="pricing-feats">
           <li>$250/mo included compute allowance</li>
           <li>{{ max_limits.sandboxes_card_line() }}</li>
+          <li>{{ max_limits.create_rate_card_line() }}</li>
           <li>{{ max_limits.machine_card_line() }}</li>
           <li>{{ max_limits.teammates_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
@@ -231,6 +234,7 @@
         <ul class="pricing-feats">
           <li>$1,250/mo included compute allowance</li>
           <li>{{ ultra_limits.sandboxes_card_line() }}</li>
+          <li>{{ ultra_limits.create_rate_card_line() }}</li>
           <li>{{ ultra_limits.machine_card_line() }}</li>
           <li>{{ ultra_limits.teammates_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
@@ -344,6 +348,24 @@
             <td class="is-featured">{{ max_limits.sandboxes_table_cell() }}</td>
             <td>{{ ultra_limits.sandboxes_table_cell() }}</td>
             <td>Unlimited</td>
+          </tr>
+          <tr>
+            <th scope="row">Sandbox creation rate<small>Per-minute burst and hourly cap</small></th>
+            <td>Unlimited</td>
+            <td>{{ payg_limits.create_rate_table_cell() }}</td>
+            <td>{{ pro_limits.create_rate_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.create_rate_table_cell() }}</td>
+            <td>{{ ultra_limits.create_rate_table_cell() }}</td>
+            <td>Custom</td>
+          </tr>
+          <tr>
+            <th scope="row">Sandbox start rate<small>Starting stopped sandboxes</small></th>
+            <td>Unlimited</td>
+            <td>{{ payg_limits.start_rate_table_cell() }}</td>
+            <td>{{ pro_limits.start_rate_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.start_rate_table_cell() }}</td>
+            <td>{{ ultra_limits.start_rate_table_cell() }}</td>
+            <td>Custom</td>
           </tr>
           <tr>
             <th scope="row">Max machine size</th>

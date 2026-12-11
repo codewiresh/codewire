@@ -182,24 +182,27 @@ async fn db_free_org_stays_capped_at_ten_per_minute_and_sixty_per_hour() -> anyh
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_paid_card_on_file_and_exempt_orgs_admit_burst_100_and_cap_at_120_per_min()
--> anyhow::Result<()> {
+async fn db_plan_based_create_and_start_rate_limits_enforce_per_tier_caps() -> anyhow::Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         let pool = &db.pool;
-        seed_user(pool, "card-burst-user").await?;
+
+        // 1. Pro org admits Burst-100 concurrently without manual rate_limit_overrides,
+        // caps creates at 120/min, and scales sandbox_start to 120/min.
+        seed_user(pool, "pro-burst-user").await?;
         seed_org(
             pool,
-            "card-on-file-org",
-            "card-burst-user",
+            "pro-burst-org",
+            "pro-burst-user",
             OrgBillingSeed {
+                plan: "pro",
+                status: "active",
                 has_payment_method: true,
                 ..OrgBillingSeed::FREE
             },
         )
         .await?;
 
-        // 1. Burst-100 concurrent creates succeed without manual rate_limit_overrides.
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(100));
         let mut tasks = Vec::with_capacity(100);
         for _ in 0..100 {
@@ -207,36 +210,42 @@ async fn db_paid_card_on_file_and_exempt_orgs_admit_burst_100_and_cap_at_120_per
             let barrier = std::sync::Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                take_create_limits(&pool, "card-burst-user", "card-on-file-org").await
+                take_create_limits(&pool, "pro-burst-user", "pro-burst-org").await
             }));
         }
         for (idx, task) in tasks.into_iter().enumerate() {
             anyhow::ensure!(
                 refusal(task.await?).is_none(),
-                "burst-100 create {idx} was refused on card-on-file org"
+                "burst-100 create {idx} was refused on Pro org"
             );
         }
-
-        // Remaining 20 in the 120/min budget succeed, and the 121st is refused at 120.
         for n in 100..120 {
             anyhow::ensure!(
-                refusal(take_create_limits(pool, "card-burst-user", "card-on-file-org").await)
+                refusal(take_create_limits(pool, "pro-burst-user", "pro-burst-org").await)
                     .is_none(),
-                "create {n} under 120/min paid cap was refused"
+                "create {n} under 120/min Pro cap was refused"
             );
         }
         let (code, detail) =
-            refusal(take_create_limits(pool, "card-burst-user", "card-on-file-org").await)
-                .ok_or_else(|| anyhow::anyhow!("121st create on paid org was admitted"))?;
+            refusal(take_create_limits(pool, "pro-burst-user", "pro-burst-org").await)
+                .ok_or_else(|| anyhow::anyhow!("121st create on Pro org was admitted"))?;
         anyhow::ensure!(code == "rate_limited", "{code}");
         anyhow::ensure!(
             detail.starts_with("at most 120 sandbox creates a minute; try again after "),
             "{detail}"
         );
 
-        // 2. Active paid plans (payg, pro, max), billing_exempt, and unlimited rate card
-        // each get the paid tier (>10/min), while canceled plans without a card stay at 10/min.
-        let eligible_cases = [
+        // 2. Card-on-file without an active plan and active PAYG both cap at 20/min
+        // for creates and 20/min for starts.
+        for (org_id, user_id, billing) in [
+            (
+                "card-only-org",
+                "card-only-user",
+                OrgBillingSeed {
+                    has_payment_method: true,
+                    ..OrgBillingSeed::FREE
+                },
+            ),
             (
                 "payg-org",
                 "payg-user",
@@ -246,15 +255,40 @@ async fn db_paid_card_on_file_and_exempt_orgs_admit_burst_100_and_cap_at_120_per
                     ..OrgBillingSeed::FREE
                 },
             ),
-            (
-                "pro-org",
-                "pro-user",
-                OrgBillingSeed {
-                    plan: "pro",
-                    status: "trialing",
-                    ..OrgBillingSeed::FREE
-                },
-            ),
+        ] {
+            seed_user(pool, user_id).await?;
+            seed_org(pool, org_id, user_id, billing).await?;
+            for n in 0..20 {
+                anyhow::ensure!(
+                    refusal(take_create_limits(pool, user_id, org_id).await).is_none(),
+                    "{org_id} create {n} was refused"
+                );
+                anyhow::ensure!(
+                    refusal(take_start_limit(pool, user_id, org_id).await).is_none(),
+                    "{org_id} start {n} was refused"
+                );
+            }
+            let (code, detail) = refusal(take_create_limits(pool, user_id, org_id).await)
+                .ok_or_else(|| anyhow::anyhow!("{org_id} exceeded 20/min create cap"))?;
+            anyhow::ensure!(code == "rate_limited", "{code}");
+            anyhow::ensure!(
+                detail.starts_with("at most 20 sandbox creates a minute; try again after "),
+                "{detail}"
+            );
+            let (code, detail) = refusal(take_start_limit(pool, user_id, org_id).await)
+                .ok_or_else(|| anyhow::anyhow!("{org_id} exceeded 20/min start cap"))?;
+            anyhow::ensure!(code == "rate_limited", "{code}");
+            anyhow::ensure!(
+                detail.starts_with("at most 20 sandbox starts a minute; try again after "),
+                "{detail}"
+            );
+        }
+
+        // 3. Max (360/min), Ultra (720/min), billing_exempt (720/min), and
+        // unlimited rate card (720/min) enforce their higher create and start caps.
+        // Pre-seed the counter to cap - 1 so each tier verifies its exact boundary
+        // without hundreds of serial round-trips.
+        let high_tier_cases = [
             (
                 "max-org",
                 "max-user",
@@ -263,6 +297,17 @@ async fn db_paid_card_on_file_and_exempt_orgs_admit_burst_100_and_cap_at_120_per
                     status: "past_due",
                     ..OrgBillingSeed::FREE
                 },
+                360_i32,
+            ),
+            (
+                "ultra-org",
+                "ultra-user",
+                OrgBillingSeed {
+                    plan: "ultra",
+                    status: "active",
+                    ..OrgBillingSeed::FREE
+                },
+                720_i32,
             ),
             (
                 "exempt-org",
@@ -271,6 +316,7 @@ async fn db_paid_card_on_file_and_exempt_orgs_admit_burst_100_and_cap_at_120_per
                     billing_exempt: true,
                     ..OrgBillingSeed::FREE
                 },
+                720_i32,
             ),
             (
                 "unlimited-org",
@@ -279,19 +325,64 @@ async fn db_paid_card_on_file_and_exempt_orgs_admit_burst_100_and_cap_at_120_per
                     rate_card: "unlimited",
                     ..OrgBillingSeed::FREE
                 },
+                720_i32,
             ),
         ];
-        for (org_id, user_id, billing) in eligible_cases {
+        for (org_id, user_id, billing, expected_per_min) in high_tier_cases {
             seed_user(pool, user_id).await?;
             seed_org(pool, org_id, user_id, billing).await?;
-            for n in 0..12 {
-                anyhow::ensure!(
-                    refusal(take_create_limits(pool, user_id, org_id).await).is_none(),
-                    "{org_id} create {n} was refused"
-                );
+            let now_ms: i64 = sqlx::query_scalar(
+                "SELECT (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000))::bigint",
+            )
+            .fetch_one(pool)
+            .await?;
+            for (prefix, id_suffix) in [("env_create", "c"), ("env_start", "s")] {
+                sqlx::query(
+                    "INSERT INTO rate_limit (id, key, count, last_request) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(format!("rl-{user_id}-{id_suffix}"))
+                .bind(format!("{prefix}:{user_id}"))
+                .bind(expected_per_min - 1)
+                .bind(now_ms)
+                .execute(pool)
+                .await?;
             }
+            // The `expected_per_min`-th create and start are admitted; the next is refused.
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, user_id, org_id).await).is_none(),
+                "{org_id} {expected_per_min}th create was refused"
+            );
+            let (code, detail) = refusal(take_create_limits(pool, user_id, org_id).await)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{org_id} exceeded {expected_per_min}/min create cap")
+                })?;
+            anyhow::ensure!(code == "rate_limited", "{code}");
+            anyhow::ensure!(
+                detail.starts_with(&format!(
+                    "at most {expected_per_min} sandbox creates a minute; try again after "
+                )),
+                "{detail}"
+            );
+
+            anyhow::ensure!(
+                refusal(take_start_limit(pool, user_id, org_id).await).is_none(),
+                "{org_id} {expected_per_min}th start was refused"
+            );
+            let (code, detail) = refusal(take_start_limit(pool, user_id, org_id).await)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{org_id} exceeded {expected_per_min}/min start cap")
+                })?;
+            anyhow::ensure!(code == "rate_limited", "{code}");
+            anyhow::ensure!(
+                detail.starts_with(&format!(
+                    "at most {expected_per_min} sandbox starts a minute; try again after "
+                )),
+                "{detail}"
+            );
         }
 
+        // 4. Canceled plan without a card stays at the free 10/min create and start caps.
         seed_user(pool, "canceled-user").await?;
         seed_org(
             pool,
@@ -310,13 +401,26 @@ async fn db_paid_card_on_file_and_exempt_orgs_admit_burst_100_and_cap_at_120_per
                     .is_none(),
                 "canceled org create {n} was refused"
             );
+            anyhow::ensure!(
+                refusal(take_start_limit(pool, "canceled-user", "canceled-pro-org").await)
+                    .is_none(),
+                "canceled org start {n} was refused"
+            );
         }
         let (code, detail) =
             refusal(take_create_limits(pool, "canceled-user", "canceled-pro-org").await)
-                .ok_or_else(|| anyhow::anyhow!("canceled org exceeded free 10/min cap"))?;
+                .ok_or_else(|| anyhow::anyhow!("canceled org exceeded free 10/min create cap"))?;
         anyhow::ensure!(code == "rate_limited", "{code}");
         anyhow::ensure!(
             detail.starts_with("at most 10 sandbox creates a minute; try again after "),
+            "{detail}"
+        );
+        let (code, detail) =
+            refusal(take_start_limit(pool, "canceled-user", "canceled-pro-org").await)
+                .ok_or_else(|| anyhow::anyhow!("canceled org exceeded free 10/min start cap"))?;
+        anyhow::ensure!(code == "rate_limited", "{code}");
+        anyhow::ensure!(
+            detail.starts_with("at most 10 sandbox starts a minute; try again after "),
             "{detail}"
         );
         Ok(())
