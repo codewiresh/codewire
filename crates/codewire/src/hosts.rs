@@ -14,10 +14,11 @@ pub use codewire_proto::codewire::v1::{
     Host, HostAccessGrant, HostAccessRefresh, HostAccessRefusal, HostAttached, HostCreate,
     HostEnvironmentObservation, HostEnvironmentState, HostKeyRecord, HostKeyRecorded, HostLimits,
     HostOpenTunnel, HostOperation, HostOperationFailure, HostOperationResult,
-    HostPeerRelayAllocate, HostPeerRelayAllocation, HostPlatform, HostStaleGeneration, HostState,
-    HostTunnelKind, LeaveHostRequest, ListHostsRequest, RevokeHostGrantRequest, RevokeHostRequest,
-    UpdateHostProvideRequest, attach_host_request, attach_host_response, grant_host_request,
-    host_operation, host_operation_result, revoke_host_grant_request,
+    HostPeerRelayAllocate, HostPeerRelayAllocation, HostPlatform, HostSandboxApiTokenGrant,
+    HostSandboxApiTokenRequest, HostStaleGeneration, HostState, HostTunnelKind, LeaveHostRequest,
+    ListHostsRequest, RevokeHostGrantRequest, RevokeHostRequest, UpdateHostProvideRequest,
+    attach_host_request, attach_host_response, grant_host_request, host_operation,
+    host_operation_result, revoke_host_grant_request,
 };
 use codewire_proto::codewire::v1::{
     AttachHostResponseView, HostAgentServiceClient, HostServiceClient, OpenHostTunnelResponseView,
@@ -203,6 +204,7 @@ pub enum AccessCall {
     Refresh(HostAccessRefresh),
     RecordKey(HostKeyRecord),
     AllocateRelay(HostPeerRelayAllocate),
+    SandboxApiToken(HostSandboxApiTokenRequest),
 }
 
 impl AccessCall {
@@ -211,6 +213,7 @@ impl AccessCall {
             Self::Refresh(call) => &call.request_id,
             Self::RecordKey(call) => &call.request_id,
             Self::AllocateRelay(call) => &call.request_id,
+            Self::SandboxApiToken(call) => &call.request_id,
         }
     }
 }
@@ -221,6 +224,7 @@ pub enum AccessAnswer {
     Grant(Box<HostAccessGrant>),
     KeyRecorded(HostKeyRecorded),
     RelayAllocation(Box<HostPeerRelayAllocation>),
+    SandboxApiToken(Box<HostSandboxApiTokenGrant>),
     Refused(HostAccessRefusal),
 }
 
@@ -230,6 +234,7 @@ impl AccessAnswer {
             Self::Grant(answer) => &answer.request_id,
             Self::KeyRecorded(answer) => &answer.request_id,
             Self::RelayAllocation(answer) => &answer.request_id,
+            Self::SandboxApiToken(answer) => &answer.request_id,
             Self::Refused(answer) => &answer.request_id,
         }
     }
@@ -510,6 +515,9 @@ impl AttachedHost {
             AccessCall::AllocateRelay(call) => {
                 attach_host_request::Input::PeerRelayAllocate(Box::new(call))
             }
+            AccessCall::SandboxApiToken(call) => {
+                attach_host_request::Input::SandboxApiTokenRequest(Box::new(call))
+            }
         };
         self.stream
             .send(input(call))
@@ -556,6 +564,9 @@ impl AttachedHost {
             }
             Some(attach_host_response::Output::PeerRelayAllocation(allocation)) => {
                 HostEvent::Access(AccessAnswer::RelayAllocation(allocation))
+            }
+            Some(attach_host_response::Output::SandboxApiTokenGrant(grant)) => {
+                HostEvent::Access(AccessAnswer::SandboxApiToken(grant))
             }
             Some(attach_host_response::Output::AccessRefused(refusal)) => {
                 HostEvent::Access(AccessAnswer::Refused(*refusal))

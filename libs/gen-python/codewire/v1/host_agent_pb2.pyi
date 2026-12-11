@@ -33,7 +33,7 @@ HOST_TUNNEL_KIND_DAEMON_GRPC: HostTunnelKind
 HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE: HostTunnelKind
 
 class AttachHostRequest(_message.Message):
-    __slots__ = ("open", "proof", "hello", "ping", "operation_progress", "operation_result", "environment_observed", "access_refresh", "host_key_record", "peer_relay_allocate")
+    __slots__ = ("open", "proof", "hello", "ping", "operation_progress", "operation_result", "environment_observed", "access_refresh", "host_key_record", "peer_relay_allocate", "sandbox_api_token_request")
     OPEN_FIELD_NUMBER: _ClassVar[int]
     PROOF_FIELD_NUMBER: _ClassVar[int]
     HELLO_FIELD_NUMBER: _ClassVar[int]
@@ -44,6 +44,7 @@ class AttachHostRequest(_message.Message):
     ACCESS_REFRESH_FIELD_NUMBER: _ClassVar[int]
     HOST_KEY_RECORD_FIELD_NUMBER: _ClassVar[int]
     PEER_RELAY_ALLOCATE_FIELD_NUMBER: _ClassVar[int]
+    SANDBOX_API_TOKEN_REQUEST_FIELD_NUMBER: _ClassVar[int]
     open: HostAttachOpen
     proof: HostAttachProof
     hello: HostHello
@@ -54,10 +55,11 @@ class AttachHostRequest(_message.Message):
     access_refresh: HostAccessRefresh
     host_key_record: HostKeyRecord
     peer_relay_allocate: HostPeerRelayAllocate
-    def __init__(self, open: _Optional[_Union[HostAttachOpen, _Mapping]] = ..., proof: _Optional[_Union[HostAttachProof, _Mapping]] = ..., hello: _Optional[_Union[HostHello, _Mapping]] = ..., ping: _Optional[_Union[HostPing, _Mapping]] = ..., operation_progress: _Optional[_Union[HostOperationProgress, _Mapping]] = ..., operation_result: _Optional[_Union[HostOperationResult, _Mapping]] = ..., environment_observed: _Optional[_Union[HostEnvironmentObservation, _Mapping]] = ..., access_refresh: _Optional[_Union[HostAccessRefresh, _Mapping]] = ..., host_key_record: _Optional[_Union[HostKeyRecord, _Mapping]] = ..., peer_relay_allocate: _Optional[_Union[HostPeerRelayAllocate, _Mapping]] = ...) -> None: ...
+    sandbox_api_token_request: HostSandboxApiTokenRequest
+    def __init__(self, open: _Optional[_Union[HostAttachOpen, _Mapping]] = ..., proof: _Optional[_Union[HostAttachProof, _Mapping]] = ..., hello: _Optional[_Union[HostHello, _Mapping]] = ..., ping: _Optional[_Union[HostPing, _Mapping]] = ..., operation_progress: _Optional[_Union[HostOperationProgress, _Mapping]] = ..., operation_result: _Optional[_Union[HostOperationResult, _Mapping]] = ..., environment_observed: _Optional[_Union[HostEnvironmentObservation, _Mapping]] = ..., access_refresh: _Optional[_Union[HostAccessRefresh, _Mapping]] = ..., host_key_record: _Optional[_Union[HostKeyRecord, _Mapping]] = ..., peer_relay_allocate: _Optional[_Union[HostPeerRelayAllocate, _Mapping]] = ..., sandbox_api_token_request: _Optional[_Union[HostSandboxApiTokenRequest, _Mapping]] = ...) -> None: ...
 
 class AttachHostResponse(_message.Message):
-    __slots__ = ("challenge", "attached", "pong", "revoked", "operation", "superseded", "open_tunnel", "access_grant", "host_key_recorded", "peer_relay_allocation", "access_refused")
+    __slots__ = ("challenge", "attached", "pong", "revoked", "operation", "superseded", "open_tunnel", "access_grant", "host_key_recorded", "peer_relay_allocation", "access_refused", "sandbox_api_token_grant")
     CHALLENGE_FIELD_NUMBER: _ClassVar[int]
     ATTACHED_FIELD_NUMBER: _ClassVar[int]
     PONG_FIELD_NUMBER: _ClassVar[int]
@@ -69,6 +71,7 @@ class AttachHostResponse(_message.Message):
     HOST_KEY_RECORDED_FIELD_NUMBER: _ClassVar[int]
     PEER_RELAY_ALLOCATION_FIELD_NUMBER: _ClassVar[int]
     ACCESS_REFUSED_FIELD_NUMBER: _ClassVar[int]
+    SANDBOX_API_TOKEN_GRANT_FIELD_NUMBER: _ClassVar[int]
     challenge: HostChallenge
     attached: HostAttached
     pong: HostPong
@@ -80,7 +83,8 @@ class AttachHostResponse(_message.Message):
     host_key_recorded: HostKeyRecorded
     peer_relay_allocation: HostPeerRelayAllocation
     access_refused: HostAccessRefusal
-    def __init__(self, challenge: _Optional[_Union[HostChallenge, _Mapping]] = ..., attached: _Optional[_Union[HostAttached, _Mapping]] = ..., pong: _Optional[_Union[HostPong, _Mapping]] = ..., revoked: _Optional[_Union[HostRevoked, _Mapping]] = ..., operation: _Optional[_Union[HostOperation, _Mapping]] = ..., superseded: _Optional[_Union[HostSuperseded, _Mapping]] = ..., open_tunnel: _Optional[_Union[HostOpenTunnel, _Mapping]] = ..., access_grant: _Optional[_Union[HostAccessGrant, _Mapping]] = ..., host_key_recorded: _Optional[_Union[HostKeyRecorded, _Mapping]] = ..., peer_relay_allocation: _Optional[_Union[HostPeerRelayAllocation, _Mapping]] = ..., access_refused: _Optional[_Union[HostAccessRefusal, _Mapping]] = ...) -> None: ...
+    sandbox_api_token_grant: HostSandboxApiTokenGrant
+    def __init__(self, challenge: _Optional[_Union[HostChallenge, _Mapping]] = ..., attached: _Optional[_Union[HostAttached, _Mapping]] = ..., pong: _Optional[_Union[HostPong, _Mapping]] = ..., revoked: _Optional[_Union[HostRevoked, _Mapping]] = ..., operation: _Optional[_Union[HostOperation, _Mapping]] = ..., superseded: _Optional[_Union[HostSuperseded, _Mapping]] = ..., open_tunnel: _Optional[_Union[HostOpenTunnel, _Mapping]] = ..., access_grant: _Optional[_Union[HostAccessGrant, _Mapping]] = ..., host_key_recorded: _Optional[_Union[HostKeyRecorded, _Mapping]] = ..., peer_relay_allocation: _Optional[_Union[HostPeerRelayAllocation, _Mapping]] = ..., access_refused: _Optional[_Union[HostAccessRefusal, _Mapping]] = ..., sandbox_api_token_grant: _Optional[_Union[HostSandboxApiTokenGrant, _Mapping]] = ...) -> None: ...
 
 class HostAttachOpen(_message.Message):
     __slots__ = ("host_id",)
@@ -393,3 +397,33 @@ class HostAccessRefusal(_message.Message):
     code: str
     retryable: bool
     def __init__(self, request_id: _Optional[str] = ..., code: _Optional[str] = ..., retryable: _Optional[bool] = ...) -> None: ...
+
+class HostSandboxApiTokenRequest(_message.Message):
+    __slots__ = ("request_id", "environment_id", "local_environment_id", "generation")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    LOCAL_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    GENERATION_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    environment_id: str
+    local_environment_id: str
+    generation: int
+    def __init__(self, request_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., local_environment_id: _Optional[str] = ..., generation: _Optional[int] = ...) -> None: ...
+
+class HostSandboxApiTokenGrant(_message.Message):
+    __slots__ = ("request_id", "token", "expires_at", "environment_id", "org_id", "server_url", "capabilities")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVER_URL_FIELD_NUMBER: _ClassVar[int]
+    CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    token: str
+    expires_at: int
+    environment_id: str
+    org_id: str
+    server_url: str
+    capabilities: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, request_id: _Optional[str] = ..., token: _Optional[str] = ..., expires_at: _Optional[int] = ..., environment_id: _Optional[str] = ..., org_id: _Optional[str] = ..., server_url: _Optional[str] = ..., capabilities: _Optional[_Iterable[str]] = ...) -> None: ...

@@ -214,3 +214,65 @@ impl AccessControlPlane for HostPlane {
         }
     }
 }
+
+/// Issues short-lived `cwsb_` sandbox API tokens for one running BYOM Host VM
+/// over the host's live `AttachHost` session (#7478). Tokens remain strictly
+/// in `cw host run` RAM and never enter the guest VM.
+#[cfg(target_os = "linux")]
+mod host_api_token {
+    use super::*;
+
+    pub(in super::super) struct HostSandboxApiTokenSource {
+        link: AccessLink,
+        vm: PeerKey,
+    }
+
+    impl HostSandboxApiTokenSource {
+        pub(in super::super) fn new(link: AccessLink, vm: PeerKey) -> Self {
+            Self { link, vm }
+        }
+    }
+
+    #[async_trait]
+    impl crate::pod_api_proxy::SandboxApiTokenSource for HostSandboxApiTokenSource {
+        async fn issue(
+            &self,
+        ) -> Result<
+            crate::hosted_binding::IssuedSandboxApiToken,
+            crate::hosted_binding::SandboxApiMintError,
+        > {
+            use codewire_client::hosts::HostSandboxApiTokenRequest;
+
+            let call = AccessCall::SandboxApiToken(HostSandboxApiTokenRequest {
+                request_id: Uuid::new_v4().to_string(),
+                environment_id: self.vm.environment_id.to_string(),
+                local_environment_id: self.vm.local_environment_id.to_string(),
+                generation: self.vm.generation,
+                ..Default::default()
+            });
+            match self.link.ask(call).await {
+                Ok(AccessAnswer::SandboxApiToken(grant)) => {
+                    let issued_at = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                    Ok(crate::hosted_binding::IssuedSandboxApiToken {
+                        token: grant.token.into(),
+                        issued_at,
+                        expires_at: grant.expires_at,
+                        environment_id: grant.environment_id,
+                        org_id: grant.org_id,
+                        server_url: grant.server_url,
+                        capabilities: grant.capabilities,
+                    })
+                }
+                Ok(AccessAnswer::Refused(refusal)) if refusal.code == "unsupported" => {
+                    Err(crate::hosted_binding::SandboxApiMintError::Disabled)
+                }
+                Ok(_) | Err(_) => Err(crate::hosted_binding::SandboxApiMintError::Unavailable),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use host_api_token::HostSandboxApiTokenSource;

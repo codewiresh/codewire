@@ -94,6 +94,9 @@ pub fn router(
             coordinator_url: crate::workspace_binding::public_coordinator_url(
                 &state.sandbox_cfg.api_base_url,
             ),
+            public_api_url: state.sandbox_cfg.api_base_url.clone(),
+            sandbox_api_auth_enabled: codewire_server_core::sandbox_api_token::enabled_from_env(),
+            agent_mesh_enabled: state.agent_mesh_enabled,
         })),
     )
 }
@@ -576,6 +579,22 @@ impl Serving<'_> {
                     attach_host_request::Input::PeerRelayAllocate(call) => {
                         self.access()?;
                         send(tx, access::allocate_peer_relay(&call)?).await?;
+                    }
+                    attach_host_request::Input::SandboxApiTokenRequest(call) => {
+                        let answer = match self.access()? {
+                            Some(access) => {
+                                access
+                                    .issue_sandbox_api_token(
+                                        &self.context.pool,
+                                        &self.host.id,
+                                        self.session_generation,
+                                        &call,
+                                    )
+                                    .await?
+                            }
+                            None => access::unavailable(&call.request_id)?,
+                        };
+                        send(tx, answer).await?;
                     }
                     _ => return Err(out_of_order("ping or proof").into()),
                 },

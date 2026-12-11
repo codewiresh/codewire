@@ -12,9 +12,14 @@
 
 use codewire_proto::codewire::v1::{
     HostAccessGrant, HostAccessRefresh, HostAccessRefusal, HostKeyRecord, HostKeyRecorded,
-    HostPeerRelayAllocate, attach_host_response,
+    HostPeerRelayAllocate, HostSandboxApiTokenGrant, HostSandboxApiTokenRequest,
+    attach_host_response,
 };
 use codewire_server_core::peer_token::{self, PEER_TOKEN_LIFETIME_SECS};
+use codewire_server_core::sandbox_api_token::{
+    SANDBOX_API_TOKEN_LIFETIME_SECS, SandboxApiIssueInput, SandboxCapabilities,
+    issue as issue_sandbox_api_token,
+};
 use sqlx::PgPool;
 
 use super::End;
@@ -28,10 +33,17 @@ const MAX_REQUEST_ID_BYTES: usize = 64;
 
 /// What the grants of this replica name and are signed with.
 pub struct HostAccessSettings {
-    /// Signs peer tokens through the key derived for them only.
+    /// Signs peer and sandbox API tokens through the keys derived for them only.
     pub session_secret: String,
     /// The public coordinator origin a peer joins.
     pub coordinator_url: String,
+    /// Public API origin returned to host-side sandbox API proxies.
+    pub public_api_url: String,
+    /// Whether `cwsb_` sandbox API token issuance is enabled on this cluster.
+    pub sandbox_api_auth_enabled: bool,
+    /// Whether Agent-to-Agent Mesh peer capabilities (`mesh-message`,
+    /// `mesh-command`) are minted when a VM is attached to a Mesh network.
+    pub agent_mesh_enabled: bool,
 }
 
 /// The VM an access call names, as the host reported it.
@@ -226,6 +238,130 @@ impl HostAccessSettings {
                 ..Default::default()
             },
         )))
+    }
+
+    /// Answers `sandbox_api_token_request`: a short-lived `cwsb_` token held
+    /// strictly in `cw host run` RAM for the VM's host-side `vsock:7785` proxy
+    /// (`/codewire/run/cw-api.sock`, #7478).
+    pub(super) async fn issue_sandbox_api_token(
+        &self,
+        pool: &PgPool,
+        host_id: &str,
+        session_generation: i64,
+        call: &HostSandboxApiTokenRequest,
+    ) -> Result<attach_host_response::Output, End> {
+        let named = Named {
+            request_id: request_id(&call.request_id)?,
+            environment_id: &call.environment_id,
+            local_environment_id: &call.local_environment_id,
+            generation: call.generation,
+        };
+        if !self.sandbox_api_auth_enabled {
+            return Ok(refusal(named.request_id, Refused::Unsupported));
+        }
+        let facts = match sqlx::query_as::<_, Facts>(FACTS)
+            .bind(host_id)
+            .bind(session_generation)
+            .bind(named.environment_id)
+            .fetch_optional(pool)
+            .await
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                tracing::warn!(%error, "host sandbox api facts unavailable");
+                return Ok(refusal(named.request_id, Refused::Unavailable));
+            }
+        };
+        let operation_generation = match admitted(facts, &named) {
+            Ok(generation) => generation,
+            Err(refused) => return Ok(refusal(named.request_id, refused)),
+        };
+
+        #[derive(sqlx::FromRow)]
+        struct HostSandboxSubject {
+            org_id: String,
+            creator_user_id: String,
+            mesh_peer_access: Option<String>,
+        }
+
+        let subject = match sqlx::query_as::<_, HostSandboxSubject>(
+            r#"SELECT e.org_id,
+                      e.created_by AS creator_user_id,
+                      CASE
+                        WHEN ma.network_id IS NULL THEN NULL
+                        ELSE COALESCE(mnp.peer_access, 'managed')
+                      END AS mesh_peer_access
+                 FROM environments e
+                 LEFT JOIN environment_mesh_attachments ma
+                   ON ma.environment_id = e.id
+                  AND ma.status <> 'failed'
+                  AND ma.status <> 'revoked'
+                 LEFT JOIN mesh_network_policies mnp
+                   ON mnp.org_id = ma.org_id
+                  AND mnp.network_id = ma.network_id
+                WHERE e.id = $1
+                  AND e.host_id = $2
+                  AND e.destroyed_at IS NULL
+                  AND e.deletion_requested_at IS NULL"#,
+        )
+        .bind(named.environment_id)
+        .bind(host_id)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(Some(subject)) => subject,
+            Ok(None) => return Ok(refusal(named.request_id, Refused::NotHeld)),
+            Err(error) => {
+                tracing::warn!(%error, "host sandbox api subject query failed");
+                return Ok(refusal(named.request_id, Refused::Unavailable));
+            }
+        };
+
+        let Some(issued_at) = unix_now() else {
+            return Ok(refusal(named.request_id, Refused::Unavailable));
+        };
+        let expires_at = issued_at.saturating_add(SANDBOX_API_TOKEN_LIFETIME_SECS);
+        let capabilities = SandboxCapabilities::for_mesh_network_policy(
+            self.agent_mesh_enabled,
+            subject.mesh_peer_access.as_deref(),
+        );
+        let pod_uid = format!("host:{host_id}");
+        let Ok(token) = issue_sandbox_api_token(
+            &self.session_secret,
+            &SandboxApiIssueInput {
+                environment_id: named.environment_id,
+                pod_uid: &pod_uid,
+                org_id: &subject.org_id,
+                creator_user_id: &subject.creator_user_id,
+                generation: operation_generation,
+                capabilities,
+                issued_at,
+                expires_at,
+            },
+        ) else {
+            return Ok(refusal(named.request_id, Refused::Unavailable));
+        };
+        let server_url = if !self.public_api_url.is_empty() {
+            self.public_api_url.clone()
+        } else {
+            self.coordinator_url.clone()
+        };
+        Ok(attach_host_response::Output::SandboxApiTokenGrant(
+            Box::new(HostSandboxApiTokenGrant {
+                request_id: named.request_id.to_owned(),
+                token,
+                expires_at,
+                environment_id: named.environment_id.to_owned(),
+                org_id: subject.org_id,
+                server_url,
+                capabilities: capabilities
+                    .names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                ..Default::default()
+            }),
+        ))
     }
 
     /// Answers `host_key_record`: the VM's SSH host key, written once per

@@ -259,6 +259,7 @@ fn echo(mut answer: AccessAnswer, request_id: &str) -> AccessAnswer {
         AccessAnswer::Grant(grant) => grant.request_id = request_id.into(),
         AccessAnswer::KeyRecorded(recorded) => recorded.request_id = request_id.into(),
         AccessAnswer::RelayAllocation(allocation) => allocation.request_id = request_id.into(),
+        AccessAnswer::SandboxApiToken(grant) => grant.request_id = request_id.into(),
         AccessAnswer::Refused(refusal) => refusal.request_id = request_id.into(),
     }
     answer

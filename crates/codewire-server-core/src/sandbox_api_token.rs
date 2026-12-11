@@ -404,33 +404,63 @@ pub async fn authenticate_sandbox_api_token(
     let now = i64::try_from(now).map_err(|_| AppError::InternalMsg("clock overflow".into()))?;
     let claims = validate(secret, token, now).map_err(|_| AppError::Unauthorized)?;
 
-    let row: Option<LiveSandboxRow> = sqlx::query_as(
-        r#"SELECT e.name
-             FROM environments e
-             JOIN sandbox_workspace_bindings b
-               ON b.environment_id = e.id
-              AND b.pod_uid = $5
-              AND b.released_at IS NULL
-             JOIN organizations o ON o.id = e.org_id
-             JOIN users u ON u.id = e.created_by
-             JOIN org_members m ON m.org_id = e.org_id AND m.user_id = u.id
-            WHERE e.id = $1
-              AND e.org_id = $2
-              AND e.created_by = $3
-              AND e.state = 'running'
-              AND e.environment_operation_generation = $4
-              AND o.deletion_state = 'active'
-              AND o.suspended_at IS NULL
-              AND u.enabled = true
-              AND u.suspended_at IS NULL"#,
-    )
-    .bind(&claims.environment_id)
-    .bind(&claims.org_id)
-    .bind(&claims.creator_user_id)
-    .bind(claims.generation)
-    .bind(&claims.pod_uid)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<LiveSandboxRow> = if let Some(host_id) = claims.pod_uid.strip_prefix("host:") {
+        sqlx::query_as(
+            r#"SELECT e.name
+                 FROM environments e
+                 JOIN hosts h
+                   ON h.id = e.host_id
+                  AND h.id = $5
+                  AND h.revoked_at IS NULL
+                 JOIN organizations o ON o.id = e.org_id
+                 JOIN users u ON u.id = e.created_by
+                 JOIN org_members m ON m.org_id = e.org_id AND m.user_id = u.id
+                WHERE e.id = $1
+                  AND e.org_id = $2
+                  AND e.created_by = $3
+                  AND e.state = 'running'
+                  AND e.environment_operation_generation = $4
+                  AND o.deletion_state = 'active'
+                  AND o.suspended_at IS NULL
+                  AND u.enabled = true
+                  AND u.suspended_at IS NULL"#,
+        )
+        .bind(&claims.environment_id)
+        .bind(&claims.org_id)
+        .bind(&claims.creator_user_id)
+        .bind(claims.generation)
+        .bind(host_id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            r#"SELECT e.name
+                 FROM environments e
+                 JOIN sandbox_workspace_bindings b
+                   ON b.environment_id = e.id
+                  AND b.pod_uid = $5
+                  AND b.released_at IS NULL
+                 JOIN organizations o ON o.id = e.org_id
+                 JOIN users u ON u.id = e.created_by
+                 JOIN org_members m ON m.org_id = e.org_id AND m.user_id = u.id
+                WHERE e.id = $1
+                  AND e.org_id = $2
+                  AND e.created_by = $3
+                  AND e.state = 'running'
+                  AND e.environment_operation_generation = $4
+                  AND o.deletion_state = 'active'
+                  AND o.suspended_at IS NULL
+                  AND u.enabled = true
+                  AND u.suspended_at IS NULL"#,
+        )
+        .bind(&claims.environment_id)
+        .bind(&claims.org_id)
+        .bind(&claims.creator_user_id)
+        .bind(claims.generation)
+        .bind(&claims.pod_uid)
+        .fetch_optional(pool)
+        .await?
+    };
 
     let row = row.ok_or(AppError::Unauthorized)?;
     Ok(SandboxPrincipal {

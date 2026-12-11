@@ -112,6 +112,9 @@ async fn serve_with(
             Some(Arc::new(HostAccessSettings {
                 session_secret: ACCESS_SECRET.into(),
                 coordinator_url: ACCESS_COORDINATOR.into(),
+                public_api_url: "https://api.example.test".into(),
+                sandbox_api_auth_enabled: true,
+                agent_mesh_enabled: true,
             })),
         ),
         ProtocolPolicy::ConnectAndGrpc,

@@ -349,6 +349,13 @@ impl OnThisComputer {
                 ended.clone(),
             ));
             let (_no_ports, app_ports) = watch::channel(AppPorts::new());
+            #[cfg(target_os = "linux")]
+            spawn_host_api_proxy(
+                self.link.clone(),
+                self.placement.vm_name(vm.environment_id),
+                vm,
+                ended.clone(),
+            );
             let ssh = Arc::new(splice::SupervisorSplice::new(
                 self.placement.vm_name(vm.environment_id),
                 vm,
@@ -458,6 +465,55 @@ where
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(RETRY_MAX);
     }
+}
+
+/// Starts the host-side `vsock:7785` sandbox API proxy (`<vsock_socket>_7785`)
+/// for one running BYOM Host VM so guest `/codewire/run/cw-api.sock` reaches
+/// `MeshPeerService` and self-read RPCs with zero credentials in the guest
+/// (#7478). Stops cleanly when `stop` becomes `true`.
+#[cfg(target_os = "linux")]
+fn spawn_host_api_proxy(
+    link: AccessLink,
+    vm_name: String,
+    vm: PeerKey,
+    stop: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let access = match super::super::native::native_client().await {
+            Ok(mut client) => match client.daemon_access(&vm_name).await {
+                Ok(access) => access,
+                Err(error) => {
+                    eprintln!(
+                        "environment {}: could not locate vsock for sandbox API proxy: {}",
+                        vm.environment_id,
+                        error.message()
+                    );
+                    return;
+                }
+            },
+            Err(error) => {
+                eprintln!(
+                    "environment {}: supervisor unavailable for sandbox API proxy: {error:#}",
+                    vm.environment_id
+                );
+                return;
+            }
+        };
+        let listener = match codewire_local_vmm::pod_runtime::bind_host_api_proxy_listener(
+            std::path::Path::new(&access.hybrid_socket),
+        ) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!(
+                    "environment {}: could not bind host sandbox API proxy listener: {error}",
+                    vm.environment_id
+                );
+                return;
+            }
+        };
+        let source = Arc::new(plane::HostSandboxApiTokenSource::new(link, vm));
+        crate::pod_api_proxy::serve_listener(listener, source, None, None, stop).await;
+    });
 }
 
 #[cfg(test)]

@@ -89,6 +89,7 @@ message AttachHostRequest {
     HostAccessRefresh access_refresh = 8;
     HostKeyRecord host_key_record = 9;
     HostPeerRelayAllocate peer_relay_allocate = 10;
+    HostSandboxApiTokenRequest sandbox_api_token_request = 11;
   }
 }
 
@@ -105,6 +106,7 @@ message AttachHostResponse {
     HostKeyRecorded host_key_recorded = 9;
     HostPeerRelayAllocation peer_relay_allocation = 10;
     HostAccessRefusal access_refused = 11;
+    HostSandboxApiTokenGrant sandbox_api_token_grant = 12;
   }
 }
 
@@ -413,4 +415,24 @@ message HostAccessRefusal {
   // When true, the same call may succeed later, as after "unavailable".
   // Otherwise the peer stops serving that VM at this generation.
   bool retryable = 3;
+}
+
+// Requests a short-lived `cwsb_` sandbox API token for one running BYOM Host
+// VM (#7478), held strictly in `cw host run` RAM for the host-side `vsock:7785`
+// `/codewire/run/cw-api.sock` proxy.
+message HostSandboxApiTokenRequest {
+  string request_id = 1;
+  string environment_id = 2;
+  string local_environment_id = 3;
+  uint64 generation = 4;
+}
+
+message HostSandboxApiTokenGrant {
+  string request_id = 1;
+  string token = 2;
+  int64 expires_at = 3;
+  string environment_id = 4;
+  string org_id = 5;
+  string server_url = 6;
+  repeated string capabilities = 7;
 }
