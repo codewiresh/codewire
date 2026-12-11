@@ -22,6 +22,7 @@ const DefaultBaseURL = "https://codewire.sh"
 type Client struct {
 	Environments    *EnvironmentService
 	Sandboxes       *SandboxService
+	Browsers        *BrowserSessionService
 	Presets         *PresetService
 	APIKeys         *APIKeyService
 	Secrets         *SecretService
@@ -160,6 +161,7 @@ func New(apiKey string, opts ...Option) *Client {
 	c.credentialEnrollments = codewirev1connect.NewCredentialMutationServiceClient(&enrollmentHTTP, c.baseURL, connectOptions)
 	c.Environments = &EnvironmentService{c}
 	c.Sandboxes = &SandboxService{c}
+	c.Browsers = newBrowserSessionService(c)
 	c.Presets = &PresetService{c}
 	c.APIKeys = &APIKeyService{c}
 	c.Secrets = &SecretService{c}

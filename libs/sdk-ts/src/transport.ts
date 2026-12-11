@@ -14,6 +14,10 @@ import { EnvironmentService } from "@codewire/proto-ts/gen/codewire/v1/environme
 import { EnvironmentCwRuntimeService } from "@codewire/proto-ts/gen/codewire/v1/environment_cw_runtime_pb";
 import { EnvironmentAgentService } from "@codewire/proto-ts/gen/codewire/v1/environment_agent_pb";
 import { EnvironmentDesktopService } from "@codewire/proto-ts/gen/codewire/v1/environment_desktop_pb";
+import {
+  BrowserSessionService,
+  EnvironmentBrowserService,
+} from "@codewire/proto-ts/gen/codewire/v1/environment_browser_pb";
 import { EnvironmentSessionService } from "@codewire/proto-ts/gen/codewire/v1/environment_session_pb";
 import { ExecService } from "@codewire/proto-ts/gen/codewire/v1/exec_pb";
 import { FileService } from "@codewire/proto-ts/gen/codewire/v1/file_pb";
@@ -32,6 +36,8 @@ export type EnvironmentClient = Client<typeof EnvironmentService>;
 export type CwRuntimeClient = Client<typeof EnvironmentCwRuntimeService>;
 export type EnvironmentAgentClient = Client<typeof EnvironmentAgentService>;
 export type DesktopClient = Client<typeof EnvironmentDesktopService>;
+export type EnvironmentBrowserClient = Client<typeof EnvironmentBrowserService>;
+export type BrowserSessionClient = Client<typeof BrowserSessionService>;
 export type SessionClient = Client<typeof EnvironmentSessionService>;
 export type ExecClient = Client<typeof ExecService>;
 export type FileClient = Client<typeof FileService>;
@@ -61,6 +67,8 @@ export interface CodewireClients {
   cwRuntimeUpdates: CwRuntimeClient;
   environmentAgents: EnvironmentAgentClient;
   desktop: DesktopClient;
+  browser: EnvironmentBrowserClient;
+  browserSessions: BrowserSessionClient;
   sessions: SessionClient;
   exec: ExecClient;
   execRun: ExecClient;
@@ -394,6 +402,8 @@ export function createCodewireClients(
     cwRuntimeUpdates: createClient(EnvironmentCwRuntimeService, runtimeUpdateTransport),
     environmentAgents: createClient(EnvironmentAgentService, agentTransport),
     desktop: createClient(EnvironmentDesktopService, fetchTransport),
+    browser: createClient(EnvironmentBrowserService, fetchTransport),
+    browserSessions: createClient(BrowserSessionService, fetchTransport),
     sessions: createClient(EnvironmentSessionService, fetchTransport),
     exec: createClient(ExecService, fetchTransport),
     execRun: createClient(ExecService, bidiTransport),

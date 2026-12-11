@@ -287,6 +287,7 @@ type Sandbox struct {
 	Files    *SandboxFiles
 	Ports    *SandboxPorts
 	Terminal *SandboxTerminal
+	Browser  *Browser
 
 	env    *Environment
 	client *Client
@@ -311,6 +312,7 @@ func newSandbox(env *Environment, client *Client) *Sandbox {
 		Files:    &SandboxFiles{env: env, commands: commands},
 		Ports:    &SandboxPorts{env: env},
 		Terminal: &SandboxTerminal{client: client, orgID: orgID, envID: env.Id},
+		Browser:  newBrowser(client, orgID, env.Id),
 		env:      env,
 		client:   client,
 		orgID:    orgID,

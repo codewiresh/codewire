@@ -368,6 +368,12 @@ enum Command {
     )]
     Desktop(DesktopArgs),
     #[command(
+        alias = "browsers",
+        about = "Create cloud browsers or control a Sandbox's managed Chromium",
+        long_about = "Create and manage ephemeral cloud browser sessions, or start, inspect, mint CDP connect URLs for, and stop the managed Chromium browser inside an existing cloud Sandbox.\n\nExamples:\n  cw browser create --timeout 600\n  cw browser ls\n  cw browser get <id>\n  cw browser delete <id>\n  cw browser start app\n  cw browser url app\n  cw browser status app\n  cw browser stop app"
+    )]
+    Browser(BrowserArgs),
+    #[command(
         about = "Open a shell session in the selected or named environment",
         long_about = "Open a login shell in a new session:\n  cw shell ENV\n  cw shell --in ENV\n  cw shell                         (in the selected environment)\n\nThe shell ends when you leave it, as `ssh` does, and cw exits with its status; every key goes to it, Ctrl-B included. A shell whose connection drops waits 10 minutes for `cw attach ENV --session SESSION` before it ends.\n\nWith --durable, the shell is a named session that keeps running: detach with Ctrl-B, then d, and `cw attach ENV --session SESSION` reconnects."
     )]
@@ -948,6 +954,7 @@ where
         Command::Init(args) => handle_init_command(&globals, args).await,
         Command::Vscode(args) => handle_vscode_command(&globals, args).await,
         Command::Desktop(args) => handle_desktop_command(&globals, args).await,
+        Command::Browser(args) => handle_browser_command(&globals, args).await,
         Command::Shell(args) => {
             let globals = globals.with_org(args.org.clone());
             handle_environment_shell_command(&globals, args).await

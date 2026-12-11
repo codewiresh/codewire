@@ -5,6 +5,7 @@ use codewire_client::hosted_shell::{InputNotice, InputStream, restart};
 #[cfg(unix)]
 pub(crate) mod agents;
 mod attach_mode;
+mod browser;
 mod desktop;
 mod entry;
 pub(crate) mod exec;
@@ -20,6 +21,7 @@ pub(crate) mod setup;
 mod short_id;
 mod table;
 pub(crate) mod target;
+pub(crate) use browser::{BrowserArgs, handle_browser_command};
 pub(crate) use desktop::{DesktopArgs, handle_desktop_command};
 use entry::stopped_environment_sessions;
 pub(crate) use entry::{handle_environment_run_command, handle_environment_shell_command};

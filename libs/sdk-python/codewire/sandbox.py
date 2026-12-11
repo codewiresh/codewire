@@ -27,6 +27,7 @@ from codewire.code_interpreter import (
     _SandboxCodeInterpreter,
 )
 from codewire.environment import Environment
+from codewire.browser import Browser
 from codewire.environments import Environments
 from codewire.errors import (
     CodewireError,
@@ -1015,6 +1016,7 @@ class Sandbox:
         self.files = SandboxFiles(environment, self.commands)
         self.ports = SandboxPorts(environment)
         self.terminal = SandboxTerminal(context, environment.id)
+        self.browser = Browser(context, environment.id)
         self._code_interpreter = _SandboxCodeInterpreter(self.commands, environment.id)
 
     @property

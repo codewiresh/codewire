@@ -9,6 +9,7 @@ from codewire._settings import DEFAULT_API_URL, report_once, resolve_settings
 from codewire._transport import ConnectTransport
 from codewire.api_keys import APIKeys
 from codewire.audit import Audit
+from codewire.browser import BrowserSessions
 from codewire.access_profiles import AccessProfiles
 from codewire.credentials import Credentials
 from codewire.environments import Environments
@@ -79,6 +80,7 @@ class Codewire:
         )
         self.environments = Environments(self._context)
         self.sandboxes = Sandboxes(self._context, self.environments)
+        self.browsers = BrowserSessions(self._context)
         self.presets = Presets(self._context)
         self.api_keys = APIKeys(self._context)
         self.secrets = Secrets(self._context)
@@ -103,6 +105,7 @@ class Codewire:
         self.network_policies.close()
         self.sandbox_identity.close()
         self.audit.close()
+        self.browsers.close()
         self.credentials.close()
 
     def __enter__(self) -> Codewire:

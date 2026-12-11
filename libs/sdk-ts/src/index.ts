@@ -1,5 +1,6 @@
 import { Environments } from "./environments.js";
 import { Sandboxes } from "./sandbox.js";
+import { BrowserSessions } from "./browser.js";
 import { Presets } from "./presets.js";
 import { APIKeys } from "./api-keys.js";
 import { Secrets } from "./secrets.js";
@@ -16,6 +17,8 @@ import type { ClientOptions } from "./types.js";
 export class Codewire {
   /** Primary ergonomic camelCase Sandbox API (`create`, `get`, `list`, streaming commands, files, ports, terminal, snapshots). */
   readonly sandboxes: Sandboxes;
+  /** Single-call ephemeral browser sessions (`create`, `get`, `list`, `destroy`, `getConnectUrl`). */
+  readonly browsers: BrowserSessions;
   /** Low-level / legacy snake_case environment API kept for backwards compatibility and advanced environment controls. */
   readonly environments: Environments;
   readonly presets: Presets;
@@ -48,6 +51,7 @@ export class Codewire {
     });
     this.environments = new Environments(clients, orgId, settings.credential);
     this.sandboxes = new Sandboxes(clients, orgId, this.environments);
+    this.browsers = new BrowserSessions(clients.browserSessions, orgId);
     this.presets = new Presets(clients.presets, orgId);
     this.apiKeys = new APIKeys(clients.apiKeys, orgId);
     this.secrets = new Secrets(clients.secrets, orgId);
@@ -127,6 +131,25 @@ export { Desktop } from "./desktop.js";
 export type {
   EnvironmentDesktop, EnvironmentDesktopRunning, EnvironmentDesktopState,
 } from "./desktop.js";
+export {
+  Browser,
+  BrowserSessions,
+} from "./browser.js";
+export type {
+  BrowserConnectUrl,
+  BrowserSession,
+  BrowserSessionStatus,
+  BrowserSessionWithConnectUrl,
+  BrowserStartOptions,
+  CreateBrowserSessionOptions,
+  EnvironmentBrowser,
+  EnvironmentBrowserRunning,
+  EnvironmentBrowserState,
+  GetBrowserSessionOptions,
+  GetBrowserSessionResult,
+  ListBrowserSessionsOptions,
+  StartBrowserResult,
+} from "./browser.js";
 export { PlatformAgents, PlatformAgentOutcomeUnknownError } from "./platform-agents.js";
 export type {
   EnvironmentAgentScope, EnvironmentAgentSupport, EnvironmentAgentOperation,

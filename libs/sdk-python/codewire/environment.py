@@ -17,6 +17,7 @@ from codewire.environment_ops import (
 from codewire.files import Files
 from codewire.cw_runtime import CwRuntime
 from codewire.desktop import Desktop
+from codewire.browser import Browser
 from codewire.platform_agents import PlatformAgents
 from codewire.v1.environment_connect import EnvironmentServiceClientSync
 from codewire.v1.environment_pb2 import (
@@ -62,6 +63,7 @@ class Environment:
         self.runtime = CwRuntime(context, self.id)
         self.agents = PlatformAgents(context, self.id)
         self.desktop = Desktop(context, self.id)
+        self.browser = Browser(context, self.id)
 
     def exec(
         self,

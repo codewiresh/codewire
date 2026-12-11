@@ -1,6 +1,7 @@
 import { Files } from "./files.js";
 import { CwRuntime } from "./cw-runtime.js";
 import { Desktop } from "./desktop.js";
+import { Browser } from "./browser.js";
 import { execEnvironment } from "./exec.js";
 import { PlatformAgents } from "./platform-agents.js";
 import { EnvironmentResizeDisruptionPolicy } from "@codewire/proto-ts/gen/codewire/v1/environment_pb";
@@ -90,6 +91,7 @@ export class Environment implements EnvironmentData {
   readonly files: Files;
   readonly runtime: CwRuntime;
   readonly desktop: Desktop;
+  readonly browser: Browser;
   readonly agents: PlatformAgents;
 
   constructor(
@@ -150,6 +152,7 @@ export class Environment implements EnvironmentData {
     this.runtime = new CwRuntime(clients.cwRuntime, clients.cwRuntimeUpdates, orgId, this.id);
     this.agents = new PlatformAgents(clients.environmentAgents, orgId, this.id);
     this.desktop = new Desktop(clients.desktop, orgId, this.id);
+    this.browser = new Browser(clients.browser, orgId, this.id);
     this.files = new Files(
       clients.files,
       clients.fileUploads,

@@ -17,6 +17,7 @@ type Environment struct {
 	Runtime *CwRuntime
 	Agents  *PlatformAgents
 	Desktop *Desktop
+	Browser *Browser
 
 	client       *Client
 	orgID        string

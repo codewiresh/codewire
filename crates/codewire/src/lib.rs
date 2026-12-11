@@ -33,6 +33,7 @@ mod access_profiles;
 mod attach_stream;
 pub mod audit;
 mod auth;
+pub mod browser;
 mod config;
 mod connect_clients;
 mod credentials;

@@ -43,6 +43,7 @@ from codewire.sandbox import (
 from codewire.files import Files
 from codewire.cw_runtime import CwRuntime, CwRuntimeOutcomeUnknownError
 from codewire.desktop import Desktop
+from codewire.browser import Browser, BrowserSessions
 from codewire.platform_agents import PlatformAgents, PlatformAgentOutcomeUnknownError
 from codewire.credentials import (
     BoundCredentialBinding, Credentials, Credential, GithubPendingPermissions, GithubRepository,
@@ -141,6 +142,8 @@ __all__ = [
     "CwRuntime",
     "CwRuntimeOutcomeUnknownError",
     "Desktop",
+    "Browser",
+    "BrowserSessions",
     "PlatformAgents",
     "PlatformAgentOutcomeUnknownError",
     "Credentials",

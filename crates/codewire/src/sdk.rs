@@ -22,6 +22,14 @@ pub use settings::{
     CODEWIRE_ORGANIZATION_ID_ENV, CodewireOptions, CredentialKind,
 };
 
+use crate::browser::{
+    CreateBrowserSessionRequest, CreateBrowserSessionResponse, DestroyBrowserSessionRequest,
+    DestroyBrowserSessionResponse, EnvironmentBrowser, GetBrowserRequest,
+    GetBrowserSessionConnectUrlRequest, GetBrowserSessionConnectUrlResponse,
+    GetBrowserSessionRequest, GetBrowserSessionResponse, ListBrowserSessionsRequest,
+    ListBrowserSessionsResponse, MintBrowserConnectUrlRequest, MintBrowserConnectUrlResponse,
+    StartBrowserRequest, StartBrowserResponse, StopBrowserRequest,
+};
 use crate::desktop::{
     EnvironmentDesktop, GetDesktopRequest, StartDesktopRequest, StopDesktopRequest,
 };
@@ -230,6 +238,53 @@ impl Codewire {
         request.expected_profile_revision = Some(revision);
         request.confirm_personal_credentials = true;
         self.send_create_environment(request).await
+    }
+
+    /// Creates a dedicated ephemeral browser session in one call and returns
+    /// its session metadata plus a connectable CDP WebSocket URL.
+    pub async fn create_browser_session(
+        &self,
+        mut request: CreateBrowserSessionRequest,
+    ) -> Result<CreateBrowserSessionResponse, ClientError> {
+        self.resolve_org_id(&mut request.org_id)?;
+        self.client.create_browser_session(request).await
+    }
+
+    /// Retrieves a browser session by ID.
+    pub async fn get_browser_session(
+        &self,
+        mut request: GetBrowserSessionRequest,
+    ) -> Result<GetBrowserSessionResponse, ClientError> {
+        self.resolve_org_id(&mut request.org_id)?;
+        self.client.get_browser_session(request).await
+    }
+
+    /// Lists browser sessions in the configured organization.
+    pub async fn list_browser_sessions(
+        &self,
+        mut request: ListBrowserSessionsRequest,
+    ) -> Result<ListBrowserSessionsResponse, ClientError> {
+        self.resolve_org_id(&mut request.org_id)?;
+        self.client.list_browser_sessions(request).await
+    }
+
+    /// Destroys a browser session and its underlying environment idempotently.
+    pub async fn destroy_browser_session(
+        &self,
+        mut request: DestroyBrowserSessionRequest,
+    ) -> Result<DestroyBrowserSessionResponse, ClientError> {
+        self.resolve_org_id(&mut request.org_id)?;
+        self.client.destroy_browser_session(request).await
+    }
+
+    /// Mints a fresh short-lived CDP WebSocket connect URL for a running
+    /// browser session.
+    pub async fn get_browser_session_connect_url(
+        &self,
+        mut request: GetBrowserSessionConnectUrlRequest,
+    ) -> Result<GetBrowserSessionConnectUrlResponse, ClientError> {
+        self.resolve_org_id(&mut request.org_id)?;
+        self.client.get_browser_session_connect_url(request).await
     }
 
     async fn send_create_environment(
@@ -722,6 +777,51 @@ impl EnvironmentHandle {
             .ok_or_else(no_desktop)
     }
 
+    /// Starts the environment's managed browser and returns a ready-to-connect
+    /// CDP WebSocket URL.
+    pub async fn start_browser(
+        &self,
+        mut request: StartBrowserRequest,
+    ) -> Result<StartBrowserResponse, ClientError> {
+        self.ids(&mut request.org_id, &mut request.environment_id);
+        self.codewire.client.start_browser(request).await
+    }
+
+    /// Reads the environment's managed browser state without minting a connect URL.
+    pub async fn browser(&self) -> Result<EnvironmentBrowser, ClientError> {
+        let mut request = GetBrowserRequest::default();
+        self.ids(&mut request.org_id, &mut request.environment_id);
+        self.codewire
+            .client
+            .get_browser(request)
+            .await?
+            .browser
+            .into_option()
+            .ok_or_else(no_browser)
+    }
+
+    /// Mints a fresh short-lived CDP WebSocket connect URL for a running browser.
+    pub async fn mint_browser_connect_url(
+        &self,
+    ) -> Result<MintBrowserConnectUrlResponse, ClientError> {
+        let mut request = MintBrowserConnectUrlRequest::default();
+        self.ids(&mut request.org_id, &mut request.environment_id);
+        self.codewire.client.mint_browser_connect_url(request).await
+    }
+
+    /// Stops the environment's managed browser.
+    pub async fn stop_browser(&self) -> Result<EnvironmentBrowser, ClientError> {
+        let mut request = StopBrowserRequest::default();
+        self.ids(&mut request.org_id, &mut request.environment_id);
+        self.codewire
+            .client
+            .stop_browser(request)
+            .await?
+            .browser
+            .into_option()
+            .ok_or_else(no_browser)
+    }
+
     /// Stops the environment, keeping its disk.
     pub async fn stop(&self) -> Result<(), ClientError> {
         let mut request = StopEnvironmentRequest::default();
@@ -765,6 +865,10 @@ impl EnvironmentHandle {
 
 fn no_desktop() -> ClientError {
     ClientError::new(ErrorCode::Internal, "the server returned no desktop")
+}
+
+fn no_browser() -> ClientError {
+    ClientError::new(ErrorCode::Internal, "the server returned no browser")
 }
 
 fn fill(field: &mut String, value: &str) {

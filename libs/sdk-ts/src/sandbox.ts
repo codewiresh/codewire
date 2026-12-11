@@ -8,6 +8,7 @@ import {
 import { RunRequestSchema } from "@codewire/proto-ts/gen/codewire/v1/exec_pb";
 import { SnapshotState, type Snapshot } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
 import { Environment } from "./environment.js";
+import { Browser } from "./browser.js";
 import { Environments } from "./environments.js";
 import {
   runStreamExec,
@@ -1079,6 +1080,7 @@ export class Sandbox {
   readonly files: SandboxFiles;
   readonly ports: SandboxPorts;
   readonly terminal: SandboxTerminal;
+  readonly browser: Browser;
   private readonly _codeInterpreter: SandboxCodeInterpreter;
   private _environment: Environment;
 
@@ -1093,6 +1095,7 @@ export class Sandbox {
     this.files = new SandboxFiles(environment, this.commands);
     this.ports = new SandboxPorts(environment);
     this.terminal = new SandboxTerminal(clients, _orgId, environment.id);
+    this.browser = new Browser(clients.browser, _orgId, environment.id);
     this._codeInterpreter = new SandboxCodeInterpreter(this.commands, environment.id);
   }
 
