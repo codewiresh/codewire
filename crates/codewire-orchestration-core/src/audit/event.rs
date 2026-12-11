@@ -91,6 +91,7 @@ pub enum Surface {
     Exec,
     Desktop,
     Preview,
+    Browser,
 }
 
 impl Surface {
@@ -101,6 +102,7 @@ impl Surface {
             Self::Exec => "exec",
             Self::Desktop => "desktop",
             Self::Preview => "preview",
+            Self::Browser => "browser",
         }
     }
 

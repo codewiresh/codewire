@@ -155,6 +155,7 @@ enum AuditSurface {
   AUDIT_SURFACE_EXEC = 3;
   AUDIT_SURFACE_DESKTOP = 4;
   AUDIT_SURFACE_PREVIEW = 5;
+  AUDIT_SURFACE_BROWSER = 6;
 }
 
 message AuditAccess {

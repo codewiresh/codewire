@@ -19,7 +19,6 @@ kind-e2e = [
   "codewire-protected-store/platform-test-support",
   "codewire-proto/client",
   "connectrpc/client",
-  "dep:tokio-tungstenite",
 ]
 
 [[bin]]
@@ -138,7 +137,7 @@ crc32fast = { workspace = true }
 getrandom = "0.3"
 rand = { workspace = true }
 zeroize = { workspace = true }
-tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["connect", "handshake"], optional = true }
+tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["connect", "handshake"] }
 
 [dev-dependencies]
 codewire-orchestration-core = { workspace = true, features = ["test-support"] }

@@ -174,6 +174,55 @@ impl Admitted {
         }
     }
 
+    /// A stream admitted by an API key (for example through a `cwb_` browser
+    /// connect ticket minted by that key).
+    pub fn api_key(user_id: impl Into<String>, key_id: impl Into<String>) -> Self {
+        Self {
+            user_id: user_id.into(),
+            credential: AdmittedCredential::ApiKey {
+                key_id: key_id.into(),
+            },
+            organization: None,
+            environment: None,
+        }
+    }
+
+    /// A stream admitted by an OIDC access token (keyed by its SHA-256 digest
+    /// and OAuth client ID).
+    pub fn oauth_token(
+        user_id: impl Into<String>,
+        token_hash: impl Into<String>,
+        client_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            user_id: user_id.into(),
+            credential: AdmittedCredential::OAuthToken {
+                token_hash: token_hash.into(),
+                client_id: client_id.into(),
+            },
+            organization: None,
+            environment: None,
+        }
+    }
+
+    /// A stream admitted by a personal user token (keyed by its token ID and
+    /// OAuth client ID).
+    pub fn user_token(
+        user_id: impl Into<String>,
+        token_id: impl Into<String>,
+        client_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            user_id: user_id.into(),
+            credential: AdmittedCredential::UserToken {
+                token_id: token_id.into(),
+                client_id: client_id.into(),
+            },
+            organization: None,
+            environment: None,
+        }
+    }
+
     /// The request's resolved credential. `None` for an OAuth token without
     /// its bearer authority, which authentication always records.
     pub fn from_request(

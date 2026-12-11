@@ -119,6 +119,19 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.EnvironmentDesktopService/GetDesktop", EveryKey),
     ("/codewire.v1.EnvironmentDesktopService/StopDesktop", EveryKey),
 
+    ("/codewire.v1.EnvironmentBrowserService/StartBrowser", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentBrowserService/GetBrowser", EveryKey),
+    ("/codewire.v1.EnvironmentBrowserService/MintBrowserConnectUrl", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentBrowserService/StopBrowser", Needs(P::WriteEnvironments)),
+
+    ("/codewire.v1.BrowserSessionService/CreateBrowserSession", Needs(P::WriteEnvironments)),
+    // GetBrowserSession itself is EveryKey for read-only callers; its handler
+    // enforces WriteEnvironments whenever `include_connect_url == true`.
+    ("/codewire.v1.BrowserSessionService/GetBrowserSession", EveryKey),
+    ("/codewire.v1.BrowserSessionService/ListBrowserSessions", EveryKey),
+    ("/codewire.v1.BrowserSessionService/DestroyBrowserSession", Needs(P::DeleteEnvironments)),
+    ("/codewire.v1.BrowserSessionService/GetBrowserSessionConnectUrl", Needs(P::WriteEnvironments)),
+
     ("/codewire.v1.EnvironmentService/ListEnvironments", EveryKey),
     ("/codewire.v1.EnvironmentService/CreateEnvironment", Needs(P::WriteEnvironments)),
     ("/codewire.v1.EnvironmentService/ForkEnvironment", Needs(P::WriteEnvironments)),

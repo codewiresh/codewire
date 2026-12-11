@@ -58,6 +58,7 @@
     "/api/oauth/token",
     "/api/oauth/userinfo",
     "/api/oidc/callback",
+    "/api/v1/organizations/{org_id}/environments/{env_id}/cdp",
     "/api/v1/organizations/{org_id}/environments/{env_id}/desktop-stream",
     "/api/v1/organizations/{org_id}/environments/{env_id}/ssh-proxy",
     "/api/v1/organizations/{org_id}/environments/{env_id}/ssh-proxy/check",

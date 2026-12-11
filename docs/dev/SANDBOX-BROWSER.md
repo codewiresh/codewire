@@ -147,7 +147,7 @@ Operator-scoped primitive on any running Sandbox:
 ### `BrowserSessionService` (`codewire.v1`)
 
 Single-call ephemeral browser facade backed by the `browser_sessions` table
-(migration `0110_browser_sessions.sql`):
+(migration `0112_browser_sessions.sql`):
 - `CreateBrowserSession` (`Needs(WriteEnvironments)`): claims a warm `standard`
   Sandbox (or waits up to 60 seconds on a cold-start miss), inserts a
   `browser_sessions` row atomically, sets `ttl_seconds` (default `900`, bounds

@@ -2071,6 +2071,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Plan cycle allowances go with their organization (0062, #6659).
             "billing_plan_allowances:cascade",
             "billing_top_ups:cascade",
+            // Managed browser session metadata goes with its organization (0112, #7566).
+            "browser_sessions:cascade",
             // Sandbox checkpoints hold cluster VolumeSnapshot objects and are
             // deleted during Sandbox and organization teardown (0099, #6819).
             "environment_checkpoints:no_action",
@@ -2145,6 +2147,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // the reconciler's orphan sweep can tear down any remnant PVC
             // without blocking organization deletion (0111, #7414).
             "blank_pvc_slots:set_null",
+            // Managed browser session metadata goes with its Sandbox (0112, #7566).
+            "browser_sessions:cascade",
             "confidential_activation_slots:cascade",
             "confidential_storage_keys:cascade",
             "environment_access:cascade",

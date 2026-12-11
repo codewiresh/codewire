@@ -48,6 +48,7 @@ use crate::worker::activity_authority::{
 };
 use crate::worker::workspace_binding::bind_replacement_runtime;
 
+mod browser;
 mod desktop;
 mod host_daemon;
 mod metrics;
@@ -57,6 +58,7 @@ mod session_client;
 mod session_mutation;
 mod suspended;
 
+pub(crate) use browser::{BrowserDaemonCall, environment_browser_daemon_core};
 pub(crate) use desktop::environment_desktop_daemon_core;
 pub(crate) use metrics::{MetricsWindowChoice, open_environment_metrics_stream};
 use session_client::session_client_for_target;

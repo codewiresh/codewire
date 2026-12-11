@@ -35,6 +35,7 @@ class AuditSurface(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     AUDIT_SURFACE_EXEC: _ClassVar[AuditSurface]
     AUDIT_SURFACE_DESKTOP: _ClassVar[AuditSurface]
     AUDIT_SURFACE_PREVIEW: _ClassVar[AuditSurface]
+    AUDIT_SURFACE_BROWSER: _ClassVar[AuditSurface]
 
 class AuditPlatformReason(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -73,6 +74,7 @@ AUDIT_SURFACE_SSH: AuditSurface
 AUDIT_SURFACE_EXEC: AuditSurface
 AUDIT_SURFACE_DESKTOP: AuditSurface
 AUDIT_SURFACE_PREVIEW: AuditSurface
+AUDIT_SURFACE_BROWSER: AuditSurface
 AUDIT_PLATFORM_REASON_UNSPECIFIED: AuditPlatformReason
 AUDIT_PLATFORM_REASON_IDLE: AuditPlatformReason
 AUDIT_PLATFORM_REASON_OUT_OF_CREDIT: AuditPlatformReason

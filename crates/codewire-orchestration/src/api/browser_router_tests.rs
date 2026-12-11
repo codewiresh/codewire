@@ -57,6 +57,7 @@ async fn ssh_proxy_check_is_never_shared_cached() {
 #[tokio::test]
 async fn every_browser_route_refusal_is_never_shared_cached() {
     for path in [
+        "/api/v1/organizations/org-no-store/environments/env-no-store/cdp",
         "/api/v1/organizations/org-no-store/environments/env-no-store/terminal",
         "/api/v1/organizations/org-no-store/environments/env-no-store/ssh-proxy",
         "/api/v1/preview-auth/authorize?challenge=synthetic",
@@ -84,6 +85,7 @@ async fn app_builder_serves_browser_and_mcp_routes_together() {
         .into_router();
 
     for path in [
+        "/api/v1/organizations/org-no-store/environments/env-no-store/cdp",
         "/api/v1/organizations/org-no-store/environments/env-no-store/terminal",
         "/api/v1/organizations/org-no-store/environments/env-no-store/ssh-proxy",
         SSH_PROXY_CHECK,
@@ -123,4 +125,35 @@ async fn app_builder_serves_browser_and_mcp_routes_together() {
         .await
         .unwrap();
     assert_eq!(mcp_get.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn cdp_route_refuses_origin_and_cookie_headers_with_forbidden() {
+    let state = state().await;
+    let app = router(state.clone(), state.auth.clone());
+
+    let origin_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/organizations/org-1/environments/env-1/cdp?token=cwb_test")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+    assert_never_shared_cached(&origin_resp);
+
+    let cookie_resp = app
+        .oneshot(
+            Request::get("/api/v1/organizations/org-1/environments/env-1/cdp?token=cwb_test")
+                .header(header::COOKIE, "codewire.session_token=secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_resp.status(), StatusCode::FORBIDDEN);
+    assert_never_shared_cached(&cookie_resp);
 }

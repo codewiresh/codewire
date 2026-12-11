@@ -16,6 +16,7 @@ mod audit_read_database_tests;
 pub mod automations;
 #[cfg(test)]
 mod base_projection_database_tests;
+pub mod browser;
 #[cfg(test)]
 mod browser_router_tests;
 pub mod checkpoints;
@@ -185,6 +186,10 @@ pub fn router(state: ApiState, _auth: AuthState) -> Router {
         .route(
             "/api/v1/organizations/{org_id}/environments/{env_id}/desktop-stream",
             get(terminal::desktop_stream_websocket),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/environments/{env_id}/cdp",
+            get(browser::browser_cdp_websocket),
         )
         .route(
             "/api/v1/organizations/{org_id}/environments/{env_id}/ssh-proxy",

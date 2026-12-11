@@ -397,6 +397,22 @@ async fn evict_expired_environments(ctx: &WorkerContext) {
             environment_id = id,
             "reconciler: evicting expired environment"
         );
+        if let Err(e) = sqlx::query(
+            "UPDATE browser_sessions \
+                SET ended_at = COALESCE(ended_at, NOW()), \
+                    end_reason = COALESCE(end_reason, 'timed_out') \
+              WHERE environment_id = $1",
+        )
+        .bind(&id)
+        .execute(&ctx.pool)
+        .await
+        {
+            tracing::warn!(
+                environment_id = id,
+                error = %e,
+                "reconciler: mark browser session timed_out for expired environment"
+            );
+        }
         if let Err(e) = svc.set_desired_state(&id, "destroyed").await {
             tracing::error!(environment_id = id, error = %e, "reconciler: set desired_state=destroyed for expired environment");
             continue;

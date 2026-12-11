@@ -1139,6 +1139,22 @@ pub(crate) async fn delete_environment_core(
                     "failed to destroy environment",
                 ));
             }
+            if let Err(error) = sqlx::query(
+                "UPDATE browser_sessions \
+                    SET ended_at = COALESCE(ended_at, NOW()), \
+                        end_reason = COALESCE(end_reason, 'destroyed') \
+                  WHERE environment_id = $1",
+            )
+            .bind(&env.id)
+            .execute(&state.pool)
+            .await
+            {
+                tracing::warn!(
+                    environment_id = %env.id,
+                    %error,
+                    "failed to mark browser session destroyed during environment delete"
+                );
+            }
             if let Some(runtime) = state.runtime.as_deref() {
                 runtime.invalidate_environment_attestation(None, &env.id);
             }

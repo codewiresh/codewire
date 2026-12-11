@@ -211,6 +211,7 @@ fn access_line(
         AuditSurface::AUDIT_SURFACE_DESKTOP => ("Desktop", false),
         AuditSurface::AUDIT_SURFACE_EXEC => ("Exec", true),
         AuditSurface::AUDIT_SURFACE_PREVIEW => ("Preview", true),
+        AuditSurface::AUDIT_SURFACE_BROWSER => ("Browser", false),
         AuditSurface::AUDIT_SURFACE_UNSPECIFIED => ("Session", false),
     };
     let opened = if folds { "" } else { " opened" };

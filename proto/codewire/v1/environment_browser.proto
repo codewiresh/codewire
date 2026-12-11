@@ -1,0 +1,215 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// EnvironmentBrowserService starts, reads, mints CDP connect URLs for, and
+// stops the managed Chromium browser inside one running environment
+// (docs/dev/SANDBOX-BROWSER.md). Mutating and token-minting RPCs require
+// operator access and `write:environments`; GetBrowser requires environment
+// read access and never mints a connect URL.
+service EnvironmentBrowserService {
+  // Starts the managed browser and returns a ready-to-connect CDP URL.
+  // A browser that is already running is returned, never restarted.
+  rpc StartBrowser(StartBrowserRequest) returns (StartBrowserResponse);
+
+  // Reads the managed browser's state without minting a connect URL.
+  rpc GetBrowser(GetBrowserRequest) returns (GetBrowserResponse);
+
+  // Mints a fresh short-lived CDP WebSocket connect URL for a running browser.
+  rpc MintBrowserConnectUrl(MintBrowserConnectUrlRequest) returns (MintBrowserConnectUrlResponse);
+
+  // Stops the managed browser. Stopping one that does not run succeeds.
+  rpc StopBrowser(StopBrowserRequest) returns (StopBrowserResponse);
+}
+
+// BrowserSessionService provides a single-call ephemeral browser session
+// lifecycle backed by dedicated Codewire environments and the
+// `browser_sessions` table (docs/dev/SANDBOX-BROWSER.md).
+service BrowserSessionService {
+  // Claims or provisions a Sandbox, starts Chromium on loopback port 9222,
+  // schedules automatic destruction after timeout_seconds, and returns a
+  // connectable CDP WebSocket URL in one round trip.
+  rpc CreateBrowserSession(CreateBrowserSessionRequest) returns (CreateBrowserSessionResponse);
+
+  // Retrieves a browser session by ID. Returns NOT_FOUND for unknown IDs and
+  // for non-browser environments. Setting include_connect_url requires
+  // operator access and `write:environments`.
+  rpc GetBrowserSession(GetBrowserSessionRequest) returns (GetBrowserSessionResponse);
+
+  // Lists browser sessions in an organization. Never returns connect_url.
+  rpc ListBrowserSessions(ListBrowserSessionsRequest) returns (ListBrowserSessionsResponse);
+
+  // Destroys a browser session and its underlying environment idempotently.
+  // Refuses non-browser environment IDs with NOT_FOUND.
+  rpc DestroyBrowserSession(DestroyBrowserSessionRequest) returns (DestroyBrowserSessionResponse);
+
+  // Mints a fresh short-lived CDP WebSocket connect URL for a running session.
+  rpc GetBrowserSessionConnectUrl(GetBrowserSessionConnectUrlRequest) returns (GetBrowserSessionConnectUrlResponse);
+}
+
+enum EnvironmentBrowserState {
+  ENVIRONMENT_BROWSER_STATE_UNSPECIFIED = 0;
+  // The environment's image has no Chromium binary.
+  ENVIRONMENT_BROWSER_STATE_UNAVAILABLE = 1;
+  ENVIRONMENT_BROWSER_STATE_STOPPED = 2;
+  ENVIRONMENT_BROWSER_STATE_STARTING = 3;
+  ENVIRONMENT_BROWSER_STATE_RUNNING = 4;
+}
+
+message EnvironmentBrowser {
+  EnvironmentBrowserState state = 1;
+  // Set when state is UNAVAILABLE.
+  string unavailable_reason = 2;
+  // Set while state is RUNNING.
+  EnvironmentBrowserRunning running = 3;
+}
+
+message EnvironmentBrowserRunning {
+  // The CDP listener's loopback port inside the workload (9222).
+  int32 port = 1;
+  bool headless = 2;
+  int32 viewport_width = 3;
+  int32 viewport_height = 4;
+  google.protobuf.Timestamp started_at = 5;
+}
+
+message StartBrowserRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  // Defaults to true (headless) when omitted.
+  optional bool headless = 3;
+  // Viewport width in pixels (0 selects default 1280; valid 320..=3840).
+  int32 viewport_width = 4;
+  // Viewport height in pixels (0 selects default 720; valid 240..=2160).
+  int32 viewport_height = 5;
+  // Optional unauthenticated proxy URI (http://, https://, or socks5://).
+  string proxy_server = 6;
+}
+
+message StartBrowserResponse {
+  EnvironmentBrowser browser = 1;
+  // Authenticated CDP WebSocket URL carrying a short-lived `cwb_` connect
+  // ticket. Never logged.
+  string connect_url = 2 [debug_redact = true];
+  google.protobuf.Timestamp connect_url_expires_at = 3;
+}
+
+message GetBrowserRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message GetBrowserResponse {
+  EnvironmentBrowser browser = 1;
+}
+
+message MintBrowserConnectUrlRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message MintBrowserConnectUrlResponse {
+  string connect_url = 1 [debug_redact = true];
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message StopBrowserRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message StopBrowserResponse {
+  EnvironmentBrowser browser = 1;
+}
+
+enum BrowserSessionStatus {
+  BROWSER_SESSION_STATUS_UNSPECIFIED = 0;
+  BROWSER_SESSION_STATUS_CREATED = 1;
+  BROWSER_SESSION_STATUS_RUNNING = 2;
+  BROWSER_SESSION_STATUS_COMPLETED = 3;
+  BROWSER_SESSION_STATUS_FAILED = 4;
+  BROWSER_SESSION_STATUS_TIMED_OUT = 5;
+}
+
+message BrowserSession {
+  // Matches the underlying environment's ID.
+  string session_id = 1;
+  string org_id = 2;
+  BrowserSessionStatus status = 3;
+  bool headless = 4;
+  int32 viewport_width = 5;
+  int32 viewport_height = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp expires_at = 8;
+  google.protobuf.Timestamp ended_at = 9;
+  map<string, string> labels = 10;
+}
+
+message CreateBrowserSessionRequest {
+  string org_id = 1;
+  // Defaults to true (headless) when omitted.
+  optional bool headless = 2;
+  // Viewport width in pixels (0 selects default 1280; valid 320..=3840).
+  int32 viewport_width = 3;
+  // Viewport height in pixels (0 selects default 720; valid 240..=2160).
+  int32 viewport_height = 4;
+  // Auto-destroy TTL in seconds (0 selects default 900; valid 60..=86400).
+  int32 timeout_seconds = 5;
+  // Optional unauthenticated proxy URI (http://, https://, or socks5://).
+  string proxy_server = 6;
+  // Optional user metadata stored on the underlying environment's labels.
+  map<string, string> labels = 7;
+  // Optional client idempotency key for safe retries.
+  string idempotency_key = 8;
+}
+
+message CreateBrowserSessionResponse {
+  BrowserSession session = 1;
+  string connect_url = 2 [debug_redact = true];
+  google.protobuf.Timestamp connect_url_expires_at = 3;
+}
+
+message GetBrowserSessionRequest {
+  string org_id = 1;
+  string session_id = 2;
+  // When true, also mints and returns connect_url (requires operator access
+  // and `write:environments`).
+  bool include_connect_url = 3;
+}
+
+message GetBrowserSessionResponse {
+  BrowserSession session = 1;
+  string connect_url = 2 [debug_redact = true];
+  google.protobuf.Timestamp connect_url_expires_at = 3;
+}
+
+message ListBrowserSessionsRequest {
+  string org_id = 1;
+  // When false (default), returns only active sessions (created/running).
+  bool include_ended = 2;
+}
+
+message ListBrowserSessionsResponse {
+  repeated BrowserSession sessions = 1;
+}
+
+message DestroyBrowserSessionRequest {
+  string org_id = 1;
+  string session_id = 2;
+}
+
+message DestroyBrowserSessionResponse {
+  BrowserSession session = 1;
+}
+
+message GetBrowserSessionConnectUrlRequest {
+  string org_id = 1;
+  string session_id = 2;
+}
+
+message GetBrowserSessionConnectUrlResponse {
+  string connect_url = 1 [debug_redact = true];
+  google.protobuf.Timestamp expires_at = 2;
+}

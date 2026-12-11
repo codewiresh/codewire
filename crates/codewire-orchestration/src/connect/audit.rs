@@ -270,6 +270,7 @@ fn proto_surface(surface: Surface) -> AuditSurface {
         Surface::Exec => AuditSurface::AUDIT_SURFACE_EXEC,
         Surface::Desktop => AuditSurface::AUDIT_SURFACE_DESKTOP,
         Surface::Preview => AuditSurface::AUDIT_SURFACE_PREVIEW,
+        Surface::Browser => AuditSurface::AUDIT_SURFACE_BROWSER,
     }
 }
 
