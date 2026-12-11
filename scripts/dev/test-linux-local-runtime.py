@@ -118,7 +118,7 @@ class Inputs:
         self.directory.mkdir()
         self.kernel = self.write("vmlinuz-6.18.48-codewire6", bzimage())
         self.initramfs = self.write("initramfs.cpio", guest_root())
-        self.set_cloud_hypervisor(elf(tag=b"cloud-hypervisor v55.0 --igvm --host-data"))
+        self.set_cloud_hypervisor(elf(tag=b"cloud-hypervisor v55.0.0 igvm host-data fw-cfg-config"))
         self.set_virtiofsd(elf(tag=b"virtiofsd"))
         self.cw_runtime = cw_runtime(self.directory / "cw-runtime")
         self.components = self.directory / "sources"
@@ -250,11 +250,19 @@ class PackTests(unittest.TestCase):
 
     def test_cloud_hypervisor_must_be_the_pinned_static_build(self):
         pin = self.inputs.pins["linux_runtime"]["cloud_hypervisor"]
-        self.inputs.set_cloud_hypervisor(elf(tag=b"another build"), pin=False)
-        self.refused("is not the source-built SEV-SNP Cloud Hypervisor v55.0")
-        for data, message in ((elf(tag=b"cloud-hypervisor v55.0 --igvm --host-data", interpreter=True), "dynamic interpreter"),
-                              (elf(tag=b"cloud-hypervisor v55.0 --igvm --host-data", needed=True), "names a shared library"),
-                              (elf(tag=b"cloud-hypervisor v55.0 --igvm --host-data", machine=183), "is not a static x86_64-unknown-linux-musl ELF")):
+        for bad_tag in (
+            b"another build",
+            b"cloud-hypervisor v55.0.0 igvm fw-cfg-config",
+            b"cloud-hypervisor v55.0.0 host-data fw-cfg-config",
+            b"cloud-hypervisor v55.0.0 igvm host-data",
+        ):
+            self.inputs.set_cloud_hypervisor(elf(tag=bad_tag), pin=False)
+            with self.subTest(bad_tag=bad_tag):
+                self.refused("is not the source-built SEV-SNP Cloud Hypervisor v55.0")
+        valid_tag = b"cloud-hypervisor v55.0.0 igvm host-data fw-cfg-config"
+        for data, message in ((elf(tag=valid_tag, interpreter=True), "dynamic interpreter"),
+                              (elf(tag=valid_tag, needed=True), "names a shared library"),
+                              (elf(tag=valid_tag, machine=183), "is not a static x86_64-unknown-linux-musl ELF")):
             self.inputs.set_cloud_hypervisor(data)
             with self.subTest(message=message):
                 self.refused(message)

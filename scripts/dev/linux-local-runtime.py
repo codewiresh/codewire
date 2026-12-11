@@ -110,8 +110,16 @@ def cloud_hypervisor(path: Path, pin: dict) -> bytes:
     static_elf(data, CW_TARGET, "Cloud Hypervisor")
     if pin.get("built_from_source"):
         version_marker = pin["version"].encode()
-        require(version_marker in data and b"--igvm" in data and b"--host-data" in data,
-                "%s is not the source-built SEV-SNP Cloud Hypervisor %s" % (path, pin["version"]))
+        # Clap derives long option names without the leading `--` prefix
+        # (`#[arg(long)]` stores `igvm`, `host-data`, and `fw-cfg-config` in
+        # the ELF and prepends `--` only when formatting `--help`).
+        require(
+            version_marker in data
+            and b"igvm" in data
+            and b"host-data" in data
+            and b"fw-cfg-config" in data,
+            "%s is not the source-built SEV-SNP Cloud Hypervisor %s" % (path, pin["version"]),
+        )
     else:
         require(len(data) == pin["size"] and release.sha256(data) == pin["sha256"],
                 "%s is not the pinned Cloud Hypervisor %s (%s)" % (path, pin["version"], pin["url"]))
