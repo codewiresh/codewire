@@ -477,8 +477,9 @@ reports its answer. The dashboard's Settings → Credentials page uses the same
 one-step `DeleteCredential` (`revoke_first` when active) for active or revoked
 credentials, naming any profiles the credential will be removed from in plain
 dialog copy (#7263). A service from before `revoke_first` refuses an active
-credential's delete and changes nothing; `cw` then revokes and deletes in two
-steps after the same check. Codewire revocation stops Codewire use at once. Where
+credential's delete and changes nothing; `cw` refuses it as a server too old
+for one-step revoke-and-delete and leaves the credential unrevoked (#6233).
+Codewire revocation stops Codewire use at once. Where
 the provider offers a revocation Codewire can ask for, revoking also asks it,
 and `cw` reports the answer ([Revoking at the provider](#revoking-at-the-provider));
 it is never a promise of provider-side logout.

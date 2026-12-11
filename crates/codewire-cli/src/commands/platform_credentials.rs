@@ -1790,117 +1790,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn platform_delete_against_an_older_service_revokes_then_deletes() {
+    async fn platform_delete_against_an_older_service_is_refused_unrevoked() {
         use rpc::get_credential_request::Selector;
-        let server = MockServer::start().await;
-        expect_metadata(
-            &server,
-            Selector::Name("work".into()),
-            rpc::CredentialStatus::Active,
-        )
-        .await;
-        expect_profiles(&server, Vec::new()).await;
-        expect_sandboxes(&server, Vec::new()).await;
-        delete_answer(
-            &server,
-            rpc::DeleteCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION,
-                revoke_first: true,
-                ..Default::default()
-            },
-            must_be_revoked(),
-        )
-        .await;
-        let mut revoked = metadata(rpc::CredentialStatus::Revoked);
-        revoked.revocation_generation = REVISION + 1;
-        unary(
-            &server,
-            "CredentialMutationService",
-            "RevokeCredential",
-            rpc::RevokeCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION,
-                ..Default::default()
-            },
-            rpc::RevokeCredentialResponse {
-                credential: Some(revoked).into(),
-                ..Default::default()
-            },
-        )
-        .await;
-        unary(
-            &server,
-            "CredentialMutationService",
-            "DeleteCredential",
-            rpc::DeleteCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION + 1,
-                ..Default::default()
-            },
-            rpc::DeleteCredentialResponse::default(),
-        )
-        .await;
-        execute(&client(&server), delete("work")).await.unwrap();
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn platform_delete_whose_delete_fails_after_its_revoke_says_to_run_it_again() {
-        use rpc::get_credential_request::Selector;
-        let server = MockServer::start().await;
-        expect_metadata(
-            &server,
-            Selector::Name("work".into()),
-            rpc::CredentialStatus::Active,
-        )
-        .await;
-        expect_profiles(&server, Vec::new()).await;
-        expect_sandboxes(&server, Vec::new()).await;
-        delete_answer(
-            &server,
-            rpc::DeleteCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION,
-                revoke_first: true,
-                ..Default::default()
-            },
-            must_be_revoked(),
-        )
-        .await;
-        let mut revoked = metadata(rpc::CredentialStatus::Revoked);
-        revoked.revocation_generation = REVISION + 1;
-        unary(
-            &server,
-            "CredentialMutationService",
-            "RevokeCredential",
-            rpc::RevokeCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION,
-                ..Default::default()
-            },
-            rpc::RevokeCredentialResponse {
-                credential: Some(revoked).into(),
-                ..Default::default()
-            },
-        )
-        .await;
-        delete_answer(
-            &server,
-            rpc::DeleteCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION + 1,
-                ..Default::default()
-            },
-            refusal(400, "failed_precondition", None),
-        )
-        .await;
-        let error = execute(&client(&server), delete("work")).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "cloud credential \"work\" was revoked, but may not have been deleted; run `cw credentials --cloud delete openai/work` again"
-        );
-        server.verify().await;
+        for profiles in [Vec::new(), vec![daily(1, &[ID])]] {
+            let server = MockServer::start().await;
+            expect_metadata(
+                &server,
+                Selector::Name("work".into()),
+                rpc::CredentialStatus::Active,
+            )
+            .await;
+            expect_profiles(&server, profiles).await;
+            expect_sandboxes(&server, Vec::new()).await;
+            delete_answer(
+                &server,
+                rpc::DeleteCredentialRequest {
+                    credential_id: ID.into(),
+                    expected_revocation_generation: REVISION,
+                    revoke_first: true,
+                    ..Default::default()
+                },
+                must_be_revoked(),
+            )
+            .await;
+            let error = execute(&client(&server), delete("work")).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "cloud credential \"work\" was not deleted: this server is too old to revoke and delete an active credential in one step, and it was not revoked"
+            );
+            server.verify().await;
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                5,
+                "no RevokeCredential fallback follows MustBeRevoked from an older service"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2048,52 +1972,6 @@ mod tests {
             server.received_requests().await.unwrap().len(),
             4,
             "no revoke, no delete, and no list_revisions needed for current revision"
-        );
-
-        // Pre-`revoke_first` server with an unbound profile still selecting the
-        // credential refuses before revoking so the credential is not left revoked.
-        let server = MockServer::start().await;
-        let legacy_client = self::client(&server);
-        expect_metadata(
-            &server,
-            rpc::get_credential_request::Selector::Name("work".into()),
-            rpc::CredentialStatus::Active,
-        )
-        .await;
-        expect_profiles(&server, vec![daily(1, &[ID])]).await;
-        expect_sandboxes(&server, Vec::new()).await;
-        delete_answer(
-            &server,
-            rpc::DeleteCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION,
-                revoke_first: true,
-                ..Default::default()
-            },
-            ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "code": "failed_precondition",
-                "message": "credential must be revoked before deletion"
-            })),
-        )
-        .await;
-        let error = execute(
-            &legacy_client,
-            CredentialsCommand::Delete(CredentialDeleteArgs {
-                credential: Some("work".into()),
-                yes: true,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "cloud credential \"work\" was not deleted: this server requires removing it from profile \"daily\" first, and it was not revoked"
-        );
-        server.verify().await;
-        assert_eq!(
-            server.received_requests().await.unwrap().len(),
-            5,
-            "no RevokeCredential call after legacy server refuses active delete for profile-selected credential"
         );
     }
 

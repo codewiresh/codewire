@@ -129,26 +129,11 @@ pub(in crate::commands) fn still_in_use(placement: &str, name: &str) -> String {
     )
 }
 
-/// Fallback refusal when a cloud server predates one-step `revoke_first` and
-/// automatic profile detach: refuse before revoking so the credential is not
-/// left revoked when the server rejects `DeleteCredential` for profile use.
-pub(in crate::commands) fn in_profiles_on_older_server(
-    placement: &str,
-    name: &str,
-    profiles: &[String],
-) -> String {
-    let listed = profiles
-        .iter()
-        .map(|profile| format!("{profile:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let noun = if profiles.len() == 1 {
-        "profile"
-    } else {
-        "profiles"
-    };
+/// Refusal when a cloud server predates one-step `revoke_first` and rejects
+/// deleting an active credential: nothing was revoked or deleted (#6233).
+pub(in crate::commands) fn server_too_old(name: &str) -> String {
     format!(
-        "{placement} credential {name:?} was not deleted: this server requires removing it from {noun} {listed} first, and it was not revoked"
+        "cloud credential {name:?} was not deleted: this server is too old to revoke and delete an active credential in one step, and it was not revoked"
     )
 }
 

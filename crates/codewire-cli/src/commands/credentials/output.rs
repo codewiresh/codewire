@@ -625,8 +625,7 @@ pub(in crate::commands) mod refusal {
     pub(in crate::commands) const ROTATE_CONNECTED: &str = "this credential comes from a provider sign-in, so it isn't pasted; reconnect it with `cw credentials connect` and its --name";
 
     pub(in crate::commands) use super::delete_refusal::{
-        held_by_vms, in_profiles_on_older_server, revoked_not_deleted, revoked_pending_removal,
-        still_in_use,
+        held_by_vms, revoked_not_deleted, revoked_pending_removal, server_too_old, still_in_use,
     };
 
     /// `revoke`, `delete`, or a sign-in profile `set` with nobody to ask and no
@@ -1857,6 +1856,10 @@ mod delete_tests {
         assert_eq!(
             refusal::revoked_not_deleted("local", "openai", "work"),
             "local credential \"work\" was revoked, but may not have been deleted; run `cw credentials --local delete openai/work` again"
+        );
+        assert_eq!(
+            refusal::server_too_old("work"),
+            "cloud credential \"work\" was not deleted: this server is too old to revoke and delete an active credential in one step, and it was not revoked"
         );
     }
 }

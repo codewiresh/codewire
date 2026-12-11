@@ -7,9 +7,7 @@ use codewire_client::{self as rpc, CodewireClient};
 
 use super::super::OutputFormat;
 use super::super::credentials::confirm;
-use super::super::credentials::output::{
-    self, BoundHolder, BoundRevision, ProviderAnswer, refusal,
-};
+use super::super::credentials::output::{self, BoundHolder, BoundRevision, refusal};
 use super::super::platform_profiles;
 use super::{provider_answer, service_reason};
 
@@ -63,18 +61,8 @@ pub(super) async fn delete_credential(
         Err(error) if service_reason(&error) == Some(CREDENTIAL_IN_USE) => {
             anyhow::bail!(refusal::still_in_use("cloud", &current.name))
         }
-        // A service from before `revoke_first` also predates automatic profile
-        // detach: refuse before revoking when a profile still selects the
-        // credential so we do not leave it revoked on an in-use delete failure.
         Err(error) if active && refuses_active_delete(&error) => {
-            if !selected_profiles.is_empty() {
-                anyhow::bail!(refusal::in_profiles_on_older_server(
-                    "cloud",
-                    &current.name,
-                    &selected_profiles
-                ));
-            }
-            revoke_then_delete(client, &current).await?
+            anyhow::bail!(refusal::server_too_old(&current.name))
         }
         Err(error) => {
             return Err(anyhow::Error::from(error).context(
@@ -106,38 +94,6 @@ fn refuses_active_delete(error: &rpc::ClientError) -> bool {
     error.code() == rpc::ErrorCode::FailedPrecondition
         && service_reason(error).is_none()
         && error.message() == "credential must be revoked before deletion"
-}
-
-/// The two steps a service that predates `revoke_first` needs: the revoke
-/// asks the provider, and a delete that then fails says to run it again.
-async fn revoke_then_delete(
-    client: &CodewireClient,
-    current: &rpc::Credential,
-) -> anyhow::Result<ProviderAnswer> {
-    // Codewire's own revoke failing stops here: nothing is deleted.
-    let revoked = client.revoke_credential(rpc::RevokeCredentialRequest {
-        credential_id: current.id.clone(),
-        expected_revocation_generation: current.revocation_generation,
-        ..Default::default()
-    }).await.context("revoke exact cloud credential revision; inspect metadata before retrying an uncertain result")?;
-    let revision = revoked
-        .credential
-        .as_option()
-        .context("the cloud omitted revoked metadata")?
-        .revocation_generation;
-    client
-        .delete_credential(rpc::DeleteCredentialRequest {
-            credential_id: current.id.clone(),
-            expected_revocation_generation: revision,
-            ..Default::default()
-        })
-        .await
-        .context(refusal::revoked_not_deleted(
-            "cloud",
-            &current.provider,
-            &current.name,
-        ))?;
-    Ok(provider_answer(revoked.provider_revocation.as_option()))
 }
 
 /// The Sandboxes, by name with their profile's and whether that profile's
