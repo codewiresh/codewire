@@ -28,6 +28,9 @@ pub const JWE_ALG_ECDH_ES_A256KW: &str = "ECDH-ES+A256KW";
 pub const JWE_ENC_A256GCM: &str = "A256GCM";
 /// RFC 3394 default initial value (`0xA6A6A6A6A6A6A6A6`).
 const AES_KW_DEFAULT_IV: [u8; 8] = [0xA6; 8];
+/// Empty `additional_evidence` JSON string carried in `CompositeEvidence` and
+/// embedded verbatim into Trustee KBS's `primary_runtime_data` JSON map.
+const ADDITIONAL_EVIDENCE_EMPTY: &str = "{}";
 
 #[derive(Debug, thiserror::Error)]
 pub enum KbsError {
@@ -380,8 +383,13 @@ pub trait KbsTransport {
 }
 
 /// Computes the 64-byte SEV-SNP `report_data` expected by Trustee KBS for the
-/// RCAR handshake: canonical JSON of `{"additional-evidence":{},"nonce":...,"tee-pubkey":...}`
-/// hashed with the challenge's `hash_algorithm`.
+/// RCAR handshake: canonical JSON of
+/// `{"additional-evidence":"{}","nonce":...,"tee-pubkey":...}` hashed with the
+/// challenge's `hash_algorithm`.
+///
+/// Trustee KBS (`kbs/src/attestation/backend.rs`) builds `primary_runtime_data`
+/// with `"additional-evidence": attestation.tee_evidence.additional_evidence`,
+/// which is the JSON-encoded string `"{}"` (not a JSON object `{}`).
 pub fn compute_rcar_report_data(
     nonce: &str,
     tee_pubkey: &TeePubKey,
@@ -391,7 +399,7 @@ pub fn compute_rcar_report_data(
     // `additional-evidence`, `nonce`, `tee-pubkey` (with sorted subkeys
     // `alg`, `crv`, `kty`, `x`, `y`).
     let canonical = serde_json::json!({
-        "additional-evidence": {},
+        "additional-evidence": ADDITIONAL_EVIDENCE_EMPTY,
         "nonce": nonce,
         "tee-pubkey": {
             "alg": tee_pubkey.alg,
@@ -476,7 +484,7 @@ impl<T: KbsTransport> KbsSession<T> {
                     attestation_report: &report,
                     cert_chain: None,
                 },
-                additional_evidence: "{}",
+                additional_evidence: ADDITIONAL_EVIDENCE_EMPTY,
             },
         })
         .map_err(|source| KbsError::Json {
@@ -645,6 +653,30 @@ mod tests {
                 let init_body = parsed["init-data"]["body"].as_str().unwrap();
                 let init_hash: [u8; 32] = Sha256::digest(init_body.as_bytes()).into();
                 assert_eq!(init_hash, self.expected_host_data);
+                let additional_evidence = parsed["tee-evidence"]["additional_evidence"]
+                    .as_str()
+                    .unwrap();
+                assert_eq!(additional_evidence, ADDITIONAL_EVIDENCE_EMPTY);
+                let expected_runtime_data = serde_json::json!({
+                    "additional-evidence": additional_evidence,
+                    "nonce": parsed["runtime-data"]["nonce"].as_str().unwrap(),
+                    "tee-pubkey": parsed["runtime-data"]["tee-pubkey"].clone(),
+                });
+                let expected_digest =
+                    Sha384::digest(serde_json::to_vec(&expected_runtime_data).unwrap());
+                let mut expected_report_data = [0u8; 64];
+                expected_report_data[..48].copy_from_slice(&expected_digest);
+                let report_data_bytes: Vec<u8> =
+                    parsed["tee-evidence"]["primary_evidence"]["attestation_report"]["report_data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| u8::try_from(v.as_u64().unwrap()).unwrap())
+                        .collect();
+                assert_eq!(
+                    report_data_bytes.as_slice(),
+                    expected_report_data.as_slice()
+                );
                 self.client_pubkey = Some(pubkey);
                 return Ok(KbsHttpResponse {
                     status: 200,

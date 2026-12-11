@@ -5,8 +5,10 @@ use std::path::Path;
 
 fn main() {
     #[cfg(target_os = "linux")]
-    let fatal_vm_init_failure =
-        is_fatal_vm_init_failure(std::env::args_os().nth(1).as_deref(), std::process::id());
+    let fatal_vm_init_failure = is_vm_init_invocation(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+        std::process::id(),
+    );
     if let Err(error) = entrypoint() {
         #[cfg(target_os = "linux")]
         if let Some(failed) =
@@ -25,8 +27,19 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-fn is_fatal_vm_init_failure(command: Option<&OsStr>, pid: u32) -> bool {
-    pid == 1 && command.is_none()
+fn is_firmware_init_arg(arg: &OsStr) -> bool {
+    let Some(text) = arg.to_str() else {
+        return false;
+    };
+    let Some((key, value)) = text.strip_prefix("--").unwrap_or(text).split_once('=') else {
+        return false;
+    };
+    !value.is_empty() && matches!(key, "oak-dice" | "oak-dice-length" | "oak-event-log")
+}
+
+#[cfg(target_os = "linux")]
+fn is_vm_init_invocation(args: &[OsString], pid: u32) -> bool {
+    pid == 1 && args.iter().all(|arg| is_firmware_init_arg(arg))
 }
 
 #[cfg(target_os = "linux")]
@@ -43,6 +56,11 @@ fn entrypoint() -> anyhow::Result<()> {
     {
         return codewire_vmm_guest_probe::cw_runtime_publisher::launch_default(arguments.collect());
     }
+    let rest: Vec<OsString> = arguments.collect();
+    if is_vm_init_invocation(&rest, std::process::id()) {
+        return guest::run_init();
+    }
+    let mut arguments = rest.into_iter();
     let command = arguments.next();
     match command.as_deref().and_then(|value| value.to_str()) {
         None => {
@@ -247,10 +265,41 @@ mod tests {
 
     #[test]
     fn only_initial_vm_modes_halt_after_pid_one_failure() {
-        assert!(is_fatal_vm_init_failure(None, 1));
-        for command in ["workspace-init", "daemon", "network-agent", "identity"] {
-            assert!(!is_fatal_vm_init_failure(Some(OsStr::new(command)), 1));
+        assert!(is_vm_init_invocation(&[], 1));
+        assert!(is_vm_init_invocation(
+            &[
+                OsString::from("--oak-dice=0x7fff0000"),
+                OsString::from("--oak-event-log=0x7ffe0000"),
+                OsString::from("--oak-dice-length=4096"),
+            ],
+            1
+        ));
+        assert!(is_vm_init_invocation(
+            &[OsString::from("oak-dice=0x7fff0000")],
+            1
+        ));
+        for rejected in [
+            vec![OsString::from("workspace-init")],
+            vec![OsString::from("daemon")],
+            vec![OsString::from("network-agent")],
+            vec![OsString::from("identity")],
+            vec![OsString::from("--oak-dice=")],
+            vec![OsString::from("--oak-dice")],
+            vec![OsString::from("--unknown=1")],
+            vec![
+                OsString::from("--oak-dice=0x1000"),
+                OsString::from("workspace-init"),
+            ],
+        ] {
+            assert!(
+                !is_vm_init_invocation(&rejected, 1),
+                "unexpectedly accepted {rejected:?}"
+            );
         }
-        assert!(!is_fatal_vm_init_failure(None, 2));
+        assert!(!is_vm_init_invocation(&[], 2));
+        assert!(!is_vm_init_invocation(
+            &[OsString::from("--oak-dice=0x7fff0000")],
+            2
+        ));
     }
 }

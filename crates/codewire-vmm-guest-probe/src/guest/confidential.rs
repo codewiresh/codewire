@@ -24,6 +24,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -33,9 +34,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     CONTROL_PATH, CW_RUNTIME_DISK_SERIAL, CW_RUNTIME_SOURCE, DEV_PATH, DISK_DISCOVERY_TIMEOUT,
-    NETWORK_GATEWAY_ADDRESS, SEED_DISK_SERIAL, STATE_MOUNT_PATH, SYS_BLOCK_PATH, WORKSPACE_PATH,
-    create_dir, create_state_layout, finish_confidential_hosted_boot, hosted, hosted_oci,
-    image_attach, initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
+    NETWORK_GATEWAY_ADDRESS, NETWORK_NAMESPACE_PATH, SEED_DISK_SERIAL, STATE_MOUNT_PATH,
+    SYS_BLOCK_PATH, WORKSPACE_PATH, create_dir, create_state_layout,
+    finish_confidential_hosted_boot, hosted, hosted_oci, image_attach,
+    initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
     mount_unified_docker_data, mount_unified_root_generation, mount_workspace_cgroups,
     read_seed_file, record_boot_stage, root_lower_path, spawn_guest_network_agent,
     start_boot_progress, systemd_init, validate_block_device, validate_cw_runtime_catalog,
@@ -104,12 +106,26 @@ struct KbsProxyResponse {
 pub struct CliKbsTransport {
     cw_binary: PathBuf,
     ca_pem: String,
+    network_namespace: Option<PathBuf>,
 }
 
 impl CliKbsTransport {
     #[must_use]
     pub fn new(cw_binary: PathBuf, ca_pem: String) -> Self {
-        Self { cw_binary, ca_pem }
+        Self {
+            cw_binary,
+            ca_pem,
+            network_namespace: None,
+        }
+    }
+
+    #[must_use]
+    pub fn new_in_netns(cw_binary: PathBuf, ca_pem: String, network_namespace: PathBuf) -> Self {
+        Self {
+            cw_binary,
+            ca_pem,
+            network_namespace: Some(network_namespace),
+        }
     }
 
     fn execute(
@@ -129,16 +145,44 @@ impl CliKbsTransport {
         })
         .map_err(|source| KbsError::Json { stage, source })?;
 
-        let mut child = Command::new(&self.cw_binary)
+        let netns = self
+            .network_namespace
+            .as_deref()
+            .map(|path| {
+                File::open(path).map_err(|err| KbsError::Transport {
+                    stage,
+                    message: format!("open workspace network namespace {}: {err}", path.display()),
+                })
+            })
+            .transpose()?;
+
+        let mut command = Command::new(&self.cw_binary);
+        command
             .arg("__confidential-kbs-request")
+            .env_clear()
+            .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| KbsError::Transport {
-                stage,
-                message: format!("spawn cw __confidential-kbs-request: {err}"),
-            })?;
+            .stderr(Stdio::piped());
+        if let Some(netns_file) = netns.as_ref() {
+            let netns_fd = netns_file.as_raw_fd();
+            // SAFETY: `pre_exec` performs only async-signal-safe `setns` into
+            // the workspace network namespace fd owned by `netns` until `spawn`
+            // returns.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setns(netns_fd, libc::CLONE_NEWNET) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn().map_err(|err| KbsError::Transport {
+            stage,
+            message: format!("spawn cw __confidential-kbs-request: {err}"),
+        })?;
+        drop(netns);
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin
@@ -305,6 +349,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     mount_cw_runtime_catalog(&cw_device, expected_catalog_sha)?;
     let cw_binary = resolve_measured_cw_binary(expected_catalog_sha)?;
 
+    create_dir(Path::new("/run/codewire"), 0o700)?;
     start_boot_progress(&seed, GuestBootStage::RootMounted)?;
     let mut network_agent = spawn_guest_network_agent()?;
     network_agent
@@ -318,7 +363,11 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     )
     .context("publish confidential guest resolver configuration")?;
 
-    let transport = CliKbsTransport::new(cw_binary, init_data.kbs_ca_pem.clone());
+    let transport = CliKbsTransport::new_in_netns(
+        cw_binary,
+        init_data.kbs_ca_pem.clone(),
+        PathBuf::from(NETWORK_NAMESPACE_PATH),
+    );
     let mut kbs = KbsSession::attest_snp(transport, &init_data, |report_data| {
         fetch_snp_report(report_data).map_err(|err| KbsError::Report(err.to_string()))
     })
