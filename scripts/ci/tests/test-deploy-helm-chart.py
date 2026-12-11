@@ -76,6 +76,7 @@ _SERVICES = {
     ("NetworkPolicy", "cw-direct-warm-claimed"),
     ("NetworkPolicy", "cw-direct-warm-pool"),
     ("NetworkPolicy", "cw-image-cache"),
+    ("NetworkPolicy", "cw-oci-image-cache-build"),
     ("NetworkPolicy", "cw-snapshot-clearing"),
     ("Role", "codewire-orchestration-image-cache"),
     ("Role", "codewire-orchestration-internal-roots"),

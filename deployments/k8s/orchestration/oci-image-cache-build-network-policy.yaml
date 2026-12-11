@@ -1,0 +1,33 @@
+# Static cluster-owned NetworkPolicy for public OCI image-cache build Pods
+# (#7414). Selects only Pods carrying codewire.sh/type=oci-image-cache-build
+# and codewire.sh/egress=broker: admits zero ingress and permits egress only to
+# cw-egress on TCP 8089 (broker-enforced image-pull HTTPS policy). Orchestration
+# cannot edit or delete this policy (codewire-orchestration-network-policy VAP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-oci-image-cache-build
+  namespace: prod
+  labels:
+    app.kubernetes.io/component: orchestration
+spec:
+  podSelector:
+    matchLabels:
+      codewire.sh/type: oci-image-cache-build
+      codewire.sh/egress: broker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: codewire
+              app.kubernetes.io/component: egress
+      ports:
+        - protocol: TCP
+          port: 8089

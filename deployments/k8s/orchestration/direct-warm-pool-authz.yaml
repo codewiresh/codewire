@@ -263,9 +263,13 @@ spec:
         has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
         params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
         string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+    - name: isOciCacheBuild
+      expression: >-
+        variables.isCreate &&
+        request.name.matches('^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}$')
     - name: standardOciPull
       expression: >-
-        variables.isStartMode && variables.standardPod &&
+        (variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod &&
         variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
         c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE' && has(e.value) && e.value == 'oci-pull'))
     - name: isClearing
@@ -290,6 +294,13 @@ spec:
         object.metadata.labels['codewire.sh/type'] == 'snapshot-clearing' &&
         'codewire.sh/snapshot-id' in object.metadata.labels &&
         request.name.endsWith('-' + object.metadata.labels['codewire.sh/snapshot-id'] + '-clear')
+        ) : (variables.isOciCacheBuild ? (
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/oci-image-cache-key', 'codewire.sh/egress']) &&
+        object.metadata.labels['codewire.sh/type'] == 'oci-image-cache-build' &&
+        'codewire.sh/oci-image-cache-key' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/oci-image-cache-key'].matches('^[0-9a-f]{16}$') &&
+        request.name.startsWith('cw-ocicache-' + object.metadata.labels['codewire.sh/oci-image-cache-key'] + '-build-') &&
+        has(variables.pod.restartPolicy) && variables.pod.restartPolicy == 'Never'
         ) : (
         request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$') &&
         object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']) &&
@@ -299,7 +310,7 @@ spec:
         request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-') &&
         has(object.metadata.annotations) &&
         'codewire.sh/pool-revision' in object.metadata.annotations &&
-        object.metadata.annotations['codewire.sh/pool-revision'].matches('^[0-9a-f]{64}$')))
+        object.metadata.annotations['codewire.sh/pool-revision'].matches('^[0-9a-f]{64}$'))))
       message: direct Pods keep exact cw-dpool- slot or cw-(snap|ckpt|fork)-<uuid>-clear naming, zero ownerReferences, required labels, and carry no confidential or agent-sandbox warm-pool metadata
     # UPDATE is strictly restricted to write-once addition of the three
     # environment identity labels on an unclaimed cw-dpool-* Pod, with zero
@@ -357,9 +368,12 @@ spec:
         dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
         variables.standardPod && c.name == 'workspace' && e.name in variables.standardPoolEnvironment &&
         dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
-        variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
+        (variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_IMAGE_SOURCE' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value == 'oci-pull' ||
+        variables.isOciCacheBuild && variables.standardPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_OCI_PULL_ONLY' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value == 'true' ||
         variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_VM_RESTORE_GENERATION' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value.matches('^[1-9][0-9]*$'))))
@@ -477,13 +491,26 @@ spec:
         (variables.isStartMode ? (e.value in ['new', 'existing']) : (e.value == 'new')))))
       message: a direct standard Pod runs one workspace container with codewire.sh/kvm=1, valid VM state, and either the deployment's digest-pinned workspace disk at /image or identity-labeled oci-pull mode
     # CODEWIRE_IMAGE_SOURCE is never set on unclaimed warm-pool Pods and may only
-    # be set to oci-pull on an identity-labeled standard direct Pod.
+    # be set to oci-pull on an identity-labeled standard direct Pod or an OCI
+    # image cache builder Pod.
     - expression: >-
         !variables.isCreate ||
         variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_IMAGE_SOURCE' ||
-        (variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
+        ((variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' &&
         !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')))
-      message: CODEWIRE_IMAGE_SOURCE may only be set to oci-pull on an identity-labeled standard direct Pod's workspace container
+      message: CODEWIRE_IMAGE_SOURCE may only be set to oci-pull on an identity-labeled standard direct Pod or OCI cache builder Pod's workspace container
+    # OCI image cache builder Pods must run in CODEWIRE_OCI_PULL_ONLY=true mode
+    # and no other direct Pod may set CODEWIRE_OCI_PULL_ONLY.
+    - expression: >-
+        !variables.isCreate ||
+        (variables.isOciCacheBuild ? (
+        variables.standardPod &&
+        variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_OCI_PULL_ONLY') &&
+        c.env.exists(e, e.name == 'CODEWIRE_OCI_PULL_ONLY' && !has(e.valueFrom) && has(e.value) && e.value == 'true'))
+        ) : (
+        variables.containers.all(c, !has(c.env) || !c.env.exists(e, e.name == 'CODEWIRE_OCI_PULL_ONLY'))))
+      message: CODEWIRE_OCI_PULL_ONLY=true is required on OCI cache builder Pods and forbidden on all other direct Pods
     # CODEWIRE_VM_EGRESS_MODE only on standard Pods.
     - expression: >-
         !variables.isCreate || (
@@ -783,6 +810,9 @@ spec:
     - name: isBlankPoolPvc
       expression: >-
         request.name.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$')
+    - name: isOciCacheBuildPvc
+      expression: >-
+        request.name.matches('^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}-workspace$')
   validations:
     - expression: >-
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
@@ -807,12 +837,19 @@ spec:
         object.metadata.annotations.all(k, k == 'volume.kubernetes.io/selected-node') &&
         'volume.kubernetes.io/selected-node' in object.metadata.annotations &&
         size(object.metadata.annotations['volume.kubernetes.io/selected-node']) > 0
+        ) : (variables.isOciCacheBuildPvc ? (
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/oci-image-cache-key']) &&
+        'codewire.sh/type' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/type'] == 'oci-image-cache-build' &&
+        'codewire.sh/oci-image-cache-key' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/oci-image-cache-key'].matches('^[0-9a-f]{16}$') &&
+        request.name.startsWith('cw-ocicache-' + object.metadata.labels['codewire.sh/oci-image-cache-key'] + '-build-')
         ) : (
         request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$') &&
         object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool']) &&
         'codewire.sh/direct-warm-pool' in object.metadata.labels &&
         object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$') &&
-        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-'))))
+        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')))))
       message: direct PVCs keep exact cw-dpool-<slot>-workspace, cw-bpool-<gib>gi-<hex>-workspace, or workspace-cw-(snap|ckpt|fork)-<uuid>-clear naming, zero ownerReferences, required labels, and no identity, confidential or agent-sandbox warm-pool labels
     - expression: >-
         (variables.isClearingPvc ? (
@@ -826,12 +863,14 @@ spec:
         has(object.spec.resources) && has(object.spec.resources.requests) &&
         'storage' in object.spec.resources.requests &&
         string(object.spec.resources.requests['storage']) == object.metadata.labels['codewire.sh/blank-pvc-size-gib'] + 'Gi'
+        ) : (variables.isOciCacheBuildPvc ? (
+        !has(object.spec.dataSource)
         ) : (
         (!has(object.spec.dataSource) ||
         (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' &&
         has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
         has(object.spec.dataSource.name) &&
-        object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')))))) &&
+        object.spec.dataSource.name.matches('^cw-((snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ocicache-[0-9a-f]{16})$'))))))) &&
         (!has(object.spec.dataSourceRef) || (has(object.spec.dataSource) &&
         has(object.spec.dataSourceRef.apiGroup) && object.spec.dataSourceRef.apiGroup == object.spec.dataSource.apiGroup &&
         has(object.spec.dataSourceRef.kind) && object.spec.dataSourceRef.kind == object.spec.dataSource.kind &&

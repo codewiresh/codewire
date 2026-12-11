@@ -339,12 +339,30 @@ impl EgressServiceState {
 
     /// The named guest Pod, if it is a broker-mode workspace on `node`.
     async fn guest_on_node(&self, guest: &GuestPod, node: &str) -> Result<(), ConnectError> {
-        self.guest_on_node_checked(guest, node, false).await
+        self.guest_on_node_checked(guest, node, false, false).await
     }
 
-    /// Live-read variant of [`Self::guest_on_node`] for open-watch rechecks.
-    async fn guest_on_node_live(&self, guest: &GuestPod, node: &str) -> Result<(), ConnectError> {
-        self.guest_on_node_checked(guest, node, true).await
+    /// Stream-aware [`Self::guest_on_node`] that admits `oci-image-cache-build`
+    /// Pods when `allow_oci_cache_build` is true.
+    async fn guest_on_node_for_stream(
+        &self,
+        guest: &GuestPod,
+        node: &str,
+        allow_oci_cache_build: bool,
+    ) -> Result<(), ConnectError> {
+        self.guest_on_node_checked(guest, node, false, allow_oci_cache_build)
+            .await
+    }
+
+    /// Live-read variant of [`Self::guest_on_node_for_stream`] for open-watch rechecks.
+    async fn guest_on_node_live_for_stream(
+        &self,
+        guest: &GuestPod,
+        node: &str,
+        allow_oci_cache_build: bool,
+    ) -> Result<(), ConnectError> {
+        self.guest_on_node_checked(guest, node, true, allow_oci_cache_build)
+            .await
     }
 
     async fn guest_on_node_checked(
@@ -352,6 +370,7 @@ impl EgressServiceState {
         guest: &GuestPod,
         node: &str,
         live: bool,
+        allow_oci_cache_build: bool,
     ) -> Result<(), ConnectError> {
         let facts = if live {
             self.attestation
@@ -364,14 +383,19 @@ impl EgressServiceState {
         }
         .map_err(|error| unavailable("read the guest Pod", error))?
         .ok_or_else(denied)?;
-        admission::guest_on_node(guest.reviewed(), &facts, node, &self.sandbox_namespace).map_err(
-            |refusal| {
-                self.attestation
-                    .invalidate_pod_name_attestation(&guest.namespace, &guest.name);
-                tracing::info!(?refusal, pod = %guest.name, "egress guest refused");
-                denied()
-            },
+        admission::guest_on_node_for_stream(
+            guest.reviewed(),
+            &facts,
+            node,
+            &self.sandbox_namespace,
+            allow_oci_cache_build,
         )
+        .map_err(|refusal| {
+            self.attestation
+                .invalidate_pod_name_attestation(&guest.namespace, &guest.name);
+            tracing::info!(?refusal, pod = %guest.name, "egress guest refused");
+            denied()
+        })
     }
 
     /// The out-of-band half of the self-check (#4000 P6, #4964): the
@@ -1030,7 +1054,7 @@ impl Watch {
                 return Err(denied());
             }
             self.state
-                .guest_on_node_live(&self.guest, &self.caller.node)
+                .guest_on_node_live_for_stream(&self.guest, &self.caller.node, self.image_pull)
                 .await
         };
         let result = match tokio::time::timeout(deadline, reads).await {
@@ -1099,12 +1123,13 @@ impl EgressService for EgressConnectService {
                 .await
                 .map_err(|error| unavailable("read the guest Pod", error))?
                 .ok_or_else(denied)?;
-            admission::admit_guest(
+            admission::admit_guest_for_stream(
                 guest.reviewed(),
                 &facts,
                 &node,
                 peer,
                 &self.state.sandbox_namespace,
+                request.image_pull,
             )
             .map_err(|refusal| {
                 self.state
@@ -1223,7 +1248,9 @@ impl EgressService for EgressConnectService {
         let caller = self.state.caller(&ctx, CallerUse::HeldStream).await?;
         let request = request.view();
         let guest = self.state.named_guest(request.pod_name, request.pod_uid);
-        self.state.guest_on_node(&guest, &caller.node).await?;
+        self.state
+            .guest_on_node_for_stream(&guest, &caller.node, request.image_pull)
+            .await?;
         let first = self
             .state
             .watched_assignment(&guest, None, request.image_pull)
@@ -1263,7 +1290,9 @@ impl EgressService for EgressConnectService {
             if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
                 tracing::Span::current().record("pod_uid", tracing::field::display(uid));
             }
-            self.state.guest_on_node(&guest, &node).await?;
+            self.state
+                .guest_on_node_for_stream(&guest, &node, true)
+                .await?;
             let enforcement = wire::enforcement(&request).ok_or_else(invalid_report)?;
             reports::record_enforcement(&self.state.pool, &guest.uid, &node, &enforcement)
                 .await
@@ -1300,7 +1329,9 @@ impl EgressService for EgressConnectService {
             if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
                 tracing::Span::current().record("pod_uid", tracing::field::display(uid));
             }
-            self.state.guest_on_node(&guest, &node).await?;
+            self.state
+                .guest_on_node_for_stream(&guest, &node, true)
+                .await?;
             if request.records.len() > reports::MAX_RECORDS_PER_REPORT {
                 return Err(invalid_report());
             }

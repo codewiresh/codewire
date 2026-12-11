@@ -7,6 +7,8 @@
 pub mod attest;
 pub mod blank_pvc;
 pub mod blank_pvc_store;
+pub mod oci_cache;
+pub mod oci_cache_store;
 pub mod reconciler;
 pub mod store;
 #[cfg(test)]

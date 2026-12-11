@@ -222,6 +222,7 @@ DIRECT_WARM_POOL_PVC_POLICY = "codewire-orchestration-direct-warm-pool-pvc"
 DIRECT_WARM_POOL_NETWORK_POLICY = "cw-direct-warm-pool"
 DIRECT_WARM_CLAIMED_NETWORK_POLICY = "cw-direct-warm-claimed"
 SNAPSHOT_CLEARING_NETWORK_POLICY = "cw-snapshot-clearing"
+OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY = "cw-oci-image-cache-build"
 WARM_POOL_NAME_PATTERN = "^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$"
 WARM_POOL_DIGEST_PATTERN = "^[^@ ]+@sha256:[0-9a-f]{64}$"
 # The identity-free workspace and DinD variables, and the pool revision
@@ -2134,6 +2135,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
         netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_POOL_NETWORK_POLICY, label, output)
         claimed_netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_CLAIMED_NETWORK_POLICY, label, output)
         clearing_netpol = exactly_one(resources, "NetworkPolicy", SNAPSHOT_CLEARING_NETWORK_POLICY, label, output)
+        oci_cache_netpol = exactly_one(resources, "NetworkPolicy", OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY, label, output)
         if pod_policy:
             if metadata_field(pod_policy, "namespace") is not None:
                 output.append(f"{label}: {DIRECT_WARM_POOL_POLICY} must remain cluster-scoped")
@@ -2167,7 +2169,8 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "!variables.pod.shareProcessNamespace",
                 "variables.volumes.all(v, !has(v.hostPath))",
                 "variables.hostedEgress && v.name == 'workspace-egress-identity'",
-                "e.name != 'CODEWIRE_IMAGE_SOURCE' || (variables.isStartMode && variables.standardPod && c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')",
+                "e.name != 'CODEWIRE_IMAGE_SOURCE' || ((variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')",
+                "e.name == 'CODEWIRE_OCI_PULL_ONLY'",
                 "variables.standardOciPull ? !c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION') : (c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION')",
                 "e.name == 'CODEWIRE_VM_RESTORE_GENERATION'",
                 "v.emptyDir.medium == 'Memory'",
@@ -2221,12 +2224,13 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "request.userInfo.username.matches('^system:serviceaccount:[^:]+:codewire-orchestration$')",
                 "^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$",
                 "^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$",
+                "^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}-workspace$",
                 "!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0",
                 "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool'])",
                 "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/blank-pvc-size-gib'])",
                 "object.metadata.annotations.all(k, k == 'volume.kubernetes.io/selected-node')",
                 "request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')",
-                "(!has(object.spec.dataSource) || (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' && has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' && has(object.spec.dataSource.name) && object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')))",
+                "(!has(object.spec.dataSource) || (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' && has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' && has(object.spec.dataSource.name) && object.spec.dataSource.name.matches('^cw-((snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ocicache-[0-9a-f]{16})$')))",
                 "object.spec.dataSource.name == request.name.substring(10, size(request.name) - 6) + '-raw'",
                 "(!has(object.spec.dataSourceRef) || (has(object.spec.dataSource) && has(object.spec.dataSourceRef.apiGroup) && object.spec.dataSourceRef.apiGroup == object.spec.dataSource.apiGroup && has(object.spec.dataSourceRef.kind) && object.spec.dataSourceRef.kind == object.spec.dataSource.kind && has(object.spec.dataSourceRef.name) && object.spec.dataSourceRef.name == object.spec.dataSource.name && (!has(object.spec.dataSourceRef.namespace) || object.spec.dataSourceRef.namespace == '')))",
                 "!has(object.spec.volumeName)",
@@ -2312,6 +2316,24 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 output.append(
                     f"{label}: {SNAPSHOT_CLEARING_NETWORK_POLICY} must live in {target['role_namespace']} "
                     f"and deny all ingress and egress for codewire.sh/type=snapshot-clearing Pods"
+                )
+        if oci_cache_netpol:
+            expected_oci_cache_netpol = compact(
+                f"spec: egress: - ports: - port: 8089 protocol: TCP "
+                f"to: - namespaceSelector: matchLabels: kubernetes.io/metadata.name: {target['subject_namespace']} "
+                f"podSelector: matchLabels: app.kubernetes.io/component: egress app.kubernetes.io/name: codewire "
+                f"ingress: [] "
+                f"podSelector: matchLabels: codewire.sh/egress: broker codewire.sh/type: oci-image-cache-build "
+                f"policyTypes: - Ingress - Egress"
+            )
+            if (
+                metadata_field(oci_cache_netpol, "namespace") != target["role_namespace"]
+                or compact(top_level_block(oci_cache_netpol, "spec")) != expected_oci_cache_netpol
+            ):
+                output.append(
+                    f"{label}: {OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY} must live in {target['role_namespace']}, "
+                    f"select codewire.sh/type=oci-image-cache-build + codewire.sh/egress=broker, "
+                    f"admit zero ingress, and permit egress only to {target['subject_namespace']} cw-egress TCP 8089"
                 )
 
     def verify_resources(resources: list[str], target: dict[str, str], label: str) -> list[str]:
@@ -2810,6 +2832,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             DIRECT_WARM_POOL_NETWORK_POLICY,
             DIRECT_WARM_CLAIMED_NETWORK_POLICY,
             SNAPSHOT_CLEARING_NETWORK_POLICY,
+            OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY,
         ]:
             expect_rejected(f"missing {missing}", lambda resources, missing=missing: [
                 resource for resource in resources

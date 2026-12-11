@@ -55,6 +55,7 @@ use crate::sandbox::direct_pool::attest::{
 };
 use crate::sandbox::direct_pool::blank_pvc::blank_pvc_lease_key;
 use crate::sandbox::direct_pool::blank_pvc_store::{delete_blank_pvc_row, lease_ready_blank_pvc};
+use crate::sandbox::direct_pool::oci_cache::resolve_oci_image_cache_snapshot;
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, StartIdentity, cold_pool_name, direct_claim_name,
     direct_cold_create_enabled, generate_slot_name, is_direct_claim_name, pod_live_identity,
@@ -176,7 +177,26 @@ pub(super) async fn create_or_resume_direct_cold(
 
     let render_cfg = KubernetesRenderConfig::from(&ctx.sandbox_cfg);
     let mut opts = render_cfg.environment(intent)?;
-    if opts.workspace_source_snapshot.is_some() {
+    let is_resume = has_resumable_direct_cold_slot(backend);
+    let has_credentials = opts.credential_runtime.is_some()
+        || !env.project_spec.secrets.is_empty()
+        || env.project_spec.credentials.is_some();
+    let oci_cache_hit = if !is_resume
+        && let Some(cached_snapshot) =
+            resolve_oci_image_cache_snapshot(&ctx.pool, ns, &opts, has_credentials).await
+    {
+        tracing::info!(
+            env = env_id,
+            image = %opts.image,
+            snapshot = %cached_snapshot,
+            "create: direct cold OCI image cache hit"
+        );
+        opts.workspace_source_snapshot = Some(cached_snapshot);
+        true
+    } else {
+        false
+    };
+    if !oci_cache_hit && opts.workspace_source_snapshot.is_some() {
         let mut sandbox_client = SandboxClient::new(kube.clone(), ns);
         if let Some(standard) = ctx.sandbox_cfg.standard_runtime.as_ref() {
             sandbox_client = sandbox_client.with_standard_runtime_image(standard.runtime_image());
@@ -232,6 +252,7 @@ pub(super) async fn create_or_resume_direct_cold(
                 &active.slot_name,
                 &active.pod_uid,
                 cold_reason,
+                oci_cache_hit,
                 ready_timeout,
             ),
         )
@@ -916,7 +937,12 @@ fn pod_awaits_oci_pull(pod: &Pod) -> bool {
 /// `attest_and_bind_direct_cold_pod` and `prove_access_fast` overlap with VM
 /// boot and skips waiting on kubelet's 1s/2s `exec sh -ec` probe cadence,
 /// while preserving every immutable security attestation check.
+#[cfg_attr(not(test), allow(dead_code))]
 fn pod_bindable_direct_cold(pod: &Pod) -> bool {
+    pod_bindable_direct_cold_with_cache(pod, false)
+}
+
+fn pod_bindable_direct_cold_with_cache(pod: &Pod, oci_cache_hit: bool) -> bool {
     let Some(status) = pod.status.as_ref() else {
         return false;
     };
@@ -930,7 +956,7 @@ fn pod_bindable_direct_cold(pod: &Pod) -> bool {
     if pod_is_ready(pod) {
         return true;
     }
-    if pod_awaits_oci_pull(pod) {
+    if !oci_cache_hit && pod_awaits_oci_pull(pod) {
         return false;
     }
     if status.phase.as_deref() != Some("Running") {
@@ -1012,6 +1038,7 @@ async fn wait_direct_cold_pod_ready(
     pod_name: &str,
     expected_uid: &str,
     cold_reason: Option<ColdStartReason>,
+    oci_cache_hit: bool,
     timeout: Duration,
 ) -> anyhow::Result<Pod> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -1050,7 +1077,7 @@ async fn wait_direct_cold_pod_ready(
                     );
                 }
             }
-            if pod_bindable_direct_cold(&pod) {
+            if pod_bindable_direct_cold_with_cache(&pod, oci_cache_hit) {
                 return Ok(pod);
             }
             let now = tokio::time::Instant::now();

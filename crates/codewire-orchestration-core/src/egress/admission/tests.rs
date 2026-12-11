@@ -371,3 +371,67 @@ fn admit_image_pull_accepts_direct_cold_oci_pull_pods_and_refuses_warm_pool_pods
         Err(GuestRefusal::NotImagePullPod)
     );
 }
+
+fn oci_cache_build_guest() -> MemberFacts {
+    let mut pod = image_pull_guest();
+    pod.controllers.clear();
+    pod.labels
+        .insert(MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned());
+    pod.labels
+        .insert(LABEL_TYPE.to_owned(), OCI_CACHE_BUILD_TYPE.to_owned());
+    pod.labels.insert(
+        OCI_CACHE_KEY_LABEL.to_owned(),
+        "0000000000000001".to_owned(),
+    );
+    pod.containers[0].env.push(crate::runtime::EnvFact {
+        name: POD_RUNTIME_OCI_PULL_ONLY_ENV.to_owned(),
+        value: Some("true".to_owned()),
+        from_source: false,
+    });
+    pod
+}
+
+#[test]
+fn oci_cache_build_pods_are_admitted_only_for_image_pull_streams() {
+    let pod = oci_cache_build_guest();
+    assert_eq!(
+        admit_guest_for_stream(guest_identity(), &pod, NODE, peer(), SANDBOXES, true),
+        Ok(())
+    );
+    assert_eq!(
+        admit_guest_for_stream(guest_identity(), &pod, NODE, peer(), SANDBOXES, false),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+    assert_eq!(admit_image_pull(&pod), Ok(()));
+
+    // Missing CODEWIRE_OCI_PULL_ONLY=true must be refused.
+    let mut without_pull_only = oci_cache_build_guest();
+    without_pull_only.containers[0]
+        .env
+        .retain(|e| e.name != POD_RUNTIME_OCI_PULL_ONLY_ENV);
+    assert_eq!(
+        admit_image_pull(&without_pull_only),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    // Non-hex cache key must be refused.
+    let mut bad_key = oci_cache_build_guest();
+    bad_key.labels.insert(
+        OCI_CACHE_KEY_LABEL.to_owned(),
+        "not-a-valid-key!".to_owned(),
+    );
+    assert_eq!(
+        admit_image_pull(&bad_key),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    // Environment identity labels must never be present on a cache-build Pod.
+    let mut with_env_id = oci_cache_build_guest();
+    with_env_id
+        .labels
+        .insert(LABEL_ENV_ID.to_owned(), "env-1".to_owned());
+    assert_eq!(
+        admit_image_pull(&with_env_id),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+}

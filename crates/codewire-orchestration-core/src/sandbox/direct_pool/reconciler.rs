@@ -378,6 +378,17 @@ pub async fn reconcile_once(
         }
     }
 
+    // 7. Reconcile opt-in Linstor ThinSnapshot cache for public custom OCI images (#7140).
+    match super::oci_cache::reconcile_oci_image_cache(client, pool, cfg, namespace, wanted.draining)
+        .await
+    {
+        Ok(true) => wrote = true,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(namespace, error = %error, "oci image cache reconcile failed");
+        }
+    }
+
     Ok(if wrote {
         PoolPass::Wrote
     } else {

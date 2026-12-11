@@ -11,11 +11,14 @@ use std::net::IpAddr;
 
 use codewire_daemon_proto::{
     EGRESS_NODE_SERVICE_ACCOUNT, POD_RUNTIME_IMAGE_SOURCE_ENV, POD_RUNTIME_IMAGE_SOURCE_OCI_PULL,
-    POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_NEW, SANDBOX_SERVICE_ACCOUNT,
+    POD_RUNTIME_OCI_PULL_ONLY_ENV, POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_NEW,
+    SANDBOX_SERVICE_ACCOUNT,
 };
 use codewire_server_core::pod_identity::VerifiedPodIdentity;
 
 use crate::runtime::{ContainerFact, MemberFacts};
+use crate::sandbox::direct_pool::oci_cache::{OCI_CACHE_BUILD_TYPE, OCI_CACHE_KEY_LABEL};
+use crate::sandbox::direct_pool::oci_cache_store::is_oci_cache_key;
 use crate::sandbox::template::{HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, RUNTIME_CLASS_STANDARD};
 use crate::sandbox::warm_pool::{MEMBER_POOL_LABEL, POOL_REVISION_ENV};
 use crate::sandbox::{
@@ -123,6 +126,20 @@ pub fn guest_on_node(
     caller_node: &str,
     sandbox_namespace: &str,
 ) -> Result<(), GuestRefusal> {
+    guest_on_node_for_stream(identity, guest, caller_node, sandbox_namespace, false)
+}
+
+/// Stream-aware [`guest_on_node`]: allows `codewire.sh/type=oci-image-cache-build`
+/// Pods only when `allow_oci_cache_build` is true (Phase 1 image-pull streams
+/// and enforcement/record reports from `cw-egress`; never workload streams,
+/// front-door sessions, or interception leaf signing).
+pub fn guest_on_node_for_stream(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    caller_node: &str,
+    sandbox_namespace: &str,
+    allow_oci_cache_build: bool,
+) -> Result<(), GuestRefusal> {
     if identity.namespace != sandbox_namespace {
         return Err(GuestRefusal::WrongNamespace);
     }
@@ -135,8 +152,10 @@ pub fn guest_on_node(
     if guest.terminating {
         return Err(GuestRefusal::PodTerminating);
     }
+    let allowed_type = label(guest, LABEL_TYPE) == Some("workspace")
+        || (allow_oci_cache_build && label(guest, LABEL_TYPE) == Some(OCI_CACHE_BUILD_TYPE));
     if guest.service_account.as_deref() != Some(SANDBOX_SERVICE_ACCOUNT)
-        || label(guest, LABEL_TYPE) != Some("workspace")
+        || !allowed_type
         || !guest.is_running()
     {
         return Err(GuestRefusal::NotARunningWorkspace);
@@ -159,7 +178,25 @@ pub fn admit_guest(
     peer: IpAddr,
     sandbox_namespace: &str,
 ) -> Result<(), GuestRefusal> {
-    guest_on_node(identity, guest, caller_node, sandbox_namespace)?;
+    admit_guest_for_stream(identity, guest, caller_node, peer, sandbox_namespace, false)
+}
+
+/// Stream-aware [`admit_guest`]; see [`guest_on_node_for_stream`].
+pub fn admit_guest_for_stream(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    caller_node: &str,
+    peer: IpAddr,
+    sandbox_namespace: &str,
+    allow_oci_cache_build: bool,
+) -> Result<(), GuestRefusal> {
+    guest_on_node_for_stream(
+        identity,
+        guest,
+        caller_node,
+        sandbox_namespace,
+        allow_oci_cache_build,
+    )?;
     if !peer_is_pod(guest, peer) {
         return Err(GuestRefusal::PeerIsNotThePod);
     }
@@ -208,7 +245,10 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
     };
     let is_sandbox_environment_pod = !guest.labels.contains_key(DIRECT_WARM_POOL_LABEL)
         && guest.controllers.iter().any(|c| c.kind == "Sandbox");
-    if !is_sandbox_environment_pod && !is_direct_cold_oci_pull_pod(guest, workspace) {
+    if !is_sandbox_environment_pod
+        && !is_direct_cold_oci_pull_pod(guest, workspace)
+        && !is_oci_cache_build_pod(guest, workspace)
+    {
         return Err(GuestRefusal::NotImagePullPod);
     }
     let literal_env = |name: &str| -> Option<&str> {
@@ -242,6 +282,26 @@ fn is_direct_cold_oci_pull_pod(guest: &MemberFacts, workspace: &ContainerFact) -
             .env
             .iter()
             .any(|env| env.name == POOL_REVISION_ENV)
+}
+
+fn is_oci_cache_build_pod(guest: &MemberFacts, workspace: &ContainerFact) -> bool {
+    guest.controllers.is_empty()
+        && !guest.labels.contains_key(DIRECT_WARM_POOL_LABEL)
+        && !guest.labels.contains_key(LABEL_ENV_ID)
+        && !guest.labels.contains_key(LABEL_ORG_ID)
+        && !guest.labels.contains_key(LABEL_OPERATION_GENERATION)
+        && label(guest, MANAGED_BY_LABEL) == Some(MANAGED_BY_CODEWIRE)
+        && label(guest, LABEL_TYPE) == Some(OCI_CACHE_BUILD_TYPE)
+        && label(guest, OCI_CACHE_KEY_LABEL).is_some_and(is_oci_cache_key)
+        && !workspace
+            .env
+            .iter()
+            .any(|env| env.name == POOL_REVISION_ENV)
+        && workspace.env.iter().any(|env| {
+            env.name == POD_RUNTIME_OCI_PULL_ONLY_ENV
+                && !env.from_source
+                && env.value.as_deref() == Some("true")
+        })
 }
 
 fn label<'a>(member: &'a MemberFacts, key: &str) -> Option<&'a str> {

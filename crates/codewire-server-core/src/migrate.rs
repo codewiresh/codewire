@@ -106,6 +106,7 @@ mod tests {
     mod nullable_environment_preset_id;
     mod oauth_sign_in;
     mod oauth_sign_in_id;
+    mod oci_image_cache_entries;
     mod oidc_auth_request_prompt_max_age;
     mod oidc_consumed_refresh_tokens;
     mod oidc_user_tokens;
@@ -155,9 +156,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0113.
+    // (which equals the 41-migration history it replaced), 0002 to 0114.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "bcb87dae1a96f26940902ba972eb8a422e0a8962dec71975424d379e41899d78";
+        "79ed353c77c5e1ae0fb1252d42834e1f905fe08db545566b0902d7cab0865345";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -405,6 +406,8 @@ mod tests {
     const APPLIED_BROWSER_SESSIONS_CHECKSUM: &str = "d2398ebf2abbe514c32e53cd384ac1bb926ca21eb12bcbdd87b7df8a034d78a017f3abb92093dbeb98f7157c8a667801";
     // SHA-384 of 0113_google_ads_conversions.sql.
     const APPLIED_GOOGLE_ADS_CONVERSIONS_CHECKSUM: &str = "3549563c4112b9a6d85592820ab80d7eaa58f1cf32e7ebf38e3a3aa5256d264993fb1ada9030b7ec245cd5d80eb019f8";
+    // SHA-384 of 0114_oci_image_cache_entries.sql (#7140).
+    const APPLIED_OCI_IMAGE_CACHE_ENTRIES_CHECKSUM: &str = "4b2d8b76923d35768bc1e424d4353469119e411abb7a91216a71fdb29a56afdabfaf5cb474ab65d1bf9ccee8334b2086";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1601,6 +1604,7 @@ mod tests {
             (111, APPLIED_BLANK_PVC_SLOTS_CHECKSUM),
             (112, APPLIED_BROWSER_SESSIONS_CHECKSUM),
             (113, APPLIED_GOOGLE_ADS_CONVERSIONS_CHECKSUM),
+            (114, APPLIED_OCI_IMAGE_CACHE_ENTRIES_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1868,8 +1872,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 113
-                    && first.iter().map(|migration| migration.0).eq(1..=113)
+                first.len() == 114
+                    && first.iter().map(|migration| migration.0).eq(1..=114)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

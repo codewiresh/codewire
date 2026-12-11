@@ -1186,7 +1186,9 @@ fn settings(
         ),
         (
             POD_RUNTIME_VM_STATE_ENV,
-            if opts.workspace_source_snapshot.is_some() {
+            if opts.workspace_source_snapshot.as_deref().is_some_and(|s| {
+                !crate::sandbox::direct_pool::oci_cache_store::is_oci_cache_snapshot_name(s)
+            }) {
                 POD_RUNTIME_VM_STATE_EXISTING
             } else {
                 POD_RUNTIME_VM_STATE_NEW

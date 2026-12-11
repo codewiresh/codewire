@@ -284,6 +284,17 @@ fn a_standard_fork_starts_with_vm_state_existing() {
     ));
     assert_eq!(live_fork["CODEWIRE_VM_STATE"], "existing");
     assert_eq!(live_fork["CODEWIRE_VM_RESTORE_GENERATION"], "7");
+
+    // An OCI image-cache VolumeSnapshot only seeds `oci-image/image.raw` and
+    // has no prior VM state disk, so the environment still boots as `new`.
+    let oci_cache_seed = env(&render_sandbox_template(
+        NAMESPACE,
+        &TemplateOpts {
+            workspace_source_snapshot: Some("cw-ocicache-0000000000000001".into()),
+            ..opts()
+        },
+    ));
+    assert_eq!(oci_cache_seed["CODEWIRE_VM_STATE"], "new");
 }
 
 /// Both per-environment and shared warm-pool `standard` templates run broker

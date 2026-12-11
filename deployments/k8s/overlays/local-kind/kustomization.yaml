@@ -401,3 +401,20 @@ transformers:
       version: v1
       kind: NetworkPolicy
       name: cw-direct-warm-claimed
+  - |-
+    apiVersion: builtin
+    kind: PatchTransformer
+    metadata:
+      name: codewire-oci-image-cache-build-dev-sandboxes
+    patch: |-
+      - op: replace
+        path: /metadata/namespace
+        value: dev-sandboxes
+      - op: replace
+        path: /spec/egress/0/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: default
+    target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: cw-oci-image-cache-build
