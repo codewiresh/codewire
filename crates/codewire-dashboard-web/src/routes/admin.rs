@@ -35,6 +35,8 @@ pub(super) mod account_delete;
 mod account_suspension;
 pub(super) use account_suspension::{suspend_account, unsuspend_account};
 pub(super) mod account_list;
+#[cfg(test)]
+mod billing_tests;
 pub(super) mod feedback;
 pub(super) mod organization_delete;
 pub(super) mod organization_features;

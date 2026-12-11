@@ -29,6 +29,7 @@ use crate::{
     transport::BrowserTransport,
 };
 
+mod billing_catalog;
 pub(crate) mod pricing;
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
