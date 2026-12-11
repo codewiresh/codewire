@@ -1179,7 +1179,7 @@ async fn attach_host_environment_session(
     environment: &HostEnvironment,
     session: &EnvironmentSessionView,
     offset: u64,
-    interactive: bool,
+    mode: attach_mode::TerminalMode,
     plain: bool,
     raw_output: bool,
     ansi: &mut LogsAnsiFilter,
@@ -1190,20 +1190,19 @@ async fn attach_host_environment_session(
     let client = host_session_client(environment).await?;
     let mut attachment = client.attach(&session.session_id, offset).await?;
     let input = attachment.input_handle();
-    let interactive =
-        interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if interactive && managed_session(session) {
+    let mode = mode.with_tty(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
+    if mode.has_live_pty() && managed_session(session) {
         anyhow::bail!("use cw msg or cw steer for managed agents; cw logs reads their output");
     }
-    let _raw = interactive.then(RawModeGuard::enable).transpose()?;
+    let _raw = mode.enable_raw_mode()?;
     let mut decoder = AttachNavigationDecoder::new(plain);
     let mut stdin = crate::terminal_attach::terminal_input().await;
     let mut buf = [0u8; 4096];
     let mut cursor = offset;
-    let mut stdin_open = interactive;
+    let mut stdin_open = mode.takes_terminal();
     // The session's PTY follows this terminal's size, from the start. A lost
     // resize is cosmetic, and the next input reports a closed stream.
-    let mut window = crate::terminal_attach::WindowSizeWatch::new(interactive && session.pty);
+    let mut window = crate::terminal_attach::WindowSizeWatch::new(mode.has_live_pty());
     if let Some((columns, rows)) = window.current() {
         let _ = input.resize(i32::from(columns), i32::from(rows)).await;
     }
@@ -1240,8 +1239,19 @@ async fn attach_host_environment_session(
                 let n=n?;
                 if n==0{stdin_open=false;continue;}
                 let (action,bytes)=decoder.feed(&buf[..n]);
-                if !bytes.is_empty(){client.send_input(&session.session_id,bytes).await?;}
-                if let Some(action)=action{input.detach().await?;return Ok(action);}
+                match attach_mode::route_stdin(mode, false, action, bytes) {
+                    attach_mode::StdinOutcome::Exit(exit) => return Ok(exit),
+                    attach_mode::StdinOutcome::Continue => {}
+                    attach_mode::StdinOutcome::Forward { bytes, action } => {
+                        if !bytes.is_empty() {
+                            client.send_input(&session.session_id, bytes).await?;
+                        }
+                        if let Some(action) = action {
+                            input.detach().await?;
+                            return Ok(action);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2208,7 +2218,7 @@ async fn attach_session_until_detached(
                     environment,
                     &session,
                     output_offset,
-                    session.pty,
+                    attach_mode::TerminalMode::for_session(&session, kind),
                     kind.plain(),
                     true,
                     &mut LogsAnsiFilter::default(),
@@ -2654,7 +2664,7 @@ pub(crate) async fn handle_attach_command(
         session_reference(&session),
         place.location
     );
-    if session.pty && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         eprintln!("  {}", place.detach_hint(&session, style));
     }
     let _ =
@@ -2897,7 +2907,7 @@ async fn follow_session_output(
                     environment,
                     session,
                     output_offset,
-                    false,
+                    attach_mode::TerminalMode::OutputOnly,
                     false,
                     raw_output,
                     &mut ansi,

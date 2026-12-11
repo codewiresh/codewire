@@ -528,3 +528,371 @@ async fn failed_precondition_on_live_session_still_errors() {
     );
     server.abort();
 }
+
+fn non_pty_exited_status(
+    exit_code: i32,
+    output_end_offset: u64,
+) -> Result<AttachSessionResponse, ClientError> {
+    Ok(AttachSessionResponse {
+        event: Some(attach_session_response::Event::Status(Box::new(
+            codewire_client::AttachSessionStatus {
+                session: Some(EnvironmentSession {
+                    session_id: "session-11111111-1111-4111-8111-111111111111".into(),
+                    name: "counter".into(),
+                    state: EnvironmentSessionState::Exited.into(),
+                    pty: false,
+                    exit_code: Some(exit_code),
+                    output_end_offset,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        ))),
+        ..Default::default()
+    })
+}
+
+/// #5351: `cw attach` to a running non-PTY session reads navigation keys
+/// without forwarding other keystrokes or resizing, and detaches cleanly on
+/// `Ctrl+B d` while leaving the session running.
+#[tokio::test]
+async fn attach_to_running_non_pty_session_detaches_on_ctrl_b_d_without_forwarding_keys() {
+    let (output_tx, mut input_rx, attachment) = test_attachment();
+    output_tx
+        .send(output_event(0, b"tick 0\ntick 1\n"))
+        .await
+        .unwrap();
+
+    let (mut stdin_writer, stdin_reader) = tokio::io::duplex(64);
+    let handle = tokio::spawn(async move {
+        let mut input_stream = InputStream::default();
+        let mut screen = SessionScreen::new(false);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut lost = 0;
+        let sizes = reattach::PtySizes::new(WindowSizeWatch::new(false), &screen);
+        let result = drive_platform_attachment(
+            attachment,
+            0,
+            &mut input_stream,
+            TerminalMode::NonPtyAttach,
+            AttachKind::Attach,
+            true,
+            &mut screen,
+            sizes,
+            stdin_reader,
+            &mut stdout,
+            &mut stderr,
+            std::future::pending(),
+            &mut lost,
+        )
+        .await;
+        (result, stdout, stderr)
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Regular input, Ctrl-C, and unbound Ctrl-B sequences must neither end the
+    // attachment nor reach the remote session.
+    stdin_writer.write_all(b"ignored\x03\x02x").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !handle.is_finished(),
+        "regular keys and Ctrl-C must not end a running non-PTY attach"
+    );
+    assert!(
+        input_rx.try_recv().is_err(),
+        "non-PTY attach must never forward keystrokes or resizes"
+    );
+
+    stdin_writer.write_all(b"\x02d").await.unwrap();
+    let (result, stdout, _) = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("Ctrl-B d must detach a non-PTY session")
+        .unwrap();
+    assert_eq!(result.expect("detach exit"), AttachExit::Detached);
+    assert_eq!(stdout, b"tick 0\ntick 1\n");
+
+    let detach = input_rx
+        .try_recv()
+        .expect("detaching a live non-PTY attachment sends Detach");
+    assert!(
+        matches!(
+            detach.input,
+            Some(codewire_client::attach_session_request::Input::Detach(_))
+        ),
+        "expected Detach frame, got {detach:?}"
+    );
+    assert!(
+        input_rx.try_recv().is_err(),
+        "no extra input frames should be sent on detach"
+    );
+    drop(output_tx);
+}
+
+/// #5351: `cw attach` to a running non-PTY session handles every `Ctrl+B`
+/// navigation key just like a PTY session, without forwarding stdin.
+#[tokio::test]
+async fn attach_to_running_non_pty_session_supports_navigation_keys() {
+    let cases = [
+        (b"\x02h".as_slice(), AttachExit::PreviousSession),
+        (b"\x02l".as_slice(), AttachExit::NextSession),
+        (b"\x02k".as_slice(), AttachExit::PreviousEnvironment),
+        (b"\x02j".as_slice(), AttachExit::NextEnvironment),
+        (b"\x02w".as_slice(), AttachExit::OpenWorkspaces),
+        (b"\x02r".as_slice(), AttachExit::Restart),
+    ];
+    for (keys, expected) in cases {
+        let (_output_tx, mut input_rx, attachment) = test_attachment();
+        let (mut stdin_writer, stdin_reader) = tokio::io::duplex(64);
+        let handle = tokio::spawn(async move {
+            let mut input_stream = InputStream::default();
+            let mut screen = SessionScreen::new(false);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut lost = 0;
+            let sizes = reattach::PtySizes::new(WindowSizeWatch::new(false), &screen);
+            drive_platform_attachment(
+                attachment,
+                0,
+                &mut input_stream,
+                TerminalMode::NonPtyAttach,
+                AttachKind::Attach,
+                true,
+                &mut screen,
+                sizes,
+                stdin_reader,
+                &mut stdout,
+                &mut stderr,
+                std::future::pending(),
+                &mut lost,
+            )
+            .await
+        });
+
+        stdin_writer.write_all(keys).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("navigation key must exit attachment")
+            .unwrap();
+        assert_eq!(result.expect("navigation exit"), expected);
+        assert!(
+            input_rx.try_recv().is_err(),
+            "navigation on non-PTY attach must not send stdin or resize frames"
+        );
+    }
+}
+
+/// #5351: once a non-PTY session exits while attached, `Ctrl+B d` leaves as
+/// `Terminal` (not `Detached`) without claiming the session is still running.
+#[tokio::test]
+async fn attach_to_non_pty_session_leaves_as_terminal_after_session_exits() {
+    let (output_tx, mut input_rx, attachment) = test_attachment();
+    output_tx.send(output_event(0, b"done\n")).await.unwrap();
+    output_tx.send(non_pty_exited_status(0, 5)).await.unwrap();
+    drop(output_tx);
+
+    let (mut stdin_writer, stdin_reader) = tokio::io::duplex(64);
+    let handle = tokio::spawn(async move {
+        let mut input_stream = InputStream::default();
+        let mut screen = SessionScreen::new(false);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut lost = 0;
+        let sizes = reattach::PtySizes::new(WindowSizeWatch::new(false), &screen);
+        let result = drive_platform_attachment(
+            attachment,
+            0,
+            &mut input_stream,
+            TerminalMode::NonPtyAttach,
+            AttachKind::Attach,
+            true,
+            &mut screen,
+            sizes,
+            stdin_reader,
+            &mut stdout,
+            &mut stderr,
+            std::future::pending(),
+            &mut lost,
+        )
+        .await;
+        (result, stdout, stderr)
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !handle.is_finished(),
+        "ended non-PTY attach must wait for Ctrl+B r or leave"
+    );
+
+    stdin_writer.write_all(b"\x02d").await.unwrap();
+    let (result, stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("Ctrl-B d after exit must leave")
+        .unwrap();
+    assert_eq!(result.expect("terminal exit"), AttachExit::Terminal);
+    assert_eq!(stdout, b"done\n");
+    assert!(
+        String::from_utf8_lossy(&stderr)
+            .contains("[cw] session exited; Ctrl+B r restarts, Ctrl+C leaves")
+    );
+    assert!(
+        input_rx.try_recv().is_err(),
+        "leaving an ended session must not send Detach or stdin"
+    );
+}
+
+#[cfg(unix)]
+const NON_PTY_ATTACH_PTY_CHILD_ENV: &str = "CW_NON_PTY_ATTACH_PTY_CHILD";
+
+#[cfg(unix)]
+#[test]
+fn non_pty_attach_pty_child_process() {
+    if std::env::var_os(NON_PTY_ATTACH_PTY_CHILD_ENV).is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (exit, inputs) = runtime.block_on(async {
+        let mut session = live_pty_session();
+        session.pty = false;
+        let mode = TerminalMode::for_session(&session, AttachKind::Attach);
+        let (output_tx, mut input_rx, attachment) = test_attachment();
+        output_tx
+            .send(output_event(0, b"tick 0\ntick 1\n"))
+            .await
+            .unwrap();
+        let mut input_stream = InputStream::default();
+        let mut screen = SessionScreen::new(false);
+        let mut lost = 0;
+        let exit = attach_platform_environment_session(
+            attachment,
+            0,
+            &mut input_stream,
+            mode,
+            AttachKind::Attach,
+            true,
+            &mut screen,
+            std::future::pending(),
+            &mut lost,
+        )
+        .await
+        .expect("attach should detach cleanly");
+        drop(output_tx);
+        let mut inputs = Vec::new();
+        while let Ok(request) = input_rx.try_recv() {
+            let label = match request.input {
+                Some(codewire_client::attach_session_request::Input::Detach(_)) => "Detach",
+                Some(codewire_client::attach_session_request::Input::Resize(_)) => "Resize",
+                Some(
+                    codewire_client::attach_session_request::Input::Stdin(_)
+                    | codewire_client::attach_session_request::Input::StdinAt(_),
+                ) => "Stdin",
+                _ => "Other",
+            };
+            inputs.push(label);
+        }
+        (exit, inputs)
+    });
+    drop(runtime);
+    println!("ATTACH_EXIT={exit:?}");
+    println!("ATTACH_INPUTS={}", inputs.join(","));
+}
+
+/// #5351: on a real pseudo-terminal, attaching to a `pty=false` session puts
+/// the local terminal in raw input mode (no `^Bd` caret echo), preserves line
+/// breaks in non-PTY output, ignores non-navigation keys, and detaches on
+/// `\x02d` (Ctrl-B d).
+#[cfg(unix)]
+#[test]
+fn attach_to_non_pty_session_on_pty_detaches_on_ctrl_b_d_without_caret_echo() {
+    use std::io::{Read as _, Write as _};
+    use std::time::Instant;
+
+    let pty = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open a pseudo-terminal");
+    let mut command = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "commands::sessions::platform_attach::tests::non_pty_attach_pty_child_process",
+        "--nocapture",
+        "--test-threads=1",
+        "--quiet",
+    ]);
+    command.cwd(std::env::current_dir().unwrap());
+    command.env(NON_PTY_ATTACH_PTY_CHILD_ENV, "1");
+    let mut child = pty.slave.spawn_command(command).expect("start the child");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&output);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (drained_tx, drained_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0_u8; 4096];
+        let mut notified = false;
+        while let Ok(read @ 1..) = reader.read(&mut buffer) {
+            let mut collected = sink.lock().unwrap();
+            collected.extend_from_slice(&buffer[..read]);
+            if !notified && collected.windows(b"tick 1".len()).any(|w| w == b"tick 1") {
+                notified = true;
+                let _ = ready_tx.send(());
+            }
+        }
+        let _ = drained_tx.send(());
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("child did not stream non-PTY output before timeout");
+
+    let mut writer = pty.master.take_writer().unwrap();
+    writer.write_all(b"unforwarded-keys\x02d").unwrap();
+    writer.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let Some(status) = status else {
+        child.kill().unwrap();
+        let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        panic!("non-PTY attach did not detach on Ctrl-B d:\n{text}");
+    };
+    drained_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("PTY output did not drain after child exited");
+    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    assert!(status.success(), "{status}:\n{text}");
+    assert!(
+        text.contains("tick 0\r\ntick 1\r\n"),
+        "expected non-PTY newlines to render with CR+LF:\n{text:?}"
+    );
+    assert!(
+        text.contains("ATTACH_EXIT=Detached"),
+        "expected Detached exit:\n{text:?}"
+    );
+    assert!(
+        text.contains("ATTACH_INPUTS=Detach"),
+        "expected only Detach frame sent:\n{text:?}"
+    );
+    assert!(
+        !text.contains("^B") && !text.contains("unforwarded-keys"),
+        "raw input mode must not echo keys or caret form:\n{text:?}"
+    );
+}

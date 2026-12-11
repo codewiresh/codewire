@@ -380,11 +380,21 @@ pub(crate) struct RawModeGuard {
 #[cfg(not(windows))]
 impl RawModeGuard {
     pub(crate) fn enable() -> anyhow::Result<Self> {
+        Self::enable_with_flags(&["raw", "-echo"])
+    }
+
+    /// Raw input without local echo while preserving output newline translation
+    /// (`opost onlcr`), so bare `\n` from non-PTY sessions renders at column 0.
+    pub(crate) fn enable_raw_input() -> anyhow::Result<Self> {
+        Self::enable_with_flags(&["raw", "-echo", "opost", "onlcr"])
+    }
+
+    fn enable_with_flags(flags: &[&str]) -> anyhow::Result<Self> {
         if !std::io::stdin().is_terminal() {
             anyhow::bail!("stdin is not a terminal");
         }
         let state = stty_capture(&["-g"])?;
-        stty_status(&["raw", "-echo"])?;
+        stty_status(flags)?;
         Ok(Self {
             state,
             restore: restore_terminal,
@@ -413,6 +423,12 @@ impl RawModeGuard {
         Ok(Self {
             _inner: windows::WindowsRawMode::enable()?,
         })
+    }
+
+    /// Windows raw mode keeps `ENABLE_PROCESSED_OUTPUT`, so output newline
+    /// translation is already active.
+    pub(crate) fn enable_raw_input() -> anyhow::Result<Self> {
+        Self::enable()
     }
 }
 

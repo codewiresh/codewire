@@ -1,37 +1,44 @@
 //! Whether and how an attachment takes this terminal, by the session's state
 //! and the command attaching to it.
 
-use super::EnvironmentSessionView;
+use super::{AttachExit, EnvironmentSessionView};
 
 /// How an attachment uses this terminal.
 ///
-/// Separating terminal takeover from live-PTY sizing keeps an ended session
-/// from being resized (#5584, #6371) while still letting `cw attach` at a
-/// terminal stay open and offer `Ctrl+B r` once output finishes replaying.
+/// Separating terminal takeover from live-PTY sizing keeps an ended or non-PTY
+/// session from being resized (#5584, #6371, #5351) while still letting
+/// `cw attach` at a terminal read navigation keys (`Ctrl+B d`, `Ctrl+B r`, etc.).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TerminalMode {
-    /// Stream output only: `cw logs --follow`, non-PTY sessions, non-TTY
-    /// callers, or `cw shell`/`cw run` draining an ended session.
+    /// Stream output only: `cw logs --follow`, non-TTY callers, or
+    /// `cw shell`/`cw run` on a non-PTY or ended session.
     OutputOnly,
     /// Live PTY session at a terminal: raw mode, stdin forwarded, and the
     /// session's PTY tracks this terminal's size.
     LivePty,
-    /// Already-ended PTY session under `cw attach` at a terminal: raw mode
-    /// and local keys (`Ctrl+B r`, `Ctrl+C`, navigation) stay active without
+    /// Live non-PTY session under `cw attach` at a terminal: raw input without
+    /// local echo and local navigation keys (`Ctrl+B d` detaches, other `Ctrl+B`
+    /// keys match PTY attach), without resizing or forwarding stdin.
+    NonPtyAttach,
+    /// Already-ended session under `cw attach` at a terminal: raw input and
+    /// local keys (`Ctrl+B r`, `Ctrl+C`, navigation) stay active without
     /// resizing or forwarding stdin to the ended session.
     EndedAttach,
 }
 
 impl TerminalMode {
     pub(super) fn for_session(session: &EnvironmentSessionView, kind: AttachKind) -> Self {
-        if !session.pty {
-            return Self::OutputOnly;
+        if session_is_terminal(session) {
+            return match kind {
+                AttachKind::Attach => Self::EndedAttach,
+                AttachKind::Shell | AttachKind::Run => Self::OutputOnly,
+            };
         }
-        if !session_is_terminal(session) {
+        if session.pty {
             return Self::LivePty;
         }
         match kind {
-            AttachKind::Attach => Self::EndedAttach,
+            AttachKind::Attach => Self::NonPtyAttach,
             AttachKind::Shell | AttachKind::Run => Self::OutputOnly,
         }
     }
@@ -49,6 +56,72 @@ impl TerminalMode {
     pub(super) fn has_live_pty(self) -> bool {
         matches!(self, Self::LivePty)
     }
+
+    /// Whether the session had already ended before this attachment opened.
+    pub(super) fn is_ended_attach(self) -> bool {
+        matches!(self, Self::EndedAttach)
+    }
+
+    /// Enables raw mode on the local terminal when this mode takes it.
+    pub(super) fn enable_raw_mode(
+        self,
+    ) -> anyhow::Result<Option<crate::terminal_attach::RawModeGuard>> {
+        if !self.takes_terminal() {
+            return Ok(None);
+        }
+        let guard = if self.has_live_pty() {
+            crate::terminal_attach::RawModeGuard::enable()?
+        } else {
+            crate::terminal_attach::RawModeGuard::enable_raw_input()?
+        };
+        Ok(Some(guard))
+    }
+}
+
+/// Outcome of routing decoded terminal input for an attachment.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StdinOutcome {
+    /// Forward any bytes to a live PTY, then handle any navigation action.
+    Forward {
+        bytes: Vec<u8>,
+        action: Option<AttachExit>,
+    },
+    /// Leave the attachment without sending a detach frame to the daemon.
+    Exit(AttachExit),
+    /// Ignore the bytes and keep the attachment open.
+    Continue,
+}
+
+/// Routes decoded terminal input according to the attachment's [`TerminalMode`]
+/// and whether the session has already ended.
+pub(super) fn route_stdin(
+    mode: TerminalMode,
+    terminal: bool,
+    action: Option<AttachExit>,
+    forward: Vec<u8>,
+) -> StdinOutcome {
+    if terminal || mode.is_ended_attach() {
+        // The program is gone (or had already ended before attach), so
+        // keystrokes have nowhere to go. Ctrl-C, Ctrl-D and Ctrl+B d
+        // leave; Ctrl+B r restarts and navigation moves on.
+        let exit = if forward.iter().any(|byte| matches!(byte, 0x03 | 0x04))
+            || action == Some(AttachExit::Detached)
+        {
+            Some(AttachExit::Terminal)
+        } else {
+            action
+        };
+        return match exit {
+            Some(exit) => StdinOutcome::Exit(exit),
+            None => StdinOutcome::Continue,
+        };
+    }
+    let bytes = if mode.has_live_pty() {
+        forward
+    } else {
+        Vec::new()
+    };
+    StdinOutcome::Forward { bytes, action }
 }
 
 pub(super) fn session_is_terminal(session: &EnvironmentSessionView) -> bool {
@@ -183,11 +256,118 @@ mod tests {
 
         let mut plain = session("job", "Running");
         plain.pty = false;
-        for kind in [AttachKind::Shell, AttachKind::Run, AttachKind::Attach] {
-            assert_eq!(
-                TerminalMode::for_session(&plain, kind),
-                TerminalMode::OutputOnly
-            );
+        for kind in [AttachKind::Shell, AttachKind::Run] {
+            let mode = TerminalMode::for_session(&plain, kind);
+            assert_eq!(mode, TerminalMode::OutputOnly, "{kind:?}");
+            assert!(!mode.takes_terminal());
+            assert!(!mode.has_live_pty());
         }
+        let non_pty_attach = TerminalMode::for_session(&plain, AttachKind::Attach);
+        assert_eq!(non_pty_attach, TerminalMode::NonPtyAttach);
+        assert!(non_pty_attach.takes_terminal());
+        assert!(!non_pty_attach.has_live_pty());
+        assert!(!non_pty_attach.is_ended_attach());
+        assert_eq!(non_pty_attach.with_tty(false), TerminalMode::OutputOnly);
+
+        for ended_state in ["Exited", "Stopped", "Failed", "Interrupted"] {
+            let mut ended_plain = session("job", ended_state);
+            ended_plain.pty = false;
+            for kind in [AttachKind::Shell, AttachKind::Run] {
+                assert_eq!(
+                    TerminalMode::for_session(&ended_plain, kind),
+                    TerminalMode::OutputOnly,
+                    "{kind:?}/{ended_state}"
+                );
+                assert!(ends_on_drained_stream(&ended_plain, kind, true));
+            }
+            let ended_attach = TerminalMode::for_session(&ended_plain, AttachKind::Attach);
+            assert_eq!(ended_attach, TerminalMode::EndedAttach, "{ended_state}");
+            assert!(ended_attach.takes_terminal());
+            assert!(!ended_attach.has_live_pty());
+            assert!(ended_attach.is_ended_attach());
+            assert!(!ends_on_drained_stream(
+                &ended_plain,
+                AttachKind::Attach,
+                true
+            ));
+            assert!(ends_on_drained_stream(
+                &ended_plain,
+                AttachKind::Attach,
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn route_stdin_forwards_only_for_live_pty_and_detaches_running_non_pty() {
+        assert_eq!(
+            route_stdin(TerminalMode::LivePty, false, None, b"ls\r".to_vec()),
+            StdinOutcome::Forward {
+                bytes: b"ls\r".to_vec(),
+                action: None,
+            }
+        );
+        assert_eq!(
+            route_stdin(
+                TerminalMode::NonPtyAttach,
+                false,
+                None,
+                vec![b'a', 0x03, 0x04]
+            ),
+            StdinOutcome::Forward {
+                bytes: Vec::new(),
+                action: None,
+            }
+        );
+        assert_eq!(
+            route_stdin(
+                TerminalMode::NonPtyAttach,
+                false,
+                Some(AttachExit::Detached),
+                b"ignored".to_vec()
+            ),
+            StdinOutcome::Forward {
+                bytes: Vec::new(),
+                action: Some(AttachExit::Detached),
+            }
+        );
+        assert_eq!(
+            route_stdin(
+                TerminalMode::NonPtyAttach,
+                false,
+                Some(AttachExit::NextSession),
+                Vec::new()
+            ),
+            StdinOutcome::Forward {
+                bytes: Vec::new(),
+                action: Some(AttachExit::NextSession),
+            }
+        );
+        assert_eq!(
+            route_stdin(
+                TerminalMode::NonPtyAttach,
+                true,
+                Some(AttachExit::Detached),
+                Vec::new()
+            ),
+            StdinOutcome::Exit(AttachExit::Terminal)
+        );
+        assert_eq!(
+            route_stdin(TerminalMode::EndedAttach, false, None, vec![0x03]),
+            StdinOutcome::Exit(AttachExit::Terminal)
+        );
+        assert_eq!(
+            route_stdin(
+                TerminalMode::EndedAttach,
+                false,
+                Some(AttachExit::Restart),
+                Vec::new()
+            ),
+            StdinOutcome::Exit(AttachExit::Restart)
+        );
+        assert_eq!(
+            route_stdin(TerminalMode::EndedAttach, false, None, b"abc".to_vec()),
+            StdinOutcome::Continue
+        );
     }
 }

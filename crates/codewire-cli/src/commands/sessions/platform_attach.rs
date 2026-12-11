@@ -193,11 +193,7 @@ pub(super) async fn attach_platform_environment_session(
     lost_output: &mut u64,
 ) -> Result<AttachExit, AttachFailure> {
     let mode = mode.with_tty(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
-    let _raw = mode
-        .takes_terminal()
-        .then(RawModeGuard::enable)
-        .transpose()
-        .context("enabling raw mode")?;
+    let _raw = mode.enable_raw_mode().context("enabling raw mode")?;
     let stdin = crate::terminal_attach::terminal_input().await;
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
@@ -367,17 +363,12 @@ impl AttachLoop {
             return Ok(None);
         }
         let (action, forward) = self.decoder.feed(&buf[..read]);
-        if self.terminal || !self.mode.has_live_pty() {
-            // The program is gone (or had already ended before attach), so
-            // keystrokes have nowhere to go. Ctrl-C, Ctrl-D and Ctrl+B d
-            // leave; Ctrl+B r restarts and navigation moves on.
-            if forward.iter().any(|byte| matches!(byte, 0x03 | 0x04))
-                || action == Some(AttachExit::Detached)
-            {
-                return Ok(Some(AttachExit::Terminal));
-            }
-            return Ok(action);
-        }
+        let (forward, action) =
+            match attach_mode::route_stdin(self.mode, self.terminal, action, forward) {
+                attach_mode::StdinOutcome::Exit(exit) => return Ok(Some(exit)),
+                attach_mode::StdinOutcome::Continue => return Ok(None),
+                attach_mode::StdinOutcome::Forward { bytes, action } => (bytes, action),
+            };
         if !forward.is_empty()
             && let Some(request) = input_stream.typed(forward, std::time::Instant::now())
         {
