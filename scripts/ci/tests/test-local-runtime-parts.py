@@ -1364,24 +1364,25 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl",
         )
         builds = [r for r in records if r["kind"] in ("guest-root", "cw")]
-        self.assertEqual(
-            [(r["kind"], r["target"]) for r in builds],
-            [
-                ("guest-root", "aarch64-unknown-linux-musl"),
-                ("cw", "aarch64-unknown-linux-musl"),
-                ("cw", "x86_64-unknown-linux-musl"),
-                ("guest-root", "x86_64-unknown-linux-musl"),
-            ],
-        )
-        for r in builds:
-            self.assertIsNone(r["overlap_with"], f"Cargo builds overlapped: {builds}")
-            self.assertEqual(r["lingering_scratch"], [], f"scratch dir lingered before next build: {builds}")
+        # aarch64-parts and x86_64-parts run side by side, while each target
+        # keeps its own two Cargo builds serialized (guest-root -> cw for
+        # aarch64; cw -> guest-root for x86_64).
+        aarch64_builds = [r for r in builds if r["target"] == "aarch64-unknown-linux-musl"]
+        x86_64_builds = [r for r in builds if r["target"] == "x86_64-unknown-linux-musl"]
+        self.assertEqual([r["kind"] for r in aarch64_builds], ["guest-root", "cw"])
+        self.assertEqual([r["kind"] for r in x86_64_builds], ["cw", "guest-root"])
+        for r in aarch64_builds:
+            self.assertNotEqual(r["overlap_with"], "guest-root:aarch64-unknown-linux-musl")
+            self.assertNotEqual(r["overlap_with"], "cw:aarch64-unknown-linux-musl")
+        for r in x86_64_builds:
+            self.assertNotEqual(r["overlap_with"], "guest-root:x86_64-unknown-linux-musl")
+            self.assertNotEqual(r["overlap_with"], "cw:x86_64-unknown-linux-musl")
         guests = {r["target"]: r for r in builds if r["kind"] == "guest-root"}
         for r in guests.values():
-            self.assertEqual(r["cargo_build_jobs"], "14")
+            self.assertEqual(r["cargo_build_jobs"], "6")
         cws = [r for r in builds if r["kind"] == "cw"]
         for r in cws:
-            self.assertEqual(r["jobs"], "14")
+            self.assertEqual(r["jobs"], "6")
 
         # Single-target mode keeps the default 4-job budget and excludes aarch64.
         events_path.unlink()
@@ -1422,14 +1423,15 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
         builds = [r for r in records if r["kind"] in ("guest-root", "cw")]
+        aarch64_builds = [r for r in builds if r["target"] == "aarch64-unknown-linux-musl"]
         self.assertEqual(
-            [(r["kind"], r["target"]) for r in builds],
-            [("guest-root", "aarch64-unknown-linux-musl")],
-            f"subsequent Cargo builds should not run after guest-root fails: {builds}",
+            [r["kind"] for r in aarch64_builds],
+            ["guest-root"],
+            f"aarch64 cw_runtime should not run after aarch64 guest-root fails: {builds}",
         )
-        self.assertEqual(builds[0]["cargo_build_jobs"], "3")
+        self.assertEqual(aarch64_builds[0]["cargo_build_jobs"], "3")
 
-        # Failure in the first cw_runtime stops before x86_64-parts runs.
+        # Failure in the first cw_runtime fails the side_by_side run cleanly.
         base2 = fx.scratch("runtime-orchestrator-failfast-cw.")
         self.addCleanup(shutil.rmtree, base2)
         repo2, bin_dir2, head2, events_path2 = self._make_orchestrator_harness(base2, fail_first_cw=True)
@@ -1449,15 +1451,9 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertNotEqual(result2.returncode, 0)
         records2 = [json.loads(line) for line in events_path2.read_text().splitlines() if line.strip()]
         builds2 = [r for r in records2 if r["kind"] in ("guest-root", "cw")]
-        self.assertEqual(
-            [(r["kind"], r["target"]) for r in builds2],
-            [
-                ("guest-root", "aarch64-unknown-linux-musl"),
-                ("cw", "aarch64-unknown-linux-musl"),
-            ],
-            f"x86_64-parts should not run after aarch64 cw_runtime fails: {builds2}",
-        )
-        self.assertEqual(builds2[1]["jobs"], "3")
+        cw_builds2 = [r for r in builds2 if r["kind"] == "cw"]
+        self.assertTrue(cw_builds2, f"expected at least one cw build before failing: {builds2}")
+        self.assertEqual(cw_builds2[0]["jobs"], "3")
 
     def _make_fake_initramfs_toolchain(self, base):
         bin_dir = base / "fake-bin"

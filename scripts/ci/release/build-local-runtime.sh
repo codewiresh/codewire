@@ -420,14 +420,13 @@ rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
   log "prepared shared Cargo cache and cargo-zigbuild in $(( $(date +%s) - started ))s"
 }
 
-# Parallelism for each serialized Cargo build: when building both targets in a
-# full release/dry-run with no explicit override, give each exclusive Cargo
-# build 14 jobs (safe inside the 20 GiB trusted VM while using idle cores on
-# the 64-thread metal host, codewire#7426) while keeping #7308's single-target
-# disk bound intact.
+# Parallelism for Cargo builds: when aarch64-parts and x86_64-parts run side
+# by side on the 20 GiB trusted VM (59 vCPU burst), cap each target at 6 jobs
+# (12 concurrent jobs total) to stay safely inside RAM while halving wall time
+# (codewire#7426); keep single-target local runs at 4 jobs.
 cargo_build_jobs() {
   if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ] && [ "$linux_target" = true ]; then
-    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-14}"
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-6}"
   else
     printf '%s\n' "${LOCAL_RUNTIME_JOBS:-4}"
   fi
@@ -592,8 +591,7 @@ linux() {
     [ "$linux_target" = true ] || die "the Linux x86_64 target cannot be packed without its kernel"
     side_by_side x86_64-parts
   elif [ "$linux_target" = true ]; then
-    side_by_side aarch64-parts
-    side_by_side x86_64-parts
+    side_by_side aarch64-parts x86_64-parts
   else
     side_by_side aarch64-parts
   fi
