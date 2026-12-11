@@ -848,6 +848,239 @@ test("homepage top nav CTA stays a full pill", { tag: "@mobile" }, async ({ page
   }
 });
 
+// Homepage animations must initialize, animate when scrolled into view on both
+// desktop and mobile viewports, and recover cleanly from WebGL context loss
+// (rebuilding #wire resources on restore and falling back #betaC to its 2D
+// renderer instead of showing a black backdrop or lost-canvas placeholder).
+test("homepage animations load on scroll and recover from WebGL context loss", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  test.slow();
+
+  const pageErrors: string[] = [];
+  const webglErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  page.on("console", (msg) => {
+    if (msg.text().includes("INVALID_OPERATION") || msg.text().includes("no valid shader program")) {
+      webglErrors.push(msg.text());
+    }
+  });
+
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto(`${origin}/reference/fixtures/home.html`);
+  await page.evaluate(() => document.fonts.ready);
+
+  const viewportWidth = page.viewportSize()!.width;
+  expect(viewportWidth).toBeGreaterThan(0);
+
+  const betaBox = await page.locator("#betaC").boundingBox();
+  expect(betaBox?.width ?? 0).toBeGreaterThan(100);
+  expect(betaBox?.height ?? 0).toBeGreaterThan(40);
+
+  // Run scroll + frame-advance checks and WebGL context-loss recovery inside the
+  // page so software WebGL frames do not stall repeated CDP round trips.
+  const results = await page.evaluate(async () => {
+    const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+    const waitUntil = async <T>(read: () => T, check: (v: T) => boolean, maxMs = 4000): Promise<T> => {
+      const deadline = performance.now() + maxMs;
+      let val = read();
+      while (!check(val) && performance.now() < deadline) {
+        await nextFrame();
+        val = read();
+      }
+      return val;
+    };
+    const scrollTo = (sel: string) => {
+      document.querySelector(sel)?.scrollIntoView({ block: "center", behavior: "instant" });
+    };
+    const sampleCanvas = (sel: string) => {
+      const canvas = document.querySelector(sel) as HTMLCanvasElement | null;
+      if (!canvas || !canvas.width || !canvas.height) return { nonZero: 0, hash: 0 };
+      const tmp = document.createElement("canvas");
+      tmp.width = 64;
+      tmp.height = 64;
+      const ctx = tmp.getContext("2d");
+      if (!ctx) return { nonZero: 0, hash: 0 };
+      ctx.drawImage(canvas, 0, 0, 64, 64);
+      const data = ctx.getImageData(0, 0, 64, 64).data;
+      let nonZero = 0;
+      let hash = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] || data[i + 1] || data[i + 2] || data[i + 3]) nonZero += 1;
+        hash = (hash * 31 + data[i] + data[i + 1] * 3 + data[i + 2] * 7 + data[i + 3] * 13) >>> 0;
+      }
+      return { nonZero, hash };
+    };
+
+    // 1. Hero terminal live typing
+    const heroBefore = document.querySelector("#heroTermOut")?.textContent ?? "";
+    const heroAfter = await waitUntil(
+      () => document.querySelector("#heroTermOut")?.textContent ?? "",
+      (v) => v !== heroBefore,
+    );
+
+    // 2. Speed trio figures animate independently on scroll
+    scrollTo(".cw-start-figure");
+    const startBefore = document.querySelector("[data-start-clock]")?.textContent ?? "";
+    const startAfter = await waitUntil(
+      () => document.querySelector("[data-start-clock]")?.textContent ?? "",
+      (v) => v !== startBefore,
+    );
+
+    scrollTo(".cw-sleep-figure");
+    const sleepBefore = document.querySelector(".cw-sleep-figure [data-reveal-clip]")?.getAttribute("width") ?? "";
+    const sleepAfter = await waitUntil(
+      () => document.querySelector(".cw-sleep-figure [data-reveal-clip]")?.getAttribute("width") ?? "",
+      (v) => v !== sleepBefore,
+    );
+
+    scrollTo(".cw-fork-figure");
+    const forkBefore = document.querySelector(".cw-fork-figure [data-reveal-clip]")?.getAttribute("width") ?? "";
+    const forkAfter = await waitUntil(
+      () => document.querySelector(".cw-fork-figure [data-reveal-clip]")?.getAttribute("width") ?? "",
+      (v) => v !== forkBefore,
+    );
+
+    // 3. Safety proxy stream
+    scrollTo("#safety");
+    const safetyLive = document.querySelector("#safety")?.hasAttribute("data-proxy-live") ?? false;
+    const reqEl = document.querySelector("#safety .cw-cross-in .cw-cross-req") as HTMLElement | null;
+    const reqBefore = reqEl?.style.transform ?? "";
+    const reqAfter = await waitUntil(
+      () => (document.querySelector("#safety .cw-cross-in .cw-cross-req") as HTMLElement | null)?.style.transform ?? "",
+      (v) => v !== reqBefore,
+    );
+
+    // 4. 2D canvas diagrams (#szc, #netc, #isoc)
+    const canvases: Record<string, { nonZero: number; changed: boolean }> = {};
+    for (const sel of ["#szc", "#netc", "#isoc"]) {
+      scrollTo(sel);
+      const first = await waitUntil(() => sampleCanvas(sel), (s) => s.nonZero > 0);
+      const second = await waitUntil(() => sampleCanvas(sel), (s) => s.hash !== first.hash);
+      canvases[sel] = { nonZero: first.nonZero, changed: second.hash !== first.hash };
+    }
+
+    // 5. WebGL context loss/restore on #wire and CPU 2D fallback on #betaC
+    scrollTo("#betaC");
+    const recovery = {
+      wireTested: false,
+      wireHiddenWhileLost: false,
+      wireVisibleAfterRestore: false,
+      wireGlError: 0,
+      betaFellBackTo2d: false,
+      betaNonZeroPixels: 0,
+    };
+
+    const wire = document.getElementById("wire") as HTMLCanvasElement | null;
+    const wireGl = wire?.getContext("webgl");
+    const wireLose = wireGl?.getExtension("WEBGL_lose_context");
+    if (wire && wireGl && wireLose && !wireGl.isContextLost()) {
+      recovery.wireTested = true;
+      wireLose.loseContext();
+      await waitUntil(() => wire.hidden === true, (v) => v, 1500);
+      recovery.wireHiddenWhileLost = wire.hidden === true;
+      wireLose.restoreContext();
+      await waitUntil(() => wire.hidden === false, (v) => v, 3000);
+      await nextFrame();
+      recovery.wireVisibleAfterRestore = wire.hidden === false;
+      recovery.wireGlError = wireGl.getError();
+    }
+
+    const beta = document.getElementById("betaC") as HTMLCanvasElement | null;
+    const betaGl = beta?.getContext("webgl");
+    const betaLose = betaGl?.getExtension("WEBGL_lose_context");
+    if (beta && betaGl && betaLose && !betaGl.isContextLost()) {
+      betaLose.loseContext();
+      await waitUntil(() => Boolean((document.getElementById("betaC") as HTMLCanvasElement | null)?.getContext("2d")), (v) => v, 2000);
+    }
+    const betaAfter = document.getElementById("betaC") as HTMLCanvasElement | null;
+    recovery.betaFellBackTo2d = Boolean(betaAfter?.getContext("2d"));
+    recovery.betaNonZeroPixels = sampleCanvas("#betaC").nonZero;
+
+    return {
+      heroChanged: heroAfter !== heroBefore,
+      startChanged: startAfter !== startBefore,
+      sleepChanged: sleepAfter !== sleepBefore,
+      forkChanged: forkAfter !== forkBefore,
+      safetyLive,
+      safetyChanged: reqAfter !== reqBefore,
+      canvases,
+      recovery,
+    };
+  });
+
+  expect(results.heroChanged, "#heroTermOut types live").toBe(true);
+  expect(results.startChanged, ".cw-start-figure clock advances").toBe(true);
+  expect(results.sleepChanged, ".cw-sleep-figure SVG clip advances").toBe(true);
+  expect(results.forkChanged, ".cw-fork-figure SVG clip advances").toBe(true);
+  expect(results.safetyLive, "#safety initializes data-proxy-live").toBe(true);
+  expect(results.safetyChanged, "#safety request stream animates").toBe(true);
+  for (const sel of ["#szc", "#netc", "#isoc"]) {
+    expect(results.canvases[sel]?.nonZero ?? 0, `${sel} paints visible pixels`).toBeGreaterThan(0);
+    expect(results.canvases[sel]?.changed, `${sel} animates across frames`).toBe(true);
+  }
+  if (results.recovery.wireTested) {
+    expect(results.recovery.wireHiddenWhileLost, "#wire hides while WebGL context is lost").toBe(true);
+    expect(results.recovery.wireVisibleAfterRestore, "#wire restores after WebGL context is restored").toBe(true);
+    expect(results.recovery.wireGlError, "#wire draws with zero WebGL errors after restore").toBe(0);
+  }
+  expect(results.recovery.betaFellBackTo2d, "#betaC falls back to 2D canvas after WebGL loss").toBe(true);
+  expect(results.recovery.betaNonZeroPixels, "#betaC 2D fallback paints visible pixels").toBeGreaterThan(0);
+  expect(pageErrors, "no page errors").toEqual([]);
+  expect(webglErrors, "no WebGL INVALID_OPERATION warnings after restore").toEqual([]);
+});
+
+test("homepage animations honor prefers-reduced-motion", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto(`${origin}/reference/fixtures/home.html`);
+  await page.evaluate(() => document.fonts.ready);
+
+  expect(page.viewportSize()!.width).toBeGreaterThan(0);
+
+  // Hero terminal renders complete text and does not re-type.
+  const heroText = await page.locator("#heroTermOut").textContent();
+  expect(heroText).toContain("cw ports api --publish 3000 --label web");
+
+  // Speed trio stays at its completed static state.
+  await page.locator(".cw-start-figure").scrollIntoViewIfNeeded();
+  await expect(page.locator("[data-start-clock]")).toHaveText("13.5");
+  await expect(page.locator(".cw-start-figure")).toHaveAttribute("data-start-state", "done");
+  await expect(page.locator("[data-create-clock]")).toHaveText("550 ms");
+
+  await page.locator(".cw-sleep-figure").scrollIntoViewIfNeeded();
+  await expect(page.locator(".cw-sleep-figure [data-reveal-clip]")).toHaveAttribute("width", "100.00");
+
+  // 2D canvases render static non-empty frames and do not animate.
+  await page.locator("#isoc").scrollIntoViewIfNeeded();
+  const isoSample = () => page.locator("#isoc").evaluate((el) => {
+    const canvas = el as HTMLCanvasElement;
+    if (!canvas.width || !canvas.height) return { nonZero: 0, hash: 0 };
+    const tmp = document.createElement("canvas");
+    tmp.width = 64;
+    tmp.height = 64;
+    const ctx = tmp.getContext("2d");
+    if (!ctx) return { nonZero: 0, hash: 0 };
+    ctx.drawImage(canvas, 0, 0, 64, 64);
+    const d = ctx.getImageData(0, 0, 64, 64).data;
+    let nonZero = 0;
+    let hash = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] || d[i + 1] || d[i + 2] || d[i + 3]) nonZero += 1;
+      hash = (hash * 31 + d[i] + d[i + 1] * 3 + d[i + 2] * 7 + d[i + 3] * 13) >>> 0;
+    }
+    return { nonZero, hash };
+  });
+
+  const before = await isoSample();
+  expect(before.nonZero, "#isoc renders a static frame under reduced motion").toBeGreaterThan(0);
+  await page.waitForTimeout(400);
+  const after = await isoSample();
+  expect(after.hash, "#isoc stays still under reduced motion").toBe(before.hash);
+});
+
 // What draws every fixture: the browser's GPU process. A host GPU driver in it
 // can block, and then no frame arrives and every click waits out its timeout
 // for a stable element (#3019). playwright.config.ts keeps the browser off the

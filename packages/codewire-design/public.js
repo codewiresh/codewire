@@ -1,7 +1,11 @@
 // The public homepage: theme, the steel wire behind the page (WebGL), and one live diagram per section.
 // The wire's fragment shader:
 const WIRE_SHADER = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#else
+precision mediump float;
+#endif
 uniform vec2  uRes;
 uniform float uTime, uTan, uRoll, uSpread, uTwist, uFade, uPulse, uWS;   // uWS: spacing of the wires inside a strand (1 = laid tight)
 uniform vec3  uCam, uTgt, uBg, uSteel, uSig, uRim, uRainC, uRainH;
@@ -175,6 +179,7 @@ void main() {
   document.documentElement.classList.add('js');
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const lastEntry = (es) => es[es.length - 1];
   const webgl = (canvas, opts) => { const c = canvas.getContext('webgl', opts); c?.getExtension('KHR_parallel_shader_compile'); return c; };
   const linked = async (c, pr) => {
     const par = c.getExtension('KHR_parallel_shader_compile');
@@ -262,10 +267,10 @@ void main() {
       footMark.classList.add('in');
     } else {
       new IntersectionObserver((es) => {
-        const entry = es[0];
+        const entry = lastEntry(es);
         if (entry.isIntersecting) footMark.classList.add('in');
         else if (entry.boundingClientRect.top > innerHeight) footMark.classList.remove('in');
-      }, { threshold: 0.1 }).observe(footMark);
+      }, { threshold: 0.05 }).observe(footMark);
     }
   }
 
@@ -395,7 +400,7 @@ void main() {
         if (!(await wait(550, id))) return;
 
         for (const step of SCRIPT) {
-          while (!heroVis && id === runId) { if (!(await wait(200, id))) return; }
+          while ((!heroVis || document.hidden) && id === runId) { if (!(await wait(200, id))) return; }
           if (id !== runId) return;
           if (step.type === 'cmd') {
             if (!cursor.previousSibling || cursor.previousSibling.textContent !== '$ ') {
@@ -431,10 +436,10 @@ void main() {
         cursor.before(endPrompt);
         keepBottom();
         if (!(await wait(5200, id))) return;
-        while (!heroVis && id === runId) { if (!(await wait(200, id))) return; }
+        while ((!heroVis || document.hidden) && id === runId) { if (!(await wait(200, id))) return; }
         if (id === runId) play();
       };
-      new IntersectionObserver((es) => { heroVis = es[0].isIntersecting; }).observe(heroWin);
+      new IntersectionObserver((es) => { heroVis = lastEntry(es).isIntersecting; }).observe(heroWin);
       replayBtn?.addEventListener('click', play);
       play();
     }
@@ -458,7 +463,7 @@ void main() {
         for (const el of clouds) el.setAttribute('aria-hidden', String(!isCloud));
       };
       const loop = (now) => {
-        if (!visible) { raf = 0; return; }
+        if (!visible || document.hidden) { raf = 0; return; }
         if (!lastFlip) lastFlip = now;
         if (now - lastFlip >= 3000) {
           lastFlip = now;
@@ -467,11 +472,20 @@ void main() {
         }
         raf = requestAnimationFrame(loop);
       };
+      const syncMiniTerm = () => {
+        if (visible && !document.hidden) {
+          if (!raf) { lastFlip = 0; raf = requestAnimationFrame(loop); }
+        } else if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      };
       new IntersectionObserver((es) => {
-        visible = es[0].isIntersecting;
-        if (visible && !raf) { lastFlip = 0; raf = requestAnimationFrame(loop); }
-        else if (!visible && raf) { cancelAnimationFrame(raf); raf = 0; }
-      }, { threshold: 0.1 }).observe(miniTerm);
+        visible = lastEntry(es).isIntersecting;
+        syncMiniTerm();
+      }, { threshold: 0 }).observe(miniTerm);
+      document.addEventListener('visibilitychange', syncMiniTerm);
+      addEventListener('pageshow', syncMiniTerm);
     }
   }
 
@@ -489,7 +503,7 @@ void main() {
       const wbDots = $$('.cw-wb-dot', wbSec);
       const wbViews = $$('.wb-view', wbSec);
       const WB_DURATION = 5200;
-      let wbIndex = 0, wbElapsed = 0, wbLast = 0, wbVis = false, wbHover = false, wbManualUntil = 0;
+      let wbIndex = 0, wbElapsed = 0, wbLast = 0, wbVis = false, wbHover = false, wbManualUntil = 0, wbRaf = 0;
 
       const setWorkbench = (index, manual) => {
         wbIndex = (index + wbSlides.length) % wbSlides.length;
@@ -514,31 +528,39 @@ void main() {
         if (stageEl) stageEl.dataset.wbActive = k;
       };
 
+      const wbTick = (now) => {
+        wbRaf = 0;
+        if (!wbVis || document.hidden) { wbLast = 0; return; }
+        const dt = wbLast ? Math.max(0, Math.min(100, now - wbLast)) : 0;
+        wbLast = now;
+        const activeFill = $('.wb-dot-fill', wbDots[wbIndex]);
+        if (!wbHover && now > wbManualUntil) {
+          wbElapsed += dt;
+          if (activeFill) activeFill.style.width = Math.min(100, (wbElapsed / WB_DURATION) * 100).toFixed(1) + '%';
+          if (wbElapsed >= WB_DURATION) setWorkbench(wbIndex + 1, false);
+        } else if (activeFill && now <= wbManualUntil) {
+          activeFill.style.width = '100%';
+        }
+        wbRaf = requestAnimationFrame(wbTick);
+      };
+      const syncWb = () => {
+        if (wbRaf) { cancelAnimationFrame(wbRaf); wbRaf = 0; }
+        wbLast = 0;
+        if (!reduce && wbVis && !document.hidden) wbRaf = requestAnimationFrame(wbTick);
+      };
+
       wbDots.forEach((dot, idx) => {
-        dot.addEventListener('click', () => setWorkbench(idx, true));
+        dot.addEventListener('click', () => { setWorkbench(idx, true); syncWb(); });
       });
       wbSec.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') wbHover = true; });
-      wbSec.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { wbHover = false; wbLast = 0; } });
-      new IntersectionObserver((es) => { wbVis = es[0].isIntersecting; if (!wbVis) wbLast = 0; }, { threshold: 0.05 }).observe(wbSec);
+      wbSec.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { wbHover = false; wbLast = 0; syncWb(); } });
+      new IntersectionObserver((es) => { wbVis = lastEntry(es).isIntersecting; syncWb(); }, { threshold: 0 }).observe(wbSec);
+      document.addEventListener('visibilitychange', syncWb);
+      addEventListener('pageshow', syncWb);
 
       if (reduce) {
         const fill = $('.wb-dot-fill', wbDots[wbIndex]);
         if (fill) fill.style.width = '100%';
-      } else {
-        const wbTick = (now) => {
-          const dt = wbLast ? Math.min(100, now - wbLast) : 0;
-          wbLast = now;
-          const activeFill = $('.wb-dot-fill', wbDots[wbIndex]);
-          if (wbVis && !wbHover && !document.hidden && now > wbManualUntil) {
-            wbElapsed += dt;
-            if (activeFill) activeFill.style.width = Math.min(100, (wbElapsed / WB_DURATION) * 100).toFixed(1) + '%';
-            if (wbElapsed >= WB_DURATION) setWorkbench(wbIndex + 1, false);
-          } else if (activeFill && now <= wbManualUntil) {
-            activeFill.style.width = '100%';
-          }
-          requestAnimationFrame(wbTick);
-        };
-        requestAnimationFrame(wbTick);
       }
 
       let previewCount = 3;
@@ -707,7 +729,7 @@ void main() {
     };
 
     const tick = (now) => {
-      const dt = last ? Math.min(100, now - last) : 0; last = now;
+      const dt = last ? Math.max(0, Math.min(100, now - last)) : 0; last = now;
       elapsed = (elapsed + dt) % TOTAL; flow += dt; agentTime += dt;
       if (rotates && agentTime > AGENT_EVERY) showAgent(agent + 1);
       paint();
@@ -720,8 +742,9 @@ void main() {
     };
     sec.dataset.proxyLive = '';
     new ResizeObserver(layout).observe(sec);
-    new IntersectionObserver((entries) => { visible = entries[0].isIntersecting; sync(); }).observe(sec);
+    new IntersectionObserver((entries) => { visible = lastEntry(entries).isIntersecting; sync(); }).observe(sec);
     document.addEventListener('visibilitychange', sync);
+    addEventListener('pageshow', sync);
     motion.addEventListener('change', sync);
     document.fonts.ready.then(layout);
     layout(); sync();
@@ -757,14 +780,18 @@ void main() {
     const paintDrawing = (d, still) => {
       const p = still ? 1 : Math.min(1, (d.elapsed % (d.run + HOLD)) / d.run), x = (p * d.width).toFixed(2);
       d.rect.setAttribute('width', x);
-      if (d.clipGroup) d.clipGroup.style.clipPath = p >= 1 ? 'none' : `inset(0 ${(100 - p * 100).toFixed(2)}% 0 0)`;
+      if (d.clipGroup) {
+        const clip = p >= 1 ? 'none' : `inset(0 ${(100 - p * 100).toFixed(2)}% 0 0)`;
+        d.clipGroup.style.clipPath = clip;
+        d.clipGroup.style.webkitClipPath = clip;
+      }
       if (d.cursor) { d.cursor.setAttribute('x1', x); d.cursor.setAttribute('x2', x); }
       if (p < 1) d.figure.dataset.revealLive = ''; else delete d.figure.dataset.revealLive;
       d.events.forEach((li) => { li.dataset.state = p * d.width >= parseFloat(li.dataset.at) ? 'done' : 'pending'; });
     };
     const anyVisible = () => startVisible || drawings.some((d) => d.visible);
     const tick = (now) => {
-      const dt = last ? Math.min(100, now - last) : 0;
+      const dt = last ? Math.max(0, Math.min(100, now - last)) : 0;
       last = now;
       if (startVisible) { startElapsed += dt; paintStart(false); }
       drawings.forEach((d) => { if (d.visible) { d.elapsed += dt; paintDrawing(d, false); } });
@@ -781,18 +808,19 @@ void main() {
       }
     };
     new IntersectionObserver((entries) => {
-      startVisible = entries[0].isIntersecting;
+      startVisible = lastEntry(entries).isIntersecting;
       if (startVisible && !startStarted) { startStarted = true; startElapsed = 0; paintStart(motion.matches); }
       sync();
-    }, { threshold: 0.05 }).observe(startFigure);
+    }, { threshold: 0 }).observe(startFigure);
     drawings.forEach((d) => {
       new IntersectionObserver((entries) => {
-        d.visible = entries[0].isIntersecting;
+        d.visible = lastEntry(entries).isIntersecting;
         if (d.visible && !d.started) { d.started = true; d.elapsed = 0; paintDrawing(d, motion.matches); }
         sync();
-      }, { threshold: 0.05 }).observe(d.figure);
+      }, { threshold: 0 }).observe(d.figure);
     });
     document.addEventListener('visibilitychange', sync);
+    addEventListener('pageshow', sync);
     motion.addEventListener('change', sync);
     paintStart(true);
     drawings.forEach((d) => paintDrawing(d, true));
@@ -806,7 +834,7 @@ void main() {
       const cReplay = $('[data-create-replay]', cb);
       const cBar = $('[data-create-bar]', cb);
       const C_READY = 500, C_RUN = 550, C_HOLD = 3400, C_LOOP = C_READY + C_RUN + C_HOLD;
-      let cT0 = 0, cFrame = 0, cVis = false;
+      let cElapsed = 0, cLast = 0, cFrame = 0, cVis = false, cStarted = false;
       const paintCreate = (ms, running) => {
         const p = Math.min(1, Math.max(0, ms / C_RUN));
         cFill.style.width = (p * 100).toFixed(1) + '%';
@@ -821,32 +849,37 @@ void main() {
         });
       };
       const cTick = (now) => {
-        if (!cT0) cT0 = now;
-        const at = (now - cT0) % C_LOOP;
-        if (at < C_READY) paintCreate(0, true);
-        else if (at < C_READY + C_RUN) paintCreate(at - C_READY, true);
+        const dt = cLast ? Math.max(0, Math.min(100, now - cLast)) : 0;
+        cLast = now;
+        cElapsed = (cElapsed + dt) % C_LOOP;
+        if (cElapsed < C_READY) paintCreate(0, true);
+        else if (cElapsed < C_READY + C_RUN) paintCreate(cElapsed - C_READY, true);
         else paintCreate(C_RUN, false);
-        cFrame = requestAnimationFrame(cTick);
+        if (cVis && !document.hidden && !motion.matches) cFrame = requestAnimationFrame(cTick);
+        else { cFrame = 0; cLast = 0; }
       };
       const cSync = () => {
-        cancelAnimationFrame(cFrame); cFrame = 0;
+        cancelAnimationFrame(cFrame); cFrame = 0; cLast = 0;
         if (motion.matches) paintCreate(C_RUN, false);
         else if (cVis && !document.hidden) cFrame = requestAnimationFrame(cTick);
       };
       const triggerReplay = () => {
         if (motion.matches) return;
-        cT0 = performance.now() - C_READY;
+        cStarted = true;
+        cElapsed = C_READY;
+        cLast = 0;
         paintCreate(0, true);
-        if (!cFrame && cVis) cFrame = requestAnimationFrame(cTick);
+        if (!cFrame && cVis && !document.hidden) cFrame = requestAnimationFrame(cTick);
       };
       cReplay?.addEventListener('click', triggerReplay);
       cBar?.addEventListener('click', triggerReplay);
       new IntersectionObserver((es) => {
-        cVis = es[0].isIntersecting;
-        if (cVis && !cT0) cT0 = performance.now();
+        cVis = lastEntry(es).isIntersecting;
+        if (cVis && !cStarted) { cStarted = true; cElapsed = 0; }
         cSync();
-      }, { threshold: 0.05 }).observe(cb);
+      }, { threshold: 0 }).observe(cb);
       document.addEventListener('visibilitychange', cSync);
+      addEventListener('pageshow', cSync);
       motion.addEventListener('change', cSync);
       paintCreate(C_RUN, false);
     }
@@ -967,7 +1000,11 @@ void main() {
         g.putImageData(img, 0, 0);
       };
       // ---- the shader ----
-      const FS = `precision highp float;
+      const FS = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
 uniform vec2 uRes, uMaskPx, uLab;
 uniform float uDpr, uT;
 uniform vec4 uGeo;            // flat offset x, y (device px), bend radius, label x at the fold (units)
@@ -1080,14 +1117,36 @@ void main() {
   col = col / (1.0 + 0.3 * col) * 1.18;
   gl_FragColor = vec4(clamp(col, 0.0, 1.0) * a, a);
 }`;
+      let glFailed = false, started = false, vis = false, raf = 0, pX = null, pY = null, act = 0, lastT = 0, show = -1, gyro = null, visObserver = null;
+      const T = { x: 0.2, y: -0.2, tx: 0.2, ty: -0.2, vx: 0, vy: 0 }, G = { x: CS * 0.7, y: -160 };
+      const cpu = () => { const c2 = cv.cloneNode(); cv.replaceWith(c2); cv = c2; g = cv.getContext('2d'); img = g.createImageData(WS, HSP); px = img.data; };
+      const fallbackToCpu = () => {
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        gl = null;
+        glFailed = true;
+        if (!started) return;
+        if (!g) {
+          if (visObserver) visObserver.unobserve(cv);
+          cpu();
+          if (visObserver) visObserver.observe(cv);
+        }
+        if (!shape) build();
+        if (!gx) buildField();
+        target(); L.x = L.tx; L.y = L.ty;
+        shade();
+      };
       const glSetup = () => {
         const c = webgl(cv, { premultipliedAlpha: true, antialias: false, alpha: true });
         if (!c) return Promise.resolve(null);
+        cv.addEventListener('webglcontextlost', (e) => {
+          e.preventDefault();
+          fallbackToCpu();
+        });
         const sh = (type, src) => { const s = c.createShader(type); c.shaderSource(s, src); c.compileShader(s); return s; };
         const vs = sh(c.VERTEX_SHADER, 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }'), fs = sh(c.FRAGMENT_SHADER, FS);
         const pr = c.createProgram(); c.attachShader(pr, vs); c.attachShader(pr, fs); c.linkProgram(pr);
         return linked(c, pr).then((ok) => {
-          if (!ok) { [vs, fs].forEach((s) => c.getShaderParameter(s, c.COMPILE_STATUS) || console.warn(c.getShaderInfoLog(s))); return null; }
+          if (!ok || glFailed || c.isContextLost()) { if (!c.isContextLost()) [vs, fs].forEach((s) => c.getShaderParameter(s, c.COMPILE_STATUS) || console.warn(c.getShaderInfoLog(s))); return null; }
           c.useProgram(pr);
           const b = c.createBuffer(); c.bindBuffer(c.ARRAY_BUFFER, b); c.bufferData(c.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), c.STATIC_DRAW);
           const loc = c.getAttribLocation(pr, 'p'); c.enableVertexAttribArray(loc); c.vertexAttribPointer(loc, 2, c.FLOAT, false, 0, 0);
@@ -1102,25 +1161,25 @@ void main() {
         });
       };
       const upload = () => {
+        if (!gl || gl.c.isContextLost()) { fallbackToCpu(); return; }
         const d = new Uint8Array(NL * 4); for (let i = 0; i < NL; i++) { d[i * 4] = shape[i] * 255; d[i * 4 + 1] = ink[i] * 255; d[i * 4 + 2] = micro[i] * 255; d[i * 4 + 3] = scr[i] * 255; }
         gl.c.pixelStorei(gl.c.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.c.texImage2D(gl.c.TEXTURE_2D, 0, gl.c.RGBA, WL, HL, 0, gl.c.RGBA, gl.c.UNSIGNED_BYTE, d);
       };
       const drawGL = (t) => {
+        if (!gl || gl.c.isContextLost()) { fallbackToCpu(); return; }
         const { c, U } = gl, prox = pX == null ? 0 : Math.exp(-((G.x - CS / 2) ** 2 + (G.y - HS / 2) ** 2) / (2 * 300 * 300));
         c.uniform1f(U.uT, t); c.uniform2f(U.uTilt, T.x, T.y); c.uniform3f(U.uPtr, G.x, G.y, prox); c.uniform1f(U.uAct, Math.min(1, Math.max(act, prox * 0.5))); c.clearColor(0, 0, 0, 0); c.clear(c.COLOR_BUFFER_BIT); c.drawArrays(c.TRIANGLES, 0, 3); };
       // the shader compiles from the start, with the wire's, so any wait for it falls before the first frame rather than in the animation
       const glReady = glSetup();
-      const cpu = () => { const c2 = cv.cloneNode(); cv.replaceWith(c2); cv = c2; g = cv.getContext('2d'); img = g.createImageData(WS, HSP); px = img.data; };
-      // T: the label's tilt (sprung), G: the torch (the pointer, in canvas units), act: how awake the hologram is, show: the one showcase pass
-      let vis = false, raf = 0, pX = null, pY = null, act = 0, lastT = 0, show = -1, gyro = null; const T = { x: 0.2, y: -0.2, tx: 0.2, ty: -0.2, vx: 0, vy: 0 }, G = { x: CS * 0.7, y: -160 };
       const cl1 = (q) => Math.max(-1, Math.min(1, q));
       const target = () => {
-        const r = cv.getBoundingClientRect(), k = r.width / CS, sy = Math.sin(scrollY / 260), cy = Math.cos(scrollY / 380);
-        if (pX == null) { L.tx = CS / 2 - 420 * Math.abs(sy) + 120; L.ty = HS / 2 - 160 + 120 * cy; if (gyro) { T.tx = gyro[0]; T.ty = gyro[1]; } else { T.tx = 0.55 * sy; T.ty = -0.2 + 0.4 * cy; } }
-        else { L.tx = (pX - r.left) / k + 60 * sy; L.ty = (pY - r.top) / k; const cl = (q) => Math.max(-1, Math.min(1, q)); T.tx = cl((pX - r.left - r.width / 2) / (innerWidth * 0.5)) + 0.15 * sy; T.ty = cl((pY - r.top - r.height / 2) / (innerHeight * 0.5)); }
+        const r = cv.getBoundingClientRect(), sy = Math.sin(scrollY / 260), cy = Math.cos(scrollY / 380);
+        if (pX == null || !r.width) { L.tx = CS / 2 - 420 * Math.abs(sy) + 120; L.ty = HS / 2 - 160 + 120 * cy; if (gyro) { T.tx = gyro[0]; T.ty = gyro[1]; } else { T.tx = 0.55 * sy; T.ty = -0.2 + 0.4 * cy; } }
+        else { const k = r.width / CS; L.tx = (pX - r.left) / k + 60 * sy; L.ty = (pY - r.top) / k; const cl = (q) => Math.max(-1, Math.min(1, q)); T.tx = cl((pX - r.left - r.width / 2) / (innerWidth * 0.5)) + 0.15 * sy; T.ty = cl((pY - r.top - r.height / 2) / (innerHeight * 0.5)); }
       };
       const tick = (now) => {
         raf = 0;
+        if (document.hidden) { lastT = 0; return; }
         if (gl) {
           const t = now / 1000, dt = Math.min(0.05, lastT ? Math.max(0, t - lastT) : 0.016); lastT = t;
           // one showcase pass the first time the label comes into view: it turns through the light, then settles
@@ -1131,23 +1190,30 @@ void main() {
           T.vx += ((tx - T.x) * k - T.vx * cd) * dt; T.vy += ((ty - T.y) * k - T.vy * cd) * dt; T.x += T.vx * dt; T.y += T.vy * dt;
           G.x += (L.tx - G.x) * Math.min(1, dt * 14); G.y += (L.ty - G.y) * Math.min(1, dt * 14);
           act *= Math.exp(-dt * 0.9);
-          drawGL(t); if (vis) raf = requestAnimationFrame(tick);
-        } else { L.x += (L.tx - L.x) * 0.2; L.y += (L.ty - L.y) * 0.2; shade(); if (Math.abs(L.tx - L.x) + Math.abs(L.ty - L.y) > 0.5) raf = requestAnimationFrame(tick); }
+          drawGL(t); if (vis && gl && !document.hidden) raf = requestAnimationFrame(tick);
+        } else if (g) { L.x += (L.tx - L.x) * 0.2; L.y += (L.ty - L.y) * 0.2; shade(); if (vis && !document.hidden && Math.abs(L.tx - L.x) + Math.abs(L.ty - L.y) > 0.5) raf = requestAnimationFrame(tick); }
       };
-      const go = () => { if (reduce || !vis || !shape) return; target(); if (!raf) raf = requestAnimationFrame(tick); };
-      const first = () => { build(); target(); L.x = L.tx; L.y = L.ty; T.x = T.tx; T.y = T.ty; if (gl) { upload(); drawGL(0); } else { buildField(); shade(); } };
+      const go = () => { if (reduce || !vis || !shape || document.hidden) return; target(); if (!raf) raf = requestAnimationFrame(tick); };
+      const first = () => { build(); target(); L.x = L.tx; L.y = L.ty; T.x = T.tx; T.y = T.ty; if (gl && !gl.c.isContextLost()) { upload(); if (gl) drawGL(0); } else { gl = null; if (!g) cpu(); buildField(); shade(); } };
       // built once, after the fonts, when the label nears the screen or the page first goes idle: built during load it held the page and the wire's first frames for most of a second
-      let started = false;
       const start = () => {
         if (started) return; started = true;
         Promise.all([glReady, document.fonts && document.fonts.ready]).then(([c]) => {
-          gl = c; if (!gl) cpu();
+          gl = (!glFailed && c && !c.c.isContextLost()) ? c : null;
+          if (!gl && !g) cpu();
           first();
-          new IntersectionObserver((es) => es.forEach((en) => { vis = en.isIntersecting; if (vis && show === -1 && gl && !reduce) show = performance.now() / 1000; go(); })).observe(cv);
+          visObserver = new IntersectionObserver((es) => {
+            vis = lastEntry(es).isIntersecting;
+            if (vis && show === -1 && gl && !reduce) show = performance.now() / 1000;
+            go();
+          });
+          visObserver.observe(cv);
         });
       };
       new IntersectionObserver((es, io) => { if (es.some((en) => en.isIntersecting)) { io.disconnect(); start(); } }, { rootMargin: '100% 0px' }).observe(cv);
       addEventListener('load', () => (window.requestIdleCallback ? requestIdleCallback(start, { timeout: 2000 }) : setTimeout(start, 500)), { once: true });
+      document.addEventListener('visibilitychange', () => { if (document.hidden) { lastT = 0; if (raf) { cancelAnimationFrame(raf); raf = 0; } } else go(); });
+      addEventListener('pageshow', go);
       addEventListener('pointermove', (e) => {
         if (e.pointerType === 'touch') return;
         // moving near the label wakes the hologram, more the closer and quicker
@@ -1225,8 +1291,9 @@ void main() {
     else if (netVisible && !document.hidden) netFrame = requestAnimationFrame(netLoop);
   };
   new ResizeObserver(fitNet).observe(netc);
-  new IntersectionObserver((es) => { netVisible = es[0].isIntersecting; syncNet(); }, { rootMargin: '200px' }).observe(netc);
+  new IntersectionObserver((es) => { netVisible = lastEntry(es).isIntersecting; syncNet(); }, { rootMargin: '200px' }).observe(netc);
   document.addEventListener('visibilitychange', syncNet);
+  addEventListener('pageshow', syncNet);
 
   let mode = 'ind', mval = 0, manualUntil = 0, phaseStart = performance.now(), mi = 0, nextMsg = 0;
   const PHASE = { ind: 8000, mesh: 12000 };
@@ -1260,7 +1327,7 @@ void main() {
     const t = reduce ? 0 : now / 1000;
     if (!reduce && now > manualUntil && now - phaseStart > PHASE[mode]) setMode(mode === 'ind' ? 'mesh' : 'ind', false);
     const auto = now > manualUntil;
-    $('#autoBar').style.width = (auto ? Math.min(1, (now - phaseStart) / PHASE[mode]) * 100 : 100) + '%';
+    $('#autoBar').style.width = (auto ? Math.min(1, Math.max(0, now - phaseStart) / PHASE[mode]) * 100 : 100) + '%';
     $('#autoLbl').textContent = auto ? 'Auto' : 'Manual';
     mval += ((mode === 'mesh' ? 1 : 0) - mval) * Math.min(1, reduce ? 1 : 0.06);
     if (!reduce && now > nextMsg) { launch(now); nextMsg = now + (mode === 'mesh' ? 1500 : 1900); }
@@ -1357,9 +1424,38 @@ void main() {
   const isoCv = $('#isoc'), isoBox = isoCv.parentNode, ig = isoCv.getContext('2d');
   onLook.push(() => requestAnimationFrame((now) => { isoTok(); isoDraw(now); }));
   const ISOC = { w: 0, h: 0, k: 1, conf: 0, t0: null, oy: null, hover: -1, hoverKey: null, rects: [], keys: [], vis: false };
-  let isoW = 0; const isoFit = (force) => { const w = isoBox.clientWidth; if (!w || (force !== true && Math.abs(w - isoW) < 0.5)) return; isoW = w; const h = Math.round(Math.min(480, w * (w < 560 ? 1.08 : 0.76))), d = Math.min(devicePixelRatio || 1, 2); isoCv.style.height = h + 'px'; isoCv.width = Math.round(w * d); isoCv.height = Math.round(h * d); ISOC.w = w; ISOC.h = h; ig.setTransform(d, 0, 0, d, 0, 0); ISOC.oy = null; };
-  new ResizeObserver(() => isoFit()).observe(isoBox); isoFit(true); window.cwRelayout = () => isoFit();
-  new IntersectionObserver((es) => es.forEach((e) => { ISOC.vis = e.isIntersecting; if (e.isIntersecting && ISOC.t0 == null) ISOC.t0 = performance.now() / 1000; }), { threshold: 0.05 }).observe(isoCv);
+  let isoW = 0, isoRaf = 0;
+  const isoFit = (force) => {
+    const w = isoBox.clientWidth;
+    if (!w || (force !== true && Math.abs(w - isoW) < 0.5)) return;
+    isoW = w;
+    const h = Math.round(Math.min(480, w * (w < 560 ? 1.08 : 0.76))), d = Math.min(devicePixelRatio || 1, 2);
+    isoCv.style.height = h + 'px'; isoCv.width = Math.round(w * d); isoCv.height = Math.round(h * d);
+    ISOC.w = w; ISOC.h = h; ig.setTransform(d, 0, 0, d, 0, 0); ISOC.oy = null;
+    if (ISOC.vis || reduce || !isoRaf) isoDraw(performance.now());
+  };
+  const isoLoop = (now) => {
+    isoRaf = 0;
+    if (!ISOC.w || !ISOC.h) return;
+    if (ISOC.vis || ISOC.oy == null) isoDraw(now);
+    if (!reduce && ISOC.vis && !document.hidden) isoRaf = requestAnimationFrame(isoLoop);
+  };
+  const syncIso = () => {
+    if (isoRaf) { cancelAnimationFrame(isoRaf); isoRaf = 0; }
+    ISOC.last = 0;
+    if (reduce) { if (ISOC.w && ISOC.h) isoDraw(performance.now()); }
+    else if (ISOC.vis && !document.hidden) isoRaf = requestAnimationFrame(isoLoop);
+    else if (ISOC.oy == null && ISOC.w && ISOC.h) isoRaf = requestAnimationFrame(isoLoop);
+  };
+  new ResizeObserver(() => isoFit()).observe(isoBox); window.cwRelayout = () => isoFit();
+  new IntersectionObserver((es) => {
+    const e = lastEntry(es);
+    ISOC.vis = e.isIntersecting;
+    if (ISOC.vis && ISOC.t0 == null) ISOC.t0 = performance.now() / 1000;
+    syncIso();
+  }, { threshold: 0 }).observe(isoCv);
+  document.addEventListener('visibilitychange', syncIso);
+  addEventListener('pageshow', syncIso);
   isoCv.addEventListener('pointermove', (e) => { const r = isoCv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top; ISOC.hover = ISOC.rects.findIndex((q) => x >= q[0] - 4 && x <= q[2] + 4 && y >= q[1] - 4 && y <= q[3] + 4); isoCv.style.cursor = ISOC.hover >= 0 ? 'pointer' : 'default'; });
   isoCv.addEventListener('pointerleave', () => { ISOC.hover = -1; });
   // the list beside it points at the same parts
@@ -1369,9 +1465,11 @@ void main() {
   const STEPS_C = ['auth writes a file', 'its kernel encrypts the page with its own key', 'the hypervisor passes on ciphertext', 'the host kernel sees only ciphertext', 'the disk stores ciphertext'];
 
   const isoDraw = (now) => {
-    const g = ig, { w, h } = ISOC, t = reduce ? 0 : now / 1000, dt = Math.min(0.1, (now - (ISOC.last || now)) / 1000); ISOC.last = now;
+    const g = ig, { w, h } = ISOC;
+    if (!w || !h) return;
+    const t = reduce ? 0 : now / 1000, dt = Math.max(0, Math.min(0.1, (now - (ISOC.last || now)) / 1000)); ISOC.last = now;
     const Cc = Math.cos(Math.PI / 6), Sn = Math.sin(Math.PI / 6);
-    const bt = reduce || ISOC.t0 == null ? 99 : t - ISOC.t0, built = bt > 4.4;
+    const bt = reduce || ISOC.t0 == null ? 99 : Math.max(0, t - ISOC.t0), built = bt > 4.4;
     const target = reduce ? 1 : !built ? 1 : 0.5 + 0.5 * Math.cos((bt - 4.4) * 0.5);
     ISOC.k += (target - ISOC.k) * (reduce ? 1 : Math.min(1, 3 * dt)); ISOC.conf += ((confOn ? 1 : 0) - ISOC.conf) * (reduce ? 1 : Math.min(1, 4 * dt));
     const k = easeT(ISOC.k), cf = easeT(ISOC.conf), gap = 0.5 + 2.2 * k;
@@ -1514,8 +1612,8 @@ void main() {
     // the list beside the figure lights the same part
     $$('.layers > div').forEach((row) => row.classList.toggle('lit', row.dataset.k === hiKey));
   };
-  const isoLoop = (now) => { if (ISOC.vis || ISOC.oy == null) isoDraw(now); if (!reduce) requestAnimationFrame(isoLoop); };
-  requestAnimationFrame(isoLoop);
+  isoFit(true);
+  syncIso();
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => isoDraw(performance.now()));
   const setConf = (on) => {
     confOn = on;
@@ -1535,9 +1633,36 @@ void main() {
     const cv = $('#szc'), box = cv.parentNode, g = cv.getContext('2d');
     const Z = { w: 0, h: 0, vis: false, t0: null, mx: -1, my: -1, hits: [], hoverRow: -1, hT: null, hk: 0 };
     const ph = SESS.map(() => Math.random() * 10), use = SESS.map(() => 0.4), HOGS = [1, 4, 0, 2, 5, 3];
-    let zW = 0; const fit = (force) => { const w = box.clientWidth; if (!w || (force !== true && Math.abs(w - zW) < 0.5)) return; zW = w; const h = Math.round(w * 0.64 + 16), d = Math.min(devicePixelRatio || 1, 2); cv.style.height = h + 'px'; cv.width = Math.round(w * d); cv.height = Math.round(h * d); Z.w = w; Z.h = h; g.setTransform(d, 0, 0, d, 0, 0); };
-    new ResizeObserver(() => fit()).observe(box); fit(true);
-    new IntersectionObserver((es) => es.forEach((e) => { Z.vis = e.isIntersecting; if (e.isIntersecting && Z.t0 == null) Z.t0 = performance.now() / 1000; }), { threshold: 0.05 }).observe(cv);
+    let zW = 0, drawn = false, szRaf = 0;
+    const fit = (force) => {
+      const w = box.clientWidth;
+      if (!w || (force !== true && Math.abs(w - zW) < 0.5)) return;
+      zW = w;
+      const h = Math.round(w * 0.64 + 16), d = Math.min(devicePixelRatio || 1, 2);
+      cv.style.height = h + 'px'; cv.width = Math.round(w * d); cv.height = Math.round(h * d);
+      Z.w = w; Z.h = h; g.setTransform(d, 0, 0, d, 0, 0);
+      if (Z.vis || reduce || !drawn) { draw(performance.now()); drawn = true; }
+    };
+    const loop = (now) => {
+      szRaf = 0;
+      if (!Z.w || !Z.h) return;
+      if (Z.vis || !drawn) { draw(now); drawn = true; }
+      if (!reduce && Z.vis && !document.hidden) szRaf = requestAnimationFrame(loop);
+    };
+    const syncSz = () => {
+      if (szRaf) { cancelAnimationFrame(szRaf); szRaf = 0; }
+      if (reduce) { if (Z.w && Z.h) { draw(performance.now()); drawn = true; } }
+      else if ((Z.vis && !document.hidden) || (!drawn && Z.w && Z.h)) szRaf = requestAnimationFrame(loop);
+    };
+    new ResizeObserver(() => fit()).observe(box);
+    new IntersectionObserver((es) => {
+      const e = lastEntry(es);
+      Z.vis = e.isIntersecting;
+      if (Z.vis && Z.t0 == null) Z.t0 = performance.now() / 1000;
+      syncSz();
+    }, { threshold: 0 }).observe(cv);
+    document.addEventListener('visibilitychange', syncSz);
+    addEventListener('pageshow', syncSz);
     cv.addEventListener('pointermove', (e) => { const r = cv.getBoundingClientRect(); Z.mx = e.clientX - r.left; Z.my = e.clientY - r.top; });
     cv.addEventListener('pointerleave', () => { Z.mx = Z.my = -1; });
     const rows = $$('[data-sz-row]'); rows.forEach((row, i) => { row.addEventListener('mouseenter', () => (Z.hoverRow = i)); row.addEventListener('mouseleave', () => (Z.hoverRow = -1)); });
@@ -1561,7 +1686,9 @@ void main() {
     };
     const inPoly = (pts, px, py) => { let c = false; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const [xi, yi] = pts[i], [xj, yj] = pts[j]; if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) c = !c; } return c; };
     const draw = (now) => {
-      const { w, h } = Z, t = reduce ? 0 : now / 1000, bt = reduce || Z.t0 == null ? (reduce ? 99 : 0) : t - Z.t0;
+      const { w, h } = Z;
+      if (!w || !h) return;
+      const t = reduce ? 0 : now / 1000, bt = reduce || Z.t0 == null ? (reduce ? 99 : 0) : Math.max(0, t - Z.t0);
       if (Z.hT == null && bt > 3) Z.hT = t;
       let lt = Z.hT == null || reduce ? 2.5 : t - Z.hT; if (lt > 9) { Z.hT = t; Z.hk = (Z.hk + 1) % 6; lt = 0; }
       const hog = HOGS[Z.hk];
@@ -1607,9 +1734,9 @@ void main() {
       });
       rows.forEach((row, i) => row.classList.toggle('lit', i === hi));
     };
-    let drawn = false; const loop = (now) => { if (Z.vis || !drawn) { draw(now); drawn = true; } if (!reduce) requestAnimationFrame(loop); };
+    fit(true);
     onLook.push(() => requestAnimationFrame((now) => { isoTok(); draw(now); }));
-    requestAnimationFrame(loop);
+    syncSz();
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => draw(performance.now()));
   }
 
@@ -1629,20 +1756,7 @@ void main() {
     open:      { cam: [0.0, 0.0, 10.2],  tgt: [0.0, 1.2, 0],    roll: 0.08,   spread: 1.0, twist: 1.0,  fade: 0.22, fov: 44, ws: 1.0 },
     end:       { cam: [0.0, 0.0, 7.2],   tgt: [0.0, 1.15, 0],   roll: -0.10,  spread: 1.0, twist: 1.0,  fade: 0.06, fov: 40, ws: 1.0 },
   };
-  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
-  const prog = gl.createProgram(), vs = sh(gl.VERTEX_SHADER, 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }'), fs = sh(gl.FRAGMENT_SHADER, WIRE_SHADER);
-  gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
-  if (!(await linked(gl, prog))) {
-    [vs, fs].forEach((s) => gl.getShaderParameter(s, gl.COMPILE_STATUS) || console.warn(gl.getShaderInfoLog(s)));
-    canvas.remove();
-    return;
-  }
-  gl.useProgram(prog);
-  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-  const U = {}; ['uRes', 'uTime', 'uTan', 'uRoll', 'uSpread', 'uTwist', 'uFade', 'uPulse', 'uWS', 'uCam', 'uTgt', 'uBg', 'uSteel', 'uSig', 'uRim', 'uSoft', 'uRainC', 'uRainH', 'uRain', 'uRainT', 'uPx', 'uRainG', 'uRainR', 'uRainN', 'uHov'].forEach((n) => (U[n] = gl.getUniformLocation(prog, n)));
-
-  {
+  const glyphAtlas = (() => {
     const N = 8, S2 = 64, cv = document.createElement('canvas'); cv.width = cv.height = N * S2;
     const g = cv.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height);
     g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
@@ -1657,40 +1771,39 @@ void main() {
       for (let y = y0; y < y0 + S2; y++) for (let x = x0; x < x0 + S2; x++) { const o = (y * W2 + x) * 4; d[o + 1] = Math.round(l * 255); d[o + 2] = Math.round(r * 255); }
     }
     g.putImageData(img, 0, 0);
-    const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cv); gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.uniform1i(gl.getUniformLocation(prog, 'uGlyphs'), 0);
-  }
+    return cv;
+  })();
+
+  let U = {}, trU = null, wireLost = false, wireReady = false, wireRaf = 0, wireGen = 0;
+  const maxWireScale = () => (innerWidth <= 900 ? 1 : Math.min(devicePixelRatio || 1, 2));
+  let scale = maxWireScale();
   const rgb = (h) => { const n = parseInt(h.slice(1, 7), 16); return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255]; };
   const setColours = (c) => {
+    if (!wireReady || wireLost || gl.isContextLost()) return;
     const pa = rgb(c.paper), st = rgb(c.steel), sa = a01(c.steel), ra = a01(c.rim);
     gl.uniform3f(U.uBg, ...pa); gl.uniform3f(U.uSteel, ...st.map((v, i) => pa[i] + (v - pa[i]) * sa)); gl.uniform3f(U.uSig, ...rgb(c.signal)); gl.uniform3f(U.uRim, ...rgb(c.rim).map((v) => v * ra));
     const rc = rgb(c.rain), hc = resolved() === 'dark' ? rc.map((v) => v + (1 - v) * 0.6) : rc.map((v, i) => v + (rgb(c.ink)[i] - v) * 0.45);
     gl.uniform3f(U.uRainH, ...hc); gl.uniform3f(U.uRainC, ...rc); gl.uniform1f(U.uRain, LOOK.fx.rain ? a01(c.rain) : 0);
     if (reduce) requestAnimationFrame(frame);
   };
-  onLook.push(setColours); setColours(palette());
-
-  const maxWireScale = () => (innerWidth <= 900 ? 1 : Math.min(devicePixelRatio || 1, 2));
-  let scale = maxWireScale();
   const resize = () => {
     scale = Math.min(scale, maxWireScale());
-    canvas.width = Math.max(2, Math.floor(innerWidth * scale));
-    canvas.height = Math.max(2, Math.floor(innerHeight * scale));
-    gl.viewport(0, 0, canvas.width, canvas.height);
-    if (reduce && !wireLost) requestAnimationFrame(frame);
+    const w = Math.max(2, Math.floor(innerWidth * scale));
+    const h = Math.max(2, Math.floor(innerHeight * scale));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    if (wireReady && !wireLost && !gl.isContextLost()) {
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      if (reduce) requestAnimationFrame(frame);
+    }
   };
-  let wireLost = false, wireRaf = 0;
-  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); wireLost = true; if (wireRaf) { cancelAnimationFrame(wireRaf); wireRaf = 0; } });
-  canvas.addEventListener('webglcontextrestored', () => { wireLost = false; syncWire(); });
-  addEventListener('resize', resize); resize();
 
   const secs = $$('[data-st]'), keys = secs.map((s) => s.dataset.stKey || s.id);
   const lerp = (a, b, k) => a + (b - a) * k, ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
   const P = JSON.parse(JSON.stringify(ST.top));
-  const TR = [], trU = gl.getUniformLocation(prog, 'uTrail'), trV = new Float32Array(96); let trLast = null;
+  const TR = [], trV = new Float32Array(96); let trLast = null;
   const HV = { px: null, py: null, x: 0, s: 0, v: 0, t: 0 }, CAMS = { ok: false };
   const nz = (v) => { const l = Math.hypot(...v) || 1; return v.map((q) => q / l); };
   const ropeAt = (px, py) => {
@@ -1720,8 +1833,8 @@ void main() {
   let time = 0, rainT = 0, last = performance.now(), acc = 0, frames = 0, placed = false;
   function frame(now) {
     wireRaf = 0;
-    if (wireLost || document.hidden) return;
-    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!wireReady || wireLost || gl.isContextLost() || document.hidden) return;
+    const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now;
     if (!reduce) { time += dt; rainT += dt * LOOK.fx.rainSpeed; }
     acc += dt; frames++;
     if (!reduce && acc > 1.5) {
@@ -1759,14 +1872,60 @@ void main() {
     if (Math.abs(HV.s) < 0.002 && Math.abs(HV.v) < 0.02) { HV.s = 0; HV.v = 0; }
     gl.uniform3f(U.uHov, HV.x, HV.s, 1.15);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    if (!reduce && !document.hidden && !wireLost) wireRaf = requestAnimationFrame(frame);
+    if (!reduce && !document.hidden && !wireLost && wireReady) wireRaf = requestAnimationFrame(frame);
   }
   const syncWire = () => {
     if (wireRaf) { cancelAnimationFrame(wireRaf); wireRaf = 0; }
-    if (wireLost || document.hidden) return;
+    if (!wireReady || wireLost || gl.isContextLost() || document.hidden) return;
     last = performance.now();
     wireRaf = requestAnimationFrame(frame);
   };
+  const initWireGl = async () => {
+    const gen = ++wireGen;
+    wireReady = false;
+    if (wireLost || gl.isContextLost()) return false;
+    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+    const prog = gl.createProgram(), vs = sh(gl.VERTEX_SHADER, 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }'), fs = sh(gl.FRAGMENT_SHADER, WIRE_SHADER);
+    gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+    const ok = await linked(gl, prog);
+    if (gen !== wireGen || wireLost || gl.isContextLost()) return false;
+    if (!ok) {
+      [vs, fs].forEach((s) => gl.getShaderParameter(s, gl.COMPILE_STATUS) || console.warn(gl.getShaderInfoLog(s)));
+      canvas.remove();
+      return false;
+    }
+    gl.useProgram(prog);
+    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    U = {}; ['uRes', 'uTime', 'uTan', 'uRoll', 'uSpread', 'uTwist', 'uFade', 'uPulse', 'uWS', 'uCam', 'uTgt', 'uBg', 'uSteel', 'uSig', 'uRim', 'uSoft', 'uRainC', 'uRainH', 'uRain', 'uRainT', 'uPx', 'uRainG', 'uRainR', 'uRainN', 'uHov'].forEach((n) => (U[n] = gl.getUniformLocation(prog, n)));
+    trU = gl.getUniformLocation(prog, 'uTrail');
+    const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, glyphAtlas); gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uGlyphs'), 0);
+    wireReady = true;
+    canvas.hidden = false;
+    setColours(palette());
+    resize();
+    syncWire();
+    return true;
+  };
+
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    wireLost = true;
+    wireReady = false;
+    canvas.hidden = true;
+    if (wireRaf) { cancelAnimationFrame(wireRaf); wireRaf = 0; }
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    wireLost = false;
+    initWireGl();
+  });
+  onLook.push(setColours);
+  addEventListener('resize', resize);
   document.addEventListener('visibilitychange', syncWire);
-  syncWire();
+  addEventListener('pageshow', syncWire);
+  await initWireGl();
 })();
