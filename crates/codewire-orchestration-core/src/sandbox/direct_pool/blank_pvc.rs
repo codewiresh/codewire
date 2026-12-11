@@ -27,7 +27,9 @@ use super::blank_pvc_store::{
 use super::{MANAGED_BY_CODEWIRE, MANAGED_BY_LABEL};
 use crate::runtime::kubernetes::warm_pools::node_unfit;
 use crate::sandbox::LABEL_TYPE;
-use crate::sandbox::template::RUNTIME_CLASS_STANDARD;
+use crate::sandbox::template::{
+    KVM_DEVICE_RESOURCE, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD,
+};
 use crate::worker_config::SandboxWorkerCfg;
 
 /// Opt-in comma-separated `<size_gib>:<count>` target list (empty/unset disables pooling).
@@ -242,10 +244,15 @@ pub async fn reconcile_blank_pvc_pool(
                 .map_err(anyhow::Error::from)
         },
     )?;
-    let tolerations: Vec<Toleration> = standard_rc
-        .and_then(|rc| rc.scheduling)
-        .and_then(|s| s.tolerations)
+    let scheduling = standard_rc.and_then(|rc| rc.scheduling);
+    let tolerations: Vec<Toleration> = scheduling
+        .as_ref()
+        .and_then(|s| s.tolerations.clone())
         .unwrap_or_default();
+    let node_selector: BTreeMap<String, String> =
+        scheduling.and_then(|s| s.node_selector).unwrap_or_default();
+    let require_kvm =
+        cfg.runtime_profile == RUNTIME_PROFILE_STANDARD || cfg.standard_runtime.is_some();
     let live_by_uid: BTreeMap<String, &PersistentVolumeClaim> = live_list
         .items
         .iter()
@@ -255,7 +262,9 @@ pub async fn reconcile_blank_pvc_pool(
 
     let fit_nodes: Vec<String> = nodes_by_name
         .iter()
-        .filter(|(_, node)| !node_unfit(Some(node), &tolerations))
+        .filter(|(_, node)| {
+            node_eligible_for_blank_pvc(node, &tolerations, &node_selector, require_kvm)
+        })
         .map(|(name, _)| name.clone())
         .collect();
     let fit_node_set: BTreeSet<&str> = fit_nodes.iter().map(String::as_str).collect();
@@ -469,6 +478,39 @@ pub async fn reconcile_blank_pvc_pool(
     Ok(wrote)
 }
 
+fn node_eligible_for_blank_pvc(
+    node: &Node,
+    tolerations: &[Toleration],
+    node_selector: &BTreeMap<String, String>,
+    require_kvm: bool,
+) -> bool {
+    if node_unfit(Some(node), tolerations) {
+        return false;
+    }
+    if !node_selector.is_empty() {
+        let labels = node.metadata.labels.as_ref();
+        if !node_selector
+            .iter()
+            .all(|(k, v)| labels.and_then(|m| m.get(k)) == Some(v))
+        {
+            return false;
+        }
+    }
+    if require_kvm {
+        let kvm = node
+            .status
+            .as_ref()
+            .and_then(|s| s.allocatable.as_ref())
+            .and_then(|a| a.get(KVM_DEVICE_RESOURCE))
+            .and_then(|q| q.0.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if kvm == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn pvc_is_bound(pvc: &PersistentVolumeClaim) -> bool {
     pvc.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Bound")
 }
@@ -644,5 +686,66 @@ mod tests {
             .await;
         assert!(ok_drained);
         assert!(ok_torn_down);
+    }
+
+    #[test]
+    fn node_eligible_for_blank_pvc_excludes_non_kvm_workers_and_selector_mismatches() {
+        use k8s_openapi::api::core::v1::{NodeCondition, NodeStatus};
+        use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
+        let make_node = |name: &str, kvm: Option<&str>, labels: &[(&str, &str)]| -> Node {
+            let mut allocatable = BTreeMap::new();
+            if let Some(v) = kvm {
+                allocatable.insert(KVM_DEVICE_RESOURCE.to_owned(), Quantity(v.to_owned()));
+            }
+            Node {
+                metadata: kube::api::ObjectMeta {
+                    name: Some(name.to_owned()),
+                    labels: Some(
+                        labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+                status: Some(NodeStatus {
+                    allocatable: Some(allocatable),
+                    conditions: Some(vec![NodeCondition {
+                        type_: "Ready".to_owned(),
+                        status: "True".to_owned(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        let worker = make_node("worker-0", None, &[]);
+        let kvm_zero = make_node("runtime-zero", Some("0"), &[]);
+        let runtime = make_node(
+            "runtime-1",
+            Some("240"),
+            &[("katacontainers.io/kata-runtime", "true")],
+        );
+        let empty_sel = BTreeMap::new();
+
+        assert!(!node_eligible_for_blank_pvc(&worker, &[], &empty_sel, true));
+        assert!(!node_eligible_for_blank_pvc(
+            &kvm_zero,
+            &[],
+            &empty_sel,
+            true
+        ));
+        assert!(node_eligible_for_blank_pvc(&runtime, &[], &empty_sel, true));
+
+        let mut kata_sel = BTreeMap::new();
+        kata_sel.insert(
+            "katacontainers.io/kata-runtime".to_owned(),
+            "true".to_owned(),
+        );
+        assert!(node_eligible_for_blank_pvc(&runtime, &[], &kata_sel, true));
+        assert!(!node_eligible_for_blank_pvc(&worker, &[], &kata_sel, false));
     }
 }
