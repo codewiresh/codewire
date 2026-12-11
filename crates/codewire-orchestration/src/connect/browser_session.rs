@@ -342,18 +342,9 @@ async fn create_browser_session_core(
     }
 
     let (pending_audit, audit_done) = super::audit::pending_created_audit(Some(credential)).unzip();
-    let body = CreateEnvironmentBody {
-        isolation_tier: "standard".to_owned(),
-        ttl_seconds: Some(timeout_seconds),
-        idle_stop_seconds: Some(0),
-        omit_application_previews: true,
-        request_id: idempotency_key,
-        labels,
-        confirmed_with: confirmed_with(credential),
-        visibility: EnvironmentVisibility::default(),
-        inline_created_audit: pending_audit,
-        ..Default::default()
-    };
+    let mut body = build_browser_session_environment_body(timeout_seconds, idempotency_key, labels);
+    body.confirmed_with = confirmed_with(credential);
+    body.inline_created_audit = pending_audit;
 
     let environment = Box::pin(create_environment_core(state, user, &request.org_id, body)).await?;
     super::audit::record_created_if_needed(
@@ -780,6 +771,27 @@ async fn list_browser_session_rows(
     Ok(query.fetch_all(pool).await?)
 }
 
+fn build_browser_session_environment_body(
+    timeout_seconds: i32,
+    idempotency_key: Option<String>,
+    labels: Labels,
+) -> CreateEnvironmentBody {
+    CreateEnvironmentBody {
+        isolation_tier: "standard".to_owned(),
+        project_spec: codewire_project::ProjectSpec {
+            image: crate::sandbox::canonical_workspace_runtime_image().to_owned(),
+            ..Default::default()
+        },
+        ttl_seconds: Some(timeout_seconds),
+        idle_stop_seconds: Some(0),
+        omit_application_previews: true,
+        request_id: idempotency_key,
+        labels,
+        visibility: EnvironmentVisibility::default(),
+        ..Default::default()
+    }
+}
+
 fn render(error: &AppError, request_id: Option<&str>) -> connectrpc::ConnectError {
     wire_error(&rendered_workspace_error(error, request_id))
 }
@@ -794,6 +806,22 @@ fn request_id(ctx: &RequestContext) -> Option<&str> {
 mod tests {
     use super::*;
     use codewire_server_core::auth::ApiKeyPermissions;
+
+    #[test]
+    fn browser_session_environment_body_selects_canonical_workspace_image() {
+        let mut labels = BTreeMap::new();
+        labels.insert("run".to_owned(), "bench-1".to_owned());
+        let body = build_browser_session_environment_body(300, Some("idem-1".to_owned()), labels);
+        assert_eq!(body.isolation_tier, "standard");
+        assert!(crate::sandbox::is_canonical_workspace_runtime_image(
+            &body.project_spec.image
+        ));
+        assert!(body.project_spec.validate().is_ok());
+        assert_eq!(body.ttl_seconds, Some(300));
+        assert_eq!(body.idle_stop_seconds, Some(0));
+        assert!(body.omit_application_previews);
+        assert_eq!(body.request_id.as_deref(), Some("idem-1"));
+    }
 
     #[test]
     fn timeout_validation_defaults_and_bounds() {
