@@ -16,7 +16,7 @@ use std::time::Duration;
 use codewire_egress_policy::CompiledPolicy;
 use codewire_egress_policy::intercept::InterceptSet;
 use codewire_vmm_guest_probe::hosted_control::{HostedMessage, HostedWorkspaceInit};
-use codewire_vmm_guest_probe::{GuestBootStage, NetworkKey, Seed};
+use codewire_vmm_guest_probe::{GuestBootStage, NetworkKey, Seed, Sha256Value};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -312,34 +312,29 @@ impl CloudHypervisorRunner {
             prepare_init_data_disk(&request.init_data_path, &init_data_disk_path)
                 .map_err(|_| RunnerError::InvalidRequest)?;
 
-        let cw_runtime_disk =
-            self.open_cw_runtime_disk(Some(&request.cw_runtime_catalog_generation))?;
+        let cw_runtime_disk = self
+            .open_cw_runtime_disk(Some(&request.cw_runtime_catalog_generation))?
+            .ok_or(RunnerError::InvalidRequest)?;
         let image_disk = request
             .image_disk
             .as_ref()
             .map(|disk| disk.admit(&self.state_root))
             .transpose()?;
 
-        // CWSEED1 carries only untrusted host-guest vsock framing keys; the
+        // CWSEED1 carries only untrusted host-guest vsock framing keys plus the
+        // hosted seed's schema-required cw-runtime catalog digest; the
         // confidential guest verifies CWRUNTM1, CWIMAGE1, binding URL, and CA
         // roots strictly from measured init_data (never CWSEED1).
         let token = Zeroizing::new(boot_seed::generate_auth_token());
-        let mut seed = Seed::new_with_all_bindings(
+        let seed = build_confidential_seed(
             request.vm_id,
             request.generation,
             request.daemon_vsock_port,
-            token.as_str().to_owned(),
-            None,
-            None,
-            None,
-        )?
-        .with_hosted();
-        if request.docker_data_disk {
-            seed = seed.with_docker_data_disk();
-        }
-        if image_disk.is_some() {
-            seed = seed.with_image_disk();
-        }
+            token.as_str(),
+            &cw_runtime_disk.generation,
+            request.docker_data_disk,
+            image_disk.is_some(),
+        )?;
         publish_seed(&paths.seed_disk, &seed.encode())?;
 
         let vm_config = ConfidentialSnpVmConfig {
@@ -351,7 +346,7 @@ impl CloudHypervisorRunner {
             workspace_block_device: request.workspace_block_device,
             init_data_disk: prepared_init_data.disk_path,
             seed_disk: Some(paths.seed_disk.clone()),
-            cw_runtime_disk: cw_runtime_disk.as_ref().map(|disk| disk.path.clone()),
+            cw_runtime_disk: Some(cw_runtime_disk.path),
             image_disk: image_disk.as_ref().map(|disk| disk.path.clone()),
             hosted_workspace_init: request.hosted_workspace_init,
             api_socket: paths.api_socket.clone(),
@@ -641,9 +636,68 @@ impl ConfidentialRunningVm {
     }
 }
 
+fn build_confidential_seed(
+    vm_id: Uuid,
+    generation: u64,
+    daemon_vsock_port: u32,
+    token: &str,
+    cw_runtime_catalog_generation: &str,
+    docker_data_disk: bool,
+    image_disk: bool,
+) -> Result<Seed, RunnerError> {
+    let cw_runtime_sha = Sha256Value::parse_hex(cw_runtime_catalog_generation)
+        .map_err(|_| RunnerError::InvalidRequest)?;
+    let mut seed = Seed::new_with_all_bindings(
+        vm_id,
+        generation,
+        daemon_vsock_port,
+        token.to_owned(),
+        None,
+        None,
+        None,
+    )?
+    .with_cw_runtime_catalog_sha256(cw_runtime_sha)
+    .with_hosted();
+    if docker_data_disk {
+        seed = seed.with_docker_data_disk();
+    }
+    if image_disk {
+        seed = seed.with_image_disk();
+    }
+    Seed::decode(&seed.encode()).map_err(|_| RunnerError::InvalidRequest)?;
+    Ok(seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confidential_seed_round_trips_through_guest_decoder() {
+        let vm_id = Uuid::from_u128(76);
+        let token = "0".repeat(64);
+        let catalog = "a".repeat(64);
+
+        let probe_seed =
+            build_confidential_seed(vm_id, 1, 5000, &token, &catalog, false, false).unwrap();
+        let probe_decoded = Seed::decode(&probe_seed.encode()).unwrap();
+        assert!(probe_decoded.hosted());
+        assert!(!probe_decoded.docker_data_disk());
+        assert!(!probe_decoded.image_disk());
+        assert_eq!(
+            probe_decoded.cw_runtime_catalog_sha256(),
+            Some(Sha256Value::parse_hex(&catalog).unwrap())
+        );
+
+        let workspace_seed =
+            build_confidential_seed(vm_id, 2, 5000, &token, &catalog, true, true).unwrap();
+        let workspace_decoded = Seed::decode(&workspace_seed.encode()).unwrap();
+        assert!(workspace_decoded.hosted());
+        assert!(workspace_decoded.docker_data_disk());
+        assert!(workspace_decoded.image_disk());
+
+        assert!(build_confidential_seed(vm_id, 1, 5000, &token, "not-hex", false, false).is_err());
+    }
 
     #[test]
     fn bounded_diagnostic_ring_retains_tail_and_clears_when_stopped() {
