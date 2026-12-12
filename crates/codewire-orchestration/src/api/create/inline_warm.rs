@@ -817,6 +817,11 @@ mod tests {
             network_policy: Some(crate::api::network_policies::EnvironmentPolicyView::unselected()),
             tailscale: None,
             labels: Default::default(),
+            parent_environment_id: None,
+            root_environment_id: None,
+            spawn_depth: 0,
+            spawn_max_depth: 0,
+            spawn_max_children: 0,
         }
     }
 

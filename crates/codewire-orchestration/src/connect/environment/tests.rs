@@ -761,6 +761,11 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         network_policy: None,
         tailscale: None,
         labels: Default::default(),
+        parent_environment_id: None,
+        root_environment_id: None,
+        spawn_depth: 0,
+        spawn_max_depth: 0,
+        spawn_max_children: 0,
     }
 }
 

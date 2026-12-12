@@ -65,6 +65,7 @@ pub mod secrets;
 pub mod snapshots;
 pub(crate) mod socket_fence;
 pub(crate) mod socket_keepalive;
+pub mod spawn;
 pub mod ssh_proxy;
 pub mod tailscale_connections;
 pub mod terminal;

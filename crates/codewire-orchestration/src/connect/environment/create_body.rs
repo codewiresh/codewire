@@ -73,6 +73,11 @@ pub(super) fn create_body(
         visibility: crate::api::environments::EnvironmentVisibility::from_create_proto(
             request.visibility,
         )?,
+        spawn: crate::api::spawn::resolve_human_spawn_config(
+            request.allow_spawn,
+            request.spawn_max_depth,
+            request.spawn_max_children,
+        )?,
         inline_created_audit: None,
     })
 }

@@ -8,10 +8,11 @@ use codewire_daemon_bridge::client::{DaemonClient, DaemonClientError};
 use codewire_daemon_bridge::file::{FileBackend, written_files_message};
 use codewire_daemon_bridge::session::FieldViolation;
 use codewire_server_core::auth::AuthUser;
-use codewire_server_core::connect::{auth_user, wire_error};
+use codewire_server_core::connect::{auth_caller, wire_error};
 use codewire_server_core::connect_error::{
     ConnectError as RenderedConnectError, ConnectErrorDetail, ERROR_INFO_DOMAIN, ErrorInfo,
 };
+use codewire_server_core::sandbox_api_token::SandboxPrincipal;
 use codewire_server_core::{AppError, ValidationIssue};
 use connectrpc::RequestContext;
 
@@ -33,10 +34,13 @@ pub fn admission(routes: axum::Router) -> axum::Router {
 /// The admitted user's stable id, which for an API key is its owner's; never
 /// a credential.
 fn authenticated_user(request: &axum::extract::Request) -> Option<String> {
+    if let Some(user) = request.extensions().get::<AuthUser>() {
+        return Some(user.user_id.clone());
+    }
     request
         .extensions()
-        .get::<AuthUser>()
-        .map(|user| user.user_id.clone())
+        .get::<SandboxPrincipal>()
+        .map(|sandbox| format!("sandbox:{}", sandbox.environment_id))
 }
 
 #[derive(Clone)]
@@ -54,7 +58,7 @@ impl FileBackend for PlatformFileBackend {
     }
 
     fn authorize(&self, ctx: &RequestContext) -> Result<(), connectrpc::ConnectError> {
-        auth_user(ctx).map(|_| ())
+        auth_caller(ctx).map(|_| ())
     }
 
     async fn admit_stream(
@@ -63,6 +67,20 @@ impl FileBackend for PlatformFileBackend {
         org_id: &str,
         environment_id: &str,
     ) -> Result<Option<codewire_daemon_bridge::drain::EndSignal>, connectrpc::ConnectError> {
+        if matches!(
+            auth_caller(ctx)?,
+            codewire_server_core::connect::AuthenticatedCaller::Sandbox(_)
+        ) {
+            super::sandbox_self::resolve_descendant_caller(
+                &self.state.pool,
+                ctx,
+                org_id,
+                environment_id,
+            )
+            .await
+            .map_err(|error| render(&error, request_id(ctx)))?;
+            return Ok(None);
+        }
         crate::connect::fenced_stream(&self.state, ctx, "file", org_id, environment_id)
             .await
             .map(Some)
@@ -127,8 +145,15 @@ impl FileBackend for PlatformFileBackend {
         org_id: &str,
         environment_id: &str,
     ) -> Result<DaemonClient, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
-        environment_daemon_bridge_client_core(&self.state, &user, org_id, environment_id)
+        let (user, org_id, environment_id) = super::sandbox_self::resolve_descendant_caller(
+            &self.state.pool,
+            ctx,
+            org_id,
+            environment_id,
+        )
+        .await
+        .map_err(|error| render(&error, request_id(ctx)))?;
+        environment_daemon_bridge_client_core(&self.state, &user, &org_id, &environment_id)
             .await
             .map_err(|error| render(&error, request_id(ctx)))
     }

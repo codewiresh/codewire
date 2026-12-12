@@ -139,6 +139,9 @@ pub(crate) fn env_create_request_from_source(
             idle_hibernate_seconds,
             isolation_tier: args.isolation.clone().unwrap_or_default(),
             network_access: args.network_access.map(|a| a.as_str().to_owned()),
+            allow_spawn: args.allow_spawn,
+            spawn_max_depth: args.spawn_max_depth,
+            spawn_max_children: args.spawn_max_children,
             project_spec,
             labels: crate::commands::labels::labels_from_args(&args.labels)?,
             ..Default::default()

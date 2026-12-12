@@ -121,6 +121,12 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(54, "visibility", ZERO),
     // Per-environment Mesh peer access narrowing (#7478); local VMs report unspecified until Phase 2.
     field(55, "network_access", ZERO),
+    // Opt-in delegated sandbox:spawn ancestry and bounds are hosted-only (#7192).
+    field(56, "parent_environment_id", ZERO),
+    field(57, "root_environment_id", ZERO),
+    field(58, "spawn_depth", ZERO),
+    field(59, "spawn_max_depth", ZERO),
+    field(60, "spawn_max_children", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

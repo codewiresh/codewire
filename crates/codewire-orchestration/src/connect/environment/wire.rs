@@ -100,6 +100,11 @@ pub(super) fn proto_environment(
             unexpected => return invalid_stored_value("environment isolation tier", unexpected),
         },
         visibility: environment.visibility.to_proto().into(),
+        parent_environment_id: environment.parent_environment_id.unwrap_or_default(),
+        root_environment_id: environment.root_environment_id.unwrap_or_default(),
+        spawn_depth: environment.spawn_depth,
+        spawn_max_depth: environment.spawn_max_depth,
+        spawn_max_children: environment.spawn_max_children,
         ..Default::default()
     })
 }
@@ -212,6 +217,11 @@ mod tests {
             visibility: Default::default(),
             ports: Vec::new(),
             isolation_tier: "standard".into(),
+            parent_environment_id: None,
+            root_environment_id: None,
+            spawn_depth: 0,
+            spawn_max_depth: 0,
+            spawn_max_children: 0,
         }
     }
 

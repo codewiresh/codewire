@@ -143,6 +143,17 @@ pub struct Environment {
     /// Only the Connect API shows them (SPEC.md, "Environments").
     #[serde(skip)]
     pub labels: super::environment_labels::Labels,
+    /// Phase 2 opt-in `sandbox:spawn` ancestry and bounds (#7192).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_environment_id: Option<String>,
+    #[serde(default)]
+    pub spawn_depth: i32,
+    #[serde(default)]
+    pub spawn_max_depth: i32,
+    #[serde(default)]
+    pub spawn_max_children: i32,
 }
 
 /// Mirrors `api.EnvironmentPort`.
@@ -214,6 +225,8 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.ttl_seconds, e.shutdown_at, e.idle_stop_seconds, e.idle_suspend_seconds, e.suspended_at,
     e.idle_hibernate_seconds, e.hibernated_at, e.hibernate_reason, e.hibernate_fallback_reason,
     e.labels,
+    e.parent_environment_id, e.root_environment_id,
+    e.spawn_depth, e.spawn_max_depth, e.spawn_max_children,
     e.cpu_millicores, e.memory_mb, e.disk_gb, e.isolation_tier,
     e.total_running_seconds,
     e.created_at, e.started_at, e.stopped_at, e.destroyed_at,
@@ -356,6 +369,11 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
                 None
             }
         },
+        parent_environment_id: row.try_get("parent_environment_id")?,
+        root_environment_id: row.try_get("root_environment_id")?,
+        spawn_depth: row.try_get("spawn_depth")?,
+        spawn_max_depth: row.try_get("spawn_max_depth")?,
+        spawn_max_children: row.try_get("spawn_max_children")?,
     })
 }
 
@@ -605,6 +623,10 @@ pub struct ListEnvironmentsQuery {
     /// List only environments that have every one of these labels.
     #[serde(skip)]
     pub labels: super::environment_labels::Labels,
+    /// When set (for `SandboxPrincipal` callers with `SandboxCapability::Spawn`,
+    /// #7192), list only strict descendants of this environment ID.
+    #[serde(skip)]
+    pub descendant_of: Option<String>,
 }
 
 /// How long a create the platform ended stays listed for a caller that asks
@@ -684,6 +706,21 @@ async fn list_environment_rows(
     }
     if !q.labels.is_empty() {
         sql.push_str(&format!(" AND e.labels @> ${idx}::jsonb"));
+        idx += 1;
+    }
+    if q.descendant_of.is_some() {
+        sql.push_str(&format!(
+            " AND e.id IN (\
+                WITH RECURSIVE descendants(id, depth) AS (\
+                    SELECT d.id, 1 FROM environments d \
+                     WHERE d.org_id = $1 AND d.parent_environment_id = ${idx} \
+                    UNION ALL \
+                    SELECT c.id, r.depth + 1 FROM environments c \
+                      JOIN descendants r ON c.parent_environment_id = r.id \
+                     WHERE c.org_id = $1 AND r.depth < {}\
+                ) SELECT id FROM descendants)",
+            codewire_server_core::sandbox_api_token::MAX_SPAWN_MAX_DEPTH + 1
+        ));
     }
     if !q.include_destroyed && st.is_none() {
         if q.include_failed_creates {
@@ -709,6 +746,9 @@ async fn list_environment_rows(
     }
     if !q.labels.is_empty() {
         query = query.bind(sqlx::types::Json(&q.labels));
+    }
+    if let Some(ancestor_id) = q.descendant_of.as_deref() {
+        query = query.bind(ancestor_id);
     }
 
     let rows = query.fetch_all(pool).await.map_err(|e| {
@@ -1102,6 +1142,7 @@ pub(crate) async fn delete_environment_core(
     let dispatch_ambiguous = AtomicBool::new(false);
     // The admitted operation outlives a dropped request, so it owns its inputs.
     let owned_state = state.clone();
+    let cascade_org_id = org_id.to_owned();
     run_environment_runtime_mutation(&state.pool, org_id, env_id, async move {
         let state = &owned_state;
         let result: AppResult<()> = async {
@@ -1184,6 +1225,38 @@ pub(crate) async fn delete_environment_core(
                     "failed to request environment destroy",
                 ));
             }
+            // Parent-bound auto-cleanup (#7192): cascade deletion to any
+            // non-destroyed descendants so no orphaned children remain.
+            if let Ok(descendants) = super::spawn::list_descendants_for_cascade(
+                &state.pool,
+                &cascade_org_id,
+                &env.id,
+                false,
+            )
+            .await
+            {
+                for child_id in descendants {
+                    let _ = lifecycle.clear_deletion_grace(&child_id).await;
+                    let child_snap = crate::lifecycle::Snapshot {
+                        id: child_id.clone(),
+                        state: String::new(),
+                        ..Default::default()
+                    };
+                    let _ = lifecycle.prepare_destroy(&child_snap).await;
+                    let _ = lifecycle.set_desired_state(&child_id, "destroyed").await;
+                    if let Some(runtime) = state.runtime.as_deref() {
+                        runtime.invalidate_environment_attestation(None, &child_id);
+                    }
+                    if let Err(error) = trigger_environment(state, &child_id, "destroy").await {
+                        tracing::warn!(
+                            parent_id = %env.id,
+                            child_id = %child_id,
+                            error = %error,
+                            "failed to trigger cascade destroy for spawned descendant"
+                        );
+                    }
+                }
+            }
             Ok(())
         }
         .await;
@@ -1219,6 +1292,7 @@ pub(crate) async fn stop_environment_core(
     let dispatch_ambiguous = AtomicBool::new(false);
     // The admitted operation outlives a dropped request, so it owns its inputs.
     let owned_state = state.clone();
+    let cascade_org_id = org_id.to_owned();
     run_environment_runtime_mutation(&state.pool, org_id, env_id, async move {
         let state = &owned_state;
         let result: AppResult<StatusResponse> = async {
@@ -1265,6 +1339,33 @@ pub(crate) async fn stop_environment_core(
                     "internal_error",
                     "failed to request environment stop",
                 ));
+            }
+            // Parent-bound auto-cleanup (#7192): stop running descendants when
+            // their parent is stopped so no orphaned children keep running.
+            if let Ok(descendants) = super::spawn::list_descendants_for_cascade(
+                &state.pool,
+                &cascade_org_id,
+                &env.id,
+                true,
+            )
+            .await
+            {
+                for child_id in descendants {
+                    let _ = lifecycle
+                        .request_stop(&child_id, crate::lifecycle::StopReason::User)
+                        .await;
+                    if let Some(runtime) = state.runtime.as_deref() {
+                        runtime.invalidate_environment_attestation(None, &child_id);
+                    }
+                    if let Err(error) = trigger_environment(state, &child_id, "stop").await {
+                        tracing::warn!(
+                            parent_id = %env.id,
+                            child_id = %child_id,
+                            error = %error,
+                            "failed to trigger cascade stop for spawned descendant"
+                        );
+                    }
+                }
             }
             Ok(StatusResponse {
                 status: "stop requested",
@@ -1771,6 +1872,11 @@ mod tests {
             network_policy: None,
             tailscale: None,
             labels: Default::default(),
+            parent_environment_id: None,
+            root_environment_id: None,
+            spawn_depth: 0,
+            spawn_max_depth: 0,
+            spawn_max_children: 0,
         };
         let v: serde_json::Value = serde_json::to_value(&env).unwrap();
         // Omitted optionals + empty ports, exactly like Go omitempty.

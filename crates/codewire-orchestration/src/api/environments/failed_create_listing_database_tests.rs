@@ -57,6 +57,7 @@ fn query(include_failed_creates: bool) -> ListEnvironmentsQuery {
         include_destroyed: false,
         include_failed_creates,
         labels: Default::default(),
+        descendant_of: None,
     }
 }
 

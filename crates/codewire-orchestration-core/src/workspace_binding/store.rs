@@ -448,6 +448,9 @@ pub struct SandboxApiSubject {
     /// `"commands"`) when the Sandbox has an active Mesh attachment, or `None`
     /// when not attached to a Mesh network (#7478).
     pub mesh_peer_access: Option<String>,
+    /// Whether this Sandbox opted into `sandbox:spawn` and still has depth
+    /// headroom (`spawn_max_depth > 0 && spawn_depth < spawn_max_depth`, #7192).
+    pub can_spawn: bool,
 }
 
 /// Metadata returned when a target Pod settles a Mesh message via
@@ -1030,7 +1033,8 @@ impl BindingStore for PgBindingStore {
                       e.environment_operation_generation AS operation_generation,
                       CASE WHEN ma.environment_id IS NOT NULL
                            THEN COALESCE(mp.peer_access, 'managed')
-                           ELSE NULL END AS mesh_peer_access
+                           ELSE NULL END AS mesh_peer_access,
+                      (e.spawn_max_depth > 0 AND e.spawn_depth < e.spawn_max_depth) AS can_spawn
                  FROM environments e
                  JOIN organizations o ON o.id = e.org_id
                  JOIN users u ON u.id = e.created_by

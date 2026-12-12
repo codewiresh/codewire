@@ -5,12 +5,13 @@ Contract for authenticating `cw` and official Codewire SDKs from inside a hosted
 untrusted guest VM (#6978).
 
 > **Status:** Phase 1 (Tier A `SelfRead` on hosted `standard` Sandboxes) is
-> implemented and live in Production. Phase 3 (Local VM `/codewire/run/cw-api.sock`
-> parity via the host supervisor over `vsock:7785`, #7193) is implemented for
-> Linux Cloud Hypervisor local VMs (with guest relay and host supervisor listener
-> shared across Linux and macOS; macOS VZ helper guest-to-host vsock bridging is
-> tracked separately). Phase 2 (opt-in `sandbox:spawn` descendant-only Sandboxes)
-> is a follow-up slice.
+> implemented and live on Dev and Production (`CODEWIRE_SANDBOX_API_AUTH_ENABLED=true`).
+> Phase 2 (opt-in `sandbox:spawn` descendant-only Sandboxes, `#7192`) is
+> implemented alongside Phase 1's fail-closed `SandboxPrincipal`. Phase 3
+> (Local VM `/codewire/run/cw-api.sock` parity via the host supervisor over
+> `vsock:7785`, `#7193`) is implemented for Linux Cloud Hypervisor local VMs
+> (with guest relay and host supervisor listener shared across Linux and macOS;
+> macOS VZ helper guest-to-host vsock bridging is tracked separately).
 
 ## Threat Model & Trust Boundaries
 
@@ -77,7 +78,8 @@ untrusted guest VM (#6978).
   separated from `peer_token` and internal HMAC keys).
 - **Claims:** `v` (`1`), `env` (`environment_id`), `pod` (`pod_uid`), `org`
   (`org_id`), `usr` (`creator_user_id`), `gen` (`environment_operation_generation`),
-  `cap` (capability bitmask: bit 0 = `SelfRead`), `iat`, `exp` (clamped to `300s`).
+  `cap` (capability bitmask: bit 0 = `SelfRead`, bit 1 = `MeshMessage`,
+  bit 2 = `MeshCommand`, bit 3 = `Spawn`), `iat`, `exp` (clamped to `300s`).
 - **Caching & refresh in `pod-runtime`:** Held in `Zeroizing<String>` host RAM
   only; proactively refreshed at half-life (`150s`), reactively refreshed once on
   upstream `401` / `UNAUTHENTICATED`. On stop/start or hibernate/restore into a
@@ -204,3 +206,80 @@ daemon calls `WorkspaceBindingService.DeliverMeshReply` on `:8087` (authenticate
 by live Pod `TokenReview` + Pod IP); orchestration verifies
 `(message_id, to_peer_id == calling_pod_env)` and atomically delivers one
 deterministic `MessageAction::Notification` into the sender's inbox.
+
+## Phase 2 Capabilities (`sandbox:spawn`, #7192)
+
+Opt-in delegated sandbox creation from inside a running hosted `standard`
+Sandbox without placing any user credential or API key inside the guest VM.
+
+### Opt-in & Ancestry Model
+
+- **Default off:** Sandboxes created without `--allow-spawn` (`allow_spawn = false`)
+  have `spawn_max_depth = 0`, `spawn_max_children = 0`, and never receive
+  `SandboxCapability::Spawn` (bit 3, `"sandbox:spawn"`).
+- **Opt-in at create time:** Human callers pass `--allow-spawn` on `cw create`
+  (or `CreateEnvironmentRequest.allow_spawn = true`), with optional bounds:
+  - `spawn_max_depth`: default `1`, allowed range `1..=3`.
+  - `spawn_max_children`: default `5`, allowed range `1..=20` (active
+    non-destroyed descendants under the root sandbox).
+- **Ancestry columns on `environments`:**
+  - `parent_environment_id`: direct parent environment ID (`NULL` for roots).
+  - `root_environment_id`: root of the spawn tree (`NULL` for non-spawn roots;
+    set to the root sandbox's ID for every descendant).
+  - `spawn_depth`: `0` for roots; `parent.spawn_depth + 1` for descendants.
+  - `spawn_max_depth`, `spawn_max_children`: effective bounds on the tree.
+- **Minting rule:** `IssueSandboxApiToken` grants `SandboxCapability::Spawn`
+  only when the sandbox has `spawn_max_depth > 0 && spawn_depth < spawn_max_depth`.
+  Leaf descendants (`spawn_depth == spawn_max_depth`) never receive `Spawn`.
+
+### Security Invariants
+
+1. **Descendant-only isolation:** Every `Spawn`-gated RPC verifies via recursive
+   ancestry lookup that the target environment is a strict descendant of
+   `caller.environment_id` (and in `caller.org_id`). Targeting the parent,
+   siblings, or unrelated org environments fails with `403 sandbox_permission_denied`.
+2. **Depth and fan-out bounds:**
+   - `child.spawn_depth = parent.spawn_depth + 1 <= parent.spawn_max_depth`.
+   - Active (non-destroyed) descendants under `root_environment_id` must be
+     strictly `< root.spawn_max_children` (checked atomically alongside org
+     environment limits).
+   - A child cannot widen `spawn_max_depth` or `spawn_max_children` above its
+     parent's effective bounds.
+3. **Egress monotonicity (`child_egress <= parent_egress`):**
+   - If the parent has a non-`open` network policy (e.g. `locked` or a custom
+     policy), omitting `network_policy` on child create **inherits** the parent's
+     policy.
+   - Requesting a wider policy (e.g. `open` from a `locked` or custom-policy
+     parent, or a different custom policy from a `locked` parent) is refused with
+     `403 sandbox_permission_denied`.
+4. **No privilege or credential escalation:**
+   - Sandbox callers cannot attach secret projects, user/org secrets, credential
+     profiles, repositories (directly or through a preset with `repositories`,
+     which would authorize the creator's GitHub connection), Codewire Mesh
+     networks (`network`, `network_access`, or `project_spec.network`), BYOM
+     host placement, Tailscale, disk snapshots, or `confidential` isolation
+     tier.
+5. **Parent-bound auto-cleanup:**
+   - Stopping (or hibernating) a parent stops its running/starting descendants.
+   - Deleting a parent deletes its non-destroyed descendants.
+
+### Allowed RPCs under `SandboxCapability::Spawn`
+
+| RPC Method | Required Capability | Scope |
+| --- | --- | --- |
+| `/codewire.v1.EnvironmentService/CreateEnvironment` | `Spawn` | Creates child under `caller` subject to depth, count, egress, and non-escalation invariants |
+| `/codewire.v1.EnvironmentService/ListEnvironments` | `Spawn` | Returns only descendants of `caller` (never siblings/parents/unrelated org envs) |
+| `/codewire.v1.EnvironmentService/GetEnvironment` | `SelfRead` (self) / `Spawn` (descendants) | `self` or strict descendant of `caller` |
+| `/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus` | `SelfRead` (self) / `Spawn` (descendants) | `self` or strict descendant of `caller` |
+| `/codewire.v1.EnvironmentService/StopEnvironment` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.EnvironmentService/DeleteEnvironment` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.ExecService/Exec` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.ExecService/StreamExec` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.ExecService/Run` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.FileService/ListFiles` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.FileService/StatFile` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.FileService/DownloadFile` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.FileService/UploadFile` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.FileService/WriteFiles` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.FileService/Mkdir` | `Spawn` | Strict descendant of `caller` only |
+| `/codewire.v1.FileService/Remove` | `Spawn` | Strict descendant of `caller` only |

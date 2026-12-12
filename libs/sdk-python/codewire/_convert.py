@@ -30,10 +30,15 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     47: "suspended_at", 48: "idle_hibernate_seconds",
     49: "hibernated_at", 50: "hibernate_reason",
     51: "hibernate_fallback_reason", 52: "labels",
-    # Managed Tailscale attachment (#5741) and Mesh peer access (#7478) are not exposed on the Python SDK yet.
+    # Managed Tailscale attachment (#5741), Mesh peer access (#7478), and sandbox:spawn (#7192) are not exposed on the Python SDK yet.
     53: "tailscale",
     54: "visibility",
     55: "network_access",
+    56: "parent_environment_id",
+    57: "root_environment_id",
+    58: "spawn_depth",
+    59: "spawn_max_depth",
+    60: "spawn_max_children",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -53,10 +58,13 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     37: "idle_suspend_seconds",
     38: "idle_hibernate_seconds",
     39: "labels",
-    # Managed Tailscale attachment (#5741) and Mesh peer access (#7478) are not exposed on the Python SDK yet.
+    # Managed Tailscale attachment (#5741), Mesh peer access (#7478), and sandbox:spawn (#7192) are not exposed on the Python SDK yet.
     40: "tailscale",
     41: "visibility",
     42: "network_access",
+    43: "allow_spawn",
+    44: "spawn_max_depth",
+    45: "spawn_max_children",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -197,6 +205,16 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
         value.pop("hibernate_reason", None)
     if not value.get("hibernate_fallback_reason"):
         value.pop("hibernate_fallback_reason", None)
+    # Absent when zero/empty (Phase 2 sandbox:spawn, #7192).
+    for field in (
+        "parent_environment_id",
+        "root_environment_id",
+        "spawn_depth",
+        "spawn_max_depth",
+        "spawn_max_children",
+    ):
+        if not value.get(field):
+            value.pop(field, None)
     # Absent while the deployment's platform network policies are off.
     value.pop("network_policy", None)
     if message.HasField("network_policy"):

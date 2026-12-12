@@ -503,6 +503,15 @@ pub struct CreateEnvironmentRequest {
     /// Its labels (#5804).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// Opt-in delegated child sandbox creation (#7192).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_spawn: bool,
+    /// Maximum spawn nesting depth (1..=3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_max_depth: Option<i32>,
+    /// Maximum active descendants under the root sandbox (1..=20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_max_children: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]

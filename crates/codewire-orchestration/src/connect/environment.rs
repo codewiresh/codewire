@@ -18,7 +18,9 @@ use codewire_server_core::connect_error::ConnectError as RenderedConnectError;
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult, ServiceStream};
 
-use super::sandbox_self::resolve_self_read_caller;
+use super::sandbox_self::{
+    resolve_descendant_caller, resolve_self_or_descendant_caller, sandbox_acting_user,
+};
 use crate::api::ApiState;
 use crate::api::create::{CreateEnvironmentBody, create_environment_core};
 use crate::api::env_access::{
@@ -97,8 +99,39 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::ListEnvironmentsRequest>,
     ) -> ServiceResult<proto::ListEnvironmentsResponse> {
-        let user = auth_user(&ctx)?.clone();
+        let caller = codewire_server_core::connect::auth_caller(&ctx)?;
         let request = request.view();
+        let (user, org_id, descendant_of) = match caller {
+            codewire_server_core::connect::AuthenticatedCaller::User(user) => {
+                (user.clone(), request.org_id.to_owned(), None)
+            }
+            codewire_server_core::connect::AuthenticatedCaller::Sandbox(sandbox) => {
+                if !sandbox
+                    .capabilities
+                    .allows(codewire_server_core::sandbox_api_token::SandboxCapability::Spawn)
+                {
+                    return Err(environment_rpc_error(
+                        &codewire_server_core::connect::sandbox_permission_denied(
+                            "this sandbox does not have the sandbox:spawn capability",
+                        ),
+                        &ctx,
+                    ));
+                }
+                if !request.org_id.is_empty() && request.org_id != sandbox.org_id {
+                    return Err(environment_rpc_error(
+                        &codewire_server_core::connect::sandbox_permission_denied(
+                            "a sandbox token cannot list another organization",
+                        ),
+                        &ctx,
+                    ));
+                }
+                (
+                    sandbox_acting_user(sandbox),
+                    sandbox.org_id.clone(),
+                    Some(sandbox.environment_id.clone()),
+                )
+            }
+        };
         validate_pagination(request.page_token)
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let state = api_environment_state(request.state)
@@ -106,13 +139,14 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         let environments = list_environments_core(
             &self.state,
             &user,
-            request.org_id,
+            &org_id,
             ListEnvironmentsQuery {
                 env_type: request.r#type.to_owned(),
                 state,
                 include_destroyed: request.include_destroyed,
                 include_failed_creates: request.include_failed_creates,
                 labels: labels_from_view(&request.labels),
+                descendant_of,
             },
         )
         .await
@@ -159,26 +193,68 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         request: ServiceRequest<'_, proto::CreateEnvironmentRequest>,
     ) -> ServiceResult<proto::CreateEnvironmentResponse> {
         tracing::Span::current().record("codewire.synthetic", is_synthetic(&ctx));
-        let user = auth_user(&ctx)?.clone();
+        let caller = codewire_server_core::connect::auth_caller(&ctx)?;
         let request = request.to_owned_message();
-        let credential = auth_context(&ctx)?;
-        refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
-            .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
-        let org_id = create_organization(&self.state.pool, &user, &request)
-            .await
-            .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
-        let mut body =
-            create_body(request).map_err(|error| create_environment_rpc_error(&error, &ctx))?;
-        body.confirmed_with = confirmed_with(credential);
-        let (pending_audit, audit_done) =
-            super::audit::pending_created_audit(Some(credential)).unzip();
+        let (user, org_id, mut body, credential) = match caller {
+            codewire_server_core::connect::AuthenticatedCaller::User(user) => {
+                let user = user.clone();
+                let credential = auth_context(&ctx)?;
+                refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
+                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                let org_id = create_organization(&self.state.pool, &user, &request)
+                    .await
+                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                let mut body = create_body(request)
+                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                body.confirmed_with = confirmed_with(credential);
+                (user, org_id, body, Some(credential))
+            }
+            codewire_server_core::connect::AuthenticatedCaller::Sandbox(sandbox) => {
+                if !request.org_id.is_empty() && request.org_id != sandbox.org_id {
+                    return Err(create_environment_rpc_error(
+                        &codewire_server_core::connect::sandbox_permission_denied(
+                            "a sandbox token cannot create environments in another organization",
+                        ),
+                        &ctx,
+                    ));
+                }
+                if request
+                    .organization
+                    .as_deref()
+                    .is_some_and(|org| !org.is_empty() && org != sandbox.org_id)
+                {
+                    return Err(create_environment_rpc_error(
+                        &codewire_server_core::connect::sandbox_permission_denied(
+                            "a sandbox token cannot create environments in another organization",
+                        ),
+                        &ctx,
+                    ));
+                }
+                let mut body = create_body(request)
+                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                crate::api::spawn::prepare_sandbox_spawn_create(
+                    &self.state.pool,
+                    sandbox,
+                    &mut body,
+                )
+                .await
+                .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                (
+                    sandbox_acting_user(sandbox),
+                    sandbox.org_id.clone(),
+                    body,
+                    None,
+                )
+            }
+        };
+        let (pending_audit, audit_done) = super::audit::pending_created_audit(credential).unzip();
         body.inline_created_audit = pending_audit;
         let environment = Box::pin(create_environment_core(&self.state, &user, &org_id, body))
             .await
             .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
         super::audit::record_created_if_needed(
             &self.state.pool,
-            Some(credential),
+            credential,
             &user,
             &org_id,
             &environment,
@@ -258,9 +334,14 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         request: ServiceRequest<'_, proto::GetEnvironmentRequest>,
     ) -> ServiceResult<proto::GetEnvironmentResponse> {
         let request = request.view();
-        let (user, org_id, environment_id) =
-            resolve_self_read_caller(&ctx, request.org_id, request.environment_id)
-                .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let (user, org_id, environment_id) = resolve_self_or_descendant_caller(
+            &self.state.pool,
+            &ctx,
+            request.org_id,
+            request.environment_id,
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let environment = get_environment_core(&self.state, &user, &org_id, &environment_id)
             .await
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
@@ -494,9 +575,16 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::DeleteEnvironmentRequest>,
     ) -> ServiceResult<proto::DeleteEnvironmentResponse> {
-        let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        delete_environment_core(&self.state, &user, request.org_id, request.environment_id)
+        let (user, org_id, environment_id) = resolve_descendant_caller(
+            &self.state.pool,
+            &ctx,
+            request.org_id,
+            request.environment_id,
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        delete_environment_core(&self.state, &user, &org_id, &environment_id)
             .await
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let deleted = What::Lifecycle(Lifecycle::Deleted { reason: None });
@@ -504,8 +592,8 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             &self.state.pool,
             auth_context(&ctx).ok(),
             &user,
-            request.org_id,
-            request.environment_id,
+            &org_id,
+            &environment_id,
             deleted,
         )
         .await;
@@ -517,12 +605,18 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::StopEnvironmentRequest>,
     ) -> ServiceResult<proto::StopEnvironmentResponse> {
-        let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        let result =
-            stop_environment_core(&self.state, &user, request.org_id, request.environment_id)
-                .await
-                .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let (user, org_id, environment_id) = resolve_descendant_caller(
+            &self.state.pool,
+            &ctx,
+            request.org_id,
+            request.environment_id,
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let result = stop_environment_core(&self.state, &user, &org_id, &environment_id)
+            .await
+            .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let stopped = What::Lifecycle(Lifecycle::Stopped {
             reason: None,
             idle_stop_seconds: None,
@@ -531,8 +625,8 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             &self.state.pool,
             auth_context(&ctx).ok(),
             &user,
-            request.org_id,
-            request.environment_id,
+            &org_id,
+            &environment_id,
             stopped,
         )
         .await;
@@ -887,9 +981,14 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         request: ServiceRequest<'_, proto::GetEnvironmentDaemonStatusRequest>,
     ) -> ServiceResult<proto::GetEnvironmentDaemonStatusResponse> {
         let request = request.view();
-        let (user, org_id, environment_id) =
-            resolve_self_read_caller(&ctx, request.org_id, request.environment_id)
-                .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let (user, org_id, environment_id) = resolve_self_or_descendant_caller(
+            &self.state.pool,
+            &ctx,
+            request.org_id,
+            request.environment_id,
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let status =
             get_environment_daemon_status_core(&self.state, &user, &org_id, &environment_id)
                 .await

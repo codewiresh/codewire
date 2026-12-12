@@ -2173,6 +2173,11 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Sandbox (0099, #6819).
             "environment_restore_operations:cascade",
             "environment_sessions:cascade",
+            // Deleting a parent or root Sandbox clears ancestry links on
+            // descendant rows via parent_environment_id and root_environment_id
+            // (0118, #7192).
+            "environments:set_null",
+            "environments:set_null",
             // A host environment's recorded SSH host key goes with it (0068,
             // #3609).
             "host_environment_ssh_host_keys:cascade",

@@ -518,6 +518,7 @@ pub(crate) async fn admit_fork_environment(
         request_id: input.request_id.clone(),
         network_policy: input.network_policy.clone(),
         tailscale: None,
+        spawn: Default::default(),
         labels: input.labels.clone(),
         visibility: input.visibility,
         inline_created_audit: None,

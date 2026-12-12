@@ -48,7 +48,8 @@ impl WorkspaceBindingState {
         let capabilities = SandboxCapabilities::for_mesh_network_policy(
             self.agent_mesh_enabled,
             subject.mesh_peer_access.as_deref(),
-        );
+        )
+        .with_spawn(subject.can_spawn);
         let token = issue(
             &self.session_secret,
             &SandboxApiIssueInput {

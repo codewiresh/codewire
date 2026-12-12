@@ -50,6 +50,11 @@ impl<'a> CreateOrganization<'a> {
     pub(crate) async fn id(&self) -> anyhow::Result<&str> {
         self.id
             .get_or_try_init(|| async {
+                if let Some(socket) = self.platform.sandbox_api_socket.as_deref() {
+                    let context =
+                        crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
+                    return Ok(context.org_id);
+                }
                 let orgs = self.client.list_orgs().await.context("list orgs")?;
                 let id = resolve_org_id(self.platform, &orgs, self.requested)?;
                 if let Some(label) = orgs

@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use codewire_daemon_bridge::client::{DaemonClient, DaemonClientError};
 use codewire_daemon_bridge::exec::ExecBackend;
 use codewire_daemon_bridge::session::FieldViolation;
-use codewire_server_core::connect::{auth_user, wire_error};
+use codewire_server_core::connect::{auth_caller, wire_error};
 use codewire_server_core::{AppError, ValidationIssue};
 use connectrpc::RequestContext;
 
@@ -36,7 +36,7 @@ impl ExecBackend for PlatformExecBackend {
     }
 
     fn authorize(&self, ctx: &RequestContext) -> Result<(), connectrpc::ConnectError> {
-        auth_user(ctx).map(|_| ())
+        auth_caller(ctx).map(|_| ())
     }
 
     async fn admit_stream(
@@ -45,6 +45,20 @@ impl ExecBackend for PlatformExecBackend {
         org_id: &str,
         environment_id: &str,
     ) -> Result<Option<codewire_daemon_bridge::drain::EndSignal>, connectrpc::ConnectError> {
+        if matches!(
+            auth_caller(ctx)?,
+            codewire_server_core::connect::AuthenticatedCaller::Sandbox(_)
+        ) {
+            super::sandbox_self::resolve_descendant_caller(
+                &self.state.pool,
+                ctx,
+                org_id,
+                environment_id,
+            )
+            .await
+            .map_err(|error| render(&error, request_id(ctx)))?;
+            return Ok(None);
+        }
         crate::connect::fenced_stream(&self.state, ctx, "exec", org_id, environment_id)
             .await
             .map(Some)
@@ -105,10 +119,18 @@ impl ExecBackend for PlatformExecBackend {
         org_id: &str,
         environment_id: &str,
     ) -> Result<DaemonClient, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
-        let target = resolve_environment_daemon_target(&self.state, &user, org_id, environment_id)
-            .await
-            .map_err(|error| render(&error, request_id(ctx)))?;
+        let (user, org_id, environment_id) = super::sandbox_self::resolve_descendant_caller(
+            &self.state.pool,
+            ctx,
+            org_id,
+            environment_id,
+        )
+        .await
+        .map_err(|error| render(&error, request_id(ctx)))?;
+        let target =
+            resolve_environment_daemon_target(&self.state, &user, &org_id, &environment_id)
+                .await
+                .map_err(|error| render(&error, request_id(ctx)))?;
         // Access is already granted by `resolve_environment_daemon_target`;
         // overlap the Exec audit fold with daemon connect + credential lookup.
         let (client, access_guard) = tokio::join!(
@@ -118,8 +140,8 @@ impl ExecBackend for PlatformExecBackend {
                 codewire_server_core::connect::auth_context(ctx).ok(),
                 &user,
                 ctx.headers(),
-                org_id,
-                environment_id,
+                &org_id,
+                &environment_id,
                 crate::audit::Surface::Exec,
             ),
         );

@@ -47,6 +47,9 @@ pub(super) fn proto_create_environment_request(
             .into(),
         request_id: request.request_id.clone().unwrap_or_default(),
         labels: request.labels.clone().into_iter().collect(),
+        allow_spawn: request.allow_spawn,
+        spawn_max_depth: request.spawn_max_depth,
+        spawn_max_children: request.spawn_max_children,
         ..Default::default()
     }
 }
@@ -93,5 +96,33 @@ pub(super) fn create_environment_request_from_proto(
             .map(|placement| placement.host),
         request_id: empty_to_none(value.request_id),
         labels: value.labels.into_iter().collect(),
+        allow_spawn: value.allow_spawn,
+        spawn_max_depth: value.spawn_max_depth,
+        spawn_max_children: value.spawn_max_children,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_flags_round_trip_through_create_environment_proto() {
+        let req = CreateEnvironmentRequest {
+            name: Some("orchestrator".into()),
+            allow_spawn: true,
+            spawn_max_depth: Some(2),
+            spawn_max_children: Some(8),
+            ..Default::default()
+        };
+        let wire = proto_create_environment_request("org-1", &req);
+        assert!(wire.allow_spawn);
+        assert_eq!(wire.spawn_max_depth, Some(2));
+        assert_eq!(wire.spawn_max_children, Some(8));
+
+        let decoded = create_environment_request_from_proto(wire).expect("decode create request");
+        assert!(decoded.allow_spawn);
+        assert_eq!(decoded.spawn_max_depth, Some(2));
+        assert_eq!(decoded.spawn_max_children, Some(8));
+    }
 }

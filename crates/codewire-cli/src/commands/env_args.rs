@@ -172,6 +172,25 @@ pub(crate) struct EnvCreateArgs {
     )]
     pub(crate) network: Option<String>,
     #[arg(
+        long = "allow-spawn",
+        help = "Allow this cloud sandbox to spawn descendant sandboxes over /codewire/run/cw-api.sock"
+    )]
+    pub(crate) allow_spawn: bool,
+    #[arg(
+        long = "spawn-max-depth",
+        value_name = "N",
+        requires = "allow_spawn",
+        help = "Maximum spawn nesting depth (1..=3, default 1); requires --allow-spawn"
+    )]
+    pub(crate) spawn_max_depth: Option<i32>,
+    #[arg(
+        long = "spawn-max-children",
+        value_name = "N",
+        requires = "allow_spawn",
+        help = "Maximum active descendants under this sandbox (1..=20, default 5); requires --allow-spawn"
+    )]
+    pub(crate) spawn_max_children: Option<i32>,
+    #[arg(
         long = "network-access",
         visible_alias = "access",
         value_enum,

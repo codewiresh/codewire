@@ -56,6 +56,50 @@ const SANDBOX_METHOD_CAPABILITIES: &[(&str, SandboxCapability)] = &[
         "/codewire.v1.MeshPeerService/LaunchMeshPeerSession",
         SandboxCapability::MeshCommand,
     ),
+    (
+        "/codewire.v1.EnvironmentService/CreateEnvironment",
+        SandboxCapability::Spawn,
+    ),
+    (
+        "/codewire.v1.EnvironmentService/ListEnvironments",
+        SandboxCapability::Spawn,
+    ),
+    (
+        "/codewire.v1.EnvironmentService/StopEnvironment",
+        SandboxCapability::Spawn,
+    ),
+    (
+        "/codewire.v1.EnvironmentService/DeleteEnvironment",
+        SandboxCapability::Spawn,
+    ),
+    ("/codewire.v1.ExecService/Exec", SandboxCapability::Spawn),
+    (
+        "/codewire.v1.ExecService/StreamExec",
+        SandboxCapability::Spawn,
+    ),
+    ("/codewire.v1.ExecService/Run", SandboxCapability::Spawn),
+    (
+        "/codewire.v1.FileService/ListFiles",
+        SandboxCapability::Spawn,
+    ),
+    (
+        "/codewire.v1.FileService/StatFile",
+        SandboxCapability::Spawn,
+    ),
+    (
+        "/codewire.v1.FileService/DownloadFile",
+        SandboxCapability::Spawn,
+    ),
+    (
+        "/codewire.v1.FileService/UploadFile",
+        SandboxCapability::Spawn,
+    ),
+    (
+        "/codewire.v1.FileService/WriteFiles",
+        SandboxCapability::Spawn,
+    ),
+    ("/codewire.v1.FileService/Mkdir", SandboxCapability::Spawn),
+    ("/codewire.v1.FileService/Remove", SandboxCapability::Spawn),
 ];
 
 /// Returns the capability required for a sandbox token to call `path`, or
@@ -79,7 +123,7 @@ pub fn require_sandbox_capability(
             required.as_str()
         ))),
         None => Err(sandbox_permission_denied(format!(
-            "a sandbox cannot call {path}; in-sandbox authentication is limited to self-read and explicitly permitted Mesh peer operations"
+            "a sandbox cannot call {path}; in-sandbox authentication is limited to self-read and explicitly permitted Mesh peer or descendant spawn operations"
         ))),
     }
 }
@@ -243,5 +287,50 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn spawn_capability_gates_descendant_methods_precisely() {
+        let spawn = SandboxCapabilities::self_read().with_spawn(true);
+        assert!(spawn.allows(SandboxCapability::Spawn));
+        assert_eq!(spawn.names(), vec!["self-read", "sandbox:spawn"]);
+
+        for allowed in [
+            "/codewire.v1.EnvironmentService/CreateEnvironment",
+            "/codewire.v1.EnvironmentService/ListEnvironments",
+            "/codewire.v1.EnvironmentService/GetEnvironment",
+            "/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus",
+            "/codewire.v1.EnvironmentService/StopEnvironment",
+            "/codewire.v1.EnvironmentService/DeleteEnvironment",
+            "/codewire.v1.ExecService/Exec",
+            "/codewire.v1.ExecService/StreamExec",
+            "/codewire.v1.ExecService/Run",
+            "/codewire.v1.FileService/ListFiles",
+            "/codewire.v1.FileService/StatFile",
+            "/codewire.v1.FileService/DownloadFile",
+            "/codewire.v1.FileService/UploadFile",
+            "/codewire.v1.FileService/WriteFiles",
+            "/codewire.v1.FileService/Mkdir",
+            "/codewire.v1.FileService/Remove",
+        ] {
+            assert!(
+                require_sandbox_capability(spawn, allowed).is_ok(),
+                "expected {allowed} to be allowed for Spawn capability"
+            );
+        }
+
+        for denied in [
+            "/codewire.v1.ApiKeyService/CreateApiKey",
+            "/codewire.v1.SecretService/ListSecrets",
+            "/codewire.v1.OrganizationService/ListOrganizations",
+            "/codewire.admin.v1.AdminService/GetOverview",
+            "/codewire.v1.MeshPeerService/SendMeshMessage",
+            "/codewire.v1.MeshPeerService/ExecMeshPeerCommand",
+        ] {
+            assert!(
+                require_sandbox_capability(spawn, denied).is_err(),
+                "expected {denied} to be refused for Spawn capability"
+            );
+        }
     }
 }

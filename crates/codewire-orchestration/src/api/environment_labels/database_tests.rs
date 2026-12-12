@@ -70,6 +70,7 @@ async fn listed(state: &ApiState, fixture: &LeaseFixture, filter: Labels) -> Vec
         include_destroyed: false,
         include_failed_creates: false,
         labels: filter,
+        descendant_of: None,
     };
     let mut rows: Vec<(String, Labels)> = tokio::time::timeout(
         BOUND,

@@ -88,7 +88,17 @@ pub(super) async fn resolve_create_defaults(
 
     if let Some(preset) = preset.as_ref() {
         ensure_no_preset_secret_delivery(preset)?;
+        if body.spawn.parent_environment_id.is_some()
+            && !preset.project_spec.repositories.is_empty()
+        {
+            return Err(codewire_server_core::connect::sandbox_permission_denied(
+                "a sandbox cannot use a preset that attaches repositories when spawning a descendant",
+            ));
+        }
         merge_environment_defaults(body, &preset.project_spec)?;
+        if body.spawn.parent_environment_id.is_some() {
+            super::super::spawn::validate_sandbox_spawn_non_escalation(body)?;
+        }
     }
     apply_source_snapshot_live_shape(pool, org_id, &user.user_id, body).await?;
     apply_environment_resource_defaults(&mut body.project_spec, isolation_tier);

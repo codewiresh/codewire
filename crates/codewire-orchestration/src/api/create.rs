@@ -107,6 +107,8 @@ pub struct CreateEnvironmentBody {
     pub labels: super::environment_labels::Labels,
     /// Sandbox visibility (`private` or `organization`).
     pub visibility: super::environments::EnvironmentVisibility,
+    /// Phase 2 opt-in `sandbox:spawn` ancestry and bounds (#7192).
+    pub spawn: super::spawn::SpawnConfig,
     pub inline_created_audit: Option<inline_warm::PendingCreatedAudit>,
 }
 
@@ -910,14 +912,14 @@ async fn insert_environment_with_inline_row(
             crate::quota::OrgLockMode::Share
         };
 
-    let (environment, prefetch) = match insert_environment_attempt(
+    let (environment, prefetch) = match Box::pin(insert_environment_attempt(
         pool,
         &p,
         &project_spec,
         p.quota,
         initial_lock_mode,
         direct_warm,
-    )
+    ))
     .await?
     {
         InsertEnvironmentAttempt::Inserted {
@@ -926,14 +928,14 @@ async fn insert_environment_with_inline_row(
         } => (*environment, prefetch),
         InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
             let fresh_quota = admission_quota(pool, p.org_id).await?;
-            match insert_environment_attempt(
+            match Box::pin(insert_environment_attempt(
                 pool,
                 &p,
                 &project_spec,
                 fresh_quota,
                 crate::quota::OrgLockMode::Update,
                 direct_warm,
-            )
+            ))
             .await?
             {
                 InsertEnvironmentAttempt::Inserted {
@@ -970,10 +972,13 @@ async fn insert_environment_attempt(
              shutdown_at, project_spec, source_snapshot_id,
              runtime_backend, host_id, create_request_id, idle_stop_seconds,
              systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-             labels, visibility)
+             labels, visibility,
+             parent_environment_id, root_environment_id,
+             spawn_depth, spawn_max_depth, spawn_max_children)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
              CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+             $24, $25, $26, $27, $28)
          RETURNING id"#;
     let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
         pool.clone(),
@@ -1014,6 +1019,14 @@ async fn insert_environment_attempt(
         },
     )
     .await?;
+    if let Some(root_id) = p.body.spawn.root_environment_id.as_deref() {
+        super::spawn::enforce_root_child_cap_in(
+            &mut transaction,
+            root_id,
+            p.body.spawn.spawn_max_children,
+        )
+        .await?;
+    }
     let name =
         environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?;
     let host_id = placed_host(&mut transaction, p, source_snapshot_id.is_some()).await?;
@@ -1063,10 +1076,13 @@ async fn insert_environment_attempt(
                         shutdown_at, project_spec, source_snapshot_id,
                         runtime_backend, host_id, create_request_id, idle_stop_seconds,
                         systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-                        labels, visibility)
+                        labels, visibility,
+                        parent_environment_id, root_environment_id,
+                        spawn_depth, spawn_max_depth, spawn_max_children)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                         CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-                        $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                        $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+                        $24, $25, $26, $27, $28)
                     RETURNING id, state, desired_state, recoverable, state_changed_at,
                               retry_count, environment_operation_generation, shutdown_at,
                               total_running_seconds, created_at, protected
@@ -1103,6 +1119,11 @@ async fn insert_environment_attempt(
                 .bind(idle_hibernate_seconds)
                 .bind(sqlx::types::Json(&p.body.labels))
                 .bind(p.body.visibility.as_str())
+                .bind(p.body.spawn.parent_environment_id.as_deref())
+                .bind(p.body.spawn.root_environment_id.as_deref())
+                .bind(p.body.spawn.spawn_depth)
+                .bind(p.body.spawn.spawn_max_depth)
+                .bind(p.body.spawn.spawn_max_children)
                 .fetch_one(&mut *transaction)
                 .await
                 .map_err(insert_refused)?;
@@ -1124,10 +1145,13 @@ async fn insert_environment_attempt(
                             shutdown_at, project_spec, source_snapshot_id,
                             runtime_backend, host_id, create_request_id, idle_stop_seconds,
                             systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-                            labels, visibility)
+                            labels, visibility,
+                            parent_environment_id, root_environment_id,
+                            spawn_depth, spawn_max_depth, spawn_max_children)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-                            $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                            $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+                            $24, $25, $26, $27, $28)
                         RETURNING *
                    ),
                    access_ins AS (
@@ -1160,6 +1184,11 @@ async fn insert_environment_attempt(
                 .bind(idle_hibernate_seconds)
                 .bind(sqlx::types::Json(&p.body.labels))
                 .bind(p.body.visibility.as_str())
+                .bind(p.body.spawn.parent_environment_id.as_deref())
+                .bind(p.body.spawn.root_environment_id.as_deref())
+                .bind(p.body.spawn.spawn_depth)
+                .bind(p.body.spawn.spawn_max_depth)
+                .bind(p.body.spawn.spawn_max_children)
                 .fetch_one(&mut *transaction)
                 .await
                 .map_err(insert_refused)?;
@@ -1208,6 +1237,11 @@ async fn insert_environment_attempt(
             .bind(idle_hibernate_seconds)
             .bind(sqlx::types::Json(&p.body.labels))
             .bind(p.body.visibility.as_str())
+            .bind(p.body.spawn.parent_environment_id.as_deref())
+            .bind(p.body.spawn.root_environment_id.as_deref())
+            .bind(p.body.spawn.spawn_depth)
+            .bind(p.body.spawn.spawn_max_depth)
+            .bind(p.body.spawn.spawn_max_children)
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
@@ -1380,6 +1414,11 @@ fn build_plain_inserted_environment(
         network_policy: Some(super::network_policies::EnvironmentPolicyView::unselected()),
         tailscale: None,
         labels: p.body.labels.clone(),
+        parent_environment_id: p.body.spawn.parent_environment_id.clone(),
+        root_environment_id: p.body.spawn.root_environment_id.clone(),
+        spawn_depth: p.body.spawn.spawn_depth,
+        spawn_max_depth: p.body.spawn.spawn_max_depth,
+        spawn_max_children: p.body.spawn.spawn_max_children,
     })
 }
 
@@ -1759,7 +1798,14 @@ pub(crate) async fn create_environment_core(
     apply_project_spec_defaults(&mut body)?;
     let had_image = !body.project_spec.image.is_empty();
     let mut runtime = if had_image {
-        admit_runtime_create(state, user, org_id, &mut body, isolation_tier).await?
+        Box::pin(admit_runtime_create(
+            state,
+            user,
+            org_id,
+            &mut body,
+            isolation_tier,
+        ))
+        .await?
     } else {
         RecordedRuntime {
             systemd_workspace: false,
@@ -1807,134 +1853,149 @@ pub(crate) async fn create_environment_core(
     let owned_state = state.clone();
     let owned_user = user.clone();
     let owned_org_id = org_id.to_owned();
-    run_organization_runtime_mutation_with_lease(pool, org_id, move |org_mutation_lease| {
-        Box::pin(async move {
-            let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
-            let pool = &state.pool;
-            let result: AppResult<Environment> = async {
-                let preset = resolve_create_defaults(
-                    pool,
-                    user,
-                    org_id,
-                    &mut body,
-                    isolation_tier,
-                    state.sandbox_cfg.standard_runtime.as_ref(),
-                )
-                .await?;
-                if !had_image {
-                    if !body.project_spec.image.is_empty() || body.source_snapshot_id.is_some() {
-                        runtime =
-                            admit_runtime_create(state, user, org_id, &mut body, isolation_tier)
-                                .await?;
-                    }
-                    timeouts::validate(&body, &runtime.profile)?;
-                }
-                body.project_spec.validate().map_err(invalid_project_spec)?;
-                ensure_current_platform_runtime_support(&body)?;
-                validate_environment_repository_mounts(&body.project_spec.repositories)?;
-                validate_workspace_root_repository(
-                    &body.project_spec.repositories,
-                    isolation_tier,
-                    &state.sandbox_cfg.runtime_profile,
-                )?;
-
-                let cpu = body.project_spec.resources.cpu_millicores.unwrap();
-                let memory_mib = body.project_spec.resources.memory_mib.unwrap();
-                let disk_gib = body.project_spec.resources.disk_gib.unwrap();
-                let ttl = match body.ttl_seconds {
-                    Some(t) => Some(t),
-                    None => preset
-                        .as_ref()
-                        .and_then(|preset| preset.default_ttl_seconds),
-                };
-
-                validate_environment_resources(Some(cpu), Some(memory_mib), Some(disk_gib), ttl)?;
-                validate_confidential_storage_size(isolation_tier, disk_gib)?;
-                validate_source_snapshot_request(
-                    &body,
-                    isolation_tier,
-                    &state.sandbox_cfg.volume_snapshot_class,
-                )?;
-                let cpu = resource_i32(u64::from(cpu), "cpu_millicores")?;
-                let memory_mib = resource_i32(memory_mib, "memory_mib")?;
-                let disk_gib = resource_i32(disk_gib, "disk_gib")?;
-                let quota = crate::quota::admission_quota_from_row(
-                    pool,
-                    org_id,
-                    Some(org_admission.quota_row),
-                )
-                .await?;
-                let preset_template_config = preset
-                    .as_ref()
-                    .and_then(|p| p.sandbox_template_config.clone());
-                let direct_warm = inline_warm::prepare_direct_warm_insert(
-                    state,
-                    &body,
-                    preset_template_config.as_ref(),
-                )
-                .await;
-
-                let (env, prefetch) = insert_environment_with_inline_row(
-                    pool,
-                    InsertEnvironmentParams {
-                        credit_enforcement: state.credit_enforcement,
-                        org_id,
+    Box::pin(run_organization_runtime_mutation_with_lease(
+        pool,
+        org_id,
+        move |org_mutation_lease| {
+            Box::pin(async move {
+                let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
+                let pool = &state.pool;
+                let result: AppResult<Environment> = async {
+                    let preset = resolve_create_defaults(
+                        pool,
                         user,
-                        preset_id: preset.as_ref().map(|preset| preset.id.as_str()),
-                        preset_name: preset.as_ref().map(|preset| preset.name.as_str()),
-                        env_type: "sandbox",
-                        name: body.name.clone(),
-                        cpu_millicores: cpu,
-                        memory_mb: memory_mib,
-                        disk_gb: disk_gib,
+                        org_id,
+                        &mut body,
                         isolation_tier,
-                        ttl_seconds: ttl,
-                        body: &body,
-                        runtime,
-                        quota,
-                        standard_runtime: state.sandbox_cfg.standard_runtime.as_ref(),
-                    },
-                    direct_warm.as_ref(),
-                )
-                .await?;
-                tracing::Span::current().record("environment_id", env.id.as_str());
+                        state.sandbox_cfg.standard_runtime.as_ref(),
+                    )
+                    .await?;
+                    if !had_image {
+                        if !body.project_spec.image.is_empty() || body.source_snapshot_id.is_some()
+                        {
+                            runtime = admit_runtime_create(
+                                state,
+                                user,
+                                org_id,
+                                &mut body,
+                                isolation_tier,
+                            )
+                            .await?;
+                        }
+                        timeouts::validate(&body, &runtime.profile)?;
+                    }
+                    body.project_spec.validate().map_err(invalid_project_spec)?;
+                    ensure_current_platform_runtime_support(&body)?;
+                    validate_environment_repository_mounts(&body.project_spec.repositories)?;
+                    validate_workspace_root_repository(
+                        &body.project_spec.repositories,
+                        isolation_tier,
+                        &state.sandbox_cfg.runtime_profile,
+                    )?;
 
-                let prefetch = inline_warm::InlineWarmPrefetch::with_preset_template_config(
-                    prefetch,
-                    preset_template_config,
-                );
-                let inline = inline_warm::try_inline_warm_create(
-                    state,
-                    &env,
-                    prefetch,
-                    Some(org_mutation_lease.as_ref()),
-                    body.inline_created_audit.take(),
-                )
+                    let cpu = body.project_spec.resources.cpu_millicores.unwrap();
+                    let memory_mib = body.project_spec.resources.memory_mib.unwrap();
+                    let disk_gib = body.project_spec.resources.disk_gib.unwrap();
+                    let ttl = match body.ttl_seconds {
+                        Some(t) => Some(t),
+                        None => preset
+                            .as_ref()
+                            .and_then(|preset| preset.default_ttl_seconds),
+                    };
+
+                    validate_environment_resources(
+                        Some(cpu),
+                        Some(memory_mib),
+                        Some(disk_gib),
+                        ttl,
+                    )?;
+                    validate_confidential_storage_size(isolation_tier, disk_gib)?;
+                    validate_source_snapshot_request(
+                        &body,
+                        isolation_tier,
+                        &state.sandbox_cfg.volume_snapshot_class,
+                    )?;
+                    let cpu = resource_i32(u64::from(cpu), "cpu_millicores")?;
+                    let memory_mib = resource_i32(memory_mib, "memory_mib")?;
+                    let disk_gib = resource_i32(disk_gib, "disk_gib")?;
+                    let quota = crate::quota::admission_quota_from_row(
+                        pool,
+                        org_id,
+                        Some(org_admission.quota_row),
+                    )
+                    .await?;
+                    let preset_template_config = preset
+                        .as_ref()
+                        .and_then(|p| p.sandbox_template_config.clone());
+                    let direct_warm = inline_warm::prepare_direct_warm_insert(
+                        state,
+                        &body,
+                        preset_template_config.as_ref(),
+                    )
+                    .await;
+
+                    let (env, prefetch) = insert_environment_with_inline_row(
+                        pool,
+                        InsertEnvironmentParams {
+                            credit_enforcement: state.credit_enforcement,
+                            org_id,
+                            user,
+                            preset_id: preset.as_ref().map(|preset| preset.id.as_str()),
+                            preset_name: preset.as_ref().map(|preset| preset.name.as_str()),
+                            env_type: "sandbox",
+                            name: body.name.clone(),
+                            cpu_millicores: cpu,
+                            memory_mb: memory_mib,
+                            disk_gb: disk_gib,
+                            isolation_tier,
+                            ttl_seconds: ttl,
+                            body: &body,
+                            runtime,
+                            quota,
+                            standard_runtime: state.sandbox_cfg.standard_runtime.as_ref(),
+                        },
+                        direct_warm.as_ref(),
+                    )
+                    .await?;
+                    tracing::Span::current().record("environment_id", env.id.as_str());
+
+                    let prefetch = inline_warm::InlineWarmPrefetch::with_preset_template_config(
+                        prefetch,
+                        preset_template_config,
+                    );
+                    let inline = inline_warm::try_inline_warm_create(
+                        state,
+                        &env,
+                        prefetch,
+                        Some(org_mutation_lease.as_ref()),
+                        body.inline_created_audit.take(),
+                    )
+                    .await;
+                    if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
+                        return Ok(updated.map(|updated| *updated).unwrap_or(env));
+                    }
+                    if trigger_environment(state, &env.id, "create").await.is_err() {
+                        dispatch_ambiguous.store(true, Ordering::Release);
+                        return Err(coded(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            "failed to start environment lifecycle",
+                        ));
+                    }
+
+                    Ok(env)
+                }
                 .await;
-                if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
-                    return Ok(updated.map(|updated| *updated).unwrap_or(env));
+                match result {
+                    Ok(environment) => Ok(environment),
+                    Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
+                        Err(OrganizationRuntimeMutationError::ambiguous(error))
+                    }
+                    Err(error) => Err(error.into()),
                 }
-                if trigger_environment(state, &env.id, "create").await.is_err() {
-                    dispatch_ambiguous.store(true, Ordering::Release);
-                    return Err(coded(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        "failed to start environment lifecycle",
-                    ));
-                }
-
-                Ok(env)
-            }
-            .await;
-            match result {
-                Ok(environment) => Ok(environment),
-                Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
-                    Err(OrganizationRuntimeMutationError::ambiguous(error))
-                }
-                Err(error) => Err(error.into()),
-            }
-        })
-    })
+            })
+        },
+    ))
     .await
 }
 

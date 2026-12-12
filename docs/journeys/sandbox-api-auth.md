@@ -27,6 +27,11 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
 | `sandbox-api-stop-revokes` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
 | `sandbox-api-local-vm-self-read` | #7193 | n/a (host local VM) | n/a | not yet observed |
 | `sandbox-api-local-vm-fail-closed` | #7193 | n/a (host local VM) | n/a | not yet observed |
+| `sandbox-spawn-opt-in-and-descendant-lifecycle` | #7192 | not yet observed | not yet observed | not yet observed |
+| `sandbox-spawn-depth-and-count-bounds` | #7192 | not yet observed | not yet observed | not yet observed |
+| `sandbox-spawn-egress-monotonicity` | #7192 | not yet observed | not yet observed | not yet observed |
+| `sandbox-spawn-descendant-isolation` | #7192 | not yet observed | not yet observed | not yet observed |
+| `sandbox-spawn-parent-cleanup` | #7192 | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -284,3 +289,58 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
 - **Gotchas:** Pass `L2`'s UUID directly to `cw info` to hit `GetEnvironment`
   rather than `ListEnvironments`.
 - **Observed:** Not yet observed.
+
+## 8. `sandbox-spawn-opt-in-and-descendant-lifecycle`: opt-in parent spawns, inspects, execs, edits files, stops, and deletes a child (#7192)
+
+- **Entry points:** `cw --cloud create --allow-spawn` from host; `cw whoami`,
+  `cw create`, `cw ls`, `cw info`, `cw exec`, `cw stop`, `cw rm` inside parent `P`.
+- **States to exercise:** Default sandbox (no `--allow-spawn`) vs opt-in parent `P`.
+- **Driving it:**
+  1. Inside default sandbox `A`, run `cw create --name denied` and confirm `403 sandbox_permission_denied`.
+  2. From host, create `P` with `cw --cloud create --name parent --allow-spawn --spawn-max-depth 1 --spawn-max-children 2`.
+  3. Inside `P` (no login, no `CODEWIRE_API_KEY`): `cw whoami` shows `self-read, sandbox:spawn`.
+  4. Inside `P`: `cw create --name child-1`, `cw ls` (shows only `child-1`), `cw info child-1`, `cw exec child-1 -- echo hi`, `cw stop child-1`, `cw rm child-1`.
+- **Proof:** Default sandbox cannot spawn; opt-in parent completes full descendant lifecycle over `/codewire/run/cw-api.sock` with zero credentials in guest.
+- **Observed:** not yet observed.
+
+## 9. `sandbox-spawn-depth-and-count-bounds`: depth cap and per-root child cap are enforced (#7192)
+
+- **Entry points:** `cw whoami` and `cw create` inside `child-1` and `P`.
+- **States to exercise:** Leaf child at `spawn_depth == spawn_max_depth`, and parent at `spawn_max_children`.
+- **Driving it:**
+  1. Inside `child-1` (depth `1` of max `1`): `cw whoami` shows `self-read` only (no `sandbox:spawn`) and `cw create --name grandchild` is refused with `403`.
+  2. Inside `P` (max children `2`): create `child-1` and `child-2`, then attempt `cw create --name child-3` and confirm refusal naming the child cap.
+- **Proof:** Fork-bomb depth and fan-out limits hold.
+- **Observed:** not yet observed.
+
+## 10. `sandbox-spawn-egress-monotonicity`: child egress cannot widen beyond parent (#7192)
+
+- **Entry points:** `cw create` inside a `--policy locked --allow-spawn` parent `PL`.
+- **States to exercise:** Omitted `--policy` (inherits `locked`) vs explicit `--policy open` (refused).
+- **Driving it:**
+  1. Create `PL` with `--policy locked --allow-spawn`.
+  2. Inside `PL`: `cw create --name locked-child` succeeds and `cw info locked-child` shows `locked`.
+  3. Inside `PL`: `cw create --name escape-child --policy open` is refused with `403 sandbox_permission_denied`.
+- **Proof:** Child inherits parent's restricted egress and cannot widen it.
+- **Observed:** not yet observed.
+
+## 11. `sandbox-spawn-descendant-isolation`: parent cannot inspect, exec, stop, or delete siblings or unrelated sandboxes (#7192)
+
+- **Entry points:** `cw ls`, `cw info`, `cw exec`, `cw stop`, `cw rm` inside `P`.
+- **States to exercise:** Sibling sandbox `B` in the same org alongside `P` and `child-1`.
+- **Driving it:**
+  1. Inside `P`: `cw ls` does not include `B` or `P`.
+  2. Inside `P`: `cw info "$B_ID"`, `cw exec "$B_ID" -- id`, `cw stop "$B_ID"`, `cw rm "$B_ID"` all fail with `403 sandbox_permission_denied`.
+- **Proof:** Descendant-only boundary holds across every `Spawn` RPC.
+- **Observed:** not yet observed.
+
+## 12. `sandbox-spawn-parent-cleanup`: stopping or deleting parent cleans up descendants (#7192)
+
+- **Entry points:** `cw --cloud stop P` and `cw --cloud rm P` from host.
+- **States to exercise:** Running descendant `child-1` under `P`.
+- **Driving it:**
+  1. Create `child-1` inside `P` and confirm both are `running`.
+  2. Stop `P` from host; confirm `child-1` transitions to `stopped`.
+  3. Delete `P` from host; confirm `child-1` transitions to `destroyed`.
+- **Proof:** No orphaned running or live descendants remain after parent stop or delete.
+- **Observed:** not yet observed.

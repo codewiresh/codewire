@@ -68,6 +68,12 @@ pub fn is_sandbox_api_token(token: &str) -> bool {
     token.starts_with(SANDBOX_API_TOKEN_PREFIX)
 }
 
+/// Default and hard upper bounds for Phase 2 opt-in `sandbox:spawn` (#7192).
+pub const DEFAULT_SPAWN_MAX_DEPTH: i32 = 1;
+pub const MAX_SPAWN_MAX_DEPTH: i32 = 3;
+pub const DEFAULT_SPAWN_MAX_CHILDREN: i32 = 5;
+pub const MAX_SPAWN_MAX_CHILDREN: i32 = 20;
+
 /// Capabilities a [`SandboxPrincipal`] may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxCapability {
@@ -80,6 +86,9 @@ pub enum SandboxCapability {
     /// Agent-to-agent Mesh peer command execution, session launch, and
     /// terminal messaging on the Sandbox's own Mesh network (#7478).
     MeshCommand,
+    /// Opt-in delegated creation and management of strict descendant Sandboxes
+    /// (`docs/dev/SANDBOX-API-AUTH.md`, Phase 2, #7192).
+    Spawn,
 }
 
 impl SandboxCapability {
@@ -88,6 +97,7 @@ impl SandboxCapability {
             Self::SelfRead => 1 << 0,
             Self::MeshMessage => 1 << 1,
             Self::MeshCommand => 1 << 2,
+            Self::Spawn => 1 << 3,
         }
     }
 
@@ -96,6 +106,7 @@ impl SandboxCapability {
             Self::SelfRead => "self-read",
             Self::MeshMessage => "mesh-message",
             Self::MeshCommand => "mesh-command",
+            Self::Spawn => "sandbox:spawn",
         }
     }
 }
@@ -107,7 +118,8 @@ pub struct SandboxCapabilities(u32);
 impl SandboxCapabilities {
     const ALL_KNOWN_BITS: u32 = SandboxCapability::SelfRead.bit()
         | SandboxCapability::MeshMessage.bit()
-        | SandboxCapability::MeshCommand.bit();
+        | SandboxCapability::MeshCommand.bit()
+        | SandboxCapability::Spawn.bit();
 
     pub const fn self_read() -> Self {
         Self(SandboxCapability::SelfRead.bit())
@@ -115,6 +127,14 @@ impl SandboxCapabilities {
 
     pub const fn with(self, capability: SandboxCapability) -> Self {
         Self(self.0 | capability.bit())
+    }
+
+    pub const fn with_spawn(self, can_spawn: bool) -> Self {
+        if can_spawn {
+            self.with(SandboxCapability::Spawn)
+        } else {
+            self
+        }
     }
 
     /// Capabilities for a Sandbox attached to a Mesh network with the given
@@ -159,6 +179,7 @@ impl SandboxCapabilities {
             SandboxCapability::SelfRead,
             SandboxCapability::MeshMessage,
             SandboxCapability::MeshCommand,
+            SandboxCapability::Spawn,
         ] {
             if self.allows(capability) {
                 out.push(capability.as_str());

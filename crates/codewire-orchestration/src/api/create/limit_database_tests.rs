@@ -576,3 +576,305 @@ async fn db_organization_creates_stop_at_the_daily_count_and_a_taken_slug_spends
     .await;
     db.finish(result).await
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_spawn_env(
+    pool: &PgPool,
+    id: &str,
+    org_id: &str,
+    user_id: &str,
+    name: &str,
+    state: &str,
+    parent_id: Option<&str>,
+    root_id: Option<&str>,
+    depth: i32,
+    max_depth: i32,
+    max_children: i32,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO environments \
+             (id, org_id, created_by, name, type, state, desired_state, project_spec, \
+              parent_environment_id, root_environment_id, \
+              spawn_depth, spawn_max_depth, spawn_max_children) \
+         VALUES ($1, $2, $3, $4, 'sandbox', $5, 'started', \
+                 '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb, \
+                 $6, $7, $8, $9, $10)",
+    )
+    .bind(id)
+    .bind(org_id)
+    .bind(user_id)
+    .bind(name)
+    .bind(state)
+    .bind(parent_id)
+    .bind(root_id)
+    .bind(depth)
+    .bind(max_depth)
+    .bind(max_children)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_sandbox_spawn_enforces_depth_count_egress_and_descendant_isolation()
+-> anyhow::Result<()> {
+    use crate::api::spawn::{
+        SpawnConfig, enforce_root_child_cap_in, list_descendants_for_cascade,
+        prepare_sandbox_spawn_create, resolve_strict_descendant_id,
+    };
+    use codewire_server_core::sandbox_api_token::{SandboxCapabilities, SandboxPrincipal};
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        seed_user(pool, "spawn-user").await?;
+        seed_org(pool, "spawn-org", "spawn-user", OrgBillingSeed::FREE).await?;
+        seed_org(pool, "other-org", "spawn-user", OrgBillingSeed::FREE).await?;
+
+        seed_spawn_env(
+            pool,
+            "env-root",
+            "spawn-org",
+            "spawn-user",
+            "root",
+            "running",
+            None,
+            None,
+            0,
+            2,
+            2,
+        )
+        .await?;
+        seed_spawn_env(
+            pool,
+            "env-sibling",
+            "spawn-org",
+            "spawn-user",
+            "sibling",
+            "running",
+            None,
+            None,
+            0,
+            0,
+            0,
+        )
+        .await?;
+        seed_spawn_env(
+            pool,
+            "env-other",
+            "other-org",
+            "spawn-user",
+            "other",
+            "running",
+            None,
+            None,
+            0,
+            0,
+            0,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform_environment_network_policies (environment_id, builtin) \
+             VALUES ('env-root', 'locked')",
+        )
+        .execute(pool)
+        .await?;
+
+        let principal = |env_id: &str, name: &str| SandboxPrincipal {
+            environment_id: env_id.into(),
+            environment_name: Some(name.into()),
+            pod_uid: "pod-1".into(),
+            org_id: "spawn-org".into(),
+            creator_user_id: "spawn-user".into(),
+            generation: 1,
+            capabilities: SandboxCapabilities::self_read().with_spawn(true),
+        };
+        let mut child_body = CreateEnvironmentBody {
+            project_spec: codewire_project::ProjectSpec {
+                image: "debian:bookworm-slim".into(),
+                working_directory: "/workspace".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        prepare_sandbox_spawn_create(pool, &principal("env-root", "root"), &mut child_body).await?;
+        anyhow::ensure!(child_body.network_policy.as_deref() == Some("locked"));
+        anyhow::ensure!(
+            child_body.spawn
+                == SpawnConfig {
+                    parent_environment_id: Some("env-root".into()),
+                    root_environment_id: Some("env-root".into()),
+                    spawn_depth: 1,
+                    spawn_max_depth: 2,
+                    spawn_max_children: 2,
+                }
+        );
+
+        let mut open_escape = child_body.clone();
+        open_escape.network_policy = Some("open".into());
+        anyhow::ensure!(
+            refusal(
+                prepare_sandbox_spawn_create(
+                    pool,
+                    &principal("env-root", "root"),
+                    &mut open_escape
+                )
+                .await
+            )
+            .is_some_and(|(code, _)| code == "sandbox_permission_denied")
+        );
+
+        seed_spawn_env(
+            pool,
+            "env-c1",
+            "spawn-org",
+            "spawn-user",
+            "child-1",
+            "running",
+            Some("env-root"),
+            Some("env-root"),
+            1,
+            2,
+            2,
+        )
+        .await?;
+        seed_spawn_env(
+            pool,
+            "env-gc1",
+            "spawn-org",
+            "spawn-user",
+            "grandchild-1",
+            "running",
+            Some("env-c1"),
+            Some("env-root"),
+            2,
+            2,
+            2,
+        )
+        .await?;
+
+        let mut leaf_attempt = CreateEnvironmentBody::default();
+        leaf_attempt.project_spec.image = "debian:bookworm-slim".into();
+        anyhow::ensure!(
+            refusal(
+                prepare_sandbox_spawn_create(
+                    pool,
+                    &principal("env-gc1", "grandchild-1"),
+                    &mut leaf_attempt
+                )
+                .await
+            )
+            .is_some_and(|(code, detail)| code == "sandbox_permission_denied"
+                && detail.contains("depth limit"))
+        );
+
+        let mut tx = pool.begin().await?;
+        anyhow::ensure!(
+            refusal(enforce_root_child_cap_in(&mut tx, "env-root", 2).await)
+                .is_some_and(|(code, detail)| code == "sandbox_permission_denied"
+                    && detail.contains("descendant limit"))
+        );
+        tx.rollback().await?;
+        sqlx::query("UPDATE environments SET state = 'destroyed' WHERE id = 'env-gc1'")
+            .execute(pool)
+            .await?;
+        let mut tx = pool.begin().await?;
+        enforce_root_child_cap_in(&mut tx, "env-root", 2).await?;
+        tx.rollback().await?;
+
+        anyhow::ensure!(
+            resolve_strict_descendant_id(pool, "spawn-org", "env-root", "child-1")
+                .await?
+                .as_deref()
+                == Some("env-c1")
+        );
+        anyhow::ensure!(
+            resolve_strict_descendant_id(pool, "spawn-org", "env-root", "env-gc1")
+                .await?
+                .as_deref()
+                == Some("env-gc1")
+        );
+        for forbidden in ["self", "env-root", "env-sibling", "sibling", "env-other"] {
+            anyhow::ensure!(
+                resolve_strict_descendant_id(pool, "spawn-org", "env-root", forbidden)
+                    .await?
+                    .is_none(),
+                "{forbidden}"
+            );
+        }
+        anyhow::ensure!(
+            resolve_strict_descendant_id(pool, "spawn-org", "env-c1", "env-root")
+                .await?
+                .is_none()
+        );
+        anyhow::ensure!(
+            list_descendants_for_cascade(pool, "spawn-org", "env-root", true).await?
+                == vec!["env-c1"]
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_sandbox_spawn_refuses_preset_repositories_while_allowing_image_presets()
+-> anyhow::Result<()> {
+    use crate::api::spawn::SpawnConfig;
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        seed_user(pool, "spawn-preset-user").await?;
+        seed_org(pool, "spawn-preset-org", "spawn-preset-user", OrgBillingSeed::FREE).await?;
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, slug, official, project_spec) VALUES \
+             ('preset-repo', 'spawn-preset-org', 'Repo Preset', 'repo-preset', false, \
+              '{\"schema_version\":1,\"image\":\"debian:bookworm-slim\",\"working_directory\":\"/workspace/app\",\"repositories\":[{\"source\":\"https://github.com/org/private.git\",\"destination\":\"/workspace/app\"}]}'::jsonb), \
+             ('preset-clean', 'spawn-preset-org', 'Clean Preset', 'clean-preset', false, \
+              '{\"schema_version\":1,\"image\":\"debian:bookworm-slim\",\"working_directory\":\"/workspace\"}'::jsonb)",
+        )
+        .execute(pool)
+        .await?;
+
+        let user = AuthUser {
+            user_id: "spawn-preset-user".into(),
+            org_id: Some("spawn-preset-org".into()),
+            is_admin: false,
+            via_api_key: true,
+        };
+        let spawned = SpawnConfig {
+            parent_environment_id: Some("env-parent".into()),
+            root_environment_id: Some("env-parent".into()),
+            spawn_depth: 1,
+            spawn_max_depth: 1,
+            spawn_max_children: 2,
+        };
+        let mut repo_preset_body = CreateEnvironmentBody {
+            preset_id: Some("preset-repo".into()),
+            spawn: spawned.clone(),
+            ..Default::default()
+        };
+        anyhow::ensure!(
+            refusal(
+                resolve_create_defaults(pool, &user, "spawn-preset-org", &mut repo_preset_body, "standard", None)
+                    .await
+                    .map(|_| ())
+            )
+            .is_some_and(|(code, _)| code == "sandbox_permission_denied")
+        );
+
+        let mut clean_preset_body = CreateEnvironmentBody {
+            preset_id: Some("preset-clean".into()),
+            spawn: spawned,
+            ..Default::default()
+        };
+        resolve_create_defaults(pool, &user, "spawn-preset-org", &mut clean_preset_body, "standard", None).await?;
+        anyhow::ensure!(clean_preset_body.project_spec.repositories.is_empty());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
