@@ -9,7 +9,7 @@ same steps on Production. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-08. Production does not enforce credit yet: it starts with
+Updated 2026-12-12. Production does not enforce credit yet: it starts with
 the first Production release after codewire/deploy#245.
 
 - **Dashboard Billing layout (#6350):** observed on Dev, 2026-12-06, Dev
@@ -52,8 +52,8 @@ the first Production release after codewire/deploy#245.
 | `billing-operator-notice` | not yet observed (#5358) | not yet observed |
 | `billing-notice` | sent once observed 2026-11-13 (#4087); failure backoff not observed | not yet observed |
 | `billing-stripe-delivery` | observed 2026-10-24 (#3263) and 2026-12-08 (`c45393c1f1`/`77066b9dfb`, #6659: `codewire_billing_stripe_webhook_endpoint_healthy=1` + live `customer.subscription.{created,updated,deleted}` deliveries) | endpoint created 2026-10-24 (`codewire_billing_stripe_webhook_endpoint_healthy=1` observed 2026-12-08); live delivery not yet observed |
-| `billing-plan-subscribe` | observed 2026-12-08 (`c45393c1f1`/`77066b9dfb`, #6659, #6350) | not yet observed |
-| `billing-plan-allowance-draw` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
+| `billing-plan-subscribe` | observed 2026-12-08 (`c45393c1f1`/`77066b9dfb`, #6659, #6350) and 2026-12-12 (`732d48f0a1`, #7412 Ultra) | not yet observed |
+| `billing-plan-allowance-draw` | observed 2026-12-08 (`77066b9dfb`, #6659) and 2026-12-12 (`732d48f0a1`, #7412 Ultra) | not yet observed |
 | `billing-plan-switch-and-cancel` | observed 2026-12-08 (`77066b9dfb`, #6659; `past_due` failed renewal not induced live) | not yet observed |
 | `billing-plan-quotas` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
 | `billing-create-rate-limits` | observed 2026-12-07 at `2176b94711` (#7338) | not yet observed |
@@ -631,7 +631,9 @@ Issue: #6659, #7412. The rule is [`docs/dev/BILLING.md`](../dev/BILLING.md),
   - Dev, 2026-12-09 (`7f56e5c277`, `promote-dev` `#103568`, `dashboard@sha256:2a4e4f03001d`, `services@sha256:279c69897ca9`, migration `0105` applied, headless Chromium at `1440×900` and `390×844`, #7412):
     - `billing_plan_definitions` verified live in Dev Postgres: `ultra` (`$500/mo`, `$1,250` included compute, unlimited concurrent sandboxes, 16 vCPU / 32 GiB / 200 GiB, unlimited teammates), `payg` (`max_concurrent_sandboxes=10`), and `pro` (`max_concurrent_sandboxes=50`).
     - `/pricing` bento page and Compare Plans table, `/{slug}/onboarding/plan` (including `/signup?plan=ultra` → `codewire_onboarding_plan=ultra` → `Selected` badge on **Ultra**), and `/{slug}/billing/` `#switch-plan-dialog` all rendered **Ultra · $500 / month** (`$1,250/mo compute`, unlimited sandboxes, `16 vCPU, 32 GB RAM`, unlimited teammates), **Pro · $40 / month** (`Up to 50 sandboxes`), and **Pay as you go · $0 / month** (`Up to 10 sandboxes`) with zero horizontal overflow (`1440/1440` and `390/390`), dialog fit (`dlgFits=true`), and zero console/page/HTTP errors.
-    - Live Ultra Stripe Hosted Checkout & allowance draw not yet triggered on Dev.
+  - Dev, 2026-12-12 (`732d48f0a1`, `codewire/deploy` `53e94225`, `dashboard@sha256:195fc8847689`, `services@sha256:3733eba81b95`, `cw v0.4.80`, headless Chromium at `1440×900` and `390×844`, Stripe test card `4242 4242 4242 4242`, synthetic scratch account `success+cw-ultrawalk-1212@simulator.amazonses.com` and Regular-rate-card scratch organization `cw-ultra-1212-tdpwx`, deleted cleanly afterwards with 0 leftovers, #7412):
+    - **Ultra via Stripe Hosted Checkout:** clicking **Choose Ultra** on `/cw-ultra-1212-tdpwx/onboarding/plan?flow=org` auto-created and cached Ultra's recurring `$500/month` Stripe test price (`price_1UlwenIezUhNxMWsT6REeM3H`) and opened Stripe Hosted Checkout (`Subscribe to Codewire Ultra $500.00 per month`); completing Checkout returned synchronously to `/cw-ultra-1212-tdpwx/`, activated `billing_plan=ultra`, `billing_status=active`, subscription `sub_1UlwrJIezUhNxMWsZyWRCdoa`, invoice `in_1UlwrHIezUhNxMWs6myoDI9Y`, renewal `2027-01-12T20:25:31Z`, and `$1,250.00` monthly compute allowance (`1,250,000,000,000` nano-USD) with `0` `billing_top_ups` rows (`credit_exhausted_at=NULL`), alongside live `checkout.session.completed`, `customer.subscription.created`, and `invoice.{created,finalized,paid}` Stripe webhook deliveries (and `customer.subscription.deleted` upon `cw org delete` cleanup).
+    - On `/cw-ultra-1212-tdpwx/billing/`, `.cw-plan-card` rendered `Ultra Plan` + `Active` on the same line as **Switch plan** and **Manage in Stripe ↗** at `1440×900` (`$500 / month · Renews Jan 12, 2027 on Visa •••• 4242`, `$0.00 / $1250.00 used`, `Allowance remaining $1250.00`, `Extra prepaid credit $20.00`, `Auto top-up On · $20`) with boxless `dl.cw-stat-grid.cw-stat-grid--plain` (`background: rgba(0, 0, 0, 0)`, `border: 0px`, `border-radius: 0px`), `0` `.cw-card` boxes, `0` horizontal overflow (`1440/1440` and `390/390`), and `0` console/page/HTTP errors.
   - Production: not yet observed.
 
 ## 14. `billing-plan-allowance-draw`: monthly allowance draws before prepaid credit
@@ -686,6 +688,9 @@ Issue: #6659, #7412.
       `onboarding-plan` and `onboarding-waiting-and-activation` (`0`
       `billing_top_ups` rows, `credit_exhausted_at = NULL`). Renewal rollover
       reset not waited a full month live on Dev (covered by billing tests).
+  - Dev, 2026-12-12 (`732d48f0a1`, `codewire/deploy` `53e94225`, `services@sha256:3733eba81b95`, `cw v0.4.80`, synthetic scratch Ultra organization `cw-ultra-1212-tdpwx`, deleted cleanly afterwards with 0 leftovers, #7412):
+    - Starting with `$1,250.00` (`1,250,000,000,000` nano-USD) in `billing_plan_allowances` and `$20.00` (`20,000,000,000` nano-USD `signup_credit`) in `billing_credit_balances`, created scratch cloud Sandbox `ultra-draw-tdpwx` (`4806c1a2-b8ac-4a7d-b7cd-f4e293525bd6`, `2 vCPU / 8 GiB / 120 GiB`).
+    - After one 60 s metering tick, `billing_plan_allowances.drawn_nano_usd` rose from `0` to `3,905,894` nano-USD while `billing_credit_balances.balance_nano_eur` remained untouched at exact `20,000,000,000` (`0` negative `billing_credit_ledger` rows, `0` `billing_top_ups` rows), and `cw cost` reported `Plan: Ultra — Monthly allowance: $1249.996094 remaining of $1250.00` alongside `Balance $20.00 / This month $0.00`.
   - Production: not yet observed.
 
 ## 15. `billing-plan-switch-and-cancel`: switch plans or cancel

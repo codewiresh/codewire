@@ -189,7 +189,7 @@ Every metered Cloud organization runs on one of four USD plans defined in
   allowance per billing cycle (does not roll over). Unlimited concurrent cloud
   Sandboxes, up to 16 vCPU / 32 GB RAM / 200 GB disk per Sandbox, unlimited
   team members.
-- **`ultra` (Ultra, $500/month, #7412, not yet observed):** includes
+- **`ultra` (Ultra, $500/month, #7412):** includes
   `$1,250/month` of cloud compute allowance per billing cycle (does not roll
   over). Unlimited concurrent cloud Sandboxes, up to 16 vCPU / 32 GB RAM /
   200 GB disk per Sandbox, unlimited team members.
