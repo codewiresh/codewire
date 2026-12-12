@@ -285,7 +285,7 @@
               },
               "requests": {
                 "cpu": "1500m",
-                "ephemeral-storage": "8Gi",
+                "ephemeral-storage": "512Mi",
                 "memory": "4096Mi"
               }
             },

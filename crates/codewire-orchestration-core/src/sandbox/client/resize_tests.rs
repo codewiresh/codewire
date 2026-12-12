@@ -145,7 +145,7 @@ fn warm_claimed_standard_sandbox_8gib_to_16gib_updates_vm_env_and_preserves_vmm_
     assert_eq!(resources["limits"]["cpu"], "3000m");
     assert_eq!(resources["limits"]["memory"], "17408Mi");
     assert_eq!(resources["limits"]["codewire.sh/kvm"], "1");
-    assert_eq!(resources["requests"]["ephemeral-storage"], "8Gi");
+    assert_eq!(resources["requests"]["ephemeral-storage"], "512Mi");
     assert_eq!(resources["limits"]["ephemeral-storage"], "8Gi");
 
     let expected = StandardSizing::compute(2_000, 16_384, 120, CpuSharingRatio::NONE);

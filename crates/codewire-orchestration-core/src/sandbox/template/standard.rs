@@ -1053,6 +1053,13 @@ pub(super) fn validate(opts: &TemplateOpts) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Minimal kubelet `ephemeral-storage` request for `standard` Cloud Hypervisor
+/// Pods: guest rootfs, state, Docker, and `/workspace` disks all live on the
+/// workspace PVC rather than containerd ephemeral storage, so requesting 8 GiB
+/// per Pod artificially caps node Pod density (`Insufficient ephemeral-storage`)
+/// well below available RAM and `maxPods`. The 8 GiB limit stays intact.
+const STANDARD_EPHEMERAL_STORAGE_REQUEST: &str = "512Mi";
+
 /// The one container and its Pod. The container's requests are the user's
 /// size, as on the other profiles, because billing reads them; its limits add
 /// the VM process and the runtime beside the guest.
@@ -1089,7 +1096,7 @@ pub(super) fn pod_spec(
             "requests": {
                 "cpu": sizing.cpu_request,
                 "memory": sizing.memory_request,
-                "ephemeral-storage": format!("{WORKSPACE_EPHEMERAL_STORAGE_GI}Gi"),
+                "ephemeral-storage": STANDARD_EPHEMERAL_STORAGE_REQUEST,
             },
             "limits": {
                 "cpu": sizing.cpu_limit,
