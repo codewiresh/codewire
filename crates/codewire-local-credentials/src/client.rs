@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::time::Duration;
@@ -25,6 +24,7 @@ use workload_secrets::{
 };
 mod audit;
 mod bound_credential;
+mod connect;
 mod grants;
 mod metadata;
 mod profiles;
@@ -42,15 +42,13 @@ use crate::repository::{MAX_GIT_BUNDLE_BYTES, valid_git_selector};
 use crate::service::{REPOSITORY_PREPARATION_TIMEOUT, auth_kind_to_proto};
 use crate::transport::{
     AUTHORITY_PROTOCOL_VERSION, AuthorityRuntimeConfig, AuthorityRuntimeError,
-    INFO_REQUEST_TIMEOUT, MINIMUM_AUTHORITY_PROTOCOL_VERSION, connect_owner_only,
-    connect_owner_only_if_present, connect_owner_only_with_timeout, store_error_from_exit_status,
+    connect_owner_only_with_timeout,
 };
 use crate::{
     AccessProfileRecord, AccessProfileRevisionRecord, AuthorityProtectedStore,
     BrokerLeaseAuditDecision, BrokerLeaseAuditEvent, CredentialRecord,
     EnvironmentAccessBindingRecord, EnvironmentBrokerRuntime, LOCAL_OWNER_ID, LocalSecretProject,
     NewCredential, ResolvedWorkloadSecretMetadata, WorkloadSecretMetadata, WorkloadSecretSelection,
-    ensure_private_root,
 };
 
 const MAX_RPC_MESSAGE_BYTES: usize = MAX_PROTECTED_VALUE_BYTES + 64 * 1024;
@@ -204,180 +202,6 @@ impl std::fmt::Debug for LocalCredentialClient {
 }
 
 impl LocalCredentialClient {
-    /// Admit a currently running authority without starting one when its
-    /// endpoint is absent. A socket nothing listens on, left by an authority
-    /// that died, counts as absent and is left in place. Any other
-    /// unconnectable or incompatible endpoint fails closed without shutdown,
-    /// replacement or request replay. The legacy method signature is
-    /// retained; its spawner is never invoked.
-    pub async fn admit_existing_or_replace_with<F>(
-        config: &AuthorityRuntimeConfig,
-        _spawn: F,
-    ) -> Result<Option<Self>, AuthorityRuntimeError>
-    where
-        F: FnOnce(&AuthorityRuntimeConfig) -> Result<Child, AuthorityRuntimeError>,
-    {
-        config.validate()?;
-        match fs::symlink_metadata(&config.root) {
-            Ok(_) => {
-                ensure_private_root(&config.root).map_err(AuthorityRuntimeError::Credential)?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(AuthorityRuntimeError::InvalidPrivatePath),
-        }
-        match Self::connect_if_present(config).await {
-            Ok(Some(client)) => Ok(Some(client)),
-            Ok(None) => Self::connect_legacy(config).await,
-            Err(AuthorityRuntimeError::Connect) if endpoint_refuses_or_absent(config) => {
-                if socket_exists(config)? {
-                    Ok(None)
-                } else {
-                    Self::connect_legacy(config).await
-                }
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// An authority that a cw from before #2745 started still listens in the
-    /// credential root until it exits; use it while it runs. A new authority
-    /// starts only once it is gone, and removes its endpoint.
-    async fn connect_legacy(
-        config: &AuthorityRuntimeConfig,
-    ) -> Result<Option<Self>, AuthorityRuntimeError> {
-        let legacy = AuthorityRuntimeConfig {
-            socket_dir: config.root.clone(),
-            ..config.clone()
-        };
-        if legacy.socket() == config.socket() {
-            return Ok(None);
-        }
-        // No authority could bind a path over the limit.
-        if crate::transport::check_socket_path(&legacy.socket()).is_err() {
-            return Ok(None);
-        }
-        match Self::connect_if_present(&legacy).await {
-            Ok(Some(client)) => Ok(Some(client)),
-            Ok(None) => Ok(None),
-            Err(AuthorityRuntimeError::Connect) if endpoint_refuses_or_absent(&legacy) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Reuse a compatible authority, or start an owned child when the endpoint
-    /// is absent or nothing listens on it. A dead authority's socket is then
-    /// replaced only by the new authority after it takes the singleton lock,
-    /// which every live authority holds for its whole life, so a live one
-    /// keeps its socket. The client itself never unlinks anything, and any
-    /// other admission error never grants permission to shut an endpoint
-    /// down, unlink it or launch a replacement.
-    pub async fn connect_or_start_with<F, C>(
-        config: &AuthorityRuntimeConfig,
-        spawn: F,
-    ) -> Result<Self, AuthorityRuntimeError>
-    where
-        F: FnOnce(&AuthorityRuntimeConfig) -> Result<C, AuthorityRuntimeError>,
-        C: SpawnedAuthority,
-    {
-        config.prepare_root()?;
-        match Self::connect_if_present(config).await {
-            Ok(Some(client)) => return Ok(client),
-            Ok(None) => {
-                if let Some(client) = Self::connect_legacy(config).await? {
-                    return Ok(client);
-                }
-            }
-            Err(AuthorityRuntimeError::Connect) if endpoint_refuses_or_absent(config) => {}
-            Err(error) => return Err(error),
-        }
-
-        let mut child = spawn(config)?;
-        let mut child_exited = false;
-        let deadline = tokio::time::Instant::now() + AUTHORITY_START_TIMEOUT;
-        loop {
-            match Self::connect_if_present(config).await {
-                Ok(Some(client)) => return Ok(client),
-                Ok(None) | Err(AuthorityRuntimeError::Connect) => {}
-                Err(error) => {
-                    terminate_unadmitted_child(&mut child);
-                    return Err(error);
-                }
-            }
-            if !child_exited
-                && let Some(status) = child.try_wait().map_err(|_| AuthorityRuntimeError::Spawn)?
-            {
-                child_exited = true;
-                // A store failure is final for this start: the child held
-                // the singleton lock, so no other live authority is coming.
-                if let Some(error) = store_error_from_exit_status(status) {
-                    return Err(AuthorityRuntimeError::Credential(error));
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                if child_exited {
-                    return Err(AuthorityRuntimeError::Spawn);
-                }
-                terminate_unadmitted_child(&mut child);
-                return Err(AuthorityRuntimeError::StartTimeout);
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    pub async fn connect(config: &AuthorityRuntimeConfig) -> Result<Self, AuthorityRuntimeError> {
-        Self::over(connect_owner_only(config).await?).await
-    }
-
-    async fn connect_if_present(
-        config: &AuthorityRuntimeConfig,
-    ) -> Result<Option<Self>, AuthorityRuntimeError> {
-        match connect_owner_only_if_present(config).await? {
-            Some(channel) => Self::over(channel).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// A client whose control calls each run for at most `deadline`, so a
-    /// test can pass the control deadline without waiting out the real one.
-    #[cfg(test)]
-    pub(crate) async fn connect_with_request_deadline(
-        config: &AuthorityRuntimeConfig,
-        deadline: std::time::Duration,
-    ) -> Result<Self, AuthorityRuntimeError> {
-        Self::over(connect_owner_only_with_timeout(config, deadline).await?).await
-    }
-
-    async fn over(channel: tonic::transport::Channel) -> Result<Self, AuthorityRuntimeError> {
-        let mut inner = LocalCredentialAuthorityServiceClient::new(channel)
-            .max_decoding_message_size(MAX_RPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_RPC_MESSAGE_BYTES);
-        let response = tokio::time::timeout(
-            INFO_REQUEST_TIMEOUT,
-            inner.get_authority_info(v1::GetAuthorityInfoRequest {}),
-        )
-        .await
-        .map_err(|_| AuthorityRuntimeError::Connect)?
-        .map_err(|_| AuthorityRuntimeError::Connect)?
-        .into_inner();
-        // An authority in the supported range keeps serving after an update.
-        if !(MINIMUM_AUTHORITY_PROTOCOL_VERSION..=AUTHORITY_PROTOCOL_VERSION)
-            .contains(&response.protocol_version)
-        {
-            return Err(AuthorityRuntimeError::ProtocolMismatch);
-        }
-        let info = AuthorityInfo {
-            protocol_version: response.protocol_version,
-            protected_store_persistence: persistence_from_proto(
-                response.protected_store_persistence,
-            )
-            .map_err(|_| AuthorityRuntimeError::ProtocolMismatch)?,
-            protected_store: store_from_proto(&response.protected_store_backend)?,
-            broker_runner_protocol: (response.broker_runner_protocol != 0)
-                .then_some(response.broker_runner_protocol),
-        };
-        Ok(Self { inner, info })
-    }
-
     pub fn info(&self) -> AuthorityInfo {
         self.info.clone()
     }
@@ -1341,44 +1165,6 @@ fn broker_lease_audit_event_from_proto(
         profile_revision: event.profile_revision,
         credential_revocation_generation: event.credential_revocation_generation,
     })
-}
-
-fn store_from_proto(value: &str) -> Result<Option<AuthorityProtectedStore>, AuthorityRuntimeError> {
-    if value.is_empty() {
-        return Ok(None);
-    }
-    AuthorityProtectedStore::from_record(value)
-        .map(Some)
-        .ok_or(AuthorityRuntimeError::ProtocolMismatch)
-}
-
-fn terminate_unadmitted_child(child: &mut impl SpawnedAuthority) {
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-/// Nothing listens on the endpoint: either a stale socket left by an authority
-/// that is no longer running, or an endpoint that vanished as a retiring
-/// authority finished shutting down.
-fn endpoint_refuses_or_absent(config: &AuthorityRuntimeConfig) -> bool {
-    matches!(
-        std::os::unix::net::UnixStream::connect(config.socket()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-            )
-    )
-}
-
-fn socket_exists(config: &AuthorityRuntimeConfig) -> Result<bool, AuthorityRuntimeError> {
-    match fs::symlink_metadata(config.socket()) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(AuthorityRuntimeError::InvalidPrivateSocket),
-    }
 }
 
 fn credential_selector(id: &CredentialId) -> v1::CredentialSelector {

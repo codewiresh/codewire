@@ -9,12 +9,12 @@ format is in [README.md](README.md). Issue: #4980.
 
 ## Where it stands
 
-Updated 2026-11-22.
+Updated 2026-12-12.
 
 | ID | Linux | macOS |
 | --- | --- | --- |
 | `local-vm-runtime-upgrade` | observed working from v0.4.21 to v0.4.22: the moved start with its line, `cw upgrade --vms`, the guest cw, the checkpoint listing, restore and fork refusals, the disk-snapshot fork and removal; a restore before the move is served by v0.4.21 (#5243) | observed working from v0.4.21 to v0.4.22: the moved start with its line, `cw upgrade --vms`, the moved restart, the guest cw, the disk-snapshot fork and removal; with #5088, a failed move retried |
-| `local-vm-upgrade-credentials` | not yet observed (#5238): failure observed from v0.4.15 to v0.4.21, 2026-11-17 | not yet observed |
+| `local-vm-upgrade-credentials` | not yet observed (#5238): failure observed from v0.4.15 to v0.4.21, 2026-11-17 | `cw upgrade --cli --vms` authority + broker + runtime handover observed working from v0.4.59 to v0.4.80 (#7390; failure observed from v0.4.59 to v0.4.63); remaining #5238 steps not yet observed |
 
 ## 1. `local-vm-runtime-upgrade`: an upgrade across a guest ABI change
 
@@ -400,5 +400,29 @@ Issue: #5238. The spec is "Credentials after an upgrade" in
     `vm_start_failed` line. A create of that name that then succeeded
     removed it. With a `cw` built from `main` before it, the same failed
     create left only the supervisor's log.
+  - macOS 27.2.1 `arm64` (Apple silicon), 2026-12-12, in an isolated scratch
+    `HOME` (`local_credential_store = "file"`) with a running local VM (`demo`)
+    bound to a local profile containing an intercepted HTTP credential so
+    v0.4.59's authority (protocol 40, runner protocol 19, runtime
+    `fa83cd13c1ba`) ran a live `__local-credential-broker` child (#7390):
+    - **Observed at the pre-fix release (v0.4.59 to v0.4.63):**
+      `cw upgrade --cli --version v0.4.63 --vms` stopped `demo` and failed its
+      restart before runtime installation with `cw: local VM demo did not start:
+      connect to local credential authority: local credential authority private
+      socket is invalid`, leaving `demo` `stopped` because v0.4.63 started the
+      replacement authority as soon as v0.4.59's gRPC listener stopped
+      accepting while v0.4.59 was still draining its broker child and unlinking
+      `authority.sock`.
+    - **Observed on the delivered fix (v0.4.59 to v0.4.80):** from the same
+      v0.4.59 state (`demo` running with a live `__local-credential-broker`
+      child at generation 1 and `/workspace/marker` written),
+      `cw upgrade --cli --vms` upgraded `cw` to v0.4.80, stopped `demo`, waited
+      for v0.4.59's authority singleton lock release, started v0.4.80's
+      authority (protocol 42, runner protocol 20) with `0600` sockets,
+      installed the pinned local VM runtime `7ef6661af8d5`, recorded
+      `cw_runtime_move` in `supervisor.log` and `broker_ready` for generation 2
+      in `brokers.log` (388 ms), and restarted `demo` cleanly (`state=running`,
+      `/workspace/marker` intact, guest `cw --version` = `cw v0.4.80`),
+      followed by exact-ID `cw --local rm --yes`.
   - Steps 7 to 10 as written, an upgrade between two releases, and their
     proofs: not yet observed (#5238 part 3).

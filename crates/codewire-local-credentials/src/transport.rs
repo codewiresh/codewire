@@ -517,12 +517,18 @@ fn bind_private_socket(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundSockets {
+    primary: SocketIdentity,
+    legacy: Option<SocketIdentity>,
+}
+
 pub(crate) fn bind_owner_only(
     config: &AuthorityRuntimeConfig,
 ) -> Result<
     (
         impl Stream<Item = Result<UnixStream, io::Error>> + Send + 'static,
-        SocketIdentity,
+        BoundSockets,
     ),
     AuthorityRuntimeError,
 > {
@@ -535,7 +541,7 @@ pub(crate) fn bind_owner_only_for_uid(
 ) -> Result<
     (
         impl Stream<Item = Result<UnixStream, io::Error>> + Send + 'static,
-        SocketIdentity,
+        BoundSockets,
     ),
     AuthorityRuntimeError,
 > {
@@ -553,21 +559,24 @@ pub(crate) fn bind_owner_only_for_uid(
     {
         fs::remove_file(&legacy).map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
     }
-    let (listener, identity) = bind_private_socket(&socket)?;
+    let (listener, primary) = bind_private_socket(&socket)?;
     // A supervisor from before #2735 (v0.3.388's) dials the credential root's
     // own socket, and it keeps serving its VMs after a cw update: listen
     // there too, so they keep their credentials when this cw's authority
     // replaces theirs. A root whose path is too long never had one there.
-    let legacy = (legacy != socket && check_socket_path(&legacy).is_ok())
-        .then(|| {
-            bind_private_socket(&legacy)
-                .ok()
-                .map(|(listener, _)| listener)
-        })
-        .flatten();
+    let (legacy_listener, legacy_identity) = match (legacy != socket
+        && check_socket_path(&legacy).is_ok())
+    .then(|| bind_private_socket(&legacy).ok())
+    .flatten()
+    {
+        Some((listener, identity)) => (Some(listener), Some(identity)),
+        None => (None, None),
+    };
     let accepted = futures::stream::select(
         UnixListenerStream::new(listener),
-        futures::StreamExt::flatten(futures::stream::iter(legacy.map(UnixListenerStream::new))),
+        futures::StreamExt::flatten(futures::stream::iter(
+            legacy_listener.map(UnixListenerStream::new),
+        )),
     );
     let incoming = accepted.filter_map(move |result| match result {
         Ok(stream) => match stream.peer_cred() {
@@ -577,7 +586,13 @@ pub(crate) fn bind_owner_only_for_uid(
         },
         Err(error) => Some(Err(error)),
     });
-    Ok((incoming, identity))
+    Ok((
+        incoming,
+        BoundSockets {
+            primary,
+            legacy: legacy_identity,
+        },
+    ))
 }
 
 pub(crate) async fn connect_owner_only(
@@ -586,21 +601,16 @@ pub(crate) async fn connect_owner_only(
     connect_owner_only_with_timeout(config, REQUEST_TIMEOUT).await
 }
 
-/// Connect to the authority only when its socket is present. Returns `Ok(None)`
-/// if the socket does not exist (including when a retiring authority just
-/// unlinked it), while still failing closed with `InvalidPrivateSocket` for any
-/// present entry that is not an owner-only `0o600` Unix socket.
-pub(crate) async fn connect_owner_only_if_present(
+pub(crate) async fn connect_owner_only_for_identity(
     config: &AuthorityRuntimeConfig,
-) -> Result<Option<Channel>, AuthorityRuntimeError> {
+    identity: SocketIdentity,
+) -> Result<Channel, AuthorityRuntimeError> {
     config.validate()?;
-    let socket = config.socket();
-    let Some(identity) = SocketIdentity::capture_if_present(&socket)? else {
-        return Ok(None);
-    };
-    connect_with_connector(connector_for_identity(socket, identity), REQUEST_TIMEOUT)
-        .await
-        .map(Some)
+    connect_with_connector(
+        connector_for_identity(config.socket(), identity),
+        REQUEST_TIMEOUT,
+    )
+    .await
 }
 
 /// A channel whose calls may each run for `timeout`. Control calls use the
@@ -689,11 +699,18 @@ fn connector_for_identity(
 
 pub(crate) fn remove_bound_socket(
     config: &AuthorityRuntimeConfig,
-    identity: &SocketIdentity,
+    bound: &BoundSockets,
 ) -> Result<(), AuthorityRuntimeError> {
-    let socket = config.socket();
-    identity.revalidate(&socket)?;
-    fs::remove_file(socket).map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)
+    let remove_one = |path: PathBuf, identity: &SocketIdentity| {
+        identity.revalidate(&path)?;
+        fs::remove_file(path).map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)
+    };
+    let primary = remove_one(config.socket(), &bound.primary);
+    let legacy = match &bound.legacy {
+        Some(identity) => remove_one(config.legacy_socket(), identity),
+        None => Ok(()),
+    };
+    primary.and(legacy)
 }
 
 /// A starting authority that cannot use its protected store exits with one
