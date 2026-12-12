@@ -44,6 +44,7 @@ spec:
     - port: 8084
       targetPort: http
       name: grpc
+      appProtocol: kubernetes.io/h2c
 ---
 # Identity-free workspace Pods reach WorkspaceBindingService here. This
 # Service exposes only the dedicated listener, no Ingress references it, and

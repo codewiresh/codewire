@@ -35,12 +35,38 @@ pub const WORKSPACE_INTERCEPTION_CHANNEL: &str = "workspace_binding_interception
 
 /// The listener's own pool: tenant-driven traffic can never exhaust
 /// orchestration's main pool.
-/// Dedicated pool for the workspace-binding listener so high-concurrency
-/// bursts (e.g. 100 concurrent sandboxes binding simultaneously) never starve
-/// behind the main orchestration pool.
+/// Dedicated pool for the workspace-binding and egress listeners so
+/// high-concurrency bursts (e.g. 100 concurrent sandboxes binding
+/// simultaneously) never starve behind the main orchestration pool.
 const BINDING_POOL_CONNECTIONS: u32 = 40;
+const BINDING_POOL_MIN_ALLOWED: u32 = 4;
+const BINDING_POOL_MAX_CONNECTIONS_ENV: &str = "DATABASE_BINDING_MAX_CONNECTIONS";
 const BINDING_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const LISTENER_RETRY: Duration = Duration::from_secs(2);
+
+fn parse_binding_pool_max_connections(raw: Option<&str>) -> anyhow::Result<u32> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(BINDING_POOL_CONNECTIONS);
+    };
+    let parsed: u32 = raw.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "{BINDING_POOL_MAX_CONNECTIONS_ENV} must be a whole number between {BINDING_POOL_MIN_ALLOWED} and {BINDING_POOL_CONNECTIONS}"
+        )
+    })?;
+    anyhow::ensure!(
+        (BINDING_POOL_MIN_ALLOWED..=BINDING_POOL_CONNECTIONS).contains(&parsed),
+        "{BINDING_POOL_MAX_CONNECTIONS_ENV} must be between {BINDING_POOL_MIN_ALLOWED} and {BINDING_POOL_CONNECTIONS}"
+    );
+    Ok(parsed)
+}
+
+fn configured_binding_pool_max_connections() -> anyhow::Result<u32> {
+    parse_binding_pool_max_connections(
+        std::env::var(BINDING_POOL_MAX_CONNECTIONS_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
 
 /// One live binding, read with every bindability condition applied.
 #[derive(Clone, PartialEq, Eq)]
@@ -456,11 +482,13 @@ pub struct PgBindingStore {
 }
 
 impl PgBindingStore {
-    /// A lazily connected pool of [`BINDING_POOL_CONNECTIONS`] with a 1s
-    /// acquire timeout, so a flood waits briefly and then fails closed.
+    /// A lazily connected pool capped by `DATABASE_BINDING_MAX_CONNECTIONS`
+    /// (default [`BINDING_POOL_CONNECTIONS`]) with a bounded acquire timeout,
+    /// so a flood waits briefly and then fails closed.
     pub fn connect_lazy(database_url: &str) -> anyhow::Result<Self> {
+        let max_connections = configured_binding_pool_max_connections()?;
         let pool = codewire_server_core::db::checked_pool_options()
-            .max_connections(BINDING_POOL_CONNECTIONS)
+            .max_connections(max_connections)
             .min_connections(0)
             .acquire_timeout(BINDING_POOL_ACQUIRE_TIMEOUT)
             .idle_timeout(Some(Duration::from_secs(5 * 60)))
@@ -1645,5 +1673,21 @@ mod tests {
         // Anything that is not a string map sends no defaults: setup writes them.
         assert!(defaults(Some(serde_json::json!({"A": 1})), None, None, None, None).is_none());
         assert!(defaults(Some(serde_json::json!("A")), None, None, None, None).is_none());
+    }
+
+    #[test]
+    fn binding_pool_max_connections_defaults_and_validates_bounds() {
+        assert_eq!(parse_binding_pool_max_connections(None).unwrap(), 40);
+        assert_eq!(parse_binding_pool_max_connections(Some("")).unwrap(), 40);
+        assert_eq!(
+            parse_binding_pool_max_connections(Some(" 16 ")).unwrap(),
+            16
+        );
+        assert_eq!(parse_binding_pool_max_connections(Some("4")).unwrap(), 4);
+        assert_eq!(parse_binding_pool_max_connections(Some("40")).unwrap(), 40);
+        assert!(parse_binding_pool_max_connections(Some("0")).is_err());
+        assert!(parse_binding_pool_max_connections(Some("3")).is_err());
+        assert!(parse_binding_pool_max_connections(Some("41")).is_err());
+        assert!(parse_binding_pool_max_connections(Some("abc")).is_err());
     }
 }

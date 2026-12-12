@@ -42,6 +42,10 @@ pub struct ServiceInputs {
     /// The platform network policy store's switch. While it is off every
     /// environment is assigned `open` (#6120).
     pub network_policies: bool,
+    /// Optional pre-constructed [`PgBindingStore`] shared with
+    /// `WorkspaceBindingState` so orchestration does not open two duplicate
+    /// binding pools per Pod.
+    pub bindings: Option<Arc<PgBindingStore>>,
 }
 
 /// The service's state with `settings` whenever the broker settings are read,
@@ -63,6 +67,7 @@ pub fn service_state(
         front_doors,
         credential_broker,
         network_policies,
+        bindings,
     } = inputs;
     let Some(settings) = settings else {
         return Ok(None);
@@ -94,9 +99,13 @@ pub fn service_state(
             std::path::PathBuf::from(codewire_daemon_proto::CREDENTIAL_RELAY_TOKEN_PATH),
         )) as Arc<dyn interception_ca::InterceptionCaSource>),
     };
+    let bindings = match bindings {
+        Some(shared) => shared,
+        None => Arc::new(PgBindingStore::connect_lazy(database_url)?),
+    };
     Ok(Some(service::EgressServiceState {
         attestation,
-        bindings: Arc::new(PgBindingStore::connect_lazy(database_url)?),
+        bindings,
         pool,
         network_policies,
         server_namespace: server_namespace.to_owned(),
@@ -130,6 +139,7 @@ pub struct EgressMountContext<'a> {
     pub credential_broker: Option<String>,
     pub draining: tokio_util::sync::CancellationToken,
     pub kube: Option<kube::Client>,
+    pub bindings: Option<Arc<PgBindingStore>>,
 }
 
 /// The internal listener's router, with `EgressService` mounted whenever the
@@ -157,6 +167,7 @@ pub fn mount(
             front_doors,
             network_policies: ctx.network_policies,
             credential_broker: ctx.credential_broker,
+            bindings: ctx.bindings,
         },
     )?;
     Ok(match state {
@@ -266,6 +277,7 @@ mod tests {
             front_doors: None,
             credential_broker: Some("https://credentials.codewire.test".into()),
             network_policies: true,
+            ..Default::default()
         };
         assert!(
             service_state(
@@ -348,6 +360,7 @@ mod tests {
                 front_doors: None,
                 credential_broker: Some("https://credentials.codewire.test".into()),
                 network_policies: false,
+                ..Default::default()
             },
         )
         .unwrap()

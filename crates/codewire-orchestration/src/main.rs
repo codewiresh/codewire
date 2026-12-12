@@ -1041,14 +1041,16 @@ async fn main() -> anyhow::Result<()> {
     // route shares port 8087, and this service is mounted nowhere else.
     // Its daemons get the public coordinator and relay endpoints; the relay
     // allocator and its client certificate stay here.
+    // Share one bounded PgBindingStore pool across WorkspaceBindingService
+    // (8087) and EgressService (8088) so each orchestration Pod holds one
+    // binding pool instead of two duplicate pools.
+    let binding_store = Arc::new(
+        codewire_orchestration::workspace_binding::PgBindingStore::connect_lazy(&cfg.database_url)?,
+    );
     let workspace_binding_state = Arc::new(
         codewire_orchestration::workspace_binding::WorkspaceBindingState::new(
             api_state.runtime.clone(),
-            Arc::new(
-                codewire_orchestration::workspace_binding::PgBindingStore::connect_lazy(
-                    &cfg.database_url,
-                )?,
-            ),
+            binding_store.clone(),
             workspace_binding_notifications,
             &api_state.sandbox_cfg.sandbox_namespace,
             &cfg.session_secret,
@@ -1130,6 +1132,7 @@ async fn main() -> anyhow::Result<()> {
                 .map(|runtime| runtime.broker_https_origin()),
             draining: api_state.drain.begun(),
             kube: api_state.kube.clone(),
+            bindings: Some(binding_store),
         },
         &cfg.database_url,
         egress_settings,

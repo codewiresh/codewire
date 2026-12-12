@@ -817,7 +817,10 @@ In a cluster, orchestration reaches the Kubernetes API through the `kubernetes` 
 Each service's Postgres pool opens at most `DATABASE_MAX_CONNECTIONS`
 connections per process, 25 when unset, and keeps at least
 `DATABASE_MIN_CONNECTIONS` pre-warmed connections open (0 when unset, at most
-`DATABASE_MAX_CONNECTIONS`). A request waits 5 s for a connection before it
+`DATABASE_MAX_CONNECTIONS`). Orchestration's dedicated workspace-binding and
+egress lookup pool (`PgBindingStore`, shared across listeners 8087 and 8088)
+opens at most `DATABASE_BINDING_MAX_CONNECTIONS` connections per process (40
+when unset, bounded `4..=40`). A request waits 5 s for a connection before it
 fails (`codewire-server-core` `db::pool_options`). The credential service
 reads `CREDENTIAL_DATABASE_MAX_CONNECTIONS` instead, 16 when unset. A value
 that is not a whole number within bounds stops the service at startup.

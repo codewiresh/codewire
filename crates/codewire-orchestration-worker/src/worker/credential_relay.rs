@@ -518,22 +518,41 @@ pub(crate) async fn credential_relay_loop(ctx: Arc<WorkerContext>, leadership: A
     });
     let mut relays = Relays::default();
     let mut _serving: Option<LeaderPass> = None;
-    let mut notifications = spawn_environment_notifications(ctx.pool.clone());
+    // Hold the environment-notifications PgListener only while leading so
+    // standby orchestration replicas do not pin an idle main-pool connection.
+    let mut notifications: Option<(
+        mpsc::Receiver<RelayNotification>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // `None` is the periodic pass over every environment; a notification
         // passes over only its environment.
-        let notification = tokio::select! {
-            _ = ticker.tick() => None,
-            Some(notification) = notifications.recv() => Some(notification),
+        let notification = match notifications.as_mut() {
+            Some((rx, _)) => tokio::select! {
+                _ = ticker.tick() => None,
+                Some(notification) = rx.recv() => Some(notification),
+            },
+            None => {
+                ticker.tick().await;
+                None
+            }
         };
         // Live relays are one long pass: a draining leader waits until they
         // are stopped here before the next one can start its own.
         match leadership.pass() {
-            Some(pass) => _serving = Some(pass),
+            Some(pass) => {
+                _serving = Some(pass);
+                if notifications.is_none() {
+                    notifications = Some(spawn_environment_notifications(ctx.pool.clone()));
+                }
+            }
             None => {
                 relays.stop_all();
+                if let Some((_, handle)) = notifications.take() {
+                    handle.abort();
+                }
                 _serving = None;
                 continue;
             }
@@ -570,9 +589,14 @@ pub(crate) async fn credential_relay_loop(ctx: Arc<WorkerContext>, leadership: A
 /// Every environment log or live binding hot-sync notification, from this
 /// process's own listener. Each is a hint: the loop reads the environment's
 /// live binding again before acting on it.
-fn spawn_environment_notifications(pool: PgPool) -> mpsc::Receiver<RelayNotification> {
+fn spawn_environment_notifications(
+    pool: PgPool,
+) -> (
+    mpsc::Receiver<RelayNotification>,
+    tokio::task::JoinHandle<()>,
+) {
     let (sender, receiver) = mpsc::channel(NOTIFICATION_BUFFER);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         loop {
             if let Err(error) = forward_notifications(&pool, &sender).await {
                 tracing::warn!(%error, "credential relay: environment notifications failed");
@@ -580,7 +604,7 @@ fn spawn_environment_notifications(pool: PgPool) -> mpsc::Receiver<RelayNotifica
             tokio::time::sleep(LISTENER_RETRY).await;
         }
     });
-    receiver
+    (receiver, handle)
 }
 
 async fn forward_notifications(
