@@ -147,10 +147,20 @@ fn confidential_pod_runtime_renders_hardened_sev_snp_shape_and_measured_init_dat
     assert!(ws.get("args").is_none());
     assert_eq!(ws["resources"]["limits"][SEV_SNP_DEVICE_RESOURCE], "1");
     assert!(ws["resources"]["limits"].get(KVM_DEVICE_RESOURCE).is_none());
+    assert!(pod_spec.get("hostUsers").is_none());
     assert_eq!(ws["securityContext"]["allowPrivilegeEscalation"], false);
+    assert_eq!(ws["securityContext"]["readOnlyRootFilesystem"], true);
     assert_eq!(
         ws["securityContext"]["capabilities"]["drop"],
         json!(["ALL"])
+    );
+    assert_eq!(
+        ws["startupProbe"]["exec"]["command"],
+        json!(["/usr/local/bin/cw", "__pod-runtime-ready"])
+    );
+    assert_eq!(
+        ws["readinessProbe"]["exec"]["command"],
+        json!(["/usr/local/bin/cw", "__pod-runtime-ready"])
     );
 
     // Raw block PVC at /dev/codewire-workspace, never filesystem-mounted.
@@ -178,9 +188,22 @@ fn confidential_pod_runtime_renders_hardened_sev_snp_shape_and_measured_init_dat
             .iter()
             .any(|m| m["name"] == "codewire-run" && m["mountPath"] == "/codewire/run")
     );
+    assert!(
+        mounts
+            .iter()
+            .any(|m| m["name"] == "tmp" && m["mountPath"] == "/tmp")
+    );
 
-    // Volumes include pinned downwardAPI init-data projection and image-disk.
+    // Volumes include pinned downwardAPI init-data projection, tmp, and image-disk.
     let volumes = pod_spec["volumes"].as_array().unwrap();
+    let tmp_vol = volumes
+        .iter()
+        .find(|v| v["name"] == "tmp")
+        .expect("tmp volume");
+    assert_eq!(
+        tmp_vol["emptyDir"],
+        json!({ "medium": "Memory", "sizeLimit": "16Mi" })
+    );
     let init_data_vol = volumes
         .iter()
         .find(|v| v["name"] == "init-data")

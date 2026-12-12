@@ -116,15 +116,24 @@ fn a_standard_workspace_is_one_unprivileged_container_of_the_runtime_image() {
     );
     assert_eq!(
         workspace["securityContext"],
-        json!({ "allowPrivilegeEscalation": false, "capabilities": { "drop": ["ALL"] } })
+        json!({
+            "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
+            "capabilities": { "drop": ["ALL"] },
+        })
     );
+    assert_eq!(pod["hostUsers"], false);
     assert_eq!(pod["automountServiceAccountToken"], false);
     assert_eq!(pod["terminationGracePeriodSeconds"], 360);
     // The Pod resolves nothing.
     assert_eq!(pod["dnsPolicy"], "None");
     assert_eq!(
-        workspace["readinessProbe"]["exec"]["command"][2],
-        "test -f /codewire/run/daemon/ready"
+        workspace["startupProbe"]["exec"]["command"],
+        json!(["/usr/local/bin/cw", "__pod-runtime-ready"])
+    );
+    assert_eq!(
+        workspace["readinessProbe"]["exec"]["command"],
+        json!(["/usr/local/bin/cw", "__pod-runtime-ready"])
     );
 }
 
@@ -144,6 +153,7 @@ fn a_standard_workspace_mounts_only_its_claim_its_image_disk_its_tokens_and_root
             "codewire-run",
             "image-disk",
             "orchestration-internal-roots",
+            "tmp",
             "workspace-binding-identity",
             "workspace-egress-identity",
         ]
@@ -154,6 +164,10 @@ fn a_standard_workspace_mounts_only_its_claim_its_image_disk_its_tokens_and_root
     );
     assert_eq!(
         volumes["codewire-run"]["emptyDir"],
+        json!({ "medium": "Memory", "sizeLimit": "16Mi" })
+    );
+    assert_eq!(
+        volumes["tmp"]["emptyDir"],
         json!({ "medium": "Memory", "sizeLimit": "16Mi" })
     );
     let mounts: BTreeMap<&str, &Value> = workspace(&template)["volumeMounts"]
@@ -168,6 +182,7 @@ fn a_standard_workspace_mounts_only_its_claim_its_image_disk_its_tokens_and_root
         json!({ "name": "image-disk", "mountPath": "/image", "readOnly": true })
     );
     assert_eq!(mounts["/codewire/run"]["name"], "codewire-run");
+    assert_eq!(mounts["/tmp"]["name"], "tmp");
     // No TUN: the VM has no network device.
     assert!(!template.to_string().contains("egress-devnet"));
     // The claim is a filesystem: the VM's disks are files on it, plus unbilled

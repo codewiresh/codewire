@@ -266,9 +266,8 @@
             "readinessProbe": {
               "exec": {
                 "command": [
-                  "sh",
-                  "-ec",
-                  "test -f /codewire/run/daemon/ready"
+                  "/usr/local/bin/cw",
+                  "__pod-runtime-ready"
                 ]
               },
               "failureThreshold": 3,
@@ -295,14 +294,14 @@
                 "drop": [
                   "ALL"
                 ]
-              }
+              },
+              "readOnlyRootFilesystem": true
             },
             "startupProbe": {
               "exec": {
                 "command": [
-                  "sh",
-                  "-ec",
-                  "test -f /codewire/run/daemon/ready"
+                  "/usr/local/bin/cw",
+                  "__pod-runtime-ready"
                 ]
               },
               "failureThreshold": 600,
@@ -323,6 +322,10 @@
               {
                 "mountPath": "/codewire/run",
                 "name": "codewire-run"
+              },
+              {
+                "mountPath": "/tmp",
+                "name": "tmp"
               },
               {
                 "mountPath": "/var/run/secrets/codewire/egress",
@@ -350,6 +353,7 @@
         },
         "dnsPolicy": "None",
         "enableServiceLinks": false,
+        "hostUsers": false,
         "restartPolicy": "Never",
         "runtimeClassName": "standard",
         "securityContext": {
@@ -378,6 +382,13 @@
               "sizeLimit": "16Mi"
             },
             "name": "codewire-run"
+          },
+          {
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "16Mi"
+            },
+            "name": "tmp"
           },
           {
             "name": "workspace-egress-identity",

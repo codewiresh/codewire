@@ -39,6 +39,12 @@ pub(crate) const DAEMON_VOLUME: &str = "codewire-bin";
 pub(crate) fn run_volume() -> Value {
     json!({ "name": "codewire-run", "emptyDir": { "medium": "Memory", "sizeLimit": "16Mi" } })
 }
+/// `/tmp` in `pod-runtime` containers (`standard` and `confidential` SEV-SNP):
+/// bounded 16Mi memory-backed scratch so the container root filesystem stays
+/// read-only (`readOnlyRootFilesystem: true`).
+pub(crate) fn tmp_volume() -> Value {
+    json!({ "name": "tmp", "emptyDir": { "medium": "Memory", "sizeLimit": "16Mi" } })
+}
 /// The directory of the support image that holds `cw`.
 const SUPPORT_IMAGE_DAEMON_SUBPATH: &str = "usr/local/bin";
 
@@ -1045,15 +1051,28 @@ fn ready_timeout(runtime_spec: &RuntimeProfileSpec) -> std::time::Duration {
 }
 
 const DAEMON_READY_PROBE: &str = "test -f /codewire/run/daemon/ready";
+const POD_RUNTIME_READY_COMMAND: [&str; 2] = ["/usr/local/bin/cw", "__pod-runtime-ready"];
+
+pub(super) fn apply_pod_runtime_ready_probes(ws: &mut Value, runtime_spec: &RuntimeProfileSpec) {
+    apply_pod_runtime_ready_probes_with_timeout(ws, ready_timeout(runtime_spec));
+}
+
+pub(super) fn apply_pod_runtime_ready_probes_with_timeout(
+    ws: &mut Value,
+    ready_timeout: std::time::Duration,
+) {
+    ws["startupProbe"] = argv_exec_probe(&POD_RUNTIME_READY_COMMAND, 1, ready_timeout.as_secs());
+    ws["readinessProbe"] = argv_exec_probe(&POD_RUNTIME_READY_COMMAND, 2, 3);
+}
 
 fn exec_probe(command: &str, period_seconds: u64, failure_threshold: u64) -> Value {
+    argv_exec_probe(&["sh", "-ec", command], period_seconds, failure_threshold)
+}
+
+fn argv_exec_probe(command: &[&str], period_seconds: u64, failure_threshold: u64) -> Value {
     json!({
         "exec": {
-            "command": [
-                "sh",
-                "-ec",
-                command,
-            ],
+            "command": command,
         },
         "periodSeconds": period_seconds,
         "timeoutSeconds": 2,

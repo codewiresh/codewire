@@ -361,8 +361,13 @@ templates:
 - it runs the image's own entrypoint: a Pod that sets a command or
   arguments is refused, because the rule pins the image and not what is run
   from it;
-- it does not run as root, is not privileged, cannot escalate privilege,
-  drops every capability and keeps the runtime's default seccomp profile;
+- it does not run as root, runs in an unprivileged user namespace
+  (`hostUsers: false`), mounts its container root filesystem read-only
+  (`readOnlyRootFilesystem: true`), is not privileged, cannot escalate
+  privilege, drops every capability and keeps the runtime's default seccomp
+  profile;
+- its startup and readiness probes invoke `["/usr/local/bin/cw",
+  "__pod-runtime-ready"]` directly without `/bin/sh`;
 - it changes none of the container runtime's default confinement: no
   SELinux options, no `procMount`, no sysctls, and no AppArmor or seccomp
   profile other than the runtime's default. An SELinux type or an
@@ -371,8 +376,9 @@ templates:
 - no host namespace, host path or host port;
 - no init container and no ephemeral container;
 - one device, `/dev/kvm`, and no supplemental group to reach it;
-- only these volumes: the workspace claim, the projected tokens, the roots
-  ConfigMap and the workspace image's disk;
+- only these volumes: the workspace claim, the memory-backed `codewire-run`
+  and `tmp` (`16Mi`) `emptyDir`s, the projected tokens, the roots ConfigMap
+  and (when disk-backed) the workspace image's disk;
 - the workspace image's disk is an image at an allowed digest, mounted
   read-only. Otherwise a Pod of the class could make the node pull an image
   of its choosing.

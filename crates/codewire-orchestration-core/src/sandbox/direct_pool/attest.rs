@@ -598,6 +598,13 @@ fn direct_confidential_volumes_isolated(
                 }
                 saw_codewire_run = true;
             }
+            "tmp" => {
+                if v.pointer("/emptyDir/medium").and_then(Value::as_str) != Some("Memory")
+                    || v.pointer("/emptyDir/sizeLimit").and_then(Value::as_str) != Some("16Mi")
+                {
+                    return Err("tmp_volume_mismatch");
+                }
+            }
             "workspace" => {
                 if v.pointer("/persistentVolumeClaim/claimName")
                     .and_then(Value::as_str)

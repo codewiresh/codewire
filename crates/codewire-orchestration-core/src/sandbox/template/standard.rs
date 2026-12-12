@@ -28,8 +28,8 @@ use super::runtime_policy::{
     RUNTIME_CLASS_STANDARD, STANDARD_VMM_CPU_MILLICORES, STANDARD_VMM_MEMORY_MIB,
 };
 use super::workspace::{
-    apply_daemon_ready_probes, apply_daemon_ready_probes_with_timeout, build_workspace_env,
-    run_volume,
+    apply_pod_runtime_ready_probes, apply_pod_runtime_ready_probes_with_timeout,
+    build_workspace_env, run_volume, tmp_volume,
 };
 use super::{
     HostedEgressTemplate, OCI_PULL_WORKSPACE_READY_TIMEOUT, SANDBOX_SERVICE_ACCOUNT, TemplateOpts,
@@ -1085,6 +1085,7 @@ pub(super) fn pod_spec(
         }));
     }
     volume_mounts.push(json!({ "name": "codewire-run", "mountPath": "/codewire/run" }));
+    volume_mounts.push(json!({ "name": "tmp", "mountPath": "/tmp" }));
     let mut ws = json!({
         "name": "workspace",
         "image": runtime.runtime_image,
@@ -1107,13 +1108,16 @@ pub(super) fn pod_spec(
         },
         "securityContext": {
             "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
             "capabilities": { "drop": ["ALL"] },
         },
         "volumeMounts": volume_mounts,
     });
     let mut volumes = match image_mode {
-        StandardImageMode::ImageDisk(disk) => vec![disk.image_disk_volume(), run_volume()],
-        StandardImageMode::OciPull => vec![run_volume()],
+        StandardImageMode::ImageDisk(disk) => {
+            vec![disk.image_disk_volume(), run_volume(), tmp_volume()]
+        }
+        StandardImageMode::OciPull => vec![run_volume(), tmp_volume()],
     };
     identity::mount_identity(opts, &mut ws, &mut volumes, hosted_egress::mount_identity);
     ws["env"]
@@ -1122,10 +1126,10 @@ pub(super) fn pod_spec(
         .extend(settings(opts, &sizing, runtime, &image_mode, egress));
     match image_mode {
         StandardImageMode::ImageDisk(_) => {
-            apply_daemon_ready_probes(&mut ws, &opts.runtime_profile_spec());
+            apply_pod_runtime_ready_probes(&mut ws, &opts.runtime_profile_spec());
         }
         StandardImageMode::OciPull => {
-            apply_daemon_ready_probes_with_timeout(&mut ws, OCI_PULL_WORKSPACE_READY_TIMEOUT);
+            apply_pod_runtime_ready_probes_with_timeout(&mut ws, OCI_PULL_WORKSPACE_READY_TIMEOUT);
         }
     }
 
@@ -1134,6 +1138,7 @@ pub(super) fn pod_spec(
     spec.insert("serviceAccountName".into(), SANDBOX_SERVICE_ACCOUNT.into());
     spec.insert("automountServiceAccountToken".into(), false.into());
     spec.insert("enableServiceLinks".into(), false.into());
+    spec.insert("hostUsers".into(), false.into());
     spec.insert(
         "securityContext".into(),
         json!({

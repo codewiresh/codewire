@@ -27,7 +27,9 @@ use super::standard::{
     IMAGE_DISK_VOLUME, StandardRuntime, StandardSizing, StandardWorkspaceDisk, platform_peers,
     validate_sizing,
 };
-use super::workspace::{apply_daemon_ready_probes_with_timeout, build_workspace_env, run_volume};
+use super::workspace::{
+    apply_pod_runtime_ready_probes_with_timeout, build_workspace_env, run_volume, tmp_volume,
+};
 use super::{
     CONFIDENTIAL_WORKSPACE_READY_TIMEOUT, CpuSharingRatio, HostedEgressTemplate,
     SANDBOX_SERVICE_ACCOUNT, TemplateOpts, WORKSPACE_DAEMON_PORT, WORKSPACE_EPHEMERAL_STORAGE_GI,
@@ -297,6 +299,7 @@ pub(super) fn pod_spec(
             "readOnly": true,
         }),
         json!({ "name": "codewire-run", "mountPath": "/codewire/run" }),
+        json!({ "name": "tmp", "mountPath": "/tmp" }),
     ];
     let mut ws = json!({
         "name": "workspace",
@@ -320,6 +323,7 @@ pub(super) fn pod_spec(
         },
         "securityContext": {
             "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
             "capabilities": { "drop": ["ALL"] },
         },
         "volumeDevices": [
@@ -350,13 +354,14 @@ pub(super) fn pod_spec(
             },
         }),
         run_volume(),
+        tmp_volume(),
     ];
     identity::mount_identity(opts, &mut ws, &mut volumes, hosted_egress::mount_identity);
     ws["env"]
         .as_array_mut()
         .expect("workspace env")
         .extend(settings(opts, &sizing, runtime, disk, egress));
-    apply_daemon_ready_probes_with_timeout(&mut ws, CONFIDENTIAL_WORKSPACE_READY_TIMEOUT);
+    apply_pod_runtime_ready_probes_with_timeout(&mut ws, CONFIDENTIAL_WORKSPACE_READY_TIMEOUT);
 
     let mut spec = Map::new();
     spec.insert("restartPolicy".into(), "Never".into());
