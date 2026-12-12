@@ -525,7 +525,94 @@ fn admin_accounts_template_escapes_access_request_fields() {
     // Admins see each linked identity: provider, login, subject and when.
     assert!(body.contains("<th scope=\"col\">Sign-in providers</th>"));
     assert!(body.contains("<li><strong>GitHub</strong><span class=\"cw-access-email\">"));
-    assert!(body.contains("<code>583231</code> · linked <time datetime=\"2026-11-12T09:30:00\">"));
+    assert!(body.contains(
+        "<code>583231</code> · linked <time datetime=\"2026-11-12T09:30:00\">Nov 12, 2026</time>"
+    ));
+    assert!(body.contains("<time datetime=\"2026-09-08T12:00:00\">Sep 8, 2026</time>"));
+}
+
+#[test]
+fn admin_account_access_formats_microsecond_timestamps_as_dates() {
+    let view = DashboardView {
+        account_id: "synthetic-admin".to_owned(),
+        user_name: "Admin".into(),
+        csrf_token: Default::default(),
+        is_admin: true,
+        organizations: Vec::new(),
+        has_organizations: false,
+        organization_navigation_unavailable: false,
+        new_organization_url: "/organizations/new/".into(),
+        settings_url: "/settings/".into(),
+        has_selected_organization: false,
+        selected_organization_name: String::new(),
+        selected_organization_slug: String::new(),
+        selected_organization_url: String::new(),
+        selected_organization_automations: false,
+        selected_organization_assistant_channels: false,
+        selected_organization_tailscale: false,
+        sandboxes: Vec::new(),
+        recent_sandboxes: Vec::new(),
+        sandbox_rail_available: false,
+        sandbox_rail_loading: false,
+        sandbox_total: 0,
+        sandbox_running: 0,
+        sandbox_stopped: 0,
+        sandbox_attention: 0,
+        provisioned_cpu_millicores: 0,
+        provisioned_memory_mb: 0,
+        provisioned_disk_gb: 0,
+        sidebar_collapsed: false,
+        support_mailto: String::new(),
+        updates_enabled: false,
+        updates_active: false,
+    };
+    let accounts = vec![AccountAccessView {
+        id: "user-micro".into(),
+        email: "micro@example.test".into(),
+        name: "Micro User".into(),
+        email_verified: true,
+        enabled: true,
+        cloud_activated: true,
+        cli_signed_in: false,
+        ready_for_activation: false,
+        suspended: false,
+        mail_suppressed: "",
+        own: false,
+        reason: "No access request supplied".into(),
+        has_reason: false,
+        created_at: "2026-11-14T17:55:20.718732".into(),
+        identities: vec![crate::view::LinkedIdentityView {
+            provider: "GitHub",
+            subject: "991".into(),
+            account: "micro-gh".into(),
+            linked_at: "2026-11-14T17:55:21.123456".into(),
+        }],
+        organizations: Vec::new(),
+        deletion: crate::view::AccountDeletionOffer::Offered,
+    }];
+    let body = AdminAccountsTemplate {
+        view: &view,
+        accounts: &accounts,
+        one_account: false,
+        filter: "all",
+        total_count: accounts.len(),
+        waiting_count: 0,
+        ready_count: 0,
+        csrf_token: "csrf-date",
+        message: "",
+        error: "",
+    }
+    .render()
+    .expect("render admin account access page");
+
+    assert!(
+        body.contains("<td><time datetime=\"2026-11-14T17:55:20.718732\">Nov 14, 2026</time></td>")
+    );
+    assert!(
+        body.contains("linked <time datetime=\"2026-11-14T17:55:21.123456\">Nov 14, 2026</time>")
+    );
+    assert!(!body.contains(">2026-11-14T17:55:20.718732<"));
+    assert!(!body.contains(">2026-11-14T17:55:21.123456<"));
 }
 
 #[test]

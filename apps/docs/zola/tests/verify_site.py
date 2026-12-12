@@ -201,7 +201,12 @@ def verify_routes(site_root: Path, output_root: Path) -> tuple[list[dict[str, st
             fail(f"expected one h1 in {route['output']}, found {parser.h1_count}")
         if parser.active_navigation != 1:
             fail(f"expected one active navigation item in {route['output']}, found {parser.active_navigation}")
-        if not parser.csp or "default-src 'self'" not in parser.csp or "connect-src 'self'" not in parser.csp:
+        if (
+            not parser.csp
+            or "default-src 'self'" not in parser.csp
+            or "font-src 'self'" not in parser.csp
+            or "connect-src 'self'" not in parser.csp
+        ):
             fail(f"missing restrictive CSP in {route['output']}")
         # A link to any docs page, shared on iMessage, LinkedIn, X or Slack,
         # shows that page's own title and URL and the single wordmark image the
@@ -261,6 +266,11 @@ def verify_routes(site_root: Path, output_root: Path) -> tuple[list[dict[str, st
                     fail(f"broken internal documentation link on {route}: {href}")
                 if parsed_href.fragment and parsed_href.fragment not in parsed[target].ids:
                     fail(f"broken internal documentation anchor on {route}: {href}")
+
+    stylesheet = (output_root / "docs.css").read_text(encoding="utf-8")
+    font_faces = re.findall(r"@font-face\{[^}]*\}", stylesheet)
+    if len(font_faces) != 1 or "/assets/codewire/fonts/geist-mono-1.9.0.woff2" not in font_faces[0]:
+        fail(f"docs.css must keep the single same-origin Geist Mono @font-face, found {font_faces!r}")
 
     return routes, parsed
 

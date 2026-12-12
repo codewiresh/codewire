@@ -1167,3 +1167,49 @@ test("the browser launches without the desktop display variables", async ({ brow
   expect(launchOptions?.env, "the browser's launch environment is set, not inherited").toBeDefined();
   expect(Object.keys(launchOptions!.env!).filter((name) => desktopVariables.has(name)), "desktop variables").toEqual([]);
 });
+
+test("Admin Account Access contains its table at phone width and formats Created as a date", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/admin-accounts.html`);
+  await expect(page.getByRole("heading", { level: 1, name: "Manage account access" })).toBeVisible();
+
+  const layout = await page.evaluate(() => {
+    const wrap = document.querySelector(".cw-table-wrap")!;
+    const header = document.querySelector(".cw-section-header")!;
+    const heading = header.querySelector("div")!.getBoundingClientRect();
+    const filters = header.querySelector("nav")!.getBoundingClientRect();
+    const createdDates = [...document.querySelectorAll(".cw-access-table tbody tr td:nth-child(5) time")]
+      .map((node) => ({ text: (node.textContent || "").trim(), datetime: node.getAttribute("datetime") || "" }));
+    const allTimeTexts = [...document.querySelectorAll(".cw-access-table time")]
+      .map((node) => (node.textContent || "").trim());
+    return {
+      innerWidth: window.innerWidth,
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      wrapOverflowX: getComputedStyle(wrap).overflowX,
+      wrapRight: wrap.getBoundingClientRect().right,
+      wrapScrollWidth: wrap.scrollWidth,
+      wrapClientWidth: wrap.clientWidth,
+      headingBottom: heading.bottom,
+      filtersTop: filters.top,
+      createdDates,
+      allTimeTexts,
+    };
+  });
+
+  expect(layout.docOverflow, "page does not scroll sideways").toBeLessThanOrEqual(0);
+  expect(layout.wrapRight, "table wrap stays within viewport").toBeLessThanOrEqual(layout.innerWidth + 1);
+  if (layout.innerWidth <= 480) {
+    expect(layout.wrapOverflowX, "table scrolls inside its container").toBe("auto");
+    expect(layout.wrapScrollWidth, "wide table overflows its wrap rather than the page").toBeGreaterThan(layout.wrapClientWidth);
+    expect(layout.filtersTop, "filter pills stack under the section heading on phones").toBeGreaterThanOrEqual(layout.headingBottom - 1);
+  }
+  expect(layout.createdDates.length).toBeGreaterThan(0);
+  for (const entry of layout.createdDates) {
+    expect(entry.text, `Created reads as a date (${entry.datetime})`).toMatch(/^[A-Z][a-z]{2} \d{1,2}, \d{4}$/);
+    expect(entry.datetime).toBeTruthy();
+  }
+  for (const text of layout.allTimeTexts) {
+    expect(text, "no raw ISO timestamps in table cells").not.toMatch(/T\d{2}:\d{2}/);
+  }
+});

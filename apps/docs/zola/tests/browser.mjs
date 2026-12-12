@@ -23,31 +23,62 @@ const context = await browser.newContext({
 const externalRequests = new Set();
 const browserErrors = [];
 const failedResources = [];
+const cspViolations = [];
 
-context.on("request", (request) => {
-  const target = new URL(request.url());
-  if (["http:", "https:", "ws:", "wss:"].includes(target.protocol) && target.host !== baseUrl.host) {
-    externalRequests.add(request.url());
-  }
-});
-context.on("requestfailed", (request) => failedResources.push(`${request.resourceType()} ${request.url()} ${request.failure()?.errorText || "failed"}`));
-context.on("response", (response) => {
-  const resourceType = response.request().resourceType();
-  if (["document", "stylesheet", "script", "image", "fetch"].includes(resourceType) && response.status() >= 400) {
-    failedResources.push(`${resourceType} ${response.url()} ${response.status()}`);
-  }
-});
+const watchContext = (targetContext) => {
+  targetContext.on("request", (request) => {
+    const target = new URL(request.url());
+    if (["http:", "https:", "ws:", "wss:"].includes(target.protocol) && target.host !== baseUrl.host) {
+      externalRequests.add(request.url());
+    }
+  });
+  targetContext.on("requestfailed", (request) => failedResources.push(`${request.resourceType()} ${request.url()} ${request.failure()?.errorText || "failed"}`));
+  targetContext.on("response", (response) => {
+    const resourceType = response.request().resourceType();
+    if (["document", "stylesheet", "script", "image", "font", "fetch"].includes(resourceType) && response.status() >= 400) {
+      failedResources.push(`${resourceType} ${response.url()} ${response.status()}`);
+    }
+  });
+};
+
+const watchPage = async (page) => {
+  await page.exposeFunction("__recordCspViolation", (violation) => cspViolations.push(violation));
+  await page.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (event) => {
+      globalThis.__recordCspViolation(`${event.violatedDirective} ${event.blockedURI}`);
+    });
+  });
+  page.on("pageerror", (error) => browserErrors.push(error.message));
+};
+
+watchContext(context);
 
 await mkdir(screenshotDirectory, { recursive: true });
 
 try {
   const desktop = await context.newPage();
-  desktop.on("pageerror", (error) => browserErrors.push(error.message));
+  await watchPage(desktop);
   await desktop.goto(baseUrl.href, { waitUntil: "networkidle" });
   ensure(await desktop.title() === "What is Codewire? · Codewire", "desktop title mismatch");
   ensure(await desktop.locator(".docs-nav-link").count() === 58, "desktop navigation is not the 58-route manifest");
   ensure(await desktop.locator(".docs-nav-link[aria-current='page']").count() === 1, "desktop navigation has no unique active route");
-  ensure(await desktop.locator("body").evaluate((body) => getComputedStyle(body).backgroundColor) === "rgb(10, 10, 10)", "The design-system background token is not active");
+  const resolvedTokenColor = (page, token) => page.evaluate((name) => {
+    const probe = document.createElement("div");
+    probe.style.backgroundColor = `var(${name})`;
+    document.documentElement.append(probe);
+    const color = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return color;
+  }, token);
+
+  const darkBg = await desktop.locator("body").evaluate((body) => getComputedStyle(body).backgroundColor);
+  const expectedDarkBg = await resolvedTokenColor(desktop, "--dark-bg-base");
+  ensure(expectedDarkBg && darkBg === expectedDarkBg, `The design-system background token is not active (${darkBg} !== ${expectedDarkBg})`);
+  const monoLoaded = await desktop.evaluate(async () => {
+    await document.fonts.ready;
+    return [...document.fonts].some((font) => font.family.replace(/["']/g, "") === "Geist Mono" && font.status === "loaded");
+  });
+  ensure(monoLoaded, "shared Geist Mono font did not load on the docs page");
 
   await desktop.keyboard.press("/");
   const search = desktop.locator("[data-docs-search-input]");
@@ -76,7 +107,7 @@ try {
 
   const mobile = await context.newPage();
   await mobile.setViewportSize({ width: 390, height: 844 });
-  mobile.on("pageerror", (error) => browserErrors.push(error.message));
+  await watchPage(mobile);
   await mobile.goto(baseUrl.href, { waitUntil: "networkidle" });
   const toggle = mobile.locator("[data-docs-nav-toggle]");
   await toggle.click();
@@ -91,10 +122,14 @@ try {
 
   // A light system turns the docs light: the white wordmark takes the design tokens' light logo filter, and code takes
   // the light syntax theme.
-  const light = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
-  light.on("pageerror", (error) => browserErrors.push(error.message));
+  const lightContext = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+  watchContext(lightContext);
+  const light = await lightContext.newPage();
+  await watchPage(light);
   await light.goto(new URL("docs/environments/codewire-yaml", baseUrl.origin + "/").href, { waitUntil: "networkidle" });
-  ensure(await light.locator("body").evaluate((body) => getComputedStyle(body).backgroundColor) === "rgb(255, 255, 255)", "light docs background is not white");
+  const lightBg = await light.locator("body").evaluate((body) => getComputedStyle(body).backgroundColor);
+  const expectedLightBg = await resolvedTokenColor(light, "--light-bg-base");
+  ensure(expectedLightBg && lightBg === expectedLightBg && lightBg !== darkBg, `light docs background does not match --light-bg-base (${lightBg} !== ${expectedLightBg})`);
   const { lightLogoFilter, wordmarkFilter } = await light.locator(".docs-brand img").evaluate((img) => ({
     lightLogoFilter: getComputedStyle(document.documentElement).getPropertyValue("--light-logo-filter").trim(),
     wordmarkFilter: getComputedStyle(img).filter,
@@ -103,10 +138,11 @@ try {
   ensure(wordmarkFilter === lightLogoFilter, `light docs wordmark filter ${wordmarkFilter} is not the light logo filter token ${lightLogoFilter}`);
   ensure(await light.locator("pre.z-code").first().evaluate((pre) => getComputedStyle(pre).color) === "rgb(36, 41, 46)", "light docs code does not use the light syntax theme");
   await light.screenshot({ path: resolve(screenshotDirectory, "docs-light-1440x900.png") });
-  await light.close();
+  await lightContext.close();
 
   ensure(externalRequests.size === 0, `external browser requests detected: ${[...externalRequests].join(", ")}`);
   ensure(browserErrors.length === 0, `browser errors detected: ${browserErrors.join("; ")}`);
+  ensure(cspViolations.length === 0, `CSP violations detected: ${cspViolations.join("; ")}`);
   ensure(failedResources.length === 0, `browser resources failed: ${failedResources.join("; ")}`);
   console.log(`browser verification passed; screenshots=${screenshotDirectory}`);
 } finally {

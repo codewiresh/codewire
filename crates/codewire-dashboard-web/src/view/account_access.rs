@@ -27,6 +27,13 @@ pub(crate) struct AccountAccessView {
     pub(crate) deletion: AccountDeletionOffer,
 }
 
+impl AccountAccessView {
+    /// Human-readable calendar date for the Created column (#4724).
+    pub(crate) fn created_date(&self) -> String {
+        crate::time_display::calendar_date_from_iso(&self.created_at)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AccountOrganizationView {
     pub(crate) name: String,
@@ -77,4 +84,11 @@ pub(crate) struct LinkedIdentityView {
     /// The provider account it was linked as, when known.
     pub(crate) account: String,
     pub(crate) linked_at: String,
+}
+
+impl LinkedIdentityView {
+    /// Human-readable calendar date for when the identity was linked (#4724).
+    pub(crate) fn linked_date(&self) -> String {
+        crate::time_display::calendar_date_from_iso(&self.linked_at)
+    }
 }
