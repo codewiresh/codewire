@@ -455,7 +455,7 @@ spec:
         variables.volumes.all(v, dyn(v).all(k, k in ['name', 'image', 'emptyDir', 'configMap', 'projected', 'persistentVolumeClaim', 'downwardAPI']) &&
         (!has(v.downwardAPI) || (variables.confidentialPod && v.name == 'init-data' &&
         dyn(v).all(k, k in ['name', 'downwardAPI']) &&
-        dyn(v.downwardAPI).all(k, k == 'items') &&
+        dyn(v.downwardAPI).all(k, k in ['items', 'defaultMode']) &&
         has(v.downwardAPI.items) && size(v.downwardAPI.items) == 1 &&
         dyn(v.downwardAPI.items[0]).all(k, k in ['path', 'fieldRef']) &&
         has(v.downwardAPI.items[0].path) && v.downwardAPI.items[0].path == 'init_data.toml' &&
