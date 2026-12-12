@@ -211,6 +211,7 @@ pub(super) async fn spawn_network_worker_process(
             Ok(Err(
                 HybridVsockError::InvalidSocketPath
                 | HybridVsockError::InvalidGuestPort
+                | HybridVsockError::PeerIdentity
                 | HybridVsockError::SocketIdentity(_),
             )) => {
                 reap_failed_network_worker_startup(&mut startup).await?;

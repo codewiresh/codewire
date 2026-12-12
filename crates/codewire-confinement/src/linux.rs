@@ -50,6 +50,8 @@ const BPF_RET_K: u16 = 0x06;
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_SET_MODE_FILTER: u32 = 1;
+const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
 const SECCOMP_DATA_SYSCALL_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
 const SECCOMP_DATA_ARGUMENT_0_OFFSET: u32 = 16;
@@ -249,6 +251,115 @@ impl PreparedSyscallFilter {
     pub fn install(&mut self) -> io::Result<()> {
         install_filter(&mut self.0)
     }
+}
+
+/// Syscalls that `cw __pod-runtime` and every child it spawns inside a Sandbox
+/// Pod (`cloud-hypervisor`, `e2fsprogs`, `cw __native-network-worker`,
+/// `cw __mesh-transport`) never call (#5602): mount and namespace mutation,
+/// kernel modules, reboot/kexec/swap, ptrace and cross-process memory access,
+/// BPF/perf/userfaultfd/keyring, file-handle escapes, and SysV IPC.
+///
+/// Unlike single-purpose post-exec workers (`DENIED_SYSCALL_FLOOR`),
+/// `pod-runtime` supervises child processes and Cloud Hypervisor v55 uses
+/// `io_uring` worker threads under its own per-thread seccomp allowlist, so
+/// `execve*`, `clone*`, signals, `pidfd_*`, `prctl`, and `io_uring_*` remain
+/// permitted here.
+const POD_RUNTIME_DENIED_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_acct,
+    libc::SYS_add_key,
+    libc::SYS_bpf,
+    libc::SYS_chroot,
+    libc::SYS_delete_module,
+    libc::SYS_finit_module,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fsopen,
+    libc::SYS_fspick,
+    libc::SYS_init_module,
+    libc::SYS_kcmp,
+    libc::SYS_kexec_load,
+    libc::SYS_keyctl,
+    libc::SYS_mount,
+    libc::SYS_mount_setattr,
+    libc::SYS_move_mount,
+    libc::SYS_msgctl,
+    libc::SYS_msgget,
+    libc::SYS_msgrcv,
+    libc::SYS_msgsnd,
+    libc::SYS_name_to_handle_at,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_open_tree,
+    libc::SYS_perf_event_open,
+    libc::SYS_pivot_root,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_ptrace,
+    libc::SYS_reboot,
+    libc::SYS_request_key,
+    libc::SYS_semctl,
+    libc::SYS_semget,
+    libc::SYS_semop,
+    libc::SYS_semtimedop,
+    libc::SYS_setns,
+    libc::SYS_shmat,
+    libc::SYS_shmctl,
+    libc::SYS_shmdt,
+    libc::SYS_shmget,
+    libc::SYS_swapoff,
+    libc::SYS_swapon,
+    libc::SYS_umount2,
+    libc::SYS_unshare,
+    libc::SYS_userfaultfd,
+];
+
+#[cfg(target_arch = "x86_64")]
+const POD_RUNTIME_ARCH_DENIED_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_ioperm,
+    libc::SYS_iopl,
+    libc::SYS_kexec_file_load,
+    libc::SYS_modify_ldt,
+    libc::SYS_uselib,
+];
+
+#[cfg(target_arch = "aarch64")]
+const POD_RUNTIME_ARCH_DENIED_SYSCALLS: &[libc::c_long] = &[libc::SYS_kexec_file_load];
+
+/// Lock `umask(0o077)` and `PR_SET_NO_NEW_PRIVS`, then install the inherited
+/// `cw __pod-runtime` seccomp floor across every thread in the process via
+/// `SECCOMP_FILTER_FLAG_TSYNC` (#5602).
+///
+/// In addition to [`POD_RUNTIME_DENIED_SYSCALLS`], `socket(AF_VSOCK, ...)` and
+/// `socket(AF_PACKET, ...)` are refused with `EPERM` so no process inside the
+/// Pod container can probe host/hypervisor `AF_VSOCK` transports or raw L2
+/// packet sockets; Cloud Hypervisor uses `AF_UNIX` hybrid-vsock only.
+pub fn install_pod_runtime_syscall_floor() -> io::Result<()> {
+    // SAFETY: umask sets only this process's file-creation mask; it takes no
+    // pointer and cannot fail.
+    unsafe {
+        libc::umask(0o077);
+    }
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments and no pointer, so it
+    // cannot touch this process's memory. TSYNC propagates no_new_privs to any
+    // Tokio worker threads already spawned before `run_pod_runtime_with_tailnet`.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut filter = base_filter();
+    append_denials(
+        &mut filter,
+        POD_RUNTIME_DENIED_SYSCALLS
+            .iter()
+            .chain(POD_RUNTIME_ARCH_DENIED_SYSCALLS),
+    );
+    filter.extend([
+        bpf_equal(libc::SYS_socket as u32, 0, 4),
+        bpf_statement(BPF_LD_W_ABS, SECCOMP_DATA_ARGUMENT_0_OFFSET),
+        bpf_equal(libc::AF_VSOCK as u32, 1, 0),
+        bpf_equal(libc::AF_PACKET as u32, 0, 1),
+        bpf_statement(BPF_RET_K, SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        bpf_statement(BPF_RET_K, SECCOMP_RET_ALLOW),
+    ]);
+    install_filter_with_flags(&mut filter, SECCOMP_FILTER_FLAG_TSYNC)
 }
 
 fn create_filesystem_ruleset() -> io::Result<OwnedFd> {
@@ -629,6 +740,10 @@ fn append_denials<'a>(
 }
 
 fn install_filter(filter: &mut [libc::sock_filter]) -> io::Result<()> {
+    install_filter_with_flags(filter, 0)
+}
+
+fn install_filter_with_flags(filter: &mut [libc::sock_filter], flags: u32) -> io::Result<()> {
     let length = u16::try_from(filter.len())
         .map_err(|_| io::Error::other("seccomp filter exceeds kernel length"))?;
     let program = libc::sock_fprog {
@@ -639,9 +754,16 @@ fn install_filter(filter: &mut [libc::sock_filter]) -> io::Result<()> {
     // `program.len` is its length, checked above to fit the kernel's u16, so the
     // kernel reads only that slice. The slice is mutably borrowed for the call,
     // so it stays in place, and the kernel copies and verifies the program
-    // before returning, so nothing points into it afterwards. 1 is
-    // SECCOMP_SET_MODE_FILTER, with no flags.
-    if unsafe { libc::syscall(libc::SYS_seccomp, 1_u32, 0_u32, &raw const program) } != 0 {
+    // before returning, so nothing points into it afterwards.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            flags,
+            &raw const program,
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -672,5 +794,108 @@ const fn bpf_greater_or_equal(value: u32, greater_or_equal: u8, less: u8) -> lib
         jt: greater_or_equal,
         jf: less,
         k: value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    const SUBPROCESS_FLOOR_ENV: &str = "CODEWIRE_CONFINEMENT_TEST_POD_RUNTIME_FLOOR";
+
+    fn assert_pod_runtime_floor_active() {
+        for domain in [libc::AF_VSOCK, libc::AF_PACKET] {
+            // SAFETY: `socket` takes integer arguments only; any descriptor is
+            // closed immediately if a broken filter ever allowed it.
+            let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let err = io::Error::last_os_error().raw_os_error();
+            if fd >= 0 {
+                // SAFETY: `fd` was just returned by `socket` above.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            assert_eq!(fd, -1, "domain {domain} unexpectedly allowed");
+            assert_eq!(err, Some(libc::EPERM), "domain {domain} errno");
+        }
+
+        // SAFETY: `unshare` takes an integer flag word and no pointers.
+        let unshare_rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+        assert_eq!(unshare_rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+
+        // SAFETY: `ptrace(PTRACE_TRACEME, ...)` takes integer/null arguments and
+        // is refused by seccomp before reaching ptrace.
+        let ptrace_rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_TRACEME,
+                0,
+                std::ptr::null_mut::<libc::c_void>(),
+                std::ptr::null_mut::<libc::c_void>(),
+            )
+        };
+        assert_eq!(ptrace_rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+
+        // SAFETY: `shmget(IPC_PRIVATE, ...)` takes integer arguments and is
+        // refused by seccomp before creating any segment.
+        let shm_rc = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+        assert_eq!(shm_rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+
+        for domain in [libc::AF_UNIX, libc::AF_INET] {
+            // SAFETY: `socket` takes integer arguments and any returned fd is
+            // closed immediately below.
+            let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            assert!(
+                fd >= 0,
+                "domain {domain} failed: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: `fd >= 0` was just opened by `socket`.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+
+    #[test]
+    fn pod_runtime_syscall_floor_tsyncs_existing_threads_and_blocks_vsock_packet_and_admin_calls() {
+        if std::env::var_os(SUBPROCESS_FLOOR_ENV).is_some() {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (check_tx, check_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                ready_tx.send(()).expect("signal worker ready");
+                check_rx.recv().expect("wait for floor install");
+                assert_pod_runtime_floor_active();
+            });
+            ready_rx.recv().expect("worker spawned before seccomp");
+            install_pod_runtime_syscall_floor().expect("install pod-runtime floor with TSYNC");
+            // SAFETY: `umask` sets and returns the process mask without pointers.
+            let previous_umask = unsafe { libc::umask(0o077) };
+            assert_eq!(previous_umask, 0o077);
+            assert_pod_runtime_floor_active();
+            check_tx.send(()).expect("release worker check");
+            worker.join().expect("worker thread assertions");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("linux::tests::pod_runtime_syscall_floor_tsyncs_existing_threads_and_blocks_vsock_packet_and_admin_calls")
+            .arg("--nocapture")
+            .env(SUBPROCESS_FLOOR_ENV, "1")
+            .output()
+            .expect("spawn subprocess seccomp test");
+        assert!(
+            output.status.success(),
+            "subprocess failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

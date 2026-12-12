@@ -776,8 +776,8 @@ impl CloudHypervisorRunner {
                                     abi,
                                 )
                                 .await?;
-                                hosted::send_hosted_to(
-                                    &prepared.paths.vsock_socket,
+                                hosted::send_hosted_target(
+                                    &hybrid,
                                     &prepared.token,
                                     prepared.request.vm_id,
                                     prepared.request.generation,
@@ -791,8 +791,8 @@ impl CloudHypervisorRunner {
                                         "could not deliver restored Pod settings before thaw",
                                     )
                                 })?;
-                                hosted::send_hosted_to(
-                                    &prepared.paths.vsock_socket,
+                                hosted::send_hosted_target(
+                                    &hybrid,
                                     &prepared.token,
                                     prepared.request.vm_id,
                                     prepared.request.generation,
@@ -944,7 +944,10 @@ impl CloudHypervisorRunner {
         let api = state
             .api_socket
             .as_ref()
-            .map(|_| ChApiClient::new(&paths.api_socket))
+            .map(|_| {
+                ChApiClient::new(&paths.api_socket)
+                    .map(|client| client.with_expected_peer(process.identity().clone()))
+            })
             .transpose()?;
         Ok(RecoveredVm {
             paths,
@@ -4371,7 +4374,8 @@ async fn wait_for_vsock_endpoint(
             // As on Linux, make the socket private before the target pins its
             // identity, so later connections revalidate the same object.
             let identity = set_socket_private(&paths.vsock_socket)?;
-            let hybrid = HybridVsockTarget::new(paths.vsock_socket.clone(), daemon_vsock_port)?;
+            let hybrid = HybridVsockTarget::new(paths.vsock_socket.clone(), daemon_vsock_port)?
+                .with_expected_peer(process.identity().clone());
             return Ok((hybrid, identity));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -4405,8 +4409,11 @@ async fn wait_for_endpoints_with_timeout(
         if paths.api_socket.exists() && paths.vsock_socket.exists() {
             set_socket_private(&paths.api_socket)?;
             set_socket_private(&paths.vsock_socket)?;
-            let api = ChApiClient::new(&paths.api_socket)?;
-            let hybrid = HybridVsockTarget::new(paths.vsock_socket.clone(), daemon_vsock_port)?;
+            let expected_peer = process.identity().clone();
+            let api =
+                ChApiClient::new(&paths.api_socket)?.with_expected_peer(expected_peer.clone());
+            let hybrid = HybridVsockTarget::new(paths.vsock_socket.clone(), daemon_vsock_port)?
+                .with_expected_peer(expected_peer);
             return Ok((api, hybrid));
         }
         if tokio::time::Instant::now() >= deadline {

@@ -11,6 +11,7 @@ use tokio::net::UnixStream;
 use tonic::transport::Endpoint;
 
 use crate::host::path::{PathError, SocketIdentity};
+use crate::host::process::ProcessIdentity;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,6 +35,8 @@ pub enum HybridVsockError {
     InvalidAcknowledgement,
     #[error("build daemon transport channel failed")]
     Channel,
+    #[error("hybrid-vsock peer process identity did not match")]
+    PeerIdentity,
     #[error(transparent)]
     DaemonClient(#[from] SessionClientError),
     #[error(transparent)]
@@ -46,7 +49,7 @@ pub async fn connect_hybrid_vsock(
 ) -> Result<UnixStream, HybridVsockError> {
     validate_target(socket, guest_port)?;
     let identity = SocketIdentity::capture(socket)?;
-    connect_admitted(socket, &identity, guest_port).await
+    connect_admitted(socket, &identity, None, guest_port).await
 }
 
 /// Fixed live-runtime port; no caller-selected guest routing or fallback. The
@@ -83,11 +86,13 @@ pub(crate) async fn connect_runtime_publisher(
 async fn connect_admitted(
     socket: &Path,
     identity: &SocketIdentity,
+    expected_peer: Option<&ProcessIdentity>,
     guest_port: u32,
 ) -> Result<UnixStream, HybridVsockError> {
     connect_admitted_with_timeouts(
         socket,
         identity,
+        expected_peer,
         guest_port,
         CONNECT_TIMEOUT,
         HANDSHAKE_TIMEOUT,
@@ -98,12 +103,18 @@ async fn connect_admitted(
 async fn connect_admitted_with_timeouts(
     socket: &Path,
     identity: &SocketIdentity,
+    expected_peer: Option<&ProcessIdentity>,
     guest_port: u32,
     connect_timeout: Duration,
     handshake_timeout: Duration,
 ) -> Result<UnixStream, HybridVsockError> {
     identity.revalidate(socket)?;
     let stream = connect_stream(UnixStream::connect(socket), connect_timeout).await?;
+    if let Some(expected_peer) = expected_peer {
+        let _peer =
+            crate::host::supervisor_peer::admit_known_birth_socket(stream.as_fd(), expected_peer)
+                .map_err(|_| HybridVsockError::PeerIdentity)?;
+    }
     tokio::time::timeout(handshake_timeout, complete_handshake(stream, guest_port))
         .await
         .map_err(|_| HybridVsockError::HandshakeTimeout)?
@@ -132,21 +143,24 @@ pub async fn connect_daemon(
 async fn connect_daemon_admitted(
     socket: PathBuf,
     identity: SocketIdentity,
+    expected_peer: Option<ProcessIdentity>,
     guest_port: u32,
     auth_token: impl AsRef<str>,
 ) -> Result<SessionClient, HybridVsockError> {
-    let channel = connect_channel_admitted(socket, identity, guest_port).await?;
+    let channel = connect_channel_admitted(socket, identity, expected_peer, guest_port).await?;
     SessionClient::from_channel(channel, auth_token).map_err(HybridVsockError::from)
 }
 
 async fn connect_channel_admitted(
     socket: PathBuf,
     identity: SocketIdentity,
+    expected_peer: Option<ProcessIdentity>,
     guest_port: u32,
 ) -> Result<tonic::transport::Channel, HybridVsockError> {
     connect_channel_admitted_with_timeouts(
         socket,
         identity,
+        expected_peer,
         guest_port,
         CONNECT_TIMEOUT,
         HANDSHAKE_TIMEOUT,
@@ -157,6 +171,7 @@ async fn connect_channel_admitted(
 async fn connect_channel_admitted_with_timeouts(
     socket: PathBuf,
     identity: SocketIdentity,
+    expected_peer: Option<ProcessIdentity>,
     guest_port: u32,
     connect_timeout: Duration,
     handshake_timeout: Duration,
@@ -168,10 +183,12 @@ async fn connect_channel_admitted_with_timeouts(
         .connect_with_connector(tower::service_fn(move |_| {
             let socket = socket.clone();
             let identity = identity.clone();
+            let expected_peer = expected_peer.clone();
             async move {
                 connect_admitted_with_timeouts(
                     &socket,
                     &identity,
+                    expected_peer.as_ref(),
                     guest_port,
                     connect_timeout,
                     handshake_timeout,
@@ -257,6 +274,7 @@ pub struct HybridVsockTarget {
     pub socket: PathBuf,
     pub guest_port: u32,
     identity: SocketIdentity,
+    expected_peer: Option<ProcessIdentity>,
 }
 
 impl HybridVsockTarget {
@@ -267,7 +285,16 @@ impl HybridVsockTarget {
             socket,
             guest_port,
             identity,
+            expected_peer: None,
         })
+    }
+
+    /// Pin every future hybrid-vsock stream to the exact spawned VMM process
+    /// birth before sending the `CONNECT <port>` handshake (#5602).
+    #[must_use]
+    pub fn with_expected_peer(mut self, peer: ProcessIdentity) -> Self {
+        self.expected_peer = Some(peer);
+        self
     }
 
     pub async fn connect_daemon(
@@ -277,6 +304,7 @@ impl HybridVsockTarget {
         connect_daemon_admitted(
             self.socket.clone(),
             self.identity.clone(),
+            self.expected_peer.clone(),
             self.guest_port,
             auth_token,
         )
@@ -286,7 +314,13 @@ impl HybridVsockTarget {
     pub(crate) async fn connect_channel(
         &self,
     ) -> Result<tonic::transport::Channel, HybridVsockError> {
-        connect_channel_admitted(self.socket.clone(), self.identity.clone(), self.guest_port).await
+        connect_channel_admitted(
+            self.socket.clone(),
+            self.identity.clone(),
+            self.expected_peer.clone(),
+            self.guest_port,
+        )
+        .await
     }
 
     pub(crate) async fn connect_guest_port(
@@ -294,7 +328,13 @@ impl HybridVsockTarget {
         guest_port: u32,
     ) -> Result<UnixStream, HybridVsockError> {
         validate_target(&self.socket, guest_port)?;
-        connect_admitted(&self.socket, &self.identity, guest_port).await
+        connect_admitted(
+            &self.socket,
+            &self.identity,
+            self.expected_peer.as_ref(),
+            guest_port,
+        )
+        .await
     }
 }
 
@@ -318,7 +358,8 @@ mod tests {
         guest_port: u32,
     ) -> Result<UnixStream, HybridVsockError> {
         let identity = SocketIdentity::capture(socket).unwrap();
-        connect_admitted_with_timeouts(socket, &identity, guest_port, HANG_GUARD, HANG_GUARD).await
+        connect_admitted_with_timeouts(socket, &identity, None, guest_port, HANG_GUARD, HANG_GUARD)
+            .await
     }
 
     /// `connect_daemon` with the hang guard in place of the product's bounds.
@@ -327,6 +368,7 @@ mod tests {
         let channel = connect_channel_admitted_with_timeouts(
             socket.to_owned(),
             identity,
+            None,
             guest_port,
             HANG_GUARD,
             HANG_GUARD,
@@ -562,6 +604,7 @@ mod tests {
             connect_admitted_with_timeouts(
                 &socket,
                 &identity,
+                None,
                 7,
                 Duration::from_secs(1),
                 Duration::from_millis(10),
@@ -570,5 +613,44 @@ mod tests {
             Err(HybridVsockError::HandshakeTimeout)
         ));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn expected_peer_admits_matching_vmm_and_refuses_impostor_before_handshake() {
+        let temp = private_tempdir();
+        let socket = temp.path().join("hybrid.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        privatize(&socket);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(read_connect(&mut stream).await, "CONNECT 7\n");
+            stream.write_all(b"OK 42\n").await.unwrap();
+        });
+        let current = ProcessIdentity::capture(std::process::id()).unwrap();
+        let target = HybridVsockTarget::new(socket.clone(), 7)
+            .unwrap()
+            .with_expected_peer(current.clone());
+        let _stream = target.connect_guest_port(7).await.unwrap();
+        server.await.unwrap();
+
+        let temp = private_tempdir();
+        let socket = temp.path().join("hybrid.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        privatize(&socket);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut byte = [0_u8; 1];
+            stream.read(&mut byte).await.unwrap()
+        });
+        let mut forged = current;
+        forged.pid = forged.pid.saturating_add(1);
+        let target = HybridVsockTarget::new(socket, 7)
+            .unwrap()
+            .with_expected_peer(forged);
+        assert!(matches!(
+            target.connect_guest_port(7).await,
+            Err(HybridVsockError::PeerIdentity)
+        ));
+        assert_eq!(server.await.unwrap(), 0);
     }
 }

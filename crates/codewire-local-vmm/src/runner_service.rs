@@ -1726,6 +1726,7 @@ async fn stream_guest_progress(
             Err(
                 error @ (HybridVsockError::InvalidSocketPath
                 | HybridVsockError::InvalidGuestPort
+                | HybridVsockError::PeerIdentity
                 | HybridVsockError::SocketIdentity(_)),
             ) => return Err(error.into()),
             Err(_) => tokio::time::sleep(PROGRESS_RETRY_DELAY).await,

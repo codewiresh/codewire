@@ -529,8 +529,8 @@ impl ConfidentialRunningVm {
             if self.child.try_wait().ok().flatten().is_some() {
                 return Err(HostedSendError::Timeout);
             }
-            match hosted::send_hosted_to(
-                &self.paths.vsock_socket,
+            match hosted::send_hosted_target(
+                &self.hybrid,
                 &self.token,
                 self.vm_id,
                 self.generation,

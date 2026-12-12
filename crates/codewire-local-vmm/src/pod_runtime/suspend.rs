@@ -855,6 +855,7 @@ pub(super) fn listen<V: PausableVm>(
         _ => {}
     }
     let listener = UnixListener::bind(&path)?;
+    crate::linux::path::set_socket_private(&path).map_err(std::io::Error::other)?;
     Ok(tokio::spawn(serve(
         listener,
         suspender,

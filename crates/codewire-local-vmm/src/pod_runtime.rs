@@ -203,6 +203,7 @@ pub async fn run_pod_runtime() -> Result<(), PodRuntimeError> {
 pub async fn run_pod_runtime_with_tailnet(
     tailnet: Option<Arc<dyn HostTailnetLauncher>>,
 ) -> Result<(), PodRuntimeError> {
+    crate::linux::confinement::install_pod_runtime_syscall_floor().map_err(PodRuntimeError::Io)?;
     let confidential_settings =
         confidential::PodConfidentialSettings::from_environment(|name| std::env::var(name).ok())?;
     let settings = PodSettings::from_environment(|name| std::env::var(name).ok())?;

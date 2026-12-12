@@ -42,6 +42,7 @@ pub(super) async fn wait_for_network_progress_attempt(
         Err(
             HybridVsockError::InvalidSocketPath
             | HybridVsockError::InvalidGuestPort
+            | HybridVsockError::PeerIdentity
             | HybridVsockError::SocketIdentity(_),
         ) => return Err(NetworkProgressAttemptError::Rejected),
         Err(_) => return Err(NetworkProgressAttemptError::Retry),

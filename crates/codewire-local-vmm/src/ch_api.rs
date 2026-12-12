@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::linux::path::{PathError, SocketIdentity};
+use crate::linux::process::ProcessIdentity;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -19,6 +21,7 @@ pub struct ChApiClient {
     connect_timeout: Duration,
     request_timeout: Duration,
     identity: SocketIdentity,
+    expected_peer: Option<ProcessIdentity>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +79,8 @@ pub enum ChApiError {
     EncodeRequest,
     #[error("Cloud Hypervisor API denial did not prove a Landlock permission failure")]
     AmbiguousDiskDenial,
+    #[error("Cloud Hypervisor API peer process identity did not match")]
+    PeerIdentity,
     #[error(transparent)]
     SocketIdentity(#[from] PathError),
 }
@@ -95,6 +100,7 @@ impl ChApiError {
             Self::ForbiddenDiskAccepted => "api_forbidden_disk_accepted",
             Self::EncodeRequest => "api_encode_request",
             Self::AmbiguousDiskDenial => "api_ambiguous_disk_denial",
+            Self::PeerIdentity => "api_peer_identity",
             Self::SocketIdentity(_) => "api_socket_identity",
         }
     }
@@ -112,7 +118,17 @@ impl ChApiClient {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             identity,
+            expected_peer: None,
         })
+    }
+
+    /// Pin every future HTTP API connection to the exact spawned Cloud
+    /// Hypervisor process birth (`SO_PEERPIDFD` + `SO_PEERCRED` + start ticks)
+    /// before any request bytes are written (#5602).
+    #[must_use]
+    pub fn with_expected_peer(mut self, peer: ProcessIdentity) -> Self {
+        self.expected_peer = Some(peer);
+        self
     }
 
     pub fn socket(&self) -> &Path {
@@ -253,6 +269,13 @@ impl ChApiClient {
                 .await
                 .map_err(|_| ChApiError::ConnectTimeout)?
                 .map_err(|_| ChApiError::Connect)?;
+        if let Some(expected_peer) = &self.expected_peer {
+            let _peer = crate::linux::supervisor_peer::admit_known_birth_socket(
+                stream.as_fd(),
+                expected_peer,
+            )
+            .map_err(|_| ChApiError::PeerIdentity)?;
+        }
 
         let request = build_request(method, endpoint, body);
         tokio::time::timeout(request_timeout, async {
@@ -564,5 +587,45 @@ mod tests {
             ChApiClient::new(socket).unwrap().ping().await,
             Err(ChApiError::MalformedResponse)
         ));
+    }
+
+    #[tokio::test]
+    async fn expected_peer_admits_matching_process_and_refuses_impostor_before_sending() {
+        let (_temp, socket, captured) =
+            fake_api(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+        let current = ProcessIdentity::capture(std::process::id()).unwrap();
+        ChApiClient::new(socket)
+            .unwrap()
+            .with_expected_peer(current.clone())
+            .ping()
+            .await
+            .unwrap();
+        assert!(
+            captured
+                .lock()
+                .await
+                .starts_with(b"GET /api/v1/vmm.ping HTTP/1.1\r\n")
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut byte = [0_u8; 1];
+            stream.read(&mut byte).await.unwrap()
+        });
+        let mut forged = current;
+        forged.start_time_ticks = forged.start_time_ticks.wrapping_add(1);
+        assert!(matches!(
+            ChApiClient::new(socket)
+                .unwrap()
+                .with_expected_peer(forged)
+                .ping()
+                .await,
+            Err(ChApiError::PeerIdentity)
+        ));
+        assert_eq!(server.await.unwrap(), 0);
     }
 }

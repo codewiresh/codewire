@@ -202,11 +202,17 @@ async fn a_second_connection_is_closed_unread() {
 
 #[tokio::test]
 async fn forwarding_replaces_a_stale_socket_and_binds_the_host_end() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let directory = tempfile::tempdir().unwrap();
     let vsock = directory.path().join("vsock.sock");
     let stale = host_socket(&vsock, HOSTED_LOG_VSOCK_PORT);
     std::fs::write(&stale, b"").unwrap();
     let task = forward(&vsock).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&stale).unwrap().mode() & 0o777,
+        0o600
+    );
     UnixStream::connect(&stale).await.unwrap();
     task.abort();
 }

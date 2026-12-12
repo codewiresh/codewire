@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use super::{CreateVmRequest, RestoreBoot, RunnerError, RunningVm};
 use crate::ch_api::ChApiClient;
 use crate::host::path::PrivateRoot;
-use crate::hybrid_vsock::{HybridVsockError, connect_hybrid_vsock};
+use crate::hybrid_vsock::{HybridVsockError, HybridVsockTarget, connect_hybrid_vsock};
 use crate::state::{
     CHECKPOINT_OUT_PREFIX, CHECKPOINT_SNAPSHOT, checkpoint_tree_names, remove_checkpoint_tree,
 };
@@ -47,8 +47,8 @@ impl RunningVm {
     /// Sends one message to this boot's guest and returns once the guest
     /// has answered that it applied it.
     pub async fn send_hosted(&self, message: &HostedMessage) -> Result<(), HostedSendError> {
-        send_hosted_to(
-            &self.paths().vsock_socket,
+        send_hosted_target(
+            &self.hybrid,
             &self.token,
             self.vm_id(),
             self.generation(),
@@ -74,7 +74,7 @@ impl RunningVm {
             });
         SuspendControl {
             api: self.api.clone(),
-            socket: self.paths().vsock_socket.clone(),
+            hybrid: self.hybrid.clone(),
             token: self.token.clone(),
             vm_id: self.vm_id(),
             generation: self.generation(),
@@ -94,7 +94,7 @@ impl RunningVm {
 #[derive(Clone)]
 pub struct SuspendControl {
     api: ChApiClient,
-    socket: PathBuf,
+    hybrid: HybridVsockTarget,
     token: Zeroizing<String>,
     vm_id: Uuid,
     generation: u64,
@@ -247,8 +247,8 @@ impl SuspendControl {
 
     /// [`RunningVm::send_hosted`], for this boot.
     pub async fn send_hosted(&self, message: &HostedMessage) -> Result<(), HostedSendError> {
-        send_hosted_to(
-            &self.socket,
+        send_hosted_target(
+            &self.hybrid,
             &self.token,
             self.vm_id,
             self.generation,
@@ -262,8 +262,8 @@ impl SuspendControl {
         action: CheckpointAction,
         operation_id: Uuid,
     ) -> Result<codewire_vmm_guest_probe::CheckpointReply, RunnerError> {
-        super::checkpoint::hook_exchange(
-            &self.socket,
+        super::checkpoint::hook_exchange_target(
+            &self.hybrid,
             &self.token,
             CheckpointRequest {
                 abi: GUEST_CHECKPOINT_ABI,
@@ -277,6 +277,35 @@ impl SuspendControl {
         )
         .await
     }
+}
+
+/// One hosted control exchange with the guest of boot `vm_id`/`generation`
+/// over its peer-pinned `hybrid` target, keyed by the boot's daemon `token`.
+pub(super) async fn send_hosted_target(
+    hybrid: &HybridVsockTarget,
+    token: &str,
+    vm_id: Uuid,
+    generation: u64,
+    message: &HostedMessage,
+) -> Result<(), HostedSendError> {
+    let key = HostedControlKey::derive(token, vm_id, generation)?;
+    let exchange = async {
+        let mut stream = hybrid.connect_guest_port(HOSTED_CONTROL_VSOCK_PORT).await?;
+        let mut hello = [0_u8; HOSTED_HELLO_LEN];
+        stream.read_exact(&mut hello).await?;
+        let challenge = decode_hello(&hello)?;
+        stream.write_all(&message.encode(&key, &challenge)?).await?;
+        stream.flush().await?;
+        let mut reply = [0_u8; HOSTED_REPLY_LEN];
+        stream.read_exact(&mut reply).await?;
+        if !decode_reply(&reply, &key, &challenge)? {
+            return Err(HostedSendError::NotApplied);
+        }
+        Ok(())
+    };
+    tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| HostedSendError::Timeout)?
 }
 
 /// One hosted control exchange with the guest of boot `vm_id`/`generation`

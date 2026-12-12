@@ -279,8 +279,8 @@ impl RunningVm {
             } else {
                 0
             };
-        hook_exchange(
-            &self.hybrid.socket,
+        hook_exchange_target(
+            &self.hybrid,
             &self.token,
             CheckpointRequest {
                 abi,
@@ -296,6 +296,26 @@ impl RunningVm {
     }
 }
 
+/// Send `request` to the guest's checkpoint hook over its peer-pinned `hybrid`
+/// target, MACed with the key of `token` and the request's identity, and read
+/// its answer.
+pub(crate) async fn hook_exchange_target(
+    hybrid: &crate::hybrid_vsock::HybridVsockTarget,
+    token: &str,
+    request: CheckpointRequest,
+) -> Result<CheckpointReply, RunnerError> {
+    let key = CheckpointKey::derive(token, request.vm_id, request.generation)
+        .map_err(|_| RunnerError::Checkpoint("the checkpoint hook key is invalid"))?;
+    tokio::time::timeout(HOOK_TIMEOUT, async {
+        let mut stream = hybrid
+            .connect_guest_port(GUEST_CHECKPOINT_VSOCK_PORT)
+            .await?;
+        hook_exchange_stream(&mut stream, &key, &request).await
+    })
+    .await
+    .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint hook timed out"))?
+}
+
 /// Send `request` to the guest's checkpoint hook over `socket`, MACed with
 /// the key of `token` and the request's identity, and read its answer.
 pub(crate) async fn hook_exchange(
@@ -308,34 +328,42 @@ pub(crate) async fn hook_exchange(
     tokio::time::timeout(HOOK_TIMEOUT, async {
         let mut stream =
             crate::hybrid_vsock::connect_hybrid_vsock(socket, GUEST_CHECKPOINT_VSOCK_PORT).await?;
-        let mut hello = [0_u8; CHECKPOINT_HELLO_LEN];
-        stream
-            .read_exact(&mut hello)
-            .await
-            .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint hook did not answer"))?;
-        let hello = CheckpointHello::decode(&hello)
-            .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint hook is invalid"))?;
-        if hello.abi != GUEST_CHECKPOINT_ABI {
-            return Err(RunnerError::Checkpoint(
-                "the guest speaks another checkpoint hook protocol",
-            ));
-        }
-        let bytes = request
-            .encode(&key, &hello.challenge)
-            .map_err(|_| RunnerError::Checkpoint("the checkpoint request is invalid"))?;
-        stream
-            .write_all(&bytes)
-            .await
-            .map_err(|_| RunnerError::Checkpoint("the checkpoint request was not sent"))?;
-        let mut reply = [0_u8; CHECKPOINT_REPLY_LEN];
-        stream.read_exact(&mut reply).await.map_err(|_| {
-            RunnerError::Checkpoint("the guest refused or dropped the checkpoint request")
-        })?;
-        CheckpointReply::decode(&reply, &key, &hello.challenge, &request)
-            .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint reply is invalid"))
+        hook_exchange_stream(&mut stream, &key, &request).await
     })
     .await
     .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint hook timed out"))?
+}
+
+async fn hook_exchange_stream(
+    stream: &mut tokio::net::UnixStream,
+    key: &CheckpointKey,
+    request: &CheckpointRequest,
+) -> Result<CheckpointReply, RunnerError> {
+    let mut hello = [0_u8; CHECKPOINT_HELLO_LEN];
+    stream
+        .read_exact(&mut hello)
+        .await
+        .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint hook did not answer"))?;
+    let hello = CheckpointHello::decode(&hello)
+        .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint hook is invalid"))?;
+    if hello.abi != GUEST_CHECKPOINT_ABI {
+        return Err(RunnerError::Checkpoint(
+            "the guest speaks another checkpoint hook protocol",
+        ));
+    }
+    let bytes = request
+        .encode(key, &hello.challenge)
+        .map_err(|_| RunnerError::Checkpoint("the checkpoint request is invalid"))?;
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|_| RunnerError::Checkpoint("the checkpoint request was not sent"))?;
+    let mut reply = [0_u8; CHECKPOINT_REPLY_LEN];
+    stream.read_exact(&mut reply).await.map_err(|_| {
+        RunnerError::Checkpoint("the guest refused or dropped the checkpoint request")
+    })?;
+    CheckpointReply::decode(&reply, key, &hello.challenge, request)
+        .map_err(|_| RunnerError::Checkpoint("the guest's checkpoint reply is invalid"))
 }
 
 /// The host's wall clock, in nanoseconds since the epoch.

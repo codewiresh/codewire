@@ -49,6 +49,7 @@ pub(super) fn forward(vsock_socket: &Path) -> std::io::Result<tokio::task::JoinH
         _ => {}
     }
     let listener = UnixListener::bind(&path)?;
+    crate::linux::path::set_socket_private(&path).map_err(std::io::Error::other)?;
     Ok(tokio::spawn(serve(listener, tokio::io::stdout())))
 }
 
