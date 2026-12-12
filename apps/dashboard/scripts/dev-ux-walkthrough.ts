@@ -122,7 +122,7 @@ async function pageTitle(header: Locator, title: string): Promise<void> {
 
 // GitHub reconnects or disconnects; other credentials rename, optionally
 // reconnect, rotate or replace their token, then revoke (while active) and delete (#7263).
-const CREDENTIAL_MENU = /^(?:(?:Configure GitHub access,)?Reconnect,Disconnect GitHub|Rename(?:,Reconnect)?(?:,Rotate API key)?(?:,Replace token)?(?:,Revoke)?,Delete)$/;
+const CREDENTIAL_MENU = /^(?:(?:Configure GitHub access,)?Reconnect,Disconnect GitHub|Rename(?:,Reconnect)?(?:,Rotate API key)?(?:,Rotate token)?(?:,Replace token)?(?:,Revoke)?,Delete)$/;
 const menuItems = (rows: Locator) => rows.evaluateAll((nodes) => nodes.map((row) => Array.from(
   row.querySelectorAll(":scope > details.cw-menu .cw-menu-item"), (item) => item.textContent?.trim()).join(",")));
 
@@ -429,7 +429,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
         await expect(page.getByRole("heading", { name: "Credentials", exact: true, level: 1 })).toBeVisible();
         await expect(page.getByRole("heading", { name: "Profiles", exact: true, level: 2 })).toBeVisible();
         await expect(page.locator(".cw-settings-content > .cw-page-header .cw-page-description"))
-          .toHaveText("Add and manage provider credentials for things like GitHub, SSH keys, Antigravity, Claude, Codex, and Gemini.");
+          .toHaveText("Add and manage provider credentials, container registries, and proxy-injected tokens bound to exact HTTPS hosts. For personal environment variables or proxy-injected application secrets, use Secrets.");
       }],
       ["settings-shell", () => settingsShell(page, "personal", "/settings/credentials/")],
       ...credentialRows(page),
@@ -445,7 +445,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
   });
   await stage(`credentials-chooser-${width}`, async () => {
     await add.click();
-    await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(9);
+    await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(10);
     await expect(chooser.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
     await fits(page, chooser);
   });
@@ -459,6 +459,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     ["anthropic", "Add Anthropic key", "Add Anthropic API key"],
     ["ssh", "Add SSH key", "Add SSH key"],
     ["registry", "Add registry", "Add container registry"],
+    ["bound", "Add token", "Add proxy-injected token"],
   ]) {
     await stage(`credentials-${key}-${width}`, async () => {
       const githubConnected = key === "github" && await chooser.getByRole("button", { name: /^Connected as @/ }).count() > 0;
