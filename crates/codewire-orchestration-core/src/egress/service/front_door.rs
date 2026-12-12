@@ -80,7 +80,29 @@ impl EgressServiceState {
             .await;
         let first = match session::join(front_doors, &key).await {
             Ok(first) => first,
-            Err(status) => return no_session(front_doors, &key, &status),
+            Err(status) => {
+                if status.code() == Code::Unavailable
+                    && front_doors.refusal(&key).is_none()
+                    && let Some(forwarder) = &self.leader_forwarder
+                    && let Some((leader_ip, leader_port)) =
+                        forwarder.resolve_remote_leader_for(ctx).await
+                {
+                    // Release our local session slot before forwarding to the leader.
+                    drop(place);
+                    return forwarder
+                        .forward_front_door_session(
+                            ctx,
+                            leader_ip,
+                            leader_port,
+                            *open,
+                            requests,
+                            self.draining.clone(),
+                            caller.expires_at,
+                        )
+                        .await;
+                }
+                return no_session(front_doors, &key, &status);
+            }
         };
         let open = session::open_frame(&key, &first.1.capabilities).ok_or_else(no_epoch)?;
         let frames = requests

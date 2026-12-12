@@ -106,6 +106,10 @@ pub struct EgressServiceState {
     /// a resumed warm-pool Pod calls `Admit` concurrently with `BindWorkspace`.
     pub interception_notifications:
         Option<Arc<crate::workspace_binding::InterceptionNotifications>>,
+    /// Standby-to-leader forwarder for leader-only credential-relay RPCs
+    /// (`FrontDoorSession`, `SignInterceptionLeaves`) when orchestration runs
+    /// with multiple replicas.
+    pub leader_forwarder: Option<super::leader_forward::LeaderForwarder>,
 }
 
 mod front_door;
@@ -1433,10 +1437,30 @@ impl EgressService for EgressConnectService {
             if !self.state.intercepts(Some(&binding))? {
                 return Err(denied());
             }
-            let signed = self
+            let signed = match self
                 .state
                 .sign_leaves(&guest, &binding, request.leaf_public_key.to_vec())
-                .await?;
+                .await
+            {
+                Ok(signed) => signed,
+                Err(err) if err.code == connectrpc::ErrorCode::Unavailable => {
+                    if let Some(forwarder) = &self.state.leader_forwarder
+                        && let Some(forwarded) = forwarder
+                            .try_forward_sign_leaves(
+                                &ctx,
+                                &guest.uid,
+                                &guest.name,
+                                request.leaf_public_key,
+                            )
+                            .await
+                    {
+                        forwarded?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             connectrpc::Response::ok(signed)
         }
         .instrument(span)

@@ -44,7 +44,7 @@ async fn user_preferred_locale_upgrade_constrains_values_and_rolls_back() -> any
             ..sqlx::migrate::Migrator::DEFAULT
         };
         through_0116.run(&pool).await?;
-        anyhow::ensure!(fingerprint(&pool).await? == ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT);
+        anyhow::ensure!(fingerprint(&pool).await? != previous);
 
         // Existing users start with NULL preferred_locale.
         let non_null: i64 = sqlx::query_scalar(

@@ -245,6 +245,12 @@ async fn leader_loop(
         }
 
         notice = None;
+        let published_leader = configured_leader_endpoint();
+        if let Some((pod_ip, internal_port)) = &published_leader
+            && let Err(e) = publish_leader_endpoint(&mut conn, pod_ip, *internal_port).await
+        {
+            tracing::warn!(error = %e, "leader: publishing leader endpoint failed");
+        }
         tracing::info!("leader: acquired leadership");
         leadership.acquired();
         leader_notify.notify_waiters();
@@ -255,6 +261,15 @@ async fn leader_loop(
                     bound = ?PASS_DRAIN_BOUND,
                     "leader: a pass still runs at the drain bound; releasing leadership"
                 );
+            }
+            if let Some((pod_ip, _)) = &published_leader
+                && let Err(e) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    clear_leader_endpoint(&mut conn, pod_ip),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "leader: clearing leader endpoint timed out");
             }
             match tokio::time::timeout(Duration::from_secs(5), release_notice::release(&mut conn))
                 .await
@@ -294,6 +309,48 @@ async fn hold_leadership(conn: &mut PgConnection, draining: &CancellationToken) 
             return false;
         }
     }
+}
+
+fn configured_leader_endpoint() -> Option<(String, i32)> {
+    let ip_raw = std::env::var("POD_IP").ok()?;
+    let ip: std::net::IpAddr = ip_raw.trim().parse().ok()?;
+    if ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    let port: u16 = std::env::var("ORCHESTRATION_INTERNAL_TLS_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8088);
+    Some((ip.to_string(), i32::from(port)))
+}
+
+async fn publish_leader_endpoint(
+    conn: &mut PgConnection,
+    pod_ip: &str,
+    internal_port: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO orchestration_leader (singleton, pod_ip, internal_port, updated_at)
+         VALUES (TRUE, $1, $2, NOW())
+         ON CONFLICT (singleton) DO UPDATE
+            SET pod_ip = EXCLUDED.pod_ip,
+                internal_port = EXCLUDED.internal_port,
+                updated_at = NOW()",
+    )
+    .bind(pod_ip)
+    .bind(internal_port)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn clear_leader_endpoint(conn: &mut PgConnection, pod_ip: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM orchestration_leader WHERE singleton = TRUE AND pod_ip = $1")
+        .bind(pod_ip)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Sleeps for `period` unless draining starts first; true when it has.

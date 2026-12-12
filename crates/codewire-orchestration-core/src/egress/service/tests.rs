@@ -424,6 +424,7 @@ fn state(
         reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
         draining: tokio_util::sync::CancellationToken::new(),
         interception_notifications: None,
+        leader_forwarder: None,
     }
 }
 
@@ -936,6 +937,7 @@ rules:
         reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
         draining: tokio_util::sync::CancellationToken::new(),
         interception_notifications: None,
+        leader_forwarder: None,
     };
     let bound = Assignment::Bound {
         environment_id: "env".into(),
@@ -988,6 +990,7 @@ async fn interception_reaches_only_a_bound_sandbox_and_only_when_switched_on() {
             reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
             draining: tokio_util::sync::CancellationToken::new(),
             interception_notifications: None,
+            leader_forwarder: None,
         }
     };
     let bound = |interception| Assignment::Bound {
@@ -1153,6 +1156,7 @@ fn watch(cluster: &Arc<Cluster>, expires_in: Duration) -> Watch {
             reapplied: crate::egress::reapply::PoliciesReapplied::finished(),
             draining: tokio_util::sync::CancellationToken::new(),
             interception_notifications: None,
+            leader_forwarder: None,
         }),
         caller: Caller {
             namespace: SERVER.into(),

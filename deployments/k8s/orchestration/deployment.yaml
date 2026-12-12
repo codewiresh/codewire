@@ -99,6 +99,8 @@ spec:
               value: /run/codewire-orchestration-internal-tls/tls.crt
             - name: ORCHESTRATION_INTERNAL_TLS_KEY_FILE
               value: /run/codewire-orchestration-internal-tls/tls.key
+            - name: ORCHESTRATION_INTERNAL_TLS_ROOTS_FILE
+              value: /run/codewire-orchestration-internal-roots/ca.crt
             - name: ORCHESTRATION_WORKSPACE_BINDING_PORT
               value: "8087"
             # Client certificate and relay roots for the UDP relay allocator,
@@ -132,6 +134,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: POD_SERVICE_ACCOUNT_NAME
               valueFrom:
                 fieldRef:
@@ -282,6 +288,9 @@ spec:
             - name: internal-tls
               mountPath: /run/codewire-orchestration-internal-tls
               readOnly: true
+            - name: internal-tls-roots
+              mountPath: /run/codewire-orchestration-internal-roots
+              readOnly: true
             - name: udp-relay-allocator-client-tls
               mountPath: /run/codewire-udp-relay-allocator-client-tls
               readOnly: true
@@ -316,6 +325,13 @@ spec:
           secret:
             secretName: codewire-orchestration-internal-tls
             defaultMode: 0440
+        - name: internal-tls-roots
+          configMap:
+            name: codewire-orchestration-internal-roots
+            optional: true
+            items:
+              - key: ca.crt
+                path: ca.crt
         # cert-manager-owned client leaf for the UDP relay allocator, and the
         # public roots that verify the relay. Both are optional so that
         # orchestration starts without them: until they exist an https

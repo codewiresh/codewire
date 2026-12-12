@@ -447,6 +447,8 @@ orchestration:
       value: /run/codewire-orchestration-internal-tls/tls.crt
     - name: ORCHESTRATION_INTERNAL_TLS_KEY_FILE
       value: /run/codewire-orchestration-internal-tls/tls.key
+    - name: ORCHESTRATION_INTERNAL_TLS_ROOTS_FILE
+      value: /run/codewire-orchestration-internal-roots/ca.crt
     - name: ORCHESTRATION_WORKSPACE_BINDING_PORT
       value: "8087"
     # Client certificate and relay roots for the UDP relay allocator,
@@ -480,6 +482,10 @@ orchestration:
       valueFrom:
         fieldRef:
           fieldPath: metadata.uid
+    - name: POD_IP
+      valueFrom:
+        fieldRef:
+          fieldPath: status.podIP
     - name: POD_SERVICE_ACCOUNT_NAME
       valueFrom:
         fieldRef:

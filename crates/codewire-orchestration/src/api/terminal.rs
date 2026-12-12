@@ -61,21 +61,18 @@ mod ticket_database_tests;
 /// nothing bound redemption to first use — the browser hands the ticket to
 /// the WebSocket route as a query parameter, where it can linger in proxy
 /// and browser history for the full 30s TTL and be replayed for a parallel
-/// session. Every successful redemption records `sha256(nonce)` here;
-/// a second presentation of the same nonce within the TTL is rejected.
-///
-/// This map is process-local by design: codewire-orchestration is a
-/// single-replica Deployment (deployments/k8s/orchestration/deployment.yaml
-/// pins `replicas: 1`). During a rolling update the old and new Pods overlap,
-/// so a ticket redeemed on one could be replayed once on the other within its
-/// TTL. If orchestration scales out, move the check to the shared store.
+/// session. Every successful redemption records `sha256(nonce)` in Postgres
+/// (`terminal_ticket_redemptions`) so replay protection holds across all
+/// orchestration replicas and rolling updates, with a fast local cache for
+/// pure unit tests and duplicate rejection.
 #[derive(Debug, Default)]
 pub struct TerminalTicketReplayCache {
     seen: std::sync::Mutex<HashMap<[u8; 32], i64>>,
+    db_inserts: std::sync::atomic::AtomicU64,
 }
 
 impl TerminalTicketReplayCache {
-    /// Record `nonce_digest` as redeemed until `expires_at` (unix seconds).
+    /// Record `nonce_digest` in local memory until `expires_at` (unix seconds).
     /// Returns `false` when the nonce was already redeemed and its entry has
     /// not expired — the replay case.
     pub(crate) fn record(&self, nonce_digest: [u8; 32], expires_at: i64) -> bool {
@@ -89,6 +86,47 @@ impl TerminalTicketReplayCache {
         }
         seen.insert(nonce_digest, expires_at);
         true
+    }
+
+    /// Record `nonce_digest` in Postgres (`terminal_ticket_redemptions`) so
+    /// single-use enforcement spans all orchestration replicas. Fails closed on
+    /// database errors.
+    async fn record_shared(
+        &self,
+        pool: &sqlx::PgPool,
+        nonce_digest: [u8; 32],
+        expires_at: i64,
+    ) -> Result<bool, TicketRefused> {
+        if !self.record(nonce_digest, expires_at) {
+            return Ok(false);
+        }
+        let inserted: Option<i32> = sqlx::query_scalar(
+            "INSERT INTO terminal_ticket_redemptions (nonce_digest, expires_at) \
+             VALUES ($1, to_timestamp($2::double precision)) \
+             ON CONFLICT (nonce_digest) DO NOTHING \
+             RETURNING 1",
+        )
+        .bind(nonce_digest.as_slice())
+        .bind(expires_at as f64)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "terminal ticket redemption insert failed");
+            TicketRefused::Unavailable
+        })?;
+        // Opportunistically prune expired rows every 64 redemptions.
+        if inserted.is_some()
+            && self
+                .db_inserts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .is_multiple_of(64)
+        {
+            let _ =
+                sqlx::query("DELETE FROM terminal_ticket_redemptions WHERE expires_at <= NOW()")
+                    .execute(pool)
+                    .await;
+        }
+        Ok(inserted.is_some())
     }
 }
 
@@ -852,7 +890,10 @@ async fn admit_ticket(
     // history/proxy logs cannot open a second session.
     let mut nonce_digest = [0u8; 32];
     nonce_digest.copy_from_slice(&Sha256::digest(claims.nonce.as_bytes()));
-    if !replays.record(nonce_digest, claims.exp) {
+    if !replays
+        .record_shared(pool, nonce_digest, claims.exp)
+        .await?
+    {
         return Err(TicketRefused::Invalid);
     }
     let is_admin: Option<bool> = sqlx::query_scalar(

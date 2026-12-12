@@ -22,6 +22,7 @@ pub mod front_door_hosts;
 pub mod gateway_check;
 pub mod interception_ca;
 pub mod interception_trust;
+pub(crate) mod leader_forward;
 pub mod lockdown;
 pub mod own_mode;
 pub mod pre_switch;
@@ -103,6 +104,8 @@ pub fn service_state(
         Some(shared) => shared,
         None => Arc::new(PgBindingStore::connect_lazy(database_url)?),
     };
+    let leader_forwarder =
+        leader_forward::LeaderForwarder::from_env(pool.clone(), server_namespace.to_owned());
     Ok(Some(service::EgressServiceState {
         attestation,
         bindings,
@@ -125,6 +128,7 @@ pub fn service_state(
         draining: tokio_util::sync::CancellationToken::new(),
         // No interception wakeup hub unless the caller gives one ([`mount`]).
         interception_notifications: None,
+        leader_forwarder,
     }))
 }
 
