@@ -202,6 +202,67 @@ fn a_terminating_or_non_workspace_pod_is_refused() {
     );
 }
 
+fn pending_gvisor_guest() -> MemberFacts {
+    let mut pod = guest();
+    pod.phase = Some("Pending".to_owned());
+    pod.spec_json = serde_json::json!({"runtimeClassName": RUNTIME_CLASS_GVISOR});
+    pod.init_containers.push(crate::runtime::ContainerFact {
+        name: GVISOR_EGRESS_TUNNEL_CONTAINER.to_owned(),
+        image: Some("registry.example.com/codewire/daemon@sha256:0".to_owned()),
+        env: Vec::new(),
+    });
+    pod
+}
+
+#[test]
+fn a_pending_gvisor_workspace_with_egress_tunnel_sidecar_is_admitted() {
+    assert_eq!(admit(&pending_gvisor_guest(), peer()), Ok(()));
+}
+
+#[test]
+fn a_pending_gvisor_workspace_still_enforces_sidecar_phase_and_identity_guards() {
+    let mut without_sidecar = pending_gvisor_guest();
+    without_sidecar.init_containers.clear();
+    assert_eq!(
+        admit(&without_sidecar, peer()),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    let mut standard_pending = pending_gvisor_guest();
+    standard_pending.spec_json = serde_json::json!({"runtimeClassName": RUNTIME_CLASS_STANDARD});
+    assert_eq!(
+        admit(&standard_pending, peer()),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    let mut failed = pending_gvisor_guest();
+    failed.phase = Some("Failed".to_owned());
+    assert_eq!(
+        admit(&failed, peer()),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    let mut terminating = pending_gvisor_guest();
+    terminating.terminating = true;
+    assert_eq!(
+        admit(&terminating, peer()),
+        Err(GuestRefusal::PodTerminating)
+    );
+
+    let mut wrong_node = pending_gvisor_guest();
+    wrong_node.node_name = Some("runtime-b".to_owned());
+    assert_eq!(
+        admit(&wrong_node, peer()),
+        Err(GuestRefusal::PodOnAnotherNode)
+    );
+
+    let other_peer = IpAddr::V4(Ipv4Addr::new(10, 92, 4, 8));
+    assert_eq!(
+        admit(&pending_gvisor_guest(), other_peer),
+        Err(GuestRefusal::PeerIsNotThePod)
+    );
+}
+
 #[test]
 fn a_guest_token_from_outside_the_sandbox_namespace_is_refused() {
     let elsewhere = Reviewed {

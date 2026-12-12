@@ -19,7 +19,10 @@ use codewire_server_core::pod_identity::VerifiedPodIdentity;
 use crate::runtime::{ContainerFact, MemberFacts};
 use crate::sandbox::direct_pool::oci_cache::{OCI_CACHE_BUILD_TYPE, OCI_CACHE_KEY_LABEL};
 use crate::sandbox::direct_pool::oci_cache_store::is_oci_cache_key;
-use crate::sandbox::template::{HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, RUNTIME_CLASS_STANDARD};
+use crate::sandbox::template::{
+    GVISOR_EGRESS_TUNNEL_CONTAINER, HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, RUNTIME_CLASS_GVISOR,
+    RUNTIME_CLASS_STANDARD,
+};
 use crate::sandbox::warm_pool::{MEMBER_POOL_LABEL, POOL_REVISION_ENV};
 use crate::sandbox::{
     DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION, LABEL_ORG_ID, LABEL_TYPE,
@@ -156,7 +159,7 @@ pub fn guest_on_node_for_stream(
         || (allow_oci_cache_build && label(guest, LABEL_TYPE) == Some(OCI_CACHE_BUILD_TYPE));
     if guest.service_account.as_deref() != Some(SANDBOX_SERVICE_ACCOUNT)
         || !allowed_type
-        || !guest.is_running()
+        || !is_live_egress_pod(guest)
     {
         return Err(GuestRefusal::NotARunningWorkspace);
     }
@@ -302,6 +305,32 @@ fn is_oci_cache_build_pod(guest: &MemberFacts, workspace: &ContainerFact) -> boo
                 && !env.from_source
                 && env.value.as_deref() == Some("true")
         })
+}
+
+/// Whether the guest Pod is live enough to hold an egress stream.
+///
+/// Most Sandboxes connect from the `workspace` container after the Pod enters
+/// `Running`. A `gvisor` Sandbox runs its pinned `egress-tunnel` native
+/// sidecar (`restartPolicy: Always`) as an `initContainer` with a
+/// `startupProbe` that waits for the egress session's first self-check and
+/// trust installation before `workspace` starts (#6935); Kubernetes keeps the
+/// Pod in `Pending` until that `startupProbe` succeeds.
+fn is_live_egress_pod(guest: &MemberFacts) -> bool {
+    if guest.is_running() {
+        return true;
+    }
+    label(guest, LABEL_TYPE) == Some("workspace")
+        && guest.phase.as_deref() == Some("Pending")
+        && guest.has_spec
+        && guest
+            .spec_json
+            .get("runtimeClassName")
+            .and_then(serde_json::Value::as_str)
+            == Some(RUNTIME_CLASS_GVISOR)
+        && guest
+            .init_containers
+            .iter()
+            .any(|container| container.name == GVISOR_EGRESS_TUNNEL_CONTAINER)
 }
 
 fn label<'a>(member: &'a MemberFacts, key: &str) -> Option<&'a str> {
