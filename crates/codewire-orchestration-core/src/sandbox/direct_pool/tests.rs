@@ -1053,3 +1053,14 @@ fn render_and_attest_direct_confidential_sev_snp_slot_and_reject_pooling_or_tamp
         Err("isolation_check_failed")
     );
 }
+
+#[test]
+fn direct_pod_feature_flags_default_to_true_and_honor_explicit_opt_out() {
+    assert!(parse_env_flag_default_true(None));
+    assert!(parse_env_flag_default_true(Some("")));
+    assert!(parse_env_flag_default_true(Some("true")));
+    assert!(parse_env_flag_default_true(Some("1")));
+    assert!(!parse_env_flag_default_true(Some("false")));
+    assert!(!parse_env_flag_default_true(Some("FALSE")));
+    assert!(!parse_env_flag_default_true(Some(" 0 ")));
+}

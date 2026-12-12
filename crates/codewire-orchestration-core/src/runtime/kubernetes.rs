@@ -3208,7 +3208,7 @@ mod tests {
 
         assert!(!probe.claim_exists);
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests.len(), 3, "{requests:?}");
         assert!(
             requests[0].starts_with("GET ")
                 && requests[0].contains("/namespaces/dev-sandboxes/sandboxclaims/"),
@@ -3217,6 +3217,11 @@ mod tests {
         assert!(
             requests[1].starts_with("GET ")
                 && requests[1].ends_with("/namespaces/dev-sandboxes/sandboxclaims"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[2].starts_with("GET ")
+                && requests[2].ends_with("/namespaces/dev-sandboxes/pods"),
             "{requests:?}"
         );
     }
@@ -3232,10 +3237,15 @@ mod tests {
 
         assert!(members.is_empty());
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(
             requests[0].starts_with("GET ")
-                && requests[0].ends_with("/namespaces/dev-sandboxes/sandboxes"),
+                && requests[0].ends_with("/namespaces/dev-sandboxes/pods"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[1].starts_with("GET ")
+                && requests[1].ends_with("/namespaces/dev-sandboxes/sandboxes"),
             "{requests:?}"
         );
     }

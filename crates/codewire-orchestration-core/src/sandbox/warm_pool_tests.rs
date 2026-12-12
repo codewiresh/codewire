@@ -468,7 +468,7 @@ fn warm_pool_shapes_parse_exact_shapes_and_member_counts() {
     for invalid in [
         "1000m/4096Mi/10Gi",
         "1000m/4096Mi/10Gi=",
-        "1000m/4096Mi/10Gi=17",
+        "1000m/4096Mi/10Gi=257",
         "1000m/4096Mi/10Gi=-1",
         "1000m/4096Mi/10Gi=02",
         "1/4096Mi/10Gi=1",

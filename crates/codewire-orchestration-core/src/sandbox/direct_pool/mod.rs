@@ -29,12 +29,14 @@ use crate::sandbox::{
     LABEL_ORG_ID, LABEL_TYPE,
 };
 
-/// Opt-in feature flag enabling the direct warm-Pod pool (defaults to `false`).
+/// Feature flag controlling the direct warm-Pod pool (#7414, defaults to `true`;
+/// set explicitly to `"false"` or `"0"` to opt out).
 pub const DIRECT_WARM_POOL_ENV: &str = "CODEWIRE_DIRECT_WARM_POOL";
 
-/// Opt-in feature flag enabling direct Pod + PVC cold creates, custom-image
-/// creates, and snapshot-restore / ephemeral-fork creates without `SandboxClaim`
-/// (#7414, defaults to `false`).
+/// Feature flag controlling direct Pod + PVC cold creates, custom-image
+/// creates, confidential creates, and snapshot-restore / ephemeral-fork creates
+/// without `SandboxClaim` (#7414, defaults to `true`; set explicitly to
+/// `"false"` or `"0"` to opt out).
 pub const DIRECT_COLD_CREATE_ENV: &str = "CODEWIRE_DIRECT_COLD_CREATE";
 
 /// Slot name prefix pinned by `codewire-orchestration-direct-warm-pool` VAP.
@@ -53,19 +55,23 @@ const EGRESS_MODE_LABEL: &str = "codewire.sh/egress";
 pub const ISOLATION_TIER_LABEL: &str = "codewire.sh/isolation-tier";
 pub const ISOLATION_TIER_CONFIDENTIAL: &str = "confidential";
 
-fn env_flag_enabled(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|value| {
-        let trimmed = value.trim();
-        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+pub(super) fn parse_env_flag_default_true(value: Option<&str>) -> bool {
+    !value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("false") || trimmed == "0"
     })
 }
 
-/// Returns `true` when `CODEWIRE_DIRECT_WARM_POOL` is explicitly set to `"true"` or `"1"`.
+fn env_flag_enabled(name: &str) -> bool {
+    parse_env_flag_default_true(std::env::var(name).ok().as_deref())
+}
+
+/// Returns `true` unless `CODEWIRE_DIRECT_WARM_POOL` is explicitly set to `"false"` or `"0"`.
 pub fn direct_warm_pool_enabled() -> bool {
     env_flag_enabled(DIRECT_WARM_POOL_ENV)
 }
 
-/// Returns `true` when `CODEWIRE_DIRECT_COLD_CREATE` is explicitly set to `"true"` or `"1"`.
+/// Returns `true` unless `CODEWIRE_DIRECT_COLD_CREATE` is explicitly set to `"false"` or `"0"`.
 pub fn direct_cold_create_enabled() -> bool {
     env_flag_enabled(DIRECT_COLD_CREATE_ENV)
 }
