@@ -815,10 +815,12 @@ In a cluster, orchestration reaches the Kubernetes API through the `kubernetes` 
 ## Database pools
 
 Each service's Postgres pool opens at most `DATABASE_MAX_CONNECTIONS`
-connections per process, 25 when unset, and a request waits 5 s for one before
-it fails (`codewire-server-core` `db::pool_options`). The credential service
+connections per process, 25 when unset, and keeps at least
+`DATABASE_MIN_CONNECTIONS` pre-warmed connections open (0 when unset, at most
+`DATABASE_MAX_CONNECTIONS`). A request waits 5 s for a connection before it
+fails (`codewire-server-core` `db::pool_options`). The credential service
 reads `CREDENTIAL_DATABASE_MAX_CONNECTIONS` instead, 16 when unset. A value
-that is not a whole number above zero stops the service at startup.
+that is not a whole number within bounds stops the service at startup.
 
 A pool opens connections as concurrent work needs them. It hands out its
 longest-idle connection first, so steady traffic uses every connection before

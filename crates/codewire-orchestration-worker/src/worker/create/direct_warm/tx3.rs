@@ -397,7 +397,8 @@ pub(in super::super) async fn commit_direct_create_tx3(
     let claim_name = direct_claim_name(env_id);
     let claim_uid = input.slot.pod_uid.clone();
 
-    let mut tx = authority.pool().begin().await?;
+    let mut conn = authority.pool().acquire().await?;
+    let mut tx = conn.begin().await?;
     let mut final_env = authority
         .lock_transaction_for_states_with_env(&mut tx, &["creating"])
         .await?;
@@ -617,41 +618,23 @@ pub(in super::super) async fn commit_direct_create_tx3(
     .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
+
+    // Record the best-effort `Created` audit event immediately after TX3
+    // commits on the same pooled connection, avoiding a `SAVEPOINT`
+    // subtransaction inside TX3 while keeping the audit row visible before
+    // `CreateEnvironment` returns (#7140).
     let mut created_audit_recorded = false;
     if setup_completed_inline && let Some(event) = input.created_audit_event.as_ref() {
-        match tx.begin().await {
-            Ok(mut savepoint) => match crate::audit::record(&mut savepoint, event).await {
-                Ok(()) => match savepoint.commit().await {
-                    Ok(()) => created_audit_recorded = true,
-                    Err(error) => tracing::warn!(
-                        %error,
-                        environment_id = env_id,
-                        "audit log: releasing inline create savepoint failed"
-                    ),
-                },
-                Err(error) => {
-                    if let Err(rb_error) = savepoint.rollback().await {
-                        tracing::warn!(
-                            %rb_error,
-                            environment_id = env_id,
-                            "audit log: rolling back inline create savepoint failed"
-                        );
-                    }
-                    tracing::warn!(
-                        %error,
-                        environment_id = env_id,
-                        "audit log: inline create recording failed"
-                    );
-                }
-            },
+        match crate::audit::record(&mut conn, event).await {
+            Ok(()) => created_audit_recorded = true,
             Err(error) => tracing::warn!(
                 %error,
                 environment_id = env_id,
-                "audit log: opening inline create savepoint failed"
+                "audit log: inline create recording failed"
             ),
         }
     }
-    tx.commit().await?;
 
     let api_snapshot = DirectCreateApiSnapshot {
         state_changed_at: commit_row.state_changed_at,

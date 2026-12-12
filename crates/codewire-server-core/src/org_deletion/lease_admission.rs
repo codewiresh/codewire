@@ -1,12 +1,29 @@
-//! Admitting one organization mutation lease inside the caller's
-//! transaction: the organization must be active, and a runtime dispatch
-//! records this process as its owner (#4523).
+//! Admitting one organization mutation lease: the organization must be active,
+//! and a runtime dispatch records this process as its owner (#4523).
 
-use sqlx::{Postgres, Transaction};
+use chrono::NaiveDateTime;
+use sqlx::{Executor, FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{OrganizationMutationClass, OrganizationMutationLease, state_conflict};
 use crate::error::AppError;
+
+#[derive(Debug, FromRow)]
+struct AdmittedLeaseRow {
+    deletion_state: String,
+    id: Option<String>,
+    organization_id: Option<String>,
+    mutation_class: Option<String>,
+    state: Option<String>,
+    admitted_at: Option<NaiveDateTime>,
+    deadline_at: Option<NaiveDateTime>,
+    released_at: Option<NaiveDateTime>,
+    resolution_required_at: Option<NaiveDateTime>,
+    resolved_at: Option<NaiveDateTime>,
+    recovery_code: Option<String>,
+    updated_at: Option<NaiveDateTime>,
+    environment_id: Option<String>,
+}
 
 pub(super) async fn admit_mutation_lease_in(
     tx: &mut Transaction<'_, Postgres>,
@@ -14,41 +31,63 @@ pub(super) async fn admit_mutation_lease_in(
     mutation_class: OrganizationMutationClass,
     environment_id: Option<&str>,
 ) -> Result<OrganizationMutationLease, AppError> {
-    // FOR SHARE is strictly mutually exclusive with organization deletion's
-    // FOR UPDATE fence on `organizations` while allowing concurrent runtime
-    // dispatches (e.g. Burst-100 creates) in the same organization to admit
-    // their mutation leases in parallel (#7140).
-    let deletion_state: Option<String> =
-        sqlx::query_scalar(r#"SELECT deletion_state FROM organizations WHERE id = $1 FOR SHARE"#)
-            .bind(organization_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(AppError::from)?;
+    admit_mutation_lease_on(&mut **tx, organization_id, mutation_class, environment_id).await
+}
 
-    match deletion_state.as_deref() {
-        Some("active") => {}
-        Some("deleting" | "delete_failed") => {
-            return Err(state_conflict("organization deletion is in progress"));
-        }
-        Some(_) => {
-            return Err(AppError::Internal(anyhow::anyhow!(
-                "organization {organization_id} has an unknown deletion state"
-            )));
-        }
-        None => return Err(AppError::NotFound("organization not found".into())),
-    }
-
+/// Admits one organization mutation lease in a single Postgres statement.
+///
+/// `FOR SHARE` on `organizations` is mutually exclusive with organization
+/// deletion's `FOR UPDATE` fence while letting concurrent runtime dispatches
+/// in the same organization proceed in parallel (#7140). Under `READ COMMITTED`
+/// EvalPlanQual, if a concurrent organization deletion updates `deletion_state`
+/// and commits while `locked_org` is waiting on `FOR SHARE`, `locked_org`
+/// re-reads the committed `'deleting'` row so `inserted` writes zero rows and
+/// the caller receives `409 Conflict`.
+pub(super) async fn admit_mutation_lease_on<'e, E>(
+    executor: E,
+    organization_id: &str,
+    mutation_class: OrganizationMutationClass,
+    environment_id: Option<&str>,
+) -> Result<OrganizationMutationLease, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
     let lease_id = format!("organization-mutation/{}", Uuid::new_v4());
-    let lease = sqlx::query_as::<_, OrganizationMutationLease>(
-        r#"
-        INSERT INTO organization_mutation_leases
-            (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
-        VALUES ($1, $2, $3, NOW() + ($4 * INTERVAL '1 second'), $5, $6)
-        RETURNING *
-        "#,
+    let row: Option<AdmittedLeaseRow> = sqlx::query_as(
+        r#"WITH locked_org AS (
+               SELECT id, deletion_state
+                 FROM organizations
+                WHERE id = $1
+                  FOR SHARE
+           ),
+           inserted AS (
+               INSERT INTO organization_mutation_leases
+                   (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
+               SELECT $2, lo.id, $3, NOW() + ($4 * INTERVAL '1 second'), $5, $6
+                 FROM locked_org lo
+                WHERE lo.deletion_state = 'active'
+               RETURNING id, organization_id, mutation_class, state, admitted_at, deadline_at,
+                         released_at, resolution_required_at, resolved_at, recovery_code,
+                         updated_at, environment_id
+           )
+           SELECT lo.deletion_state,
+                  i.id,
+                  i.organization_id,
+                  i.mutation_class,
+                  i.state,
+                  i.admitted_at,
+                  i.deadline_at,
+                  i.released_at,
+                  i.resolution_required_at,
+                  i.resolved_at,
+                  i.recovery_code,
+                  i.updated_at,
+                  i.environment_id
+             FROM locked_org lo
+             LEFT JOIN inserted i ON true"#,
     )
-    .bind(&lease_id)
     .bind(organization_id)
+    .bind(&lease_id)
     .bind(mutation_class.as_str())
     .bind(mutation_class.deadline_seconds())
     .bind(environment_id)
@@ -58,8 +97,60 @@ pub(super) async fn admit_mutation_lease_in(
             .then(crate::lease_owner::incarnation)
             .flatten(),
     )
-    .fetch_one(&mut **tx)
+    .fetch_optional(executor)
     .await
     .map_err(AppError::from)?;
-    Ok(lease)
+
+    let Some(row) = row else {
+        return Err(AppError::NotFound("organization not found".into()));
+    };
+
+    match row.deletion_state.as_str() {
+        "active" => Ok(OrganizationMutationLease {
+            id: row.id.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "organization mutation lease insert returned no id for {organization_id}"
+                ))
+            })?,
+            organization_id: row.organization_id.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "organization mutation lease insert returned no organization_id for {organization_id}"
+                ))
+            })?,
+            mutation_class: row.mutation_class.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "organization mutation lease insert returned no mutation_class for {organization_id}"
+                ))
+            })?,
+            state: row.state.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "organization mutation lease insert returned no state for {organization_id}"
+                ))
+            })?,
+            admitted_at: row.admitted_at.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "organization mutation lease insert returned no admitted_at for {organization_id}"
+                ))
+            })?,
+            deadline_at: row.deadline_at.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "organization mutation lease insert returned no deadline_at for {organization_id}"
+                ))
+            })?,
+            released_at: row.released_at,
+            resolution_required_at: row.resolution_required_at,
+            resolved_at: row.resolved_at,
+            recovery_code: row.recovery_code,
+            updated_at: row.updated_at.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "organization mutation lease insert returned no updated_at for {organization_id}"
+                ))
+            })?,
+            environment_id: row.environment_id,
+        }),
+        "deleting" | "delete_failed" => Err(state_conflict("organization deletion is in progress")),
+        _ => Err(AppError::Internal(anyhow::anyhow!(
+            "organization {organization_id} has an unknown deletion state"
+        ))),
+    }
 }

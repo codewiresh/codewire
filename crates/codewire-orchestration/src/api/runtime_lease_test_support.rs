@@ -152,7 +152,8 @@ impl LeaseFixture {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity \
                  WHERE $1 = ANY(pg_blocking_pids(pid)) \
-                 AND query LIKE 'SELECT deletion_state FROM organizations%'",
+                 AND query LIKE '%FROM organizations%' \
+                 AND query LIKE '%INSERT INTO organization_mutation_leases%'",
             )
             .bind(held.backend)
             .fetch_one(&self.pool)

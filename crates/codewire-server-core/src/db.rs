@@ -123,9 +123,17 @@ fn checked_pool_options_bounding(idle_transaction_timeout: Duration) -> PgPoolOp
 /// A service pool's cap when [`MAX_CONNECTIONS_ENV`] is unset.
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 25;
 
+/// A service pool's pre-warmed floor when [`MIN_CONNECTIONS_ENV`] is unset.
+pub const DEFAULT_MIN_CONNECTIONS: u32 = 0;
+
 /// Caps a service's own pool ([`connect_published`]), sized per service so
 /// every Pod of every service fits the database during a rollout (#6262).
 pub const MAX_CONNECTIONS_ENV: &str = "DATABASE_MAX_CONNECTIONS";
+
+/// Minimum idle/open connections kept pre-warmed in a service's own pool
+/// ([`connect_published`]) so sudden traffic bursts do not pay cold TCP, TLS,
+/// and SCRAM-SHA-256 connection setup simultaneously (#7140).
+pub const MIN_CONNECTIONS_ENV: &str = "DATABASE_MIN_CONNECTIONS";
 
 /// How long a pooled connection is reused. A pool hands out its
 /// longest-idle connection first, so under steady traffic no connection
@@ -153,6 +161,26 @@ pub fn max_connections(value: Option<&str>, default: u32) -> Result<u32, Invalid
 #[error("a database pool cap must be a whole number above zero")]
 pub struct InvalidMaxConnections;
 
+/// A pool floor from its environment value: [`DEFAULT_MIN_CONNECTIONS`] when
+/// unset, otherwise a whole number in `0..=max`.
+pub fn min_connections(value: Option<&str>, max: u32) -> Result<u32, InvalidMinConnections> {
+    match value {
+        None => Ok(DEFAULT_MIN_CONNECTIONS),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|floor| *floor <= max)
+            .ok_or(InvalidMinConnections { max }),
+    }
+}
+
+/// A pool floor that is not a whole number in `0..=max`.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a database pool minimum must be a whole number between 0 and {max}")]
+pub struct InvalidMinConnections {
+    pub max: u32,
+}
+
 /// The pool options every service shares, with `health` deciding when an
 /// idle connection is pinged.
 pub fn pool_options(health: PoolHealth) -> PgPoolOptions {
@@ -179,18 +207,29 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     Ok(pool)
 }
 
-/// [`connect`], capped by [`MAX_CONNECTIONS_ENV`] and published under
-/// `name` ([`publish_pool`]): a service's own pool.
+/// [`connect`], capped by [`MAX_CONNECTIONS_ENV`], pre-warmed to
+/// [`MIN_CONNECTIONS_ENV`], and published under `name` ([`publish_pool`]): a
+/// service's own pool.
 pub async fn connect_published(url: &str, name: &'static str) -> anyhow::Result<PgPool> {
-    let invalid = |error| anyhow::anyhow!("{MAX_CONNECTIONS_ENV}: {error}");
+    let invalid_max = |error| anyhow::anyhow!("{MAX_CONNECTIONS_ENV}: {error}");
     let cap = match std::env::var(MAX_CONNECTIONS_ENV) {
         Ok(cap) => Some(cap),
         Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => return Err(invalid(InvalidMaxConnections)),
+        Err(std::env::VarError::NotUnicode(_)) => return Err(invalid_max(InvalidMaxConnections)),
     };
-    let cap = max_connections(cap.as_deref(), DEFAULT_MAX_CONNECTIONS).map_err(invalid)?;
+    let cap = max_connections(cap.as_deref(), DEFAULT_MAX_CONNECTIONS).map_err(invalid_max)?;
+    let invalid_min = |error| anyhow::anyhow!("{MIN_CONNECTIONS_ENV}: {error}");
+    let floor = match std::env::var(MIN_CONNECTIONS_ENV) {
+        Ok(floor) => Some(floor),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(invalid_min(InvalidMinConnections { max: cap }));
+        }
+    };
+    let floor = min_connections(floor.as_deref(), cap).map_err(invalid_min)?;
     let pool = pool_options(PoolHealth::default())
         .max_connections(cap)
+        .min_connections(floor)
         .connect(url)
         .await?;
     publish_pool(name, &pool);
@@ -304,6 +343,21 @@ mod tests {
             assert_eq!(
                 max_connections(Some(invalid), 25),
                 Err(InvalidMaxConnections),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pool_floor_is_zero_when_unset_and_bounded_by_max_connections() {
+        assert_eq!(min_connections(None, 100), Ok(0));
+        assert_eq!(min_connections(Some("0"), 100), Ok(0));
+        assert_eq!(min_connections(Some("25"), 100), Ok(25));
+        assert_eq!(min_connections(Some("100"), 100), Ok(100));
+        for invalid in ["", "-1", "101", "twenty", " 25", "4294967296"] {
+            assert_eq!(
+                min_connections(Some(invalid), 100),
+                Err(InvalidMinConnections { max: 100 }),
                 "{invalid:?}"
             );
         }

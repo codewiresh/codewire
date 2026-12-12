@@ -28,7 +28,7 @@ pub use admin::{
     OrganizationDeletionPlan, OrganizationDeletionState, begin_admin_organization_deletion_in,
     organization_deletion_plan,
 };
-use lease_admission::admit_mutation_lease_in;
+use lease_admission::{admit_mutation_lease_in, admit_mutation_lease_on};
 pub use lease_handle::{
     OrganizationMutationLeaseHandle, run_organization_runtime_mutation_with_lease,
 };
@@ -187,11 +187,7 @@ async fn admit_organization_mutation_lease(
     mutation_class: OrganizationMutationClass,
     environment_id: Option<&str>,
 ) -> Result<OrganizationMutationLease, AppError> {
-    let mut tx = pool.begin().await.map_err(AppError::from)?;
-    let lease =
-        admit_mutation_lease_in(&mut tx, organization_id, mutation_class, environment_id).await?;
-    tx.commit().await.map_err(AppError::from)?;
-    Ok(lease)
+    admit_mutation_lease_on(pool, organization_id, mutation_class, environment_id).await
 }
 
 /// Clamp server-side transaction bounds without lengthening a caller's

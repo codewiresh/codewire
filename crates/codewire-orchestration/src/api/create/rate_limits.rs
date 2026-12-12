@@ -152,20 +152,29 @@ pub(crate) async fn take_create_limits(
     take_create_limits_with_defaults(pool, user_id, limits).await
 }
 
-/// Counts one Sandbox create against both rate limits using already-loaded
-/// organization plan defaults from the pre-insert admission query (#7140).
+/// Counts one Sandbox create against both rate limits concurrently using
+/// already-loaded organization plan defaults from the pre-insert admission
+/// query (#7140).
 pub(crate) async fn take_create_limits_with_defaults(
     pool: &PgPool,
     user_id: &str,
     limits: SandboxRateLimits,
 ) -> AppResult<()> {
-    for (limit, default_max) in [
-        (&rate_limit::SANDBOX_CREATE, limits.creates_per_minute),
-        (&rate_limit::SANDBOX_CREATE_HOURLY, limits.creates_per_hour),
-    ] {
-        take_user_rate_limit_with_default(pool, limit, user_id, default_max, "sandbox creates")
-            .await?;
-    }
+    let per_minute = take_user_rate_limit_with_default(
+        pool,
+        &rate_limit::SANDBOX_CREATE,
+        user_id,
+        limits.creates_per_minute,
+        "sandbox creates",
+    );
+    let per_hour = take_user_rate_limit_with_default(
+        pool,
+        &rate_limit::SANDBOX_CREATE_HOURLY,
+        user_id,
+        limits.creates_per_hour,
+        "sandbox creates",
+    );
+    tokio::try_join!(per_minute, per_hour)?;
     Ok(())
 }
 
