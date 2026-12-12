@@ -329,7 +329,7 @@ async fn assert_ssh_profile_admission_precedes_writes(harness: &Harness) {
         &response,
         StatusCode::BAD_REQUEST,
         "invalid_argument",
-        "port is reserved by the agent",
+        "port 2222 is the workspace SSH server, which belongs to the platform",
     );
     assert_eq!(
         counts(&pool).await,

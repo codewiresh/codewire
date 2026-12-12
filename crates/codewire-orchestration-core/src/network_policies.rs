@@ -977,13 +977,11 @@ pub async fn select_in(
         Selection::Builtin(builtin) => (None, Some(builtin.name())),
         Selection::Stored(id) => (Some(id), None),
     };
-    // A new selection has nothing enforcing it yet.
     sqlx::query(
         "INSERT INTO platform_environment_network_policies (environment_id, policy_id, builtin) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (environment_id) DO UPDATE \
-           SET policy_id = EXCLUDED.policy_id, builtin = EXCLUDED.builtin, \
-               enforced_revision = NULL, enforced_digest = NULL, enforced_at = NULL",
+           SET policy_id = EXCLUDED.policy_id, builtin = EXCLUDED.builtin",
     )
     .bind(environment_id)
     .bind(policy_id)

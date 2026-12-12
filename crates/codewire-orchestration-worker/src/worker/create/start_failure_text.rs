@@ -338,10 +338,12 @@ pub(crate) fn scrub(text: &str) -> String {
         match (awaiting, token) {
             (_, Token::Space(space)) => {
                 out.push_str(space);
-                key = None;
+                if !matches!(tokens.get(at), Some(Token::Mark('=' | ':', _))) {
+                    key = None;
+                }
             }
-            (Awaiting::Nothing, Token::Mark(mark)) => {
-                out.push(mark);
+            (Awaiting::Nothing, Token::Mark(mark, raw)) => {
+                out.push_str(raw);
                 match mark {
                     '=' | ':' => {
                         if let Some(key) = key.filter(|key| names_a_secret(key)) {
@@ -350,7 +352,7 @@ pub(crate) fn scrub(text: &str) -> String {
                             two_words = key.to_ascii_lowercase().contains("authorization");
                         }
                         key = None;
-                        after_colon = mark == ':';
+                        after_colon = raw == ":";
                     }
                     // A quoted key is still the key: `"password":`.
                     '"' | '\'' | '\\' => {}
@@ -381,8 +383,8 @@ pub(crate) fn scrub(text: &str) -> String {
                     key = Some(atom);
                 }
             }
-            (_, Token::Mark(mark)) => {
-                out.push(mark);
+            (_, Token::Mark(mark, raw)) => {
+                out.push_str(raw);
                 match mark {
                     '"' | '\'' if quote == Some(mark) => {
                         // An empty quoted value.
@@ -403,7 +405,7 @@ pub(crate) fn scrub(text: &str) -> String {
                     two_words = false;
                 } else if state == Awaiting::SchemeValue
                     && atom.eq_ignore_ascii_case("realm")
-                    && tokens.get(at) == Some(&Token::Mark('='))
+                    && matches!(tokens.get(at), Some(Token::Mark('=', _)))
                 {
                     // `www-authenticate: Bearer realm="…"` is a challenge,
                     // not a credential.
@@ -441,23 +443,66 @@ enum Awaiting {
 enum Token<'a> {
     Space(&'a str),
     Atom(&'a str),
-    Mark(char),
+    /// Punctuation between keys and values: its logical ASCII mark and the
+    /// exact slice from the input (e.g. `=` or `%3D`).
+    Mark(char, &'a str),
 }
 
-/// `text` as whitespace runs, [`MARKS`] and the words between them.
+/// A percent-encoded separator or pair delimiter at the start of `text`.
+fn percent_mark(text: &str) -> Option<(char, &str)> {
+    let raw = text.get(..3)?;
+    let bytes = raw.as_bytes();
+    if bytes[0] != b'%' {
+        return None;
+    }
+    let mark = match (bytes[1].to_ascii_uppercase(), bytes[2].to_ascii_uppercase()) {
+        (b'3', b'D') => '=',
+        (b'3', b'A') => ':',
+        (b'2', b'6') => '&',
+        (b'3', b'B') => ';',
+        (b'2', b'C') => ',',
+        (b'3', b'F') => '?',
+        _ => return None,
+    };
+    Some((mark, raw))
+}
+
+fn atom_end(text: &str) -> usize {
+    for (idx, ch) in text.char_indices() {
+        if MARKS.contains(&ch)
+            || ch.is_whitespace()
+            || (ch == '%' && percent_mark(&text[idx..]).is_some())
+        {
+            return idx;
+        }
+    }
+    text.len()
+}
+
+/// `text` as whitespace runs, [`MARKS`] (including percent-encoded separators)
+/// and the words between them.
 fn tokens(text: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut rest = text;
     while let Some(first) = rest.chars().next() {
         if MARKS.contains(&first) {
-            tokens.push(Token::Mark(first));
-            rest = &rest[first.len_utf8()..];
+            let (raw, tail) = rest.split_at(first.len_utf8());
+            tokens.push(Token::Mark(first, raw));
+            rest = tail;
+            continue;
+        }
+        if let Some((mark, raw)) = percent_mark(rest) {
+            tokens.push(Token::Mark(mark, raw));
+            rest = &rest[raw.len()..];
             continue;
         }
         let space = first.is_whitespace();
-        let end = rest
-            .find(|c: char| MARKS.contains(&c) || c.is_whitespace() != space)
-            .unwrap_or(rest.len());
+        let end = if space {
+            rest.find(|c: char| !c.is_whitespace())
+                .unwrap_or(rest.len())
+        } else {
+            atom_end(rest)
+        };
         let (piece, tail) = rest.split_at(end);
         tokens.push(if space {
             Token::Space(piece)
@@ -475,12 +520,14 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
 fn value_end(tokens: &[Token<'_>], mut at: usize, quote: Option<char>) -> usize {
     while let Some(token) = tokens.get(at) {
         let ends = match (quote, token) {
-            (Some(quote), Token::Mark(mark)) => {
-                *mark == quote || (*mark == '\\' && tokens.get(at + 1) == Some(&Token::Mark(quote)))
+            (Some(quote), Token::Mark(mark, _)) => {
+                *mark == quote
+                    || (*mark == '\\'
+                        && matches!(tokens.get(at + 1), Some(Token::Mark(m, _)) if *m == quote))
             }
             (Some(_), _) | (None, Token::Atom(_)) => false,
             (None, Token::Space(_)) => true,
-            (None, Token::Mark(mark)) => {
+            (None, Token::Mark(mark, _)) => {
                 matches!(mark, ',' | '&' | ';' | ']' | '}' | ')' | '"' | '\'')
             }
         };
@@ -917,9 +964,31 @@ mod tests {
             ),
             ("author=someone oauth=off", "author=someone oauth=off"),
             (
+                "author = someone oauth%3Doff",
+                "author = someone oauth%3Doff",
+            ),
+            (
                 "X-Registry-Auth: dXNlcjpwYXNz sent",
                 "X-Registry-Auth: [redacted] sent",
             ),
+            (
+                "registry_auth=dXNlcjpwYXNz sent",
+                "registry_auth=[redacted] sent",
+            ),
+            // Whitespace around the separator after a secret key.
+            ("token = abc", "token = [redacted]"),
+            ("token : abc", "token : [redacted]"),
+            (
+                "\"password\" : \"hunter2\" end",
+                "\"password\" : \"[redacted]\" end",
+            ),
+            // Percent-encoded separators.
+            ("access_token%3Dabc123", "access_token%3D[redacted]"),
+            (
+                "scope%3Drepo%26access_token%3dsecret%3D%3D%26expires%3D9",
+                "scope%3Drepo%26access_token%3d[redacted]%26expires%3D9",
+            ),
+            ("token%3Asecret123", "token%3A[redacted]"),
             (
                 "PASS=a AUTH=b PAT=c KEY=d SSH_KEY=e",
                 "PASS=[redacted] AUTH=[redacted] PAT=[redacted] KEY=[redacted] SSH_KEY=[redacted]",

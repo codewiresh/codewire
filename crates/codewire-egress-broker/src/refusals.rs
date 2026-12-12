@@ -145,6 +145,17 @@ impl<K: Eq + Hash + Clone, V> Fold<K, V> {
         self.changed.notify_one();
     }
 
+    /// Records `count` refusals dropped upstream before reaching the fold.
+    pub fn add_dropped(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut pending = self.lock();
+        pending.dropped = pending.dropped.saturating_add(count);
+        drop(pending);
+        self.changed.notify_one();
+    }
+
     /// Everything since the last call, oldest refusal first, which starts the
     /// fold empty.
     pub fn take(&self) -> FoldBatch<K, V> {
@@ -306,6 +317,13 @@ impl RefusalFold {
                 held.policy_digest = newer.policy_digest;
             },
         );
+    }
+
+    /// Records `count` refusal reports dropped before reaching the broker
+    /// (for example UDP refusal reports dropped while the admission session
+    /// was busy).
+    pub fn record_dropped(&self, count: u64) {
+        self.0.add_dropped(count);
     }
 
     /// Everything since the last call, which starts the fold empty.

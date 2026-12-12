@@ -266,9 +266,18 @@ impl PreparedProcess {
         for (key, value) in &self.environment {
             command.env(key, value);
         }
+        #[cfg(unix)]
+        // SAFETY: `reset_session_signals` runs between fork and exec and calls
+        // only async-signal-safe libc functions without allocating.
+        unsafe {
+            command.pre_exec(reset_session_signals);
+        }
         command
     }
 
+    /// Build a PTY command. `portable_pty`'s Unix spawn resets `SIGCHLD`,
+    /// `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGALRM`, and the signal
+    /// mask between fork and exec, matching [`Self::tokio_command`].
     pub fn pty_command(&self) -> CommandBuilder {
         let mut command = CommandBuilder::new(&self.program);
         command.args(&self.arguments);
@@ -547,6 +556,33 @@ impl ProcessCapabilities {
             ..Self::default()
         }
     }
+}
+
+/// Reset inherited signal dispositions and mask between fork and exec so
+/// sessions started from a daemon whose `SIGHUP` or `SIGTERM` is ignored
+/// (for example under `nohup` or a supervisor) still respond to hangup and
+/// termination signals normally.
+#[cfg(unix)]
+fn reset_session_signals() -> io::Result<()> {
+    // SAFETY: invoked between fork and exec; `signal`, `sigemptyset`, and
+    // `sigprocmask` are async-signal-safe and touch only stack memory.
+    unsafe {
+        for signo in [
+            libc::SIGCHLD,
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGALRM,
+        ] {
+            libc::signal(signo, libc::SIG_DFL);
+        }
+        let mut empty_set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(empty_set.as_mut_ptr()) == 0 {
+            libc::sigprocmask(libc::SIG_SETMASK, empty_set.as_ptr(), std::ptr::null_mut());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

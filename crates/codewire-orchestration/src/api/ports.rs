@@ -14,14 +14,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::ApiState;
 use super::environments::{
-    EnvironmentPort, coded, compute_preview_url, fetch_env_summary, format_time,
+    EnvironmentPort, coded, coded_owned, compute_preview_url, fetch_env_summary, format_time,
     require_environment_access, require_org_member,
 };
 use crate::confidential_storage::require_confidential_access;
 
-/// The daemon's SSH server, which only orchestration reaches.
-fn is_reserved_port(port: i32) -> bool {
-    port == i32::from(codewire_daemon_proto::WORKSPACE_SSH_PORT)
+/// What refuses `port` as a preview or application port because it belongs to
+/// one of the platform's own listeners in a hosted workload.
+fn platform_listener_refusal(port: i32) -> Option<String> {
+    u16::try_from(port)
+        .ok()
+        .and_then(codewire_daemon_proto::hosted_platform_listener_refusal)
 }
 
 /// What refuses `port` as a preview, a published port or a Mesh port: it is
@@ -39,11 +42,11 @@ pub(crate) fn validate_preview_port(port: i32, label: &str, access: &str) -> App
             "port must be between 1 and 65535".into(),
         ));
     }
-    if is_reserved_port(port) {
-        return Err(coded(
+    if let Some(refusal) = platform_listener_refusal(port) {
+        return Err(coded_owned(
             StatusCode::BAD_REQUEST,
             "port_reserved",
-            "port is reserved by the agent",
+            refusal,
         ));
     }
     if let Some(refusal) = unpublished_port_refusal(port) {
@@ -470,8 +473,47 @@ mod tests {
             assert!(validate_preview_port(port, label, access).is_err());
         }
         assert!(validate_preview_port(3000, &"a".repeat(23), "creator").is_err());
-        // Only the daemon's SSH port is reserved; its neighbour is ordinary.
-        validate_preview_port(2223, "web", "creator").unwrap();
+        // Platform listeners are reserved; their neighbours are ordinary.
+        for (port, expected) in [
+            (
+                i32::from(codewire_daemon_proto::CREDENTIAL_BRIDGE_LOOPBACK_PORT),
+                "port 38081 is the credential bridge, which belongs to the platform",
+            ),
+            (
+                i32::from(codewire_daemon_proto::WORKSPACE_SSH_PORT),
+                "port 2222 is the workspace SSH server, which belongs to the platform",
+            ),
+            (
+                i32::from(codewire_daemon_proto::WORKSPACE_DAEMON_PORT),
+                "port 7777 is the workspace daemon, which belongs to the platform",
+            ),
+        ] {
+            let err = validate_preview_port(port, "web", "creator").unwrap_err();
+            let AppError::Coded {
+                status,
+                code,
+                detail,
+            } = err
+            else {
+                panic!("platform listener refusal must be coded: {err:?}");
+            };
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(code, "port_reserved");
+            assert_eq!(detail, expected);
+
+            let spec = codewire_project::ProjectSpec {
+                application_ports: vec![codewire_project::ApplicationPort {
+                    port: u16::try_from(port).unwrap(),
+                    label: "web".into(),
+                    access: "creator".into(),
+                }],
+                ..Default::default()
+            };
+            assert!(validate_application_previews(&spec).is_err());
+        }
+        for ordinary in [2221, 2223, 7776, 7778, 38_080, 38_082] {
+            validate_preview_port(ordinary, "web", "creator").unwrap();
+        }
     }
 
     #[test]

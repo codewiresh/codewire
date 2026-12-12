@@ -366,6 +366,19 @@ where
         self.note_dial(&state, destination.ip(), transport, &refusal);
     }
 
+    /// Record `count` refusal reports the worker dropped before they could
+    /// reach the broker (such as UDP refusal reports dropped while the
+    /// admission session was busy), so the refusal log surfaces them as
+    /// dropped rows.
+    pub fn record_dropped_refusals(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(fold) = &self.refusals {
+            fold.record_dropped(count);
+        }
+    }
+
     pub fn route_class(&self) -> RouteClass {
         self.route_class
     }

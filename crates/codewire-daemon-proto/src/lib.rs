@@ -338,6 +338,9 @@ pub const HOSTED_DAEMON_ACCESS_READY_FILE: &str = "/codewire/run/daemon/access-r
 /// The bound daemon's SSH listener in the workspace Pod. Only orchestration
 /// (its SSH proxy and setup health check) may reach it.
 pub const WORKSPACE_SSH_PORT: u16 = 2222;
+/// The hosted workspace daemon's gRPC listener in the workspace Pod. Only
+/// orchestration reaches it; never published as a preview or application port.
+pub const WORKSPACE_DAEMON_PORT: u16 = 7777;
 /// The user orchestration's own access check logs in as on
 /// [`WORKSPACE_SSH_PORT`] whenever it reconciles a Sandbox's runtime. Its
 /// login is not use for idle stop (#3384).
@@ -543,6 +546,15 @@ pub fn platform_listeners(daemon_port: Option<u16>) -> PlatformListeners {
         .into_iter()
         .chain(daemon_port.map(|port| (port, "the workspace daemon")))
         .collect()
+}
+
+/// What refuses `port` as a preview or application port when it belongs to a
+/// platform listener in a hosted workload ([`PLATFORM_WORKLOAD_LISTENERS`]
+/// plus [`WORKSPACE_DAEMON_PORT`]).
+pub fn hosted_platform_listener_refusal(port: u16) -> Option<String> {
+    platform_listeners(Some(WORKSPACE_DAEMON_PORT))
+        .get(&port)
+        .map(|listener| format!("port {port} is {listener}, which belongs to the platform"))
 }
 /// The whole body a request carries in one `CredentialBridgeRequest`. A
 /// streamed request body (see [`CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM`])
@@ -988,12 +1000,12 @@ mod tests {
 
     #[test]
     fn platform_listeners_name_the_bridge_ssh_and_daemon_ports() {
-        let listeners = platform_listeners(Some(7777));
+        let listeners = platform_listeners(Some(WORKSPACE_DAEMON_PORT));
         assert_eq!(
             listeners.into_iter().collect::<Vec<_>>(),
             [
                 (WORKSPACE_SSH_PORT, "the workspace SSH server"),
-                (7777, "the workspace daemon"),
+                (WORKSPACE_DAEMON_PORT, "the workspace daemon"),
                 (CREDENTIAL_BRIDGE_LOOPBACK_PORT, "the credential bridge"),
             ]
         );
@@ -1001,6 +1013,21 @@ mod tests {
             platform_listeners(None).into_keys().collect::<Vec<_>>(),
             [WORKSPACE_SSH_PORT, CREDENTIAL_BRIDGE_LOOPBACK_PORT]
         );
+        assert_eq!(
+            hosted_platform_listener_refusal(CREDENTIAL_BRIDGE_LOOPBACK_PORT).as_deref(),
+            Some("port 38081 is the credential bridge, which belongs to the platform")
+        );
+        assert_eq!(
+            hosted_platform_listener_refusal(WORKSPACE_SSH_PORT).as_deref(),
+            Some("port 2222 is the workspace SSH server, which belongs to the platform")
+        );
+        assert_eq!(
+            hosted_platform_listener_refusal(WORKSPACE_DAEMON_PORT).as_deref(),
+            Some("port 7777 is the workspace daemon, which belongs to the platform")
+        );
+        for ordinary in [2221, 2223, 7776, 7778, 38_080, 38_082, 3000] {
+            assert!(hosted_platform_listener_refusal(ordinary).is_none());
+        }
     }
 
     #[test]

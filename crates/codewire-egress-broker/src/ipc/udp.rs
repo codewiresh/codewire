@@ -18,30 +18,49 @@ use super::late::LateOperation;
 use super::{
     BROKER_IPC_TRANSACTION_TIMEOUT, BrokerIpcBinding, BrokerIpcClient, BrokerIpcError,
     BrokerIpcKey, CheckedOut, FRAME_KIND_RESPONSE, OP_REFUSE_UDP, STATUS_OK, SessionPool,
-    decode_empty_response, encode_tcp_request, write_frame,
+    decode_empty_response, encode_tcp_request_with_dropped, write_frame,
 };
 
 impl BrokerIpcClient {
     /// Has the broker record one dropped guest datagram to `destination`.
     /// `Ok` means it was recorded, or the broker keeps no record; nothing is
     /// ever sent to `destination`. [`BrokerIpcError::SessionBusy`] means the
-    /// admission session was not idle, and the report was dropped unsent.
+    /// admission session was not idle, and the report was dropped unsent
+    /// (incrementing the client's dropped-report counter so a later request
+    /// carries the count into the refusal log).
     pub async fn refuse_udp(&self, destination: SocketAddr) -> Result<(), BrokerIpcError> {
-        let request = encode_tcp_request(OP_REFUSE_UDP, destination)?;
-        let mut state = self
-            .admission
-            .try_checkout()
-            .ok_or(BrokerIpcError::SessionBusy)?;
+        if destination.port() == 0 {
+            return Err(BrokerIpcError::MalformedFrame);
+        }
+        let Some(mut state) = self.admission.try_checkout() else {
+            self.note_dropped_udp_refusal();
+            return Err(BrokerIpcError::SessionBusy);
+        };
+        let dropped = self.take_dropped_udp_refusals();
+        let request = match encode_tcp_request_with_dropped(OP_REFUSE_UDP, destination, dropped) {
+            Ok(request) => request,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
         let deadline = Instant::now() + BROKER_IPC_TRANSACTION_TIMEOUT;
-        let response = self.count_late(
+        let response = match self.count_late(
             state
                 .request(&request, deadline, LateOperation::RefuseUdp)
                 .await,
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
         match decode_empty_response(&response, OP_REFUSE_UDP) {
             Ok(()) => Ok(()),
             Err(error) if error.is_valid_remote_result() => Err(error),
             Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
                 state.failed = true;
                 Err(error)
             }

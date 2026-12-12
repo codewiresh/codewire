@@ -18,7 +18,7 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
@@ -110,10 +110,10 @@ impl BrokerIpcSessionClass {
     fn carries(self, request: &BrokerRequest) -> bool {
         matches!(
             (self, request),
-            (Self::Admission, BrokerRequest::AuthorizeTcp(_))
-                | (Self::Admission, BrokerRequest::RefuseUdp(_))
+            (Self::Admission, BrokerRequest::AuthorizeTcp { .. })
+                | (Self::Admission, BrokerRequest::RefuseUdp { .. })
                 | (Self::Dns, BrokerRequest::ResolveDns { .. })
-                | (Self::Connect, BrokerRequest::ConnectTcp(_))
+                | (Self::Connect, BrokerRequest::ConnectTcp { .. })
         )
     }
 }
@@ -389,6 +389,10 @@ pub struct BrokerIpcClient {
     dns: Arc<SessionPool>,
     connect: Arc<SessionPool>,
     late: Arc<late::LateAnswers>,
+    /// Per-run total of UDP refusal reports dropped unsent on [`BrokerIpcError::SessionBusy`].
+    dropped_udp_refusals_total: AtomicU64,
+    /// Dropped UDP refusal reports not yet delivered to the broker.
+    dropped_udp_refusals_pending: AtomicU64,
 }
 
 impl BrokerIpcClient {
@@ -423,7 +427,30 @@ impl BrokerIpcClient {
             dns: Arc::new(SessionPool::new(dns)),
             connect: Arc::new(SessionPool::new(connect)),
             late: Arc::default(),
+            dropped_udp_refusals_total: AtomicU64::new(0),
+            dropped_udp_refusals_pending: AtomicU64::new(0),
         })
+    }
+
+    /// How many UDP refusal reports this client has dropped unsent while the
+    /// admission session was busy during this run.
+    pub fn dropped_udp_refusals(&self) -> u64 {
+        self.dropped_udp_refusals_total.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn note_dropped_udp_refusal(&self) {
+        saturating_add_atomic(&self.dropped_udp_refusals_total, 1);
+        saturating_add_atomic(&self.dropped_udp_refusals_pending, 1);
+    }
+
+    pub(super) fn take_dropped_udp_refusals(&self) -> u64 {
+        self.dropped_udp_refusals_pending.swap(0, Ordering::AcqRel)
+    }
+
+    pub(super) fn restore_dropped_udp_refusals(&self, count: u64) {
+        if count > 0 {
+            saturating_add_atomic(&self.dropped_udp_refusals_pending, count);
+        }
     }
 
     /// Prove every session's key and binding with a request the policy
@@ -472,18 +499,36 @@ impl BrokerIpcClient {
     }
 
     pub async fn authorize_tcp(&self, destination: SocketAddr) -> Result<(), BrokerIpcError> {
-        let request = encode_tcp_request(OP_AUTHORIZE_TCP, destination)?;
+        if destination.port() == 0 {
+            return Err(BrokerIpcError::MalformedFrame);
+        }
         let mut state = self.admission.checkout().await?;
+        let dropped = self.take_dropped_udp_refusals();
+        let request = match encode_tcp_request_with_dropped(OP_AUTHORIZE_TCP, destination, dropped)
+        {
+            Ok(request) => request,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
         let deadline = Instant::now() + BROKER_IPC_TRANSACTION_TIMEOUT;
-        let response = self.count_late(
+        let response = match self.count_late(
             state
                 .request(&request, deadline, LateOperation::Authorize)
                 .await,
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
         match decode_empty_response(&response, OP_AUTHORIZE_TCP) {
             Ok(()) => Ok(()),
             Err(error) if error.is_valid_remote_result() => Err(error),
             Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
                 state.failed = true;
                 Err(error)
             }
@@ -494,20 +539,37 @@ impl BrokerIpcClient {
         &self,
         destination: SocketAddr,
     ) -> Result<BrokerIpcConnection, BrokerIpcError> {
-        let request = encode_tcp_request(OP_CONNECT_TCP, destination)?;
+        if destination.port() == 0 {
+            return Err(BrokerIpcError::MalformedFrame);
+        }
         let mut state = self.connect.checkout().await?;
+        let dropped = self.take_dropped_udp_refusals();
+        let request = match encode_tcp_request_with_dropped(OP_CONNECT_TCP, destination, dropped) {
+            Ok(request) => request,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
         let deadline = Instant::now() + BROKER_IPC_TRANSACTION_TIMEOUT;
-        let response = self.count_late(
+        let response = match self.count_late(
             state
                 .request(&request, deadline, LateOperation::Connect)
                 .await,
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
         let intercepted = response == [OP_CONNECT_TCP, STATUS_INTERCEPTED];
         if !intercepted {
             match decode_empty_response(&response, OP_CONNECT_TCP) {
                 Ok(()) => {}
                 Err(error) if error.is_valid_remote_result() => return Err(error),
                 Err(error) => {
+                    self.restore_dropped_udp_refusals(dropped);
                     state.failed = true;
                     return Err(error);
                 }
@@ -746,7 +808,11 @@ where
                 )
                 .await?;
             }
-            BrokerRequest::AuthorizeTcp(destination) => {
+            BrokerRequest::AuthorizeTcp {
+                destination,
+                dropped,
+            } => {
+                broker.record_dropped_refusals(dropped);
                 let response = broker.authorize_tcp(destination).await;
                 let payload = encode_empty_broker_response(OP_AUTHORIZE_TCP, response.map(drop));
                 write_frame(
@@ -759,11 +825,19 @@ where
                 )
                 .await?;
             }
-            BrokerRequest::RefuseUdp(destination) => {
+            BrokerRequest::RefuseUdp {
+                destination,
+                dropped,
+            } => {
                 broker.refuse_udp(destination).await;
+                broker.record_dropped_refusals(dropped);
                 udp::write_refused(&mut stream, sequence, binding, &key).await?;
             }
-            BrokerRequest::ConnectTcp(destination) => {
+            BrokerRequest::ConnectTcp {
+                destination,
+                dropped,
+            } => {
+                broker.record_dropped_refusals(dropped);
                 match connect_and_record(&broker, destination).await {
                     Ok(connected) => {
                         let payload = [OP_CONNECT_TCP, connected.status()];
@@ -804,10 +878,19 @@ enum BrokerRequest {
         name: String,
         family: DnsRecordFamily,
     },
-    AuthorizeTcp(SocketAddr),
-    ConnectTcp(SocketAddr),
+    AuthorizeTcp {
+        destination: SocketAddr,
+        dropped: u64,
+    },
+    ConnectTcp {
+        destination: SocketAddr,
+        dropped: u64,
+    },
     /// A guest UDP datagram the worker dropped, to record as refused.
-    RefuseUdp(SocketAddr),
+    RefuseUdp {
+        destination: SocketAddr,
+        dropped: u64,
+    },
 }
 
 fn encode_dns_request(name: &str, family: DnsRecordFamily) -> Result<Vec<u8>, BrokerIpcError> {
@@ -823,17 +906,35 @@ fn encode_dns_request(name: &str, family: DnsRecordFamily) -> Result<Vec<u8>, Br
     Ok(payload)
 }
 
+#[cfg(test)]
 fn encode_tcp_request(operation: u8, destination: SocketAddr) -> Result<Vec<u8>, BrokerIpcError> {
+    encode_tcp_request_with_dropped(operation, destination, 0)
+}
+
+fn encode_tcp_request_with_dropped(
+    operation: u8,
+    destination: SocketAddr,
+    dropped: u64,
+) -> Result<Vec<u8>, BrokerIpcError> {
     if !matches!(operation, OP_AUTHORIZE_TCP | OP_CONNECT_TCP | OP_REFUSE_UDP)
         || destination.port() == 0
     {
         return Err(BrokerIpcError::MalformedFrame);
     }
-    let mut payload = Vec::with_capacity(20);
+    let mut payload = Vec::with_capacity(28);
     payload.push(operation);
     encode_address(destination.ip(), &mut payload);
     payload.extend_from_slice(&destination.port().to_be_bytes());
+    if dropped > 0 {
+        payload.extend_from_slice(&dropped.to_be_bytes());
+    }
     Ok(payload)
+}
+
+fn saturating_add_atomic(counter: &AtomicU64, delta: u64) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_add(delta))
+    });
 }
 
 fn decode_request(payload: &[u8]) -> Result<BrokerRequest, BrokerIpcError> {
@@ -858,12 +959,30 @@ fn decode_request(payload: &[u8]) -> Result<BrokerRequest, BrokerIpcError> {
             if port == 0 {
                 return Err(BrokerIpcError::MalformedFrame);
             }
+            let dropped = if decoder.remaining() > 0 {
+                let count = decoder.u64()?;
+                if count == 0 {
+                    return Err(BrokerIpcError::MalformedFrame);
+                }
+                count
+            } else {
+                0
+            };
             decoder.finish()?;
             let destination = SocketAddr::new(address, port);
             Ok(match operation {
-                OP_AUTHORIZE_TCP => BrokerRequest::AuthorizeTcp(destination),
-                OP_CONNECT_TCP => BrokerRequest::ConnectTcp(destination),
-                _ => BrokerRequest::RefuseUdp(destination),
+                OP_AUTHORIZE_TCP => BrokerRequest::AuthorizeTcp {
+                    destination,
+                    dropped,
+                },
+                OP_CONNECT_TCP => BrokerRequest::ConnectTcp {
+                    destination,
+                    dropped,
+                },
+                _ => BrokerRequest::RefuseUdp {
+                    destination,
+                    dropped,
+                },
             })
         }
         _ => Err(BrokerIpcError::MalformedFrame),
@@ -1467,6 +1586,18 @@ impl<'a> Decoder<'a> {
                 .try_into()
                 .map_err(|_| BrokerIpcError::MalformedFrame)?,
         ))
+    }
+
+    fn u64(&mut self) -> Result<u64, BrokerIpcError> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?
+                .try_into()
+                .map_err(|_| BrokerIpcError::MalformedFrame)?,
+        ))
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.cursor)
     }
 
     fn take(&mut self, length: usize) -> Result<&'a [u8], BrokerIpcError> {
@@ -2875,7 +3006,10 @@ rules:
             .unwrap();
             assert!(matches!(
                 decode_request(&request).unwrap(),
-                BrokerRequest::ConnectTcp(actual) if actual == destination
+                BrokerRequest::ConnectTcp {
+                    destination: actual,
+                    dropped: 0,
+                } if actual == destination
             ));
             write_frame(
                 &mut server_stream,
@@ -2967,7 +3101,10 @@ rules:
                 .unwrap();
                 assert!(matches!(
                     decode_request(&request).unwrap(),
-                    BrokerRequest::ConnectTcp(actual) if actual == requested
+                    BrokerRequest::ConnectTcp {
+                        destination: actual,
+                        dropped: 0,
+                    } if actual == requested
                 ));
                 write_frame(
                     &mut server_stream,
@@ -3412,6 +3549,89 @@ rules:
         while let Some(report) = reports.join_next().await {
             assert_eq!(report.unwrap(), Err(BrokerIpcError::SessionBusy));
         }
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server did not close");
+    }
+
+    /// A flood of UDP refusal reports dropped while the admission session is
+    /// busy increments the worker's per-run counter and reaches the broker's
+    /// refusal fold as dropped rows on the next request over the existing IPC
+    /// channel (#6253).
+    #[tokio::test]
+    async fn dropped_udp_refusal_reports_reach_the_refusal_fold_dropped_count() {
+        let (client, fold, server) = recording_session();
+        let client = Arc::new(client);
+
+        // Flood 1: 25 reports hit SessionBusy while the admission session is
+        // held, then a subsequent refuse_udp carries the count into the fold.
+        let held = hold_all(&client.admission).await;
+        for port in 0..25 {
+            assert_eq!(
+                client
+                    .refuse_udp(SocketAddr::new(PUBLIC_V4, 20_000 + port))
+                    .await,
+                Err(BrokerIpcError::SessionBusy)
+            );
+        }
+        assert_eq!(client.dropped_udp_refusals(), 25);
+        drop(held);
+
+        client
+            .refuse_udp(SocketAddr::new(PUBLIC_V4, 3478))
+            .await
+            .unwrap();
+        let batch = fold.take();
+        assert_eq!(batch.dropped, 25);
+        assert_eq!(batch.rows.len(), 1);
+
+        // Flood 2: 7 reports hit SessionBusy, and a TCP admission carries the
+        // delta without needing another UDP datagram.
+        let held = hold_all(&client.admission).await;
+        for port in 0..7 {
+            assert_eq!(
+                client
+                    .refuse_udp(SocketAddr::new(PUBLIC_V4, 21_000 + port))
+                    .await,
+                Err(BrokerIpcError::SessionBusy)
+            );
+        }
+        assert_eq!(client.dropped_udp_refusals(), 32);
+        drop(held);
+
+        assert_eq!(
+            client.authorize_tcp(SocketAddr::new(PUBLIC_V4, 443)).await,
+            Ok(())
+        );
+        let batch = fold.take();
+        assert_eq!(batch.dropped, 7);
+        assert!(batch.rows.is_empty());
+
+        // Nothing double-counted on a subsequent quiet request.
+        assert_eq!(
+            client.authorize_tcp(SocketAddr::new(PUBLIC_V4, 443)).await,
+            Ok(())
+        );
+        let batch = fold.take();
+        assert_eq!(batch.dropped, 0);
+
+        // Wire framing rejects non-canonical zero or truncated trailing drop counts.
+        let mut with_zero = encode_tcp_request(OP_REFUSE_UDP, SocketAddr::new(PUBLIC_V4, 3478))
+            .expect("encode refuse_udp");
+        with_zero.extend_from_slice(&0_u64.to_be_bytes());
+        assert_eq!(
+            decode_request(&with_zero).err(),
+            Some(BrokerIpcError::MalformedFrame)
+        );
+        let mut truncated = encode_tcp_request(OP_REFUSE_UDP, SocketAddr::new(PUBLIC_V4, 3478))
+            .expect("encode refuse_udp");
+        truncated.extend_from_slice(&[0, 1, 2, 3]);
+        assert_eq!(
+            decode_request(&truncated).err(),
+            Some(BrokerIpcError::MalformedFrame)
+        );
+
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), server)
             .await
