@@ -648,8 +648,7 @@ UNTRUSTED_MEDIUM = "${{ vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEW
 # Each mutation is a failure an earlier text pin caught, or one it missed.
 MUTATIONS = {
     "a falsy value between && and || is always skipped": lambda t: in_job(
-        t, "rust-compile", "BUILD_ONCE_CHECKS: 'false'",
-        "BUILD_ONCE_CHECKS: ${{ github.event_name == 'push' && false || 'true' }}"),
+        t, "rust-compile", "'true' || 'false' }}", "false || 'true' }}"),
     "selection starts without the admission gate": lambda t: in_job(
         t, SELECTION, "      - name: Wait for this run's admission\n", "      - name: Wait\n"),
     "the admission gate runs after the code under test is checked out": lambda t: move_step(

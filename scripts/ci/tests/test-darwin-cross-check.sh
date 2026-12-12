@@ -271,9 +271,10 @@ else:
     assert 'scripts/ci/setup/pinned-tool.sh "$zig_url" "$ZIG_X86_64_LINUX_SHA256"' in setup
     # Rust checks runs the --cli check when the cw package changes (#3119
     # A13), and the local VMM's Darwin check, with the installed
-    # cargo-zigbuild on PATH from the build folder's Cargo home (infra#1632,
-    # #7423), each Darwin check in its own target folder and cargo-zigbuild
-    # wrapper folder, since the checks run at once (#3494).
+    # cargo-zigbuild on PATH from the build folder's Cargo home (infra#1632:
+    # the checks run in Build test archives, beside the legs (BUILD_ONCE_CHECKS,
+    # infra#1534 lever 3), each Darwin check in its own target folder and
+    # cargo-zigbuild wrapper folder, since the checks run at once (#3494).
     assert '\n  cw-release-assets:\n' not in ci
     compile_job = ci.split('\n  rust-compile:\n', 1)[1].split('\n  rust-checks:\n', 1)[0]
     checks_job = ci.split('\n  rust-checks:\n', 1)[1].split('\n  rust-packages:\n', 1)[0]
@@ -281,19 +282,22 @@ else:
     assert 'check-darwin-cross.sh' not in checks_job
     cw_selected = "needs.verification-selection.outputs.cw_package_selected == 'true'"
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
-    assert "      BUILD_ONCE_CHECKS: 'false'\n" in compile_job
-    assert 'Set up pinned Darwin C cross-check tools' not in compile_job
-    setup = checks_job.split('      - name: Set up pinned Darwin C cross-check tools\n', 1)[1].split('      - name:', 1)[0]
-    assert "tested_tree_receipt != 'accepted'" in setup and cw_selected in setup
-    assert "contains(needs.verification-selection.outputs.selection, '|transport_pkg_codewire_local_vmm|')" in setup
-    assert main_push not in setup
-    assert install in setup and export in setup and setup.index(install) < setup.index(export)
-    assert 'scripts/ci/setup/pinned-tool.sh "$zig_url" "$ZIG_X86_64_LINUX_SHA256"' in setup
-    run = checks_job.split('      - name: Run the Rust checks\n', 1)[1].split('      - name:', 1)[0]
-    assert "CW_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.cw_package_selected }}" in run
-    assert 'run: scripts/ci/setup/build-once.sh checks' in run
-    assert checks_job.index('Bring the warm build folder to this commit') < checks_job.index('Set up pinned Darwin C cross-check tools')
-    assert checks_job.index('Set up pinned Darwin C cross-check tools') < checks_job.index('- name: Run the Rust checks')
+    assert f"      BUILD_ONCE_CHECKS: ${{{{ {main_push} && 'true' || 'false' }}}}\n" in compile_job
+    for job, run_name, command, expect_main_gate in (
+        (compile_job, 'Run the build legs', 'build-once.sh build', True),
+        (checks_job, 'Run the Rust checks', 'build-once.sh checks', False),
+    ):
+        setup = job.split('      - name: Set up pinned Darwin C cross-check tools\n', 1)[1].split('      - name:', 1)[0]
+        assert "tested_tree_receipt != 'accepted'" in setup and cw_selected in setup
+        assert "contains(needs.verification-selection.outputs.selection, '|transport_pkg_codewire_local_vmm|')" in setup
+        assert (main_push in setup) == expect_main_gate
+        assert install in setup and export in setup and setup.index(install) < setup.index(export)
+        assert 'scripts/ci/setup/pinned-tool.sh "$zig_url" "$ZIG_X86_64_LINUX_SHA256"' in setup
+        run = job.split(f'      - name: {run_name}\n', 1)[1].split('      - name:', 1)[0]
+        assert "CW_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.cw_package_selected }}" in run
+        assert f'run: scripts/ci/setup/{command}' in run
+        assert job.index('Bring the warm build folder to this commit') < job.index('Set up pinned Darwin C cross-check tools')
+        assert job.index('Set up pinned Darwin C cross-check tools') < job.index(f'- name: {run_name}')
     script = (source / 'scripts/ci/verify/run-rust-checks.sh').read_text()
     assert ("phase 'cw Darwin cross-check' env CARGO_TARGET_DIR=\"$cw_darwin_target\" \\\n"
             "    CARGO_ZIGBUILD_CACHE_DIR=\"$cw_darwin_target\" \\\n"

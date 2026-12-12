@@ -69,6 +69,6 @@ if run not-a-digest >/dev/null 2>&1; then
 fi
 
 grep -cF 'zig_tar="$(scripts/ci/setup/pinned-tool.sh "$zig_url" "$ZIG_X86_64_LINUX_SHA256")"' \
-  "$ROOT/.gitea/workflows/ci.yaml" | grep -qx 2 || fail 'ci.yaml does not take zig through pinned-tool.sh in both jobs'
+  "$ROOT/.gitea/workflows/ci.yaml" | grep -qx 3 || fail 'ci.yaml does not take zig through pinned-tool.sh in all three jobs'
 
 echo 'pinned-tool: kept and reused through a checked job-local copy, refetched when changed or linked, a linked tools folder refused, job-local without the build disk, malformed digest refused'

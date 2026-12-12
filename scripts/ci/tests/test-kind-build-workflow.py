@@ -1081,12 +1081,8 @@ class MainPushDeferralContractTests(unittest.TestCase):
             "unset-CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD")
         checks_runner = self.workflow["jobs"]["rust-checks"]["runs-on"]
         self.assertEqual(checks_runner, runners.CHECKS)
-        self.assertEqual(actions_value(checks_runner, self.context("push") | {
-            "vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD": "trusted-build-label",
-            "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS": "untrusted-checks-label"}),
-            "unset-CODEWIRE_CI_RUNNER_TRUSTED_CHECKS")
         self.assertEqual(actions_value(checks_runner, self.context("pull_request") | {
-            "vars.CODEWIRE_CI_RUNNER_TRUSTED_CHECKS": "trusted-checks-label",
+            "vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD": "trusted-build-label",
             "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD": "build-label"}),
             "unset-CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS")
 

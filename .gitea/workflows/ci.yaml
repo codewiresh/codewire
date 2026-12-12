@@ -873,12 +873,20 @@ jobs:
     # build-once.sh's legs, every test archive at once under one jobserver,
     # and publishes each leg's archive to an archive store; the test jobs run
     # from those archives and compile nothing. The Rust checks, which build no
-    # archive, run in parallel in their own rust-checks job (BUILD_ONCE_CHECKS=false)
-    # so downstream test jobs start as soon as the archives finish. A main push
-    # uses the main build runner and the main archive store, which only main's
-    # guests reach; every other run uses a pull request build runner and the
-    # pull request archive store. Both build in /ci-cache/build, so their
-    # compiler cache keys match (#5146).
+    # archive, run in this job too, beside the legs and under the same
+    # jobserver (BUILD_ONCE_CHECKS; infra#1534 lever 3): compile-all-targets
+    # (clippy over every target with default and all features, and the curated
+    # image workspaces), the feature graphs' lints and dependency checks, the
+    # local-vmm shard's checks (its Darwin cross-check, the static guest's
+    # reproducibility proof, the desktop check and package) and the cw Darwin
+    # cross-check (run-rust-checks.sh). A build runner takes one job at a time,
+    # so a separate job could only start after the build, and held the runner
+    # from the next run. The test jobs start when this job ends, so they wait
+    # for the checks too. A main push uses the main
+    # build runner and the main archive store, which only main's guests
+    # reach; every other run uses a pull request build runner and the pull
+    # request archive store. Both build in /ci-cache/build, so their compiler
+    # cache keys match (#5146).
     name: Build test archives
     runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_BUILD') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD') }}
     # A cold build of every leg, after a lockfile or toolchain change, took
@@ -912,12 +920,12 @@ jobs:
       # its artifact-selected desktop package (build-once.sh).
       BUILD_ONCE_LOCAL_VMM: ${{ contains(needs.verification-selection.outputs.selection, '|transport|') || contains(needs.verification-selection.outputs.selection, '|rust_pkg_codewire_desktop|') || needs.verification-selection.outputs.desktop_package_selected == 'true' }}
       DESKTOP_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.desktop_package_selected }}
-      # Rust checks run in their own parallel job on both main pushes
-      # (CODEWIRE_CI_RUNNER_TRUSTED_CHECKS) and PR/mq runs
-      # (CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS), so clippy and Darwin cross-checks
-      # neither contend with the archive legs nor hold up Database/Service/Rust
-      # test jobs (infra#1534, #7423).
-      BUILD_ONCE_CHECKS: 'false'
+      # On main push (1 trusted build VM), the Rust checks run beside the legs
+      # in this job (BUILD_ONCE_CHECKS=true). On PR and mq/ runs (2 untrusted
+      # xlarge build VMs), Rust checks runs as its own parallel job so clippy
+      # and Darwin cross-checks neither contend with the archive legs nor hold
+      # up Database/Service/Rust test jobs (infra#1534).
+      BUILD_ONCE_CHECKS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
       # A pull request builds its head merged onto its base tip (#5146).
       BUILD_ONCE_MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
       BUILD_ONCE_MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
@@ -1037,12 +1045,30 @@ jobs:
             echo 'This runner keeps no compiler cache for the build legs; no shared cache is selected.'
           fi
 
+      # The macOS cw and the local VMM link Apple frameworks, so only the
+      # protected Mac runner links them (cli-release.yaml and
+      # cw-release-dry-run.yaml). The Rust checks compile them for the Mac
+      # targets without the SDK (#3119 A13), with these pinned tools.
+      - name: Set up pinned Darwin C cross-check tools
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (needs.verification-selection.outputs.cw_package_selected == 'true' || contains(needs.verification-selection.outputs.selection, '|transport_pkg_codewire_local_vmm|')) }}
+        run: |
+          set -euo pipefail
+          # Kept on the build disk when the runner has one (pinned-tool.sh).
+          zig_url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          zig_tar="$(scripts/ci/setup/pinned-tool.sh "$zig_url" "$ZIG_X86_64_LINUX_SHA256")"
+          tar -xf "$zig_tar"
+          echo "$PWD/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
       # The legs build-once.sh lists; a leg wanted only for a selected family
-      # (selected:TOKEN) reads the selection.
+      # (selected:TOKEN) reads the selection. The Rust checks run here too
+      # (BUILD_ONCE_CHECKS).
       - name: Run the build legs
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         env:
           VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}
+          CW_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.cw_package_selected }}
         run: scripts/ci/setup/build-once.sh build "$RUNNER_TEMP/build-once-out"
 
       # Passed, failed or cancelled: the guest is alive, so its writes can reach
@@ -1063,16 +1089,17 @@ jobs:
 
   rust-checks:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential and uses only the warm build disk and its local disk sccache.
-    # Run clippy, feature-graph lints, local-vmm/desktop checks and Darwin
-    # cross-checks on the parallel checks runner inside the xlarge build VMs
-    # (isolated /ci-cache, bounded jobserver) on both main pushes and PR/mq runs
+    # On pull requests and merge-queue runs, run clippy, feature-graph lints,
+    # local-vmm/desktop checks and Darwin cross-checks on the parallel checks
+    # runner inside the xlarge build VMs (isolated /ci-cache, bounded jobserver)
     # so Rust checks never contends with Build test archives for the build slot
-    # or holds up downstream test jobs (infra#1534, #7423).
+    # (infra#1534). Main pushes have one trusted build VM and run these checks
+    # inside Build test archives instead.
     name: Rust checks
-    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_CHECKS || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_CHECKS') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS') }}
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_BUILD') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS') }}
     timeout-minutes: 45
     needs: [verification-selection]
-    if: ${{ needs.verification-selection.outputs.rust_compile_expected == 'true' }}
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.verification-selection.outputs.rust_compile_expected == 'true' }}
     env:
       BUILD_ONCE_TREE: /ci-cache/build
       CARGO_HOME: /ci-cache/build/cargo-home
@@ -2809,8 +2836,9 @@ jobs:
           VERIFICATION_RUST_TRANSPORT_RESULT: ${{ needs.rust-transport.result }}
           VERIFICATION_RUST_COMPILE_EXPECTED: ${{ needs.verification-selection.outputs.rust_compile_expected }}
           VERIFICATION_RUST_COMPILE_RESULT: ${{ needs.rust-compile.result }}
-          # Rust checks run in their own parallel job on every run (main, PR, mq).
-          VERIFICATION_RUST_CHECKS_RESULT: ${{ needs.rust-checks.result }}
+          # On main push the Rust checks run in Build test archives; on PR and
+          # mq/ runs they run in their own parallel Rust checks job.
+          VERIFICATION_RUST_CHECKS_RESULT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.rust-compile.result || needs.rust-checks.result }}
           VERIFICATION_RUST_SDK_PACKAGE_EXPECTED: ${{ needs.verification-selection.outputs.rust_sdk_package_expected }}
           VERIFICATION_RUST_SDK_PACKAGE_RESULT: ${{ needs.rust-sdk-package.result }}
           VERIFICATION_RUST_SHARDS_EXPECTED: ${{ needs.verification-selection.outputs.rust_shards_expected }}
