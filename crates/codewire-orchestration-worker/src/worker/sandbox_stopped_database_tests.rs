@@ -1782,3 +1782,259 @@ async fn db_delete_direct_pod_waits_for_label_matched_pod_without_sandbox_claim_
     .await;
     db.finish(result).await
 }
+
+/// A running Sandbox whose node is lost goes through `error`, recovery and a
+/// new runtime; once running again it records `node_lost`, the node-loss
+/// notice, and an owner email outbox row (#5997, #6104).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_a_lost_node_records_node_lost_once_it_runs_again() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let row = liveness_row(generation(pool).await?, chrono::Duration::minutes(10));
+        let lost = runtime_reporting(false, "NodeLost", "Running");
+
+        let asked = observe_sandbox_liveness(pool, &lost, chrono::Utc::now(), &row).await;
+        ensure!(asked.is_none(), "{asked:?}");
+        let (state, code, _) = self::row(pool).await?;
+        ensure!(state == "error" && code.is_none(), "{state} {code:?}");
+        ensure!(restart(pool).await? == (false, None), "not running yet");
+
+        // Recovery brings it back on a healthy node.
+        set_state(pool, "starting").await?;
+        set_state(pool, "running").await?;
+        Service::for_pool(pool.clone())
+            .mark_started(ENVIRONMENT)
+            .await?;
+        let recorded = restart(pool).await?;
+        ensure!(recorded == (true, Some("node_lost".into())), "{recorded:?}");
+        let (_, code, reason) = self::row(pool).await?;
+        ensure!(
+            code.as_deref() == Some(SANDBOX_RESTARTED_ERROR_CODE),
+            "{code:?}"
+        );
+        ensure!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("the machine it ran on stopped responding")),
+            "{reason:?}"
+        );
+        let notices = queued_restart_notices(pool).await?;
+        ensure!(
+            notices.len() == 1 && notices[0].cause == "node_lost",
+            "{notices:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Any other failure liveness finds in a running Sandbox (such as a missing
+/// claim) or a failed running reconcile (R4/R16) holds `runtime_replaced`
+/// across intermediate retry failures and records it once running again, while
+/// a Sandbox meant to stop records nothing (#5997, #6104).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_a_running_sandbox_marked_error_or_reconcile_failed_records_its_restart() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+        let row = liveness_row(generation(pool).await?, chrono::Duration::minutes(10));
+        let mut gone = runtime_reporting(true, "", "Running");
+        gone.probe.claim_exists = false;
+
+        // 1. Missing claim in liveness -> error -> running records runtime_replaced.
+        let asked = observe_sandbox_liveness(pool, &gone, chrono::Utc::now(), &row).await;
+        ensure!(asked.is_none(), "{asked:?}");
+        ensure!(self::row(pool).await?.0 == "error", "not marked");
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(
+            restart(pool).await? == (true, Some("runtime_replaced".into())),
+            "missing claim recovery must record runtime_replaced"
+        );
+
+        // Clear restart record before testing failed running reconcile.
+        sqlx::query(
+            "UPDATE environments SET restarted_at = NULL, restart_cause = NULL, \
+             error_code = NULL, error_reason = NULL WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+
+        // 2. Failed running reconcile (R4 / R16 readiness timeout) -> holds cause
+        // across an intermediate failed start attempt.
+        ensure!(
+            svc.mark_running_failed(
+                ENVIRONMENT,
+                "environment runtime reconciliation failed: direct warm-Pod runtime recovery timed out",
+                RestartCause::RuntimeReplaced,
+            )
+            .await?
+        );
+        ensure!(
+            !svc.mark_running_failed(ENVIRONMENT, "again", RestartCause::NodeLost)
+                .await?
+        );
+        set_state(pool, "starting").await?;
+        ensure!(
+            svc.mark_error_for_states(
+                ENVIRONMENT,
+                "workspace bootstrap reconciliation failed",
+                &["starting"],
+            )
+            .await?
+        );
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(
+            restart(pool).await? == (true, Some("runtime_replaced".into())),
+            "failed running reconcile must record runtime_replaced after recovery"
+        );
+
+        // 3. When desired_state is stopped, mark_running_failed holds no restart cause.
+        sqlx::query(
+            "UPDATE environments SET desired_state = 'stopped', restarted_at = NULL, \
+             restart_cause = NULL, error_code = NULL, error_reason = NULL WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+        ensure!(
+            svc.mark_running_failed(ENVIRONMENT, "lost during stop", RestartCause::NodeLost)
+                .await?
+        );
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(restart(pool).await? == (false, None), "a stop is no restart");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Direct warm-Pod node loss (`NodeLost` while `Running`) and external Pod
+/// replacement rebound after a transient runtime lease ends both record their
+/// unplanned restart causes and owner notices, while an active runtime lease
+/// (such as an in-progress daemon repair) suppresses `mark_restarted_if_unleased`
+/// (#5997, #6104).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_direct_warm_node_lost_and_unleased_rebind_record_restart_causes() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        seed_direct_backend(pool, true).await?;
+        let op_gen = generation(pool).await?;
+
+        let env = crate::worker::env_data::load_environment(pool, ENVIRONMENT).await?;
+        let backend = crate::worker::env_data::load_backend_row(pool, ENVIRONMENT).await?;
+        let authority =
+            crate::worker::activity_authority::ActivityAuthority::capture_required(
+                pool,
+                ENVIRONMENT,
+                "started",
+                op_gen,
+            )
+            .await?;
+        let svc = Service::for_activity(pool.clone(), authority.clone());
+
+        // 1. Direct warm-Pod on a lost node (`phase=Running`, `claim_reason=NodeLost`).
+        let node_lost_runtime = FakeRuntimeDriver {
+            probe: RuntimeProbe {
+                claim_exists: true,
+                claim_ready: false,
+                claim_reason: "NodeLost".into(),
+                pod_exists: true,
+                pod_name: DIRECT_SLOT.into(),
+                pod_uid: DIRECT_POD_UID.into(),
+                pod_ip: "10.92.0.10".into(),
+                pod_phase: "Running".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let outcome = crate::worker::lifecycle::direct::reconcile_direct_running_runtime(
+            pool,
+            &node_lost_runtime,
+            &env,
+            &backend,
+            &authority,
+            &svc,
+            None,
+        )
+        .await?;
+        ensure!(
+            outcome == crate::worker::lifecycle::direct::DirectRunningOutcome::Continue,
+            "direct warm-Pod node loss must transition to error and await recovery: {outcome:?}"
+        );
+        ensure!(row(pool).await?.0 == "error", "expected error state");
+        set_state(pool, "starting").await?;
+        svc.complete_start(ENVIRONMENT).await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(
+            restart(pool).await? == (true, Some("node_lost".into())),
+            "direct warm-Pod node loss recovery must record node_lost"
+        );
+
+        // Clear restart record before testing leased vs unleased rebind.
+        sqlx::query(
+            "UPDATE environments SET restarted_at = NULL, restart_cause = NULL, \
+             error_code = NULL, error_reason = NULL WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+
+        // 2. Active `environment_runtime_dispatch` lease (e.g. daemon repair) suppresses
+        // unplanned-restart recording on a rebound replacement Pod.
+        let lease_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO organization_mutation_leases \
+             (id, organization_id, mutation_class, deadline_at, environment_id) \
+             VALUES ($1, $2, 'environment_runtime_dispatch', NOW() + INTERVAL '5 minutes', $3)",
+        )
+        .bind(&lease_id)
+        .bind(ORGANIZATION)
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+        ensure!(
+            !svc.mark_restarted_if_unleased(ENVIRONMENT, RestartCause::RuntimeReplaced)
+                .await?,
+            "active runtime dispatch lease must suppress unplanned restart record"
+        );
+        ensure!(restart(pool).await? == (false, None));
+
+        // 3. Once the lease is released (e.g. broken SSH/terminal stream after Pod loss),
+        // rebinding the replacement Pod records `runtime_replaced` and enqueues a notice.
+        sqlx::query(
+            "UPDATE organization_mutation_leases SET state = 'released', released_at = NOW() WHERE id = $1",
+        )
+        .bind(&lease_id)
+        .execute(pool)
+        .await?;
+        ensure!(
+            svc.mark_restarted_if_unleased(ENVIRONMENT, RestartCause::RuntimeReplaced)
+                .await?,
+            "released runtime dispatch lease must allow recording runtime_replaced"
+        );
+        ensure!(
+            restart(pool).await? == (true, Some("runtime_replaced".into())),
+            "unleased rebind must record runtime_replaced"
+        );
+        let notices = queued_restart_notices(pool).await?;
+        let causes: Vec<&str> = notices.iter().map(|n| n.cause.as_str()).collect();
+        ensure!(causes == ["node_lost", "runtime_replaced"], "{notices:?}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

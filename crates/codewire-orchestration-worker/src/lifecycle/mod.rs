@@ -144,7 +144,18 @@ pub trait LifecycleStore {
         &self,
         env_id: &str,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn mark_running_failed(
+        &self,
+        env_id: &str,
+        reason: &str,
+        cause: RestartCause,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
     fn mark_restarted(
+        &self,
+        env_id: &str,
+        cause: RestartCause,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn mark_restarted_if_unleased(
         &self,
         env_id: &str,
         cause: RestartCause,
@@ -530,6 +541,21 @@ impl<S: LifecycleStore> Service<S> {
             .map_err(|e| anyhow::anyhow!("mark sandbox replacing: {e:#}"))
     }
 
+    /// A running Sandbox orchestration found failed: `error`, holding why it
+    /// restarts for its next run to record (#5997, #6104). `false` when it was
+    /// no longer running.
+    pub async fn mark_running_failed(
+        &self,
+        env_id: &str,
+        reason: &str,
+        cause: RestartCause,
+    ) -> anyhow::Result<bool> {
+        self.store
+            .mark_running_failed(env_id, reason, cause)
+            .await
+            .map_err(|e| anyhow::anyhow!("mark running failed: {e:#}"))
+    }
+
     /// A running Sandbox restarted without a member asking and stayed
     /// running: record when and why with its restart notice (#5997). `false`
     /// when it was no longer running.
@@ -538,6 +564,21 @@ impl<S: LifecycleStore> Service<S> {
             .mark_restarted(env_id, cause)
             .await
             .map_err(|e| anyhow::anyhow!("mark restarted: {e:#}"))
+    }
+
+    /// Records a restart of a running Sandbox that stayed `running` across an
+    /// external Pod replacement when no active `environment_runtime_dispatch`
+    /// lease (such as an in-progress daemon repair) owns the replacement
+    /// (#5997, #6104).
+    pub async fn mark_restarted_if_unleased(
+        &self,
+        env_id: &str,
+        cause: RestartCause,
+    ) -> anyhow::Result<bool> {
+        self.store
+            .mark_restarted_if_unleased(env_id, cause)
+            .await
+            .map_err(|e| anyhow::anyhow!("mark restarted if unleased: {e:#}"))
     }
 
     /// Ends a create or a start the cluster has no room for, with its code and
@@ -1339,8 +1380,25 @@ impl LifecycleStore for PgLifecycleStore {
         self.mark_sandbox_replacing_now(env_id).await
     }
 
+    async fn mark_running_failed(
+        &self,
+        env_id: &str,
+        reason: &str,
+        cause: RestartCause,
+    ) -> anyhow::Result<bool> {
+        self.mark_running_failed_now(env_id, reason, cause).await
+    }
+
     async fn mark_restarted(&self, env_id: &str, cause: RestartCause) -> anyhow::Result<bool> {
         self.mark_restarted_now(env_id, cause).await
+    }
+
+    async fn mark_restarted_if_unleased(
+        &self,
+        env_id: &str,
+        cause: RestartCause,
+    ) -> anyhow::Result<bool> {
+        self.mark_restarted_if_unleased_now(env_id, cause).await
     }
 
     async fn protect(&self, env_id: &str) -> anyhow::Result<bool> {
@@ -1635,7 +1693,22 @@ mod tests {
         async fn mark_sandbox_replacing(&self, _: &str) -> anyhow::Result<bool> {
             Ok(true)
         }
+        async fn mark_running_failed(
+            &self,
+            _: &str,
+            _: &str,
+            _: RestartCause,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn mark_restarted(&self, _: &str, _: RestartCause) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn mark_restarted_if_unleased(
+            &self,
+            _: &str,
+            _: RestartCause,
+        ) -> anyhow::Result<bool> {
             Ok(true)
         }
         async fn refuse_for_no_capacity(

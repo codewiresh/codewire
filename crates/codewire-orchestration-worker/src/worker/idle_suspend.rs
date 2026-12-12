@@ -19,7 +19,7 @@ use crate::daemon_rpc::{
     DaemonActivity, DaemonSuspend, environment_daemon_activity_for_worker,
     environment_daemon_suspend_for_worker,
 };
-use crate::lifecycle::{PgLifecycleStore, Service};
+use crate::lifecycle::{PgLifecycleStore, RestartCause, Service};
 use crate::pause_records::{self, Record, VmState};
 use crate::runtime::{Placement, RuntimeDriver};
 use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
@@ -356,7 +356,11 @@ async fn check_one_marked(
         },
         MarkCheck::WakeNotReported => {
             match svc
-                .mark_error_for_states(&sandbox.id, WAKE_NOT_REPORTED, &["running"])
+                .mark_running_failed(
+                    &sandbox.id,
+                    WAKE_NOT_REPORTED,
+                    RestartCause::RuntimeReplaced,
+                )
                 .await
             {
                 Ok(_) => tracing::warn!(

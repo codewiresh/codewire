@@ -409,3 +409,32 @@ fn valid_direct_warm_pod_for_env_accepts_confidential_direct_pods_and_rejects_am
         "env-1"
     ));
 }
+
+#[test]
+fn direct_warm_pod_ready_status_preserves_node_lost_and_evicted_over_containers_not_ready() {
+    use k8s_openapi::api::core::v1::{Pod, PodCondition, PodStatus};
+
+    use super::workspace_binding::direct_warm_pod_ready_status;
+
+    for status_reason in ["NodeLost", "NodeDeleted", "Evicted"] {
+        let pod = Pod {
+            status: Some(PodStatus {
+                phase: Some("Running".into()),
+                reason: Some(status_reason.into()),
+                conditions: Some(vec![PodCondition {
+                    type_: "Ready".into(),
+                    status: "False".into(),
+                    reason: Some("ContainersNotReady".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_warm_pod_ready_status(&pod),
+            (false, status_reason.to_owned()),
+            "Running direct warm-Pod with status.reason={status_reason} must not be masked by ContainersNotReady"
+        );
+    }
+}

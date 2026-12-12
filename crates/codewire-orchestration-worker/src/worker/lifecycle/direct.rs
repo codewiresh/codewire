@@ -44,7 +44,7 @@ use super::{
     await_reconcile_or_cancel, hibernate, is_lifecycle_control_loss, observe_resume_stage,
     record_environment_error, stage_meta, start_runtime_is_ready,
 };
-use crate::lifecycle::{PgLifecycleStore, Service};
+use crate::lifecycle::{PgLifecycleStore, RestartCause, Service};
 use crate::runtime::kubernetes::observation::member_facts;
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::{
@@ -263,11 +263,13 @@ pub(crate) enum DirectRunningProbeAction {
     Wait,
     /// Direct Pod entered terminal `Failed` phase on a live node (`pod_failed`).
     PodFailed,
-    /// Direct Pod is absent, terminating, or replaced by a different incarnation
-    /// (`runtime_replaced`).
+    /// Direct Pod is absent, terminating, evicted, or replaced by a different
+    /// incarnation (`runtime_replaced`).
     RuntimeReplaced,
+    /// Direct Pod's node was lost or deleted (`node_lost`).
+    NodeLost,
     /// Direct Pod exited unexpectedly without a recoverable node-local crash
-    /// (`Succeeded`, `NodeLost`, `NodeDeleted`, `Evicted`).
+    /// (`Succeeded`).
     UnexpectedExit,
 }
 
@@ -294,14 +296,11 @@ pub(crate) fn classify_direct_running_probe(
     {
         return DirectRunningProbeAction::Healthy;
     }
-    if !probe.pod_exists || probe.pod_deleting_at.is_some() {
+    if !probe.pod_exists || probe.pod_deleting_at.is_some() || probe.claim_reason == "Evicted" {
         return DirectRunningProbeAction::RuntimeReplaced;
     }
-    if matches!(
-        probe.claim_reason.as_str(),
-        "NodeLost" | "NodeDeleted" | "Evicted"
-    ) {
-        return DirectRunningProbeAction::UnexpectedExit;
+    if matches!(probe.claim_reason.as_str(), "NodeLost" | "NodeDeleted") {
+        return DirectRunningProbeAction::NodeLost;
     }
     if probe.pod_phase == "Failed" || probe.claim_reason == "PodFailed" {
         return DirectRunningProbeAction::PodFailed;
@@ -368,10 +367,10 @@ pub(super) async fn try_reconcile_direct_running(
     let runtime = match ctx.runtime.as_deref() {
         Some(runtime) => runtime,
         None => {
-            svc.mark_error_for_states(
+            svc.mark_running_failed(
                 &env.id,
                 "environment runtime reconciliation failed: environment runtime is unavailable",
-                RUNNING_MUTATION_STATES,
+                RestartCause::RuntimeReplaced,
             )
             .await?;
             return Ok(true);
@@ -411,10 +410,10 @@ pub(super) async fn try_reconcile_direct_running(
             if is_lifecycle_control_loss(&error) {
                 return Err(error);
             }
-            svc.mark_error_for_states(
+            svc.mark_running_failed(
                 &env.id,
                 &format!("environment runtime reconciliation failed: {error:#}"),
-                RUNNING_MUTATION_STATES,
+                RestartCause::RuntimeReplaced,
             )
             .await?;
             Ok(true)
@@ -533,6 +532,27 @@ pub(crate) async fn reconcile_direct_running_runtime(
                     "workspace runtime is being replaced",
                 ))
             }
+        }
+        DirectRunningProbeAction::NodeLost => {
+            if svc
+                .mark_running_failed(
+                    &env.id,
+                    &format!(
+                        "direct warm-Pod node lost (phase={}, reason={})",
+                        probe.pod_phase, probe.claim_reason
+                    ),
+                    RestartCause::NodeLost,
+                )
+                .await?
+            {
+                tracing::warn!(
+                    environment_id = env.id,
+                    pod_phase = probe.pod_phase,
+                    claim_reason = probe.claim_reason,
+                    "direct runtime reconcile: environment marked error after node loss"
+                );
+            }
+            Ok(DirectRunningOutcome::Continue)
         }
         DirectRunningProbeAction::UnexpectedExit => {
             anyhow::bail!(

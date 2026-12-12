@@ -605,7 +605,11 @@ detail; this section states the contract.
   with its cause once the Sandbox runs again, even when a member's start is
   what brings it back: the running programs were lost to the outage, not to
   the start. Until then its cause is held apart from the error the failed
-  attempts record; a stop clears it, since nothing ran again.
+  attempts record; a stop clears it, since nothing ran again. A running
+  Sandbox that orchestration itself finds failed and marks `error`, as when
+  its node is lost, its claim or Pod goes, or reconciling its running runtime
+  fails, is brought back on a new runtime and recorded the same way:
+  `node_lost` when its node was lost, `runtime_replaced` otherwise.
   `cw info`, `cw ls`, their JSON, the API and the SDKs carry both. When
   orchestration records an unplanned restart, it queues a `sandbox_restart_notices`
   outbox row (non-blocking: a failed enqueue never fails the lifecycle

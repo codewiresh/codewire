@@ -23,7 +23,7 @@ pub use leadership::LeaderPass;
 pub use leadership::Leadership;
 
 use super::WorkerContext;
-use crate::lifecycle::{PgLifecycleStore, Service, StopReason};
+use crate::lifecycle::{PgLifecycleStore, RestartCause, Service, StopReason};
 use crate::runtime::{Placement, RuntimeDriver, RuntimeProbe};
 use crate::worker::activity_authority::{ActivityAuthority, is_authority_lost};
 
@@ -1202,7 +1202,13 @@ pub(super) async fn observe_sandbox_liveness(
         if row.state != "running" && now - row.state_changed_at < grace {
             return None;
         }
-        mark_sandbox_env_error(pool, row, "sandbox backend namespace missing").await;
+        mark_sandbox_env_error(
+            pool,
+            row,
+            "sandbox backend namespace missing",
+            RestartCause::RuntimeReplaced,
+        )
+        .await;
         return None;
     }
 
@@ -1262,7 +1268,7 @@ pub(super) async fn observe_sandbox_liveness(
                 return Some("sandbox stopped unexpectedly");
             }
         } else {
-            mark_sandbox_env_error(pool, row, &reason).await;
+            mark_sandbox_env_error(pool, row, &reason, running_failure_cause(&probe)).await;
         }
         return None;
     }
@@ -1458,6 +1464,16 @@ fn sandbox_liveness_reason(
     }
 }
 
+/// Why a running sandbox that liveness marks `error` restarts once recovery
+/// brings it back on a new runtime (#5997, #6104).
+fn running_failure_cause(probe: &RuntimeProbe) -> RestartCause {
+    if matches!(probe.claim_reason.as_str(), "NodeLost" | "NodeDeleted") {
+        RestartCause::NodeLost
+    } else {
+        RestartCause::RuntimeReplaced
+    }
+}
+
 /// A running sandbox's Pod failed while its node stayed, which leaves its volume
 /// and its way back. Whatever killed it isn't known here (#3772).
 fn sandbox_pod_failed_on_its_node(row: &LivenessRow, probe: &RuntimeProbe) -> bool {
@@ -1587,7 +1603,12 @@ async fn mark_sandbox_replacing(pool: &PgPool, row: &LivenessRow, reason: &str) 
     }
 }
 
-async fn mark_sandbox_env_error(pool: &PgPool, row: &LivenessRow, reason: &str) {
+async fn mark_sandbox_env_error(
+    pool: &PgPool,
+    row: &LivenessRow,
+    reason: &str,
+    running_cause: RestartCause,
+) {
     let authority = match ActivityAuthority::capture_required(
         pool,
         &row.id,
@@ -1604,10 +1625,14 @@ async fn mark_sandbox_env_error(pool: &PgPool, row: &LivenessRow, reason: &str) 
         }
     };
     let svc = Service::<PgLifecycleStore>::for_activity(pool.clone(), authority);
-    match svc
-        .mark_error_for_states(&row.id, reason, &[row.state.as_str()])
-        .await
-    {
+    let marked = if row.state == "running" {
+        svc.mark_running_failed(&row.id, reason, running_cause)
+            .await
+    } else {
+        svc.mark_error_for_states(&row.id, reason, &[row.state.as_str()])
+            .await
+    };
+    match marked {
         Err(e) => {
             tracing::error!(environment_id = row.id, state = row.state, error = %e, "sandbox liveness: mark error failed");
         }
@@ -2035,6 +2060,24 @@ mod tests {
             sandbox_liveness_reason(now, &direct_starting, &deleted),
             Some("sandbox pod missing during starting".into())
         );
+    }
+
+    #[test]
+    fn running_failure_cause_distinguishes_node_lost_from_runtime_replaced() {
+        for reason in ["NodeLost", "NodeDeleted"] {
+            assert_eq!(
+                running_failure_cause(&probe(true, false, reason, true, "Running", "")),
+                RestartCause::NodeLost,
+                "reason={reason}"
+            );
+        }
+        for reason in ["", "SandboxDeleted", "SandboxExpired", "Evicted", "Failed"] {
+            assert_eq!(
+                running_failure_cause(&probe(true, false, reason, false, "", "")),
+                RestartCause::RuntimeReplaced,
+                "reason={reason}"
+            );
+        }
     }
 
     #[test]

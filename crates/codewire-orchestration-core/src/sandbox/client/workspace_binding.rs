@@ -1267,7 +1267,7 @@ pub(super) fn workspace_pvc_identity(
     })
 }
 
-fn direct_warm_pod_ready_status(pod: &Pod) -> (bool, String) {
+pub(super) fn direct_warm_pod_ready_status(pod: &Pod) -> (bool, String) {
     if crate::sandbox::direct_pool::attest::pod_is_ready(pod) {
         return (true, String::new());
     }
@@ -1285,6 +1285,15 @@ fn direct_warm_pod_ready_status(pod: &Pod) -> (bool, String) {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Pod{phase}"));
         return (false, reason);
+    }
+    // Node-lifecycle and kubelet eviction set `status.reason` (`NodeLost`,
+    // `NodeDeleted`, `Evicted`) even while `phase` stays `Running` and the
+    // `Ready` condition still says `ContainersNotReady` (#5997, #6104).
+    if let Some(reason) = status
+        .and_then(|s| s.reason.as_deref())
+        .filter(|r| matches!(*r, "NodeLost" | "NodeDeleted" | "Evicted"))
+    {
+        return (false, reason.to_owned());
     }
     let condition_reason = status
         .and_then(|s| s.conditions.as_deref())

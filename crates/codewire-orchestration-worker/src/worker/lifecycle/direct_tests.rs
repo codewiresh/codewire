@@ -99,14 +99,25 @@ fn classify_direct_running_probe_distinguishes_healthy_wait_failed_replaced_and_
         DirectRunningProbeAction::UnexpectedExit
     );
 
-    for reason in ["NodeLost", "NodeDeleted", "Evicted"] {
+    // Evicted -> RuntimeReplaced so direct warm-Pod eviction recovers onto a new Pod
+    // and records `runtime_replaced` (#5997, #6104).
+    let mut evicted = healthy.clone();
+    evicted.claim_ready = false;
+    evicted.claim_reason = "Evicted".into();
+    evicted.pod_phase = "Failed".into();
+    assert_eq!(
+        classify_direct_running_probe(&backend, &evicted),
+        DirectRunningProbeAction::RuntimeReplaced
+    );
+
+    for reason in ["NodeLost", "NodeDeleted"] {
         let mut node_gone = healthy.clone();
         node_gone.claim_ready = false;
         node_gone.claim_reason = reason.into();
-        node_gone.pod_phase = "Failed".into();
+        node_gone.pod_phase = "Running".into();
         assert_eq!(
             classify_direct_running_probe(&backend, &node_gone),
-            DirectRunningProbeAction::UnexpectedExit,
+            DirectRunningProbeAction::NodeLost,
             "reason={reason}"
         );
     }

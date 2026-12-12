@@ -174,6 +174,10 @@ async fn reconcile_running_runtime_identity(
             }
         })
         .await?;
+    let pod_replaced = backend
+        .pod_uid
+        .as_deref()
+        .is_some_and(|bound| !bound.is_empty() && bound != probe.pod_uid);
     let restarted = reconcile_or_refresh_runtime_identity(
         ctx,
         environment,
@@ -198,6 +202,16 @@ async fn reconcile_running_runtime_identity(
         Service::for_activity(ctx.pool.clone(), authority.clone())
             .mark_restarted(&environment.id, RestartCause::ConfigurationChanged)
             .await?;
+    } else if pod_replaced
+        && Service::for_activity(ctx.pool.clone(), authority.clone())
+            .mark_restarted_if_unleased(&environment.id, RestartCause::RuntimeReplaced)
+            .await?
+    {
+        tracing::warn!(
+            environment_id = environment.id,
+            reason = "workspace Pod was replaced",
+            "sandbox liveness: running sandbox's runtime is being replaced"
+        );
     }
     Ok(())
 }
@@ -1642,10 +1656,12 @@ async fn reconcile_in_desired_state(
         if is_lifecycle_control_loss(&error) {
             return Err(error);
         }
-        svc.mark_error_for_states(
+        // Recovery brings it back on a new runtime, so running programs are
+        // lost: a restart nobody asked for (#5997, #6104).
+        svc.mark_running_failed(
             &env.id,
             &format!("environment runtime reconciliation failed: {error:#}"),
-            RUNNING_MUTATION_STATES,
+            RestartCause::RuntimeReplaced,
         )
         .await?;
     }

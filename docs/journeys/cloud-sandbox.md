@@ -34,7 +34,7 @@ Updated 2026-12-08.
 | `sandbox-list-ttl-and-last-event` | cw-web | not yet observed | not yet observed |
 | `sandbox-row-menu` | cw-web | partly observed 2026-11-24 (open, held, dialog items and Escape at 1440, on every delivery) | not yet observed |
 | `sandbox-setup-retry` | cw-hosted-runtime | observed 2026-11-23 (the dashboard on every delivery; the CLI on 2026-11-21, all but the 2-minute note) | not yet observed |
-| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`) and 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275): R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement recovers without recording restart cause, confirming #6104/#5384), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, R9 GitHub disconnect (#6093), and inbox rendering not yet walked | not yet observed |
+| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`) and 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275): R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement; restart-cause recording added under #5997/#6104, pending post-delivery re-walk), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, R9 GitHub disconnect continuity (observed in `credentials.md` under #6093/#6865), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, and inbox rendering not yet walked | not yet observed |
 | `sandbox-attach-repaint` | cw-direct-udp | partly observed 2026-11-18 (#5120) | not yet observed |
 | `sandbox-cp-upload` | cw-workspace-mount | observed 2026-11-14 (#4460) | not yet observed |
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
@@ -1439,9 +1439,12 @@ never saw (#5950). Builds on #3772's restart notice
       `podUid` (`0901af53-7337-49f7-9643-f30c48735c83`) and
       `environment_operation_generation = 1` across `promote-dev` `#102653`
       rolling `codewire-orchestration` from `c45393c1f1` to `77066b9dfb`.
-    - **Not yet observed:** `node_lost` (`#6104`), `configuration_changed`, R9
-      (disconnecting creator's GitHub connection, `#6093`), and inbox rendering
-      of delivered restart emails; Production not yet observed.
+    - **Not yet observed:** `node_lost` and R4/R16 running-reconcile
+      `runtime_replaced` live after `#6104` delivery, `configuration_changed`,
+      and inbox rendering of delivered restart emails (R9 disconnecting the
+      creator's GitHub connection is observed in
+      [credentials.md](credentials.md) under `#6093` / `#6865`); Production not
+      yet observed.
   - Dev, 2026-12-07, partly observed (`#7275`, `#5997`): Dev ran exact source
     `51eab92721e87349c5209d530c64fb829729cc5c` (carrying `#7280` `10e6795478`,
     deployed by `codewire/deploy` `4dabb4fc`, services digest

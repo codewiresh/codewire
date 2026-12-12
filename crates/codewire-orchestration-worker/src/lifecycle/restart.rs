@@ -292,24 +292,54 @@ impl PgLifecycleStore {
         env_id: &str,
         cause: RestartCause,
     ) -> anyhow::Result<bool> {
+        self.mark_restarted_where(env_id, cause, false).await
+    }
+
+    pub(super) async fn mark_restarted_if_unleased_now(
+        &self,
+        env_id: &str,
+        cause: RestartCause,
+    ) -> anyhow::Result<bool> {
+        self.mark_restarted_where(env_id, cause, true).await
+    }
+
+    async fn mark_restarted_where(
+        &self,
+        env_id: &str,
+        cause: RestartCause,
+        require_unleased: bool,
+    ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         if let Some(authority) = &self.authority {
             authority.lock_transaction(&mut tx).await?;
         }
-        let restarted: Option<RestartedRow> = sqlx::query_as(
+        let sql = if require_unleased {
+            "UPDATE environments SET error_code = $2,
+               error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                 || ' UTC after ' || $3 || '. Running processes were lost.',
+               restarted_at = NOW(), restart_cause = $4
+              WHERE id = $1 AND state = 'running' AND desired_state = 'started'
+                AND NOT EXISTS (
+                    SELECT 1 FROM organization_mutation_leases l
+                     WHERE l.environment_id = $1
+                       AND l.mutation_class = 'environment_runtime_dispatch'
+                       AND l.state = 'active')
+          RETURNING org_id, restarted_at"
+        } else {
             "UPDATE environments SET error_code = $2,
                error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
                  || ' UTC after ' || $3 || '. Running processes were lost.',
                restarted_at = NOW(), restart_cause = $4
               WHERE id = $1 AND state = 'running'
-          RETURNING org_id, restarted_at",
-        )
-        .bind(env_id)
-        .bind(SANDBOX_RESTARTED_ERROR_CODE)
-        .bind(cause.after())
-        .bind(cause.as_str())
-        .fetch_optional(&mut *tx)
-        .await?;
+          RETURNING org_id, restarted_at"
+        };
+        let restarted: Option<RestartedRow> = sqlx::query_as(sql)
+            .bind(env_id)
+            .bind(SANDBOX_RESTARTED_ERROR_CODE)
+            .bind(cause.after())
+            .bind(cause.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
 
         let Some(restarted) = restarted else {
             tx.commit().await?;
@@ -341,5 +371,46 @@ impl PgLifecycleStore {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Marks a running Sandbox that orchestration found failed `error`, as
+    /// `mark_error_for_states` does, and holds why it restarts for its next
+    /// run to record (#5997, #6104): a lost node, or a generic failure that
+    /// recovery and a new runtime bring back. Only while it is meant to run; a
+    /// stop a member asked for is no restart. `false` when it was no longer
+    /// running.
+    pub(super) async fn mark_running_failed_now(
+        &self,
+        env_id: &str,
+        reason: &str,
+        cause: RestartCause,
+    ) -> anyhow::Result<bool> {
+        let rows = self
+            .exec_logged(
+                env_id,
+                sqlx::query(
+                    "UPDATE environments SET state = 'error', error_reason = $2, error_code = NULL,
+                       state_changed_at = NOW(),
+                       restart_pending_cause = CASE WHEN type = 'sandbox' AND desired_state = 'started'
+                         THEN COALESCE(restart_pending_cause, $3) ELSE restart_pending_cause END
+                      WHERE id = $1 AND state = 'running'",
+                )
+                .bind(env_id)
+                .bind(reason)
+                .bind(cause.as_str()),
+                LogEntry {
+                    phase: "lifecycle_error",
+                    status: "failed",
+                    message: reason.to_string(),
+                    metadata: serde_json::json!({
+                        "kind": "error",
+                        "reason": reason,
+                        "from": ["running"],
+                        "restart_cause": cause.as_str(),
+                    }),
+                },
+            )
+            .await?;
+        Ok(rows > 0)
     }
 }
