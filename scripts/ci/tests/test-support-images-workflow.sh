@@ -590,6 +590,44 @@ grep -Fq "workspace_mirrored: \${{ steps.mirror.outcome == 'success' }}" <<<"$pu
   fail 'support publisher does not expose the public mirror outcome'
 grep -Fq '        id: mirror' <<<"$publish_job" || fail 'the GHCR mirror step has no outcome id'
 
+# publish_alias_violation JOB prints the first broken aliased-pair reuse rule
+# in publish-support-images (#6405), if any.
+# shellcheck disable=SC2016
+publish_alias_violation() {
+  local job="$1" pair_line base_line workspace_line
+  grep -Fq '          fetch-depth: 0' <<<"$job" ||
+    { echo 'publish-support-images lacks full Git history for verify-support-alias.py'; return; }
+  grep -Fqx '      provenance_revision: ${{ steps.pair.outputs.provenance_revision }}' <<<"$job" ||
+    { echo 'publish-support-images does not expose the proved provenance_revision'; return; }
+  if ! grep -Fqx '        id: pair' <<<"$job" ||
+      ! grep -Fqx '        run: scripts/ci/images/release-support-pair-state.sh --if-published "$CODEWIRE_SOURCE_SHA"' <<<"$job"; then
+    echo 'publish-support-images does not prove any existing Harbor support pair before joining'
+    return
+  fi
+  pair_line="$(grep -n -m1 '^        id: pair$' <<<"$job" | cut -d: -f1)"
+  base_line="$(grep -n -m1 '^        id: base$' <<<"$job" | cut -d: -f1)"
+  workspace_line="$(grep -n -m1 '^        id: workspace$' <<<"$job" | cut -d: -f1)"
+  [[ -n "$pair_line" && -n "$base_line" && -n "$workspace_line" && "$pair_line" -lt "$base_line" && "$base_line" -lt "$workspace_line" ]] ||
+    { echo 'publish-support-images does not prove the Harbor pair before both joins'; return; }
+  [[ "$(grep -Fxc '          CODEWIRE_PROVENANCE_REVISION: ${{ steps.pair.outputs.provenance_revision }}' <<<"$job")" -eq 2 ]] ||
+    { echo 'publish-support-images does not pass the proved provenance_revision to both joins'; return; }
+}
+violation="$(publish_alias_violation "$publish_job")"
+[[ -z "$violation" ]] || fail "$violation"
+# shellcheck disable=SC2016
+publish_alias_mutations=(
+  'shallow checkout::/          fetch-depth: 0/d'
+  'missing pair output::/      provenance_revision:/d'
+  'missing pair proof::/        run: scripts\/ci\/images\/release-support-pair-state.sh/d'
+  'unproved join provenance::0,/CODEWIRE_PROVENANCE_REVISION:/{/CODEWIRE_PROVENANCE_REVISION:/d}'
+)
+for mutation in "${publish_alias_mutations[@]}"; do
+  label="${mutation%%::*}"
+  mutated="$(sed -e "${mutation#*::}" <<<"$publish_job")"
+  [[ "$mutated" != "$publish_job" ]] || fail "publish alias mutation did not apply: $label"
+  [[ -n "$(publish_alias_violation "$mutated")" ]] || fail "publish alias mutation was accepted: $label"
+done
+
 # Support images are signed in a dedicated job with the separate Option B
 # support signing key and OIDC role (#5425). Publishers never sign; Harbor
 # signing is required and GHCR mirror signing is best effort.
@@ -624,6 +662,10 @@ sign_job_violation() {
     { echo 'sign-support-images does not declare the dedicated Option B support-signer role and audience'; return; }
   grep -Fqx '      CODEWIRE_SOURCE_SHA: ${{ needs.support-selection.outputs.source_sha }}' <<<"$job" ||
     { echo 'sign-support-images does not sign the selected source commit'; return; }
+  grep -Fqx '      CODEWIRE_PROVENANCE_REVISION: ${{ needs.publish-support-images.outputs.provenance_revision }}' <<<"$job" ||
+    { echo 'sign-support-images does not receive the proved provenance_revision'; return; }
+  grep -Fq '          fetch-depth: 0' <<<"$job" ||
+    { echo 'sign-support-images lacks full Git history to verify an aliased pair independently'; return; }
   grep -Fq '          persist-credentials: false' <<<"$job" ||
     { echo 'sign-support-images checkout keeps the job token'; return; }
   if grep -Eq 'codewire-runtime|codewire-source-dev-publisher|codewire-source-support-publisher|secrets\.|github\.token' <<<"$job"; then
@@ -659,6 +701,8 @@ sign_mutations=(
   'ghcr gates delivery::/        continue-on-error: true/d'
   'ghcr without mirror check::/workspace_mirrored == .true./d'
   'keeps checkout credentials::/persist-credentials: false/d'
+  'drops full history::/fetch-depth: 0/d'
+  'drops provenance revision::/CODEWIRE_PROVENANCE_REVISION:/d'
   'drops published ref guard::/base_harbor_ref !=/d'
 )
 for mutation in "${sign_mutations[@]}"; do

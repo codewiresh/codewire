@@ -11,10 +11,16 @@
 # pair for it. When main aliased the pair from an earlier commit with the same
 # base and workspace inputs (#3504), the indexes keep that commit's
 # provenance, and verify-support-alias.py must derive the same alias from Git
-# before the release accepts it; finish-prod-release.sh then verifies the
-# indexes against that commit.
+# before a release or support-images join accepts it; finish-prod-release.sh
+# and publish-support-images then verify the indexes against that commit.
 #
-# Usage: release-support-pair-state.sh SOURCE_SHA
+# With --if-published (support-images.yaml publish-support-images, #6405), an
+# unpublished pair (or a single published half built for SOURCE_SHA itself)
+# reports provenance_revision=SOURCE_SHA so the join can assemble the missing
+# index(es), while an existing aliased pair is proved from Git and a split or
+# half-aliased pair fails closed.
+#
+# Usage: release-support-pair-state.sh [--if-published] SOURCE_SHA
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -27,8 +33,15 @@ fail() {
   exit 1
 }
 
+if_published=false
+if [[ "${1:-}" == --if-published ]]; then
+  if_published=true
+  shift
+fi
+readonly if_published
+
 [[ $# -eq 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || {
-  echo 'usage: release-support-pair-state.sh SOURCE_SHA (40 lowercase hex)' >&2
+  echo 'usage: release-support-pair-state.sh [--if-published] SOURCE_SHA (40 lowercase hex)' >&2
   exit 2
 }
 readonly source_sha="$1"
@@ -97,6 +110,23 @@ index_digest() {
 
 base="$(state base)"
 workspace="$(state workspace)"
+if [[ "$if_published" == true && "$base:$workspace" == missing:missing ]]; then
+  printf 'No support pair is published in Harbor yet for %s; joining the built platforms\n' "$source_sha"
+  printf 'provenance_revision=%s\n' "$source_sha" >>"$output"
+  exit 0
+fi
+if [[ "$if_published" == true && "$base:$workspace" != published:published ]]; then
+  published_image=base
+  missing_image=workspace
+  [[ "$base" == published ]] || { published_image=workspace; missing_image=base; }
+  published_revision="$(provenance_revision "$published_image")"
+  [[ "$published_revision" == "$source_sha" ]] ||
+    fail "Harbor holds $published_image:$source_sha built for $published_revision while $missing_image:$source_sha is missing; refusing to join a split-provenance pair"
+  printf 'Reusing the published %s for %s and joining the remaining %s\n' \
+    "$published_image" "$source_sha" "$missing_image"
+  printf 'provenance_revision=%s\n' "$source_sha" >>"$output"
+  exit 0
+fi
 [[ "$base:$workspace" == published:published ]] ||
   fail "main published no support pair for $source_sha (base $base, workspace $workspace), and a release builds nothing; dispatch support-images.yaml on main with source_sha=$source_sha, then rerun this release"
 base_revision="$(provenance_revision base)"

@@ -398,6 +398,42 @@ for published in '' base workspace; do
   fi
 done
 [[ "$(state_case 'error')" == failed ]] || fail "an unreadable registry was taken as an unpublished pair"
+# support-images.yaml's join uses --if-published (#6405): an unpublished pair
+# (or a single half built for the source itself) reports the source commit so
+# the join can assemble what is missing, an existing aliased pair is proved
+# from Git, and a half-aliased pair fails closed rather than splitting provenance.
+if_published_case() {
+  local published="$1"
+  shift
+  : >"$stub_tree/output"
+  : >"$stub_tree/alias-calls"
+  if env PATH="$stub_tree/bin:$PATH" STUB_PUBLISHED="$published" OPENBAO_HARBOR_CREDENTIAL_FETCHER="$stub_tree/fetcher" \
+      CODEWIRE_IMAGE_REGISTRY=registry.example.invalid STUB_SOURCE="$release_source" \
+      RELEASE_SUPPORT_ALIAS_VERIFIER="$stub_tree/alias-verifier" STUB_ALIAS_CALLS="$stub_tree/alias-calls" \
+      GITHUB_OUTPUT="$stub_tree/output" RUNNER_TEMP="$stub_tree" "$@" \
+      "$ROOT/scripts/ci/images/release-support-pair-state.sh" --if-published "$release_source" >"$stub_tree/out" 2>&1; then
+    cat "$stub_tree/output"
+  else
+    echo failed
+  fi
+}
+for published in '' base workspace 'base workspace'; do
+  [[ "$(if_published_case "$published")" == "provenance_revision=$release_source" && ! -s "$stub_tree/alias-calls" ]] ||
+    fail "--if-published did not report own-commit provenance for '${published:-nothing}': $(cat "$stub_tree/out")"
+done
+[[ "$(if_published_case 'base workspace' STUB_REVISION_base="$alias_origin" STUB_REVISION_workspace="$alias_origin")" == "provenance_revision=$alias_origin" ]] ||
+  fail "--if-published did not prove and report an existing aliased pair: $(cat "$stub_tree/out")"
+if [[ "$(if_published_case 'base workspace' STUB_REVISION_base="$alias_origin" STUB_REVISION_workspace="$alias_origin" STUB_ALIAS_REFUSES=1)" != failed ]] ||
+    ! grep -qF "was built for $alias_origin, and is not its alias" "$stub_tree/out"; then
+  fail "--if-published accepted an unverified alias"
+fi
+for partial in base workspace; do
+  rev_var="STUB_REVISION_${partial}"
+  if [[ "$(if_published_case "$partial" "$rev_var=$alias_origin")" != failed ]] ||
+      ! grep -qF 'refusing to join a split-provenance pair' "$stub_tree/out" || [[ -s "$stub_tree/output" ]]; then
+    fail "--if-published allowed a half-aliased pair ($partial): $(cat "$stub_tree/out")"
+  fi
+done
 [[ -z "$(find "$stub_tree" -maxdepth 1 -name 'codewire-release-support-pair.*' -print -quit)" ]] ||
   fail "the selection left its pull credential behind"
 

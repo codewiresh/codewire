@@ -79,6 +79,18 @@ readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
   echo 'Support signing requires an exact Git object ID' >&2
   exit 1
 }
+PROVENANCE_REVISION="${CODEWIRE_PROVENANCE_REVISION:-$SOURCE_SHA}"
+if [[ "$PROVENANCE_REVISION" != "$SOURCE_SHA" ]]; then
+  [[ "$os_scan_mode" == false ]] || {
+    echo 'OS-package scan signing does not accept CODEWIRE_PROVENANCE_REVISION' >&2
+    exit 1
+  }
+  [[ "$PROVENANCE_REVISION" =~ ^[0-9a-f]{40}$ && "$PROVENANCE_REVISION" != 0000000000000000000000000000000000000000 ]] || {
+    echo 'CODEWIRE_PROVENANCE_REVISION must be a full lowercase commit ID' >&2
+    exit 1
+  }
+fi
+readonly PROVENANCE_REVISION
 signing_inputs=("$PUBLIC_KEY_INPUT" "$SIGNING_CONFIG_SOURCE")
 if [[ "$os_scan_mode" == true ]]; then
   [[ "$os_scan_family" =~ ^(base|workspace|confidential-probe)$ ]] || {
@@ -99,6 +111,19 @@ else
     echo 'The workspace image to sign must be a codewire/workspace digest reference in Harbor' >&2
     exit 1
   }
+  if [[ "$PROVENANCE_REVISION" != "$SOURCE_SHA" ]]; then
+    alias_verifier="${SUPPORT_SIGNING_ALIAS_VERIFIER:-$ROOT/scripts/ci/plan/verify-support-alias.py}"
+    alias_repository="${SUPPORT_SIGNING_REPOSITORY:-$ROOT}"
+    "$alias_verifier" \
+      --repository "$alias_repository" \
+      --source "$SOURCE_SHA" \
+      --origin "$PROVENANCE_REVISION" \
+      --base-digest "${BASE_HARBOR_REF##*@}" \
+      --workspace-digest "${WORKSPACE_HARBOR_REF##*@}" || {
+      echo "Refusing to sign $SOURCE_SHA with $PROVENANCE_REVISION provenance: support alias proof failed" >&2
+      exit 1
+    }
+  fi
 fi
 for input in "${signing_inputs[@]}"; do
   [[ -f "$input" && -r "$input" && ! -L "$input" ]] || {
@@ -263,7 +288,7 @@ verify_native_attestations() {
     --format '{{json .Provenance}}' "$reference" >"$provenance_output"
   jq -e \
     --arg builder "$PROVENANCE_BUILDER_ID" \
-    --arg revision "$SOURCE_SHA" \
+    --arg revision "$PROVENANCE_REVISION" \
     --arg source "$PROVENANCE_SOURCE_URL" \
     --argjson platforms "$EXPECTED_PLATFORMS" '
       def valid_slsa:

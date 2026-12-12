@@ -226,10 +226,11 @@ fi
 # own source. A main commit whose base and workspace inputs did not change gets
 # its support pair as an alias of the pair built for an earlier commit
 # (alias-support-pair.sh, #3504), and the aliased indexes keep that commit's
-# provenance. A release that reuses such a pair names the building commit here,
-# after release-support-pair-state.sh proved the alias from Git
-# (verify-support-alias.py). Only an existing support index may name another
-# commit: anything this script builds or joins names its own source.
+# provenance. A release or support-images join (#6405) that reuses such a pair
+# names the building commit here, after release-support-pair-state.sh proved
+# the alias from Git (verify-support-alias.py). Only an existing support index
+# may name another commit: anything this script builds or joins names its own
+# source.
 provenance_revision="${CODEWIRE_PROVENANCE_REVISION:-$source_sha}"
 if [ "$provenance_revision" != "$source_sha" ]; then
   [[ "$provenance_revision" =~ ^[0-9a-f]{40}$ ]] || {
@@ -243,7 +244,7 @@ if [ "$provenance_revision" != "$source_sha" ]; then
       exit 2
       ;;
   esac
-  [ "$require_existing_source_image" = 1 ] || {
+  [ "$require_existing_source_image" = 1 ] || [ -n "$image_join" ] || {
     echo 'Only an existing support image, never a build, may carry the provenance of another commit' >&2
     exit 2
   }
@@ -971,6 +972,10 @@ else
   fi
   if [ "$require_existing_source_image" = 1 ]; then
     echo "Required immutable source image is missing: $source_tag" >&2
+    exit 1
+  fi
+  if [ "$provenance_revision" != "$source_sha" ]; then
+    echo "Only an existing support image, never a join, may carry the provenance of another commit: $source_tag is missing" >&2
     exit 1
   fi
   [ -n "$image_join" ] || create_buildx_builder

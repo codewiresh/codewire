@@ -2320,6 +2320,60 @@ for join_case in missing-arm64 invalid-arm64-sbom; do
   fi
   grep -qF "$expected" "$work/join-$join_case.out" || fail "support join $join_case rejection was not attributable"
 done
+# When support-images.yaml rebuilds for a commit that already has an aliased
+# support pair in Harbor (#6405), the join reuses the existing immutable
+# source-SHA index only when CODEWIRE_PROVENANCE_REVISION names its Git-proved
+# building commit, and refuses to join a missing tag under another commit's
+# provenance.
+remove_source_manifest "$base_source_tag"
+(
+  cd "$source_fixture"
+  env CODEWIRE_IMAGE_JOIN="$(platform_digest_for base linux/amd64) $(platform_digest_for base linux/arm64)" \
+    FAKE_JOIN_DIGEST="$join_digest" GITHUB_OUTPUT="$work/join-output" "$BUILDER" base images/base/Dockerfile images/base
+) >"$work/join-alias-seed.out" 2>&1 || fail 'support join seed index did not publish'
+if (
+  cd "$source_fixture"
+  env FAKE_SOURCE_SHA="$alias_origin_sha" \
+    CODEWIRE_IMAGE_JOIN="$(platform_digest_for base linux/amd64) $(platform_digest_for base linux/arm64)" \
+    GITHUB_OUTPUT="$work/join-output" "$BUILDER" base images/base/Dockerfile images/base
+) >"$work/join-alias-unnamed.out" 2>&1; then
+  fail 'support join accepted an aliased index without CODEWIRE_PROVENANCE_REVISION'
+fi
+grep -qF 'Protected image provenance is invalid' "$work/join-alias-unnamed.out" ||
+  fail "unnamed aliased join provenance refusal was not attributable: $(cat "$work/join-alias-unnamed.out")"
+: >"$FAKE_DOCKER_CALLS"
+: >"$work/join-output"
+(
+  cd "$source_fixture"
+  env FAKE_SOURCE_SHA="$alias_origin_sha" CODEWIRE_PROVENANCE_REVISION="$alias_origin_sha" \
+    CODEWIRE_IMAGE_JOIN="$(platform_digest_for base linux/amd64) $(platform_digest_for base linux/arm64)" \
+    GITHUB_OUTPUT="$work/join-output" "$BUILDER" base images/base/Dockerfile images/base
+) >"$work/join-alias-reused.out" 2>&1 ||
+  fail "support join refused a proved aliased index: $(cat "$work/join-alias-reused.out")"
+grep -qF "Reusing immutable source image $base_source_tag@$join_digest" "$work/join-alias-reused.out" ||
+  fail 'support join did not reuse the existing aliased index'
+if grep -qF 'buildx imagetools create' "$FAKE_DOCKER_CALLS"; then
+  fail 'reusing an aliased index in join mode recreated a tag or index'
+fi
+if ! grep -qxF "source_sha=$source_sha" "$work/join-output" ||
+    ! grep -qxF "candidate_ref=registry.example.invalid/codewire/base@$join_digest" "$work/join-output"; then
+  fail "reused aliased join output was wrong: $(cat "$work/join-output")"
+fi
+remove_source_manifest "$base_source_tag"
+: >"$FAKE_DOCKER_CALLS"
+if (
+  cd "$source_fixture"
+  env FAKE_SOURCE_SHA="$alias_origin_sha" CODEWIRE_PROVENANCE_REVISION="$alias_origin_sha" \
+    CODEWIRE_IMAGE_JOIN="$(platform_digest_for base linux/amd64) $(platform_digest_for base linux/arm64)" \
+    FAKE_JOIN_DIGEST="$join_digest" GITHUB_OUTPUT="$work/join-output" "$BUILDER" base images/base/Dockerfile images/base
+) >"$work/join-alias-missing.out" 2>&1; then
+  fail 'support join created a new index claiming another commit'"'"'s provenance'
+fi
+grep -qF 'never a join' "$work/join-alias-missing.out" ||
+  fail "missing aliased join refusal was not attributable: $(cat "$work/join-alias-missing.out")"
+if grep -qF 'buildx imagetools create' "$FAKE_DOCKER_CALLS"; then
+  fail 'refused missing aliased join called buildx imagetools create'
+fi
 # refuse MESSAGE ENV... -- ARGS...: the helper refuses before any credential read.
 refuse() {
   local message="$1" fetches_before
@@ -2343,6 +2397,8 @@ refuse 'two distinct exact platform digests' "CODEWIRE_IMAGE_JOIN=$amd64_base $a
   base images/base/Dockerfile images/base
 refuse 'either built for one platform or joined' CODEWIRE_IMAGE_PLATFORM=linux/amd64 \
   "CODEWIRE_IMAGE_JOIN=$amd64_base $join_digest" -- base images/base/Dockerfile images/base
+refuse 'never a build' CODEWIRE_IMAGE_PLATFORM=linux/amd64 \
+  "CODEWIRE_PROVENANCE_REVISION=$alias_origin_sha" -- base images/base/Dockerfile images/base
 
 assert_cw_contexts_for_part support 4 3 1
 fi

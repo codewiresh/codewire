@@ -32,7 +32,7 @@ case "$1" in
     ref="${*: -1}"
     tag="${ref##*:}"
     revision="$SOURCE_SHA"
-    [[ "$tag" == latest ]] || revision="$tag"
+    [[ "$tag" == latest ]] || revision="${MOCK_REVISION_OVERRIDE:-$tag}"
     case "$ref" in
       *'/base:'*) image=base; digest="sha256:$(printf '1%.0s' {1..64})" ;;
       *'/workspace:'*) image=workspace; digest="sha256:$(printf '2%.0s' {1..64})" ;;
@@ -147,6 +147,25 @@ ancestor_case() {
   fail 'a dispatch did not read its newest published ancestor, or read a descendant'
 [[ "$(ancestor_case own "$older $source" "$older $source")" == "$source" ]] ||
   fail 'a dispatch for a commit with its own pair did not read that pair'
+# An aliased commit's tags carry the building ancestor's revision label (#3504,
+# #6405); the resolver must keep both the commit tag and that revision intact.
+aliased_candidate="$work/aliased.json"
+(cd "$history" && env \
+  SKOPEO_RUNNER="$work/bin/skopeo" \
+  MOCK_CAPTURE_DIR="$work/capture" \
+  SOURCE_SHA="$SOURCE_SHA" \
+  BASE_TAGS="$oldest $source" \
+  WORKSPACE_TAGS="$oldest $source" \
+  MOCK_REVISION_OVERRIDE="$oldest" \
+  "$RESOLVER" "$aliased_candidate" "$source" 2>/dev/null)
+jq -e --arg tag "$source" --arg rev "$oldest" '
+  .retrieval == {valid: true, reasons: []}
+  and .images.base.tag == $tag
+  and .images.workspace.tag == $tag
+  and .images.base.revision == $rev
+  and .images.workspace.revision == $rev
+' "$aliased_candidate" >/dev/null ||
+  fail "aliased commit candidate did not preserve tag and building revision: $(cat "$aliased_candidate")"
 [[ "$(ancestor_case pair-only "$oldest $older" "$oldest")" == "$oldest" ]] ||
   fail 'a dispatch read an ancestor with only half a pair'
 [[ "$(ancestor_case first-parent "$oldest $side" "$oldest $side")" == "$oldest" ]] ||

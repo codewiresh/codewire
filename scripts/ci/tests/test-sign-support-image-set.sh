@@ -431,4 +431,65 @@ IMAGE_SCAN_NOW='2026-12-20T12:00:00Z' refuse os-scan-stale-db 'pass receipt fail
   run_signer --os-scan-pass workspace "$ws_ref" \
   "$work/ws-pass-ghcr.json" "$source_sha" "$public_key"
 
+# 6. Aliased support-pair signing (#6405): verifies the Git alias proof and
+#    native provenance against CODEWIRE_PROVENANCE_REVISION while signing the
+#    selected SOURCE_SHA annotation.
+: >"$signature_state"
+: >"$signature_annotations"
+: >"$cosign_log"
+alias_origin_sha='3333333333333333333333333333333333333333'
+alias_calls="$work/alias-verifier.log"
+: >"$alias_calls"
+cat >"$work/alias-verifier" <<'VERIFIER'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${ALIAS_VERIFIER_LOG:?}"
+[[ "${FAKE_ALIAS_REFUSE:-0}" == 0 ]] || {
+  echo 'support alias: the support inputs differ' >&2
+  exit 1
+}
+VERIFIER
+chmod 0755 "$work/alias-verifier"
+
+ALIAS_VERIFIER_LOG="$alias_calls" \
+  SUPPORT_SIGNING_ALIAS_VERIFIER="$work/alias-verifier" \
+  SUPPORT_SIGNING_REPOSITORY="$work" \
+  CODEWIRE_PROVENANCE_REVISION="$alias_origin_sha" \
+  FAKE_PROV_REVISION="$alias_origin_sha" \
+  run_signer "$base_ref" "$ws_ref" "$source_sha" "$public_key" \
+  >"$work/alias-sign.out" 2>"$work/alias-sign.err" ||
+  fail "aliased Harbor support signing failed: $(cat "$work/alias-sign.err")"
+grep -Fxq -- "--repository $work --source $source_sha --origin $alias_origin_sha --base-digest $base_digest --workspace-digest $ws_digest" "$alias_calls" ||
+  fail "aliased signing did not verify exact alias inputs: $(cat "$alias_calls")"
+if ! grep -Fxq "$base_ref dev.codewire.source-sha=$source_sha" "$signature_annotations" ||
+    ! grep -Fxq "$ws_ref dev.codewire.source-sha=$source_sha" "$signature_annotations"; then
+  fail "aliased signing did not sign under SOURCE_SHA: $(cat "$signature_annotations")"
+fi
+
+: >"$cosign_log"
+ALIAS_VERIFIER_LOG="$alias_calls" \
+  SUPPORT_SIGNING_ALIAS_VERIFIER="$work/alias-verifier" \
+  SUPPORT_SIGNING_REPOSITORY="$work" \
+  CODEWIRE_PROVENANCE_REVISION="$alias_origin_sha" \
+  FAKE_PROV_REVISION="$alias_origin_sha" \
+  FAKE_ALIAS_REFUSE=1 \
+  refuse alias-refused 'support alias proof failed' \
+  run_signer "$base_ref" "$ws_ref" "$source_sha" "$public_key"
+! grep -Fq 'sign ' "$cosign_log" || fail 'refused alias still invoked cosign sign'
+
+ALIAS_VERIFIER_LOG="$alias_calls" \
+  SUPPORT_SIGNING_ALIAS_VERIFIER="$work/alias-verifier" \
+  SUPPORT_SIGNING_REPOSITORY="$work" \
+  CODEWIRE_PROVENANCE_REVISION="$alias_origin_sha" \
+  FAKE_PROV_REVISION='4444444444444444444444444444444444444444' \
+  refuse alias-prov-mismatch 'provenance is invalid' \
+  run_signer "$base_ref" "$ws_ref" "$source_sha" "$public_key"
+
+CODEWIRE_PROVENANCE_REVISION='short' refuse alias-bad-rev 'must be a full lowercase commit ID' \
+  run_signer "$base_ref" "$ws_ref" "$source_sha" "$public_key"
+
+IMAGE_SCAN_NOW="$os_scan_now" CODEWIRE_PROVENANCE_REVISION="$alias_origin_sha" \
+  refuse alias-os-scan 'does not accept CODEWIRE_PROVENANCE_REVISION' \
+  run_signer --os-scan-pass workspace "$ws_ref" "$work/ws-pass-ghcr.json" "$source_sha" "$public_key"
+
 printf '[test-sign-support-image-set] Support image signing contract passed\n'
