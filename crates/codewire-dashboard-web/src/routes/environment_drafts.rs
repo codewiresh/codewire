@@ -313,6 +313,27 @@ mod tests {
                 .hydrate(&mut form)
                 .is_ok()
         );
+
+        let mut gvisor_form =
+            super::super::environments::default_create_form("current-csrf".into(), true);
+        value["selections"]["isolation_tier"] = serde_json::json!("gvisor");
+        assert!(
+            SelectionDraft::parse(value.to_string().as_bytes(), NOW)
+                .ok()
+                .unwrap()
+                .hydrate(&mut gvisor_form)
+                .is_err()
+        );
+        gvisor_form.gvisor_available = true;
+        assert!(
+            SelectionDraft::parse(value.to_string().as_bytes(), NOW)
+                .ok()
+                .unwrap()
+                .hydrate(&mut gvisor_form)
+                .is_ok()
+        );
+        assert_eq!(gvisor_form.isolation_tier, "gvisor");
+        assert_eq!(gvisor_form.isolation_summary(), "gVisor (50% off compute)");
     }
 
     fn authority() -> (HeaderMap, String) {

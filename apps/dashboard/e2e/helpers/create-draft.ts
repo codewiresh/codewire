@@ -19,6 +19,7 @@ export async function expectCreateDraftSaved(page: Page): Promise<void> {
       draft.authored?.image !== field("image") && "image",
       draft.authored?.install_command !== field("install_command") && "install command",
       draft.selections?.cpu !== field("cpu").trim() && "cpu",
+      draft.selections?.isolation_tier !== field("isolation_tier").trim() && "isolation tier",
       draft.authored?.repositories?.length !== form.querySelectorAll("[data-repository-row]").length && "repositories",
       draft.authored?.port_rows?.length !== form.querySelectorAll("[data-app-port-row]").length && "ports",
     ].filter(Boolean);

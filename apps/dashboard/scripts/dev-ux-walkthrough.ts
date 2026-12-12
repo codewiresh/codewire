@@ -573,14 +573,22 @@ const SANDBOX_SECTIONS = [
   "Workspace image",
   "Runtime commands",
 ] as const;
-type SandboxSection = (typeof SANDBOX_SECTIONS)[number] | "Tailscale" | "Isolation";
+type SandboxSection =
+  | (typeof SANDBOX_SECTIONS)[number]
+  | "Mesh Network"
+  | "Tailscale"
+  | "Inbound channels"
+  | "Isolation";
 const sandboxSection = (page: Page, name: string) =>
   page.locator("#environment-create-card").getByRole("button", { name: new RegExp(`^${name}`) });
 const sandboxBack = (page: Page) => button(page.locator("#environment-create-card"), "Back to Sandbox settings");
 async function createSectionsInOrder(page: Page): Promise<SandboxSection[]> {
-  const sections: SandboxSection[] = ["Resources", "Credentials & secrets", "Privacy", "Network policy", "Ports"];
+  const sections: SandboxSection[] = ["Resources", "Credentials & secrets", "Privacy", "Network policy"];
+  if (await sandboxSection(page, "Mesh Network").count()) sections.push("Mesh Network");
+  sections.push("Ports");
   if (await sandboxSection(page, "Tailscale").count()) sections.push("Tailscale");
   sections.push("Workspace image", "Runtime commands");
+  if (await sandboxSection(page, "Inbound channels").count()) sections.push("Inbound channels");
   if (await sandboxSection(page, "Isolation").count()) sections.push("Isolation");
   return sections;
 }
@@ -696,6 +704,10 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
         await expect(card.getByRole("heading", { name: "Application secrets", exact: true })).toBeVisible();
       } else {
         await expect(card.getByRole("heading", { name: "Credentials", exact: true })).toBeHidden();
+      }
+      if (name === "Isolation") {
+        await expect(card.locator('[data-sandbox-detail="isolation"] [data-sandbox-detail-heading]')).toBeHidden();
+        await expect(card.getByLabel("Isolation tier", { exact: true })).toBeVisible();
       }
       await fits(page, card);
       await returnToSandboxOverview(page, name);

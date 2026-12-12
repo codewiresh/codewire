@@ -52,7 +52,32 @@ Back shows the row reading "1 preview port". Edit a field and check that no
 that the draft still comes back. The text in CPU, Memory, Disk and Delete after
 sits in the vertical centre of each control.
 
-**Observed** · not yet observed.
+**Observed** · Dev 2026-12-12 (`https://codewire-dev.sh`, Dev source
+`93b4719b26` carrying `#7554` `61a345a721`, `codewire/deploy` `a4896abe`,
+dashboard `sha256:a42b36ad09a8`, `#7550`): observed on
+`/codewire-dev-personal-walk/new/` in headless Chromium at `1440×900` (`540 px`
+modal width) and `390×844` (`374 px` modal width) with zero horizontal
+overflow. With `gvisor_environments_enabled = false`, `[data-create-isolation]`
+stayed hidden; with `gvisor_environments_enabled = true` (restored to `false`
+on exit), the overview ordered `Name`, `Preset`, `Repositories`, then
+`Resources` (`2 vCPU · 8 GiB · 120 GiB`), `Credentials & secrets`, `Privacy`
+(`Private · Only you`), `Network policy` (`Hosted default`), `Mesh Network`
+(`None`), `Ports` (`No preview ports`), `Workspace image` (`Codewire
+workspace`), `Runtime commands` (`Not set`), and `Isolation` (`Standard`) at
+the bottom (`73.125 px` row cadence). Opening `Ports` showed fixed header title
+`Ports` with Back and Close, and adding a port updated the summary to `1
+preview port` on Back. Opening `Isolation` showed fixed header title
+`Isolation` with Back and Close; selecting `gVisor (50% off compute)` and
+clicking Back updated the summary to `gVisor (50% off compute)`. `Name`
+carried `autocomplete="off"`, `data-1p-ignore`, `data-lpignore="true"`,
+`data-bwignore`, and `data-form-type="other"`; editing `Name` emitted no `"Draft
+saved"` text and restored automatically after a `/settings/` detour. On base
+commit `93b4719b26`, selecting `gvisor` set `[data-create-draft-status]` to
+`"This draft could not be saved. Check the form fields and keep this tab open."`
+(`role="alert"`) because `environments.js` omitted `"gvisor"` from
+`validDraft`; absence of that error on Dev after the `environments.js` fix and
+live password-manager extension check not yet observed. Production: not yet
+observed.
 
 ## `sandbox-settings-edit`
 

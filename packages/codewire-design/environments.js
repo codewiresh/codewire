@@ -54,7 +54,7 @@
     if (!(hasAuthored || exactKeys(draft, ["version", "actor", "organization", "draft", "saved_at", "selections"])) || draft.version !== 1 || !actorId(draft.actor) || !organizationId(draft.organization) || !canonicalId(draft.draft) || !Number.isSafeInteger(draft.saved_at) || draft.saved_at < 0 || draft.saved_at > Date.now()) return false;
     const value = draft.selections;
     if (!exactKeys(value, ["preset_id", "cpu", "memory", "disk", "ttl", "isolation_tier", "ports", "secret_project", "credential_profile", "include_org_secrets", "include_user_secrets"])) return false;
-    if (!(value.preset_id === "" || canonicalId(value.preset_id)) || !draftNumber(value.cpu, 100, 128000) || !draftNumber(value.memory, 128, 1048576) || !draftNumber(value.disk, 1, 16384) || !draftTtl(value.ttl) || !["standard", "confidential"].includes(value.isolation_tier)) return false;
+    if (!(value.preset_id === "" || canonicalId(value.preset_id)) || !draftNumber(value.cpu, 100, 128000) || !draftNumber(value.memory, 128, 1048576) || !draftNumber(value.disk, 1, 16384) || !draftTtl(value.ttl) || !["standard", "gvisor", "confidential"].includes(value.isolation_tier)) return false;
     if (!Array.isArray(value.ports) || value.ports.length > 16 || value.ports.some((port) => !exactKeys(port, ["port", "access"]) || !draftNumber(port.port, 1, 65535) || !["creator", "org_members", "public"].includes(port.access))) return false;
     if (!(value.secret_project === "" || canonicalId(value.secret_project)) || typeof value.credential_profile !== "string" || typeof value.include_org_secrets !== "boolean" || typeof value.include_user_secrets !== "boolean") return false;
     if (value.credential_profile !== "") {

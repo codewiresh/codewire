@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { expectCreateDraftSaved } from "./helpers/create-draft";
 import { artifactScreenshot, expect, pauseClock, test, type Page } from "./helpers/fixture-test";
 
 // The Sandbox rail is rendered in the desktop sidebar and again in the mobile
@@ -1242,6 +1243,8 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await expect(isolationBtn).toBeVisible();
   await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("Standard");
   await expect(page.locator('[data-sandbox-detail="isolation"]')).toBeHidden();
+  await page.locator("#environment-name").fill("amber-cedar-gvisor");
+  await expectCreateDraftSaved(page);
   await isolationBtn.click();
   await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Isolation");
   await expect(page.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
@@ -1251,6 +1254,9 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
   await expect(isolationBtn).toBeFocused();
   await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor (50% off compute)");
+  await expect(page.locator("[data-create-draft-status]")).toHaveText("");
+  await expect(page.locator("[data-create-draft-status]")).not.toHaveAttribute("role", "alert");
+  await expectCreateDraftSaved(page);
   const submittedIsolation = await page.locator("[data-environment-form]").evaluate(
     (form: HTMLFormElement) => new FormData(form).get("isolation_tier"),
   );
