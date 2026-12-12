@@ -489,6 +489,7 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
             notion: String::new(),
             ssh: String::new(),
             registries: Vec::new(),
+            bound_tokens: Vec::new(),
         }],
         choices: CredentialChoicesView::default(),
     };
@@ -502,6 +503,7 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
         antigravity: None,
         ssh: String::new(),
         registries: None,
+        bound_tokens: None,
         environments,
     };
     let confirmation = |html: &str| {
@@ -621,4 +623,99 @@ fn confirmation_ids_and_saved_edit_reach_messages_are_validated() {
     ] {
         assert_eq!(message(code), "", "{code}");
     }
+}
+
+#[tokio::test]
+async fn bound_token_checkboxes_coexist_with_registries_and_detach_cleanly() {
+    const REG_ID: &str = "55555555-5555-4555-8555-555555555555";
+    const BOUND_ONE: &str = "77777777-7777-4777-8777-777777777777";
+    const BOUND_TWO: &str = "88888888-8888-4888-8888-888888888888";
+    let slot_reg = format!("bound/{REG_ID}");
+    let slot_one = format!("bound/{BOUND_ONE}");
+    let slot_two = format!("bound/{BOUND_TWO}");
+    let (api, calls) = upstream(vec![
+        entry("codex", CODEX_ID),
+        entry(&slot_reg, REG_ID),
+        entry(&slot_one, BOUND_ONE),
+    ])
+    .await;
+    let dashboard = serve(crate::app(config(&api.origin))).await;
+
+    // 1. Submitting both registry and bound_token checkboxes attaches all three.
+    let (status, location) = post_update(
+        &dashboard,
+        &[
+            ("codex", CODEX_ID),
+            ("gemini", ""),
+            ("antigravity", ""),
+            ("gmail", ""),
+            ("slack", ""),
+            ("notion", ""),
+            ("messaging", ""),
+            ("registries_present", "1"),
+            ("registry", REG_ID),
+            ("bound_tokens_present", "1"),
+            ("bound_token", BOUND_ONE),
+            ("bound_token", BOUND_TWO),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(location.contains("message=profile-updated"), "{location}");
+
+    // 2. Unchecking bound tokens while keeping the registry detaches only bound tokens.
+    let (status, _) = post_update(
+        &dashboard,
+        &[
+            ("codex", CODEX_ID),
+            ("gemini", ""),
+            ("antigravity", ""),
+            ("gmail", ""),
+            ("slack", ""),
+            ("notion", ""),
+            ("messaging", ""),
+            ("registries_present", "1"),
+            ("registry", REG_ID),
+            ("bound_tokens_present", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // 3. Duplicate ID submitted across both registry and bound_token is refused.
+    let (status, location) = post_update(
+        &dashboard,
+        &[
+            ("codex", CODEX_ID),
+            ("gemini", ""),
+            ("antigravity", ""),
+            ("gmail", ""),
+            ("slack", ""),
+            ("notion", ""),
+            ("messaging", ""),
+            ("registries_present", "1"),
+            ("registry", BOUND_ONE),
+            ("bound_tokens_present", "1"),
+            ("bound_token", BOUND_ONE),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(location.contains("error=profile-invalid"), "{location}");
+
+    let updates = update_requests(&calls);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(
+        updates[0].entries,
+        vec![
+            entry("codex", CODEX_ID),
+            entry(&slot_reg, REG_ID),
+            entry(&slot_one, BOUND_ONE),
+            entry(&slot_two, BOUND_TWO),
+        ]
+    );
+    assert_eq!(
+        updates[1].entries,
+        vec![entry("codex", CODEX_ID), entry(&slot_reg, REG_ID)]
+    );
 }

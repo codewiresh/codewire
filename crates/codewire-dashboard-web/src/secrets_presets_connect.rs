@@ -242,6 +242,26 @@ pub(crate) fn valid_user_secret_cursor(cursor: &str) -> bool {
 /// Keep its empty server token, bounded Connect response read, and metadata-only
 /// semantics. Page the sorted names in the BFF so 101 keys still remain usable
 /// without pretending the backend implements pagination.
+pub(crate) async fn user_secret_inventory(
+    state: &AppState,
+    cookie: HeaderValue,
+) -> Result<Vec<SecretRow>, ConnectError> {
+    let response = secret_client(state, cookie)
+        .list_user_secrets(ListUserSecretsRequest::default())
+        .await?
+        .into_owned();
+    let mut keys = std::collections::HashSet::new();
+    if !response.next_page_token.is_empty()
+        || response.secrets.iter().any(|secret| {
+            codewire_workload_secrets::validate_workload_secret_key(&secret.key).is_err()
+                || !keys.insert(&secret.key)
+        })
+    {
+        return Err(ConnectError::unavailable("Secret metadata is unavailable"));
+    }
+    Ok(response.secrets.into_iter().map(secret_row).collect())
+}
+
 pub(crate) async fn user_secret_page(
     state: &AppState,
     cookie: HeaderValue,

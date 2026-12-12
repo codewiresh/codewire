@@ -96,7 +96,7 @@ test("Add secret keeps drafts only in the active DOM and never submits on dismis
   expect(posts).toBe(0);
 });
 
-test("replacement and rename footers target only the original key and preserve page context", { tag: "@mobile" }, async ({ page }) => {
+test("edit footer handles value update and rename for the original key and preserves page context", { tag: "@mobile" }, async ({ page }) => {
   const posts: { path: string; cursor: string | null; fields: Record<string, string> }[] = [];
   await page.route("**/settings/secrets/_actions/**", async (route) => {
     const request = route.request();
@@ -105,34 +105,37 @@ test("replacement and rename footers target only the original key and preserve p
     await route.fulfill({ status: 204 });
   });
   const row = page.locator(".cw-personal-secret-row").filter({ has: page.getByRole("heading", { name: "DATABASE_URL", exact: true }) });
-  const replace = action(row, "Replace value");
-  await replace.click();
-  const owner = dialog(page, "Replace DATABASE_URL");
-  await footer(owner, "Save value");
-  await expect(owner.getByLabel("Replacement value", { exact: true })).toBeFocused();
+  await expect(action(row, "Replace value")).toHaveCount(0);
+  await expect(action(row, "Rename")).toHaveCount(0);
+  const edit = action(row, "Edit");
+  await edit.click();
+  const owner = dialog(page, "Edit DATABASE_URL");
+  await footer(owner, "Save changes");
+  await expect(owner.getByLabel("Key", { exact: true })).toBeFocused();
+  await expect(owner.getByLabel("Key", { exact: true })).toHaveValue("DATABASE_URL");
   await expect(owner.locator('[name="key"]')).toHaveAttribute("type", "hidden");
   await expect(owner.locator('[name="key"]')).toHaveValue("DATABASE_URL");
-  await owner.getByLabel("Replacement value", { exact: true }).fill("synthetic-replacement");
-  await action(owner, "Save value").click();
+  await expect(owner.getByLabel("Value", { exact: true })).toHaveAttribute("required", "");
+  await owner.getByLabel("Value", { exact: true }).fill("synthetic-replacement");
+  await action(owner, "Save changes").click();
   await expect.poll(() => posts.length).toBe(1);
   expect(posts[0]).toEqual({ path: "/settings/secrets/_actions/set", cursor: "AAA_PREVIOUS", fields: {
-    _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", mode: "replace", value: "synthetic-replacement",
+    _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", new_key: "DATABASE_URL", mode: "edit", delivery: "plain", value: "synthetic-replacement",
   } });
   // The intercepted 204 is not a product success acknowledgement.
   await action(owner, "Close").click();
   await discard(page);
-  await expect(replace).toBeFocused();
-  await action(row, "Rename").click();
-  const rename = dialog(page, "Rename DATABASE_URL");
-  await footer(rename, "Save name");
-  await expect(rename.getByLabel("New key", { exact: true })).toHaveValue("DATABASE_URL");
-  await rename.getByLabel("New key", { exact: true }).fill("RENAMED_DATABASE_URL");
-  await action(rename, "Save name").click();
+  await expect(edit).toBeFocused();
+  // Renaming a plain secret via Edit makes Value optional and targets only the original key.
+  await edit.click();
+  await owner.getByLabel("Key", { exact: true }).fill("RENAMED_DATABASE_URL");
+  await expect(owner.getByLabel("Value", { exact: true })).not.toHaveAttribute("required", "");
+  await action(owner, "Save changes").click();
   await expect.poll(() => posts.length).toBe(2);
-  expect(posts[1]).toEqual({ path: "/settings/secrets/_actions/rename", cursor: "AAA_PREVIOUS", fields: {
-    _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", new_key: "RENAMED_DATABASE_URL",
+  expect(posts[1]).toEqual({ path: "/settings/secrets/_actions/set", cursor: "AAA_PREVIOUS", fields: {
+    _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", new_key: "RENAMED_DATABASE_URL", mode: "edit", delivery: "plain", value: "",
   } });
-  await fits(page, rename);
+  await fits(page, owner);
 });
 
 test("Delete requires its own confirmation, Cancel is default and no value is sent", { tag: "@mobile" }, async ({ page }) => {
@@ -218,27 +221,29 @@ test.describe("Personal Secrets without JavaScript", () => {
     } });
 
     await page.goto(fixture());
-    const replaceDetails = page.locator("#fallback-secret-1-value");
-    await replaceDetails.locator("summary").click();
-    const replace = page.getByRole("form", { name: "Replace DATABASE_URL", exact: true });
-    await expect(replace.getByLabel("Replacement value", { exact: true })).toHaveValue("");
-    await replace.getByLabel("Replacement value", { exact: true }).fill("synthetic-no-js-replacement");
-    await action(replace, "Save value").click();
+    await expect(page.locator("#fallback-secret-1-value")).toHaveCount(0);
+    await expect(page.locator("#fallback-secret-1-rename")).toHaveCount(0);
+    const editDetails = page.locator("#fallback-secret-1-edit");
+    await editDetails.locator("summary").click();
+    const editForm = page.getByRole("form", { name: "Edit DATABASE_URL", exact: true });
+    await expect(editForm.getByLabel("Key", { exact: true })).toHaveValue("DATABASE_URL");
+    await expect(editForm.getByLabel("Value", { exact: true })).toHaveValue("");
+    await editForm.getByLabel("Value", { exact: true }).fill("synthetic-no-js-replacement");
+    await action(editForm, "Save changes").click();
     await expect.poll(() => posts.length).toBe(2);
     expect(posts[1]).toEqual({ path: "/settings/secrets/_actions/set", cursor: "AAA_PREVIOUS", fields: {
-      _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", mode: "replace", value: "synthetic-no-js-replacement",
+      _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", new_key: "DATABASE_URL", mode: "edit", delivery: "plain", hosts: "", value: "synthetic-no-js-replacement",
     } });
 
     await page.goto(fixture());
-    const renameDetails = page.locator("#fallback-secret-1-rename");
-    await renameDetails.locator("summary").click();
-    const rename = page.getByRole("form", { name: "Rename DATABASE_URL", exact: true });
-    await expect(rename.getByLabel("New key", { exact: true })).toHaveValue("DATABASE_URL");
-    await rename.getByLabel("New key", { exact: true }).fill("RENAMED_DATABASE_URL");
-    await action(rename, "Save name").click();
+    const renameEditDetails = page.locator("#fallback-secret-1-edit");
+    await renameEditDetails.locator("summary").click();
+    const renameEditForm = page.getByRole("form", { name: "Edit DATABASE_URL", exact: true });
+    await renameEditForm.getByLabel("Key", { exact: true }).fill("RENAMED_DATABASE_URL");
+    await action(renameEditForm, "Save changes").click();
     await expect.poll(() => posts.length).toBe(3);
-    expect(posts[2]).toEqual({ path: "/settings/secrets/_actions/rename", cursor: "AAA_PREVIOUS", fields: {
-      _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", new_key: "RENAMED_DATABASE_URL",
+    expect(posts[2]).toEqual({ path: "/settings/secrets/_actions/set", cursor: "AAA_PREVIOUS", fields: {
+      _csrf: "design-fixture-only", account_id: "fixture-personal-account", key: "DATABASE_URL", new_key: "RENAMED_DATABASE_URL", mode: "edit", delivery: "plain", hosts: "", value: "",
     } });
 
     await page.goto(fixture());

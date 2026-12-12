@@ -76,9 +76,15 @@ pub(super) struct SetForm {
     pub(super) account_id: String,
     pub(super) key: String,
     #[serde(default)]
+    pub(super) new_key: Option<String>,
+    #[serde(default)]
     pub(super) value: String,
     #[serde(default)]
     pub(super) mode: String,
+    #[serde(default)]
+    pub(super) delivery: String,
+    #[serde(default)]
+    pub(super) presentation: String,
     #[serde(default)]
     pub(super) preset: String,
     #[serde(default)]
@@ -87,6 +93,8 @@ pub(super) struct SetForm {
     pub(super) header: String,
     #[serde(default)]
     pub(super) scheme: String,
+    #[serde(default)]
+    pub(super) username: String,
     #[serde(default)]
     pub(super) prefix: String,
     #[serde(default)]
@@ -213,49 +221,80 @@ pub(super) async fn set_action(
             Err(response) => return response,
         };
     let active_dialog = match form.mode.as_str() {
-        "replace" => "value",
-        "protect" => "protect",
-        "hosts" | "remove_host" | "plain" => "hosts",
+        "edit" | "protect" | "hosts" | "remove_host" | "plain" => "edit",
         _ => "add-secret",
     };
+    let key = form.key.trim().to_owned();
+    let target_key = if form.mode == "edit" {
+        form.new_key
+            .as_deref()
+            .map(|raw| raw.trim().to_owned())
+            .unwrap_or_else(|| key.clone())
+    } else {
+        key.clone()
+    };
+    let renaming = form.mode == "edit" && target_key != key;
+    let delivery = form.delivery.trim().to_ascii_lowercase();
     let mut page = PersonalSecretsPageView {
         form: SecretFormView {
-            key: form.key.trim().to_owned(),
+            key: key.clone(),
+            delivery: delivery.clone(),
+            presentation: form.presentation.trim().to_ascii_lowercase(),
             preset: form.preset.trim().to_owned(),
             hosts: form.hosts.clone(),
             header: form.header.trim().to_owned(),
             scheme: form.scheme.trim().to_owned(),
+            username: form.username.trim().to_owned(),
             prefix: form.prefix.trim().to_owned(),
+            action_key: key.clone(),
+            action_mode: form.mode.trim().to_owned(),
             ..Default::default()
+        },
+        new_key: if form.mode == "edit" {
+            target_key.clone()
+        } else {
+            String::new()
         },
         active_dialog: active_dialog.into(),
         ..Default::default()
     };
     validate_key(&mut page.form);
+    if page.form.key_error.is_empty()
+        && form.mode == "edit"
+        && validate_workload_secret_key(&target_key).is_err()
+    {
+        page.form.key_error = format!(
+            "Use 1–{MAX_WORKLOAD_SECRET_KEY_BYTES} ASCII letters, numbers or underscores; start with a letter or underscore."
+        );
+    }
     if !matches!(
         form.mode.as_str(),
-        "add" | "replace" | "protect" | "hosts" | "remove_host" | "plain"
+        "add" | "edit" | "protect" | "hosts" | "remove_host" | "plain"
     ) {
         page.form.form_error = "Reload Secrets before trying again.".into();
     }
     let existing = if page.form.key_error.is_empty()
         && page.form.form_error.is_empty()
-        && (matches!(
+        && matches!(
             form.mode.as_str(),
-            "protect" | "hosts" | "remove_host" | "plain"
-        ) || (form.mode == "replace" && !form.value.is_empty()))
-    {
-        let cursor = if secrets_presets_connect::valid_user_secret_cursor(&query.cursor) {
-            query.cursor.as_str()
-        } else {
-            ""
-        };
-        match secrets_presets_connect::user_secret_page(&state, cookie.clone(), cursor).await {
-            Ok(inventory) => inventory
-                .secrets
-                .into_iter()
-                .find(|row| row.key == page.form.key)
-                .and_then(|row| row.binding),
+            "edit" | "protect" | "hosts" | "remove_host" | "plain"
+        ) {
+        match secrets_presets_connect::user_secret_inventory(&state, cookie.clone()).await {
+            Ok(inventory) => {
+                if renaming && inventory.iter().any(|row| row.key == target_key) {
+                    page.form.key_error = "That key already exists. Choose another name.".into();
+                    None
+                } else {
+                    match inventory.into_iter().find(|row| row.key == page.form.key) {
+                        Some(row) => row.binding,
+                        None if form.mode == "edit" => {
+                            page.form.form_error = approved_error("no-longer-available").into();
+                            None
+                        }
+                        None => None,
+                    }
+                }
+            }
             Err(error) if error.code == ErrorCode::Unauthenticated => {
                 return private(login_redirect(PATH, &headers));
             }
@@ -268,20 +307,71 @@ pub(super) async fn set_action(
         None
     };
 
-    let resolved = if page.form.key_error.is_empty() && page.form.form_error.is_empty() {
-        let binding_mode = if form.mode == "replace" {
-            "value"
-        } else {
-            form.mode.as_str()
-        };
+    // Plain rename-only via Edit: no new value required.
+    if page.form.key_error.is_empty()
+        && page.form.form_error.is_empty()
+        && renaming
+        && existing.is_none()
+        && (delivery.is_empty() || delivery == "plain")
+        && form.value.is_empty()
+    {
+        match secrets_presets_connect::rename_secret(
+            &state,
+            cookie.clone(),
+            String::new(),
+            SecretBucket::User,
+            key.clone(),
+            target_key.clone(),
+        )
+        .await
+        {
+            Ok(()) => return feedback(&headers, &query, "message", "secret-renamed"),
+            Err(error) if error.code == ErrorCode::Unauthenticated => {
+                return private(login_redirect(PATH, &headers));
+            }
+            Err(error) if error.code == ErrorCode::AlreadyExists => {
+                page.form.key_error = "That key already exists. Choose another name.".into();
+            }
+            Err(error) => page.form.form_error = mutation_error(error.code).into(),
+        }
+        return render(
+            &state,
+            &headers,
+            &identity,
+            cookie,
+            &query,
+            page,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+
+    // Renaming a proxy-injected secret changes its proxy slot and requires re-entering the value.
+    if page.form.key_error.is_empty()
+        && page.form.form_error.is_empty()
+        && renaming
+        && existing.is_some()
+        && form.value.is_empty()
+    {
+        page.form.value_error =
+            "Enter the secret value again to rename a proxy-injected secret.".into();
+    }
+
+    let resolved = if page.form.key_error.is_empty()
+        && page.form.form_error.is_empty()
+        && page.form.value_error.is_empty()
+    {
         let resolved = crate::secret_binding::resolve_secret_write(
             &mut page.form,
             crate::secret_binding::BindingSubmission {
-                mode: binding_mode,
+                mode: form.mode.as_str(),
+                delivery: &form.delivery,
+                presentation: &form.presentation,
                 preset: &form.preset,
                 hosts: &form.hosts,
                 header: &form.header,
                 scheme: &form.scheme,
+                username: &form.username,
                 prefix: &form.prefix,
                 remove_host: &form.remove_host,
             },
@@ -304,6 +394,138 @@ pub(super) async fn set_action(
     };
 
     if let Some(resolved) = resolved {
+        if renaming && existing.is_none() {
+            // Plain secret rename + value/delivery update: rename atomically first so
+            // collisions fail before writing, then set the updated value/binding.
+            match secrets_presets_connect::rename_secret(
+                &state,
+                cookie.clone(),
+                String::new(),
+                SecretBucket::User,
+                key.clone(),
+                target_key.clone(),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(error) if error.code == ErrorCode::Unauthenticated => {
+                    return private(login_redirect(PATH, &headers));
+                }
+                Err(error) if error.code == ErrorCode::AlreadyExists => {
+                    page.form.key_error = "That key already exists. Choose another name.".into();
+                    return render(
+                        &state,
+                        &headers,
+                        &identity,
+                        cookie,
+                        &query,
+                        page,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    page.form.form_error = mutation_error(error.code).into();
+                    return render(
+                        &state,
+                        &headers,
+                        &identity,
+                        cookie,
+                        &query,
+                        page,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    )
+                    .await;
+                }
+            }
+            let result = secrets_presets_connect::set_secret(
+                &state,
+                cookie.clone(),
+                String::new(),
+                SecretBucket::User,
+                secrets_presets_connect::SecretWrite {
+                    key: target_key,
+                    value: form.value,
+                    binding: resolved.binding,
+                    plain: resolved.plain,
+                },
+            )
+            .await;
+            return match result {
+                Ok(()) => feedback(&headers, &query, "message", resolved.success_message),
+                Err(error) if error.code == ErrorCode::Unauthenticated => {
+                    private(login_redirect(PATH, &headers))
+                }
+                Err(_) => feedback(&headers, &query, "error", "rename-value-failed"),
+            };
+        }
+
+        if renaming && existing.is_some() {
+            // Proxy-injected secret rename: write the new key with the re-entered value
+            // and binding (or plain), then delete the old key.
+            let write_result = secrets_presets_connect::set_secret(
+                &state,
+                cookie.clone(),
+                String::new(),
+                SecretBucket::User,
+                secrets_presets_connect::SecretWrite {
+                    key: target_key,
+                    value: form.value,
+                    binding: resolved.binding,
+                    plain: false,
+                },
+            )
+            .await;
+            match write_result {
+                Ok(()) => {}
+                Err(error) if error.code == ErrorCode::Unauthenticated => {
+                    return private(login_redirect(PATH, &headers));
+                }
+                Err(error) => {
+                    crate::secret_binding::apply_connect_secret_error(&mut page.form, &error);
+                    if page.form.form_error
+                        == "Codewire couldn't save the secret. Nothing changed; try again."
+                    {
+                        page.form.form_error = mutation_error(error.code).into();
+                    }
+                    return render(
+                        &state,
+                        &headers,
+                        &identity,
+                        cookie,
+                        &query,
+                        page,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    )
+                    .await;
+                }
+            }
+            let delete_result = secrets_presets_connect::delete_secret(
+                &state,
+                cookie.clone(),
+                String::new(),
+                SecretBucket::User,
+                key,
+            )
+            .await;
+            return match delete_result {
+                Ok(()) => feedback(
+                    &headers,
+                    &query,
+                    "message",
+                    if resolved.plain {
+                        "secret-plain"
+                    } else {
+                        "secret-renamed"
+                    },
+                ),
+                Err(error) if error.code == ErrorCode::Unauthenticated => {
+                    private(login_redirect(PATH, &headers))
+                }
+                Err(_) => feedback(&headers, &query, "error", "rename-cleanup-failed"),
+            };
+        }
+
         let result = secrets_presets_connect::set_secret(
             &state,
             cookie.clone(),
@@ -367,7 +589,7 @@ pub(super) async fn rename_action(
             ..Default::default()
         },
         new_key: form.new_key.trim().to_owned(),
-        active_dialog: "rename".into(),
+        active_dialog: "edit".into(),
         ..Default::default()
     };
     if validate_workload_secret_key(&page.form.key).is_err()
@@ -538,6 +760,7 @@ async fn render_parts(
     page.account_id = account_id.to_owned();
     page.action_query = context_query(cursor, &query.draft);
     page.reload_url = format!("{PATH}{}", page.action_query);
+    page.credentials_url = format!("/settings/credentials/{}", query.draft.query());
     page.creation_return_url = if dashboard.has_selected_organization
         && dashboard.selected_organization_slug == query.org
         && matches!(query.draft, DraftReturn::Exact(_))
@@ -607,10 +830,7 @@ fn resolve_editor(page: &mut PersonalSecretsPageView) {
         return;
     }
     if let Some(index) = page.secrets.iter().position(|row| row.key == page.form.key)
-        && matches!(
-            page.active_dialog.as_str(),
-            "value" | "rename" | "protect" | "hosts"
-        )
+        && page.active_dialog == "edit"
     {
         page.active_dialog = format!("secret-{}-{}", index + 1, page.active_dialog);
         return;
@@ -648,7 +868,7 @@ fn mutation_error(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::PermissionDenied => "You do not have permission to change these secrets.",
         ErrorCode::AlreadyExists => {
-            "That key already exists. Choose another name or replace its value explicitly."
+            "That key already exists. Choose another name or edit it explicitly."
         }
         ErrorCode::NotFound => "That secret is no longer available. Review the refreshed list.",
         ErrorCode::InvalidArgument => {
@@ -695,6 +915,12 @@ fn approved_error(code: &str) -> &'static str {
         "not-authorized" => "You do not have permission to change these secrets.",
         "no-longer-available" => {
             "That secret is no longer available on this page. Review the refreshed list."
+        }
+        "rename-value-failed" => {
+            "Secret renamed, but the new value could not be confirmed. Edit the renamed secret before relying on it."
+        }
+        "rename-cleanup-failed" => {
+            "Saved under the new key, but the old key could not be deleted. Delete the old key from the refreshed list."
         }
         "outcome-unknown" => {
             "The change could not be confirmed. Review the refreshed list before trying again; values cannot be read back."

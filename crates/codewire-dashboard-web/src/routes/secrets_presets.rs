@@ -289,10 +289,13 @@ pub(super) async fn set_secret(
     );
     let mut form = SecretFormView {
         key: key.clone(),
+        delivery: submission.delivery.trim().to_ascii_lowercase(),
+        presentation: submission.presentation.trim().to_ascii_lowercase(),
         preset: submission.preset.trim().to_owned(),
         hosts: submission.hosts.clone(),
         header: submission.header.trim().to_owned(),
         scheme: submission.scheme.trim().to_owned(),
+        username: submission.username.trim().to_owned(),
         prefix: submission.prefix.trim().to_owned(),
         expanded: !is_row_action,
         action_key: if is_row_action {
@@ -353,10 +356,13 @@ pub(super) async fn set_secret(
             &mut form,
             crate::secret_binding::BindingSubmission {
                 mode: &mode,
+                delivery: &submission.delivery,
+                presentation: &submission.presentation,
                 preset: &submission.preset,
                 hosts: &submission.hosts,
                 header: &submission.header,
                 scheme: &submission.scheme,
+                username: &submission.username,
                 prefix: &submission.prefix,
                 remove_host: &submission.remove_host,
             },

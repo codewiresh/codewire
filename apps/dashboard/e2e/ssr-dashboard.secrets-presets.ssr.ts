@@ -90,12 +90,12 @@ async function renameAndDeleteSecret(page: Page, bucket: string, key: string, re
     await page.goto(`/${slug}/secrets/user/`);
     await expect(page).toHaveURL("/settings/secrets/");
     let row = page.locator(".cw-personal-secret-row", { hasText: key });
-    await row.getByRole("button", { name: "Rename", exact: true }).click();
-    const rename = page.getByRole("dialog", { name: `Rename ${key}`, exact: true });
-    await rename.getByLabel("New key").fill(renamedKey);
+    await row.getByRole("button", { name: "Edit", exact: true }).click();
+    const edit = page.getByRole("dialog", { name: `Edit ${key}`, exact: true });
+    await edit.getByLabel("Key", { exact: true }).fill(renamedKey);
     const [request] = await Promise.all([
-      page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/settings/secrets/_actions/rename"),
-      rename.getByRole("button", { name: "Save name", exact: true }).click(),
+      page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/settings/secrets/_actions/set"),
+      edit.getByRole("button", { name: "Save changes", exact: true }).click(),
     ]);
     expect(request.headers().origin).toBe(ssrUrl);
     await expect(page).toHaveURL(`${ssrUrl}/settings/secrets/?message=secret-renamed`);
@@ -342,10 +342,10 @@ test.describe.serial("server-rendered secrets and presets", () => {
     let row = page.locator(".cw-personal-secret-row", {
       has: page.getByRole("heading", { name: key, exact: true }),
     });
-    const rename = row.locator('details[id$="-rename"]');
-    await rename.locator("summary").click();
-    await rename.getByLabel("New key", { exact: true }).fill(renamedKey);
-    await rename.getByRole("button", { name: "Save name", exact: true }).click();
+    const edit = row.locator('details[id$="-edit"]');
+    await edit.locator("summary").click();
+    await edit.getByLabel("Key", { exact: true }).fill(renamedKey);
+    await edit.getByRole("button", { name: "Save changes", exact: true }).click();
     await expect(page).toHaveURL(`${pathname}?message=secret-renamed`);
     row = page.locator(".cw-personal-secret-row", {
       has: page.getByRole("heading", { name: renamedKey, exact: true }),

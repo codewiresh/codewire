@@ -44,6 +44,7 @@ pub(super) fn build_profile_rows_and_usage(
         }
         let mut selected = BTreeMap::new();
         let mut selected_registries = Vec::new();
+        let mut selected_bound_tokens = Vec::new();
         let mut entries = Vec::with_capacity(profile.entries.len());
         let mut attention = Vec::new();
         for entry in profile.entries {
@@ -69,11 +70,13 @@ pub(super) fn build_profile_rows_and_usage(
             }
             if is_bound_registry {
                 selected_registries.push(entry.credential_id.clone());
+            } else if is_bound_token {
+                selected_bound_tokens.push(entry.credential_id.clone());
             }
             let label = if is_bound_registry {
                 "Container registry"
             } else if is_bound_token {
-                "Host-bound token"
+                "Proxy-injected token"
             } else {
                 slot_label(&entry.capability_slot).ok_or_else(invalid_metadata)?
             };
@@ -130,6 +133,7 @@ pub(super) fn build_profile_rows_and_usage(
             notion: selected.remove("notion").unwrap_or_default(),
             ssh: selected.remove("ssh").unwrap_or_default(),
             registries: selected_registries,
+            bound_tokens: selected_bound_tokens,
         });
     }
 

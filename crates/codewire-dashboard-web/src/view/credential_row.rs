@@ -45,6 +45,7 @@ impl CredentialRowView {
                 "Codex" => "icon-codex",
                 "GitHub" => "icon-github",
                 "Container registry" => "icon-box",
+                "Proxy-injected token" | "Host-bound token" => "icon-shield",
                 _ => "icon-key",
             }
         }

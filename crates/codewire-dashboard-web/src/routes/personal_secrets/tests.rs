@@ -133,9 +133,22 @@ async fn fixture() -> (AppState, Source, tokio::task::JoinHandle<()>) {
                 let success = if path.ends_with("/SetUserSecret") {
                     let body = SetUserSecretRequest::decode_from_slice(&bytes).unwrap();
                     if body.key == "ZZ_BOUND" {
-                        let binding = body.binding.into_option().expect("ZZ_BOUND update must carry binding");
-                        assert_eq!(binding.hosts, ["api.fancy.com"]);
-                        assert!(body.value.is_empty());
+                        let binding = body
+                            .binding
+                            .into_option()
+                            .expect("ZZ_BOUND update must carry binding");
+                        if body.value.is_empty() {
+                            assert_eq!(binding.hosts, ["api.fancy.com"]);
+                        } else {
+                            assert_eq!(binding.hosts, ["api.fancy.com", "api2.fancy.com"]);
+                        }
+                    } else if body.key == "ZZ_BOUND_RENAMED" {
+                        let binding = body
+                            .binding
+                            .into_option()
+                            .expect("ZZ_BOUND_RENAMED rename must carry binding");
+                        assert_eq!(binding.hosts, ["api.fancy.com", "api2.fancy.com"]);
+                        assert!(!body.value.is_empty());
                     } else {
                         assert_eq!(body.key, "DATABASE_URL");
                         assert!(!body.value.is_empty());
@@ -148,7 +161,7 @@ async fn fixture() -> (AppState, Source, tokio::task::JoinHandle<()>) {
                     proto_response(RenameUserSecretResponse::default())
                 } else {
                     let body = DeleteUserSecretRequest::decode_from_slice(&bytes).unwrap();
-                    assert_eq!(body.key, "DATABASE_URL");
+                    assert!(matches!(body.key.as_str(), "DATABASE_URL" | "ZZ_BOUND"));
                     proto_response(DeleteUserSecretResponse::default())
                 };
                 if source.mutation.load(Ordering::SeqCst) == 1 {
@@ -209,12 +222,16 @@ fn set_form(csrf: &str, account: &str, value: &str) -> Result<Form<SetForm>, For
         csrf: csrf.into(),
         account_id: account.into(),
         key: "DATABASE_URL".into(),
+        new_key: None,
         value: value.into(),
         mode: "add".into(),
+        delivery: String::new(),
+        presentation: String::new(),
         preset: String::new(),
         hosts: String::new(),
         header: String::new(),
         scheme: String::new(),
+        username: String::new(),
         prefix: String::new(),
         remove_host: String::new(),
     }))
@@ -420,19 +437,20 @@ fn personal_secret_views_escape_metadata_and_keep_forms_actor_bound() {
         rendered
             .matches("name=\"account_id\" value=\"account-1\"")
             .count(),
-        10 // Five dialog forms (add, protect, value, rename, delete) and five native no-JavaScript forms.
+        6 // Three dialog forms (add, edit, delete) and three native no-JavaScript forms.
     );
-    assert_eq!(rendered.matches("data-dialog-private").count(), 6);
+    assert_eq!(rendered.matches("data-dialog-private").count(), 4);
+    assert!(!rendered.contains("Replace value"));
+    assert!(!rendered.contains("secret-1-value"));
+    assert!(!rendered.contains("secret-1-rename"));
+    assert!(!rendered.contains("/settings/secrets/_actions/rename"));
     for form in [
         "fallback-add-secret-form",
-        "fallback-secret-1-protect-form",
-        "fallback-secret-1-value-form",
-        "fallback-secret-1-rename-form",
+        "fallback-secret-1-edit-form",
         "fallback-secret-1-delete-form",
     ] {
         assert!(rendered.contains(&format!("id=\"{form}\"")));
     }
-    assert!(rendered.contains("/settings/secrets/_actions/rename"));
     assert!(!rendered.contains("/secrets/user/"));
 }
 
@@ -458,7 +476,10 @@ fn recovery_uses_current_key_identity_not_stale_row_index_or_untrusted_dialog() 
     page.form.key = "CURRENT".into();
     page.active_dialog = "value".into();
     resolve_editor(&mut page);
-    assert_eq!(page.active_dialog, "secret-1-value");
+    assert!(page.active_dialog.is_empty());
+    page.active_dialog = "edit".into();
+    resolve_editor(&mut page);
+    assert_eq!(page.active_dialog, "secret-1-edit");
     assert_eq!(approved_error("untrusted-provider-text"), "");
     assert_eq!(
         context_query("DATABASE_URL", &DraftReturn::NoRequest),
@@ -891,13 +912,13 @@ async fn native_draft_validation_reopens_only_owning_editor_without_private_mate
             ),
             (
                 "set",
-                "mode=replace&key=DATABASE_URL&value=",
-                "secret-1-value",
+                "mode=edit&delivery=plain&key=DATABASE_URL&value=",
+                "secret-1-edit",
             ),
             (
                 "rename",
                 "key=DATABASE_URL&new_key=DATABASE_URL",
-                "secret-1-rename",
+                "secret-1-edit",
             ),
         ] {
             source.reset();
@@ -1069,17 +1090,18 @@ async fn page_two_bound_secret_supports_remove_host_make_plain_and_local_value_v
         ..Default::default()
     };
 
-    // Page 2 renders the bound secret with per-host Remove and Make plain actions.
+    // Page 2 renders the bound secret with the unified Edit dialog (single Allowed hosts box,
+    // Delivery selector for plain/bound, and no duplicate per-host Remove list).
     let response = page(State(state.clone()), headers.clone(), parsed_query(page2())).await;
     assert_eq!(response.status(), StatusCode::OK);
     let html = body(response).await;
     assert!(html.contains("Bound to api.fancy.com +1"));
-    assert!(html.contains("name=\"mode\" value=\"remove_host\""));
-    assert!(html.contains("name=\"remove_host\" value=\"api2.fancy.com\""));
-    assert!(html.contains("name=\"mode\" value=\"plain\""));
-    assert!(html.contains("Make plain"));
+    assert!(html.contains("name=\"mode\" value=\"edit\""));
+    assert!(html.contains("api.fancy.com\napi2.fancy.com"));
+    assert!(html.contains("Plain environment variable (available to Sandbox processes)"));
+    assert!(!html.contains("name=\"mode\" value=\"remove_host\""));
 
-    // Page 2 remove_host finds existing on page 2 and succeeds without requiring a value.
+    // Page 2 edit shrinking Allowed hosts succeeds without requiring a value.
     source.reset();
     let response = set_action(
         State(state.clone()),
@@ -1089,14 +1111,18 @@ async fn page_two_bound_secret_supports_remove_host_make_plain_and_local_value_v
             csrf: csrf.clone(),
             account_id: "account-1".into(),
             key: "ZZ_BOUND".into(),
+            new_key: Some("ZZ_BOUND".into()),
             value: String::new(),
-            mode: "remove_host".into(),
+            mode: "edit".into(),
+            delivery: "bound".into(),
+            presentation: "header".into(),
             preset: String::new(),
-            hosts: String::new(),
-            header: String::new(),
-            scheme: String::new(),
+            hosts: "api.fancy.com".into(),
+            header: "Authorization".into(),
+            scheme: "Bearer".into(),
+            username: String::new(),
             prefix: String::new(),
-            remove_host: "api2.fancy.com".into(),
+            remove_host: String::new(),
         })),
     )
     .await;
@@ -1105,26 +1131,61 @@ async fn page_two_bound_secret_supports_remove_host_make_plain_and_local_value_v
         response.headers()[header::LOCATION]
             .to_str()
             .unwrap()
-            .contains("message=secret-host-removed")
+            .contains("message=secret-hosts-saved")
     );
     assert_eq!(source.calls("/SetUserSecret"), 1);
 
-    // Page 2 replace validates bound value locally before calling SetUserSecret.
+    // Page 2 edit switching Delivery back to plain requires the value again.
     source.reset();
     let response = set_action(
-        State(state),
-        headers,
+        State(state.clone()),
+        headers.clone(),
         parsed_query(page2()),
         Ok(Form(SetForm {
-            csrf,
+            csrf: csrf.clone(),
             account_id: "account-1".into(),
             key: "ZZ_BOUND".into(),
-            value: "bad\nvalue".into(),
-            mode: "replace".into(),
+            new_key: Some("ZZ_BOUND".into()),
+            value: String::new(),
+            mode: "edit".into(),
+            delivery: "plain".into(),
+            presentation: String::new(),
             preset: String::new(),
             hosts: String::new(),
             header: String::new(),
             scheme: String::new(),
+            username: String::new(),
+            prefix: String::new(),
+            remove_host: String::new(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(source.calls("/SetUserSecret"), 0);
+    let rendered_plain_err = body(response).await;
+    assert!(rendered_plain_err.contains("data-secret-delivery=\"plain\""));
+    assert!(rendered_plain_err.contains("make it plain in the environment"));
+
+    // Page 2 edit validates bound value locally before calling SetUserSecret.
+    source.reset();
+    let response = set_action(
+        State(state.clone()),
+        headers.clone(),
+        parsed_query(page2()),
+        Ok(Form(SetForm {
+            csrf: csrf.clone(),
+            account_id: "account-1".into(),
+            key: "ZZ_BOUND".into(),
+            new_key: Some("ZZ_BOUND".into()),
+            value: "bad\nvalue".into(),
+            mode: "edit".into(),
+            delivery: "bound".into(),
+            presentation: "header".into(),
+            preset: String::new(),
+            hosts: "api.fancy.com\napi2.fancy.com".into(),
+            header: "Authorization".into(),
+            scheme: "Bearer".into(),
+            username: String::new(),
             prefix: String::new(),
             remove_host: String::new(),
         })),
@@ -1134,5 +1195,171 @@ async fn page_two_bound_secret_supports_remove_host_make_plain_and_local_value_v
     assert_eq!(source.calls("/SetUserSecret"), 0);
     let rendered = body(response).await;
     assert!(rendered.contains("printable ASCII"));
+
+    // Page 2 edit replaces a bound secret's value cleanly when binding is unchanged.
+    source.reset();
+    let response = set_action(
+        State(state.clone()),
+        headers.clone(),
+        parsed_query(page2()),
+        Ok(Form(SetForm {
+            csrf: csrf.clone(),
+            account_id: "account-1".into(),
+            key: "ZZ_BOUND".into(),
+            new_key: Some("ZZ_BOUND".into()),
+            value: "new_valid_bound_secret_value".into(),
+            mode: "edit".into(),
+            delivery: "bound".into(),
+            presentation: "header".into(),
+            preset: String::new(),
+            hosts: "api.fancy.com\napi2.fancy.com".into(),
+            header: "Authorization".into(),
+            scheme: "Bearer".into(),
+            username: String::new(),
+            prefix: String::new(),
+            remove_host: String::new(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("message=secret-saved")
+    );
+    assert_eq!(source.calls("/SetUserSecret"), 1);
+
+    // Renaming a bound secret without re-entering its value is refused locally.
+    source.reset();
+    let response = set_action(
+        State(state.clone()),
+        headers.clone(),
+        parsed_query(page2()),
+        Ok(Form(SetForm {
+            csrf: csrf.clone(),
+            account_id: "account-1".into(),
+            key: "ZZ_BOUND".into(),
+            new_key: Some("ZZ_BOUND_RENAMED".into()),
+            value: String::new(),
+            mode: "edit".into(),
+            delivery: "bound".into(),
+            presentation: "header".into(),
+            preset: String::new(),
+            hosts: "api.fancy.com\napi2.fancy.com".into(),
+            header: "Authorization".into(),
+            scheme: "Bearer".into(),
+            username: String::new(),
+            prefix: String::new(),
+            remove_host: String::new(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(source.calls("/SetUserSecret"), 0);
+    assert_eq!(source.calls("/DeleteUserSecret"), 0);
+    let rendered = body(response).await;
+    assert!(rendered.contains("rename a proxy-injected secret"));
+
+    // Renaming to an existing key is refused locally before any mutation RPC.
+    source.reset();
+    let response = set_action(
+        State(state.clone()),
+        headers.clone(),
+        parsed_query(page2()),
+        Ok(Form(SetForm {
+            csrf: csrf.clone(),
+            account_id: "account-1".into(),
+            key: "ZZ_BOUND".into(),
+            new_key: Some("DATABASE_URL".into()),
+            value: "new_valid_bound_secret_value".into(),
+            mode: "edit".into(),
+            delivery: "bound".into(),
+            presentation: "header".into(),
+            preset: String::new(),
+            hosts: "api.fancy.com\napi2.fancy.com".into(),
+            header: "Authorization".into(),
+            scheme: "Bearer".into(),
+            username: String::new(),
+            prefix: String::new(),
+            remove_host: String::new(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(source.calls("/SetUserSecret"), 0);
+    assert_eq!(source.calls("/DeleteUserSecret"), 0);
+    let rendered = body(response).await;
+    assert!(rendered.contains("already exists"));
+
+    // Renaming a bound secret with its value writes the new key and deletes the old one.
+    source.reset();
+    let response = set_action(
+        State(state.clone()),
+        headers.clone(),
+        parsed_query(page2()),
+        Ok(Form(SetForm {
+            csrf: csrf.clone(),
+            account_id: "account-1".into(),
+            key: "ZZ_BOUND".into(),
+            new_key: Some("ZZ_BOUND_RENAMED".into()),
+            value: "new_valid_bound_secret_value".into(),
+            mode: "edit".into(),
+            delivery: "bound".into(),
+            presentation: "header".into(),
+            preset: String::new(),
+            hosts: "api.fancy.com\napi2.fancy.com".into(),
+            header: "Authorization".into(),
+            scheme: "Bearer".into(),
+            username: String::new(),
+            prefix: String::new(),
+            remove_host: String::new(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("message=secret-renamed")
+    );
+    assert_eq!(source.calls("/SetUserSecret"), 1);
+    assert_eq!(source.calls("/DeleteUserSecret"), 1);
+
+    // Renaming a plain secret via Edit without a value calls RenameUserSecret directly.
+    source.reset();
+    let response = set_action(
+        State(state),
+        headers,
+        parsed_query(PageQuery::default()),
+        Ok(Form(SetForm {
+            csrf,
+            account_id: "account-1".into(),
+            key: "DATABASE_URL".into(),
+            new_key: Some("DATABASE_NEW".into()),
+            value: String::new(),
+            mode: "edit".into(),
+            delivery: "plain".into(),
+            presentation: String::new(),
+            preset: String::new(),
+            hosts: String::new(),
+            header: String::new(),
+            scheme: String::new(),
+            username: String::new(),
+            prefix: String::new(),
+            remove_host: String::new(),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("message=secret-renamed")
+    );
+    assert_eq!(source.calls("/RenameUserSecret"), 1);
+    assert_eq!(source.calls("/SetUserSecret"), 0);
     server.abort();
 }

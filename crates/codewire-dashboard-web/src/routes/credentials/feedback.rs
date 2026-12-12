@@ -11,10 +11,12 @@ pub(crate) fn approved_message(code: &str) -> &'static str {
         "identity-saved" => "Git commit identity saved.",
         "credential-added" => "API key credential added.",
         "registry-added" => "Container registry credential added.",
+        "bound-added" => "Proxy-injected token added.",
         "credential-generated" => "SSH key generated.",
         "credential-imported" => "SSH key imported.",
         "credential-renamed" => "Credential renamed.",
         "credential-rotated" => "API key credential rotated.",
+        "bound-rotated" => "Proxy-injected token rotated.",
         "claude-token-added" => "Claude (token) added.",
         "claude-token-replaced" => "Claude (token) replaced.",
         "credential-revoked" => "Credential revoked.",
@@ -91,6 +93,60 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
             "Enter a password or access token using printable ASCII characters (up to 8 KiB)."
         }
         "registry-expiry-invalid" => {
+            "Enter an expiry date and time in the future (UTC), or leave it blank."
+        }
+        "bound-invalid" => {
+            "Check the proxy-injected token name, hosts, presentation settings, and token value."
+        }
+        "bound-name-invalid" => {
+            "Enter a credential name up to 256 characters with no control characters."
+        }
+        "bound-name-reserved" => {
+            "Credential names cannot start with a built-in provider prefix followed by /. Choose a different name."
+        }
+        "bound-name-exists" => {
+            "A proxy-injected token with that name already exists. Choose a different name."
+        }
+        "bound-presentation-invalid" => {
+            "Choose either HTTP header or HTTP Basic (username + token)."
+        }
+        "bound-hosts-required" => {
+            "Enter at least one exact HTTPS hostname, such as api.example.com."
+        }
+        "bound-host-invalid" => {
+            "Enter exact public HTTPS hostnames without https://, paths, wildcards, ports, or IP addresses."
+        }
+        "bound-host-provider" => {
+            "Built-in provider hosts cannot be used here. Add that provider credential instead."
+        }
+        "bound-host-reserved" => "That hostname is reserved by Codewire and cannot be bound.",
+        "bound-host-duplicate" => "Remove duplicate hostnames from Allowed hosts.",
+        "bound-hosts-too-many" => "A proxy-injected token can bind at most 16 hosts.",
+        "bound-header-refused" => {
+            "That HTTP header is managed by the proxy and cannot carry a bound token. Use Authorization or a custom header such as X-Api-Key."
+        }
+        "bound-header-invalid" => {
+            "Enter valid HTTP header names (letters, numbers, and hyphens, such as Authorization or X-Api-Key)."
+        }
+        "bound-headers-too-many" => "A proxy-injected token can inject at most 2 HTTP headers.",
+        "bound-header-duplicate" => "Remove duplicate header names from Header name(s).",
+        "bound-scheme-invalid" => {
+            "Header scheme must be a single token word (such as Bearer or token), none, or blank."
+        }
+        "bound-env-var-invalid" => {
+            "Environment variable must start with an uppercase letter or underscore and use only A-Z, 0-9, and _."
+        }
+        "bound-env-var-reserved" => {
+            "That environment variable name is reserved by the OS or a built-in provider. Choose a different variable name."
+        }
+        "bound-prefix-invalid" => {
+            "Placeholder prefix can use up to 16 letters, numbers, hyphens, or underscores and cannot contain cwp1_."
+        }
+        "bound-username-invalid" => {
+            "Enter a username up to 64 characters using letters, numbers, or -._~ (no spaces or colons)."
+        }
+        "bound-token-invalid" => "Enter a token using printable ASCII characters (up to 8 KiB).",
+        "bound-expiry-invalid" => {
             "Enter an expiry date and time in the future (UTC), or leave it blank."
         }
         "claude-token-invalid" => {

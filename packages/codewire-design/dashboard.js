@@ -1631,6 +1631,435 @@ if (app) {
   });
 })();
 
+// Add host-bound token dialog (#add-bound): toggle between HTTP header and
+// HTTP Basic fields, disable inactive controls so stale values are never
+// submitted or validated, suggest an env var name from the credential name,
+// and keep the live delivery preview in sync.
+(() => {
+  "use strict";
+  const initialized = new WeakSet();
+  const modeCopy = {
+    header: {
+      help: "Projects a proxy placeholder into Sandboxes and injects the token in an HTTP header on matching HTTPS hosts.",
+      namePlaceholder: "e.g. forgejo-api",
+    },
+    basic: {
+      help: "Configures a per-host Git HTTPS credential helper in Sandboxes and sends Authorization: Basic on matching hosts.",
+      namePlaceholder: "e.g. forgejo-git",
+    },
+  };
+
+  const deriveEnvVar = (name) => {
+    const cleaned = name
+      .trim()
+      .replace(/[^A-Za-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .toUpperCase();
+    if (!cleaned || /^[0-9]/.test(cleaned)) return "FORGEJO_API";
+    return cleaned.slice(0, 64);
+  };
+
+  const setDisabled = (container, disabled) => {
+    if (!(container instanceof HTMLElement)) return;
+    container.hidden = disabled;
+    container.querySelectorAll("input, select, textarea").forEach((field) => {
+      if (
+        field instanceof HTMLInputElement ||
+        field instanceof HTMLSelectElement ||
+        field instanceof HTMLTextAreaElement
+      ) {
+        field.disabled = disabled;
+      }
+    });
+  };
+
+  const updatePreview = (form, mode) => {
+    const preview = form.querySelector("[data-bound-preview]");
+    if (!(preview instanceof HTMLElement)) return;
+    const hostsInput = form.querySelector("[data-bound-hosts]");
+    const rawHosts =
+      hostsInput instanceof HTMLTextAreaElement || hostsInput instanceof HTMLInputElement
+        ? hostsInput.value
+            .split(/[\n,\s]+/)
+            .map((h) => h.trim())
+            .filter(Boolean)
+            .join(", ")
+        : "";
+    const hostLabel = rawHosts || "the hosts above";
+    if (mode === "basic") {
+      const userInput = form.querySelector("[data-bound-username]");
+      const user = userInput instanceof HTMLInputElement && userInput.value.trim()
+        ? userInput.value.trim()
+        : "x-access-token";
+      preview.textContent = `Git over HTTPS to ${hostLabel} sends Authorization: Basic (${user}) through the proxy.`;
+      return;
+    }
+    const headersInput = form.querySelector("[data-bound-headers]");
+    const schemeInput = form.querySelector("[data-bound-scheme]");
+    const envVarInput = form.querySelector("[data-bound-env-var]");
+    const prefixInput = form.querySelector("[data-bound-prefix]");
+    const header = headersInput instanceof HTMLInputElement && headersInput.value.trim()
+      ? headersInput.value.trim()
+      : "Authorization";
+    const rawScheme = schemeInput instanceof HTMLInputElement ? schemeInput.value.trim() : "";
+    const schemePart = rawScheme.toLowerCase() === "none"
+      ? header
+      : `${header}: ${rawScheme || "Bearer"}`;
+    const envVar = envVarInput instanceof HTMLInputElement ? envVarInput.value.trim() : "";
+    const prefix = prefixInput instanceof HTMLInputElement ? prefixInput.value.trim() : "";
+    const placeholder = prefix ? `${prefix}cwp1_...` : "a proxy placeholder";
+    const sandboxPart = envVar
+      ? `Sandboxes see $${envVar} (${placeholder})`
+      : "Sandboxes hold a proxy placeholder";
+    preview.textContent = `${sandboxPart}; outbound HTTPS requests to ${hostLabel} send ${schemePart}.`;
+  };
+
+  const sync = (form) => {
+    const presentation = form.querySelector("[data-bound-presentation]");
+    if (!(presentation instanceof HTMLSelectElement)) return;
+    const mode = presentation.value === "basic" ? "basic" : "header";
+    const copy = modeCopy[mode];
+    form.dataset.boundMode = mode;
+
+    setDisabled(form.querySelector("[data-bound-header-fields]"), mode !== "header");
+    setDisabled(form.querySelector("[data-bound-basic-fields]"), mode !== "basic");
+
+    const help = form.querySelector("[data-bound-presentation-help]");
+    if (help instanceof HTMLElement) help.textContent = copy.help;
+
+    const nameInput = form.querySelector("[data-bound-name]");
+    if (nameInput instanceof HTMLInputElement) {
+      nameInput.placeholder = copy.namePlaceholder;
+      const envVarInput = form.querySelector("[data-bound-env-var]");
+      if (envVarInput instanceof HTMLInputElement) {
+        envVarInput.placeholder = `e.g. ${deriveEnvVar(nameInput.value)}`;
+      }
+    }
+    updatePreview(form, mode);
+  };
+
+  const resetDisabledFields = (form) => {
+    form.querySelectorAll("input, textarea").forEach((field) => {
+      if (
+        (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) &&
+        field.disabled
+      ) {
+        field.value = field.defaultValue;
+      }
+    });
+  };
+
+  const wire = (root) => {
+    root.querySelectorAll("form[data-bound-form]").forEach((form) => {
+      if (!(form instanceof HTMLFormElement) || initialized.has(form)) return;
+      initialized.add(form);
+      form.addEventListener("change", () => sync(form));
+      form.addEventListener("input", () => sync(form));
+      form.addEventListener("reset", () => queueMicrotask(() => sync(form)));
+      const dialog = form.closest("dialog[data-dialog]");
+      if (dialog instanceof HTMLDialogElement) {
+        dialog.addEventListener("codewire:dialog-open", () => sync(form));
+        dialog.addEventListener("codewire:discard-edits", () => {
+          queueMicrotask(() => {
+            form.querySelectorAll("input, textarea").forEach((field) => {
+              if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+                field.value = field.defaultValue;
+              }
+            });
+            sync(form);
+          });
+        });
+        dialog.addEventListener("close", () => {
+          resetDisabledFields(form);
+          sync(form);
+        });
+      }
+      sync(form);
+    });
+  };
+
+  wire(document);
+  document.addEventListener("htmx:afterSwap", (event) => {
+    if (event.target instanceof Element) wire(event.target);
+  });
+})();
+
+// Personal secrets Add / Protect / Hosts forms (form[data-secret-binding-form]):
+// toggle plain vs host-bound delivery on Add, auto-fill preset defaults without
+// clobbering custom user edits, toggle header/basic/basic_user fields, and
+// update the live delivery preview.
+(() => {
+  "use strict";
+  const initialized = new WeakSet();
+  const presets = {
+    stripe: { hosts: "api.stripe.com", header: "Authorization", scheme: "Bearer", prefix: "sk_" },
+    huggingface: { hosts: "huggingface.co", header: "Authorization", scheme: "Bearer", prefix: "hf_" },
+    linear: { hosts: "api.linear.app", header: "Authorization", scheme: "none", prefix: "lin_api_" },
+  };
+  const deliveryCopy = {
+    plain: "Injects the raw value into the Sandbox environment when Include personal secrets is enabled.",
+    plainEdit: "Injects the raw value into the Sandbox environment when Include personal secrets is enabled. Every process in a Sandbox can read a plain secret directly from the environment.",
+    bound: "Sandboxes receive a placeholder in the environment variable; the proxy injects the real value only on outbound HTTPS requests to the exact HTTPS hosts below.",
+  };
+  const valueHelpFor = (initialDelivery, delivery, renaming) => {
+    if (initialDelivery === "bound") {
+      if (delivery !== "bound") {
+        return "Enter the value again to switch back to a plain environment variable (UTF-8 text, up to 64 KiB). Every process in a Sandbox can read a plain secret directly from the environment.";
+      }
+      return renaming
+        ? "Enter the value again to rename a proxy-injected secret (printable ASCII, up to 8 KiB). Changing the key creates a new proxy slot."
+        : "Enter a new value to replace it (printable ASCII, up to 8 KiB), or leave blank when only removing hosts or changing the prefix. Renaming the key, adding a host, or changing how it is sent requires the value again.";
+    }
+    if (initialDelivery === "plain") {
+      if (delivery === "bound") {
+        return "Enter the value again: making this secret proxy-injected sends it only to these hosts (printable ASCII, up to 8 KiB). In a cloud Sandbox, requests to these hosts without this secret are refused.";
+      }
+      return renaming
+        ? "Optional when only renaming. Enter a new value to replace it at the same time (UTF-8 text, up to 64 KiB). Never shown after saving."
+        : "Enter a new secret value (UTF-8 text, up to 64 KiB). Never shown after saving. Or edit Key above to rename without changing the value.";
+    }
+    return delivery === "bound"
+      ? "Write-only printable ASCII (up to 8 KiB). Never shown after saving. In a cloud Sandbox, requests to these hosts without this secret are refused."
+      : "Write-only UTF-8 text (up to 64 KiB). Never shown after saving.";
+  };
+  const presentationCopy = {
+    header: "Projects a proxy placeholder into Sandboxes and injects the secret in an HTTP header on matching HTTPS hosts.",
+    basic: "Projects a proxy placeholder into Sandboxes and sends Authorization: Basic (username + secret) on matching HTTPS hosts.",
+    basic_user: "Projects a proxy placeholder into Sandboxes and sends Authorization: Basic with the secret as the username.",
+  };
+
+  const setDisabled = (container, disabled) => {
+    if (!(container instanceof HTMLElement)) return;
+    container.hidden = disabled;
+    container.querySelectorAll("input, select, textarea").forEach((field) => {
+      if (
+        field instanceof HTMLInputElement ||
+        field instanceof HTMLSelectElement ||
+        field instanceof HTMLTextAreaElement
+      ) {
+        field.disabled = disabled;
+      }
+    });
+  };
+
+  const setAutoValue = (field, nextValue, previousAuto) => {
+    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) return;
+    const current = field.value.trim();
+    if (current === "" || (previousAuto !== undefined && current === previousAuto)) {
+      field.value = nextValue;
+    }
+  };
+
+  const applyPreset = (form) => {
+    const presetSelect = form.querySelector("[data-secret-preset]");
+    if (!(presetSelect instanceof HTMLSelectElement)) return;
+    const prevKey = form.dataset.secretAppliedPreset || "";
+    const prev = presets[prevKey];
+    const nextKey = presetSelect.value;
+    const next = presets[nextKey];
+    form.dataset.secretAppliedPreset = nextKey;
+
+    const hostsField = form.querySelector("[data-secret-hosts]");
+    const headerField = form.querySelector("[data-secret-header]");
+    const schemeField = form.querySelector("[data-secret-scheme]");
+    const prefixField = form.querySelector("[data-secret-prefix]");
+    const presentationSelect = form.querySelector("[data-secret-presentation-select]");
+
+    if (next) {
+      if (presentationSelect instanceof HTMLSelectElement) {
+        presentationSelect.value = "header";
+      }
+      setAutoValue(hostsField, next.hosts, prev?.hosts);
+      setAutoValue(headerField, next.header, prev?.header);
+      setAutoValue(schemeField, next.scheme, prev?.scheme);
+      setAutoValue(prefixField, next.prefix, prev?.prefix);
+    } else if (prev) {
+      setAutoValue(hostsField, "", prev.hosts);
+      setAutoValue(headerField, "", prev.header);
+      setAutoValue(schemeField, "", prev.scheme);
+      setAutoValue(prefixField, "", prev.prefix);
+    }
+  };
+
+  const updatePreview = (form, presentation) => {
+    const preview = form.querySelector("[data-secret-preview]");
+    if (!(preview instanceof HTMLElement)) return;
+    const keyInput = form.querySelector("[data-secret-key-input]");
+    const keyName =
+      (keyInput instanceof HTMLInputElement ? keyInput.value.trim() : "") ||
+      (form.dataset.secretOriginalKey || form.dataset.secretKeyFixed || "").trim() ||
+      "SECRET_NAME";
+    const hostsField = form.querySelector("[data-secret-hosts]");
+    const hosts =
+      hostsField instanceof HTMLTextAreaElement || hostsField instanceof HTMLInputElement
+        ? hostsField.value
+            .split(/[\n,\s]+/)
+            .map((h) => h.trim())
+            .filter(Boolean)
+            .join(", ")
+        : "";
+    const hostLabel = hosts || "the hosts above";
+    const prefixField = form.querySelector("[data-secret-prefix]");
+    const prefix = prefixField instanceof HTMLInputElement ? prefixField.value.trim() : "";
+    const placeholder = prefix ? `${prefix}cwp1_...` : "a proxy placeholder";
+
+    if (presentation === "basic") {
+      const userField = form.querySelector("[data-secret-username]");
+      const user = userField instanceof HTMLInputElement && userField.value.trim()
+        ? userField.value.trim()
+        : "x-access-token";
+      preview.textContent = `Sandboxes see $${keyName} (${placeholder}); outbound HTTPS requests to ${hostLabel} send Authorization: Basic (${user}).`;
+      return;
+    }
+    if (presentation === "basic_user") {
+      preview.textContent = `Sandboxes see $${keyName} (${placeholder}); outbound HTTPS requests to ${hostLabel} send Authorization: Basic (secret as username).`;
+      return;
+    }
+    const headerField = form.querySelector("[data-secret-header]");
+    const schemeField = form.querySelector("[data-secret-scheme]");
+    const header = headerField instanceof HTMLInputElement && headerField.value.trim()
+      ? headerField.value.trim()
+      : "Authorization";
+    const rawScheme = schemeField instanceof HTMLInputElement ? schemeField.value.trim() : "";
+    const sentAs = rawScheme.toLowerCase() === "none"
+      ? header
+      : `${header}: ${rawScheme || "Bearer"}`;
+    preview.textContent = `Sandboxes see $${keyName} (${placeholder}); outbound HTTPS requests to ${hostLabel} send ${sentAs}.`;
+  };
+
+  const sync = (form) => {
+    const deliverySelect = form.querySelector("[data-secret-delivery-select]");
+    const delivery = deliverySelect instanceof HTMLSelectElement
+      ? (deliverySelect.value === "bound" ? "bound" : "plain")
+      : (form.dataset.secretDelivery || "bound");
+    form.dataset.secretDelivery = delivery;
+
+    const initialDelivery = form.dataset.secretInitialDelivery || "";
+    const originalKey = (form.dataset.secretOriginalKey || "").trim();
+    const keyInput = form.querySelector("[data-secret-key-input]");
+    const currentKey = keyInput instanceof HTMLInputElement ? keyInput.value.trim() : originalKey;
+    const renaming = Boolean(originalKey && currentKey && currentKey !== originalKey);
+    const deliveryHelp = form.querySelector("[data-secret-delivery-help]");
+    if (deliveryHelp instanceof HTMLElement) {
+      deliveryHelp.textContent = delivery === "bound"
+        ? deliveryCopy.bound
+        : (initialDelivery ? deliveryCopy.plainEdit : deliveryCopy.plain);
+    }
+
+    const valueHelp = form.querySelector("[data-secret-value-help]");
+    if (valueHelp instanceof HTMLElement) {
+      valueHelp.textContent = valueHelpFor(initialDelivery, delivery, renaming);
+    }
+
+    const valueInput = form.querySelector("[data-secret-value-input]");
+    if (valueInput instanceof HTMLInputElement) {
+      const optionalValue =
+        (initialDelivery === "bound" && delivery === "bound" && !renaming)
+        || (initialDelivery === "plain" && delivery === "plain" && renaming);
+      valueInput.required = !optionalValue;
+      valueInput.placeholder = optionalValue
+        ? (initialDelivery === "plain"
+          ? "Leave blank to keep current value"
+          : "Paste new value (or leave blank to keep current)")
+        : "Paste secret value";
+    }
+
+    const presentationSelect = form.querySelector("[data-secret-presentation-select]");
+    const presentation = presentationSelect instanceof HTMLSelectElement &&
+      (presentationSelect.value === "basic" || presentationSelect.value === "basic_user")
+      ? presentationSelect.value
+      : "header";
+    form.dataset.secretPresentation = presentation;
+
+    const presentationHelp = form.querySelector("[data-secret-presentation-help]");
+    if (presentationHelp instanceof HTMLElement) {
+      presentationHelp.textContent = presentationCopy[presentation] || presentationCopy.header;
+    }
+
+    const bindingSection = form.querySelector("[data-secret-binding-section]");
+    const bound = delivery === "bound";
+    if (bindingSection instanceof HTMLElement) {
+      setDisabled(bindingSection, !bound);
+    }
+
+    if (bound) {
+      setDisabled(form.querySelector("[data-secret-header-fields]"), presentation !== "header");
+      setDisabled(form.querySelector("[data-secret-basic-fields]"), presentation !== "basic");
+      updatePreview(form, presentation);
+    }
+  };
+
+  const resetDisabledFields = (form) => {
+    form.querySelectorAll("input, select, textarea").forEach((field) => {
+      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+        if (field.disabled) field.value = field.defaultValue;
+      } else if (field instanceof HTMLSelectElement && field.disabled) {
+        Array.from(field.options).forEach((opt) => {
+          opt.selected = opt.defaultSelected;
+        });
+      }
+    });
+  };
+
+  const wire = (root) => {
+    root.querySelectorAll("form[data-secret-binding-form]").forEach((form) => {
+      if (!(form instanceof HTMLFormElement) || initialized.has(form)) return;
+      initialized.add(form);
+      const presetSelect = form.querySelector("[data-secret-preset]");
+      if (presetSelect instanceof HTMLSelectElement) {
+        form.dataset.secretAppliedPreset = presetSelect.value;
+        presetSelect.addEventListener("change", () => {
+          applyPreset(form);
+          sync(form);
+        });
+      }
+      form.addEventListener("change", (event) => {
+        if (event.target !== presetSelect) sync(form);
+      });
+      form.addEventListener("input", () => sync(form));
+      form.addEventListener("reset", () => {
+        queueMicrotask(() => {
+          if (presetSelect instanceof HTMLSelectElement) {
+            form.dataset.secretAppliedPreset = presetSelect.value;
+          }
+          sync(form);
+        });
+      });
+      const dialog = form.closest("dialog[data-dialog]");
+      if (dialog instanceof HTMLDialogElement) {
+        dialog.addEventListener("codewire:dialog-open", () => sync(form));
+        dialog.addEventListener("codewire:discard-edits", () => {
+          queueMicrotask(() => {
+            form.querySelectorAll("input, select, textarea").forEach((field) => {
+              if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+                field.value = field.defaultValue;
+              } else if (field instanceof HTMLSelectElement) {
+                Array.from(field.options).forEach((opt) => {
+                  opt.selected = opt.defaultSelected;
+                });
+              }
+            });
+            if (presetSelect instanceof HTMLSelectElement) {
+              form.dataset.secretAppliedPreset = presetSelect.value;
+            }
+            sync(form);
+          });
+        });
+        dialog.addEventListener("close", () => {
+          resetDisabledFields(form);
+          sync(form);
+        });
+      }
+      sync(form);
+    });
+  };
+
+  wire(document);
+  document.addEventListener("htmx:afterSwap", (event) => {
+    if (event.target instanceof Element) wire(event.target);
+  });
+})();
+
 // Copy a command (data-copy-command, the text of its box's <code>) or an
 // agent prompt (data-copy-prompt, its data-copy-text). The button says it
 // worked with a check for a moment; where the Clipboard API is unavailable

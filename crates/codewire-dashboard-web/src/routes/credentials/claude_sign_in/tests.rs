@@ -113,6 +113,7 @@ mod rendered {
             ssh_fingerprint: String::new(),
             public_key_id: "public-key-1".into(),
             api_key: false,
+            bound_token: false,
             oauth: false,
             subscription_token: false,
             claude_sign_in: true,

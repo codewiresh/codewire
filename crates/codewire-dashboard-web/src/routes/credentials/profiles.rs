@@ -50,6 +50,8 @@ pub(in crate::routes) async fn create_profile_action(
     if !valid_name(name) {
         return page_error_redirect("profile-invalid", dialog, &query, &headers);
     }
+    let mut bound_ids = form.registries;
+    bound_ids.extend(form.bound_tokens);
     let entries = match entries(
         form.codex,
         form.openai,
@@ -61,7 +63,7 @@ pub(in crate::routes) async fn create_profile_action(
         form.messaging,
         form.notion,
         form.ssh,
-        form.registries,
+        bound_ids,
     ) {
         Ok(entries) => entries,
         Err(()) => return page_error_redirect("profile-invalid", dialog, &query, &headers),
@@ -100,6 +102,7 @@ pub(in crate::routes) async fn update_profile_action(
     let retained_antigravity = form.antigravity.clone();
     let retained_ssh = form.ssh.clone();
     let retained_registries = form.registries.clone();
+    let retained_bound_tokens = form.bound_tokens.clone();
     let (explicit_gemini, preserve_gemini) = match form.gemini {
         Some(value) => (value, false),
         None => (String::new(), true),
@@ -124,10 +127,9 @@ pub(in crate::routes) async fn update_profile_action(
         Some(value) => (value, false),
         None => (String::new(), true),
     };
-    let (explicit_registries, preserve_registries) = match form.registries {
-        Some(value) => (value, false),
-        None => (Vec::new(), true),
-    };
+    let preserve_bound = form.registries.is_none() && form.bound_tokens.is_none();
+    let mut explicit_bound = form.registries.unwrap_or_default();
+    explicit_bound.extend(form.bound_tokens.unwrap_or_default());
     let mut profile_entries = match entries(
         form.codex,
         form.openai,
@@ -139,7 +141,7 @@ pub(in crate::routes) async fn update_profile_action(
         explicit_messaging,
         explicit_notion,
         form.ssh,
-        explicit_registries,
+        explicit_bound,
     ) {
         Ok(entries) => entries,
         Err(()) => return page_error_redirect("profile-invalid", &dialog, &query, &headers),
@@ -150,7 +152,7 @@ pub(in crate::routes) async fn update_profile_action(
         || preserve_slack
         || preserve_messaging
         || preserve_notion
-        || preserve_registries
+        || preserve_bound
     {
         let existing = match credentials_connect::get_profile_revision(
             &state,
@@ -193,7 +195,7 @@ pub(in crate::routes) async fn update_profile_action(
         {
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
         }
-        if preserve_registries
+        if preserve_bound
             && append_preserved_bound_entries(&existing, &mut profile_entries).is_err()
         {
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
@@ -221,6 +223,7 @@ pub(in crate::routes) async fn update_profile_action(
                 antigravity: retained_antigravity,
                 ssh: retained_ssh,
                 registries: retained_registries,
+                bound_tokens: retained_bound_tokens,
                 environments,
             };
             ask(&state, &headers, &query, delivery).await
@@ -247,6 +250,7 @@ async fn ask(
         antigravity_sign_in: None,
         delivery: Some(delivery),
         retained_registry: None,
+        retained_bound: None,
     };
     render_page(state, headers, query, Some(asked)).await
 }
@@ -393,6 +397,7 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
     let mut notion = String::new();
     let mut ssh = String::new();
     let mut registries = Vec::new();
+    let mut bound_tokens = Vec::new();
     for (key, value) in url::form_urlencoded::parse(body) {
         let value = value.into_owned();
         match key.as_ref() {
@@ -409,6 +414,7 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
             "notion" => notion = value,
             "ssh" => ssh = value,
             "registry" if !value.is_empty() => registries.push(value),
+            "bound_token" if !value.is_empty() => bound_tokens.push(value),
             _ => {}
         }
     }
@@ -426,6 +432,7 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
         notion,
         ssh,
         registries,
+        bound_tokens,
     })
 }
 
@@ -445,6 +452,8 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
     let mut ssh = String::new();
     let mut registries_present = false;
     let mut registries = Vec::new();
+    let mut bound_tokens_present = false;
+    let mut bound_tokens = Vec::new();
     let mut confirmed_environments = None;
     for (key, value) in url::form_urlencoded::parse(body) {
         let value = value.into_owned();
@@ -471,6 +480,13 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
                     registries.push(value);
                 }
             }
+            "bound_tokens_present" => bound_tokens_present = true,
+            "bound_token" => {
+                bound_tokens_present = true;
+                if !value.is_empty() {
+                    bound_tokens.push(value);
+                }
+            }
             "confirmed_environments" => confirmed_environments = Some(value),
             _ => {}
         }
@@ -490,6 +506,7 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
         notion,
         ssh,
         registries: registries_present.then_some(registries),
+        bound_tokens: bound_tokens_present.then_some(bound_tokens),
         confirmed_environments,
     })
 }

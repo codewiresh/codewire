@@ -58,7 +58,7 @@ const footer = async (owner: Locator, primary?: string, destructive = false) => 
   }
 };
 
-test("nine full-row choices open focused provider editors with Back and one footer", { tag: "@mobile" }, async ({ page }) => {
+test("ten full-row choices open focused provider editors with Back and one footer", { tag: "@mobile" }, async ({ page }) => {
   const errors: string[] = [];
   const posts: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -66,9 +66,9 @@ test("nine full-row choices open focused provider editors with Back and one foot
   const add = action(page, "Add credential");
   await add.click();
   const chooser = dialog(page, "Add credential");
-  await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(9);
+  await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(10);
   await expect(action(chooser, "Connect Claude")).toHaveCount(0);
-  for (const icon of ["icon-github", "icon-antigravity", "icon-codex", "icon-claude", "icon-openai", "icon-gemini"]) {
+  for (const icon of ["icon-github", "icon-antigravity", "icon-codex", "icon-claude", "icon-openai", "icon-gemini", "icon-box", "icon-shield"]) {
     await expect(chooser.locator(`use[href*="#${icon}"]`).first()).toBeAttached();
   }
   await footer(chooser);
@@ -85,6 +85,7 @@ test("nine full-row choices open focused provider editors with Back and one foot
     ["Add Anthropic key", "Add Anthropic API key", "Add API key", "anthropic"],
     ["Add Gemini key", "Add Gemini API key", "Add API key", "google"],
     ["Add registry", "Add container registry", "Add registry", ""],
+    ["Add token", "Add proxy-injected token", "Add proxy-injected token", ""],
   ]) {
     const row = action(chooser, name);
     await row.click();
@@ -340,7 +341,7 @@ test("profile rows open exact-revision editors from their menu with native valid
   page.on("request", (request) => { if (request.method() === "POST") posts += 1; });
   const create = action(page, "Create profile");
   const row = page.locator(".cw-profile-row");
-  await expect(row.locator(":scope > header")).toContainText("Codex: Work Codex Reconnect needed, GitHub: @verified-user, SSH: Work SSH");
+  await expect(row.locator(":scope > header")).toContainText("Codex: Work Codex Reconnect needed, Container registry: GHCR Work, GitHub: @verified-user, Proxy-injected token: Forgejo API, SSH: Work SSH");
   await expect(row.locator(":scope > header")).not.toContainText("Revision");
   // Only identities that are not active carry a status in the summary.
   await expect(row.locator(":scope > header .cw-credential-status")).toHaveText(["Reconnect needed", "Revoked"]);
@@ -791,8 +792,8 @@ test("Add credential renders its providers directly inside the modal with separa
       hasDescription: (node.querySelector("div > span")?.textContent?.trim().length ?? 0) > 0,
     };
   }));
-  expect(rows).toHaveLength(9);
-  expect(rows.map((r) => r.topBorder)).toEqual([false, ...Array(8).fill(true)]);
+  expect(rows).toHaveLength(10);
+  expect(rows.map((r) => r.topBorder)).toEqual([false, ...Array(9).fill(true)]);
   expect(rows.every((r) => r.hasDescription)).toBe(true);
   await fits(page, add);
 });
@@ -905,5 +906,141 @@ test.describe("container registry dialog without JavaScript", () => {
     await expect(reg.locator("#registry-hosts")).not.toHaveAttribute("required", "");
     await expect(reg.locator("#registry-token-endpoint")).toBeEnabled();
     await expect(reg.locator("#registry-expiry")).toHaveAttribute("type", "datetime-local");
+  });
+});
+
+test("host-bound token dialog has zero toggles and switches header/basic fields cleanly", { tag: "@mobile" }, async ({ page }) => {
+  await choose(page, "Add token");
+  const bound = dialog(page, "Add proxy-injected token");
+  await expect(bound).toBeVisible();
+  await expect(bound.locator("details")).toHaveCount(0);
+
+  const presentation = bound.getByLabel("Sent as", { exact: true });
+  const headerFields = bound.locator("[data-bound-header-fields]");
+  const basicFields = bound.locator("[data-bound-basic-fields]");
+  const nameInput = bound.locator("#bound-name");
+  const hostsInput = bound.locator("#bound-hosts");
+  const headersInput = bound.locator("#bound-headers");
+  const schemeInput = bound.locator("#bound-scheme");
+  const envVarInput = bound.locator("#bound-env-var");
+  const prefixInput = bound.locator("#bound-prefix");
+  const usernameInput = bound.locator("#bound-username");
+  const tokenInput = bound.locator("#bound-token");
+  const preview = bound.locator("[data-bound-preview]");
+
+  // 1. Default header mode: name focused, header inputs visible/enabled, basic hidden/disabled.
+  await expect(presentation).toHaveValue("header");
+  await expect(nameInput).toBeFocused();
+  await expect(bound.getByLabel("Allowed hosts", { exact: true })).toBeVisible();
+  await expect(headerFields).toBeVisible();
+  await expect(basicFields).toBeHidden();
+  await expect(headersInput).toBeEnabled();
+  await expect(usernameInput).toBeDisabled();
+
+  // Typing name, hosts, scheme, env var updates placeholder and live preview.
+  await nameInput.fill("forgejo-api");
+  await expect(envVarInput).toHaveAttribute("placeholder", "e.g. FORGEJO_API");
+  await hostsInput.fill("git.example.com");
+  await schemeInput.fill("token");
+  await envVarInput.fill("FORGEJO_API");
+  await prefixInput.fill("fj_");
+  await tokenInput.fill("synthetic-bound-token");
+  await expect(preview).toContainText("$FORGEJO_API");
+  await expect(preview).toContainText("fj_cwp1_...");
+  await expect(preview).toContainText("git.example.com");
+  await expect(preview).toContainText("Authorization: token");
+  const [hostsLabelBox, previewBox] = await Promise.all([
+    bound.locator('label[for="bound-hosts"]').boundingBox(),
+    preview.boundingBox(),
+  ]);
+  expect(hostsLabelBox && previewBox).toBeTruthy();
+  expect(Math.abs(previewBox!.x - hostsLabelBox!.x)).toBeLessThanOrEqual(1);
+  await fits(page, bound);
+  await artifactScreenshot(page, "bound-dialog-header.png");
+
+  // 2. Switching to basic hides/disables header inputs and omits them from FormData.
+  await presentation.selectOption("basic");
+  await expect(headerFields).toBeHidden();
+  await expect(basicFields).toBeVisible();
+  await expect(headersInput).toBeDisabled();
+  await expect(envVarInput).toBeDisabled();
+  await expect(usernameInput).toBeEnabled();
+  await usernameInput.fill("forge-bot");
+  await expect(preview).toContainText("Authorization: Basic (forge-bot)");
+  await expect(preview).toContainText("git.example.com");
+  const basicForm = await bound.locator("#add-bound-form").evaluate((form: HTMLFormElement) => ({
+    valid: form.checkValidity(),
+    keys: Array.from(new FormData(form).keys()),
+  }));
+  expect(basicForm.valid).toBe(true);
+  expect(basicForm.keys).toContain("username");
+  expect(basicForm.keys).not.toContain("headers");
+  expect(basicForm.keys).not.toContain("scheme");
+  expect(basicForm.keys).not.toContain("env_var");
+  expect(basicForm.keys).not.toContain("prefix");
+  await fits(page, bound);
+  await artifactScreenshot(page, "bound-dialog-basic.png");
+
+  // 3. Switching back to header disables username so it is omitted from FormData.
+  await presentation.selectOption("header");
+  await expect(usernameInput).toBeDisabled();
+  const headerForm = await bound.locator("#add-bound-form").evaluate((form: HTMLFormElement) => ({
+    valid: form.checkValidity(),
+    keys: Array.from(new FormData(form).keys()),
+  }));
+  expect(headerForm.valid).toBe(true);
+  expect(headerForm.keys).not.toContain("username");
+  expect(headerForm.keys).toContain("env_var");
+});
+
+test("host-bound rows offer Rotate token and profiles expose registry and host-bound checkboxes", { tag: "@mobile" }, async ({ page }) => {
+  const apiRow = page.locator(".cw-credential-row").filter({ has: page.locator('summary[aria-label="Actions for Forgejo API"]') });
+  await expect(apiRow).toContainText("Proxy-injected token");
+  await expect(apiRow).toContainText("$FORGEJO_API · Authorization: token · git.example.com");
+  const menu = await rowMenu(apiRow);
+  await action(menu, "Rotate token").click();
+  const rotate = dialog(page, "Rotate Forgejo API");
+  await expect(rotate).toBeVisible();
+  await expect(rotate.getByLabel("Replacement token", { exact: true })).toHaveAttribute("maxlength", "8192");
+  await fits(page, rotate);
+  await action(rotate, "Close").click();
+
+  const profileRow = page.locator(".cw-profile-row").filter({ has: page.locator('summary[aria-label="Actions for work"]') });
+  await expect(profileRow).toContainText("Proxy-injected token: Forgejo API");
+  const profileMenu = await rowMenu(profileRow);
+  await action(profileMenu, "Edit credentials").click();
+  const edit = dialog(page, "Edit work");
+  await expect(edit).toBeVisible();
+  const ghcrBox = edit.locator('input[type="checkbox"][name="registry"][value="fixture-ghcr"]');
+  const apiBox = edit.locator('input[type="checkbox"][name="bound_token"][value="fixture-bound-api"]');
+  const gitBox = edit.locator('input[type="checkbox"][name="bound_token"][value="fixture-bound-git"]');
+  await expect(ghcrBox).toBeChecked();
+  await expect(apiBox).toBeChecked();
+  await expect(gitBox).not.toBeChecked();
+  await gitBox.check();
+  const formEntries = await edit.locator("#profile-fixture-profile-edit-form").evaluate((form: HTMLFormElement) => Array.from(new FormData(form).entries()));
+  expect(formEntries).toContainEqual(["registries_present", "1"]);
+  expect(formEntries).toContainEqual(["bound_tokens_present", "1"]);
+  expect(formEntries).toContainEqual(["registry", "fixture-ghcr"]);
+  expect(formEntries).toContainEqual(["bound_token", "fixture-bound-api"]);
+  expect(formEntries).toContainEqual(["bound_token", "fixture-bound-git"]);
+  await fits(page, edit);
+});
+
+test.describe("host-bound token dialog without JavaScript", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("keeps header and basic fields accessible and has zero toggles without JavaScript", async ({ page }) => {
+    const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+    test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+    await page.goto(`${origin}/reference/fixtures/settings-credentials.html`);
+    const bound = page.locator("#add-bound");
+    await expect(bound.locator("details")).toHaveCount(0);
+    await expect(bound.locator("[data-bound-header-fields]")).not.toHaveAttribute("hidden", "");
+    await expect(bound.locator("[data-bound-basic-fields]")).not.toHaveAttribute("hidden", "");
+    await expect(bound.locator("#bound-headers")).toBeEnabled();
+    await expect(bound.locator("#bound-env-var")).toBeEnabled();
+    await expect(bound.locator("#bound-username")).toBeEnabled();
+    await expect(bound.locator("#bound-expiry")).toHaveAttribute("type", "datetime-local");
   });
 });

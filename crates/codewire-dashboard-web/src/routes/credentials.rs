@@ -46,6 +46,7 @@ use crate::{
 
 pub(super) mod antigravity_sign_in;
 pub(super) mod assistant_channels;
+pub(super) mod bound;
 pub(super) mod claude_sign_in;
 pub(crate) mod feedback;
 pub(super) mod github_install;
@@ -156,6 +157,8 @@ struct RejectedAddition<'a> {
     delivery: Option<crate::view::ProfileDeliveryView>,
     /// Non-secret fields kept when the Add container registry dialog reopens.
     retained_registry: Option<crate::view::RetainedRegistryForm>,
+    /// Non-secret fields kept when the Add host-bound token dialog reopens.
+    retained_bound: Option<crate::view::RetainedBoundForm>,
 }
 
 async fn render_page(
@@ -294,6 +297,10 @@ async fn render_page(
             .as_ref()
             .and_then(|rejected| rejected.retained_registry.clone())
             .unwrap_or_default(),
+        retained_bound: rejected
+            .as_ref()
+            .and_then(|rejected| rejected.retained_bound.clone())
+            .unwrap_or_default(),
         github_notice_deferred: live && github_connected,
         sendblue_pairing,
     };
@@ -342,6 +349,7 @@ async fn reject_addition(
             antigravity_sign_in: None,
             delivery: None,
             retained_registry: None,
+            retained_bound: None,
         }),
     )
     .await
@@ -371,9 +379,80 @@ async fn reject_registry_addition(
             antigravity_sign_in: None,
             delivery: None,
             retained_registry: Some(retained_registry),
+            retained_bound: None,
         }),
     )
     .await
+}
+
+/// Answer a rejected host-bound token addition in place, retaining its
+/// non-secret fields (presentation, name, hosts, headers, scheme, env var,
+/// prefix, username, expiry) while never retaining the token value.
+async fn reject_bound_addition(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &QueryParameters,
+    dialog: &str,
+    error: &'static str,
+    name: &str,
+    retained_bound: crate::view::RetainedBoundForm,
+) -> Response {
+    render_page(
+        state,
+        headers,
+        query,
+        Some(RejectedAddition {
+            dialog,
+            error,
+            name,
+            sign_in: None,
+            antigravity_sign_in: None,
+            delivery: None,
+            retained_registry: None,
+            retained_bound: Some(retained_bound),
+        }),
+    )
+    .await
+}
+
+/// A host-bound token addition the service answered with an error. Preserves
+/// non-secret form fields on definite rejections while redirecting on
+/// uncertain outcomes so a reload cannot resend a submission that may already
+/// have been saved.
+async fn bound_addition_error(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &QueryParameters,
+    dialog: &str,
+    name: &str,
+    retained_bound: crate::view::RetainedBoundForm,
+    error: &connectrpc::ConnectError,
+) -> Response {
+    if error.code == ErrorCode::Unauthenticated {
+        return login_redirect(&page_path(query), headers);
+    }
+    let reason = crate::error::codewire_reason(error).ok().flatten();
+    let mapped = match (error.code, reason.as_deref()) {
+        (_, Some("CREDENTIAL_NAME_RESERVES_PROVIDER")) => "bound-name-reserved",
+        (ErrorCode::AlreadyExists, _) => "bound-name-exists",
+        (ErrorCode::InvalidArgument, _) => "bound-invalid",
+        _ => credential_error_code(error.code, None, false),
+    };
+    match mapped {
+        CREDENTIAL_UNCERTAIN => page_error_redirect(CREDENTIAL_UNCERTAIN, dialog, query, headers),
+        error_code => {
+            reject_bound_addition(
+                state,
+                headers,
+                query,
+                dialog,
+                error_code,
+                name,
+                retained_bound,
+            )
+            .await
+        }
+    }
 }
 
 /// A registry addition the service answered with an error. Preserves non-secret
@@ -777,7 +856,7 @@ pub(super) async fn rotate_api_key_action(
     if exact_id(&form.credential_id).is_err()
         || !valid_generation(form.expected_revocation_generation, true)
         || value.is_empty()
-        || value.len() > 1024
+        || value.len() > codewire_access::MAX_BOUND_VALUE_BYTES
         || expiry.is_err()
     {
         return page_error_redirect("credential-invalid", &dialog, &query, &headers);
@@ -792,7 +871,8 @@ pub(super) async fn rotate_api_key_action(
     )
     .await
     {
-        Ok(()) => page_redirect("credential-rotated", false, &query, &headers),
+        Ok(true) => page_redirect("bound-rotated", false, &query, &headers),
+        Ok(false) => page_redirect("credential-rotated", false, &query, &headers),
         Err(error) => credential_mutation_error(&error, false, &dialog, &query, &headers),
     }
 }
@@ -1533,6 +1613,7 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
             | "add-gemini-api-key"
             | "add-claude-subscription-token"
             | "add-registry"
+            | "add-bound"
             | "add-ssh"
             | "generate-ssh"
             | "import-ssh"
@@ -1549,7 +1630,7 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
                     || requested == row_action_dialog("credential", id, "reconnect")
                         && credential.oauth
                     || requested == row_action_dialog("credential", id, "rotate")
-                        && credential.api_key
+                        && (credential.api_key || credential.bound_token)
                     || requested == row_action_dialog("credential", id, "replace")
                         && credential.subscription_token
                     || requested == row_action_dialog("credential", id, "revoke")
@@ -1615,6 +1696,7 @@ mod tests {
                 ssh_fingerprint: String::new(),
                 public_key_id: "public-key-1".into(),
                 api_key: false,
+                bound_token: false,
                 oauth: true,
                 subscription_token: false,
                 claude_sign_in: false,
@@ -1647,6 +1729,7 @@ mod tests {
                 notion: String::new(),
                 ssh: String::new(),
                 registries: Vec::new(),
+                bound_tokens: Vec::new(),
             }],
             choices: CredentialChoicesView::default(),
         }
@@ -1735,6 +1818,7 @@ mod tests {
             error: error.into(),
             retained_name: retained_name.into(),
             retained_registry: crate::view::RetainedRegistryForm::default(),
+            retained_bound: crate::view::RetainedBoundForm::default(),
             github_notice_deferred: false,
             sendblue_pairing: None,
         }
@@ -2018,6 +2102,7 @@ mod tests {
             ssh_fingerprint: String::new(),
             public_key_id: "public-key-2".into(),
             api_key: false,
+            bound_token: false,
             oauth: false,
             subscription_token: true,
             claude_sign_in: false,
@@ -2358,7 +2443,7 @@ mod tests {
         );
         // Rows open their actions from a menu with no per-row manage dialog;
         // the profile row has Rename, Edit credentials and Delete dialogs.
-        assert_eq!(html.matches("data-dialog id=").count(), 19);
+        assert_eq!(html.matches("data-dialog id=").count(), 20);
         assert!(!html.contains("data-dialog-auto-open"));
         assert!(!html.contains("<dialog open"));
         assert!(html.contains("name=\"expected_revocation_generation\" value=\"7\""));
@@ -2574,7 +2659,7 @@ mod tests {
                 .map(|tag| tag.split('>').next().unwrap())
                 .filter(|tag| tag.contains("data-dialog-private"))
                 .collect::<Vec<_>>();
-            assert_eq!(secrets.len(), 7);
+            assert_eq!(secrets.len(), 8);
             for tag in secrets {
                 assert!(!tag.contains(" value="), "{dialog}: {tag}");
             }

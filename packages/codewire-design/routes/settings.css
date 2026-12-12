@@ -48,6 +48,9 @@
 [data-dashboard-app] :is(.cw-credential-row, .cw-profile-row) > .cw-button { justify-self: start; }
 /* Session, organization, personal secret and security rows: what it is on the left, its actions on the right. */
 [data-dashboard-app] :is(.cw-account-session, .cw-account-organization, .cw-personal-secret-row) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); min-width: 0; }
+[data-dashboard-app] .cw-personal-secret-row > header.cw-personal-secret-identity { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+[data-dashboard-app] .cw-personal-secret-identity > .cw-icon { flex: none; }
+[data-dashboard-app] .cw-personal-secret-identity > div { display: grid; gap: var(--space-1); min-width: 0; overflow-wrap: anywhere; }
 [data-dashboard-app] .cw-personal-secret-row > :not(header, .cw-credential-action-list) { grid-column: 1 / -1; }
 [data-dashboard-app] .cw-personal-secret-row > .cw-credential-action-list { justify-content: flex-end; }
 /* A security row: its title and status beside its actions, the explanation the full width under them. */
@@ -67,6 +70,7 @@
 [data-dashboard-app] .cw-session-pagination { display: flex; flex-wrap: wrap; gap: var(--space-4); margin-block: var(--space-4); }
 [data-dashboard-app] .cw-credential-row > div:first-child { display: grid; gap: var(--space-1); }
 [data-dashboard-app] .cw-credential-identity > div > span,
+[data-dashboard-app] .cw-personal-secret-identity > div > span,
 [data-dashboard-app] .cw-profile-row header p,
 [data-dashboard-app] .cw-profile-row header small,
 [data-dashboard-app] .cw-public-key > span,
@@ -92,8 +96,22 @@
 [data-dashboard-app] .cw-credential-dialog .cw-dialog-actions { flex-wrap: wrap; }
 [data-dashboard-app] .cw-credential-dialog .cw-dialog-actions .cw-button { white-space: normal; }
 [data-dashboard-app] .cw-registry-custom-fields { display: grid; gap: var(--space-5); }
+[data-dashboard-app] .cw-bound-header-fields,
+[data-dashboard-app] .cw-bound-basic-fields,
+[data-dashboard-app] .cw-secret-binding-section,
+[data-dashboard-app] .cw-secret-header-fields,
+[data-dashboard-app] .cw-secret-basic-fields { display: grid; gap: var(--space-4); }
+[data-dashboard-app] .cw-secret-binding-section { padding-top: var(--space-4); border-top: var(--border-width) solid var(--border-subtle); }
+[data-dashboard-app] .cw-binding-preview { margin: 0; padding: 0; color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-body); overflow-wrap: anywhere; }
+[data-dashboard-app] .cw-choice-meta { color: var(--fg-tertiary); font-size: var(--text-small); }
 @media (scripting: enabled) {
-  [data-dashboard-app] .cw-registry-form:not([data-registry-mode="custom"]) [data-registry-custom-fields] { display: none; }
+  [data-dashboard-app] .cw-registry-form:not([data-registry-mode="custom"]) [data-registry-custom-fields],
+  [data-dashboard-app] .cw-bound-form[data-bound-mode="header"] [data-bound-basic-fields],
+  [data-dashboard-app] .cw-bound-form[data-bound-mode="basic"] [data-bound-header-fields],
+  [data-dashboard-app] .cw-secret-binding-form[data-secret-delivery="plain"] [data-secret-binding-section],
+  [data-dashboard-app] .cw-secret-binding-form[data-secret-presentation="basic"] [data-secret-header-fields],
+  [data-dashboard-app] .cw-secret-binding-form[data-secret-presentation="basic_user"] [data-secret-header-fields],
+  [data-dashboard-app] .cw-secret-binding-form:not([data-secret-presentation="basic"]) [data-secret-basic-fields] { display: none; }
 }
 /* Two-factor dialogs: proof fields, the one-time QR code and setup key, and
    new recovery codes. */
@@ -118,9 +136,6 @@
 /* Personal secrets and API keys. */
 [data-dashboard-app] :is(.cw-personal-secrets-page, .cw-personal-api-keys-page) > .cw-card { margin-top: var(--space-4); }
 [data-dashboard-app] :is(.cw-personal-secrets-page, .cw-personal-api-keys-page) .cw-card-content { display: grid; gap: var(--space-3); }
-[data-dashboard-app] .cw-personal-secret-host-list { display: grid; margin: 0 0 var(--space-3); padding: 0; border-block: var(--border-width) solid var(--border-subtle); list-style: none; }
-[data-dashboard-app] .cw-personal-secret-host-list > li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-block: var(--space-2); }
-[data-dashboard-app] .cw-personal-secret-host-list > li + li { border-top: var(--border-width) solid var(--border-subtle); }
 [data-dashboard-app] .cw-personal-secret-proxy { display: grid; gap: var(--space-3); padding-top: var(--space-4); border-top: var(--border-width) solid var(--border-subtle); }
 [data-dashboard-app] .cw-personal-secret-proxy h3 { margin: 0; }
 

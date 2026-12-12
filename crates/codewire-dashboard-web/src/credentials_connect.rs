@@ -71,6 +71,8 @@ pub(crate) use assistant_channels::{
     complete_slack_sign_in, start_gmail_sign_in, start_notion_sign_in, start_slack_sign_in,
     verify_sendblue_contact,
 };
+mod bound;
+pub(crate) use bound::add_bound;
 mod claude_sign_in;
 pub(crate) use claude_sign_in::{
     ClaudeSignInRefusal, claude_sign_in_refusal, complete_claude_sign_in, pasted_claude_code,
@@ -749,17 +751,26 @@ pub(crate) async fn rotate_api_key(
     expected_generation: u64,
     value: Vec<u8>,
     expires_at_unix: Option<u64>,
-) -> Result<(), ConnectError> {
+) -> Result<bool, ConnectError> {
     let current = get_exact_credential(state, cookie.clone(), &credential_id).await?;
+    let form = credential_form(&current)?;
     // A Claude subscription token shares the Anthropic slot but is replaced
     // with a new token, never rotated as an API key.
     if current.revocation_generation != expected_generation
-        || !matches!(
-            credential_form(&current)?,
-            "openai" | "anthropic" | "gemini"
-        )
+        || !matches!(form, "openai" | "anthropic" | "gemini" | "bound")
     {
         return Err(ConnectError::aborted("credential metadata changed"));
+    }
+    let is_bound = form == "bound";
+    if is_bound {
+        if value.is_empty()
+            || value.len() > codewire_access::MAX_BOUND_VALUE_BYTES
+            || !value.iter().all(|byte| matches!(byte, 0x20..=0x7e))
+        {
+            return Err(ConnectError::invalid_argument("invalid bound token value"));
+        }
+    } else if value.is_empty() || value.len() > 1024 {
+        return Err(ConnectError::invalid_argument("invalid API key value"));
     }
     let mut expected = current;
     expected.status = CredentialStatus::Active.into();
@@ -778,7 +789,8 @@ pub(crate) async fn rotate_api_key(
         })
         .await?
         .into_owned();
-    validate_exact_credential_ack(response.credential.into_option(), &expected)
+    validate_exact_credential_ack(response.credential.into_option(), &expected)?;
+    Ok(is_bound)
 }
 
 async fn get_exact_credential(
@@ -1083,10 +1095,32 @@ fn build_settings_data_at(
             }
             (String::new(), String::new())
         };
+        let choice_detail = if slot == "registry" {
+            credential
+                .registry_binding
+                .as_option()
+                .map(|binding| {
+                    format!(
+                        "{} · {}",
+                        binding.username,
+                        binding.registry_hosts.join(", ")
+                    )
+                })
+                .unwrap_or_default()
+        } else if slot == "bound" {
+            credential
+                .bound_binding
+                .as_option()
+                .map(bound::format_bound_choice_detail)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let choice = CredentialChoiceView {
             id: credential.id.clone(),
             name: credential_display_name(&credential).to_owned(),
             status,
+            detail: choice_detail,
         };
         match slot {
             "codex" => choices.codex.push(choice),
@@ -1101,7 +1135,7 @@ fn build_settings_data_at(
             "notion" => choices.notion.push(choice),
             "ssh" => choices.ssh.push(choice),
             "registry" => choices.registries.push(choice),
-            "bound" => {}
+            "bound" => choices.bound_tokens.push(choice),
             _ => unreachable!("credential_slot returns a closed slot"),
         }
         credential_index.insert(
@@ -1131,17 +1165,7 @@ fn build_settings_data_at(
             credential
                 .bound_binding
                 .as_option()
-                .map(|binding| {
-                    if binding.presentation == "basic" {
-                        format!(
-                            "{} · {}",
-                            binding.username.as_deref().unwrap_or("x-access-token"),
-                            binding.hosts.join(", ")
-                        )
-                    } else {
-                        binding.hosts.join(", ")
-                    }
-                })
+                .map(bound::format_bound_hint)
                 .unwrap_or_default()
         } else if form == "sendblue" {
             credential
@@ -1169,6 +1193,7 @@ fn build_settings_data_at(
             status,
             status_tone,
             api_key: matches!(form, "openai" | "anthropic" | "gemini" | "linq" | "blooio"),
+            bound_token: form == "bound",
             oauth: matches!(form, "codex" | "github"),
             subscription_token: form == "claude-token",
             claude_sign_in: form == "claude",
@@ -1539,7 +1564,7 @@ fn attention_notice(form: &str) -> &'static str {
         "claude" => "Claude sign-in needs Reconnect",
         "ssh" => "SSH key needs replacing",
         "registry" => "Container registry credential needs replacing",
-        "bound" => "Host-bound credential needs replacing",
+        "bound" => "Proxy-injected token needs replacing",
         _ => unreachable!("closed form"),
     }
 }
@@ -1553,11 +1578,9 @@ fn attention_notice(form: &str) -> &'static str {
 fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
     let action = match form {
         "codex" | "github" => "reconnect",
-        "openai" | "anthropic" | "gemini" | "linq" | "blooio" | "sendblue" => "rotate",
+        "openai" | "anthropic" | "gemini" | "linq" | "blooio" | "sendblue" | "bound" => "rotate",
         "claude-token" => "replace",
-        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" | "registry" | "bound" => {
-            ""
-        }
+        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" | "registry" => "",
         _ => unreachable!("closed form"),
     };
     CredentialAttentionView {
@@ -1571,10 +1594,13 @@ fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
 }
 
 /// The type a Credentials row shows: its registry label, except that the
-/// dashboard lists a Claude sign-in as plain Claude, beside Claude (token).
+/// dashboard lists a Claude sign-in as plain Claude, beside Claude (token),
+/// and a `bound` credential as Proxy-injected token.
 fn row_label(kind: &codewire_access::CredentialType) -> &'static str {
     if kind.word == "claude" {
         "Claude"
+    } else if kind.word == "bound" {
+        "Proxy-injected token"
     } else {
         kind.label
     }
@@ -2609,7 +2635,9 @@ mod tests {
             assert_eq!(form.word, row.word);
             let shown = row_label(form);
             assert!(
-                shown == row.label || (row.word == "claude" && shown == "Claude"),
+                shown == row.label
+                    || (row.word == "claude" && shown == "Claude")
+                    || (row.word == "bound" && shown == "Proxy-injected token"),
                 "{} shows {shown}",
                 row.word
             );

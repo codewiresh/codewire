@@ -450,6 +450,7 @@ pub(crate) struct CredentialChoiceView {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) status: &'static str,
+    pub(crate) detail: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -465,6 +466,7 @@ pub(crate) struct CredentialChoicesView {
     pub(crate) notion: Vec<CredentialChoiceView>,
     pub(crate) ssh: Vec<CredentialChoiceView>,
     pub(crate) registries: Vec<CredentialChoiceView>,
+    pub(crate) bound_tokens: Vec<CredentialChoiceView>,
 }
 
 #[derive(Clone, Debug)]
@@ -482,6 +484,9 @@ pub(crate) struct CredentialRowView {
     pub(crate) ssh_fingerprint: String,
     pub(crate) public_key_id: String,
     pub(crate) api_key: bool,
+    /// A generic host-bound token credential (`header` or `basic`), rotatable
+    /// in place while its bound hosts and presentation remain fixed.
+    pub(crate) bound_token: bool,
     pub(crate) oauth: bool,
     /// A Claude subscription token, replaced by pasting a new token.
     pub(crate) subscription_token: bool,
@@ -526,11 +531,16 @@ pub(crate) struct CredentialProfileRowView {
     pub(crate) notion: String,
     pub(crate) ssh: String,
     pub(crate) registries: Vec<String>,
+    pub(crate) bound_tokens: Vec<String>,
 }
 
 impl CredentialProfileRowView {
     pub(crate) fn has_registry(&self, id: &str) -> bool {
         self.registries.iter().any(|item| item == id)
+    }
+
+    pub(crate) fn has_bound_token(&self, id: &str) -> bool {
+        self.bound_tokens.iter().any(|item| item == id)
     }
 }
 
@@ -666,6 +676,10 @@ pub(crate) struct CredentialSettingsView {
     /// after a validation or service rejection. The password/access token is
     /// never stored here and always renders empty.
     pub(crate) retained_registry: RetainedRegistryForm,
+    /// Non-secret fields kept when the Add host-bound token dialog reopens
+    /// after a validation or service rejection. The token value is never stored
+    /// here and always renders empty.
+    pub(crate) retained_bound: RetainedBoundForm,
     /// The person's GitHub connection may have installations that have not yet
     /// granted what Codewire needs (#2712): the page asks for the notice after
     /// it has loaded, so GitHub never holds the page up (#5206).
@@ -723,6 +737,21 @@ pub(crate) struct RetainedRegistryForm {
     pub(crate) username: String,
     pub(crate) registry_hosts: String,
     pub(crate) token_endpoint: String,
+    pub(crate) expiration_utc: String,
+}
+
+/// Non-secret values retained across a rejected host-bound token submission.
+/// Deliberately omits the token value so write-only secret material can never
+/// enter a rendered page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RetainedBoundForm {
+    pub(crate) presentation: String,
+    pub(crate) hosts: String,
+    pub(crate) headers: String,
+    pub(crate) scheme: String,
+    pub(crate) env_var: String,
+    pub(crate) prefix: String,
+    pub(crate) username: String,
     pub(crate) expiration_utc: String,
 }
 
@@ -791,6 +820,77 @@ impl CredentialSettingsView {
         }
     }
 
+    /// Selected presentation for `#add-bound` (`header` or `basic`), defaulting
+    /// to `header`.
+    pub(crate) fn retained_bound_presentation(&self) -> &str {
+        if self.active_dialog == "add-bound"
+            && matches!(
+                self.retained_bound.presentation.as_str(),
+                "header" | "basic"
+            )
+        {
+            &self.retained_bound.presentation
+        } else {
+            "header"
+        }
+    }
+
+    pub(crate) fn retained_bound_hosts(&self) -> &str {
+        if self.active_dialog == "add-bound" {
+            &self.retained_bound.hosts
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_bound_headers(&self) -> &str {
+        if self.active_dialog == "add-bound" {
+            &self.retained_bound.headers
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_bound_scheme(&self) -> &str {
+        if self.active_dialog == "add-bound" {
+            &self.retained_bound.scheme
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_bound_env_var(&self) -> &str {
+        if self.active_dialog == "add-bound" {
+            &self.retained_bound.env_var
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_bound_prefix(&self) -> &str {
+        if self.active_dialog == "add-bound" {
+            &self.retained_bound.prefix
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_bound_username(&self) -> &str {
+        if self.active_dialog == "add-bound" {
+            &self.retained_bound.username
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_bound_expiration_utc(&self) -> &str {
+        if self.active_dialog == "add-bound" {
+            &self.retained_bound.expiration_utc
+        } else {
+            ""
+        }
+    }
+
     /// The exact Create draft this page returns to, carried by the GET forms
     /// that open a dialog without scripting.
     pub(crate) fn creation_draft(&self) -> String {
@@ -798,6 +898,16 @@ impl CredentialSettingsView {
             .find(|(name, _)| name == "creation_draft")
             .map(|(_, value)| value.into_owned())
             .unwrap_or_default()
+    }
+
+    /// Link to Settings → Secrets preserving any active Create Sandbox draft.
+    pub(crate) fn secrets_url(&self) -> String {
+        let draft = self.creation_draft();
+        if draft.is_empty() {
+            "/settings/secrets/".to_owned()
+        } else {
+            format!("/settings/secrets/?creation_draft={draft}")
+        }
     }
 
     pub(crate) fn has_github_connections(&self) -> bool {
@@ -852,6 +962,8 @@ pub(crate) struct CredentialProfileCreateSubmission {
     pub(crate) ssh: String,
     #[serde(default)]
     pub(crate) registries: Vec<String>,
+    #[serde(default)]
+    pub(crate) bound_tokens: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -882,6 +994,8 @@ pub(crate) struct CredentialProfileUpdateSubmission {
     pub(crate) ssh: String,
     #[serde(default)]
     pub(crate) registries: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) bound_tokens: Option<Vec<String>>,
     /// The environments a confirmation dialog listed, space-separated;
     /// absent from the edit itself (#6339).
     #[serde(default)]
@@ -934,6 +1048,32 @@ pub(crate) struct CredentialRegistrySubmission {
     #[serde(default)]
     pub(crate) token_endpoint: String,
     pub(crate) password: String,
+    #[serde(default)]
+    pub(crate) expiration_utc: String,
+}
+
+// Deliberately not Debug: submitted host-bound token material must not enter
+// derived diagnostics or a retained form model.
+#[derive(Deserialize)]
+pub(crate) struct CredentialBoundSubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) presentation: String,
+    #[serde(default)]
+    pub(crate) hosts: String,
+    #[serde(default)]
+    pub(crate) headers: String,
+    #[serde(default)]
+    pub(crate) scheme: String,
+    #[serde(default)]
+    pub(crate) env_var: String,
+    #[serde(default)]
+    pub(crate) prefix: String,
+    #[serde(default)]
+    pub(crate) username: String,
+    pub(crate) token: String,
     #[serde(default)]
     pub(crate) expiration_utc: String,
 }
@@ -3060,6 +3200,20 @@ impl SecretRow {
             .unwrap_or("")
     }
 
+    pub(crate) fn presentation_kind(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.presentation_kind)
+            .unwrap_or("header")
+    }
+
+    pub(crate) fn username(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.username.as_str())
+            .unwrap_or("")
+    }
+
     pub(crate) fn prefix(&self) -> &str {
         self.binding
             .as_ref()
@@ -3103,6 +3257,8 @@ pub(crate) struct SecretProjectsPageView {
 pub(crate) struct SecretFormView {
     pub(crate) key: String,
     pub(crate) key_error: String,
+    pub(crate) delivery: String,
+    pub(crate) presentation: String,
     pub(crate) preset: String,
     pub(crate) preset_error: String,
     pub(crate) hosts: String,
@@ -3111,6 +3267,8 @@ pub(crate) struct SecretFormView {
     pub(crate) header_error: String,
     pub(crate) scheme: String,
     pub(crate) scheme_error: String,
+    pub(crate) username: String,
+    pub(crate) username_error: String,
     pub(crate) prefix: String,
     pub(crate) prefix_error: String,
     pub(crate) value_error: String,
@@ -3127,6 +3285,7 @@ impl SecretFormView {
             || !self.hosts_error.is_empty()
             || !self.header_error.is_empty()
             || !self.scheme_error.is_empty()
+            || !self.username_error.is_empty()
             || !self.prefix_error.is_empty()
             || !self.value_error.is_empty()
             || !self.form_error.is_empty()
@@ -3135,11 +3294,52 @@ impl SecretFormView {
     pub(crate) fn has_sent_as_errors(&self) -> bool {
         !self.header_error.is_empty()
             || !self.scheme_error.is_empty()
+            || !self.username_error.is_empty()
             || !self.prefix_error.is_empty()
     }
 
     pub(crate) fn is_row_action(&self, key: &str, mode: &str) -> bool {
         self.action_key == key && self.action_mode == mode
+    }
+
+    /// Selected delivery mode in the Add Secret dialog (`"plain"` or `"bound"`).
+    pub(crate) fn selected_delivery(&self) -> &str {
+        if self.delivery == "bound" {
+            return "bound";
+        }
+        if self.delivery == "plain" {
+            return "plain";
+        }
+        if !self.preset.is_empty()
+            || !self.hosts.is_empty()
+            || !self.header.is_empty()
+            || !self.scheme.is_empty()
+            || !self.username.is_empty()
+            || !self.prefix.is_empty()
+            || matches!(self.presentation.as_str(), "basic" | "basic_user")
+            || !self.hosts_error.is_empty()
+            || !self.preset_error.is_empty()
+            || self.has_sent_as_errors()
+        {
+            "bound"
+        } else {
+            "plain"
+        }
+    }
+
+    /// Selected presentation mode (`"header"`, `"basic"`, or `"basic_user"`),
+    /// falling back to `fallback` (or `"header"`).
+    pub(crate) fn selected_presentation<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if matches!(
+            self.presentation.as_str(),
+            "header" | "basic" | "basic_user"
+        ) {
+            &self.presentation
+        } else if matches!(fallback, "header" | "basic" | "basic_user") {
+            fallback
+        } else {
+            "header"
+        }
     }
 }
 
@@ -3147,6 +3347,7 @@ impl SecretFormView {
 #[derive(Default)]
 pub(crate) struct PersonalSecretsPageView {
     pub(crate) creation_return_url: String,
+    pub(crate) credentials_url: String,
     pub(crate) reload_url: String,
     pub(crate) account_id: String,
     pub(crate) secrets: Vec<SecretRow>,
@@ -3160,6 +3361,61 @@ pub(crate) struct PersonalSecretsPageView {
     pub(crate) first_page_url: String,
     pub(crate) next_page_url: String,
     pub(crate) action_query: String,
+}
+
+impl PersonalSecretsPageView {
+    pub(crate) fn edit_delivery(&self, active: bool, row: &SecretRow) -> &str {
+        if active {
+            match self.form.delivery.as_str() {
+                "plain" => "plain",
+                "bound" => "bound",
+                _ if self.form.action_mode == "plain" => "plain",
+                _ if row.is_bound() => "bound",
+                _ => "plain",
+            }
+        } else if row.is_bound() {
+            "bound"
+        } else {
+            "plain"
+        }
+    }
+
+    pub(crate) fn edit_presentation<'a>(&'a self, active: bool, row: &'a SecretRow) -> &'a str {
+        let default = if row.is_bound() {
+            row.presentation_kind()
+        } else {
+            "header"
+        };
+        if active {
+            self.form.selected_presentation(default)
+        } else {
+            default
+        }
+    }
+
+    pub(crate) fn edit_preset<'a>(&'a self, active: bool, row: &'a SecretRow) -> &'a str {
+        if active {
+            self.form.preset.as_str()
+        } else {
+            row.preset()
+        }
+    }
+
+    pub(crate) fn add_delivery(&self) -> &str {
+        if self.active_dialog == "add-secret" {
+            self.form.selected_delivery()
+        } else {
+            "plain"
+        }
+    }
+
+    pub(crate) fn add_presentation(&self) -> &str {
+        if self.active_dialog == "add-secret" {
+            self.form.selected_presentation("header")
+        } else {
+            "header"
+        }
+    }
 }
 
 impl fmt::Debug for PersonalSecretsPageView {
@@ -3216,6 +3472,10 @@ pub(crate) struct SecretSetSubmission {
     #[serde(default)]
     pub(crate) mode: String,
     #[serde(default)]
+    pub(crate) delivery: String,
+    #[serde(default)]
+    pub(crate) presentation: String,
+    #[serde(default)]
     pub(crate) preset: String,
     #[serde(default)]
     pub(crate) hosts: String,
@@ -3223,6 +3483,8 @@ pub(crate) struct SecretSetSubmission {
     pub(crate) header: String,
     #[serde(default)]
     pub(crate) scheme: String,
+    #[serde(default)]
+    pub(crate) username: String,
     #[serde(default)]
     pub(crate) prefix: String,
     #[serde(default)]
@@ -3592,6 +3854,7 @@ mod secret_debug_tests {
             error: String::new(),
             retained_name: MARKER.into(),
             retained_registry: RetainedRegistryForm::default(),
+            retained_bound: RetainedBoundForm::default(),
             github_notice_deferred: false,
             sendblue_pairing: None,
         };
