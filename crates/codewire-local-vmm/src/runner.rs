@@ -40,7 +40,7 @@ use crate::ch_api::{ChApiClient, ChApiError};
 use crate::cloud_hypervisor::{
     CloudHypervisorConfig, CloudHypervisorConfigError, CommandSpec, VirtioFsConfig,
 };
-use crate::cw_runtime::{AdmittedCwRuntimeDisk, CwRuntimeError, CwRuntimeStore};
+use crate::cw_runtime::{AdmittedCwRuntimeDisk, CwRuntimeError};
 use crate::direct_share::{AdmittedDirectShare, DirectShareRequest};
 use crate::egress_broker::{
     EGRESS_BROKER_BOOTSTRAP_FD, EGRESS_BROKER_CONFINE_MESSAGE,
@@ -657,7 +657,7 @@ impl CloudHypervisorRunner {
             revalidate_setup_disk(setup, prepared.request.setup)?;
         }
         if let Some(disk) = &prepared.cw_runtime_disk {
-            CwRuntimeStore::create(self.cw_runtime_root())?.revalidate_attachment(disk)?;
+            self.open_cw_runtime_store()?.revalidate_attachment(disk)?;
         }
         if let (Some(attachment), Some(disk)) = (&prepared.request.image_disk, &prepared.image_disk)
         {
@@ -924,7 +924,7 @@ impl CloudHypervisorRunner {
         let cw_runtime_disk = state
             .cw_runtime_disk
             .as_ref()
-            .map(|disk| CwRuntimeStore::create(&self.state_root)?.revalidate_attachment(disk))
+            .map(|disk| self.open_cw_runtime_store()?.revalidate_attachment(disk))
             .transpose()?;
         state.state_disk.revalidate(&paths.state_disk)?;
         if let Some(docker_disk) = &state.docker_disk {

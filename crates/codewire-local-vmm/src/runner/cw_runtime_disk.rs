@@ -25,15 +25,22 @@ impl CloudHypervisorRunner {
         self.cw_runtime_root.as_ref().unwrap_or(&self.state_root)
     }
 
+    pub(super) fn open_cw_runtime_store(
+        &self,
+    ) -> Result<crate::cw_runtime::CwRuntimeStore, crate::cw_runtime::CwRuntimeError> {
+        if self.cw_runtime_root.is_some() {
+            crate::cw_runtime::CwRuntimeStore::open_existing(self.cw_runtime_root())
+        } else {
+            crate::cw_runtime::CwRuntimeStore::create(self.cw_runtime_root())
+        }
+    }
+
     pub(super) fn open_cw_runtime_disk(
         &self,
         generation: Option<&str>,
     ) -> Result<Option<crate::cw_runtime::AdmittedCwRuntimeDisk>, RunnerError> {
         Ok(generation
-            .map(|generation| {
-                crate::cw_runtime::CwRuntimeStore::create(self.cw_runtime_root())?
-                    .open_catalog(generation)
-            })
+            .map(|generation| self.open_cw_runtime_store()?.open_catalog(generation))
             .transpose()?)
     }
 }

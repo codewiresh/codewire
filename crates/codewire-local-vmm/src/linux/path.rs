@@ -195,8 +195,7 @@ impl PrivateRoot {
             path: self.path.join(relative),
             source,
         })?;
-        if !metadata.is_dir() || metadata.uid() != current_uid() || metadata.mode() & 0o777 != mode
-        {
+        if !directory_metadata_admitted(&metadata, mode) {
             return Err(unsafe_directory(&self.path.join(relative), &metadata, mode));
         }
         Ok(file)
@@ -242,15 +241,13 @@ impl PrivateRoot {
             path: self.path.join(relative),
             source,
         })?;
-        let mode = metadata.mode();
-        if !metadata.file_type().is_file()
-            || metadata.uid() != current_uid()
-            || metadata.nlink() != 1
-            || mode & 0o022 != 0
-            || require_executable && mode & 0o100 == 0
-            || expected_size.is_some_and(|size| metadata.len() != size)
-            || exact_permissions.is_some_and(|permissions| mode & 0o777 != permissions)
-        {
+        if !regular_file_metadata_admitted(
+            &metadata,
+            writable,
+            expected_size,
+            require_executable,
+            exact_permissions,
+        ) {
             return Err(PathError::UnsafeFile(self.path.join(relative)));
         }
         Ok(ConfinedFile {
@@ -649,8 +646,114 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+fn overflow_uid() -> u32 {
+    static OVERFLOW_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *OVERFLOW_UID.get_or_init(|| {
+        fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .unwrap_or(65534)
+    })
+}
+
+/// Whether `uid` is an admitted owner of a pre-baked container-image catalog
+/// record persisted across Pod upgrades (`current_uid()`, `0` when root-sealed,
+/// or user-namespace `overflowuid` under `hostUsers: false` when non-root).
+pub(crate) fn is_admitted_baked_catalog_uid(uid: u32) -> bool {
+    let current = current_uid();
+    uid == current || (current != 0 && (uid == 0 || uid == overflow_uid()))
+}
+
+fn directory_metadata_admitted(metadata: &Metadata, expected_mode: u32) -> bool {
+    directory_mode_and_uid_admitted(
+        metadata.is_dir(),
+        metadata.uid(),
+        metadata.mode() & 0o777,
+        current_uid(),
+        overflow_uid(),
+        expected_mode,
+    )
+}
+
+fn directory_mode_and_uid_admitted(
+    is_dir: bool,
+    uid: u32,
+    perm: u32,
+    current: u32,
+    overflow: u32,
+    expected_mode: u32,
+) -> bool {
+    if !is_dir {
+        return false;
+    }
+    if uid == current && (perm == expected_mode || (expected_mode == 0o700 && perm == 0o500)) {
+        return true;
+    }
+    let root_owned = current != 0 && (uid == 0 || uid == overflow);
+    expected_mode == 0o700 && root_owned && perm == 0o555
+}
+
+fn regular_file_metadata_admitted(
+    metadata: &Metadata,
+    writable: bool,
+    expected_size: Option<u64>,
+    require_executable: bool,
+    exact_permissions: Option<u32>,
+) -> bool {
+    regular_file_mode_and_uid_admitted(
+        metadata.file_type().is_file(),
+        metadata.uid(),
+        metadata.mode(),
+        metadata.nlink(),
+        metadata.len(),
+        current_uid(),
+        overflow_uid(),
+        writable,
+        expected_size,
+        require_executable,
+        exact_permissions,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn regular_file_mode_and_uid_admitted(
+    is_file: bool,
+    uid: u32,
+    mode: u32,
+    nlink: u64,
+    len: u64,
+    current: u32,
+    overflow: u32,
+    writable: bool,
+    expected_size: Option<u64>,
+    require_executable: bool,
+    exact_permissions: Option<u32>,
+) -> bool {
+    if !is_file || nlink != 1 || expected_size.is_some_and(|size| len != size) {
+        return false;
+    }
+    if uid == current {
+        return mode & 0o022 == 0
+            && (!require_executable || mode & 0o100 != 0)
+            && exact_permissions.is_none_or(|permissions| mode & 0o777 == permissions);
+    }
+    let root_owned = current != 0 && (uid == 0 || uid == overflow);
+    if writable || !root_owned || mode & 0o222 != 0 {
+        return false;
+    }
+    if require_executable && mode & 0o111 != 0o111 {
+        return false;
+    }
+    match exact_permissions {
+        Some(0o500) => mode & 0o777 == 0o555,
+        Some(0o400) => mode & 0o777 == 0o444,
+        Some(permissions) => mode & 0o777 == permissions,
+        None => true,
+    }
+}
+
 fn validate_private_directory(path: &Path, metadata: &Metadata) -> Result<(), PathError> {
-    if !metadata.is_dir() || metadata.uid() != current_uid() || metadata.mode() & 0o777 != 0o700 {
+    if !directory_metadata_admitted(metadata, 0o700) {
         return Err(unsafe_directory(path, metadata, 0o700));
     }
     Ok(())
@@ -1008,5 +1111,108 @@ mod tests {
         );
         assert_eq!(fs::read(root.path().join("published")).unwrap(), b"first");
         assert_eq!(fs::read(root.path().join("second")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn immutable_root_and_overflow_uid_objects_are_admitted_read_only_only() {
+        // Root (0) and userns overflowuid (65534) 0555 directories are admitted for uid 1000.
+        assert!(directory_mode_and_uid_admitted(
+            true, 0, 0o555, 1000, 65534, 0o700
+        ));
+        assert!(directory_mode_and_uid_admitted(
+            true, 65534, 0o555, 1000, 65534, 0o700
+        ));
+        // Writable root directories (0755) or foreign unprivileged owners (2000) are refused.
+        assert!(!directory_mode_and_uid_admitted(
+            true, 0, 0o755, 1000, 65534, 0o700
+        ));
+        assert!(!directory_mode_and_uid_admitted(
+            true, 2000, 0o555, 1000, 65534, 0o700
+        ));
+        // When running as root (0), overflowuid (65534) is not admitted.
+        assert!(!directory_mode_and_uid_admitted(
+            true, 65534, 0o555, 0, 65534, 0o700
+        ));
+
+        // 0444 data and 0555 executable files owned by 0 or 65534 are admitted read-only.
+        assert!(regular_file_mode_and_uid_admitted(
+            true,
+            0,
+            0o100444,
+            1,
+            16,
+            1000,
+            65534,
+            false,
+            Some(16),
+            false,
+            Some(0o400)
+        ));
+        assert!(regular_file_mode_and_uid_admitted(
+            true,
+            65534,
+            0o100555,
+            1,
+            32,
+            1000,
+            65534,
+            false,
+            Some(32),
+            true,
+            Some(0o500)
+        ));
+        // Any write bit (0644), writable open, hardlink (nlink=2), or foreign uid is refused.
+        assert!(!regular_file_mode_and_uid_admitted(
+            true,
+            0,
+            0o100644,
+            1,
+            16,
+            1000,
+            65534,
+            false,
+            Some(16),
+            false,
+            Some(0o400)
+        ));
+        assert!(!regular_file_mode_and_uid_admitted(
+            true,
+            0,
+            0o100444,
+            1,
+            16,
+            1000,
+            65534,
+            true,
+            Some(16),
+            false,
+            Some(0o400)
+        ));
+        assert!(!regular_file_mode_and_uid_admitted(
+            true,
+            0,
+            0o100444,
+            2,
+            16,
+            1000,
+            65534,
+            false,
+            Some(16),
+            false,
+            Some(0o400)
+        ));
+        assert!(!regular_file_mode_and_uid_admitted(
+            true,
+            2000,
+            0o100444,
+            1,
+            16,
+            1000,
+            65534,
+            false,
+            Some(16),
+            false,
+            Some(0o400)
+        ));
     }
 }

@@ -90,7 +90,7 @@ pub(super) fn resolve_cw_runtime(
                     return Err(CwRuntimeError::InvalidManifest.into());
                 }
                 let runtime_root = PrivateRoot::open(runtime_dir)?;
-                let store = CwRuntimeStore::create(&runtime_root)?;
+                let store = CwRuntimeStore::open_existing(&runtime_root)?;
                 let admitted = store.open_catalog(&baked.generation)?;
                 let active = admitted
                     .manifest
@@ -299,5 +299,51 @@ mod tests {
             resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock).unwrap();
         assert_eq!(resolved_root, engine_root);
         assert!(engine_root.join("cw-runtimes/catalogs").exists());
+    }
+
+    fn set_tree_dir_mode(dir: &Path, mode: u32) {
+        if mode & 0o200 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                set_tree_dir_mode(&entry.path(), mode);
+            }
+        }
+        if mode & 0o200 == 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn baked_catalog_resolves_without_mkdir_on_read_only_tree() {
+        let scratch = tempfile::tempdir().unwrap();
+        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime_dir = scratch.path().join("runtime");
+        let engine_root = scratch.path().join("state-runtime");
+        fs::create_dir(&engine_root).unwrap();
+        fs::set_permissions(&engine_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = fixture_runtime_dir(&runtime_dir);
+
+        let baked_gen = prepare_baked_catalog(&paths).unwrap();
+        set_tree_dir_mode(&runtime_dir, 0o500);
+
+        let (resolved_root, resolved_gen) =
+            resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock).unwrap();
+        assert_eq!(resolved_root, runtime_dir);
+        assert_eq!(resolved_gen, baked_gen);
+
+        let ro_root = PrivateRoot::open(&runtime_dir).unwrap();
+        let disk = CwRuntimeStore::open_existing(&ro_root)
+            .unwrap()
+            .open_catalog(&baked_gen)
+            .unwrap();
+        CwRuntimeStore::open_existing(&ro_root)
+            .unwrap()
+            .revalidate_attachment(&disk)
+            .unwrap();
+
+        set_tree_dir_mode(&runtime_dir, 0o700);
     }
 }

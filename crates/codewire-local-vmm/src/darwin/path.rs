@@ -775,6 +775,10 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+pub(crate) fn is_admitted_baked_catalog_uid(uid: u32) -> bool {
+    uid == current_uid()
+}
+
 /// The refusal for a directory that is not this user's own with exactly
 /// `expected_mode`, naming what was found (#3271).
 fn unsafe_directory(path: &Path, metadata: &Metadata, expected_mode: u32) -> PathError {

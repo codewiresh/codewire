@@ -194,7 +194,7 @@ impl AdmittedCwRuntimeDisk {
             || self.path.parent().and_then(Path::file_name)
                 != Some(std::ffi::OsStr::new(&self.generation))
             || self.identity.size != self.manifest.disk.size
-            || self.identity.mode != 0o100400
+            || !matches!(self.identity.mode, 0o100400 | 0o100444)
             || self.identity.links != 1
         {
             return Err(CwRuntimeError::InvalidManifest);
@@ -293,6 +293,22 @@ impl CwRuntimeStore {
             Ok(PrivateRoot::open(
                 &store.ensure_dir(Path::new(name), 0o700)?,
             )?)
+        };
+        Ok(Self {
+            assets: directory("assets")?,
+            catalogs: directory("catalogs")?,
+            staging: directory("staging")?,
+            root: store,
+        })
+    }
+
+    /// Open an already-initialized `cw-runtimes` store without calling `mkdirat`
+    /// (`ensure_dir`), so pre-baked image catalogs open cleanly on read-only
+    /// root filesystems (`readOnlyRootFilesystem: true`).
+    pub fn open_existing(engine_root: &PrivateRoot) -> Result<Self, CwRuntimeError> {
+        let store = PrivateRoot::open(&engine_root.path().join("cw-runtimes"))?;
+        let directory = |name: &str| -> Result<PrivateRoot, CwRuntimeError> {
+            Ok(PrivateRoot::open(&store.path().join(name))?)
         };
         Ok(Self {
             assets: directory("assets")?,

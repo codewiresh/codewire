@@ -36,4 +36,15 @@ USER 1000:1000
 # time so cold standard Pod boots open it directly from page cache instead of
 # copying runtime.pack and running mkfs.ext4 + debugfs on the sandbox PVC.
 RUN /usr/local/bin/cw __pod-runtime-prepare-catalog
+
+# Seal the entire /opt/codewire/runtime tree root-owned and non-writable
+# (0555 directories and executables, 0444 data) so the Pod's uid 1000 user
+# cannot chmod, replace, or mutate Cloud Hypervisor, vmlinux, or runtime.raw.
+USER 0:0
+RUN chown -R 0:0 /opt/codewire/runtime && \
+    find /opt/codewire/runtime -type d -exec chmod 0555 {} + && \
+    find /opt/codewire/runtime -type f -perm /0100 -exec chmod 0555 {} + && \
+    find /opt/codewire/runtime -type f ! -perm /0100 -exec chmod 0444 {} +
+
+USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/cw", "__pod-runtime"]

@@ -94,7 +94,11 @@ fn revalidate_persisted_cw_runtime_attachment(
     disk: &AdmittedCwRuntimeDisk,
     hosted: bool,
 ) -> Result<(), RunnerError> {
-    let store = CwRuntimeStore::create(cw_runtime_root)?;
+    let store = if baked_cw_runtime_root {
+        CwRuntimeStore::open_existing(cw_runtime_root)?
+    } else {
+        CwRuntimeStore::create(cw_runtime_root)?
+    };
     if !hosted {
         store.revalidate_attachment(disk)?;
         return Ok(());
@@ -107,16 +111,18 @@ fn revalidate_persisted_cw_runtime_attachment(
     // For on-volume PVC catalogs (`!baked_cw_runtime_root`), every on-volume
     // file attribute including `inode` must still match across mounts. For a
     // pre-baked catalog inside the signed `pod-runtime` container image
-    // (`baked_cw_runtime_root`), a new Pod's overlayfs (especially on another
-    // node) legitimately assigns a fresh `st_dev` and `st_ino` while
-    // `store.open_catalog` has already verified the ext4 image's full
+    // (`baked_cw_runtime_root`), a new Pod's overlayfs or user namespace
+    // (`0:0 0444` / `overflowuid` vs pre-hardening `1000:1000 0400`) may assign
+    // new `st_dev`/`st_ino`/`st_uid`/`st_mode` while `store.open_catalog` has
+    // already verified strict immutable ownership plus the ext4 image's full
     // cryptographic SHA-256 and exact byte length against `manifest.disk`
     // (#5602, #6647).
     let identity_matches = if baked_cw_runtime_root {
         admitted.identity.size == disk.identity.size
-            && admitted.identity.uid == disk.identity.uid
-            && admitted.identity.mode == disk.identity.mode
-            && admitted.identity.links == disk.identity.links
+            && admitted.identity.links == 1
+            && disk.identity.links == 1
+            && (disk.identity.uid == admitted.identity.uid
+                || crate::host::path::is_admitted_baked_catalog_uid(disk.identity.uid))
     } else {
         admitted.identity.same_file_across_mount(&disk.identity)
     };
