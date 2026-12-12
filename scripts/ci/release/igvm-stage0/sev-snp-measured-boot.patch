@@ -1,0 +1,682 @@
+--- a/stage0/src/hal/base/mod.rs
++++ b/stage0/src/hal/base/mod.rs
+@@ -22,11 +22,8 @@
+ };
+ 
+ pub use mmio::*;
+-use oak_attestation::dice::DiceAttester;
+-use oak_dice::evidence::TeePlatform;
+ use oak_hal::PageAssignment;
+ use oak_linux_boot_params::BootE820Entry;
+-use oak_stage0_dice::DerivedKey;
+ use x86_64::{
+     registers::model_specific::Msr,
+     structures::{
+@@ -106,7 +103,6 @@
+     fn initialize_platform(_zero_page: &ZeroPage) {}
+ 
+     fn accept_memory_ranges(_ranges: &[Range<u64>]) {}
+-    type Attester = DiceAttester;
+ 
+     fn prefill_e820_table(_: &mut [BootE820Entry]) -> Result<Option<usize>, &'static str> {
+         Ok(None)
+@@ -120,23 +116,6 @@
+ 
+     fn populate_zero_page(_zero_page: &mut ZeroPage) {}
+ 
+-    fn get_attester() -> Result<Self::Attester, &'static str> {
+-        oak_stage0_dice::generate_initial_dice_data(
+-            oak_stage0_dice::mock_attestation_report,
+-            Self::tee_platform(),
+-        )?
+-        .try_into()
+-        .map_err(|_| "couldn't convert initial DICE evidence to an attester")
+-    }
+-
+-    fn get_derived_key() -> Result<Option<DerivedKey>, &'static str> {
+-        oak_stage0_dice::mock_derived_key().map(Some)
+-    }
+-
+-    fn tee_platform() -> TeePlatform {
+-        TeePlatform::None
+-    }
+-
+     fn validate_measured_boot(
+         _cmdline: &[u8],
+         _initrd_digest: &[u8],
+@@ -157,14 +136,3 @@
+         unsafe { Msr::new(msr).write(value) }
+     }
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use crate::hal::FirmwarePlatform;
+-
+-    #[test]
+-    fn get_derived_key_returns_some() {
+-        assert!(Base::get_derived_key().unwrap().is_some());
+-    }
+-}
+--- a/stage0/src/hal/mod.rs
++++ b/stage0/src/hal/mod.rs
+@@ -21,13 +21,8 @@
+ pub use base::Base;
+ #[cfg(test)]
+ use mockall;
+-use oak_attestation_types::{
+-    attester::Attester, transparent_attester::TransparentAttester, util::Serializable,
+-};
+-use oak_dice::evidence::TeePlatform;
+ pub use oak_hal::{Mmio, PageAssignment};
+ use oak_linux_boot_params::BootE820Entry;
+-use oak_stage0_dice::DerivedKey;
+ 
+ use crate::{acpi::tables::AcpiTables, zero_page::ZeroPage};
+ 
+@@ -71,12 +66,8 @@
+ #[cfg(test)]
+ pub use test_mocks::MockPlatform;
+ 
+-#[cfg_attr(test, mockall::automock(
+-    type Attester = <Base as FirmwarePlatform>::Attester;
+-))]
++#[cfg_attr(test, mockall::automock)]
+ pub trait FirmwarePlatform {
+-    type Attester: Attester + TransparentAttester + Serializable;
+-
+     /// Platform-specific initialization.
+     ///
+     /// This gets executed after `early_initialize_platform()` and some other
+@@ -119,25 +110,6 @@
+     /// Example: locations of the SEV Secrets and CPUID pages.
+     fn populate_zero_page(zero_page: &mut ZeroPage);
+ 
+-    /// Returns an attester that can be used to extend the attestation
+-    /// information with an event log entry and serialize the attestation data
+-    /// so that it can be passed to the next boot stage.
+-    fn get_attester() -> Result<Self::Attester, &'static str>;
+-
+-    /// Requests a derived key.
+-    ///
+-    /// The key is derived from the VCEK. The key derivation mixes in the VM
+-    /// launch measurement and guest policy and uses VMPL0.
+-    ///
+-    /// We use this key as the unique device secret for deriving compound
+-    /// devices identifiers for each layer, and eventually a sealing key in
+-    /// the last layer.
+-    ///
+-    /// Returns `None` if the platform does not support a unique device secret.
+-    fn get_derived_key() -> Result<Option<DerivedKey>, &'static str>;
+-
+-    fn tee_platform() -> TeePlatform;
+-
+     // Validate required components for measured boot. In SEV-SNP, these launch
+     // primitives are found in the kernel hashes table
+     fn validate_measured_boot(
+--- a/stage0/src/lib.rs
++++ b/stage0/src/lib.rs
+@@ -21,21 +21,11 @@
+ 
+ extern crate alloc;
+ 
+-use alloc::{boxed::Box, format, vec::Vec};
++use alloc::{boxed::Box, vec::Vec};
+ use core::{mem::MaybeUninit, panic::PanicInfo};
+ 
+ use linked_list_allocator::LockedHeap;
+-use oak_attestation_types::{
+-    transparent_attester::TransparentAttester,
+-    util::{Serializable, encode_length_delimited_proto, try_decode_length_delimited_proto},
+-};
+-use oak_dice::evidence::{
+-    DICE_DATA_ATTESTATION_PARAM, DICE_DATA_CMDLINE_PARAM, DICE_DATA_LENGTH_CMDLINE_PARAM,
+-    EVENTLOG_CMDLINE_PARAM, STAGE0_DICE_PROTO_MAGIC,
+-};
+-use oak_linux_boot_params::{BootE820Entry, E820EntryType};
+-use oak_proto_rust::oak::attestation::v1::DiceData;
+-use oak_stage0_dice::derive_sealing_cdi;
++use oak_linux_boot_params::E820EntryType;
+ use sha2::{Digest, Sha256};
+ use x86_64::{
+     PhysAddr, VirtAddr,
+@@ -47,7 +37,6 @@
+         paging::{PageSize, Size1GiB, Size4KiB},
+     },
+ };
+-use zerocopy::IntoBytes;
+ use zeroize::Zeroize;
+ 
+ mod acpi;
+@@ -132,12 +121,6 @@
+ /// We create an identity map for the first 1GiB of memory.
+ const TOP_OF_VIRTUAL_MEMORY: u64 = Size1GiB::SIZE;
+ 
+-// Default memory page size on x86_64.
+-const PAGE_SIZE: usize = Size4KiB::SIZE as usize;
+-
+-// Double page size for items larger than the PAGE_SIZE limit.
+-const DOUBLE_PAGE_SIZE: usize = PAGE_SIZE * 2;
+-
+ /// BDA is 256 bytes.
+ #[unsafe(link_section = ".bda")]
+ static mut BDA: [MaybeUninit<u8>; 0x100] = [MaybeUninit::uninit(); 0x100];
+@@ -214,11 +197,7 @@
+     // allocator before this point will fail.
+     allocator::init_global_allocator(zero_page.e820_table());
+ 
+-    #[cfg(feature = "sev_kernel_hashes")]
+-    let (setup_data, setup_data_sha2_256_digest) =
+-        zero_page.try_fill_hdr_from_setup_data(&mut fwcfg).unwrap_or_default();
+-    #[cfg(not(feature = "sev_kernel_hashes"))]
+-    let (_, setup_data_sha2_256_digest) =
++    let (setup_data, _setup_data_sha2_256_digest) =
+         zero_page.try_fill_hdr_from_setup_data(&mut fwcfg).unwrap_or_default();
+ 
+     P::populate_zero_page(&mut zero_page);
+@@ -241,9 +220,6 @@
+     let mut acpi_digest = Sha256::default();
+     let rsdp = acpi::build_acpi_tables(&mut fwcfg, &mut acpi_digest, pci_windows).unwrap();
+     zero_page.set_acpi_rsdp_addr(PhysAddr::new(rsdp.as_u64()));
+-    let acpi_digest = acpi_digest.finalize();
+-    let mut acpi_sha2_256_digest = Measurement::default();
+-    acpi_sha2_256_digest[..].copy_from_slice(&acpi_digest[..]);
+ 
+     // Safety: this is the only place where we try to load a kernel, so the
+     // backing memory is unused.
+@@ -255,30 +231,30 @@
+         )
+     }
+     .unwrap();
+-    let kernel_sha2_256_digest = kernel.measure();
+ 
+-    let ram_disk_sha2_256_digest =
++    let ram_disk_sha2_256_digest: Measurement =
+         initramfs::try_load_initial_ram_disk(&mut fwcfg, zero_page.e820_table(), &kernel)
+             .map(|ram_disk| {
+                 zero_page.set_initial_ram_disk(ram_disk);
+                 ram_disk.measure()
+             })
+-            .unwrap_or_default();
++            .unwrap_or_else(|| Sha256::digest([]).into());
+ 
+-    #[cfg(feature = "sev_kernel_hashes")]
+     {
+         // Move `setup_data` into this block so it is freed from the short-term
+         // heap as soon as validation finishes.
+         let setup_data = setup_data;
+-        // Before writing these values to the event log, if a kernel hashes
+-        // table was supplied, do a quick check to verify that the launch
+-        // primitives are valid via measured direct boot
+-        assert!(P::validate_measured_boot(
+-            kernel_cmdline.as_bytes(),
+-            &ram_disk_sha2_256_digest,
+-            &setup_data,
+-            kernel.as_bytes()
+-        ));
++        // Strictly validate the fw_cfg kernel, initrd, and cmdline against the
++        // hardware-measured SEV-SNP hash table before booting the guest kernel.
++        assert!(
++            P::validate_measured_boot(
++                kernel_cmdline.as_bytes(),
++                &ram_disk_sha2_256_digest,
++                &setup_data,
++                kernel.as_bytes()
++            ),
++            "SEV-SNP measured boot hash verification failed"
++        );
+     }
+ 
+     // QEMU assumes all SEV VMs use OVMF, and leaves type_of_loader 0x00. This
+@@ -286,174 +262,9 @@
+     // stage1 loads smoothly.
+     zero_page.set_type_of_loader(zero_page::BOOT_LOADER_TYPE_UNDEFINED);
+ 
+-    let memory_map_sha2_256_digest = zero_page.e820_table().measure();
+-
+-    let stage0_event_proto = oak_proto_rust::oak::attestation::v1::Stage0Measurements {
+-        setup_data_digest: setup_data_sha2_256_digest.as_bytes().to_vec(),
+-        kernel_measurement: kernel_sha2_256_digest.as_bytes().to_vec(),
+-        ram_disk_digest: ram_disk_sha2_256_digest.as_bytes().to_vec(),
+-        memory_map_digest: memory_map_sha2_256_digest.as_bytes().to_vec(),
+-        acpi_digest: acpi_sha2_256_digest.as_bytes().to_vec(),
+-        kernel_cmdline: kernel_cmdline.clone(),
+-    };
+-
+-    let kernel_commandline_digest = cmdline.measure();
+-
+-    // Introduce transparent measurements (i.e. measurements that do not contain
+-    // sensitive data).
+-    let stage0_transparent_event_proto =
+-        oak_proto_rust::oak::attestation::v1::Stage0TransparentMeasurements {
+-            setup_data_digest: stage0_event_proto.setup_data_digest.clone(),
+-            kernel_measurement: stage0_event_proto.kernel_measurement.clone(),
+-            ram_disk_digest: stage0_event_proto.ram_disk_digest.clone(),
+-            memory_map_digest: stage0_event_proto.memory_map_digest.clone(),
+-            acpi_digest: stage0_event_proto.acpi_digest.clone(),
+-            kernel_cmdline_digest: kernel_commandline_digest.as_bytes().to_vec(),
+-        };
+-
+-    // Use the root derived key as the UDS (unique device secret) for deriving
+-    // sealing keys, if supported by the platform.
+-    let cdi = P::get_derived_key().expect("couldn't get derived key").map(|mut uds| {
+-        let cdi = derive_sealing_cdi(&uds, &stage0_event_proto);
+-        // Zero out the UDS.
+-        uds.zeroize();
+-        cdi
+-    });
+-
+-    // Generate Stage0 Event Log data.
+-    let stage0_event = oak_stage0_dice::encode_stage0_event(stage0_event_proto);
+-    let event_sha2_256_digest = Sha256::digest(&stage0_event).to_vec();
+-    let event_log_proto = {
+-        let mut base = oak_proto_rust::oak::attestation::v1::EventLog::default();
+-        base.encoded_events.push(stage0_event.to_vec());
+-        base
+-    };
+-
+-    // Generate Stage0 Transparent Event Log data.
+-    // TODO: b/452735395 - Update the attester to accept the new transparent
+-    // event.
+-    let stage0_transparent_event =
+-        oak_stage0_dice::encode_stage0_transparent_event(stage0_transparent_event_proto);
+-    let transparent_event_sha2_256_digest = Sha256::digest(&stage0_transparent_event).to_vec();
+-
+-    log::debug!("Kernel image digest: sha2-256:{}", hex::encode(kernel_sha2_256_digest));
+-    log::debug!("Kernel setup data digest: sha2-256:{}", hex::encode(setup_data_sha2_256_digest));
+-    log::debug!("Kernel command-line: {}", kernel_cmdline);
+-    log::debug!("Initial RAM disk digest: sha2-256:{}", hex::encode(ram_disk_sha2_256_digest));
+-    log::debug!("ACPI table generation digest: sha2-256:{}", hex::encode(acpi_sha2_256_digest));
+-    log::debug!("E820 table digest: sha2-256:{}", hex::encode(memory_map_sha2_256_digest));
+-    log::debug!("Event digest: sha2-256:{}", hex::encode(event_sha2_256_digest));
+-    log::debug!(
+-        "Transparent event digest: sha2-256:{}",
+-        hex::encode(transparent_event_sha2_256_digest)
+-    );
+-
+-    let mut attester = P::get_attester().expect("couldn't get a valid attester");
+-    attester
+-        .extend_transparent(&stage0_event[..], &stage0_transparent_event[..])
+-        .expect("couldn't extend attester");
+-    let mut serialized_attestation_data = attester.serialize();
+-
+-    let mut attestation_data: DiceData =
+-        try_decode_length_delimited_proto(&serialized_attestation_data[..])
+-            .expect("couldn't decode attestation data");
+-
+-    let mut attestation_data_struct =
+-        oak_stage0_dice::dice_data_proto_to_stage0_dice_data(&attestation_data)
+-            .expect("couldn't create attestation data struct");
+-
+-    // Zero out the copy of the private key in the proto that we just created if
+-    // it exists.
+-    if let Some(certificate_authority) = attestation_data.certificate_authority.as_mut() {
+-        certificate_authority.eca_private_key.zeroize()
+-    };
+-
+-    if let Some(mut cdi) = cdi {
+-        attestation_data_struct.layer_1_cdi.cdi[..].copy_from_slice(&cdi[..]);
+-        // Zero out the copy of the sealing CDIs.
+-        cdi.zeroize();
+-    }
+-
+-    let attestation_data = Box::leak(Box::new_in(attestation_data_struct, &crate::BOOT_ALLOC));
+-
+-    // Reserve the memory containing the DICE data.
+-    zero_page.insert_e820_entry(BootE820Entry::new(
+-        attestation_data.as_bytes().as_ptr() as usize,
+-        attestation_data.as_bytes().len(),
+-        E820EntryType::RESERVED,
+-    ));
+-    let mut sensitive_attestation_data_length =
+-        core::mem::size_of::<oak_dice::evidence::Stage0DiceData>();
+-
+-    // Write Eventlog data to memory.
+-    let mut event_log = Vec::with_capacity_in(PAGE_SIZE, &crate::BOOT_ALLOC);
+-    // Ensure that Eventlog is not too big. The 8 bytes are reserved for the
+-    // size of the encoded eventlog proto.
+-    let serialized_event_log = encode_length_delimited_proto(&event_log_proto);
+-    assert!(serialized_event_log.len() < PAGE_SIZE);
+-    // First copy the size of the encoded proto in Little Endian format. Then
+-    // copy the actual EventLog.
+-    event_log.extend_from_slice(serialized_event_log.as_bytes());
+-    let event_log_data = event_log.leak().as_ptr() as usize;
+-    // Reserve memory containing Eventlog Data.
+-    zero_page.insert_e820_entry(BootE820Entry::new(
+-        event_log_data,
+-        PAGE_SIZE,
+-        E820EntryType::RESERVED,
+-    ));
+-
+-    sensitive_attestation_data_length += PAGE_SIZE;
+-
+-    // TODO: b/360223468 - Combine the DiceData proto with the EventLog Proto
+-    // and write all of it in memory.
+-    // Write DiceData protobuf bytes to memory.
+-    let mut encoded_attestation_proto = Vec::with_capacity_in(DOUBLE_PAGE_SIZE, &crate::BOOT_ALLOC);
+-    // Ensure that DiceData proto bytes is not too big. The 8 bytes are reserved
+-    // for the size of the encoded DiceData proto.
+-    assert!(
+-        serialized_attestation_data.len()
+-            < DOUBLE_PAGE_SIZE - size_of_val(&STAGE0_DICE_PROTO_MAGIC)
+-    );
+-    // Insert a magic number to ensure the correctness of the data being read.
+-    encoded_attestation_proto.extend_from_slice(STAGE0_DICE_PROTO_MAGIC.to_le_bytes().as_slice());
+-    encoded_attestation_proto.extend_from_slice(serialized_attestation_data.as_ref());
+-    // Zero out the serialized proto since it contains a copy of the private
+-    // key.
+-    serialized_attestation_data.zeroize();
+-
+-    let encoded_attestation_proto_data = encoded_attestation_proto.leak();
+-
+-    // Reserve memory containing DICE proto Data.
+-    zero_page.insert_e820_entry(BootE820Entry::new(
+-        encoded_attestation_proto_data.as_bytes().as_ptr() as usize,
+-        DOUBLE_PAGE_SIZE,
+-        E820EntryType::RESERVED,
+-    ));
+-    sensitive_attestation_data_length += DOUBLE_PAGE_SIZE;
+-
+     accept_high_memory::<P>(&zero_page);
+ 
+-    // Append the DICE data address to the kernel command-line.
+-    // TODO: b/463325402 - Remove eventlog and dice data from kernel
+-    // command-line and only use the new DICE_DATA_ATTESTATION_PARAM arg with
+-    // the serialized attester.
+-    let extra = format!(
+-        "--{DICE_DATA_CMDLINE_PARAM}={attestation_data:p} --{EVENTLOG_CMDLINE_PARAM}={event_log_data:#x} --{DICE_DATA_LENGTH_CMDLINE_PARAM}={sensitive_attestation_data_length}"
+-    );
+-    let extra = if cfg!(feature = "cmdline_with_serialized_attestation_data") {
+-        format!("{extra} --{DICE_DATA_ATTESTATION_PARAM}={encoded_attestation_proto_data:p}")
+-    } else {
+-        extra
+-    };
+-
+-    let cmdline = if kernel_cmdline.is_empty() {
+-        extra
+-    } else if kernel_cmdline.contains("--") {
+-        format!("{} {}", kernel_cmdline, extra)
+-    } else {
+-        format!("{} -- {}", kernel_cmdline, extra)
+-    };
+-    zero_page.set_cmdline(cmdline);
++    zero_page.set_cmdline(kernel_cmdline);
+ 
+     log::info!("jumping to kernel at {:#018x}", kernel.entry().as_u64());
+ 
+--- a/stage0_sev/src/platform/kernel_hash_tables.rs
++++ b/stage0_sev/src/platform/kernel_hash_tables.rs
+@@ -14,34 +14,42 @@
+ // limitations under the License.
+ //
+ 
+-// The GUID tables are as follows:
++// The GUID tables are defined in EDK2, QEMU, and Cloud Hypervisor:
+ // https://github.com/tianocore/edk2/blob/master/OvmfPkg/AmdSev/BlobVerifierLibSevHashes/BlobVerifierSevHashes.c
+ //  9438d606-4f22-4cc9-b479-a793d411fd21  sev hashes table GUID
+ //  4de79437-abd2-427f-b835-d5b172d2045b  kernel
+ //  44baf731-3a2f-4bd7-9af1-41e29169781d  initrd
+ //  97d02dd8-bd20-4c94-aa78-e7714d36ab2a  cmdline
+ 
+-// These struct definitions are pulled from
+-// https://docs.rs/lit-sev-snp-utils/latest/src/lit_sev_snp_utils/guest/measure/sev_hashes.rs.html#65-71
+-// The structures are loosely taken from the measurement tool and from QEMU
+-// itself.
+-
+-use hex;
+ use sha2::{Digest, Sha256};
++use static_assertions::const_assert_eq;
++
++const SEV_HASH_TABLE_GUID: [u8; 16] = [
++    0x06, 0xd6, 0x38, 0x94, 0x22, 0x4f, 0xc9, 0x4c, 0xb4, 0x79, 0xa7, 0x93, 0xd4, 0x11, 0xfd, 0x21,
++];
++const SEV_KERNEL_HASH_GUID: [u8; 16] = [
++    0x37, 0x94, 0xe7, 0x4d, 0xd2, 0xab, 0x7f, 0x42, 0xb8, 0x35, 0xd5, 0xb1, 0x72, 0xd2, 0x04, 0x5b,
++];
++const SEV_INITRD_HASH_GUID: [u8; 16] = [
++    0x31, 0xf7, 0xba, 0x44, 0x2f, 0x3a, 0xd7, 0x4b, 0x9a, 0xf1, 0x41, 0xe2, 0x91, 0x69, 0x78, 0x1d,
++];
++const SEV_CMDLINE_HASH_GUID: [u8; 16] = [
++    0xd8, 0x2d, 0xd0, 0x97, 0x20, 0xbd, 0x94, 0x4c, 0xaa, 0x78, 0xe7, 0x71, 0x4d, 0x36, 0xab, 0x2a,
++];
+ 
+ #[repr(transparent)]
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct GuidLe([u8; 16]);
+ 
+-#[repr(C)]
++#[repr(C, packed)]
+ #[derive(Debug, Clone, Copy)]
+ pub struct SevHashTableEntry {
+     pub guid: GuidLe,
+     length: u16,
+-    pub hash: [u8; u32::BITS as usize],
++    pub hash: [u8; 32],
+ }
+ 
+-#[repr(C)]
++#[repr(C, packed)]
+ #[derive(Debug, Clone, Copy)]
+ pub struct SevHashTable {
+     guid: GuidLe,
+@@ -59,6 +67,10 @@
+         - core::mem::size_of::<SevHashTable>()],
+ }
+ 
++const_assert_eq!(core::mem::size_of::<SevHashTableEntry>(), 50);
++const_assert_eq!(core::mem::size_of::<SevHashTable>(), 168);
++const_assert_eq!(core::mem::size_of::<PaddedSevHashTable>(), 176);
++
+ pub fn validate_hash_table(
+     ht: &PaddedSevHashTable,
+     cmdline: &[u8],
+@@ -66,47 +78,59 @@
+     kernel_setup_data: &[u8],
+     kernel_bytes: &[u8],
+ ) -> bool {
+-    let expected_kernel_digest = hex::encode(ht.ht.kernel.hash);
+-    let mut kernel_hasher = Sha256::new();
++    let table_guid = { ht.ht.guid };
++    let table_len = { ht.ht.length };
++    if table_guid.0 != SEV_HASH_TABLE_GUID
++        || table_len != core::mem::size_of::<SevHashTable>() as u16
++    {
++        log::error!("SEV-SNP hash table header invalid (len={})", table_len);
++        return false;
++    }
+ 
+-    // QEMU embeds the kernel as a single blob
++    let entry_size = core::mem::size_of::<SevHashTableEntry>() as u16;
++
++    let kernel_entry = { ht.ht.kernel };
++    let kernel_entry_len = { kernel_entry.length };
++    if kernel_entry.guid.0 != SEV_KERNEL_HASH_GUID || kernel_entry_len != entry_size {
++        log::error!("SEV-SNP kernel hash entry header invalid (len={})", kernel_entry_len);
++        return false;
++    }
++    let mut kernel_hasher = Sha256::new();
++    // QEMU and Cloud Hypervisor hash the bzImage as setup_data || kernel_bytes.
+     kernel_hasher.update(kernel_setup_data);
+     kernel_hasher.update(kernel_bytes);
+-    let kernel_digest = hex::encode(kernel_hasher.finalize());
+-    if expected_kernel_digest != kernel_digest {
+-        log::debug!(
+-            "Kernel check failed, expected: {}, got {}",
+-            expected_kernel_digest,
+-            kernel_digest
+-        );
++    let kernel_digest: [u8; 32] = kernel_hasher.finalize().into();
++    if kernel_entry.hash != kernel_digest {
++        log::error!("SEV-SNP kernel hash mismatch");
+         return false;
+     }
+ 
+-    let expected_initrd_digest = hex::encode(ht.ht.initrd.hash);
+-    let initrd_digest = hex::encode(initrd_digest);
+-    if expected_initrd_digest != initrd_digest {
+-        log::debug!(
+-            "initrd check failed, expected: {}, got {}",
+-            expected_initrd_digest,
+-            initrd_digest
+-        );
++    let initrd_entry = { ht.ht.initrd };
++    let initrd_entry_len = { initrd_entry.length };
++    if initrd_entry.guid.0 != SEV_INITRD_HASH_GUID || initrd_entry_len != entry_size {
++        log::error!("SEV-SNP initrd hash entry header invalid (len={})", initrd_entry_len);
++        return false;
++    }
++    if initrd_entry.hash.as_slice() != initrd_digest {
++        log::error!("SEV-SNP initrd hash mismatch");
+         return false;
+     }
+ 
+-    let expected_kernel_cmdline_digest = hex::encode(ht.ht.cmdline.hash);
++    let cmdline_entry = { ht.ht.cmdline };
++    let cmdline_entry_len = { cmdline_entry.length };
++    if cmdline_entry.guid.0 != SEV_CMDLINE_HASH_GUID || cmdline_entry_len != entry_size {
++        log::error!("SEV-SNP cmdline hash entry header invalid (len={})", cmdline_entry_len);
++        return false;
++    }
+     let mut cmdline_hasher = Sha256::new();
+-    let nul = &[0x0];
+-    // Current VirTEE measurement tooling adds a NUL terminator against cmdline
+-    // hashes https://github.com/virtee/sev-snp-measure/blob/3b3fc88e29f93aeb362ec37f321c76f92522a475/sevsnpmeasure/sev_hashes.py#L71-L75
+-    cmdline_hasher.update([cmdline, nul].concat());
+-    let cmdline_digest = hex::encode(cmdline_hasher.finalize());
+-    if expected_kernel_cmdline_digest != cmdline_digest {
+-        log::debug!(
+-            "kernel cmdline check failed, expected: {}, got {}",
+-            expected_kernel_cmdline_digest,
+-            cmdline_digest
+-        );
++    // Cloud Hypervisor, QEMU, and virtee/sev-snp-measure include the trailing NUL byte.
++    cmdline_hasher.update(cmdline);
++    cmdline_hasher.update([0u8]);
++    let cmdline_digest: [u8; 32] = cmdline_hasher.finalize().into();
++    if cmdline_entry.hash != cmdline_digest {
++        log::error!("SEV-SNP kernel cmdline hash mismatch");
+         return false;
+     }
++
+     true
+ }
+--- a/stage0_sev/src/platform/mod.rs
++++ b/stage0_sev/src/platform/mod.rs
+@@ -15,19 +15,14 @@
+ //
+ 
+ mod accept_memory;
+-mod dice_attestation;
++mod kernel_hash_tables;
+ mod mmio;
+ mod smp;
+ 
+-#[cfg(feature = "sev_kernel_hashes")]
+-mod kernel_hash_tables;
+-
+ use alloc::boxed::Box;
+ use core::{arch::x86_64::CpuidResult, mem::MaybeUninit, ops::Range};
+ 
+-use oak_attestation::dice::DiceAttester;
+ use oak_core::sync::OnceCell;
+-use oak_dice::evidence::TeePlatform;
+ use oak_hal::{MsrAccess, PageAssignment, Platform};
+ use oak_linux_boot_params::BootE820Entry;
+ use oak_sev_guest::{
+@@ -53,7 +48,6 @@
+ #[unsafe(no_mangle)]
+ #[unsafe(link_section = ".ap_bss")]
+ pub static AP_JUMP_TABLE: MaybeUninit<ApJumpTable> = MaybeUninit::uninit();
+-#[cfg(feature = "sev_kernel_hashes")]
+ #[unsafe(link_section = ".snp_hash_table")]
+ #[unsafe(no_mangle)]
+ static mut SEV_HASH_TABLE: MaybeUninit<kernel_hash_tables::PaddedSevHashTable> =
+@@ -272,8 +266,6 @@
+ }
+ 
+ impl FirmwarePlatform for Sev {
+-    type Attester = DiceAttester;
+-
+     fn initialize_platform(zero_page: &ZeroPage) {
+         log::info!("Enabled SEV features: {:?}", sev_status());
+ 
+@@ -289,8 +281,8 @@
+             }
+         }
+         if sev_status().contains(SevStatus::SNP_ACTIVE) {
+-            dice_attestation::init_guest_message_encryptor()
+-                .expect("couldn't initialize guest message encryptor");
++            // Preserve SEV_SECRETS.vmpck_0 intact for the Linux /dev/sev-guest driver
++            // instead of consuming and wiping it for Oak DICE attestation.
+             accept_memory::validate_low_memory(zero_page)
+         }
+ 
+@@ -362,55 +354,33 @@
+         }
+     }
+ 
+-    fn tee_platform() -> TeePlatform {
+-        if sev_status().contains(SevStatus::SNP_ACTIVE) {
+-            TeePlatform::AmdSevSnp
+-        } else {
+-            TeePlatform::None
+-        }
+-    }
+-
+-    fn get_attester() -> Result<Self::Attester, &'static str> {
+-        dice_attestation::get_attester()
+-    }
+-
+-    fn get_derived_key() -> Result<Option<oak_stage0_dice::DerivedKey>, &'static str> {
+-        dice_attestation::get_derived_key()
+-    }
+-
+-    #[cfg(feature = "sev_kernel_hashes")]
+     fn validate_measured_boot(
+         cmdline: &[u8],
+         initrd_digest: &[u8],
+         kernel_setup_data: &[u8],
+         kernel_bytes: &[u8],
+     ) -> bool {
++        if !sev_status().contains(SevStatus::SNP_ACTIVE) {
++            log::error!("refusing measured boot: SEV-SNP is not active");
++            return false;
++        }
+         log::debug!("validating measured boot primitives");
+-        // Safety: We must assume that the VMM has populated stage0 with the
+-        // kernel hashes if the VMM decides to use this feature. If done so, we
+-        // may assume that the table has been initialized
++        // Safety: the VMM populates the SEV-SNP kernel hashes page at 0x10c00
++        // before SNP launch measurement; validate_hash_table verifies every
++        // GUID, length, and SHA-256 digest and fails closed on mismatch.
+         let sev_hash_table = unsafe { SEV_HASH_TABLE.assume_init_ref() };
+         let res = kernel_hash_tables::validate_hash_table(
+-            &sev_hash_table,
++            sev_hash_table,
+             cmdline,
+             initrd_digest,
+             kernel_setup_data,
+             kernel_bytes,
+         );
+-        log::debug!("validated measured boot primitives");
++        if res {
++            log::info!("SEV-SNP measured boot hashes verified");
++        }
+         res
+     }
+-
+-    #[cfg(not(feature = "sev_kernel_hashes"))]
+-    fn validate_measured_boot(
+-        _cmdline: &[u8],
+-        _initrd_digest: &[u8],
+-        _kernel_setup_data: &[u8],
+-        _kernel_bytes: &[u8],
+-    ) -> bool {
+-        log::debug!("sev_kernel_hashes is not compiled, skipping");
+-        true
+-    }
+ }
+ 
+ impl MsrAccess for Sev {

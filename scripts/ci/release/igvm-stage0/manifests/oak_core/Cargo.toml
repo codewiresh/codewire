@@ -1,0 +1,12 @@
+[package]
+name = "oak_core"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+alloc = []
+
+[dependencies]
+getrandom = { version = "0.2.15", default-features = false, features = ["rdrand"] }
+lock_api = { version = "0.4.12", default-features = false }
+spinning_top = { version = "0.3.0", default-features = false }

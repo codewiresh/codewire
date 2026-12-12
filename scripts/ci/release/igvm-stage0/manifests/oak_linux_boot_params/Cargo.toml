@@ -1,0 +1,10 @@
+[package]
+name = "oak_linux_boot_params"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bitflags = { version = "2.9.0", default-features = false }
+static_assertions = "1.1.0"
+strum = { version = "0.27.1", default-features = false, features = ["derive"] }
+zerocopy = { version = "0.8.25", default-features = false, features = ["derive"] }

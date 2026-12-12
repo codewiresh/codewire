@@ -1,0 +1,19 @@
+[package]
+name = "oak_sev_guest"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+rust-crypto = []
+
+[dependencies]
+bitflags = { version = "2.9.0", default-features = false }
+lock_api = { version = "0.4.12", default-features = false }
+oak_hal = { path = "../oak_hal" }
+oak_sev_snp_attestation_report = { path = "../oak_sev_snp_attestation_report" }
+spinning_top = { version = "0.3.0", default-features = false }
+static_assertions = "1.1.0"
+strum = { version = "0.27.1", default-features = false, features = ["derive"] }
+thiserror = { version = "2.0.12", default-features = false }
+x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt", "memory_encryption"] }
+zerocopy = { version = "0.8.25", default-features = false, features = ["derive"] }

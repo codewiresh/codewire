@@ -514,7 +514,8 @@ igvm_stage0_build() {
   jobs="$(cargo_build_jobs)"
   mkdir -m 0700 "$work/igvm-build"
   "$release_dir/build-runtime-igvm.sh" \
-    --stage0 "$work/stage0_bin" \
+    --oak-tarball "$work/oak-src.tar.gz" \
+    --rust-src "$work/rust-src.tar.xz" \
     --buildigvm-tarball "$work/buildigvm.tar.gz" \
     --output "$work/igvm-build/out" --jobs "$jobs" \
     ${job_container_args[@]+"${job_container_args[@]}"}
@@ -554,7 +555,9 @@ linux() {
   fi
   if [[ " ${linux_parts_missing[*]} " == *" igvm-stage0-x86_64 "* ]]; then
     fetch "$(pin linux_runtime igvm_stage0 url)" "$(pin linux_runtime igvm_stage0 sha256)" \
-      "$work/stage0_bin"
+      "$work/oak-src.tar.gz"
+    fetch "$(pin guest_root_builder rust_src url)" "$(pin guest_root_builder rust_src sha256)" \
+      "$work/rust-src.tar.xz"
     fetch "$(pin linux_runtime igvm_stage0 buildigvm_url)" "$(pin linux_runtime igvm_stage0 buildigvm_sha256)" \
       "$work/buildigvm.tar.gz"
   fi
@@ -585,7 +588,7 @@ linux() {
   fi
   if [[ " ${linux_parts_missing[*]} " == *" igvm-stage0-x86_64 "* ]]; then
     igvm_stage0_build
-    rm -f "$work/stage0_bin" "$work/buildigvm.tar.gz"
+    rm -f "$work/oak-src.tar.gz" "$work/rust-src.tar.xz" "$work/buildigvm.tar.gz"
   fi
   if [ -n "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
     [ "$linux_target" = true ] || die "the Linux x86_64 target cannot be packed without its kernel"

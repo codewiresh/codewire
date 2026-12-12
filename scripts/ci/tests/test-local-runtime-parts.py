@@ -1709,10 +1709,14 @@ class SourcesTest(unittest.TestCase):
                          ["io_uring", "kvm", "igvm", "sev_snp", "fw_cfg"])
         self.assertEqual(host["cloud_hypervisor"]["url"], "https://github.com/cloud-hypervisor/cloud-hypervisor/"
                                                           "releases/download/v55.0/cloud-hypervisor-v55.0.tar.xz")
+        self.assertTrue(host["igvm_stage0"]["built_from_source"])
         self.assertEqual(host["igvm_stage0"]["cpucount"], 128)
-        self.assertEqual(host["igvm_stage0"]["output_size"], 414120)
+        self.assertEqual(host["igvm_stage0"]["stage0_size"], 524288)
+        self.assertEqual(host["igvm_stage0"]["stage0_sha256"],
+                         "d5993096d26c78b2cd4eb1dabf164fd86c1eea140c233184f8f58e5b53d91ae0")
+        self.assertEqual(host["igvm_stage0"]["output_size"], 201896)
         self.assertEqual(host["igvm_stage0"]["output_sha256"],
-                         "1f948fb233655a151d443f0790addc8ca1a15ec0265c0927745956ed9c003594")
+                         "9e55b718469dd61ddc6a16b863a48bda8347bc5fefd5028fbd4c9e881d114258")
         self.assertEqual(host["virtiofsd"]["member"], "target/x86_64-unknown-linux-musl/release/virtiofsd")
         self.assertTrue(host["virtiofsd"]["url"].startswith("https://gitlab.com/-/project/21523468/uploads/"))
         self.assertEqual(host["virtiofsd"]["release"], "https://gitlab.com/virtio-fs/virtiofsd/-/releases/v1.14.0")

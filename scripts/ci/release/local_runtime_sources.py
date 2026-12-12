@@ -45,7 +45,7 @@ GUEST_TARGETS = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
 # admission requires (crates/codewire-local-vmm/src/artifact.rs).
 LINUX_RUNTIME = {
     "cloud_hypervisor": "v55.0",
-    "igvm_stage0": "oak-stage0-8cbdac566f22",
+    "igvm_stage0": "oak-stage0-84600929-codewire1",
     "virtiofsd": "v1.14.0",
 }
 TIMEOUT = 120
@@ -88,11 +88,15 @@ def load_pins(path=PINS):
                     and bounded(entry.get("member_size")), f"Linux runtime {name} archive member pin is invalid")
         elif name == "igvm_stage0":
             require(bounded(entry.get("size"))
+                    and entry.get("built_from_source") is True
+                    and bounded(entry.get("stage0_size"))
+                    and release.is_hex(entry.get("stage0_sha256"), 64)
                     and type(entry.get("cpucount")) is int and 1 <= entry["cpucount"] <= 128
                     and str(entry.get("buildigvm_url", "")).startswith("https://")
                     and release.is_hex(entry.get("buildigvm_sha256"), 64)
                     and bounded(entry.get("output_size"))
-                    and release.is_hex(entry.get("output_sha256"), 64),
+                    and release.is_hex(entry.get("output_sha256"), 64)
+                    and https_pin(pins["guest_root_builder"].get("rust_src", {})),
                     f"Linux runtime {name} IGVM pin is invalid")
         else:
             require(bounded(entry.get("size")), f"Linux runtime {name} pin has no size")

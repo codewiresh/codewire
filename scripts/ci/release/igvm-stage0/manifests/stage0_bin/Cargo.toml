@@ -1,0 +1,14 @@
+[package]
+name = "stage0_bin"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "stage0_bin"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+oak_stage0 = { path = "../stage0" }
+oak_stage0_sev = { path = "../stage0_sev" }

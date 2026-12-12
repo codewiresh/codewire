@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "oak_core",
+    "oak_hal",
+    "oak_linux_boot_params",
+    "oak_sev_snp_attestation_report",
+    "oak_sev_guest",
+    "sev_serial",
+    "stage0",
+    "stage0_sev",
+    "stage0_bin",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

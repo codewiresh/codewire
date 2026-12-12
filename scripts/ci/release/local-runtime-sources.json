@@ -40,6 +40,10 @@
     "protoc": {
       "url": "https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip",
       "sha256": "6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7"
+    },
+    "rust_src": {
+      "url": "https://static.rust-lang.org/dist/2026-11-12/rust-src-1.100.0.tar.xz",
+      "sha256": "107afa7819b500c573b21a160b08f1a20bc2dfd99550717e1ffbbdb09da7ec6e"
     }
   },
   "initramfs_inputs": {
@@ -86,17 +90,20 @@
       "sha256": "20cdf2d0cc5ff73d35ee978dab352563ccac78f83d14c686e204c07497771208"
     },
     "igvm_stage0": {
-      "version": "oak-stage0-8cbdac566f22",
-      "origin": "pinned Oak stage0_bin from Cloud Hypervisor v55.0 KVM CVM test_assets.yaml, packaged into 128-vCPU SEV-SNP stage0.igvm by pinned buildigvm (build-runtime-igvm.sh)",
-      "release": "https://github.com/project-oak/oak",
-      "url": "https://storage.googleapis.com/oak-files/sha2-256:8cbdac566f22b71d2209bba951f5679b22155e25599f81053be5e5bbae9b2ed5",
-      "size": 524288,
-      "sha256": "8cbdac566f22b71d2209bba951f5679b22155e25599f81053be5e5bbae9b2ed5",
+      "version": "oak-stage0-84600929-codewire1",
+      "built_from_source": true,
+      "origin": "pinned Project Oak stage0 source (commit 8460092939a1) patched for mandatory SEV-SNP kernel/initrd/cmdline hash verification (0x10c00) and intact VMPCK0 (no Oak DICE), compiled for x86_64-unknown-none and packaged into 128-vCPU SEV-SNP stage0.igvm by pinned buildigvm (build-runtime-igvm.sh)",
+      "release": "https://github.com/project-oak/oak/tree/8460092939a1ebfb44e04f7ed750cfc6b20173d2",
+      "url": "https://github.com/project-oak/oak/archive/8460092939a1ebfb44e04f7ed750cfc6b20173d2.tar.gz",
+      "size": 23758798,
+      "sha256": "e3ce2d61bba26cbfaa92512a78f604b61261c3d7c045a3b17a69bd3a80de3fd8",
+      "stage0_size": 524288,
+      "stage0_sha256": "d5993096d26c78b2cd4eb1dabf164fd86c1eea140c233184f8f58e5b53d91ae0",
       "cpucount": 128,
       "buildigvm_url": "https://gitlab.com/qemu-project/buildigvm/-/archive/58264592c62ca8828de4874870de0fd2e8ae3dbf/buildigvm-58264592c62ca8828de4874870de0fd2e8ae3dbf.tar.gz",
       "buildigvm_sha256": "70aa1b419f232b06d3655e3b1ae76aeda42e76240609e361b69ba2cc1c9eb1f4",
-      "output_size": 414120,
-      "output_sha256": "1f948fb233655a151d443f0790addc8ca1a15ec0265c0927745956ed9c003594"
+      "output_size": 201896,
+      "output_sha256": "9e55b718469dd61ddc6a16b863a48bda8347bc5fefd5028fbd4c9e881d114258"
     },
     "virtiofsd": {
       "version": "v1.14.0",

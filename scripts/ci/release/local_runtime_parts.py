@@ -90,8 +90,10 @@ PARTS = {
             "scripts/ci/release/build-runtime-igvm.sh",
             "scripts/ci/release/runtime-container.sh",
         ),
+        "trees": ("scripts/ci/release/igvm-stage0/",),
         "pins": (
             ("guest_root_builder", "image"),
+            ("guest_root_builder", "rust_src"),
             ("linux_runtime", "igvm_stage0"),
         ),
         "outputs": ("stage0.igvm",),

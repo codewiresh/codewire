@@ -438,6 +438,7 @@
         "scripts/ci/release/build-runtime-cw.sh",
         "scripts/ci/release/build-runtime-guest-root.sh",
         "scripts/ci/release/build-runtime-igvm.sh",
+        "scripts/ci/release/igvm-stage0/**",
         "scripts/ci/release/build-runtime-kernel.sh",
         "scripts/ci/release/runtime-container.sh",
         "scripts/ci/release/fetch-pinned.sh",
