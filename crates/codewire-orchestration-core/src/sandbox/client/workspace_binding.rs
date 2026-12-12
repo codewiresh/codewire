@@ -814,11 +814,9 @@ impl SandboxClient {
                 .as_deref()
                 .unwrap_or_default()
                 .is_empty()
-            || !pvc
-                .metadata
-                .labels
-                .as_ref()
-                .is_some_and(|l| l.contains_key(crate::sandbox::DIRECT_WARM_POOL_LABEL))
+            || !pvc.metadata.labels.as_ref().is_some_and(|l| {
+                crate::sandbox::direct_pool::has_valid_direct_workspace_pvc_labels(pvc_name, l)
+            })
         {
             anyhow::bail!("direct workspace PVC does not match recorded identity");
         }

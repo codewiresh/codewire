@@ -46,14 +46,41 @@ pub const DIRECT_SLOT_PREFIX: &str = "cw-dpool-";
 /// while legacy `SandboxWarmPool` keeps [`MAX_POOL_MEMBERS`] = 16).
 pub const MAX_DIRECT_POOL_MEMBERS: i32 = 256;
 
-const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
-const MANAGED_BY_CODEWIRE: &str = "codewire";
+pub(crate) const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+pub(crate) const MANAGED_BY_CODEWIRE: &str = "codewire";
 const WORKSPACE_VOLUME_NAME: &str = "workspace";
 const EGRESS_MODE_LABEL: &str = "codewire.sh/egress";
 
 /// Label marking a confidential SEV-SNP Pod or raw Block PVC (`#7414`).
 pub const ISOLATION_TIER_LABEL: &str = "codewire.sh/isolation-tier";
 pub const ISOLATION_TIER_CONFIDENTIAL: &str = "confidential";
+
+/// Whether a direct workspace PVC carries labels matching one of the three
+/// Codewire-managed direct PVC shapes:
+/// 1. Standard direct pool/cold PVC (`codewire.sh/direct-warm-pool` set),
+/// 2. Pre-provisioned blank-pool PVC (`cw-bpool-*`, `managed-by=codewire`,
+///    `codewire.sh/type=blank-pvc-pool`),
+/// 3. Confidential direct PVC (`cw-dpool-*`, `managed-by=codewire`,
+///    `codewire.sh/isolation-tier=confidential`).
+pub fn has_valid_direct_workspace_pvc_labels(
+    pvc_name: &str,
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    if labels.contains_key(DIRECT_WARM_POOL_LABEL) {
+        return true;
+    }
+    let managed_by_codewire =
+        labels.get(MANAGED_BY_LABEL).map(String::as_str) == Some(MANAGED_BY_CODEWIRE);
+    if !managed_by_codewire {
+        return false;
+    }
+    let is_blank_pool_pvc = blank_pvc::is_blank_pvc_name(pvc_name)
+        && labels.get(LABEL_TYPE).map(String::as_str) == Some(blank_pvc::BLANK_PVC_TYPE);
+    let is_confidential_direct_pvc = pvc_name.starts_with(DIRECT_SLOT_PREFIX)
+        && labels.get(ISOLATION_TIER_LABEL).map(String::as_str)
+            == Some(ISOLATION_TIER_CONFIDENTIAL);
+    is_blank_pool_pvc || is_confidential_direct_pvc
+}
 
 pub(super) fn parse_env_flag_default_true(value: Option<&str>) -> bool {
     !value.is_some_and(|raw| {

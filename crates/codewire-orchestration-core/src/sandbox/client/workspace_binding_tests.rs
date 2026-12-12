@@ -272,3 +272,66 @@ fn a_restore_born_pvc_resolves_only_by_its_adopted_uid_and_tracking_label() {
     terminating.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
     assert!(identity(&terminating, Some(OTHER_UID)).is_err());
 }
+
+#[test]
+fn direct_workspace_pvc_labels_accept_standard_blank_pool_and_confidential_shapes() {
+    use crate::sandbox::direct_pool::{
+        ISOLATION_TIER_CONFIDENTIAL, ISOLATION_TIER_LABEL, MANAGED_BY_CODEWIRE, MANAGED_BY_LABEL,
+        blank_pvc::BLANK_PVC_TYPE, has_valid_direct_workspace_pvc_labels,
+    };
+    use crate::sandbox::{DIRECT_WARM_POOL_LABEL, LABEL_TYPE};
+
+    // 1. Standard direct pool/cold PVC.
+    let standard = BTreeMap::from([(
+        DIRECT_WARM_POOL_LABEL.to_owned(),
+        "cw-pool-2000m-8192mi-120gi-aabbccdd".to_owned(),
+    )]);
+    assert!(has_valid_direct_workspace_pvc_labels(
+        "cw-dpool-2000m-8192mi-120gi-aabbccdd-11223344-workspace",
+        &standard
+    ));
+
+    // 2. Pre-provisioned blank-pool PVC (cw-bpool-*).
+    let blank = BTreeMap::from([
+        (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned()),
+        (LABEL_TYPE.to_owned(), BLANK_PVC_TYPE.to_owned()),
+    ]);
+    assert!(has_valid_direct_workspace_pvc_labels(
+        "cw-bpool-129gi-11223344-workspace",
+        &blank
+    ));
+    // Rejects blank-pool labels on a non-cw-bpool PVC name or without managed-by=codewire.
+    assert!(!has_valid_direct_workspace_pvc_labels(
+        "other-pvc-workspace",
+        &blank
+    ));
+    let mut blank_unmanaged = blank.clone();
+    blank_unmanaged.remove(MANAGED_BY_LABEL);
+    assert!(!has_valid_direct_workspace_pvc_labels(
+        "cw-bpool-129gi-11223344-workspace",
+        &blank_unmanaged
+    ));
+
+    // 3. Confidential direct PVC (cw-dpool-*, isolation-tier=confidential).
+    let confidential = BTreeMap::from([
+        (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned()),
+        (
+            ISOLATION_TIER_LABEL.to_owned(),
+            ISOLATION_TIER_CONFIDENTIAL.to_owned(),
+        ),
+    ]);
+    assert!(has_valid_direct_workspace_pvc_labels(
+        "cw-dpool-2000m-8192mi-120gi-aabbccdd-11223344-workspace",
+        &confidential
+    ));
+    assert!(!has_valid_direct_workspace_pvc_labels(
+        "other-pvc-workspace",
+        &confidential
+    ));
+
+    // Empty / unrelated labels are rejected.
+    assert!(!has_valid_direct_workspace_pvc_labels(
+        "cw-bpool-129gi-11223344-workspace",
+        &BTreeMap::new()
+    ));
+}

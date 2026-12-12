@@ -531,6 +531,7 @@ async fn create_fresh_direct_cold_slot(
         if is_authority_lost(&error) {
             let _ = delete_with_uid(pods_api, &objects.slot_name, &pod_uid).await;
             let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            let _ = clear_prebinding_direct_cold_pvc(authority.pool(), env_id, &pvc_uid).await;
             if leased_blank {
                 let _ = delete_blank_pvc_row(authority.pool(), &pvc_uid).await;
             }
@@ -647,20 +648,38 @@ async fn provision_direct_cold_slot_objects(
     })
     .await?;
 
-    if prebind
-        && let Err(err) = authority
+    if prebind {
+        // Persist the snapshot PVC's identity on `sandbox_environment_backend`
+        // before waiting for CSI pre-binding so `direct_pool::reconciler`'s
+        // unrecorded-orphan PVC sweeper (60s grace) never deletes a live
+        // pre-binding PVC out from under `wait_for_snapshot_pvc_bound`.
+        // `sandbox_claim_name` and `pod_name` remain unset until Pod creation
+        // succeeds, so `has_resumable_direct_cold_slot` stays false.
+        if let Err(err) =
+            record_prebinding_direct_cold_pvc(authority, env_id, &pvc_name, &pvc_uid).await
+        {
+            let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            if is_authority_lost(&err) {
+                let _ = runtime.delete_access(placement, env_id).await;
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = authority
             .run_while_authoritative_for_states(
                 CREATE_MUTATION_STATES,
                 wait_for_snapshot_pvc_bound(pvcs_api, &pvc_name, &pvc_uid, ready_timeout),
             )
             .await
-    {
-        // Best-effort cleanup of the newly created PVC when pre-bind fails or authority is lost.
-        let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
-        if is_authority_lost(&err) {
-            let _ = runtime.delete_access(placement, env_id).await;
+        {
+            // Best-effort cleanup of the newly created PVC when pre-bind fails or authority is lost.
+            let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            let _ = clear_prebinding_direct_cold_pvc(authority.pool(), env_id, &pvc_uid).await;
+            if is_authority_lost(&err) {
+                let _ = runtime.delete_access(placement, env_id).await;
+            }
+            return Err(err);
         }
-        return Err(err);
     }
 
     if leased_blank {
@@ -688,6 +707,9 @@ async fn provision_direct_cold_slot_objects(
         Err(err) => {
             // Best-effort cleanup of the newly created or leased PVC; reconciler sweeps any remnant.
             let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            if prebind {
+                let _ = clear_prebinding_direct_cold_pvc(authority.pool(), env_id, &pvc_uid).await;
+            }
             if leased_blank {
                 let _ = delete_blank_pvc_row(authority.pool(), &pvc_uid).await;
             }
@@ -696,6 +718,57 @@ async fn provision_direct_cold_slot_objects(
     };
 
     Ok((pvc_name, pvc_uid, pod_uid, leased_blank))
+}
+
+async fn record_prebinding_direct_cold_pvc(
+    authority: &ActivityAuthority,
+    env_id: &str,
+    pvc_name: &str,
+    pvc_uid: &str,
+) -> anyhow::Result<()> {
+    let mut tx = authority.pool().begin().await?;
+    authority
+        .lock_transaction_for_states(&mut tx, CREATE_MUTATION_STATES)
+        .await?;
+    let updated = sqlx::query(
+        "UPDATE sandbox_environment_backend
+            SET workspace_pvc_name = $1,
+                workspace_pvc_uid = $2
+          WHERE environment_id = $3
+            AND COALESCE(sandbox_claim_name, '') = ''",
+    )
+    .bind(pvc_name)
+    .bind(pvc_uid)
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    anyhow::ensure!(
+        updated == 1,
+        "sandbox backend row missing or already claimed during direct cold PVC pre-bind anchor"
+    );
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn clear_prebinding_direct_cold_pvc(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    pvc_uid: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE sandbox_environment_backend
+            SET workspace_pvc_name = NULL,
+                workspace_pvc_uid = NULL
+          WHERE environment_id = $1
+            AND workspace_pvc_uid = $2
+            AND COALESCE(sandbox_claim_name, '') = ''",
+    )
+    .bind(env_id)
+    .bind(pvc_uid)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Lease a pre-provisioned `Bound` blank PVC matching `pvc_template` when one
@@ -1726,5 +1799,25 @@ mod tests {
             ..Default::default()
         };
         assert!(oci_cache_blocked_by_credentials(&with_creds));
+    }
+
+    #[test]
+    fn prebinding_pvc_anchor_alone_is_not_treated_as_resumable_slot() {
+        let prebinding_only = BackendRow {
+            namespace: "sandboxes".to_owned(),
+            claim_name: String::new(),
+            claim_uid: String::new(),
+            pod_ip: String::new(),
+            pod_name: String::new(),
+            setup_phase: 0,
+            setup_complete: false,
+            setup_error: String::new(),
+            pod_uid: None,
+            workspace_pvc_name: Some(
+                "cw-dpool-2000m-8192mi-120gi-aabbccdd-11223344-workspace".to_owned(),
+            ),
+            workspace_pvc_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+        };
+        assert!(!has_resumable_direct_cold_slot(&prebinding_only));
     }
 }
