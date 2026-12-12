@@ -11,22 +11,18 @@ This journey was written before the code. The format is in
 
 ## Where it stands
 
-Updated 2026-12-02. Every step below is not yet observed on Kind, Dev or
-Production. (A pre-implementation prototype on a disposable Kind cluster with
-`runsc release-20261130.0`, `codewire-daemon:e2e`, and `codewire-egress:e2e`
-validated the underlying Pod shape, `cwegress0` dual-default routing,
-`DaemonService` RPCs, and `cw-egress` tunnel/refusal/front-door handoff; those
-prototype runs are not product observations and do not mark any row observed.)
+Updated 2026-12-12 on Dev (`021cd4ff9d`, `cw v0.4.80`, SELinux-enforcing Talos
+`v1.14.8` runtime node with host-SELinux/MCS `gvisor` extension).
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
-| `gvisor-org-opt-in` | not yet observed | not yet observed | not yet observed |
-| `gvisor-create` | not yet observed | not yet observed | not yet observed |
-| `gvisor-exec` | not yet observed | not yet observed | not yet observed |
-| `gvisor-no-docker` | not yet observed | not yet observed | not yet observed |
-| `gvisor-network` | not yet observed | not yet observed | not yet observed |
-| `gvisor-lifecycle` | not yet observed | not yet observed | not yet observed |
-| `gvisor-admission` | not yet observed | not yet observed | not yet observed |
+| `gvisor-org-opt-in` | not yet observed | partial (opted-in org create verified; non-opted-in refusal pending) | not yet observed |
+| `gvisor-create` | not yet observed | passed (2026-12-12, `021cd4ff9d`) | not yet observed |
+| `gvisor-exec` | not yet observed | partial (exit-code propagation passed; interactive PTY/SSH pending) | not yet observed |
+| `gvisor-no-docker` | not yet observed | passed (2026-12-12, `021cd4ff9d`) | not yet observed |
+| `gvisor-network` | not yet observed | passed (2026-12-12, `021cd4ff9d`) | not yet observed |
+| `gvisor-lifecycle` | not yet observed | partial (stop + snapshot + fork passed; start-from-stopped fixed in this PR) | not yet observed |
+| `gvisor-admission` | not yet observed | partial (baseline direct-cold `--dry-run=server` accepted; negative matrix pending) | not yet observed |
 | `gvisor-billing` | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
@@ -93,7 +89,7 @@ prototype runs are not product observations and do not mark any row observed.)
 - **Gotchas:** `kubectl port-forward` does not reach gVisor's userspace
   loopback; operators inspect daemon health via the Pod/Service IP (`:7777`) or
   `pods/exec`.
-- **Observed:** not yet observed.
+- **Observed:** Dev `021cd4ff9d` (2026-12-12, `cw v0.4.80`, Talos `v1.14.8`): concurrent cold creates `cw-6935-final-e2e-1` (`49.4s`) and `cw-6935-final-e2e-2` (`28.5s`) and `cw-6935-walk-a` (`16s`) booted `Linux 4.19.0-gvisor #1 SMP ... x86_64`, `uid=1000(codewire)`, `CapPrm=CapEff=CapBnd=0000000000000000`, no `/dev/kvm`, no `/var/run/secrets/codewire/egress`, read-only `/codewire/run/egress-trust/` (`ca-certificates.crt`, `ca.pem`, `ca.d`, `ready`), `Isolation: gvisor`, `Egress: enforced`; all removed by exact name.
 
 ## `gvisor-exec`: commands, interactive PTY shells, SSH and setup work
 
@@ -114,7 +110,7 @@ prototype runs are not product observations and do not mark any row observed.)
   SSH `uid=1000`, and expected sha256 of the application secret.
 - **Gotchas:** orchestration setup exec must use `pods/exec` or Service `:7777`,
   never `pods/portforward`.
-- **Observed:** not yet observed.
+- **Observed:** Dev `021cd4ff9d` (2026-12-12, `cw v0.4.80`): `cw exec cw-6935-walk-a -- sh -c 'echo ok; exit 7'` printed `ok` and exited `7`; `/workspace` R/W verified. Interactive PTY/SSH and `codewire.yaml` setup walk pending.
 
 ## `gvisor-no-docker`: Docker and unsupported VM features are refused cleanly
 
@@ -135,7 +131,7 @@ prototype runs are not product observations and do not mark any row observed.)
   suspend and hibernate, and dashboard menu state.
 - **Gotchas:** do not enable `--net-raw` or `--allow-packet-socket-write` on
   `runsc` nodes.
-- **Observed:** not yet observed.
+- **Observed:** Dev `021cd4ff9d` (2026-12-12, `cw v0.4.80`): `ls /var/run/docker/docker.sock` -> `No such file or directory`, `DOCKER_HOST` unset; `cw suspend cw-6935-walk-a` refused (`Only a sandbox on the standard runtime can suspend; this one runs on gvisor`); `cw hibernate cw-6935-walk-a` refused (`only a sandbox on the standard runtime can hibernate; this one runs on gvisor`).
 
 ## `gvisor-network`: broker-mode `cw-egress` and TLS front-door interception work without token leakage
 
@@ -166,7 +162,7 @@ prototype runs are not product observations and do not mark any row observed.)
 - **Gotchas:** Kind's default `kindnet` CNI does not enforce Kubernetes
   `NetworkPolicy`; step 3's host `NetworkPolicy` drop must be observed on a
   Cilium-enforced cluster (Dev/Production).
-- **Observed:** not yet observed.
+- **Observed:** Dev `021cd4ff9d` (2026-12-12, `cw v0.4.80`): `/var/run/secrets/codewire/egress` absent, `/codewire/run/egress-trust/` read-only; under `open`, `curl https://example.com` returned `HTTP 200` (`57.8ms`/`44.8ms`/`64.6ms`), direct dials to the cluster API server and cluster DNS ClusterIP were refused immediately (`0ms`), `eth0`-bound `curl --interface <eth0> https://1.1.1.1` dropped by host Cilium `NetworkPolicy`, and `cw policy --cloud log` recorded `protected address` (cluster DNS port 53) and `UDP not carried`; live `--policy locked` blocked `example.com` within 2s without Pod restart and `--policy open` restored `HTTP 200`.
 
 ## `gvisor-lifecycle`: stop, start, idle stop, snapshot and fork preserve state
 
@@ -186,7 +182,7 @@ prototype runs are not product observations and do not mark any row observed.)
   `idle_stop` transition in `cw info`.
 - **Gotchas:** `gvisor` PVCs carry no hibernate memory headroom; confirm PVC
   size equals requested `disk_gib`.
-- **Observed:** not yet observed.
+- **Observed:** Dev `021cd4ff9d` (2026-12-12, `cw v0.4.80`): wrote `/workspace/cw-6935-sentinel.txt` (`sha256 47022e764fe967bc458fa327cddaa736ddd2ab958f0bed01c87fc7ebbe6abd4d`), `cw stop cw-6935-walk-a` succeeded, `cw snapshot --cloud create cw-6935-walk-a --name cw-6935-walk-snap` succeeded, and `cw create --cloud --isolation gvisor --snapshot cw-6935-walk-snap --name cw-6935-walk-fork` booted `4.19.0-gvisor` in `9.6s` with exact matching sentinel sha256; all removed by exact name. `cw start` from stopped hit `admit_start` rejecting `isolation_tier == "gvisor"` (fixed in `crates/codewire-orchestration-worker/src/lifecycle/mod.rs`; re-verify on Dev after promotion).
 
 ## `gvisor-admission`: admission and Kyverno refuse unsafe `gvisor` Pod mutations
 

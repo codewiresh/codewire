@@ -268,7 +268,10 @@ impl Service<PgLifecycleStore> {
         isolation_tier: &str,
         quota: StartQuota<'_>,
     ) -> anyhow::Result<()> {
-        if isolation_tier != "standard" && isolation_tier != "confidential" {
+        if isolation_tier != "standard"
+            && isolation_tier != "gvisor"
+            && isolation_tier != "confidential"
+        {
             anyhow::bail!("unsupported environment isolation tier {isolation_tier:?}");
         }
 
