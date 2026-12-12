@@ -550,9 +550,9 @@ impl ConfidentialRunningVm {
     }
 
     /// Waits for the guest's authenticated terminal boot stage
-    /// (`DaemonStarted` or failure).
+    /// (`DaemonStarted` or failure), failing fast if Cloud Hypervisor exits.
     pub async fn authenticated_guest_terminal_stage(
-        &self,
+        &mut self,
         timeout: Duration,
     ) -> Result<GuestBootStage, RunnerError> {
         if timeout.is_zero() {
@@ -560,7 +560,11 @@ impl ConfidentialRunningVm {
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            match wait_for_network_progress_attempt(
+            if let Some(status) = self.child.try_wait().map_err(|_| RunnerError::Wait)? {
+                tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
+                return Err(vmm_start_exit(status, RunnerError::ExitedDuringStart));
+            }
+            let attempt = wait_for_network_progress_attempt(
                 &self.hybrid,
                 self.token.as_str(),
                 self.vm_id,
@@ -568,16 +572,22 @@ impl ConfidentialRunningVm {
                 deadline,
                 NetworkProgressGoal::Terminal,
                 None,
-            )
-            .await
-            {
-                Ok(stage) => return Ok(stage),
-                Err(NetworkProgressAttemptError::Retry)
-                    if tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(NETWORK_WORKER_RETRY_DELAY).await;
+            );
+            tokio::select! {
+                exited = self.child.wait() => {
+                    let status = exited.map_err(|_| RunnerError::Wait)?;
+                    tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
+                    return Err(vmm_start_exit(status, RunnerError::ExitedDuringStart));
                 }
-                Err(_) => return Err(RunnerError::NetworkWorkerStartTimeout),
+                result = attempt => match result {
+                    Ok(stage) => return Ok(stage),
+                    Err(NetworkProgressAttemptError::Retry)
+                        if tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(NETWORK_WORKER_RETRY_DELAY).await;
+                    }
+                    Err(_) => return Err(RunnerError::NetworkWorkerStartTimeout),
+                }
             }
         }
     }
