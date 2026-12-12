@@ -8,7 +8,7 @@ walk observed on macOS 27 and on macOS 26. The format is in
 
 ## Where it stands
 
-Updated 2026-12-07.
+Updated 2026-12-12.
 
 | ID | macOS 27 | macOS 26 |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ Updated 2026-12-07.
 | `mac-vm-indexed-root` | the warning observed on a development build of #5831 (84a45bb16); a completed create not yet observed | not yet observed |
 | `mac-vm-backup-excluded` | observed on a development build of #5900 (84a45bb16), a new root and an older one | not yet observed |
 | `mac-vm-image-disk` | observed on a development build of #6825 (first build, warm reuse, isolation, retention, prune, missing disk, v0.4.43 compat; mid-build kill not yet observed) | not yet observed |
-| `mac-vm-systemd` | not yet observed (#6880) | not yet observed |
+| `mac-vm-systemd` | observed on v0.4.80 (`212e0a8e0b`, #6880: `systemd` PID 1, system + user managers, masked units, guest Docker, SSH + HTTP credential forwarding, `stop`/`start`, `alpine:3.20` custom `--image` fallback) | not yet observed |
 | `mac-vm-setup-logs` | not yet observed (#5475) | not yet observed |
 
 ## Before the walk
@@ -550,7 +550,12 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
   - `systemctl is-system-running` and `systemctl --user is-system-running` both succeed on first boot and after `stop`/`start`;
   - `codewire-daemon.service` reports `masked`;
   - the custom `--image` VM creates and prints `custom-ok`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - macOS 27.2.1 `arm64` (Apple silicon, Virtualization.framework), 2026-12-12, in an isolated scratch `HOME` (`local_credential_store = "file"`) with released `cw v0.4.80` (`212e0a8e0bdab0f4e0002f18f0cde89dd1ba829d`, signed macOS local VM runtime `7ef6661af8d5`, using the unified `ghcr.io/codewiresh/workspace` digest pinned at `212e0a8e0b`):
+    - **Default systemd VM (`mac-systemd`, ID `c961f7fa-0e03-447b-9721-68f63f5627c5`, bound to local profile `up` with SSH + intercepted HTTP credentials):** `cw create --local --name mac-systemd --profile local:up --path-mode empty --yes` succeeded in 276 s (`4m 28s` cold image pull and shared image disk build; VM start 3.7 s; workspace boot 1.6 s). First-boot `cw run --in mac-systemd --no-tty` observed `ps -p 1 -o comm=` = `systemd`, `uid=1000(codewire) gid=1000(codewire) groups=1000(codewire),1001(docker)`, `XDG_RUNTIME_DIR=/run/user/1000`, `/run/user/1000/bus` present, `stat -fc %T /sys/fs/cgroup` = `cgroup2fs`, `systemctl is-system-running` = `running` (0 failed units), `systemctl --user is-system-running` = `running` (0 failed units), `systemd-run --user --pipe --wait echo user-unit-ok` succeeded (`user-unit-ok`, exit 0, 2 ms), `codewire-daemon.service` = `masked`, `docker.service` = `masked-runtime`, `systemd-machine-id-commit.service` = `masked-runtime`, guest-managed Docker answered `29.9.2`, `ssh-add -l` listed the selected ED25519 key through the forwarded SSH agent alongside active HTTP placeholders, and `sudo -n systemctl is-system-running` = `running` with `CapBnd=00000100a92c35ff` (`CAP_SYS_ADMIN` bit 21 cleared).
+    - **Stop and restart:** `cw --local stop mac-systemd` stopped cleanly in 3.8 s (`state=stopped`); `cw --local start mac-systemd` restarted in 5 s (VM start 2.3 s, workspace boot 1.4 s, `state=running`), with `ps -p 1 -o comm=` = `systemd`, `XDG_RUNTIME_DIR=/run/user/1000`, `systemctl is-system-running` = `running`, `systemctl --user is-system-running` = `running`, `codewire-daemon.service` = `masked`, and `ssh-add -l` continuing to answer.
+    - **Custom non-systemd `--image` override (`alpine:3.20`):** without `--no-docker`, create failed closed at VM start with `create_guest_docker_tooling_missing` (exit 1, no environment kept); with `--no-docker`, `mac-custom` (ID `1fffc277-ba1d-4bbf-aa93-1657ca5950ed`) created in 7 s (workspace boot 677 ms), printed `custom-ok`, ran `/proc/1/comm` = `init` (ordinary `image` mode, not `systemd`), and left `XDG_RUNTIME_DIR` unset.
+    - **Exact-ID cleanup:** `cw --local rm --yes c961f7fa-0e03-447b-9721-68f63f5627c5` (3.9 s) and `cw --local rm --yes 1fffc277-ba1d-4bbf-aa93-1657ca5950ed` (2.7 s) removed both VMs; `cw --local ls --output json` returned `[]`, and the isolated scratch authority, supervisor, sockets, and directories were removed cleanly.
 
 ## 11. `mac-vm-setup-logs`: failed `install_command` / startup script tail and `cw logs --setup`
 

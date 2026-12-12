@@ -490,8 +490,8 @@ Production is not offered.
 
 ## On local VMs
 
-Observed working on Linux (Cloud Hypervisor); macOS (Virtualization.framework)
-is not yet observed working (#6880). Local Sandboxes (`cw create --local`
+Observed working on Linux (Cloud Hypervisor) and macOS (Virtualization.framework,
+#6880). Local Sandboxes (`cw create --local`
 on Linux and macOS) pull the single published workspace image
 (`codewire_workspace_image::PUBLIC_IMAGE`, `ghcr.io/codewiresh/workspace@sha256:...`),
 which carries the systemd layer directly (`images/workspace/Dockerfile`, #6734).

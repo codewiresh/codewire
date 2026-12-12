@@ -6,12 +6,12 @@ This file holds the Linux steps that differ from the Mac's
 
 ## Where it stands
 
-Updated 2026-12-06.
+Updated 2026-12-12.
 
 | ID | Linux |
 | --- | --- |
 | `linux-vm-image-disk` | not yet observed (#4646 trial branch) |
-| `linux-vm-systemd` | observed on `origin/main` (`434fbf03fb`, #6880) and v0.4.58 (`a52f17f14c`); macOS `mac-vm-systemd` still pending macOS host |
+| `linux-vm-systemd` | observed on `origin/main` (`434fbf03fb`, #6880) and v0.4.58 (`a52f17f14c`); macOS twin `mac-vm-systemd` observed on v0.4.80 (`212e0a8e0b`, [local-vm-mac.md](local-vm-mac.md)) |
 | `linux-vm-wasm-runner` | not yet observed |
 | `browser-wasm-playground` | not yet observed |
 | `linux-vm-setup-logs` | observed on Linux with signed runtime `5269a726bb9b` (#5475); macOS `mac-vm-setup-logs` still pending macOS host |
@@ -72,13 +72,13 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
     - **Stop and restart:** `cw --local stop linux-systemd` stopped cleanly in 3.4 s (`state=stopped`); `cw --local start linux-systemd` restarted in 9.9 s (VM start 4.9 s, workspace boot 1.8 s, `state=running`), with `ps -p 1 -o comm=` = `systemd`, `XDG_RUNTIME_DIR=/run/user/1000`, `systemctl is-system-running` = `running` (0 failed units), `systemctl --user is-system-running` = `running` (0 failed units), and `codewire-daemon.service` = `masked`.
     - **Custom non-systemd `--image` override (`ghcr.io/linuxcontainers/alpine:3.20 --no-docker`; `docker.io` unreachable on this host):** `linux-custom` (ID `77c097be-cb2c-4b10-849d-042969229b32`) created in 20.4 s (image prep 3.6 s, workspace boot 2.0 s), `cw run --in linux-custom --no-tty -- echo custom-ok` printed `custom-ok`, `/proc/1/comm` = `init` (ordinary `image` mode, not `systemd`), and `XDG_RUNTIME_DIR` was unset.
     - **Exact-ID cleanup:** `cw --local rm --yes e91889f4-8184-49f8-8010-bbb4171b5592` (3.7 s) and `cw --local rm --yes 77c097be-cb2c-4b10-849d-042969229b32` (3.2 s) removed both VMs; `cw --local ls --output json` returned `[]`, and the isolated scratch supervisor and scratch directories were removed with zero stray processes or systemd scopes.
-    - **Not yet observed:** credential forwarding with a local profile in the systemd VM (this walk ran with `Credentials: none`), and macOS `mac-vm-systemd` (pending a macOS host).
+    - **Not yet observed on Linux:** credential forwarding with a local profile in the Linux systemd VM (this Linux walk ran with `Credentials: none`; observed on macOS in `mac-vm-systemd`, [local-vm-mac.md](local-vm-mac.md)).
   - Linux `7.2.15-arch1-1 x86_64` (Cloud Hypervisor), 2026-12-05, in an isolated scratch `HOME` with released `cw v0.4.58` (`a52f17f14c4a55b7af6eb4fe834bf2ace65eb0b8`, signed local runtime `5269a726bb9b`, pinning the same `ghcr.io/codewiresh/workspace` digest `sha256:6a7d8587aba0` as `origin/main` `8061dce63a`):
     - **Default systemd VM (`linux-systemd`, ID `c20b6162-dd7e-4cb0-a697-ebbd6e690a57`):** created in 150 s (143.6 s cold image pull and shared image disk build; workspace boot 921 ms). First-boot `cw run --no-tty` observed `ps -p 1 -o comm=` = `systemd` (`/sbin/init`), `uid=1000` (`codewire`), `XDG_RUNTIME_DIR=/run/user/1000`, `/run/user/1000/bus` present, `systemctl is-system-running` = `running` (0 failed units), `systemctl --user is-system-running` = `running` (0 failed units), `systemd-run --user --pipe --wait echo user-unit-ok` succeeded (`user-unit-ok`, exit 0), `codewire-daemon.service` = `masked`, `docker.service` = `masked-runtime`, `systemd-machine-id-commit.service` = `masked-runtime`, guest-managed Docker answered `29.9.2`, and `sudo -n systemctl is-system-running` = `running` with `CapBnd=00000000a80425fb` (`CAP_SYS_ADMIN` cleared).
     - **Stop and restart:** `cw --local stop linux-systemd` stopped cleanly in 3.9 s (`state=stopped`); `cw --local start linux-systemd` restarted in 7 s (workspace boot 1.2 s, `state=running`), with `ps -p 1 -o comm=` = `systemd`, `XDG_RUNTIME_DIR=/run/user/1000`, `systemctl is-system-running` = `running`, and `systemctl --user is-system-running` = `running`.
     - **Custom non-systemd `--image` fallback (`ghcr.io/linuxcontainers/alpine:3.20`, `sha256:28a33e0390da2b341d05e53803c6766977039baedfc8a82a4910d5acc4755b66`):** without `--no-docker`, create failed closed with `create_guest_docker_tooling_missing`; with `--no-docker`, `linux-custom` (ID `11c0d409-4627-4e7f-b6eb-6046511a64e4`) created in 5.6 s (workspace boot 566 ms), printed `custom-ok`, ran PID 1 `init` (ordinary `image` mode, not `systemd`), and left `XDG_RUNTIME_DIR` unset.
     - **Exact-ID cleanup:** `cw --local rm --yes c20b6162-dd7e-4cb0-a697-ebbd6e690a57` (3.8 s) and `cw --local rm --yes 11c0d409-4627-4e7f-b6eb-6046511a64e4` (2.5 s) removed both VMs; `cw --local ls --output json` returned `[]`.
-    - **Not yet observed:** credential forwarding with a local profile in the systemd VM (this walk ran with `Credentials: none`), and macOS `mac-vm-systemd` (pending a macOS host).
+    - **Not yet observed on Linux:** credential forwarding with a local profile in the Linux systemd VM (this Linux walk ran with `Credentials: none`; observed on macOS in `mac-vm-systemd`, [local-vm-mac.md](local-vm-mac.md)).
 
 ## `linux-vm-wasm-runner`: KVM-less local VM under the Wasm Linux runner
 
