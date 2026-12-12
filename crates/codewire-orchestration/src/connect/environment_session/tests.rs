@@ -263,4 +263,48 @@ fn rendered_workspace_error_with_reason_normalizes_invalid_state() {
         codewire_server_core::connect_error::ConnectCode::FailedPrecondition
     );
     assert_eq!(reason, "invalid_state");
+
+    let (starting, starting_reason) = rendered_workspace_error_with_reason(
+        &AppError::ServiceUnavailable("environment is starting".into()),
+        None,
+    );
+    assert_eq!(
+        starting.code,
+        codewire_server_core::connect_error::ConnectCode::Unavailable
+    );
+    assert_eq!(starting_reason, "environment_starting");
+
+    for detail in [
+        "environment is not running on its host",
+        "the environment's host is unavailable; try again",
+        "host report is unavailable",
+    ] {
+        let (host_err, host_reason) = rendered_workspace_error_with_reason(
+            &AppError::ServiceUnavailable(detail.into()),
+            None,
+        );
+        assert_eq!(
+            host_err.code,
+            codewire_server_core::connect_error::ConnectCode::Unavailable,
+            "{detail}"
+        );
+        assert_eq!(host_reason, "host_unavailable", "{detail}");
+    }
+
+    for detail in [
+        "environment runtime is not current",
+        "environment runtime is unavailable",
+        "workspace Pod is unavailable",
+    ] {
+        let (runtime_err, runtime_reason) = rendered_workspace_error_with_reason(
+            &AppError::ServiceUnavailable(detail.into()),
+            None,
+        );
+        assert_eq!(
+            runtime_err.code,
+            codewire_server_core::connect_error::ConnectCode::Unavailable,
+            "{detail}"
+        );
+        assert_eq!(runtime_reason, "service_unavailable", "{detail}");
+    }
 }

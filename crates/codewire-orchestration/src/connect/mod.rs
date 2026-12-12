@@ -124,7 +124,22 @@ pub(crate) fn rendered_workspace_error_with_reason(
         );
     }
 
-    let reason = crate::create_failure_metrics::app_error_reason(error);
+    let reason = match error {
+        AppError::ServiceUnavailable(detail) if detail.as_ref() == "environment is starting" => {
+            "environment_starting"
+        }
+        AppError::ServiceUnavailable(detail)
+            if matches!(
+                detail.as_ref(),
+                "environment is not running on its host"
+                    | "the environment's host is unavailable; try again"
+                    | "host report is unavailable"
+            ) =>
+        {
+            "host_unavailable"
+        }
+        _ => crate::create_failure_metrics::app_error_reason(error),
+    };
     let rendered = RenderedConnectError::from_app_error(error, request_id);
     if matches!(error, AppError::Upstream(_)) {
         (rendered.with_retry_delay(Duration::from_secs(1)), reason)
