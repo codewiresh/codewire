@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::io;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -50,17 +51,27 @@ pub async fn connect_hybrid_vsock(
 
 /// Fixed live-runtime port; no caller-selected guest routing or fallback. The
 /// connected peer is birth-pinned before sending even the CONNECT handshake.
+/// The caller has already verified `expected_vmm`'s executable digest and
+/// captured `expected_birth`; this confirms the socket belongs to that exact
+/// live birth and its executable metadata/ctime have not changed (#3778).
 pub(crate) async fn connect_runtime_publisher(
     socket: &Path,
     identity: &SocketIdentity,
     expected_vmm: &crate::host::process::ProcessIdentity,
+    expected_birth: &crate::process_birth::ProcessBirth,
 ) -> Result<(UnixStream, std::os::fd::OwnedFd), HybridVsockError> {
     let port = codewire_vmm_guest_probe::cw_runtime_live::LIVE_RUNTIME_VSOCK_PORT;
     validate_target(socket, port)?;
     identity.revalidate(socket)?;
     let stream = connect_stream(UnixStream::connect(socket), CONNECT_TIMEOUT).await?;
-    let peer = crate::host::supervisor_peer::admit_known_process_stream(&stream, expected_vmm)
+    let peer = crate::host::supervisor_peer::admit_known_birth_socket(stream.as_fd(), expected_vmm)
         .map_err(|_| HybridVsockError::InvalidAcknowledgement)?;
+    if crate::process_birth::ProcessBirth::observe(expected_vmm.pid)
+        .map_err(|_| HybridVsockError::InvalidAcknowledgement)?
+        != *expected_birth
+    {
+        return Err(HybridVsockError::InvalidAcknowledgement);
+    }
     identity.revalidate(socket)?;
     let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, complete_handshake(stream, port))
         .await

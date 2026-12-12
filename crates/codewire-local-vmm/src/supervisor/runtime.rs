@@ -2,10 +2,12 @@
 //! lifecycle lock; only admission and the short selector commit hold the
 //! authoritative core lock.
 use super::*;
-use crate::cw_runtime::AdmittedCwRuntimeAsset;
+use crate::cw_runtime::{AdmittedCwRuntimeAsset, HeldCwRuntimeCatalog};
+use crate::process_birth::ProcessBirth;
 use codewire_vmm_guest_probe::cw_runtime::CwRuntimeProvenance;
 use codewire_vmm_guest_probe::cw_runtime_live::*;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::borrow::Cow;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -41,14 +43,39 @@ const RUNNER_OBSERVE_MAX_BYTES: usize = 4096;
 
 /// This connector has only the saved runner's actual socket-derived birth.
 /// It cannot discover/adopt a different runner or enter lifecycle recovery.
+///
+/// The initial connection in [`observe_retained_runner`] verifies the runner's
+/// full executable digest once and captures its [`ProcessBirth`] (including
+/// executable `ctime`). Subsequent [`Self::revalidate`] and [`Self::connect`]
+/// calls prove that exact live birth and unmodified executable without
+/// re-hashing the runner binary (#3778).
 struct RuntimeRunnerPin {
     socket: PathBuf,
     identity: SocketIdentity,
     process: ProcessIdentity,
+    birth: ProcessBirth,
     peer: OwnedFd,
 }
 
 impl RuntimeRunnerPin {
+    fn is_exited(&self) -> io::Result<bool> {
+        let mut descriptor = libc::pollfd {
+            fd: self.peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: an owned socket-derived pidfd/exit-queue and one initialized
+        // entry; zero timeout cannot wait.
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if descriptor.revents & libc::POLLNVAL != 0 {
+            return Err(runner_peer_changed());
+        }
+        Ok(result != 0 && descriptor.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+    }
+
     fn require_live_peer(&self) -> io::Result<()> {
         let mut descriptor = libc::pollfd {
             fd: self.peer.as_raw_fd(),
@@ -68,7 +95,10 @@ impl RuntimeRunnerPin {
         self.identity
             .revalidate(&self.socket)
             .map_err(|_| runner_peer_changed())?;
-        recorded(&self.process).map_err(|_| runner_peer_changed())?;
+        if ProcessBirth::observe(self.process.pid).map_err(|_| runner_peer_changed())? != self.birth
+        {
+            return Err(runner_peer_changed());
+        }
         self.require_live_peer()?;
         Ok(())
     }
@@ -81,11 +111,10 @@ impl RuntimeRunnerPin {
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "retained runner connect timed out")
                 })??;
-        let peer = crate::host::supervisor_peer::admit_known_process_stream(&stream, &self.process)
-            .map_err(|_| runner_peer_changed())?;
-        self.identity
-            .revalidate(&self.socket)
-            .map_err(|_| runner_peer_changed())?;
+        let peer =
+            crate::host::supervisor_peer::admit_known_birth_socket(stream.as_fd(), &self.process)
+                .map_err(|_| runner_peer_changed())?;
+        self.revalidate()?;
         Ok(RuntimeRunnerStream {
             stream,
             _peer: peer,
@@ -164,8 +193,19 @@ async fn observe_retained_runner(
         .await
         .map_err(|_| Status::deadline_exceeded("retained runner connect timed out"))?
         .map_err(|_| Status::failed_precondition("retained runner is unavailable"))?;
+    let birth = ProcessBirth::observe(runner.process.pid)
+        .map_err(|_| Status::failed_precondition("retained runner birth changed"))?;
+    if !birth.is(&runner.process) {
+        return Err(Status::failed_precondition("retained runner birth changed"));
+    }
     let peer = crate::host::supervisor_peer::admit_known_process_stream(&initial, &runner.process)
         .map_err(|_| Status::failed_precondition("retained runner birth changed"))?;
+    if ProcessBirth::observe(runner.process.pid)
+        .map_err(|_| Status::failed_precondition("retained runner birth changed"))?
+        != birth
+    {
+        return Err(Status::failed_precondition("retained runner birth changed"));
+    }
     runner
         .socket
         .revalidate(&socket)
@@ -174,6 +214,7 @@ async fn observe_retained_runner(
         socket,
         identity: runner.socket.clone(),
         process: runner.process.clone(),
+        birth,
         peer,
     });
     drop(initial);
@@ -393,20 +434,40 @@ impl crate::cw_runtime::CwRuntimeJournalEvidence<'_> {
 
 struct Endpoint {
     binding: RuntimeBinding,
+    bootstrap_catalog: Option<HeldCwRuntimeCatalog>,
     socket: PathBuf,
     socket_identity: SocketIdentity,
-    runner: RecordedProcess,
+    // Present for `confirm_boot` (which starts without an RPC-observed
+    // `RuntimeRunnerPin`); ordinary runtime calls reuse `runner_pin` directly
+    // so the runner executable is hashed once per call (#3778).
+    runner: Option<RecordedProcess>,
     vmm: RecordedProcess,
+    vmm_birth: ProcessBirth,
     // Startup already owns its runner directly; ordinary runtime calls keep
     // their admitted socket-derived runner pin for the entire transaction.
     runner_pin: Option<Arc<RuntimeRunnerPin>>,
 }
 
 impl Endpoint {
+    fn runner_is_exited(&self) -> Result<bool, Status> {
+        if let Some(pin) = &self.runner_pin {
+            return pin
+                .is_exited()
+                .map_err(|_| Status::failed_precondition("runtime process custody unavailable"));
+        }
+        self.runner
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("runtime process custody unavailable"))?
+            .is_exited()
+            .map_err(|_| Status::failed_precondition("runtime process custody unavailable"))
+    }
+
     fn revalidate(&self) -> Result<(), Status> {
         if let Some(pin) = &self.runner_pin {
             pin.revalidate()
                 .map_err(|_| Status::failed_precondition("retained runner changed"))?;
+        } else if self.runner_is_exited()? {
+            return Err(Status::failed_precondition("runtime owner process exited"));
         }
         self.socket_identity
             .revalidate(&self.socket)
@@ -418,12 +479,11 @@ impl Endpoint {
         {
             return Err(Status::failed_precondition("runtime VM process exited"));
         }
-        if self
-            .runner
-            .is_exited()
-            .map_err(|_| Status::failed_precondition("runtime process custody unavailable"))?
+        if ProcessBirth::observe(self.vmm.identity().pid)
+            .map_err(|_| Status::failed_precondition("runtime VM birth unavailable"))?
+            != self.vmm_birth
         {
-            return Err(Status::failed_precondition("runtime owner process exited"));
+            return Err(Status::failed_precondition("runtime VM birth changed"));
         }
         Ok(())
     }
@@ -445,8 +505,14 @@ impl Endpoint {
             CONTROL_TIMEOUT
         };
         let reply = tokio::time::timeout(bound, async {
-            let (mut stream, _peer) = crate::hybrid_vsock::connect_runtime_publisher(&self.socket, &self.socket_identity, self.vmm.identity()).await
-                .map_err(|_| Status::failed_precondition("running guest does not offer the trusted cw publisher; old guests require an explicit later boot"))?;
+            let (mut stream, _peer) = crate::hybrid_vsock::connect_runtime_publisher(
+                &self.socket,
+                &self.socket_identity,
+                self.vmm.identity(),
+                &self.vmm_birth,
+            )
+            .await
+            .map_err(|_| Status::failed_precondition("running guest does not offer the trusted cw publisher; old guests require an explicit later boot"))?;
             stream.write_all(&encode_frame(&request).map_err(Status::invalid_argument)?).await
                 .map_err(|_| unknown())?;
             if let Some(pack) = pack {
@@ -550,16 +616,19 @@ async fn admit_endpoint(
             "runtime operation belongs to a different VM birth",
         ));
     }
-    let _live = recorded(&runner.process)
-        .map_err(|_| Status::failed_precondition("runtime runner birth unavailable"))?;
     // No generic daemon_access/reconcile/adopt/spawn/retire route is reachable.
     // The retained runner's actual birth, protocol and Running reply are read
     // directly; its transient capability never enters durable runtime state.
     let (access, pin) =
         observe_retained_runner(supervisor.config.runner_socket(id), &identity, &runner).await?;
-    let (mut endpoint, runner) =
-        admit_physical_endpoint(&supervisor.core(), identity, runner, access, expected)?;
-    endpoint.runner_pin = Some(pin);
+    let (endpoint, runner) = admit_physical_endpoint(
+        &supervisor.core(),
+        identity,
+        runner,
+        access,
+        expected,
+        Some(pin),
+    )?;
     endpoint.revalidate()?;
     Ok((endpoint, runner))
 }
@@ -596,10 +665,10 @@ pub(super) async fn confirm_boot(
     };
     identity.validate().map_err(Status::failed_precondition)?;
     let (endpoint, _) =
-        admit_physical_endpoint(&supervisor.core(), identity, runner, access, None)?;
+        admit_physical_endpoint(&supervisor.core(), identity, runner, access, None, None)?;
     let reply = endpoint.call(RuntimeAction::Info, None).await?;
     let core = supervisor.core();
-    approve_reply(&core, &reply)?;
+    approve_reply(&core, &reply, endpoint.bootstrap_catalog.as_ref())?;
     reconcile_interrupted(&core.store, &reply)?;
     Ok(())
 }
@@ -610,10 +679,19 @@ fn admit_physical_endpoint(
     runner: RunnerRecord,
     access: v1::DaemonAccess,
     expected: Option<&Intent>,
+    runner_pin: Option<Arc<RuntimeRunnerPin>>,
 ) -> Result<(Endpoint, RunnerRecord), Status> {
     let id = identity.environment_id;
-    let live = recorded(&runner.process)
-        .map_err(|_| Status::failed_precondition("runtime runner birth unavailable"))?;
+    let live = if let Some(pin) = &runner_pin {
+        pin.revalidate()
+            .map_err(|_| Status::failed_precondition("runtime runner birth unavailable"))?;
+        None
+    } else {
+        Some(
+            recorded(&runner.process)
+                .map_err(|_| Status::failed_precondition("runtime runner birth unavailable"))?,
+        )
+    };
     let vm_root = core.config.engine_root().join("vms").join(id.to_string());
     // The VM's sockets live in the engine's short socket directory (#2735).
     let socket = crate::socket_dir::predicted(&core.config.engine_root())
@@ -636,10 +714,10 @@ fn admit_physical_endpoint(
             "runtime VM incarnation changed",
         ));
     }
-    let disk = asset_store(core)?
-        .open_catalog(&identity.bootstrap_catalog_sha256)
+    let bootstrap_catalog = asset_store(core)?
+        .open_catalog_held(&identity.bootstrap_catalog_sha256)
         .map_err(|_| Status::failed_precondition("runtime bootstrap disk admission failed"))?;
-    if persisted.cw_runtime_disk.as_ref() != Some(&disk) {
+    if persisted.cw_runtime_disk.as_ref() != Some(bootstrap_catalog.disk()) {
         return Err(Status::failed_precondition(
             "runtime bootstrap disk was replaced",
         ));
@@ -657,16 +735,33 @@ fn admit_physical_endpoint(
     socket_identity
         .revalidate(&socket)
         .map_err(|_| Status::failed_precondition("runtime VM endpoint was replaced"))?;
+    let vmm_birth = ProcessBirth::observe(persisted.process.pid)
+        .map_err(|_| Status::failed_precondition("runtime VMM birth is unavailable"))?;
+    if !vmm_birth.is(&persisted.process) {
+        return Err(Status::failed_precondition(
+            "runtime VMM birth is unavailable",
+        ));
+    }
     let vmm = recorded(&persisted.process)
         .map_err(|_| Status::failed_precondition("runtime VMM birth is unavailable"))?;
+    if ProcessBirth::observe(persisted.process.pid)
+        .map_err(|_| Status::failed_precondition("runtime VMM birth is unavailable"))?
+        != vmm_birth
+    {
+        return Err(Status::failed_precondition(
+            "runtime VMM birth is unavailable",
+        ));
+    }
     Ok((
         Endpoint {
             binding: identity,
+            bootstrap_catalog: Some(bootstrap_catalog),
             socket,
             socket_identity,
             runner: live,
             vmm,
-            runner_pin: None,
+            vmm_birth,
+            runner_pin,
         },
         runner,
     ))
@@ -679,14 +774,30 @@ fn asset_store(core: &SupervisorCore) -> Result<CwRuntimeStore, Status> {
         .map_err(|_| Status::failed_precondition("runtime store unavailable"))
 }
 
-fn approve_reply(core: &SupervisorCore, reply: &RuntimeReply) -> Result<(), Status> {
+fn approve_reply(
+    core: &SupervisorCore,
+    reply: &RuntimeReply,
+    held_bootstrap: Option<&HeldCwRuntimeCatalog>,
+) -> Result<(), Status> {
     reply
         .validate(&reply.binding)
         .map_err(Status::failed_precondition)?;
     let store = asset_store(core)?;
-    let bootstrap = store
-        .open_catalog(&reply.binding.bootstrap_catalog_sha256)
-        .map_err(|_| Status::failed_precondition("runtime bootstrap catalog unavailable"))?;
+    let bootstrap: Cow<'_, crate::cw_runtime::AdmittedCwRuntimeDisk> = match held_bootstrap {
+        Some(held) if held.disk().generation == reply.binding.bootstrap_catalog_sha256 => {
+            held.revalidate(&store).map_err(|_| {
+                Status::failed_precondition("runtime bootstrap catalog unavailable")
+            })?;
+            Cow::Borrowed(held.disk())
+        }
+        _ => Cow::Owned(
+            store
+                .open_catalog(&reply.binding.bootstrap_catalog_sha256)
+                .map_err(|_| {
+                    Status::failed_precondition("runtime bootstrap catalog unavailable")
+                })?,
+        ),
+    };
     for member in &bootstrap.manifest.catalog.runtimes {
         if reply.selection.catalog.runtime(&member.payload.sha256) != Some(member) {
             return Err(Status::failed_precondition(
@@ -918,8 +1029,17 @@ fn finish(
     core: &SupervisorCore,
     operation: &OperationRecord,
     reply: &RuntimeReply,
+    held_bootstrap: Option<&HeldCwRuntimeCatalog>,
 ) -> Result<OperationRecord, Status> {
-    approve_reply(core, reply)?;
+    approve_reply(core, reply, held_bootstrap)?;
+    finish_approved(core, operation, reply)
+}
+
+fn finish_approved(
+    core: &SupervisorCore,
+    operation: &OperationRecord,
+    reply: &RuntimeReply,
+) -> Result<OperationRecord, Status> {
     let intent = Intent::decode(operation)?;
     let receipt = reply
         .observed
@@ -1001,7 +1121,12 @@ pub(super) async fn recover(
     // A peer/receipt admission refusal preserves the uncertain intent. It is
     // never converted into a shutdown of this retained supervisor or a false
     // terminal result by the ordinary lifecycle worker.
-    let _ = finish(&supervisor.core(), operation, &reply);
+    let _ = finish(
+        &supervisor.core(),
+        operation,
+        &reply,
+        endpoint.bootstrap_catalog.as_ref(),
+    );
     Ok(())
 }
 
@@ -1094,7 +1219,7 @@ impl SupervisorRpc {
             }
             let initial = endpoint.call(RuntimeAction::Info, None).await?;
             let mut core = self.supervisor.core();
-            approve_reply(&core, &initial)?;
+            approve_reply(&core, &initial, endpoint.bootstrap_catalog.as_ref())?;
             reconcile_interrupted(&core.store, &initial)?;
             if initial.selection.revision != request.expected_revision {
                 return Err(Status::aborted("runtime selection revision changed"));
@@ -1235,7 +1360,12 @@ impl SupervisorRpc {
                     .await
             };
             if let Ok(reply) = result {
-                let _ = finish(&self.supervisor.core(), &current, &reply);
+                let _ = finish(
+                    &self.supervisor.core(),
+                    &current,
+                    &reply,
+                    endpoint.bootstrap_catalog.as_ref(),
+                );
             }
             // A failed/lost commit response retains intent and its exact ID.
             // Recovery observes/cancels it; it never issues a second Select.
@@ -1243,7 +1373,7 @@ impl SupervisorRpc {
         let latest = {
             let mut core = self.supervisor.core();
             if !current.phase.terminal()
-                && endpoint.runner.is_exited().ok() == Some(true)
+                && endpoint.runner_is_exited().ok() == Some(true)
                 && endpoint.vmm.is_exited().ok() == Some(true)
             {
                 let latest = core
@@ -1343,10 +1473,10 @@ impl SupervisorRpc {
         };
         let reply = endpoint.call(action, None).await?;
         let core = self.supervisor.core();
-        approve_reply(&core, &reply)?;
+        approve_reply(&core, &reply, endpoint.bootstrap_catalog.as_ref())?;
         let operation = if let Some(operation) = operation {
             if !operation.phase.terminal() && reply.observed.is_some() {
-                Some(finish(&core, &operation, &reply)?)
+                Some(finish_approved(&core, &operation, &reply)?)
             } else {
                 Some(operation)
             }
@@ -1824,10 +1954,12 @@ mod tests {
         };
         let endpoint = Endpoint {
             binding,
+            bootstrap_catalog: None,
             socket: socket.clone(),
             socket_identity: SocketIdentity::capture(&socket).unwrap(),
-            runner: recorded(&expected).unwrap(),
+            runner: Some(recorded(&expected).unwrap()),
             vmm: recorded(&expected).unwrap(),
+            vmm_birth: ProcessBirth::observe(expected.pid).unwrap(),
             runner_pin: None,
         };
         let fixture_reply = reply.clone();
@@ -2268,6 +2400,12 @@ mod tests {
             0
         );
         pin.require_live_peer().unwrap();
+        assert!(!pin.is_exited().unwrap());
+        assert_eq!(
+            pin.birth,
+            ProcessBirth::observe(std::process::id()).unwrap()
+        );
+        pin.revalidate().unwrap();
         assert_eq!(access.hybrid_socket, "/synthetic/retained/vsock.sock");
         assert_eq!(access.guest_port, DAEMON_VSOCK_PORT);
         assert_eq!(service.reads.load(Ordering::SeqCst), 2);
@@ -2329,5 +2467,62 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn runtime_runner_pin_refuses_modified_executable_and_exited_birth() {
+        let dir = tempfile::Builder::new()
+            .prefix("cw-rpin-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(SOCKET_TMP)
+            .unwrap();
+        let socket = dir.path().join("runner.sock");
+        let (_listener, identity) = crate::uds::bind_owner_only(&socket).unwrap();
+        let executable = fs::canonicalize(dir.path()).unwrap().join("runner_copy");
+        crate::copy_test_executable(&fs::canonicalize("/bin/sleep").unwrap(), &executable);
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = crate::test_child(&executable).arg("60").spawn().unwrap();
+        let pid = child.id();
+        let live = loop {
+            if let Ok(birth) = ProcessBirth::observe(pid)
+                && birth.executable() == executable
+            {
+                break LiveProcess::capture_child(pid, &executable).unwrap();
+            }
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::yield_now();
+        };
+        let birth = ProcessBirth::observe(pid).unwrap();
+        assert!(birth.is(live.identity()));
+        let pin = RuntimeRunnerPin {
+            socket,
+            identity,
+            process: live.identity().clone(),
+            birth,
+            peer: live.duplicate_wait_descriptor().unwrap(),
+        };
+        assert!(!pin.is_exited().unwrap());
+        pin.revalidate().unwrap();
+
+        // Changing the executable's permissions advances its ctime even if
+        // restored back to 0755; revalidation must refuse it without re-hashing.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(pin.revalidate().is_err());
+
+        // Refreshing the birth reflects the new ctime; killing the child marks
+        // the pin exited and refused.
+        let pin = RuntimeRunnerPin {
+            birth: ProcessBirth::observe(pid).unwrap(),
+            ..pin
+        };
+        pin.revalidate().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(pin.is_exited().unwrap());
+        assert!(pin.revalidate().is_err());
     }
 }

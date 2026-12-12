@@ -19,8 +19,9 @@ use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 use codewire_vmm_guest_probe::{SCRATCH_DISK_SERIAL, SEED_DISK_SERIAL};
 
 use super::{
-    CloudHypervisorConfigError, CommandSpec, GUEST_KERNEL_CMDLINE, display,
+    CloudHypervisorConfigError, CommandSpec, display, guest_kernel_cmdline,
     is_normal_absolute_path, push_option, validate_parameter_path, validate_sockets,
+    verbose_kernel_boot_from_env,
 };
 use crate::artifact::AdmittedArtifacts;
 
@@ -115,7 +116,10 @@ impl OciPullVmConfig {
         push_option(
             &mut arguments,
             "--cmdline",
-            format!("{GUEST_KERNEL_CMDLINE} {HOSTED_BROKER_PARAMETER}"),
+            format!(
+                "{} {HOSTED_BROKER_PARAMETER}",
+                guest_kernel_cmdline(verbose_kernel_boot_from_env())
+            ),
         );
         push_option(
             &mut arguments,
@@ -253,6 +257,7 @@ mod tests {
         );
         let cmdline = values(arguments, "--cmdline");
         assert_eq!(cmdline.len(), 1);
+        assert!(cmdline[0].starts_with(guest_kernel_cmdline(verbose_kernel_boot_from_env())));
         assert!(cmdline[0].contains(HOSTED_BROKER_PARAMETER));
         for flag in ["--net", "--fs", "--restore", "--landlock-rules"] {
             assert!(values(arguments, flag).is_empty(), "unexpected {flag}");

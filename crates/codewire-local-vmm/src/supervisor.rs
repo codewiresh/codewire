@@ -4278,6 +4278,10 @@ impl Supervisor {
             .arg("--platform-config-dir")
             .arg(&self.config.platform_config_dir)
             .env_clear();
+        #[cfg(target_os = "linux")]
+        if crate::cloud_hypervisor::verbose_kernel_boot_from_env() {
+            command.env(crate::cloud_hypervisor::VERBOSE_KERNEL_BOOT_ENV, "1");
+        }
         // The runner's own bounded owner-only log, not /dev/null (#2595). Its
         // isolated children keep their null stdio.
         let (stdout, stderr) = diagnostic_log::child_stdio(
@@ -9691,6 +9695,10 @@ fn spawn_supervisor(
         .arg("--credential-authority-root")
         .arg(&config.credential_authority_root)
         .env_clear();
+    #[cfg(target_os = "linux")]
+    if crate::cloud_hypervisor::verbose_kernel_boot_from_env() {
+        command.env(crate::cloud_hypervisor::VERBOSE_KERNEL_BOOT_ENV, "1");
+    }
     command
         .current_dir(&config.root)
         .stdin(Stdio::null())

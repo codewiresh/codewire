@@ -266,6 +266,10 @@ async fn run_builder_process(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    if crate::cloud_hypervisor::verbose_kernel_boot_from_env() {
+        command.env(crate::cloud_hypervisor::VERBOSE_KERNEL_BOOT_ENV, "1");
+    }
     // SAFETY: only async-signal-safe scalar syscalls between fork and exec.
     #[cfg(target_os = "linux")]
     unsafe {

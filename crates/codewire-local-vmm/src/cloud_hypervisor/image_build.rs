@@ -13,8 +13,9 @@ use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 use codewire_vmm_guest_probe::{SEED_DISK_SERIAL, SETUP_DISK_SERIAL};
 
 use super::{
-    CloudHypervisorConfigError, CommandSpec, GUEST_KERNEL_CMDLINE, display,
+    CloudHypervisorConfigError, CommandSpec, display, guest_kernel_cmdline,
     is_normal_absolute_path, push_option, validate_parameter_path, validate_sockets,
+    verbose_kernel_boot_from_env,
 };
 use crate::artifact::AdmittedArtifacts;
 
@@ -97,7 +98,11 @@ impl ImageBuildVmConfig {
         );
         push_option(&mut arguments, "--kernel", display(&self.kernel)?);
         push_option(&mut arguments, "--initramfs", display(&self.initramfs)?);
-        push_option(&mut arguments, "--cmdline", GUEST_KERNEL_CMDLINE);
+        push_option(
+            &mut arguments,
+            "--cmdline",
+            guest_kernel_cmdline(verbose_kernel_boot_from_env()),
+        );
         push_option(
             &mut arguments,
             "--cpus",
@@ -229,6 +234,10 @@ mod tests {
             assert!(values(arguments, flag).is_empty(), "{flag}");
         }
         assert!(values(arguments, "--memory")[0].contains("shared=off"));
+        assert_eq!(
+            values(arguments, "--cmdline"),
+            vec![guest_kernel_cmdline(verbose_kernel_boot_from_env())]
+        );
     }
 
     #[test]

@@ -497,6 +497,7 @@ impl CloudHypervisorRunner {
         .with_image_disk(image_disk.as_ref().map(|disk| disk.path.clone()))?
         .with_hosted_egress(hosted)
         .with_hosted_workspace_init(hosted_workspace_init)
+        .with_verbose_kernel_boot(crate::cloud_hypervisor::verbose_kernel_boot_from_env())
         .with_checkpoint_dir(Some(paths.checkpoints_dir.clone()))?
         .with_virtiofs(
             direct_shares

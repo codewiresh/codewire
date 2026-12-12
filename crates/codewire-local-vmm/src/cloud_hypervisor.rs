@@ -25,6 +25,29 @@ pub use sev_snp::ConfidentialSnpVmConfig;
 pub const DEFAULT_VCPUS: u8 = 1;
 pub const DEFAULT_MEMORY_MIB: u32 = 512;
 pub const GUEST_KERNEL_CMDLINE: &str = "console=ttyS0 rdinit=/init panic=-1";
+/// Default kernel command line when Cloud Hypervisor discards serial output
+/// (`--serial null`): `quiet` suppresses ~367 lines of boot logging to a
+/// discarded emulated UART (~0.4 s saved per boot; #4648).
+pub const GUEST_KERNEL_CMDLINE_QUIET: &str = "console=ttyS0 rdinit=/init panic=-1 quiet";
+/// Opt-in debug switch (`1` or `true`) that omits `quiet` from the Linux guest
+/// kernel command line to restore the full kernel boot log (#4648).
+pub const VERBOSE_KERNEL_BOOT_ENV: &str = "CODEWIRE_VM_VERBOSE_KERNEL_BOOT";
+
+pub fn parse_verbose_kernel_boot(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true"))
+}
+
+pub fn verbose_kernel_boot_from_env() -> bool {
+    parse_verbose_kernel_boot(std::env::var(VERBOSE_KERNEL_BOOT_ENV).ok().as_deref())
+}
+
+pub fn guest_kernel_cmdline(verbose: bool) -> &'static str {
+    if verbose {
+        GUEST_KERNEL_CMDLINE
+    } else {
+        GUEST_KERNEL_CMDLINE_QUIET
+    }
+}
 const LINUX_SUN_PATH_BYTES: usize = 108;
 
 const FORBIDDEN_FLAGS: &[&str] = &[
@@ -100,6 +123,10 @@ pub struct CloudHypervisorConfig {
     /// `vms/<id>/checkpoints`, the one directory Landlock lets the VMM write
     /// into, where it writes VM checkpoints (#3046 R4).
     pub checkpoint_dir: Option<PathBuf>,
+    /// When `true`, omit `quiet` from the guest kernel command line to restore
+    /// the full kernel boot log for debugging (#4648). Defaults to `false`
+    /// because `--serial null` discards serial output.
+    pub verbose_kernel_boot: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +162,7 @@ impl fmt::Debug for CloudHypervisorConfig {
             .field("memory_mib", &self.memory_mib)
             .field("virtiofs_count", &self.virtiofs.len())
             .field("checkpoint_dir", &self.checkpoint_dir)
+            .field("verbose_kernel_boot", &self.verbose_kernel_boot)
             .finish()
     }
 }
@@ -288,6 +316,7 @@ impl CloudHypervisorConfig {
             memory_mib,
             virtiofs: Vec::new(),
             checkpoint_dir: None,
+            verbose_kernel_boot: false,
         };
         config.validate()?;
         Ok(config)
@@ -358,6 +387,11 @@ impl CloudHypervisorConfig {
         hosted_workspace_init: Option<HostedWorkspaceInit>,
     ) -> Self {
         self.hosted_workspace_init = hosted_workspace_init;
+        self
+    }
+
+    pub fn with_verbose_kernel_boot(mut self, verbose: bool) -> Self {
+        self.verbose_kernel_boot = verbose;
         self
     }
 
@@ -448,7 +482,7 @@ impl CloudHypervisorConfig {
         );
         push_option(&mut arguments, "--kernel", display(&self.kernel)?);
         push_option(&mut arguments, "--initramfs", display(&self.initramfs)?);
-        let mut cmdline = GUEST_KERNEL_CMDLINE.to_owned();
+        let mut cmdline = guest_kernel_cmdline(self.verbose_kernel_boot).to_owned();
         if let Some(mode) = self.hosted_egress {
             cmdline.push(' ');
             cmdline.push_str(mode.parameter());
@@ -1066,7 +1100,15 @@ mod tests {
                 .map(|pair| pair[1].to_str().unwrap().to_owned())
                 .unwrap()
         };
-        assert_eq!(command_line(config()), GUEST_KERNEL_CMDLINE);
+        assert_eq!(command_line(config()), GUEST_KERNEL_CMDLINE_QUIET);
+        assert_eq!(
+            command_line(config().with_verbose_kernel_boot(true)),
+            GUEST_KERNEL_CMDLINE
+        );
+        assert_eq!(
+            HostedEgressMode::from_command_line(GUEST_KERNEL_CMDLINE_QUIET),
+            Ok(None)
+        );
         assert_eq!(
             HostedEgressMode::from_command_line(GUEST_KERNEL_CMDLINE),
             Ok(None)
@@ -1074,7 +1116,7 @@ mod tests {
         for mode in [HostedEgressMode::GuestCarried, HostedEgressMode::Broker] {
             let line = command_line(config().with_hosted_egress(Some(mode)));
             assert_eq!(HostedEgressMode::from_command_line(&line), Ok(Some(mode)));
-            assert!(line.starts_with(GUEST_KERNEL_CMDLINE));
+            assert!(line.starts_with(GUEST_KERNEL_CMDLINE_QUIET));
             for init in [HostedWorkspaceInit::Image, HostedWorkspaceInit::Systemd] {
                 let with_init = command_line(
                     config()
@@ -1091,6 +1133,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn kernel_cmdline_is_quiet_by_default_and_debug_switch_restores_full_boot_log() {
+        assert!(!parse_verbose_kernel_boot(None));
+        assert!(!parse_verbose_kernel_boot(Some("")));
+        assert!(!parse_verbose_kernel_boot(Some("0")));
+        assert!(!parse_verbose_kernel_boot(Some("false")));
+        assert!(!parse_verbose_kernel_boot(Some("yes")));
+        assert!(parse_verbose_kernel_boot(Some("1")));
+        assert!(parse_verbose_kernel_boot(Some("true")));
+
+        assert_eq!(guest_kernel_cmdline(false), GUEST_KERNEL_CMDLINE_QUIET);
+        assert!(
+            guest_kernel_cmdline(false)
+                .split_whitespace()
+                .any(|token| token == "quiet")
+        );
+        assert_eq!(guest_kernel_cmdline(true), GUEST_KERNEL_CMDLINE);
+        assert!(
+            !guest_kernel_cmdline(true)
+                .split_whitespace()
+                .any(|token| token == "quiet")
+        );
     }
 
     #[test]

@@ -230,6 +230,55 @@ impl AdmittedCwRuntimeDisk {
 }
 
 #[derive(Debug)]
+pub(crate) struct HeldCwRuntimeCatalog {
+    disk: AdmittedCwRuntimeDisk,
+    // Kept open read-only so the kernel cannot free or reuse this inode while
+    // `revalidate` compares its identity and change time (#3778).
+    file: File,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+impl HeldCwRuntimeCatalog {
+    pub(crate) fn disk(&self) -> &AdmittedCwRuntimeDisk {
+        &self.disk
+    }
+
+    /// Re-verify that the catalog directory, manifest, and held `runtime.raw`
+    /// inode are unchanged since [`CwRuntimeStore::open_catalog_held`] hashed
+    /// the image, without re-hashing the entire ext4 disk (#3778).
+    pub(crate) fn revalidate(&self, store: &CwRuntimeStore) -> Result<(), CwRuntimeError> {
+        let deadline = Instant::now() + PREPARATION_TIMEOUT;
+        let (directory, manifest) = store.read_catalog_manifest(&self.disk.generation, deadline)?;
+        if manifest != self.disk.manifest {
+            return Err(CwRuntimeError::DiskChanged);
+        }
+        let opened = directory.open_regular(
+            &manifest.disk.path,
+            false,
+            Some(manifest.disk.size),
+            false,
+            Some(0o400),
+        )?;
+        if opened.identity() != &self.disk.identity {
+            return Err(CwRuntimeError::DiskChanged);
+        }
+        let path_meta = opened.into_file().metadata()?;
+        let held_meta = self.file.metadata()?;
+        if FileIdentity::from_metadata(&path_meta) != self.disk.identity
+            || FileIdentity::from_metadata(&held_meta) != self.disk.identity
+            || (path_meta.ctime(), path_meta.ctime_nsec()) != self.ctime
+            || (held_meta.ctime(), held_meta.ctime_nsec()) != self.ctime
+            || (path_meta.mtime(), path_meta.mtime_nsec()) != self.mtime
+            || (held_meta.mtime(), held_meta.mtime_nsec()) != self.mtime
+        {
+            return Err(CwRuntimeError::DiskChanged);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 pub struct CwRuntimeStore {
     root: PrivateRoot,
     assets: PrivateRoot,
@@ -515,6 +564,13 @@ impl CwRuntimeStore {
         self.open_catalog_until(generation, Instant::now() + PREPARATION_TIMEOUT)
     }
 
+    pub(crate) fn open_catalog_held(
+        &self,
+        generation: &str,
+    ) -> Result<HeldCwRuntimeCatalog, CwRuntimeError> {
+        self.open_catalog_held_until(generation, Instant::now() + PREPARATION_TIMEOUT)
+    }
+
     /// Reopen only the path derived from this authoritative private store.
     /// Persisted paths never authorize a filesystem read or a replacement.
     pub fn revalidate_attachment(
@@ -537,11 +593,11 @@ impl CwRuntimeStore {
         Ok(admitted)
     }
 
-    fn open_catalog_until(
+    fn read_catalog_manifest(
         &self,
         generation: &str,
         deadline: Instant,
-    ) -> Result<AdmittedCwRuntimeDisk, CwRuntimeError> {
+    ) -> Result<(PrivateRoot, CwRuntimeCatalogManifest), CwRuntimeError> {
         check_deadline(deadline)?;
         if !digest(generation) {
             return Err(CwRuntimeError::InvalidManifest);
@@ -573,6 +629,15 @@ impl CwRuntimeStore {
         let manifest: CwRuntimeCatalogManifest =
             serde_json::from_slice(&bytes).map_err(|_| CwRuntimeError::InvalidManifest)?;
         manifest.validate(generation)?;
+        Ok((directory, manifest))
+    }
+
+    fn open_catalog_held_until(
+        &self,
+        generation: &str,
+        deadline: Instant,
+    ) -> Result<HeldCwRuntimeCatalog, CwRuntimeError> {
+        let (directory, manifest) = self.read_catalog_manifest(generation, deadline)?;
         let opened = directory.open_regular(
             &manifest.disk.path,
             false,
@@ -581,15 +646,31 @@ impl CwRuntimeStore {
             Some(0o400),
         )?;
         let identity = opened.identity().clone();
-        if hash_file(opened.into_file(), manifest.disk.size, deadline)? != manifest.disk.sha256 {
+        let mut file = opened.into_file();
+        let hashed = hash_file_with_stamp(&mut file, manifest.disk.size, deadline)?;
+        if hashed.sha256 != manifest.disk.sha256 {
             return Err(CwRuntimeError::DiskChanged);
         }
-        Ok(AdmittedCwRuntimeDisk {
-            generation: generation.to_owned(),
-            path: directory.path().join(&manifest.disk.path),
-            identity,
-            manifest,
+        Ok(HeldCwRuntimeCatalog {
+            disk: AdmittedCwRuntimeDisk {
+                generation: generation.to_owned(),
+                path: directory.path().join(&manifest.disk.path),
+                identity,
+                manifest,
+            },
+            file,
+            ctime: hashed.ctime,
+            mtime: hashed.mtime,
         })
+    }
+
+    fn open_catalog_until(
+        &self,
+        generation: &str,
+        deadline: Instant,
+    ) -> Result<AdmittedCwRuntimeDisk, CwRuntimeError> {
+        self.open_catalog_held_until(generation, deadline)
+            .map(|held| held.disk)
     }
 
     fn publication_guard(&self) -> Result<PublicationGuard, CwRuntimeError> {
@@ -870,11 +951,25 @@ fn check_deadline(deadline: Instant) -> Result<(), CwRuntimeError> {
     }
 }
 
+struct HashedFileStamp {
+    sha256: String,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+
 fn hash_file(
     mut file: File,
     expected_size: u64,
     deadline: Instant,
 ) -> Result<String, CwRuntimeError> {
+    hash_file_with_stamp(&mut file, expected_size, deadline).map(|hashed| hashed.sha256)
+}
+
+fn hash_file_with_stamp(
+    file: &mut File,
+    expected_size: u64,
+    deadline: Instant,
+) -> Result<HashedFileStamp, CwRuntimeError> {
     let before = file.metadata()?;
     if expected_size > MAXIMUM_RUNTIME_DISK_BYTES || before.len() != expected_size {
         return Err(CwRuntimeError::DiskChanged);
@@ -905,7 +1000,11 @@ fn hash_file(
     {
         return Err(CwRuntimeError::DiskChanged);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(HashedFileStamp {
+        sha256: format!("{:x}", digest.finalize()),
+        ctime: (after.ctime(), after.ctime_nsec()),
+        mtime: (after.mtime(), after.mtime_nsec()),
+    })
 }
 
 fn write_private(root: &PrivateRoot, path: &Path, bytes: &[u8]) -> Result<(), CwRuntimeError> {
@@ -2061,5 +2160,55 @@ mod tests {
         assert_eq!(fs::read_dir(store.staging.path()).unwrap().count(), 0);
         drop(publication);
         assert_no_producer_case_children();
+    }
+
+    #[test]
+    fn held_catalog_revalidates_unchanged_and_rejects_metadata_or_directory_changes() {
+        let task = tempfile::tempdir().unwrap();
+        fs::set_permissions(task.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = PrivateRoot::create(&task.path().join("engine")).unwrap();
+        let store = CwRuntimeStore::create(&engine).unwrap();
+        let (source_path, _) = fixture_asset(&task.path().join("source"), 1);
+        let provenance = store.admit_source(&source_path).unwrap().provenance;
+        let disk = store
+            .prepare_catalog(&provenance, &BTreeMap::new())
+            .unwrap();
+
+        let held = store.open_catalog_held(&disk.generation).unwrap();
+        assert_eq!(held.disk(), &disk);
+        held.revalidate(&store).unwrap();
+
+        // An extra entry in the catalog directory is refused.
+        let catalog_dir = disk.path.parent().unwrap();
+        let extra = catalog_dir.join("extra");
+        fs::write(&extra, b"unexpected").unwrap();
+        assert!(matches!(
+            held.revalidate(&store),
+            Err(CwRuntimeError::InvalidManifest)
+        ));
+        fs::remove_file(&extra).unwrap();
+        held.revalidate(&store).unwrap();
+
+        // Touching the file's mode advances ctime even if restored to 0400.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::set_permissions(&disk.path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&disk.path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(
+            held.revalidate(&store),
+            Err(CwRuntimeError::DiskChanged)
+        ));
+
+        // Re-opening after the metadata change re-hashes and accepts the valid
+        // disk, while replacing `runtime.raw` with a different inode is refused.
+        let held_after = store.open_catalog_held(&disk.generation).unwrap();
+        held_after.revalidate(&store).unwrap();
+        let replaced = catalog_dir.join("replacement.tmp");
+        fs::copy(&disk.path, &replaced).unwrap();
+        fs::set_permissions(&replaced, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::rename(&replaced, &disk.path).unwrap();
+        assert!(matches!(
+            held_after.revalidate(&store),
+            Err(CwRuntimeError::DiskChanged)
+        ));
     }
 }
