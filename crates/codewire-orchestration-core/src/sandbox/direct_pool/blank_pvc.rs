@@ -497,7 +497,7 @@ pub async fn reconcile_blank_pvc_pool(
     Ok(wrote)
 }
 
-fn node_eligible_for_blank_pvc(
+pub(crate) fn node_eligible_for_blank_pvc(
     node: &Node,
     tolerations: &[Toleration],
     node_selector: &BTreeMap<String, String>,

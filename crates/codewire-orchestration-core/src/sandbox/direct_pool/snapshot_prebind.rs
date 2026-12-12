@@ -1,0 +1,339 @@
+//! Pre-bind snapshot-backed direct workspace PVCs before Pod creation.
+//!
+//! On `WaitForFirstConsumer` local-storage clusters (such as LINSTOR
+//! `linstor-local`), a `VolumeSnapshot` resides on a single storage node.
+//! Creating a snapshot-backed PVC and its Pod simultaneously lets
+//! `kube-scheduler` tentatively pick a different runtime node before the PV
+//! exists; once the CSI provisioner binds the PV on the snapshot's actual node,
+//! `kube-scheduler` fails `PreBind` (`VolumeBinding`: PV node affinity
+//! mismatch) and parks the Pod in backoff for 30-120s.
+//!
+//! Stamping `volume.kubernetes.io/selected-node` with an eligible storage node
+//! triggers immediate CSI provisioning (the CSI provisioner still passes every
+//! storage node in `requisite` topology so LINSTOR binds the PV on whichever
+//! node holds the snapshot). Waiting for the PVC to reach `Bound` before
+//! creating the Pod lets `kube-scheduler`'s `Filter` phase read the bound PV's
+//! `nodeAffinity` and place the Pod on the snapshot's node on the first try.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Toleration};
+use k8s_openapi::api::node::v1::RuntimeClass;
+use kube::api::{Api, ListParams};
+
+use super::blank_pvc::{SELECTED_NODE_ANNOTATION, node_eligible_for_blank_pvc};
+use crate::sandbox::template::RUNTIME_CLASS_STANDARD;
+
+const SNAPSHOT_PREBIND_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum time spent waiting for a snapshot-backed PVC to pre-bind before
+/// falling back to creating the Pod anyway so normal readiness diagnostics run.
+pub const SNAPSHOT_PREBIND_MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether `pvc` restores from a `VolumeSnapshot` (`spec.dataSource`).
+pub fn pvc_has_snapshot_data_source(pvc: &PersistentVolumeClaim) -> bool {
+    pvc.spec
+        .as_ref()
+        .and_then(|s| s.data_source.as_ref())
+        .is_some_and(|ds| ds.kind == "VolumeSnapshot" && !ds.name.trim().is_empty())
+}
+
+/// Stamp `volume.kubernetes.io/selected-node` on `pvc` when not already set so
+/// `WaitForFirstConsumer` CSI provisioners start provisioning immediately.
+pub fn annotate_pvc_selected_node(pvc: &mut PersistentVolumeClaim, node_name: &str) {
+    let annotations = pvc.metadata.annotations.get_or_insert_with(BTreeMap::new);
+    annotations
+        .entry(SELECTED_NODE_ANNOTATION.to_owned())
+        .or_insert_with(|| node_name.to_owned());
+}
+
+/// Choose a deterministic eligible storage node from `nodes`, or `None` when no
+/// node satisfies the runtime scheduling/KVM constraints (e.g. non-KVM Kind
+/// clusters, which keep the simultaneous PVC+Pod create path).
+pub fn select_snapshot_storage_node(
+    nodes: &[Node],
+    tolerations: &[Toleration],
+    node_selector: &BTreeMap<String, String>,
+    require_kvm: bool,
+) -> Option<String> {
+    nodes
+        .iter()
+        .filter(|node| node_eligible_for_blank_pvc(node, tolerations, node_selector, require_kvm))
+        .filter_map(|node| node.metadata.name.as_deref())
+        .filter(|name| !name.is_empty())
+        .min()
+        .map(str::to_owned)
+}
+
+/// Query cluster nodes and `RuntimeClass/standard` to pick an eligible storage
+/// node for triggering immediate `WaitForFirstConsumer` snapshot PVC binding.
+/// Returns `None` on lookup failure or when no eligible KVM storage node exists.
+pub async fn pick_storage_node_for_snapshot_pvc(
+    kube: &kube::Client,
+    require_kvm: bool,
+) -> Option<String> {
+    let nodes_api: Api<Node> = Api::all(kube.clone());
+    let rc_api: Api<RuntimeClass> = Api::all(kube.clone());
+    let list_params = ListParams::default();
+    let (nodes_res, rc_res) = tokio::join!(
+        nodes_api.list(&list_params),
+        rc_api.get_opt(RUNTIME_CLASS_STANDARD),
+    );
+    let nodes = match nodes_res {
+        Ok(list) => list.items,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "snapshot pre-bind: failed to list nodes; falling back to simultaneous Pod+PVC create"
+            );
+            return None;
+        }
+    };
+    let scheduling = match rc_res {
+        Ok(Some(rc)) => rc.scheduling,
+        Ok(None) => None,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "snapshot pre-bind: failed to read standard RuntimeClass; falling back to simultaneous Pod+PVC create"
+            );
+            return None;
+        }
+    };
+    let tolerations: Vec<Toleration> = scheduling
+        .as_ref()
+        .and_then(|s| s.tolerations.clone())
+        .unwrap_or_default();
+    let node_selector: BTreeMap<String, String> =
+        scheduling.and_then(|s| s.node_selector).unwrap_or_default();
+    select_snapshot_storage_node(&nodes, &tolerations, &node_selector, require_kvm)
+}
+
+/// Outcome of inspecting a snapshot PVC while waiting for it to pre-bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotPvcBindCheck {
+    Bound,
+    Pending,
+    ReplacedOrTerminating,
+}
+
+/// Inspect a live PVC object against `expected_uid`.
+pub fn check_snapshot_pvc_bind(
+    pvc: &PersistentVolumeClaim,
+    expected_uid: &str,
+) -> SnapshotPvcBindCheck {
+    if pvc.metadata.uid.as_deref() != Some(expected_uid)
+        || pvc.metadata.deletion_timestamp.is_some()
+    {
+        return SnapshotPvcBindCheck::ReplacedOrTerminating;
+    }
+    let bound_phase = pvc.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Bound");
+    let has_volume = pvc
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_name.as_deref())
+        .is_some_and(|v| !v.trim().is_empty());
+    if bound_phase && has_volume {
+        SnapshotPvcBindCheck::Bound
+    } else {
+        SnapshotPvcBindCheck::Pending
+    }
+}
+
+/// Wait for `pvc_name` (matching `expected_uid`) to reach `Bound` before
+/// creating its Pod. Returns `Ok(true)` once bound, `Ok(false)` on timeout so
+/// the caller can still create the Pod for normal scheduler diagnostics, and
+/// `Err` if the PVC disappeared, was replaced, or began terminating.
+pub async fn wait_for_snapshot_pvc_bound(
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    pvc_name: &str,
+    expected_uid: &str,
+    timeout: Duration,
+) -> anyhow::Result<bool> {
+    let started = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + timeout.min(SNAPSHOT_PREBIND_MAX_WAIT);
+    loop {
+        let Some(pvc) = pvcs_api.get_opt(pvc_name).await? else {
+            anyhow::bail!("direct snapshot PVC {pvc_name} disappeared while pre-binding");
+        };
+        match check_snapshot_pvc_bind(&pvc, expected_uid) {
+            SnapshotPvcBindCheck::Bound => {
+                tracing::info!(
+                    pvc = pvc_name,
+                    duration_ms = started.elapsed().as_millis(),
+                    "direct snapshot PVC pre-bound before Pod creation"
+                );
+                return Ok(true);
+            }
+            SnapshotPvcBindCheck::ReplacedOrTerminating => {
+                anyhow::bail!(
+                    "direct snapshot PVC {pvc_name} was replaced or deleted while pre-binding"
+                );
+            }
+            SnapshotPvcBindCheck::Pending => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                pvc = pvc_name,
+                duration_ms = started.elapsed().as_millis(),
+                "direct snapshot PVC did not pre-bind before timeout; proceeding to Pod creation"
+            );
+            return Ok(false);
+        }
+        tokio::time::sleep(SNAPSHOT_PREBIND_POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::template::KVM_DEVICE_RESOURCE;
+    use k8s_openapi::api::core::v1::{
+        NodeCondition, NodeStatus, PersistentVolumeClaimSpec, PersistentVolumeClaimStatus,
+        TypedLocalObjectReference,
+    };
+    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+
+    fn make_node(name: &str, kvm: Option<&str>, labels: &[(&str, &str)]) -> Node {
+        let mut allocatable = BTreeMap::new();
+        if let Some(v) = kvm {
+            allocatable.insert(KVM_DEVICE_RESOURCE.to_owned(), Quantity(v.to_owned()));
+        }
+        Node {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            status: Some(NodeStatus {
+                allocatable: Some(allocatable),
+                conditions: Some(vec![NodeCondition {
+                    type_: "Ready".to_owned(),
+                    status: "True".to_owned(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pvc_has_snapshot_data_source_detects_volume_snapshots_only() {
+        let mut pvc = PersistentVolumeClaim::default();
+        assert!(!pvc_has_snapshot_data_source(&pvc));
+
+        pvc.spec = Some(PersistentVolumeClaimSpec {
+            data_source: Some(TypedLocalObjectReference {
+                api_group: Some("snapshot.storage.k8s.io".to_owned()),
+                kind: "VolumeSnapshot".to_owned(),
+                name: "cw-snap-11111111-1111-4111-8111-111111111111".to_owned(),
+            }),
+            ..Default::default()
+        });
+        assert!(pvc_has_snapshot_data_source(&pvc));
+
+        pvc.spec
+            .as_mut()
+            .unwrap()
+            .data_source
+            .as_mut()
+            .unwrap()
+            .kind = "PersistentVolumeClaim".to_owned();
+        assert!(!pvc_has_snapshot_data_source(&pvc));
+    }
+
+    #[test]
+    fn annotate_pvc_selected_node_sets_once_without_overwriting() {
+        let mut pvc = PersistentVolumeClaim::default();
+        annotate_pvc_selected_node(&mut pvc, "runtime-a");
+        assert_eq!(
+            pvc.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(SELECTED_NODE_ANNOTATION))
+                .map(String::as_str),
+            Some("runtime-a")
+        );
+
+        annotate_pvc_selected_node(&mut pvc, "runtime-b");
+        assert_eq!(
+            pvc.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(SELECTED_NODE_ANNOTATION))
+                .map(String::as_str),
+            Some("runtime-a")
+        );
+    }
+
+    #[test]
+    fn select_snapshot_storage_node_picks_deterministic_kvm_node_or_none_on_kind() {
+        let selector = BTreeMap::from([("node-role".to_owned(), "sandbox".to_owned())]);
+        let nodes = vec![
+            make_node("worker-0", None, &[]),
+            make_node("runtime-b", Some("100"), &[("node-role", "sandbox")]),
+            make_node("runtime-a", Some("100"), &[("node-role", "sandbox")]),
+        ];
+        assert_eq!(
+            select_snapshot_storage_node(&nodes, &[], &selector, true).as_deref(),
+            Some("runtime-a")
+        );
+
+        // Kind / non-KVM nodes return None when require_kvm is true.
+        let kind_nodes = vec![make_node("kind-control-plane", None, &[])];
+        assert_eq!(
+            select_snapshot_storage_node(&kind_nodes, &[], &BTreeMap::new(), true),
+            None
+        );
+    }
+
+    #[test]
+    fn check_snapshot_pvc_bind_validates_uid_phase_volume_and_deletion() {
+        let mut pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                uid: Some("uid-1".to_owned()),
+                ..Default::default()
+            },
+            spec: Some(PersistentVolumeClaimSpec::default()),
+            status: Some(PersistentVolumeClaimStatus {
+                phase: Some("Pending".to_owned()),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            check_snapshot_pvc_bind(&pvc, "uid-1"),
+            SnapshotPvcBindCheck::Pending
+        );
+
+        pvc.status.as_mut().unwrap().phase = Some("Bound".to_owned());
+        // Bound without spec.volumeName is still treated as pending until PV name is recorded.
+        assert_eq!(
+            check_snapshot_pvc_bind(&pvc, "uid-1"),
+            SnapshotPvcBindCheck::Pending
+        );
+
+        pvc.spec.as_mut().unwrap().volume_name = Some("pv-123".to_owned());
+        assert_eq!(
+            check_snapshot_pvc_bind(&pvc, "uid-1"),
+            SnapshotPvcBindCheck::Bound
+        );
+        assert_eq!(
+            check_snapshot_pvc_bind(&pvc, "uid-other"),
+            SnapshotPvcBindCheck::ReplacedOrTerminating
+        );
+
+        pvc.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::UNIX_EPOCH));
+        assert_eq!(
+            check_snapshot_pvc_bind(&pvc, "uid-1"),
+            SnapshotPvcBindCheck::ReplacedOrTerminating
+        );
+    }
+}

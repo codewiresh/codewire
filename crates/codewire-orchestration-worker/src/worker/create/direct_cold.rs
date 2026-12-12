@@ -56,6 +56,10 @@ use crate::sandbox::direct_pool::attest::{
 use crate::sandbox::direct_pool::blank_pvc::blank_pvc_lease_key;
 use crate::sandbox::direct_pool::blank_pvc_store::{delete_blank_pvc_row, lease_ready_blank_pvc};
 use crate::sandbox::direct_pool::oci_cache::resolve_oci_image_cache_snapshot;
+use crate::sandbox::direct_pool::snapshot_prebind::{
+    annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc, pvc_has_snapshot_data_source,
+    wait_for_snapshot_pvc_bound,
+};
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, ISOLATION_TIER_CONFIDENTIAL, ISOLATION_TIER_LABEL, StartIdentity,
     cold_pool_name, direct_claim_name, direct_cold_create_enabled, generate_slot_name,
@@ -199,6 +203,9 @@ pub(super) async fn create_or_resume_direct_cold(
     let template = render_sandbox_template(ns, &opts);
     let revision = pool_revision(&template["spec"]);
     let expected_runtime = expected_runtime_facts_from_template(&template);
+    let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, env);
+    let require_kvm = ctx.sandbox_cfg.runtime_profile == RUNTIME_PROFILE_STANDARD
+        || ctx.sandbox_cfg.standard_runtime.is_some();
 
     let active = if has_resumable_direct_cold_slot(backend) {
         resume_direct_cold_slot(
@@ -214,6 +221,7 @@ pub(super) async fn create_or_resume_direct_cold(
         .await?
     } else {
         create_fresh_direct_cold_slot(
+            kube,
             &pods_api,
             &pvcs_api,
             runtime,
@@ -227,13 +235,14 @@ pub(super) async fn create_or_resume_direct_cold(
             expected_runtime,
             profile,
             cold_reason,
+            require_kvm,
+            ready_timeout,
             started,
         )
         .await?
     };
 
     let ready_started = std::time::Instant::now();
-    let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, env);
     let live_pod = match authority
         .run_while_authoritative_for_states(
             CREATE_MUTATION_STATES,
@@ -452,6 +461,7 @@ async fn resume_direct_cold_slot(
 
 #[allow(clippy::too_many_arguments)]
 async fn create_fresh_direct_cold_slot(
+    kube: &kube::Client,
     pods_api: &Api<Pod>,
     pvcs_api: &Api<PersistentVolumeClaim>,
     runtime: &dyn RuntimeDriver,
@@ -465,6 +475,8 @@ async fn create_fresh_direct_cold_slot(
     expected_runtime: crate::runtime::RuntimeFacts,
     profile: crate::start_metrics::StartProfile,
     cold_reason: Option<ColdStartReason>,
+    require_kvm: bool,
+    ready_timeout: Duration,
     started: std::time::Instant,
 ) -> anyhow::Result<ActiveDirectColdSlot> {
     let env_id = env.id.as_str();
@@ -484,17 +496,20 @@ async fn create_fresh_direct_cold_slot(
     )?;
 
     // Run access-stack setup in parallel with PVC acquisition (pre-provisioned
-    // blank PVC lease when available, falling back to on-demand PVC create) +
-    // Pod creation without holding an open Postgres transaction across kube-apiserver latency.
+    // blank PVC lease or snapshot pre-bind when applicable) + Pod creation
+    // without holding an open Postgres transaction across kube-apiserver latency.
     let ((pvc_name, pvc_uid, pod_uid, leased_blank), ()) = await_external_mutation(async {
         let pod_pvc_fut = async {
             let (pvc_name, pvc_uid, leased_blank) = acquire_direct_cold_pvc(
+                kube,
                 authority.pool(),
                 pvcs_api,
                 &placement.namespace,
                 env_id,
                 &objects.pvc_name,
                 &objects.pvc,
+                require_kvm,
+                ready_timeout,
             )
             .await?;
             if leased_blank {
@@ -637,14 +652,20 @@ async fn create_fresh_direct_cold_slot(
 }
 
 /// Lease a pre-provisioned `Bound` blank PVC matching `pvc_template` when one
-/// is available; otherwise create `default_pvc_name` on demand.
+/// is available; otherwise create `default_pvc_name` on demand. Snapshot-backed
+/// PVCs on KVM/local-storage clusters are pre-bound before Pod creation so
+/// `kube-scheduler` places the Pod directly on the PV's node.
+#[allow(clippy::too_many_arguments)]
 async fn acquire_direct_cold_pvc(
+    kube: &kube::Client,
     pool: &sqlx::PgPool,
     pvcs_api: &Api<PersistentVolumeClaim>,
     namespace: &str,
     env_id: &str,
     default_pvc_name: &str,
     pvc_template: &PersistentVolumeClaim,
+    require_kvm: bool,
+    ready_timeout: Duration,
 ) -> anyhow::Result<(String, String, bool)> {
     if let Some((storage_class, size_gib)) = blank_pvc_lease_key(pvc_template) {
         match lease_ready_blank_pvc(pool, namespace, &storage_class, size_gib, env_id).await {
@@ -687,8 +708,18 @@ async fn acquire_direct_cold_pvc(
         }
     }
 
+    let mut pvc_to_create = pvc_template.clone();
+    let prebind = if pvc_has_snapshot_data_source(&pvc_to_create)
+        && let Some(node) = pick_storage_node_for_snapshot_pvc(kube, require_kvm).await
+    {
+        annotate_pvc_selected_node(&mut pvc_to_create, &node);
+        true
+    } else {
+        false
+    };
+
     let created_pvc = pvcs_api
-        .create(&PostParams::default(), pvc_template)
+        .create(&PostParams::default(), &pvc_to_create)
         .await
         .map_err(|err| anyhow::anyhow!("create direct cold PVC {default_pvc_name}: {err}"))?;
     let pvc_uid = created_pvc
@@ -696,6 +727,14 @@ async fn acquire_direct_cold_pvc(
         .uid
         .filter(|u| !u.is_empty())
         .ok_or_else(|| anyhow::anyhow!("created direct cold PVC {default_pvc_name} missing UID"))?;
+    if prebind
+        && let Err(err) =
+            wait_for_snapshot_pvc_bound(pvcs_api, default_pvc_name, &pvc_uid, ready_timeout).await
+    {
+        // Best-effort cleanup of the newly created PVC when pre-bind fails before Pod creation.
+        let _ = delete_with_uid(pvcs_api, default_pvc_name, &pvc_uid).await;
+        return Err(err);
+    }
     Ok((default_pvc_name.to_owned(), pvc_uid, false))
 }
 

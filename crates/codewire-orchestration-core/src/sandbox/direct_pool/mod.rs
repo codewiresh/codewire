@@ -10,6 +10,7 @@ pub mod blank_pvc_store;
 pub mod oci_cache;
 pub mod oci_cache_store;
 pub mod reconciler;
+pub mod snapshot_prebind;
 pub mod store;
 #[cfg(test)]
 mod tests;
