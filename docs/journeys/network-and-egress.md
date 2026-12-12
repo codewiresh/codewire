@@ -24,7 +24,7 @@ met by a base-URL route.
 
 ## Where the walk stands
 
-Updated 2026-12-09. A hosted Sandbox is recorded on Dev and on Production
+Updated 2026-12-12. A hosted Sandbox is recorded on Dev and on Production
 separately.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
@@ -37,7 +37,7 @@ separately.
 | `policy-protected` | #2537, #4000 | observed 2026-11-16, source 40a2877e7 | observed 2026-11-28, released v0.4.43 (macOS 27.2.1, Apple silicon) | observed 2026-11-24, Dev source 7862128013 (#4000 comment 137354) | not yet observed |
 | `locked-refuses-managed-github` | #4926 | partly observed 2026-11-28, source f883f3a943 (synthetic-broker build, interception off: `open`, `locked`, both-hosts, `github.com`-only, live allow and back to `open` with no restart; platform-profile state and real private-repo clone not yet walked) | not yet observed | n/a | n/a |
 | `egress-late-answer` | #4948 | not yet observed | not yet observed | n/a | n/a |
-| `refusal-log` | #5058, #4000, #3997 | observed 2026-11-21, a build of 385cf721d9, c403fcf960 after a rebase onto main (the egress broker's rows; an intercepted host's rows, slice 2, not yet observed; the UDP rows not yet observed) | not yet observed | no command yet (#4000) | no command yet (#4000) |
+| `refusal-log` | #5058, #4000, #3997, #6205 | observed 2026-11-21, a build of 385cf721d9, c403fcf960 after a rebase onto main (the egress broker's rows; an intercepted host's rows, slice 2, not yet observed; the UDP rows not yet observed) | observed 2026-12-12, released v0.4.80 (`212e0a8e0b`, #6205: immediate 0s DNS, TCP, protected-address and `1.1.1.1:3478` UDP rows, `policy allow`, 1,100-name 1,000-row cap with `dropped` count, `getent` loop, live updates to `locked`/`web`/`open` with updated `→` steps, stop/restart; failure observed on v0.4.31; intercepted-host rows and older supervisor not walked) | no command yet (#4000) | no command yet (#4000) |
 | `operator-refusal-signal` | #7479 | n/a | n/a | not yet observed | not yet observed |
 | `refusal-in-environment` | #4015 | no command yet | no command yet | no command yet | no command yet |
 | `refusal-readable` | #5057, #5058 | no command yet | no command yet | n/a | n/a |
@@ -995,6 +995,57 @@ in `docs/dev/SECRETS-AND-CREDENTIALS.md`.
   - Not walked here: an intercepted host's rows (slice 2), more than
     1,000 rows, an older supervisor, learn mode (#4015), and the interception
     smoke's assertion (#5046).
+  - macOS 27.2.1 `arm64` (Apple silicon, Virtualization.framework), 2026-12-12,
+    in an isolated scratch `HOME` (`local_credential_store = "file"`) with
+    released `cw v0.4.80` (`212e0a8e0bdab0f4e0002f18f0cde89dd1ba829d`, signed
+    macOS local VM runtime `7ef6661af8d5`), VM `walk-log` (ID
+    `d4d2b52d-7800-4da8-8078-367491f83efe`) and policy `walk-log` (`--allow
+    example.com:443`), both removed afterwards (fixing the v0.4.31 base
+    failures recorded on #6205 where TCP rows arrived ~25 s late, 1,100 lookups
+    left 1 row with `dropped: 0`, and post-update `locked` / `open` refusals
+    were missing):
+    - before anything was sent: `Nothing refused since walk-log started.`;
+    - immediately (`0s` wait) after `curl` to `https://example.org/`, six times
+      to `http://example.com:8080/`, and once to `http://169.254.169.254/`:
+      `cw --local policy log walk-log` showed `169.254.169.254 tcp 80 protected
+      address` (`count=1`, `0s ago`), `example.com tcp 8080 port not allowed`
+      (`count=6`, `0s ago`), `example.org.localdomain` and `example.org`
+      `dns - name not allowed` (`count=2` each, `0s ago`), and
+      `→ cw --local policy allow walk-log example.com:8080`; `--output json`
+      returned all four rows (`dropped: 0`, `rejected: 0`, `address`/`port`
+      `null` on `dns` rows); and `cw --local info walk-log` immediately reported
+      `Refused: 11 requests since the VM started, the last 0s ago; \`cw --local
+      policy log walk-log\` lists them`;
+    - after `cw --local policy allow walk-log example.com:8080` (`rev 2`), a
+      repeat `curl` to `http://example.com:8080/` was not refused (`count`
+      stayed `6`) and no `→` line was offered for the older revision;
+    - after 1,100 distinct refused lookups (`n0.walk-overflow.example` through
+      `n1099.walk-overflow.example`), `--output json` immediately returned
+      `1,000` rows (`n1099` down to `n600`, most-recently-seen first) with
+      `dropped: 1204` and `rejected: 0`, and text output printed `1204 rows
+      seen least recently were dropped; the log keeps the 1,000 seen last.`; a
+      `getent hosts` loop over 50 distinct names under `locked` likewise
+      immediately recorded all 100 rows (`g49` down to `g0` and
+      `.localdomain`);
+    - live policy updates flushed and recorded post-update rows immediately:
+      under `cw update --local walk-log --policy locked --yes`, `curl
+      https://example.com/` immediately added `example.com` /
+      `example.com.localdomain` `dns - name not allowed locked` (`0s ago`) with
+      `→ cw --local policy create NAME --from locked --allow
+      example.com.localdomain`; under `--policy web`, `curl
+      https://example.com:8443/` and `bash -c 'echo stun >
+      /dev/udp/1.1.1.1/3478'` immediately added `1.1.1.1 udp 3478 UDP not
+      carried web` (`count=1`, `0s ago`) and `example.com tcp 8443 port not
+      allowed web` (`count=1`, `0s ago`) with no `→` line; and under `--policy
+      open`, `curl http://169.254.169.254/` immediately added `169.254.169.254
+      tcp 80 protected address open` (`count=1`, `0s ago`) with no `→` line;
+    - stopped (`cw --local stop walk-log`): `cw --local policy log walk-log`
+      exited `1` with `✗ There's no refusal log while walk-log isn't running`
+      and `→ cw --local start walk-log`; restarted (`cw --local start
+      walk-log`), `cw --local policy log walk-log` printed `Nothing refused
+      since walk-log started.`;
+    - not walked on macOS here: an intercepted host's rows, an older supervisor,
+      and learn mode (#4015).
 
 ## `operator-refusal-signal`: an operator is told when a Sandbox's egress is refused
 
