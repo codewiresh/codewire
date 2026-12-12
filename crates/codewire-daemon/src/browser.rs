@@ -30,7 +30,7 @@ use crate::durable_session::{SessionEngine, SessionError};
 use crate::forward::WorkloadSockets;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-const START_POLL: Duration = Duration::from_millis(100);
+const START_POLL: Duration = Duration::from_millis(25);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const LAUNCHED_LINE: &[u8] = b"codewire-browser: launched";
 const OUTPUT_READ_LIMIT: u64 = 64 * 1024;
@@ -63,8 +63,21 @@ args=(
   "--remote-debugging-address=127.0.0.1"
   "--user-data-dir=$runtime_dir/profile"
   "--window-size=${width},${height}"
+  "--disable-dev-shm-usage"
+  "--no-first-run"
+  "--no-default-browser-check"
+  "--disable-sync"
+  "--disable-extensions"
+  "--disable-default-apps"
+  "--mute-audio"
+  "--password-store=basic"
+  "--use-mock-keychain"
   "--disable-background-networking"
   "--disable-component-update"
+  "--disable-background-timer-throttling"
+  "--disable-backgrounding-occluded-windows"
+  "--disable-renderer-backgrounding"
+  "--disable-ipc-flooding-protection"
   "--metrics-recording-only"
   "--no-pings"
 )
@@ -102,7 +115,7 @@ browser_pid=$!
   setpriv --pdeathsig KILL sleep infinity &
   wait
 ' sweep "$runtime_dir" "$browser_pid" &
-sleep 0.05
+sleep 0.02
 if ! kill -0 "$browser_pid" 2>/dev/null; then
   wait "$browser_pid"
   exit 1

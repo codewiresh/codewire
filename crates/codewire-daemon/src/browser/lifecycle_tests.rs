@@ -196,6 +196,16 @@ async fn start_get_idempotent_stop_and_restart_with_new_options_and_cleanup() {
     let args = fixture.recorded_args();
     assert!(args.iter().any(|arg| arg == "--headless=new"));
     assert!(args.iter().any(|arg| arg == "--window-size=1280,720"));
+    assert!(args.iter().any(|arg| arg == "--disable-dev-shm-usage"));
+    assert!(args.iter().any(|arg| arg == "--no-first-run"));
+    assert!(
+        args.iter()
+            .any(|arg| arg == "--disable-renderer-backgrounding")
+    );
+    assert!(
+        !args.iter().any(|arg| arg == "--no-sandbox"),
+        "managed browser must never disable Chromium's kernel sandbox"
+    );
     assert!(args.iter().any(|arg| arg == "about:blank"));
     assert!(!args.iter().any(|arg| arg.starts_with("--proxy-server=")));
     let user_data_dir = args

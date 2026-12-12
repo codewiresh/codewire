@@ -107,7 +107,8 @@ browser belongs to an environment.
     - `--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1`
     - `--user-data-dir="$runtime_dir/profile"`
     - `--window-size="${W},${H}"`
-    - `--disable-background-networking --disable-component-update --metrics-recording-only --no-pings`
+    - `--disable-dev-shm-usage --no-first-run --no-default-browser-check --disable-sync --disable-extensions --disable-default-apps --mute-audio --password-store=basic --use-mock-keychain`
+    - `--disable-background-networking --disable-component-update --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-ipc-flooding-protection --metrics-recording-only --no-pings`
     - `--proxy-server="$proxy_server"` (when set)
     - `about:blank` (so a default page target exists before any client attaches)
 - Readiness probes `127.0.0.1:9222` over `WorkloadSockets`:

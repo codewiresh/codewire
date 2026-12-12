@@ -66,9 +66,13 @@ const CDP_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const CDP_MAX_WRITE_BUFFER_BYTES: usize = 40 * 1024 * 1024;
 /// Maximum concurrent CDP WebSocket clients per environment on this replica.
 const CDP_CLIENTS_PER_ENVIRONMENT: usize = 4;
+/// Maximum cached `(env_id, pod_uid) -> ws_path` entries per orchestration replica.
+const CDP_WS_PATH_CACHE_MAX_ENTRIES: usize = 4096;
+const GUEST_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct AdmittedCdp {
     target: SandboxTarget,
+    pod_uid: String,
     revoked: SocketRevoked,
     user: AuthUser,
     credential: CredentialContext,
@@ -126,7 +130,9 @@ async fn run_cdp_session(
         None => End::TooManyClients,
         Some(_guard) => {
             let connect_and_relay = async {
-                let guest = match open_guest_cdp_socket(&state, &admitted.target).await {
+                let guest = match open_guest_cdp_socket(&state, &admitted.target, &admitted.pod_uid)
+                    .await
+                {
                     Ok(guest) => guest,
                     Err(end) => return end,
                 };
@@ -142,7 +148,7 @@ async fn run_cdp_session(
                 let (mut guest_tx, mut guest_rx) = guest.split();
                 let pool = state.pool.clone();
                 let activity_env_id = env_id.clone();
-                relay_cdp(
+                let end = relay_cdp(
                     &mut client_tx,
                     &mut client_rx,
                     &mut guest_tx,
@@ -152,7 +158,11 @@ async fn run_cdp_session(
                         crate::worker::idle_stop::note_activity(&pool, &activity_env_id);
                     },
                 )
-                .await
+                .await;
+                if matches!(end, End::ClientLeft | End::MessageTooLarge | End::Stalled) {
+                    let _ = timeout(GUEST_CLOSE_TIMEOUT, guest_tx.close()).await;
+                }
+                end
             };
             tokio::select! {
                 end = connect_and_relay => end,
@@ -162,6 +172,13 @@ async fn run_cdp_session(
         }
     };
 
+    if matches!(
+        end,
+        End::BrowserEnded | End::NotRunning | End::DiscoveryFailed
+    ) {
+        CdpWsPathCache::invalidate(&env_id, &admitted.pod_uid);
+    }
+
     if !matches!(end, End::ClientLeft | End::Restarting | End::Revoked(_)) {
         tracing::info!(
             environment_id = %env_id,
@@ -169,8 +186,25 @@ async fn run_cdp_session(
             "browser CDP stream ended"
         );
     }
-    // The client may already be disconnected; ignore send errors on teardown.
-    let _ = timeout(STALL, client_tx.send(close_for(end))).await;
+    close_client_websocket(&mut client_tx, end, STALL).await;
+}
+
+/// Completes the RFC 6455 close handshake on the client WebSocket.
+///
+/// When `end` is `End::ClientLeft`, `tungstenite` has already transitioned to
+/// `ClosedByPeer` and queued the close reply frame; calling `send(Close)` would
+/// fail with `SendAfterClosing` without flushing that reply, leaving clients to
+/// time out with `1006`. Calling `close()` flushes any queued close reply (or
+/// sends a close frame if the stream was still active).
+async fn close_client_websocket<S>(client_tx: &mut S, end: End, stall: Duration)
+where
+    S: Sink<AxumMessage> + Unpin,
+{
+    if !matches!(end, End::ClientLeft) {
+        let _ = timeout(stall, client_tx.send(close_for(end))).await;
+    }
+    // The client may already be disconnected; ignore close errors on teardown.
+    let _ = timeout(stall, client_tx.close()).await;
 }
 
 /// Validates request hygiene (`Origin`/`Cookie` refusal) and extracts the
@@ -288,6 +322,7 @@ async fn admit_cdp_connection(
 
     Ok(AdmittedCdp {
         target,
+        pod_uid: claims.pod,
         revoked,
         user,
         credential,
@@ -333,6 +368,7 @@ async fn verify_live_environment_incarnation(
 async fn open_guest_cdp_socket(
     state: &ApiState,
     target: &SandboxTarget,
+    pod_uid: &str,
 ) -> Result<tokio_tungstenite::WebSocketStream<codewire_daemon::client::ForwardStream>, End> {
     let client = streaming_daemon_client(
         &state.pool,
@@ -346,6 +382,22 @@ async fn open_guest_cdp_socket(
     .map_err(|_| End::DaemonUnreachable)?;
 
     let addr = cdp_loopback_address();
+    if let Some(cached_path) = CdpWsPathCache::get(&target.environment_id, pod_uid) {
+        let ws_stream = timeout(GUEST_HANDSHAKE_TIMEOUT, client.forward_tcp(addr))
+            .await
+            .map_err(|_| End::NotRunning)?
+            .map_err(|error| map_forward_error(&error))?;
+        match upgrade_guest_cdp_websocket(ws_stream, &cached_path).await {
+            Ok(ws) => return Ok(ws),
+            Err(End::DiscoveryFailed) => {
+                // Chromium may have restarted inside the same Pod with a new
+                // devtools UUID; evict and fall through to fresh discovery.
+                CdpWsPathCache::invalidate(&target.environment_id, pod_uid);
+            }
+            Err(end) => return Err(end),
+        }
+    }
+
     let probe_stream = timeout(GUEST_DISCOVERY_TIMEOUT, client.forward_tcp(addr))
         .await
         .map_err(|_| End::NotRunning)?
@@ -358,7 +410,9 @@ async fn open_guest_cdp_socket(
         .await
         .map_err(|_| End::NotRunning)?
         .map_err(|error| map_forward_error(&error))?;
-    upgrade_guest_cdp_websocket(ws_stream, &ws_path).await
+    let ws = upgrade_guest_cdp_websocket(ws_stream, &ws_path).await?;
+    CdpWsPathCache::insert(&target.environment_id, pod_uid, ws_path);
+    Ok(ws)
 }
 
 async fn upgrade_guest_cdp_websocket<S>(
@@ -634,6 +688,36 @@ where
     tokio::select! {
         end = client_to_guest => end,
         end = guest_to_client => end,
+    }
+}
+
+/// Bounded per-replica cache of validated Chromium `/devtools/browser/<id>`
+/// paths keyed by `(environment_id, pod_uid)` so subsequent CDP connects to the
+/// same live browser skip the extra `/json/version` `ForwardTcp` round-trip.
+struct CdpWsPathCache;
+
+static CDP_WS_PATHS: LazyLock<Mutex<HashMap<(String, String), String>>> =
+    LazyLock::new(Mutex::default);
+
+impl CdpWsPathCache {
+    fn get(environment_id: &str, pod_uid: &str) -> Option<String> {
+        let cache = CDP_WS_PATHS.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .get(&(environment_id.to_owned(), pod_uid.to_owned()))
+            .cloned()
+    }
+
+    fn insert(environment_id: &str, pod_uid: &str, ws_path: String) {
+        let mut cache = CDP_WS_PATHS.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= CDP_WS_PATH_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert((environment_id.to_owned(), pod_uid.to_owned()), ws_path);
+    }
+
+    fn invalidate(environment_id: &str, pod_uid: &str) {
+        let mut cache = CDP_WS_PATHS.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.remove(&(environment_id.to_owned(), pod_uid.to_owned()));
     }
 }
 
@@ -964,5 +1048,163 @@ mod tests {
         assert_eq!(path, "/devtools/browser/keepalive-id");
         let _ = done_tx.send(());
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn ws_path_cache_scopes_by_env_and_pod_uid_and_invalidates() {
+        let env = format!("env-cdp-cache-{}", uuid::Uuid::new_v4());
+        assert!(CdpWsPathCache::get(&env, "pod-a").is_none());
+        CdpWsPathCache::insert(&env, "pod-a", "/devtools/browser/id-1".into());
+        assert_eq!(
+            CdpWsPathCache::get(&env, "pod-a").as_deref(),
+            Some("/devtools/browser/id-1")
+        );
+        // Different Pod incarnation must not collide.
+        assert!(CdpWsPathCache::get(&env, "pod-b").is_none());
+        CdpWsPathCache::invalidate(&env, "pod-a");
+        assert!(CdpWsPathCache::get(&env, "pod-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn client_close_receives_immediate_clean_close_reply_over_axum_ws() {
+        let guest_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let guest_addr = guest_listener.local_addr().unwrap();
+        let guest_task = tokio::spawn(async move {
+            let (tcp, _) = guest_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let req = ws.next().await.unwrap().unwrap();
+            assert_eq!(req, GuestMessage::Text("{\"id\":1}".into()));
+            ws.send(GuestMessage::Text("{\"id\":1,\"result\":{}}".into()))
+                .await
+                .unwrap();
+            // Expect clean close propagated from gateway.
+            let closing = tokio::time::timeout(Duration::from_secs(1), ws.next())
+                .await
+                .expect("guest should observe clean close")
+                .transpose()
+                .unwrap();
+            assert!(matches!(closing, Some(GuestMessage::Close(_)) | None));
+        });
+
+        let app = axum::Router::new().route(
+            "/cdp",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    let (mut client_tx, mut client_rx) = socket.split();
+                    let tcp = tokio::net::TcpStream::connect(guest_addr).await.unwrap();
+                    let guest = upgrade_guest_cdp_websocket(tcp, "/devtools/browser/test")
+                        .await
+                        .unwrap();
+                    let (mut guest_tx, mut guest_rx) = guest.split();
+                    let end = relay_cdp(
+                        &mut client_tx,
+                        &mut client_rx,
+                        &mut guest_tx,
+                        &mut guest_rx,
+                        Duration::from_secs(5),
+                        || {},
+                    )
+                    .await;
+                    assert_eq!(end, End::ClientLeft);
+                    let _ = timeout(GUEST_CLOSE_TIMEOUT, guest_tx.close()).await;
+                    close_client_websocket(&mut client_tx, end, Duration::from_secs(5)).await;
+                })
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/cdp"))
+            .await
+            .unwrap();
+        client_ws
+            .send(GuestMessage::Text("{\"id\":1}".into()))
+            .await
+            .unwrap();
+        let reply = client_ws.next().await.unwrap().unwrap();
+        assert_eq!(reply, GuestMessage::Text("{\"id\":1,\"result\":{}}".into()));
+
+        let close_started = tokio::time::Instant::now();
+        client_ws
+            .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await
+            .unwrap();
+        let close_reply = tokio::time::timeout(Duration::from_millis(500), client_ws.next())
+            .await
+            .expect("server must flush RFC 6455 close reply promptly")
+            .expect("server must send close frame before TCP EOF")
+            .expect("client must not receive ConnectionReset on clean close");
+        assert!(
+            matches!(
+                close_reply,
+                GuestMessage::Close(Some(ref frame))
+                    if frame.code
+                        == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal
+            ),
+            "expected normal close frame reply, got {close_reply:?}"
+        );
+        assert!(
+            close_started.elapsed() < Duration::from_millis(500),
+            "close handshake stalled for {:?}",
+            close_started.elapsed()
+        );
+
+        guest_task.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn server_initiated_end_sends_explicit_close_frame_over_axum_ws() {
+        let app = axum::Router::new().route(
+            "/cdp",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    let (mut client_tx, _client_rx) = socket.split();
+                    close_client_websocket(
+                        &mut client_tx,
+                        End::BrowserEnded,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                })
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/cdp"))
+            .await
+            .unwrap();
+        let close_msg = tokio::time::timeout(Duration::from_millis(500), client_ws.next())
+            .await
+            .expect("server must send close frame promptly")
+            .expect("stream must yield close frame")
+            .expect("close frame must not error");
+        match close_msg {
+            GuestMessage::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), 1008);
+                assert_eq!(frame.reason.as_str(), "the browser ended");
+            }
+            other => panic!("expected 1008 close frame, got {other:?}"),
+        }
+
+        server.abort();
     }
 }
