@@ -353,6 +353,9 @@ fn render_direct_slot_objects_inner(
     if force_existing_volume {
         switch_pod_spec_to_existing_volume(&mut pod_spec);
     }
+    if start_identity.is_none() && !is_confidential {
+        attach_warm_pool_topology_spread(&mut pod_spec, pool_name)?;
+    }
 
     let mut labels = BTreeMap::new();
     labels.insert(MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned());
@@ -427,6 +430,30 @@ fn render_direct_slot_objects_inner(
         pvc,
         pod,
     })
+}
+
+fn attach_warm_pool_topology_spread(pod_spec: &mut Value, pool_name: &str) -> anyhow::Result<()> {
+    let spec = pod_spec
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("direct warm-pool podTemplate.spec is not a JSON object"))?;
+    spec.insert(
+        "topologySpreadConstraints".to_owned(),
+        json!([
+            {
+                "maxSkew": 2,
+                "topologyKey": "kubernetes.io/hostname",
+                "whenUnsatisfiable": "ScheduleAnyway",
+                "nodeAffinityPolicy": "Honor",
+                "nodeTaintsPolicy": "Honor",
+                "labelSelector": {
+                    "matchLabels": {
+                        DIRECT_WARM_POOL_LABEL: pool_name,
+                    }
+                }
+            }
+        ]),
+    );
+    Ok(())
 }
 
 /// Derive the `cw-pool-...` name encoded in a `cw-dpool-<rest>-<8hex>` slot name.

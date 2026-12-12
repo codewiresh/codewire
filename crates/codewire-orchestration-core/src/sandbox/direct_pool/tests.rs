@@ -1074,3 +1074,68 @@ fn direct_pod_feature_flags_default_to_true_and_honor_explicit_opt_out() {
     assert!(!parse_env_flag_default_true(Some("FALSE")));
     assert!(!parse_env_flag_default_true(Some(" 0 ")));
 }
+
+#[test]
+fn direct_warm_pool_pods_spread_across_nodes_while_cold_pods_follow_pvc_affinity() {
+    let (slot_row, warm_pod, warm_pvc, expected_runtime, opts) =
+        ready_direct_slot_fixture(RUNTIME_PROFILE_GVISOR);
+    let constraints = warm_pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.topology_spread_constraints.as_ref())
+        .expect("warm-pool Pod should carry topologySpreadConstraints");
+    assert_eq!(constraints.len(), 1);
+    assert_eq!(constraints[0].max_skew, 2);
+    assert_eq!(constraints[0].topology_key, "kubernetes.io/hostname");
+    assert_eq!(constraints[0].when_unsatisfiable, "ScheduleAnyway");
+    assert_eq!(
+        constraints[0].node_affinity_policy.as_deref(),
+        Some("Honor")
+    );
+    assert_eq!(constraints[0].node_taints_policy.as_deref(), Some("Honor"));
+    assert_eq!(
+        constraints[0]
+            .label_selector
+            .as_ref()
+            .and_then(|s| s.match_labels.as_ref())
+            .and_then(|m| m.get(DIRECT_WARM_POOL_LABEL))
+            .map(String::as_str),
+        Some(slot_row.pool_name.as_str())
+    );
+    assert!(
+        attest::attest_warming_slot(
+            &slot_row,
+            &warm_pod,
+            &warm_pvc,
+            &expected_runtime,
+            &opts,
+            true,
+            true,
+        )
+        .is_ok()
+    );
+
+    // Per-environment cold-create Pod omits topologySpreadConstraints so PV affinity decides.
+    let rendered = render_warm_pool("dev-sandboxes", &opts, 2, false).expect("render warm pool");
+    let slot = slot_name(&rendered.name, "0123abcd").unwrap();
+    let cold = render_direct_cold_slot_objects(
+        "dev-sandboxes",
+        &rendered.name,
+        &rendered.revision,
+        &slot,
+        &rendered.template,
+        StartIdentity {
+            environment_id: "11111111-1111-4111-8111-111111111111",
+            organization_id: "org-spread",
+            operation_generation: 1,
+        },
+    )
+    .unwrap();
+    assert!(
+        cold.pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.topology_spread_constraints.as_ref())
+            .is_none()
+    );
+}
