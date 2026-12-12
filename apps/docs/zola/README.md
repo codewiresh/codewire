@@ -104,6 +104,28 @@ docker run --rm -p 5173:5173 \
 The generated site is mounted at `/docs` using `routes.toml`. The production
 image contains only that output and the Rust server, never Zola or a compiler.
 
+## Open Graph cards
+
+Every route has a dedicated `1200x630` JPEG share card under `static/og/`,
+indexed by `og-manifest.json` and embedded into `<meta property="og:image">`
+and `<meta name="twitter:image">` by `templates/base.html`.
+
+Each filename carries a 10-character SHA-256 content hash derived from
+`OG_TEMPLATE_VERSION` and the page's route, section, title, and description
+(`og/<slug>.<hash>.jpg`), served with immutable caching. Whenever a page's
+title or description changes, or you bump `OG_TEMPLATE_VERSION` in
+`generate_og.mjs`, run:
+
+```bash
+node apps/docs/zola/generate_og.mjs
+```
+
+The generator renders only missing or changed cards (pass `--force` to
+re-render all), deletes stale images from `static/og/`, and rewrites
+`og-manifest.json` so social crawlers and CDNs pick up the new URL immediately.
+`tests/verify_site.py` checks manifest hashes, image dimensions, and stale
+files on every build.
+
 ## Writing voice
 
 User documentation speaks directly to the reader:

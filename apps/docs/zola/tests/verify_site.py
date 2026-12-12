@@ -145,6 +145,8 @@ def route_aliases(site_root: Path, routes: list[dict[str, str]]) -> dict[str, st
 
 def verify_routes(site_root: Path, output_root: Path) -> tuple[list[dict[str, str]], dict[str, DocumentParser]]:
     manifest = tomllib.loads((site_root / "routes.toml").read_text(encoding="utf-8"))
+    og_manifest = json.loads((site_root / "og-manifest.json").read_text(encoding="utf-8"))
+    og_cards: dict[str, dict[str, str]] = og_manifest.get("cards", {})
     routes = manifest.get("routes", [])
     if manifest.get("schema") != 1 or manifest.get("base_path") != "/docs":
         fail("route manifest schema/base_path is invalid")
@@ -209,28 +211,34 @@ def verify_routes(site_root: Path, output_root: Path) -> tuple[list[dict[str, st
         ):
             fail(f"missing restrictive CSP in {route['output']}")
         # A link to any docs page, shared on iMessage, LinkedIn, X or Slack,
-        # shows that page's own title and URL and the single wordmark image the
-        # dashboard serves (a second og:image causes iMessage to render a 2-up
+        # shows that page's own title, description, URL and single content-hashed
+        # Open Graph card (a second og:image causes iMessage to render a 2-up
         # gallery collage).
-        share_image = f"{CANONICAL_ORIGIN}/assets/codewire/share-1200x630-v2.png"
+        og_card = og_cards.get(route["canonical"])
+        if not og_card:
+            fail(f"missing og-manifest.json entry for {route['canonical']}")
+        share_image = f'{CANONICAL_ORIGIN}/docs/{og_card["file"]}'
+        description = parser.share.get("og:description", [""])[0]
         share_expected = {
             "og:type": ["website"],
             "og:site_name": ["Codewire"],
             "og:title": [parser.title],
             "og:url": [expected_canonical],
             "og:image": [share_image],
-            "og:image:type": ["image/png"],
+            "og:image:type": ["image/jpeg"],
             "og:image:width": ["1200"],
             "og:image:height": ["630"],
-            "og:image:alt": ["Codewire"],
+            "og:image:alt": [parser.title],
             "twitter:card": ["summary_large_image"],
+            "twitter:title": [parser.title],
+            "twitter:description": [description],
             "twitter:image": [share_image],
-            "twitter:image:alt": ["Codewire"],
+            "twitter:image:alt": [parser.title],
         }
         for key, values in share_expected.items():
             if parser.share.get(key) != values:
                 fail(f"wrong {key} in {route['output']}: {parser.share.get(key)!r}")
-        if not parser.title or not parser.share.get("og:description", [""])[0]:
+        if not parser.title or not description:
             fail(f"missing title or og:description in {route['output']}")
         if parser.markdown_alternate != markdown_path(route["canonical"]):
             fail(f"wrong Markdown alternate in {route['output']}: {parser.markdown_alternate!r}")
@@ -548,6 +556,111 @@ def verify_changed_dates(site_root: Path, base: str) -> int:
     return len(checked)
 
 
+def og_slug(canonical: str) -> str:
+    return "index" if canonical == "/docs" else canonical.removeprefix("/docs/").replace("/", "-")
+
+
+def jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        fail("OG card is not a valid JPEG")
+    pos = 2
+    while pos + 4 <= len(data):
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos >= len(data):
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in {0xD8, 0xD9, 0x01} or 0xD0 <= marker <= 0xD7:
+            continue
+        if pos + 2 > len(data):
+            break
+        length = int.from_bytes(data[pos : pos + 2], "big")
+        if length < 2 or pos + length > len(data):
+            break
+        if marker in {0xC0, 0xC1, 0xC2, 0xC3} and length >= 7:
+            height = int.from_bytes(data[pos + 3 : pos + 5], "big")
+            width = int.from_bytes(data[pos + 5 : pos + 7], "big")
+            return width, height
+        pos += length
+    fail("could not parse JPEG dimensions from OG card")
+
+
+def verify_og_cards(site_root: Path, output_root: Path, routes: list[dict[str, str]]) -> None:
+    manifest_path = site_root / "og-manifest.json"
+    if not manifest_path.is_file():
+        fail("missing og-manifest.json; run: node apps/docs/zola/generate_og.mjs")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != 1 or manifest.get("width") != 1200 or manifest.get("height") != 630:
+        fail("og-manifest.json schema or dimensions are invalid")
+
+    gen_source = (site_root / "generate_og.mjs").read_text(encoding="utf-8")
+    version_match = re.search(r"export const OG_TEMPLATE_VERSION = (\d+);", gen_source)
+    if not version_match:
+        fail("could not read OG_TEMPLATE_VERSION from generate_og.mjs")
+    template_version = int(version_match.group(1))
+    if manifest.get("template_version") != template_version:
+        fail(
+            f"og-manifest.json template_version is {manifest.get('template_version')} "
+            f"but generate_og.mjs is {template_version}; run: node apps/docs/zola/generate_og.mjs"
+        )
+
+    cards = manifest.get("cards", {})
+    expected_canonicals = {route["canonical"] for route in routes}
+    if set(cards) != expected_canonicals:
+        fail(
+            f"og-manifest.json routes out of sync: missing={sorted(expected_canonicals - set(cards))} "
+            f"extra={sorted(set(cards) - expected_canonicals)}; run: node apps/docs/zola/generate_og.mjs"
+        )
+
+    og_static_dir = site_root / "static/og"
+    if not og_static_dir.is_dir():
+        fail("missing static/og directory; run: node apps/docs/zola/generate_og.mjs")
+
+    expected_files: set[str] = set()
+    for route in routes:
+        canonical = route["canonical"]
+        fm = front_matter(site_root / route["source"])
+        title = str(fm.get("title") or "Codewire documentation").strip()
+        description = str(fm.get("description") or "Codewire documentation").strip()
+        payload = json.dumps(
+            {
+                "canonical": canonical,
+                "description": description,
+                "template_version": template_version,
+                "title": title,
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        expected_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:10]
+        expected_rel = f"og/{og_slug(canonical)}.{expected_hash}.jpg"
+        card = cards[canonical]
+        if card.get("hash") != expected_hash or card.get("file") != expected_rel:
+            fail(
+                f"OG card for {canonical} is stale (manifest has {card.get('file')!r}, "
+                f"expected {expected_rel!r}); run: node apps/docs/zola/generate_og.mjs"
+            )
+        expected_files.add(Path(expected_rel).name)
+        static_file = site_root / "static" / expected_rel
+        built_file = output_root / expected_rel
+        if not static_file.is_file():
+            fail(f"missing generated OG card {static_file}; run: node apps/docs/zola/generate_og.mjs")
+        if not built_file.is_file():
+            fail(f"built docs output is missing {built_file}")
+        dims = jpeg_dimensions(static_file.read_bytes())
+        if dims != (1200, 630):
+            fail(f"OG card {expected_rel} has dimensions {dims}, expected (1200, 630)")
+
+    actual_files = {p.name for p in og_static_dir.iterdir() if p.is_file()}
+    stale_files = sorted(actual_files - expected_files)
+    if stale_files:
+        fail(
+            f"stale/orphan OG cards in static/og: {stale_files}; "
+            "run: node apps/docs/zola/generate_og.mjs"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--site-root", type=Path, required=True)
@@ -569,6 +682,7 @@ def main() -> int:
 
     verify_code_fences(site_root)
     routes, _ = verify_routes(site_root, output_root)
+    verify_og_cards(site_root, output_root, routes)
     verify_markdown(routes, site_root, output_root)
     verify_sdk_examples(site_root, output_root)
     verify_search(routes, site_root, output_root)

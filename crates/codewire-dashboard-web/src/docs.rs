@@ -100,13 +100,14 @@ async fn serve_docs_file(state: &AppState, relative: impl AsRef<Path>) -> Respon
         return StatusCode::NOT_FOUND.into_response();
     };
     let content_type = content_type(&target);
+    let cache_control = docs_cache_control(relative);
     let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
             (
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
+                HeaderValue::from_static(cache_control),
             ),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -143,13 +144,23 @@ fn load_docs_file_inline(root: &Path, relative: &Path) -> Option<(PathBuf, Vec<u
     Some((target, body))
 }
 
+fn docs_cache_control(relative: &Path) -> &'static str {
+    if relative.starts_with("og") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=300"
+    }
+}
+
 fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|extension| extension.to_str()) {
         Some("css") => "text/css; charset=utf-8",
         Some("html") => "text/html; charset=utf-8",
+        Some("jpeg") | Some("jpg") => "image/jpeg",
         Some("js") => "application/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("md") => "text/markdown; charset=utf-8",
+        Some("png") => "image/png",
         Some("svg") => "image/svg+xml",
         Some("txt") => "text/plain; charset=utf-8",
         Some("xml") => "application/xml; charset=utf-8",
@@ -358,5 +369,22 @@ mod tests {
         assert!(GO_SDK_IMPORT.contains(
             r#"<meta name="go-import" content="codewire.sh/sdk-go git https://github.com/codewiresh/codewire libs/sdk-go">"#
         ));
+    }
+
+    #[test]
+    fn docs_image_content_types_and_hashed_og_caching() {
+        assert_eq!(
+            content_type(Path::new("og/index.abcdef1234.jpg")),
+            "image/jpeg"
+        );
+        assert_eq!(content_type(Path::new("apple-touch-icon.png")), "image/png");
+        assert_eq!(
+            docs_cache_control(Path::new("og/index.abcdef1234.jpg")),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            docs_cache_control(Path::new("index.html")),
+            "public, max-age=300"
+        );
     }
 }
