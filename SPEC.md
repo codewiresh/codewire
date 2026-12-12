@@ -54,6 +54,19 @@ organization and counts toward its plan. A `cw_` **API key** is bound to
 exactly one organization and never inherits its owner's account-wide
 authority ([docs/dev/AUTH-POLICY.md](docs/dev/AUTH-POLICY.md)).
 
+Metered Cloud organizations run on one of four USD plans in
+`billing_plan_definitions` — **Pay as you go** (`payg`, `$0/month`), **Pro**
+(`pro`, `$40/month` with `$100/month` included cloud compute), **Max** (`max`,
+`$100/month` with `$250/month` included cloud compute), or **Ultra** (`ultra`,
+`$500/month` with `$1,250/month` included cloud compute) — enforcing each
+plan's concurrency, VM shape, create/start rate, and team-member limits while
+drawing running Sandbox usage from the active cycle's non-rollover monthly
+allowance (`billing_plan_allowances`) before the non-expiring prepaid credit
+balance (`billing_credit_balances`;
+[docs/dev/BILLING.md](docs/dev/BILLING.md), #6659, #7412). Organizations on the
+`unlimited` rate card, self-hosted deployments without Stripe configured, and
+local VMs (`cw create --local`) bypass Cloud plan gating.
+
 Each new user account receives the platform's sign-up compute credit once on
 their first organization created while the setting is enabled (default `$20`,
 controlled by `signup_credit_cents = 2000` in `billing_catalog_settings`,

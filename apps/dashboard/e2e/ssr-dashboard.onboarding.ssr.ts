@@ -80,19 +80,27 @@ test("onboarding card dialog keeps stable centered stacking order during Stripe 
   // Provide a synthetic Stripe stub that pauses confirmSetup while a simulated
   // 3DS bank confirmation overlay sits in document.body above the mid-layer.
   await page.addInitScript(() => {
-    (window as unknown as Record<string, unknown>).__cw3dsState = { resolve: null as null | ((value: unknown) => void) };
+    (window as unknown as Record<string, unknown>).__cw3dsState = {
+      resolve: null as null | ((value: unknown) => void),
+      returnUrl: "",
+    };
     (window as unknown as Record<string, unknown>).Stripe = () => ({
       elements: () => ({
         create: () => ({ on: () => {}, mount: (el: HTMLElement) => { el.textContent = "Synthetic card field"; } }),
         submit: async () => ({}),
       }),
-      confirmSetup: () => new Promise((resolve) => {
+      confirmSetup: (opts?: { confirmParams?: { return_url?: string } }) => new Promise((resolve) => {
+        const state = (window as unknown as Record<string, unknown>).__cw3dsState as {
+          resolve: ((value: unknown) => void) | null;
+          returnUrl: string;
+        };
+        state.returnUrl = opts?.confirmParams?.return_url ?? "";
         const challenge = document.createElement("div");
         challenge.id = "synthetic-stripe-3ds";
         challenge.textContent = "Bank confirmation";
         challenge.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;";
         document.body.append(challenge);
-        ((window as unknown as Record<string, unknown>).__cw3dsState as { resolve: ((value: unknown) => void) | null }).resolve = (result) => {
+        state.resolve = (result) => {
           challenge.remove();
           resolve(result);
         };
@@ -105,16 +113,21 @@ test("onboarding card dialog keeps stable centered stacking order during Stripe 
   );
 
   await page.goto(`${origin}/reference/fixtures/onboarding-plan.html`);
-  await page.getByRole("button", { name: "Choose Pro", exact: true }).click();
+  await page.getByRole("button", { name: "Choose Ultra", exact: true }).click();
 
   const dialog = page.locator("#payg-card-dialog");
   await expect(dialog).toBeVisible();
-  await expect(dialog.locator("#payg-card-title")).toHaveText("Save a card for Pro");
+  await expect(dialog.locator("#payg-card-title")).toHaveText("Save a card for Ultra");
   const modalBox = (await dialog.boundingBox())!;
 
   const submit = dialog.locator("[data-card-submit]");
   await submit.click();
   await expect(page.locator("#synthetic-stripe-3ds")).toBeVisible();
+  const returnUrl = await page.evaluate(
+    () => ((window as unknown as Record<string, unknown>).__cw3dsState as { returnUrl: string }).returnUrl,
+  );
+  expect(new URL(returnUrl).searchParams.get("card_return")).toBe("1");
+  expect(new URL(returnUrl).searchParams.get("plan")).toBe("ultra");
   await expect(dialog).toHaveAttribute("data-card-confirming", "true");
   await expect(submit).toBeDisabled();
   await expect(submit).toHaveAttribute("aria-busy", "true");

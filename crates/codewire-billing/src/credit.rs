@@ -829,7 +829,7 @@ fn settlement_deferred(org: &OrganizationSettlementState, after_new_card: bool) 
     }
     // Below zero is a real usage deficit and still settles once activated;
     // at $0 with no active allowance, never auto-top-up an incomplete/inactive
-    // plan subscription, a Pro/Max plan whose initial cycle allowance has not
+    // plan subscription, a Pro/Max/Ultra plan whose initial cycle allowance has not
     // been granted yet, or an untouched org woken by a non-usage notification.
     if org.balance_nano_eur == 0 && org.allowance_remaining_nano_usd == 0 {
         if matches!(
@@ -1117,7 +1117,7 @@ async fn organizations_due(pool: &PgPool) -> anyhow::Result<Vec<String>> {
              AND (b.balance_nano_eur < 0
                   OR COALESCE(os.status, '') NOT IN ('incomplete', 'incomplete_expired', 'canceled', 'unpaid', 'paused'))
              AND (b.balance_nano_eur < 0
-                  OR o.billing_plan NOT IN ('pro', 'max')
+                  OR o.billing_plan NOT IN ('pro', 'max', 'ultra')
                   OR EXISTS (
                       SELECT 1 FROM billing_plan_allowances a
                       WHERE a.organization_id = o.id
@@ -2791,26 +2791,26 @@ mod tests {
             .unwrap();
         assert!(!organizations_due(&pool).await.unwrap().contains(&org));
 
-        // 3b. Active Pro org awaiting initial cycle allowance: excluded from
-        //     organizations_due at $0 balance until the allowance row lands.
-        sqlx::query(
-            "UPDATE org_subscriptions SET status = 'active', updated_at = now() WHERE org_id = $1",
-        )
-        .bind(&org)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE organizations SET billing_plan = 'pro', billing_status = 'active' WHERE id = $1",
-        )
-        .bind(&org)
-        .execute(&pool)
-        .await
-        .unwrap();
-        assert!(
-            !organizations_due(&pool).await.unwrap().contains(&org),
-            "active Pro org awaiting initial cycle allowance must be excluded from organizations_due"
-        );
+        // 3b. Active Pro/Max/Ultra org awaiting initial cycle allowance:
+        //     excluded from organizations_due at $0 until the row lands.
+        for plan in ["ultra", "max", "pro"] {
+            sqlx::query("UPDATE org_subscriptions SET plan = $2, status = 'active', updated_at = now() WHERE org_id = $1")
+                .bind(&org)
+                .bind(plan)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE organizations SET billing_plan = $2, billing_status = 'active' WHERE id = $1")
+                .bind(&org)
+                .bind(plan)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(
+                !organizations_due(&pool).await.unwrap().contains(&org),
+                "{plan}"
+            );
+        }
 
         // 4. Active Pro org with remaining $100 allowance: excluded from due and
         //    low-credit notices even if prepaid credit is $2 (< $5).

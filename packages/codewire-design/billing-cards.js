@@ -222,7 +222,7 @@
     const url = new URL(window.location.pathname, window.location.origin);
     url.searchParams.set("card_return", "1");
     const plan = form?.region?.querySelector("[data-card-plan-input]")?.value || "";
-    if (plan === "pro" || plan === "max" || plan === "payg") {
+    if (plan === "pro" || plan === "max" || plan === "ultra" || plan === "payg") {
       url.searchParams.set("plan", plan);
     }
     return url.href;
