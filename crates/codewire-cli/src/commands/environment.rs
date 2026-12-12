@@ -309,6 +309,9 @@ pub(crate) async fn handle_env_command(
         EnvCommand::RefreshSkills(target) => {
             handle_unified_environment_refresh_skills(globals, placement, target).await
         }
+        EnvCommand::Rm(target) if target.all => {
+            Box::pin(remove::remove_all(globals, placement, target)).await
+        }
         EnvCommand::Rm(target) => {
             Box::pin(handle_unified_environment_lifecycle(
                 globals,
@@ -842,7 +845,7 @@ impl UnifiedEnvironmentLifecycle {
             | Self::Resume(args)
             | Self::Hibernate(args)
             | Self::Restart(args) => &args.environment,
-            Self::Remove(args) => &args.environment,
+            Self::Remove(args) => args.environment.as_deref().unwrap_or_default(),
         }
     }
 
@@ -1819,7 +1822,10 @@ async fn handle_unified_environment_lifecycle(
                     anyhow::bail!("restart is supported only for local environments")
                 }
                 UnifiedEnvironmentLifecycle::Remove(args) => EnvCommand::Rm(EnvDeleteArgs {
-                    environment: id,
+                    environment: Some(id),
+                    all: false,
+                    except: Vec::new(),
+                    include_hosts: false,
                     yes: args.yes,
                     output: args.output,
                 }),
@@ -2091,18 +2097,33 @@ async fn update_platform_network_policy(
 }
 
 pub(crate) fn reject_local_create_options(args: &EnvCreateArgs) -> anyhow::Result<()> {
-    if args.backend.is_some()
-        || args.path.is_some()
-        || args.path_mode.is_some()
-        || args.spec.is_some()
-        || args.docker_disk.is_some()
-        || args.no_docker
-    {
-        anyhow::bail!(
-            "--backend, --path, --path-mode, --spec, --docker-disk, and --no-docker require `cw create --local`"
-        );
+    let mut flags = Vec::new();
+    if args.backend.is_some() {
+        flags.push("--backend");
     }
-    Ok(())
+    if args.path.is_some() {
+        flags.push("--path");
+    }
+    if args.path_mode.is_some() {
+        flags.push("--path-mode");
+    }
+    if args.spec.is_some() {
+        flags.push("--spec");
+    }
+    if args.docker_disk.is_some() {
+        flags.push("--docker-disk");
+    }
+    if args.no_docker {
+        flags.push("--no-docker");
+    }
+    match flags.as_slice() {
+        [] => Ok(()),
+        [flag] => anyhow::bail!("flag {flag} applies only to local VMs (cw create --local)"),
+        [first @ .., last] => anyhow::bail!(
+            "flags {} and {last} apply only to local VMs (cw create --local)",
+            first.join(", ")
+        ),
+    }
 }
 
 fn print_unified_environment_list(

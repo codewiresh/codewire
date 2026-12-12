@@ -2615,7 +2615,7 @@ mod tests {
         });
         assert!(
             format!("{:#}", unknown_environment_without_cloud("gh", logged_out))
-                .ends_with("and you are not logged in for cloud environments (`cw login`)")
+                .ends_with("and you are not signed in for cloud environments (`cw login`)")
         );
         let other = anyhow::anyhow!("list environments failed");
         assert_eq!(

@@ -293,7 +293,7 @@ impl AttachLoop {
                 self.output_offset = gap.retained_start_offset;
             }
             Some(codewire_client::attach_session_response::Event::Output(output)) => {
-                if self.raw_output {
+                if self.raw_output && self.mode.takes_terminal() {
                     io.screen.observe(&output.data);
                 }
                 sizes.output(output.next_offset);

@@ -57,9 +57,9 @@ pub(crate) use profile::require_native_agent_profile;
 
 pub(crate) use lifecycle::{
     NativeCreated, hibernate_native_environment, local_vm_credentials, network_ref,
-    print_native_created, remove_native_environment, restart_native_environment,
-    resume_native_environment, revoke_removed_environment_node, start_native_environment,
-    stop_native_environment, suspend_native_environment,
+    print_native_created, remove_native_environment, remove_native_environment_confirmed,
+    restart_native_environment, resume_native_environment, revoke_removed_environment_node,
+    start_native_environment, stop_native_environment, suspend_native_environment,
 };
 pub(crate) use local_https::{
     HttpsReport, NativeHttpsView, handle_local_https, https_report, print_created_https,

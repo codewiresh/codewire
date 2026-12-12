@@ -1534,7 +1534,7 @@ pub enum ConfigError {
         sandbox: Option<String>,
     },
     #[error(
-        "not logged in for {requested} (saved config is for {saved}; set CODEWIRE_API_KEY or log in to that server)"
+        "not signed in for {requested} (saved config is for {saved}; set CODEWIRE_API_KEY or run `cw login --server {requested}`)"
     )]
     PlatformServerMismatch { requested: String, saved: String },
     #[error("{reason}")]

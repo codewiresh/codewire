@@ -37,13 +37,69 @@ pub(crate) fn trimmed_optional(value: Option<String>) -> Option<String> {
     })
 }
 
+/// Safe display prefix for a `cw_` API key (`cw_<8 chars>...`, or `cw_...` if
+/// shorter so a short synthetic secret is never echoed back whole).
+pub(crate) fn api_key_display_prefix(token: &str) -> Option<String> {
+    let rest = token.strip_prefix("cw_")?;
+    let prefix = rest.get(..8).filter(|prefix| rest.len() > prefix.len());
+    Some(match prefix {
+        Some(prefix) => format!("cw_{prefix}..."),
+        None => "cw_...".to_owned(),
+    })
+}
+
+/// Organization slug (or name) when the credential can see exactly one org.
+pub(crate) fn single_org_display(orgs: &[OrgWithRole]) -> Option<String> {
+    let [sole] = orgs else {
+        return None;
+    };
+    trimmed_str(&sole.slug)
+        .or_else(|| trimmed_str(&sole.name))
+        .or_else(|| trimmed_str(&sole.id))
+        .map(str::to_owned)
+}
+
+pub(crate) fn whoami_json_value(
+    user: &PlatformUser,
+    server_url: &str,
+    org: Option<&str>,
+    api_key_prefix: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    #[derive(serde::Serialize)]
+    struct ApiKeyWhoamiJson<'a> {
+        #[serde(flatten)]
+        user: &'a PlatformUser,
+        auth: &'static str,
+        api_key_prefix: &'a str,
+        server_url: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        org: Option<&'a str>,
+    }
+
+    if let Some(prefix) = api_key_prefix.and_then(trimmed_str) {
+        return Ok(serde_json::to_value(ApiKeyWhoamiJson {
+            user,
+            auth: "api_key",
+            api_key_prefix: prefix,
+            server_url,
+            org: org.and_then(trimmed_str),
+        })?);
+    }
+    Ok(serde_json::to_value(user)?)
+}
+
 pub(crate) fn print_platform_user(
     user: &PlatformUser,
     platform: &config::ResolvedPlatformConfig,
+    org: Option<&str>,
+    api_key_prefix: Option<&str>,
     output: OutputFormat,
 ) -> anyhow::Result<()> {
     match output {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(user)?),
+        OutputFormat::Json => {
+            let value = whoami_json_value(user, &platform.server_url, org, api_key_prefix)?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
         OutputFormat::Text => {
             let server_display = match platform.server_alias.as_deref().and_then(trimmed_str) {
                 Some(alias) => format!("{} ({alias})", platform.server_url),
@@ -54,8 +110,9 @@ pub(crate) fn print_platform_user(
                 format_whoami_text(
                     user,
                     &server_display,
-                    platform.default_org.as_deref(),
+                    org,
                     platform.deployment_ca(),
+                    api_key_prefix,
                 )
             );
         }
@@ -68,11 +125,13 @@ pub(crate) fn format_whoami_text(
     server_url: &str,
     default_org: Option<&str>,
     deployment_ca: Option<&codewire_client::DeploymentCa>,
+    api_key_prefix: Option<&str>,
 ) -> String {
-    let mut output = format!(
-        "{:<10} {} ({})\n{:<10} {}\n",
-        "User:", user.name, user.email, "Server:", server_url
-    );
+    let mut output = format!("{:<10} {} ({})\n", "User:", user.name, user.email);
+    if let Some(prefix) = api_key_prefix.and_then(trimmed_str) {
+        output.push_str(&format!("{:<10} API key ({prefix})\n", "Auth:"));
+    }
+    output.push_str(&format!("{:<10} {}\n", "Server:", server_url));
     // The CA `cw login --ca-file` pinned: the only CA trusted for this server.
     if let Some(ca) = deployment_ca {
         for (position, fingerprint) in ca.fingerprints().iter().enumerate() {
@@ -159,12 +218,22 @@ pub(crate) fn print_cost_reports(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(reports)?),
+        OutputFormat::Text if reports.is_empty() => {
+            let caps = crate::output::Capabilities::from_process(crate::output::OutputMode::Text);
+            print!("{}", format_no_organization(caps.stdout_style()));
+        }
         OutputFormat::Text => print!("{}", format_cost_text(reports)),
     }
     Ok(())
 }
 
 pub(crate) fn format_cost_text(reports: &[OrgCostReport]) -> String {
+    if reports.is_empty() {
+        return format_no_organization(crate::output::Style::new(
+            false,
+            crate::output::Charset::Unicode,
+        ));
+    }
     let mut output = String::new();
     for report in reports {
         let org_slug = report.org.slug.as_str();
@@ -634,9 +703,10 @@ pub(crate) fn confirm_removal(
     }
 }
 
-/// A command that deletes many things at once: `cw prune`, `cw nuke`.
+/// A command that deletes many things at once: `cw rm --all`, `cw prune`, `cw nuke`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BulkDeletion {
+    Rm,
     Prune,
     Nuke,
 }
@@ -644,6 +714,7 @@ pub(crate) enum BulkDeletion {
 impl BulkDeletion {
     fn words(self) -> (&'static str, &'static str) {
         match self {
+            Self::Rm => ("rm", "removed"),
             Self::Prune => ("prune", "pruned"),
             Self::Nuke => ("nuke", "nuked"),
         }

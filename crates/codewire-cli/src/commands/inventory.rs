@@ -726,7 +726,13 @@ pub(crate) fn find_direct<'a>(
     }
     let failures: Vec<String> = unavailable
         .iter()
-        .map(|(location, reason)| format!("{} could not be listed: {reason}", location.listing()))
+        .map(|(location, reason)| {
+            format!(
+                "{} could not be listed: {}",
+                location.listing(),
+                format_reason_with_hint(reason)
+            )
+        })
         .collect();
     let searched = inventory
         .locations
@@ -756,13 +762,21 @@ pub(crate) fn find_direct<'a>(
         for (location, reason) in inventory.not_configured() {
             if location == Location::Cloud {
                 message.push_str(&format!(
-                    "; {} were not searched: {reason}",
-                    location.listing()
+                    "; {} were not searched: {}",
+                    location.listing(),
+                    format_reason_with_hint(reason)
                 ));
             }
         }
     }
     anyhow::bail!(message)
+}
+
+pub(crate) fn format_reason_with_hint(reason: &str) -> String {
+    match super::account_hint(reason) {
+        Some(hint) => format!("{reason} ({hint})"),
+        None => reason.to_owned(),
+    }
 }
 
 /// The command that selects exactly this entry.
@@ -1132,13 +1146,11 @@ fn format_environment_inventory_at(
     if placement.is_none() {
         for (location, reason) in not_configured {
             if *location == Location::Cloud {
-                let hint = super::account_hint(reason)
-                    .map(|hint| format!(" ({hint})"))
-                    .unwrap_or_default();
                 notes.push_str(&format!(
                     "  {}\n",
                     dim(&format!(
-                        "Cloud environments are not listed: {reason}{hint}"
+                        "Cloud environments are not listed: {}",
+                        format_reason_with_hint(reason)
                     ))
                 ));
             }
@@ -1194,8 +1206,14 @@ fn format_environment_inventory_at(
             style.glyph(Status::Selected)
         ));
     }
-    legend.push("NETWORK is the saved attachment".to_owned());
-    out.push_str(&format!("\n  {}\n", dim(&legend.join(style.separator()))));
+    if rows.iter().any(|row| row.network.is_attached()) {
+        legend.push("NETWORK is the saved attachment".to_owned());
+    }
+    if !legend.is_empty() {
+        out.push_str(&format!("\n  {}\n", dim(&legend.join(style.separator()))));
+    } else if !notes.is_empty() {
+        out.push('\n');
+    }
     out.push_str(&notes);
     out.push_str(&failed_create_notes(rows, style));
     out.push_str(&restart_notes(rows, style, now));
@@ -1900,23 +1918,23 @@ mod tests {
             Vec::new(),
             &[(
                 Location::Cloud,
-                LocationStatus::Unavailable("not logged in (`cw login`)".into()),
+                LocationStatus::Unavailable(super::super::NOT_SIGNED_IN.into()),
             )],
         );
         assert_eq!(
             find_direct(&nothing, "app", Some(EnvironmentPlacement::Platform))
                 .unwrap_err()
                 .to_string(),
-            "couldn't search for \"app\": cloud environments could not be listed: not logged in (`cw login`); the current environment is unchanged"
+            "couldn't search for \"app\": cloud environments could not be listed: not signed in (`cw login`); the current environment is unchanged"
         );
-        // Not logged in: there is nothing there to collide with.
+        // Not signed in: there is nothing there to collide with.
         let local_only = inventory(
             vec![entry("app", Location::Local, "running")],
             &[
                 (Location::Local, LocationStatus::Listed),
                 (
                     Location::Cloud,
-                    LocationStatus::NotConfigured("not logged in (`cw login`)".into()),
+                    LocationStatus::NotConfigured(super::super::NOT_SIGNED_IN.into()),
                 ),
             ],
         );
@@ -1925,7 +1943,7 @@ mod tests {
             find_direct(&local_only, "gone", None)
                 .unwrap_err()
                 .to_string(),
-            "no environment is named \"gone\" (`cw ls` lists them); cloud environments were not searched: not logged in (`cw login`)"
+            "no environment is named \"gone\" (`cw ls` lists them); cloud environments were not searched: not signed in (`cw login`)"
         );
     }
 
@@ -2210,8 +2228,6 @@ mod tests {
                 "  web   cloud     failed 12m ago  —         —\n",
                 "  web   cloud     running         0         —\n",
                 "\n",
-                "  NETWORK is the saved attachment\n",
-                "\n",
                 "! web was not created: The sandbox could not start: container workspace could not start: ErrImagePull\n",
                 "  A failed create is already removed. cw ls shows it for a day; cw ls --all keeps it as destroyed.\n",
                 "\n",
@@ -2268,7 +2284,7 @@ mod tests {
                 "  NAME  LOCATION  STATE    SESSIONS  NETWORK\n",
                 "› app   cloud     running  0         —\n",
                 "\n",
-                "  › current environment · NETWORK is the saved attachment\n",
+                "  › current environment\n",
                 "\n",
                 "! app restarted on its own 2 h ago: its runtime was replaced. Programs that were running stopped.\n",
                 "→ cw info app\n",
@@ -2339,10 +2355,10 @@ mod tests {
             format_environment_inventory(
                 &[],
                 None,
-                &[(Location::Cloud, "not logged in (`cw login`)")],
+                &[(Location::Cloud, super::super::NOT_SIGNED_IN)],
                 PLAIN
             ),
-            "No environments yet.\n  Cloud environments are not listed: not logged in (`cw login`)\n\n→ cw run claude\n"
+            "No environments yet.\n  Cloud environments are not listed: not signed in (`cw login`)\n\n→ cw login\n"
         );
         let review = entry("review", Location::Cloud, "stopped");
         let mut duplicate = entry("review", Location::Local, "stopped");
@@ -2357,12 +2373,31 @@ mod tests {
             PLAIN,
         );
         assert!(
-            text.contains("\n  NETWORK is the saved attachment\n"),
-            "{text}"
+            !text.contains("NETWORK is the saved attachment"),
+            "no row shows a network, so the NETWORK footnote should be omitted:\n{text}"
         );
         assert!(
             text.ends_with("→ Sessions: cw ls review-local-id\n"),
             "{text}"
+        );
+        // When a row is neither selected nor attached to a network, a signed-out
+        // cloud note still appears cleanly separated from the table.
+        let signed_out_with_local = format_environment_inventory(
+            &[row(&duplicate, None, NetworkRef::NotAttached)],
+            None,
+            &[(Location::Cloud, super::super::NOT_SIGNED_IN)],
+            PLAIN,
+        );
+        assert_eq!(
+            signed_out_with_local,
+            concat!(
+                "  NAME    LOCATION  STATE    SESSIONS  NETWORK\n",
+                "  review  local     stopped  —         —\n",
+                "\n",
+                "  Cloud environments are not listed: not signed in (`cw login`)\n",
+                "\n",
+                "→ Sessions: cw ls review\n",
+            )
         );
     }
 

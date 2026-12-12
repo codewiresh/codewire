@@ -1059,6 +1059,44 @@ pub(crate) async fn remove_native_environment(
     )
 }
 
+/// Removes an already-confirmed local VM without re-prompting or printing
+/// per-environment JSON (used by `cw rm --local --all`).
+pub(crate) async fn remove_native_environment_confirmed(name: &str) -> anyhow::Result<()> {
+    let mut client = native_client().await?;
+    let environment = get_native_environment_with_authority_recovery(&mut client, name).await?;
+    ensure_native_credential_authority(&environment).await?;
+    let removed = match client.delete(&environment.name).await {
+        Ok(removed) => removed,
+        Err(status) => {
+            return Err(lifecycle_failure(
+                "remove",
+                &environment.name,
+                None,
+                native_status(status),
+                true,
+            )
+            .await);
+        }
+    };
+    if removed.removed {
+        reconcile_native_current_after_delete(&removed.name).await;
+    }
+    if let Some(mesh) = environment.mesh.as_ref()
+        && removed.removed
+        && !mesh.network_id.trim().is_empty()
+    {
+        let _ = revoke_removed_environment_node(mesh).await;
+    }
+    if !removed.removed {
+        anyhow::bail!(
+            "removal of {} was not confirmed (cleanup_pending={})",
+            removed.name,
+            removed.cleanup_pending
+        );
+    }
+    Ok(())
+}
+
 /// Prints the removal. A node that could not be revoked never changes the
 /// exit status: the environment is gone either way.
 pub(super) fn report_removal(

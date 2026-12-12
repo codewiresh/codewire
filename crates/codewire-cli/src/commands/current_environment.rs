@@ -137,7 +137,11 @@ fn nothing_to_choose(
         let reasons: Vec<String> = unavailable
             .iter()
             .map(|(location, reason)| {
-                format!("{} could not be listed: {reason}", location.listing())
+                format!(
+                    "{} could not be listed: {}",
+                    location.listing(),
+                    inventory::format_reason_with_hint(reason)
+                )
             })
             .collect();
         return format!(
@@ -155,7 +159,8 @@ fn nothing_to_choose(
         for (location, reason) in inventory.not_configured() {
             if location == Location::Cloud {
                 message.push_str(&format!(
-                    " (cloud environments were not searched: {reason})"
+                    " (cloud environments were not searched: {})",
+                    inventory::format_reason_with_hint(reason)
                 ));
             }
         }
@@ -678,7 +683,7 @@ mod tests {
                 inventory::LocationReport {
                     location: Location::Cloud,
                     status: inventory::LocationStatus::NotConfigured(
-                        "not logged in (`cw login`)".into(),
+                        super::super::NOT_SIGNED_IN.into(),
                     ),
                 },
             ],
@@ -687,7 +692,7 @@ mod tests {
         };
         assert_eq!(
             nothing_to_choose(&logged_out, None),
-            "no environments to choose from yet (cloud environments were not searched: not logged in (`cw login`)); create one with `cw create`"
+            "no environments to choose from yet (cloud environments were not searched: not signed in (`cw login`)); create one with `cw create`"
         );
         let down = EnvironmentInventory {
             entries: Vec::new(),

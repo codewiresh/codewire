@@ -562,9 +562,14 @@ fn platform_rejects_mismatched_saved_config() {
     )
     .unwrap_err();
 
+    let message = err.to_string();
     assert!(
-        err.to_string()
-            .contains("not logged in for https://codewire-dev.sh")
+        message.contains("not signed in for https://codewire-dev.sh"),
+        "{message}"
+    );
+    assert!(
+        message.contains("cw login --server https://codewire-dev.sh"),
+        "{message}"
     );
 }
 

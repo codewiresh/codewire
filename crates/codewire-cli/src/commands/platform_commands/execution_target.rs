@@ -10,10 +10,10 @@ pub(super) fn unknown_environment_without_cloud(
 ) -> anyhow::Error {
     let cloud = match error.downcast_ref::<config::ConfigError>() {
         Some(config::ConfigError::NoPlatformServer { .. }) => {
-            "no Codewire server is set up for cloud environments (`cw login`)"
+            format!("no Codewire server is set up for cloud environments (`{NOT_SIGNED_IN_NEXT}`)")
         }
         Some(config::ConfigError::NoPlatformToken { .. }) => {
-            "you are not logged in for cloud environments (`cw login`)"
+            format!("you are {NOT_SIGNED_IN} for cloud environments (`{NOT_SIGNED_IN_NEXT}`)")
         }
         _ => return error,
     };

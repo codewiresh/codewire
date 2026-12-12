@@ -1013,16 +1013,40 @@ pub(crate) struct EnvReportArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct EnvDeleteArgs {
-    #[arg(value_name = "ID_OR_NAME")]
-    environment: String,
+    #[arg(
+        value_name = "ID_OR_NAME",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    pub(crate) environment: Option<String>,
+    #[arg(
+        long,
+        help = "Remove every environment in the chosen placement (--local or --cloud)"
+    )]
+    pub(crate) all: bool,
+    #[arg(
+        long = "except",
+        value_name = "NAME",
+        requires = "all",
+        conflicts_with = "environment",
+        help = "Keep this environment when using --all (repeatable)"
+    )]
+    pub(crate) except: Vec<String>,
+    #[arg(
+        long,
+        requires = "all",
+        conflicts_with = "environment",
+        help = "Also remove trusted host environments when using --all --local"
+    )]
+    pub(crate) include_hosts: bool,
     #[arg(
         short,
         long,
         help = "Remove without asking; needed without a terminal or with --output json"
     )]
-    yes: bool,
+    pub(crate) yes: bool,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
-    output: OutputFormat,
+    pub(crate) output: OutputFormat,
 }
 
 #[derive(Debug, Args)]

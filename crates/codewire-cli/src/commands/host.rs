@@ -742,6 +742,47 @@ pub(crate) async fn host_lifecycle(
     print_host_environment(&environment, output)
 }
 
+/// Stops and removes an already-confirmed host environment without printing
+/// status lines (used by `cw rm --local --all --include-hosts`).
+pub(crate) async fn remove_host_environment_confirmed(
+    mut environment: HostEnvironment,
+) -> anyhow::Result<()> {
+    let root = environment.root();
+    let _lifecycle = HostLock::wait(&root.join("lifecycle.lock")).await?;
+    let current = host_environment_at(&root)?;
+    if current.id != environment.id {
+        anyhow::bail!("host identity changed during lifecycle operation");
+    }
+    environment = current;
+    environment.state = "stopped".into();
+    write_private_json(&root.join("host.json"), &environment)?;
+    write_private_json(&root.join(SHUTDOWN_MARKER), &true)?;
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        if let Some(available) = HostLock::acquire(&root.join("daemon.lock"))? {
+            drop(available);
+            break;
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "host shutdown not confirmed; runtime retained at {}",
+                root.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    validate_host_stopped(&root)?;
+    let registry = host_data_dir();
+    let _registry = HostLock::wait(&registry.join("registry.lock")).await?;
+    fs::remove_dir_all(&root).context("remove owned host runtime metadata")?;
+    let paths = ResolvePaths::from_env(&OsEnv)?;
+    config::selection::clear_if(&paths.mesh_data_dir, |selection| {
+        selection.location == config::selection::SelectionLocation::Host
+            && selection.id == environment.id
+    })?;
+    Ok(())
+}
+
 pub(crate) async fn run_host_daemon(args: HostDaemonArgs) -> anyhow::Result<()> {
     if uuid::Uuid::parse_str(&args.environment)?.to_string() != args.environment {
         anyhow::bail!("host daemon requires a canonical environment ID");
@@ -908,7 +949,8 @@ pub(crate) async fn handle_host_environment_command(
         | EnvCommand::Stop(a)
         | EnvCommand::Restart(a)
         | EnvCommand::RefreshSkills(a) => Some(a.environment.as_str()),
-        EnvCommand::Rm(a) => Some(a.environment.as_str()),
+        EnvCommand::Rm(a) if a.all => return Ok(false),
+        EnvCommand::Rm(a) => a.environment.as_deref(),
         EnvCommand::Update(a) => Some(a.environment.as_str()),
         EnvCommand::Resize(a) => Some(a.environment.as_str()),
         EnvCommand::Daemon(a) => a.command.environment(),

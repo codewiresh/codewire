@@ -616,7 +616,43 @@ fn platform_create_rejects_native_only_options() {
     };
     assert_eq!(
         reject_local_create_options(&args).unwrap_err().to_string(),
-        "--backend, --path, --path-mode, --spec, --docker-disk, and --no-docker require `cw create --local`"
+        "flag --backend applies only to local VMs (cw create --local)"
+    );
+
+    let cli = Cli::try_parse_from([
+        "cw",
+        "--cloud",
+        "create",
+        "--name",
+        "ux-walk",
+        "--path-mode",
+        "empty",
+        "--yes",
+    ])
+    .unwrap();
+    let (_, _, EnvCommand::Create(args)) = env_operation(cli) else {
+        panic!("expected platform environment create");
+    };
+    assert_eq!(
+        reject_local_create_options(&args).unwrap_err().to_string(),
+        "flag --path-mode applies only to local VMs (cw create --local)"
+    );
+
+    let cli = Cli::try_parse_from([
+        "cw",
+        "--cloud",
+        "create",
+        "--path-mode",
+        "empty",
+        "--no-docker",
+    ])
+    .unwrap();
+    let (_, _, EnvCommand::Create(args)) = env_operation(cli) else {
+        panic!("expected platform environment create");
+    };
+    assert_eq!(
+        reject_local_create_options(&args).unwrap_err().to_string(),
+        "flags --path-mode and --no-docker apply only to local VMs (cw create --local)"
     );
 
     let cli = Cli::try_parse_from([
@@ -2134,8 +2170,52 @@ fn env_lifecycle_parsers_accept_targets_and_output() {
     let (_, _, EnvCommand::Rm(args)) = env_operation(cli) else {
         panic!("expected env delete command");
     };
-    assert_eq!(args.environment, "builder");
+    assert_eq!(args.environment.as_deref(), Some("builder"));
+    assert!(!args.all);
     assert!(args.yes);
+
+    // #2900: `cw rm --local|--cloud --all --except NAME`
+    let cli = Cli::try_parse_from([
+        "cw",
+        "rm",
+        "--local",
+        "--all",
+        "--except",
+        "my-vm",
+        "--except",
+        "work",
+        "--include-hosts",
+        "--yes",
+    ])
+    .unwrap();
+    let (local, cloud, EnvCommand::Rm(args)) = env_operation(cli) else {
+        panic!("expected env delete command");
+    };
+    assert!(local && !cloud);
+    assert_eq!(args.environment, None);
+    assert!(args.all);
+    assert_eq!(args.except, vec!["my-vm", "work"]);
+    assert!(args.include_hosts);
+    assert!(args.yes);
+
+    let cli =
+        Cli::try_parse_from(["cw", "rm", "--cloud", "--all", "--except", "prod-box"]).unwrap();
+    let (local, cloud, EnvCommand::Rm(args)) = env_operation(cli) else {
+        panic!("expected env delete command");
+    };
+    assert!(!local && cloud);
+    assert!(args.all);
+    assert_eq!(args.except, vec!["prod-box"]);
+    assert!(!args.include_hosts);
+
+    // Positional name and --all conflict; --except and --include-hosts require --all.
+    assert!(Cli::try_parse_from(["cw", "rm", "builder", "--all"]).is_err());
+    assert!(Cli::try_parse_from(["cw", "rm", "builder", "--except", "other"]).is_err());
+    assert!(Cli::try_parse_from(["cw", "rm", "--except", "other"]).is_err());
+    assert!(Cli::try_parse_from(["cw", "rm", "builder", "--include-hosts"]).is_err());
+    assert!(Cli::try_parse_from(["cw", "rm", "--include-hosts"]).is_err());
+    assert!(Cli::try_parse_from(["cw", "rm"]).is_err());
+
     assert!(Cli::try_parse_from(["cw", "delete", "builder"]).is_err());
     assert!(Cli::try_parse_from(["cw", "ls"]).is_ok());
 }

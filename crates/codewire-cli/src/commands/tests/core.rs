@@ -1721,7 +1721,7 @@ fn format_whoami_text_matches_go_layout() {
     };
 
     assert_eq!(
-        format_whoami_text(&user, "https://codewire.sh", Some("noel"), None),
+        format_whoami_text(&user, "https://codewire.sh", Some("noel"), None, None),
         concat!(
             "User:      Example Owner (n@example.com)\n",
             "Server:    https://codewire.sh\n",
@@ -1738,12 +1738,71 @@ fn format_whoami_text_omits_empty_default_org() {
     };
 
     assert_eq!(
-        format_whoami_text(&user, "https://codewire.sh", Some("  "), None),
+        format_whoami_text(&user, "https://codewire.sh", Some("  "), None, None),
         concat!(
             "User:       (n@example.com)\n",
             "Server:    https://codewire.sh\n",
         )
     );
+}
+
+#[test]
+fn format_whoami_text_and_json_report_api_key_identity() {
+    let user = PlatformUser {
+        id: "user-ci".to_string(),
+        name: "CI Bot".to_string(),
+        email: "ci@example.invalid".to_string(),
+        ..PlatformUser::default()
+    };
+    let prefix = api_key_display_prefix(SYNTHETIC_API_KEY).unwrap();
+    assert_eq!(prefix, "cw_00000000...");
+    assert_eq!(api_key_display_prefix("cw_short").as_deref(), Some("cw_..."));
+    assert_eq!(api_key_display_prefix("oauth-token"), None);
+
+    assert_eq!(
+        format_whoami_text(
+            &user,
+            "https://codewire-dev.sh",
+            Some("acme"),
+            None,
+            Some(&prefix),
+        ),
+        concat!(
+            "User:      CI Bot (ci@example.invalid)\n",
+            "Auth:      API key (cw_00000000...)\n",
+            "Server:    https://codewire-dev.sh\n",
+            "Org:       acme\n",
+        )
+    );
+
+    let json = whoami_json_value(&user, "https://codewire-dev.sh", Some("acme"), Some(&prefix))
+        .unwrap();
+    assert_eq!(json["email"], "ci@example.invalid");
+    assert_eq!(json["auth"], "api_key");
+    assert_eq!(json["api_key_prefix"], "cw_00000000...");
+    assert_eq!(json["org"], "acme");
+    assert_eq!(json["server_url"], "https://codewire-dev.sh");
+
+    let oauth_json = whoami_json_value(&user, "https://codewire-dev.sh", Some("acme"), None)
+        .unwrap();
+    assert_eq!(oauth_json["email"], "ci@example.invalid");
+    assert!(oauth_json.get("auth").is_none());
+}
+
+#[test]
+fn single_org_display_returns_slug_only_when_unambiguous() {
+    let org = OrgWithRole {
+        id: "org-1".to_string(),
+        name: "Acme".to_string(),
+        slug: "acme".to_string(),
+        ..OrgWithRole::default()
+    };
+    assert_eq!(single_org_display(&[]), None);
+    assert_eq!(
+        single_org_display(std::slice::from_ref(&org)).as_deref(),
+        Some("acme")
+    );
+    assert_eq!(single_org_display(&[org.clone(), org]), None);
 }
 
 /// A platform client on `server` that presents `token`, as `cw` builds one.

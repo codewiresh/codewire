@@ -133,6 +133,51 @@ async fn attach_to_ended_session_replays_output_and_waits_for_ctrl_b_r() {
     assert!(input_rx.try_recv().is_err());
 }
 
+/// #4601: a run that did not take over the terminal (such as `cw run --no-tty`
+/// at a terminal) must emit no terminal-mode reset sequences when it exits.
+#[tokio::test]
+async fn output_only_run_at_a_terminal_writes_no_terminal_mode_reset_sequences() {
+    let (output_tx, _input_rx, attachment) = test_attachment();
+    output_tx
+        .send(output_event(0, b"hi\r\nx86_64\r\n"))
+        .await
+        .unwrap();
+    output_tx.send(exited_status(0, 12)).await.unwrap();
+    drop(output_tx);
+
+    let (_stdin_writer, stdin_reader) = tokio::io::duplex(64);
+    let mut input_stream = InputStream::default();
+    // Simulate stdout being a live terminal (`SessionScreen::new(true)`).
+    let mut screen = SessionScreen::new(true);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut lost = 0;
+    let sizes = reattach::PtySizes::new(WindowSizeWatch::new(false), &screen);
+    let result = drive_platform_attachment(
+        attachment,
+        0,
+        &mut input_stream,
+        TerminalMode::OutputOnly,
+        AttachKind::Run,
+        true,
+        &mut screen,
+        sizes,
+        stdin_reader,
+        &mut stdout,
+        &mut stderr,
+        std::future::pending(),
+        &mut lost,
+    )
+    .await;
+    assert_eq!(result.expect("terminal exit"), AttachExit::Terminal);
+    screen.release_to(&mut stdout);
+    assert_eq!(
+        stdout, b"hi\r\nx86_64\r\n",
+        "non-TTY run must emit zero bytes after command output"
+    );
+    assert!(stderr.is_empty());
+}
+
 /// #6371 (2): while staying open on an ended session, regular keys are ignored
 /// (never sent to the daemon) and `Ctrl+C` leaves cleanly.
 #[tokio::test]

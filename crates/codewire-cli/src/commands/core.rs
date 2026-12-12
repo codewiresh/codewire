@@ -224,7 +224,37 @@ pub(crate) async fn handle_whoami_command(
     }
     let user =
         current_platform_user(&codewire_client(&platform)?, &platform.oauth_client()?).await?;
-    print_platform_user(&user, &platform, args.output)
+    let api_key_prefix = api_key_display_prefix(&platform.session_token);
+    let resolved_org = if api_key_prefix.is_some()
+        && platform
+            .default_org
+            .as_deref()
+            .and_then(trimmed_str)
+            .is_none()
+    {
+        match organization_client(&platform) {
+            Ok(org_client) => org_client
+                .list_orgs()
+                .await
+                .ok()
+                .and_then(|orgs| single_org_display(&orgs)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let effective_org = platform
+        .default_org
+        .as_deref()
+        .and_then(trimmed_str)
+        .or(resolved_org.as_deref());
+    print_platform_user(
+        &user,
+        &platform,
+        effective_org,
+        api_key_prefix.as_deref(),
+        args.output,
+    )
 }
 
 pub(crate) async fn handle_init_command(

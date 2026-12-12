@@ -205,7 +205,9 @@ impl ProcessTerminal {
             interactive,
             stderr_is_terminal,
             path_line: PathLine::default(),
-            screen: Arc::new(Mutex::new(SessionScreen::new(stdout_is_terminal))),
+            screen: Arc::new(Mutex::new(SessionScreen::new(
+                interactive && stdout_is_terminal,
+            ))),
         }
     }
 

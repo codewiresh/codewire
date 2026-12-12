@@ -67,6 +67,14 @@ fn cost_of_an_organization_that_isnt_yours_is_not_found() {
 }
 
 #[test]
+fn format_cost_text_shows_no_organization_state_when_empty() {
+    assert_eq!(
+        format_cost_text(&[]),
+        "You're not in an organization yet.\n\n→ cw org create NAME, or `cw org invitations` to accept an invitation\n"
+    );
+}
+
+#[test]
 fn format_cost_text_shows_credit_rates_and_top_up() {
     let reports = vec![
         OrgCostReport {

@@ -1218,7 +1218,9 @@ async fn attach_host_environment_session(
                 match event.payload {
                     Some(Payload::Output(chunk))=>{
                         if raw_output {
-                            screen.observe(&chunk.data);
+                            if mode.takes_terminal() {
+                                screen.observe(&chunk.data);
+                            }
                             write_session_output(&mut std::io::stdout(), &chunk.data, true)?;
                         } else {
                             write_session_output(&mut std::io::stdout(), &ansi.strip(&chunk.data), true)?;
