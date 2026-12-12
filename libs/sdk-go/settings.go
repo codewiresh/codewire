@@ -51,8 +51,9 @@ type source struct {
 // resolveSettings reads code, then the environment through getenv. The
 // credential comes as a unit from the first of them that sets a key or a
 // token, the key winning within it; a key or token in the environment under
-// a credential in code is ignored and reported. The organization comes from
-// the highest source at or above the credential's that sets one; failing
+// a credential in code is ignored and reported unless it carries the exact
+// same credential kind and value as the chosen source. The organization comes
+// from the highest source at or above the credential's that sets one; failing
 // that, from the environment, which is reported. The error never contains a
 // key or a token.
 func resolveSettings(code codeSettings, getenv func(string) string) (settings, error) {
@@ -94,11 +95,15 @@ func resolveSettings(code codeSettings, getenv func(string) string) (settings, e
 		return resolved, ErrNoCredentials
 	}
 	credential := ordered[chosen]
+	chosenVariable, chosenValue := "CODEWIRE_JWT_TOKEN", credential.jwtToken
+	if credential.apiKey != "" {
+		chosenVariable, chosenValue = "CODEWIRE_API_KEY", credential.apiKey
+	}
 	for _, lower := range ordered[chosen+1:] {
 		for _, set := range []struct{ variable, value string }{
 			{"CODEWIRE_API_KEY", lower.apiKey}, {"CODEWIRE_JWT_TOKEN", lower.jwtToken},
 		} {
-			if set.value != "" {
+			if set.value != "" && !(set.variable == chosenVariable && set.value == chosenValue) {
 				resolved.warnings = append(resolved.warnings,
 					"codewire: ignored "+set.variable+" in "+lower.name+": the credential comes from "+credential.name)
 			}

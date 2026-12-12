@@ -134,6 +134,27 @@ func TestResolveSettings(t *testing.T) {
 			code: codeSettings{jwtToken: settingsToken, organizationID: "org-code"},
 			want: settings{bearer: settingsToken, credential: "user token", organizationID: "org-code", apiURL: DefaultBaseURL},
 		},
+		{
+			name:        "identical key in code and environment emits no warning",
+			code:        codeSettings{apiKey: settingsKey},
+			environment: map[string]string{"CODEWIRE_API_KEY": settingsKey},
+			want:        settings{bearer: settingsKey, credential: "api key", apiURL: DefaultBaseURL},
+		},
+		{
+			name:        "identical token in code and environment emits no warning",
+			code:        codeSettings{jwtToken: settingsToken, organizationID: "org-code"},
+			environment: map[string]string{"CODEWIRE_JWT_TOKEN": settingsToken, "CODEWIRE_ORGANIZATION_ID": "org-code"},
+			want:        settings{bearer: settingsToken, credential: "user token", organizationID: "org-code", apiURL: DefaultBaseURL},
+		},
+		{
+			name:        "same raw value under a different credential kind still warns",
+			code:        codeSettings{jwtToken: settingsToken, organizationID: "org-code"},
+			environment: map[string]string{"CODEWIRE_API_KEY": settingsToken},
+			want: settings{
+				bearer: settingsToken, credential: "user token", organizationID: "org-code", apiURL: DefaultBaseURL,
+				warnings: []string{"codewire: ignored CODEWIRE_API_KEY in the environment: the credential comes from code"},
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

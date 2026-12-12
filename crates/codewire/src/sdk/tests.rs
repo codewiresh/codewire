@@ -180,6 +180,66 @@ fn settings_follow_auth_policy_precedence_warnings_and_redaction() {
         assert!(!warning.contains("tok-code-secret"));
     }
 
+    // Identical credential kind and value in code and environment emits no warning.
+    let identical_key = settings::resolve_settings(
+        &CodewireOptions::new().api_key("cw_same_secret"),
+        map_env(&[(CODEWIRE_API_KEY_ENV, "cw_same_secret")]),
+    )
+    .expect("identical key");
+    assert_eq!(identical_key.credential, CredentialKind::ApiKey);
+    assert_eq!(identical_key.bearer, "cw_same_secret");
+    assert!(
+        identical_key.warnings.is_empty(),
+        "unexpected warnings for identical key: {:?}",
+        identical_key.warnings
+    );
+
+    let differing_key = settings::resolve_settings(
+        &CodewireOptions::new().api_key("cw_code_secret"),
+        map_env(&[(CODEWIRE_API_KEY_ENV, "cw_env_secret")]),
+    )
+    .expect("differing key");
+    assert_eq!(differing_key.bearer, "cw_code_secret");
+    assert_eq!(
+        differing_key.warnings,
+        vec![
+            "codewire: ignored CODEWIRE_API_KEY in the environment: the credential comes from code"
+        ]
+    );
+
+    let identical_token = settings::resolve_settings(
+        &CodewireOptions::new()
+            .jwt_token("tok-same-secret")
+            .organization_id("org_code"),
+        map_env(&[
+            (CODEWIRE_JWT_TOKEN_ENV, "tok-same-secret"),
+            (CODEWIRE_ORGANIZATION_ID_ENV, "org_code"),
+        ]),
+    )
+    .expect("identical token");
+    assert_eq!(identical_token.credential, CredentialKind::UserToken);
+    assert_eq!(identical_token.bearer, "tok-same-secret");
+    assert!(
+        identical_token.warnings.is_empty(),
+        "unexpected warnings for identical token: {:?}",
+        identical_token.warnings
+    );
+
+    // Same raw value under a different credential kind still warns without leaking the value.
+    let different_kind = settings::resolve_settings(
+        &CodewireOptions::new()
+            .jwt_token("shared-raw-secret")
+            .organization_id("org_code"),
+        map_env(&[(CODEWIRE_API_KEY_ENV, "shared-raw-secret")]),
+    )
+    .expect("different credential kind");
+    assert_eq!(
+        different_kind.warnings,
+        vec![
+            "codewire: ignored CODEWIRE_API_KEY in the environment: the credential comes from code"
+        ]
+    );
+
     // Debug never leaks secrets.
     let debug_options = format!("{code_token:?}");
     assert!(

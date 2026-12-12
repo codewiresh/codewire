@@ -190,13 +190,22 @@ pub(crate) fn resolve_settings(
     };
 
     let credential_source = &ordered[chosen];
+    let (chosen_variable, chosen_value) = match &credential_source.api_key {
+        Some(api_key) => (CODEWIRE_API_KEY_ENV, api_key.as_str()),
+        None => (
+            CODEWIRE_JWT_TOKEN_ENV,
+            credential_source.jwt_token.as_deref().unwrap_or_default(),
+        ),
+    };
     let mut warnings = Vec::new();
     for lower in &ordered[chosen + 1..] {
-        for (variable, present) in [
-            (CODEWIRE_API_KEY_ENV, lower.api_key.is_some()),
-            (CODEWIRE_JWT_TOKEN_ENV, lower.jwt_token.is_some()),
+        for (variable, value) in [
+            (CODEWIRE_API_KEY_ENV, lower.api_key.as_deref()),
+            (CODEWIRE_JWT_TOKEN_ENV, lower.jwt_token.as_deref()),
         ] {
-            if present {
+            if let Some(value) = value
+                && !(variable == chosen_variable && value == chosen_value)
+            {
                 warnings.push(format!(
                     "codewire: ignored {variable} in {}: the credential comes from {}",
                     lower.name, credential_source.name

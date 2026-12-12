@@ -1178,11 +1178,11 @@ empty value counts as unset.
   source, never its value — unless the lower source carries the exact same
   credential kind and value as the chosen source (for example,
   `new Codewire({ apiKey: process.env.CODEWIRE_API_KEY })`): as a Node process
-  warning (code `CODEWIRE_SETTINGS`), a Python `UserWarning`, or in Go one line
-  through the standard `log` package, which writes to stderr by default. So a
-  `CODEWIRE_API_KEY` in a cloned repository's `.env` can't replace a token
-  the program passed in code and act in an organization someone else
-  controls.
+  warning (code `CODEWIRE_SETTINGS`), a Python `UserWarning`, in Go one line
+  through the standard `log` package (which writes to stderr by default), or in
+  Rust one line to stderr. So a `CODEWIRE_API_KEY` in a cloned repository's
+  `.env` can't replace a token the program passed in code and act in an
+  organization someone else controls.
 - **The organization** (`CODEWIRE_ORGANIZATION_ID` or `CODEWIRE_ORG_ID`,
   or the option in code) comes from the highest source that sets one among
   the credential's own source and every source above it. Only when none of
@@ -1217,8 +1217,8 @@ Settings → API keys → User tokens lists and revokes them, and all four SDKs
 bind personal credential profiles in one call as below. Against a server from
 before the exchange, `cw auth token` says that the server doesn't issue user
 tokens yet. A create or source update made with a user token binds the person's
-own profile without direct delivery, as "Credential profiles" below says. It
-never confirms personal application secrets (`user_token_not_allowed`).
+own profile without agent login file delivery, as "Credential profiles" below
+says. It never confirms personal application secrets (`user_token_not_allowed`).
 - **Settings → API keys → User tokens** lists them and revokes one, through
   the routes below.
 - **Settings' routes:** `GET /api/auth/user-tokens?account_id=…` lists the
@@ -1299,14 +1299,14 @@ resolve the matching saved server sign-in ([CLI multi-server sign-ins](#cli-mult
   remove it from errors.
 
 **Credential profiles.** A user token is an account credential, so it binds
-the person's own profiles as `cw` does, with one difference. A binding made
-with a user token gets none of the direct delivery exceptions
-([SECRETS-AND-CREDENTIALS.md](SECRETS-AND-CREDENTIALS.md#direct-delivery-exceptions)):
-its credentials stay behind the proxy. A user token is made to be copied
-into environment variables and `.env` files, and can live forever, so a
-leaked one must never put a real Codex or Claude login into a Sandbox. Direct
-delivery stays for `cw`'s own sign-in and the dashboard. The server records a
-user token's confirmation apart from a sign-in's
+the person's own profiles as `cw` does, with one difference. Direct delivery
+of real Codex and Claude login tokens is retired everywhere (#4002;
+[SECRETS-AND-CREDENTIALS.md](SECRETS-AND-CREDENTIALS.md#direct-delivery-exceptions)),
+and a binding made with a user token also admits no placeholder agent login
+file delivery (`codex-login` or `claude-login`): its credentials stay behind
+the front door with only environment placeholders inside. Placeholder agent
+login delivery stays for `cw`'s own sign-in and the dashboard. The server
+records a user token's confirmation apart from a sign-in's
 ([SECRETS-AND-CREDENTIALS.md](SECRETS-AND-CREDENTIALS.md#who-may-bind-a-personal-profile)).
 Each SDK binds a profile in a single call (`profile` + `confirm_personal_credentials`
 in TypeScript, Python, and Go; `Codewire::create_environment_with_profile` or
