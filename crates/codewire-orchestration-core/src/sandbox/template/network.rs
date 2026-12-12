@@ -432,6 +432,11 @@ pub fn render_direct_warm_claimed_network_policy(opts: &TemplateOpts) -> Value {
                         "key": crate::sandbox::LABEL_ENV_ID,
                         "operator": "Exists",
                     },
+                    {
+                        "key": crate::sandbox::RUNTIME_PROFILE_LABEL,
+                        "operator": "NotIn",
+                        "values": [super::runtime_policy::RUNTIME_PROFILE_GVISOR],
+                    },
                 ],
             },
             "policyTypes": ["Ingress", "Egress"],

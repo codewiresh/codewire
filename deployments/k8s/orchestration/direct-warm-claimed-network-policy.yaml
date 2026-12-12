@@ -24,6 +24,10 @@ spec:
         operator: Exists
       - key: codewire.sh/environment-id
         operator: Exists
+      - key: codewire.sh/runtime-profile
+        operator: NotIn
+        values:
+          - gvisor
       - key: codewire.sh/egress
         operator: DoesNotExist
   policyTypes:

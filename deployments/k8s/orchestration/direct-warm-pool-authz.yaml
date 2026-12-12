@@ -329,7 +329,8 @@ spec:
         !('codewire.sh/isolation-tier' in object.metadata.labels) &&
         (!has(object.metadata.annotations) || !('codewire.sh/confidential-init-data' in object.metadata.annotations)) &&
         request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$') &&
-        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']) &&
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']) &&
+        (variables.gvisorPod ? ('codewire.sh/runtime-profile' in object.metadata.labels && object.metadata.labels['codewire.sh/runtime-profile'] == 'gvisor') : !('codewire.sh/runtime-profile' in object.metadata.labels)) &&
         object.metadata.labels['codewire.sh/type'] == 'workspace' &&
         'codewire.sh/direct-warm-pool' in object.metadata.labels &&
         object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$') &&

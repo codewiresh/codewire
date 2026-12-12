@@ -19,7 +19,7 @@ use crate::runtime::{MemberFacts, RuntimeFacts};
 use crate::sandbox::client::WorkspacePvc;
 use crate::sandbox::template::TemplateOpts;
 use crate::sandbox::warm_pool::{POOL_REVISION_ANNOTATION, POOL_REVISION_ENV};
-use crate::sandbox::{DIRECT_WARM_POOL_LABEL, LABEL_TYPE};
+use crate::sandbox::{DIRECT_WARM_POOL_LABEL, LABEL_TYPE, RUNTIME_PROFILE_LABEL};
 use crate::workspace_binding::checks::{
     credential_scope, images_match, pool_member_isolated, volume_matches,
 };
@@ -244,6 +244,16 @@ pub(crate) fn attest_unclaimed_direct_member(
     if member.labels.get(MANAGED_BY_LABEL).map(String::as_str) != Some(MANAGED_BY_CODEWIRE) {
         return Err("managed_by_label_mismatch");
     }
+    let is_gvisor = pool_opts.runtime_profile_spec().profile
+        == crate::sandbox::template::RUNTIME_PROFILE_GVISOR;
+    let runtime_profile_label = member.labels.get(RUNTIME_PROFILE_LABEL).map(String::as_str);
+    if is_gvisor {
+        if runtime_profile_label != Some(crate::sandbox::template::RUNTIME_PROFILE_GVISOR) {
+            return Err("runtime_profile_label_mismatch");
+        }
+    } else if runtime_profile_label.is_some() {
+        return Err("unclaimed_pod_carries_identity_or_forbidden_label");
+    }
     let allowed_extra_egress = hosted_egress
         && member
             .labels
@@ -255,7 +265,8 @@ pub(crate) fn attest_unclaimed_direct_member(
             key.as_str(),
             MANAGED_BY_LABEL | LABEL_TYPE | DIRECT_WARM_POOL_LABEL
         ) || (allowed_extra_egress
-            && key.as_str() == crate::egress::admission::EGRESS_MODE_LABEL);
+            && key.as_str() == crate::egress::admission::EGRESS_MODE_LABEL)
+            || (is_gvisor && key.as_str() == RUNTIME_PROFILE_LABEL);
         if !allowed {
             return Err("unclaimed_pod_carries_identity_or_forbidden_label");
         }

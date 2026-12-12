@@ -834,7 +834,9 @@ where
             }
         }
     };
-    live.as_ref() == Some(&expected)
+    live.as_ref().is_some_and(|live| {
+        crate::egress::lockdown::direct_warm_claimed_facts_match(live, &expected)
+    })
 }
 
 /// Checks [`direct_warm_claimed_policy_current_with`] against the live cluster.

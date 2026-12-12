@@ -20,13 +20,15 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 
-use crate::sandbox::template::MOUNT_WORKSPACE_CONTAINER;
+use crate::sandbox::template::{
+    MOUNT_WORKSPACE_CONTAINER, RUNTIME_CLASS_GVISOR, RUNTIME_PROFILE_GVISOR,
+};
 use crate::sandbox::warm_pool::{
     MAX_POOL_MEMBERS, POOL_REVISION_ANNOTATION, WARM_POOL_NAME_PREFIX, is_warm_pool_name,
 };
 use crate::sandbox::{
     DIRECT_CLAIM_PREFIX, DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION,
-    LABEL_ORG_ID, LABEL_TYPE,
+    LABEL_ORG_ID, LABEL_TYPE, RUNTIME_PROFILE_LABEL,
 };
 
 /// Feature flag controlling the direct warm-Pod pool (#7414, defaults to `true`;
@@ -366,6 +368,12 @@ fn render_direct_slot_objects_inner(
         );
     } else {
         labels.insert(DIRECT_WARM_POOL_LABEL.to_owned(), pool_name.to_owned());
+        if pod_spec.get("runtimeClassName").and_then(Value::as_str) == Some(RUNTIME_CLASS_GVISOR) {
+            labels.insert(
+                RUNTIME_PROFILE_LABEL.to_owned(),
+                RUNTIME_PROFILE_GVISOR.to_owned(),
+            );
+        }
     }
     if let Some(egress_mode) = template
         .pointer("/spec/podTemplate/metadata/labels")

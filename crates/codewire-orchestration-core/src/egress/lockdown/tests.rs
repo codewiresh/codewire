@@ -860,6 +860,145 @@ fn direct_warm_claimed_policy_satisfies_lockdown_only_for_exact_direct_pods() {
 }
 
 #[test]
+fn gvisor_direct_pod_excluded_from_standard_claimed_policy_passes_lockdown() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_STANDARD,
+        render_direct_warm_claimed_network_policy, render_direct_warm_pool_network_policy,
+        render_workspace_daemon_network_policy,
+    };
+
+    let mut standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    standard_opts.environment_id = ENVIRONMENT.into();
+    standard_opts.direct_udp_lb_enabled = true;
+    standard_opts.direct_udp_lb_ip = "203.0.113.10".to_owned();
+    standard_opts.direct_udp_lb_port = 31000;
+
+    let mut gvisor_opts = broker_template_opts(RUNTIME_PROFILE_GVISOR);
+    gvisor_opts.environment_id = ENVIRONMENT.into();
+    gvisor_opts.direct_udp_lb_enabled = true;
+    gvisor_opts.direct_udp_lb_ip = "203.0.113.10".to_owned();
+    gvisor_opts.direct_udp_lb_port = 31000;
+
+    let facts_of = |policy: serde_json::Value| NetworkPolicyFacts {
+        spec: policy["spec"].clone(),
+    };
+    let pool_facts = facts_of(render_direct_warm_pool_network_policy(&gvisor_opts));
+    let standard_claimed_facts =
+        facts_of(render_direct_warm_claimed_network_policy(&standard_opts));
+    let gvisor_own_facts = facts_of(render_workspace_daemon_network_policy(
+        "dev-sandboxes",
+        &gvisor_opts,
+    ));
+    let gvisor_claimed_expected = facts_of(render_direct_warm_claimed_network_policy(&gvisor_opts));
+
+    let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
+    let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
+
+    let mut gvisor_guest = bound();
+    gvisor_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.to_owned(),
+        "cw-pool-2000m-8192mi-120gi-abcdef01".to_owned(),
+    );
+    gvisor_guest.labels.insert(
+        crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
+        RUNTIME_PROFILE_GVISOR.to_owned(),
+    );
+
+    let gvisor_expected = LockdownExpected {
+        own: Some(&gvisor_own_facts),
+        template: None,
+        warm_bridge: None,
+        direct_pool: Some(&pool_facts),
+        direct_claimed: Some(&gvisor_claimed_expected),
+    };
+
+    // With NotIn: ["gvisor"] on cw-direct-warm-claimed, the standard claimed
+    // policy (carrying world UDP 31000 ingress) does not select gVisor Pods, so
+    // per-env cw-daemon-net-<env> satisfies lockdown cleanly.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_guest,
+            ENVIRONMENT,
+            &gvisor_expected,
+            &[
+                own(gvisor_own_facts.clone()),
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, standard_claimed_facts.clone()),
+            ],
+        ),
+        Ok(())
+    );
+
+    // Without NotIn: ["gvisor"] (legacy cluster policy), cw-direct-warm-claimed
+    // still selects gVisor Pods and MUST fail closed so gVisor never gets world
+    // UDP 31000 ingress.
+    let mut legacy_standard_claimed = standard_claimed_facts.clone();
+    legacy_standard_claimed.spec["podSelector"]["matchExpressions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|req| {
+            req.get("key").and_then(serde_json::Value::as_str)
+                != Some(crate::sandbox::RUNTIME_PROFILE_LABEL)
+        });
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_guest,
+            ENVIRONMENT,
+            &gvisor_expected,
+            &[
+                own(gvisor_own_facts.clone()),
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, legacy_standard_claimed.clone()),
+            ],
+        ),
+        differs(claimed_name)
+    );
+
+    // Standard direct Pods accept both the legacy selector (during rolling
+    // upgrade) and the new NotIn: ["gvisor"] selector without disruption.
+    let mut standard_guest = bound();
+    standard_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.to_owned(),
+        "cw-pool-2000m-8192mi-120gi-abcdef01".to_owned(),
+    );
+    let standard_own_facts = facts_of(render_workspace_daemon_network_policy(
+        "dev-sandboxes",
+        &standard_opts,
+    ));
+    let standard_expected = LockdownExpected {
+        own: Some(&standard_own_facts),
+        template: None,
+        warm_bridge: None,
+        direct_pool: Some(&pool_facts),
+        direct_claimed: Some(&standard_claimed_facts),
+    };
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &standard_guest,
+            ENVIRONMENT,
+            &standard_expected,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, legacy_standard_claimed),
+            ],
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &standard_guest,
+            ENVIRONMENT,
+            &standard_expected,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, standard_claimed_facts.clone()),
+            ],
+        ),
+        Ok(())
+    );
+}
+
+#[test]
 fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
     use crate::sandbox::template::{
         RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_STANDARD, legacy_world_peers,

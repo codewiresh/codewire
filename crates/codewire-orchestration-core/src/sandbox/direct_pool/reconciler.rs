@@ -575,7 +575,9 @@ async fn verify_direct_pool_network_policy(
             Isolation::Standard,
             Some(RUNTIME_CLASS_STANDARD),
         )?;
-        if expected_claimed.as_ref() != Some(&live_claimed.facts) {
+        if !expected_claimed.as_ref().is_some_and(|expected| {
+            crate::egress::lockdown::direct_warm_claimed_facts_match(&live_claimed.facts, expected)
+        }) {
             tracing::warn!(
                 namespace = %placement.namespace,
                 policy = DIRECT_WARM_CLAIMED_NETWORK_POLICY,

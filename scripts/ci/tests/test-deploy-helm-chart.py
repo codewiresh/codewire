@@ -932,6 +932,7 @@ class ChartEquivalence(unittest.TestCase):
             [
                 {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
                 {"key": "codewire.sh/environment-id", "operator": "Exists"},
+                {"key": "codewire.sh/runtime-profile", "operator": "NotIn", "values": ["gvisor"]},
             ],
         )
         self.assertEqual(len(np["spec"]["ingress"]), 1)
@@ -1052,6 +1053,7 @@ class ChartEquivalence(unittest.TestCase):
             [
                 {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
                 {"key": "codewire.sh/environment-id", "operator": "Exists"},
+                {"key": "codewire.sh/runtime-profile", "operator": "NotIn", "values": ["gvisor"]},
                 {"key": "codewire.sh/egress", "operator": "DoesNotExist"},
             ],
         )

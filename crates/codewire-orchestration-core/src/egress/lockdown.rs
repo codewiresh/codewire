@@ -213,7 +213,7 @@ pub fn lockdown_applied_with_policies(
             .iter()
             .find(|policy| policy.name == claimed_name)
             .ok_or(LockdownRefusal::PolicyMissing)?;
-        if !matches_rendered_or_legacy_world_peers(&claimed.facts, expected_claimed) {
+        if !direct_warm_claimed_facts_match(&claimed.facts, expected_claimed) {
             return Err(LockdownRefusal::PolicyDiffers {
                 policy: claimed_name.to_owned(),
             });
@@ -272,8 +272,55 @@ fn is_direct_claimed_policy(
     rendered: Option<&NetworkPolicyFacts>,
 ) -> bool {
     policy.name == crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY
-        && rendered
-            .is_some_and(|expected| matches_rendered_or_legacy_world_peers(&policy.facts, expected))
+        && rendered.is_some_and(|expected| direct_warm_claimed_facts_match(&policy.facts, expected))
+}
+
+/// Whether a live `cw-direct-warm-claimed` NetworkPolicy matches `expected`.
+///
+/// Accepts an exact match (or its pre-#3319 world-peers variant), or during
+/// the rolling transition to `gvisor` exclusion (#6935) an otherwise matching
+/// spec whose only difference is omitting the
+/// `codewire.sh/runtime-profile NotIn ["gvisor"]` selector expression. Because
+/// `gvisor`'s `expected` spec never contains `standard`'s world UDP 31000
+/// ingress rule, a legacy `standard` policy still fails closed for `gvisor`
+/// Pods until GitOps adds the `NotIn` selector.
+pub fn direct_warm_claimed_facts_match(
+    live: &NetworkPolicyFacts,
+    expected: &NetworkPolicyFacts,
+) -> bool {
+    if matches_rendered_or_legacy_world_peers(live, expected) {
+        return true;
+    }
+    let mut legacy_expected = expected.spec.clone();
+    let Some(expressions) = legacy_expected
+        .pointer_mut("/podSelector/matchExpressions")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let before = expressions.len();
+    expressions.retain(|req| {
+        !(req.get("key").and_then(serde_json::Value::as_str)
+            == Some(crate::sandbox::RUNTIME_PROFILE_LABEL)
+            && req.get("operator").and_then(serde_json::Value::as_str) == Some("NotIn")
+            && req
+                .get("values")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|vals| {
+                    vals.len() == 1
+                        && vals[0].as_str()
+                            == Some(crate::sandbox::template::RUNTIME_PROFILE_GVISOR)
+                }))
+    });
+    if expressions.len() == before {
+        return false;
+    }
+    matches_rendered_or_legacy_world_peers(
+        live,
+        &NetworkPolicyFacts {
+            spec: legacy_expected,
+        },
+    )
 }
 
 /// Whether `policy` is the one the sandbox controller makes from the guest's

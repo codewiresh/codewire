@@ -41,6 +41,10 @@ spec:
         operator: Exists
       - key: codewire.sh/environment-id
         operator: Exists
+      - key: codewire.sh/runtime-profile
+        operator: NotIn
+        values:
+          - gvisor
       {{- if not $hostedEgress }}
       - key: codewire.sh/egress
         operator: DoesNotExist

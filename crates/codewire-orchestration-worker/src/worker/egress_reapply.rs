@@ -83,7 +83,7 @@ async fn verify_direct_claimed_policy(ctx: &WorkerContext, runtime: &dyn Runtime
     if let Some(policy) = live
         .iter()
         .find(|policy| policy.name == crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY)
-        && policy.facts != expected
+        && !crate::egress::lockdown::direct_warm_claimed_facts_match(&policy.facts, &expected)
     {
         tracing::warn!(
             namespace,

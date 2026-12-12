@@ -2182,7 +2182,8 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0",
                 "object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-",
                 "request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')",
-                "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'])",
+                "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'])",
+                "(variables.gvisorPod ? ('codewire.sh/runtime-profile' in object.metadata.labels && object.metadata.labels['codewire.sh/runtime-profile'] == 'gvisor') : !('codewire.sh/runtime-profile' in object.metadata.labels))",
                 "!variables.identity.exists(k, k in oldObject.metadata.labels)",
                 "object.spec == oldObject.spec",
                 "v.persistentVolumeClaim.claimName == request.name + '-workspace'",
@@ -2315,6 +2316,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "podSelector: matchExpressions: "
                 "- key: codewire.sh/direct-warm-pool operator: Exists "
                 "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
                 "- key: codewire.sh/egress operator: DoesNotExist"
             )
             orch_ingress = (

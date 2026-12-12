@@ -106,6 +106,16 @@ fn render_direct_slot_objects_pool_mode_and_start_mode_for_runc_and_gvisor() {
                 pod_labels.get("codewire.sh/egress").map(String::as_str),
                 Some("broker")
             );
+            assert_eq!(
+                pod_labels.get(RUNTIME_PROFILE_LABEL).map(String::as_str),
+                Some(RUNTIME_PROFILE_GVISOR),
+                "gvisor direct Pods must carry codewire.sh/runtime-profile=gvisor so cw-direct-warm-claimed excludes them"
+            );
+        } else {
+            assert!(
+                !pod_labels.contains_key(RUNTIME_PROFILE_LABEL),
+                "non-gvisor direct Pods must omit codewire.sh/runtime-profile"
+            );
         }
         let pod_annotations = pool_objs.pod.metadata.annotations.as_ref().unwrap();
         assert_eq!(
