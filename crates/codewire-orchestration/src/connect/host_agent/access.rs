@@ -286,12 +286,19 @@ impl HostAccessSettings {
 
         let subject = match sqlx::query_as::<_, HostSandboxSubject>(
             r#"SELECT e.org_id,
-                      e.created_by AS creator_user_id,
+                      u.id AS creator_user_id,
                       CASE
                         WHEN ma.network_id IS NULL THEN NULL
                         ELSE COALESCE(mnp.peer_access, 'managed')
                       END AS mesh_peer_access
                  FROM environments e
+                 JOIN organizations o
+                   ON o.id = e.org_id
+                 JOIN users u
+                   ON u.id = e.created_by
+                 JOIN org_members m
+                   ON m.org_id = e.org_id
+                  AND m.user_id = u.id
                  LEFT JOIN environment_mesh_attachments ma
                    ON ma.environment_id = e.id
                   AND ma.status <> 'failed'
@@ -302,7 +309,11 @@ impl HostAccessSettings {
                 WHERE e.id = $1
                   AND e.host_id = $2
                   AND e.destroyed_at IS NULL
-                  AND e.deletion_requested_at IS NULL"#,
+                  AND e.deletion_requested_at IS NULL
+                  AND o.deletion_state = 'active'
+                  AND o.suspended_at IS NULL
+                  AND u.enabled = true
+                  AND u.suspended_at IS NULL"#,
         )
         .bind(named.environment_id)
         .bind(host_id)

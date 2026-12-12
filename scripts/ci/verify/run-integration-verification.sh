@@ -1527,6 +1527,12 @@ database_lane_orchestration_admin() {
       'api::admin::assistant_channels_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "Assistant channels inbound webhook standing matrix" assistant-channels-webhooks \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::assistant_channels::webhooks::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "admin organization Tailscale opt-in matrix" admin-organization-tailscale \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

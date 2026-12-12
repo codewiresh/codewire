@@ -17,7 +17,7 @@ pub(crate) const EPOCH_REFUSAL_LIFETIME: Duration = Duration::from_secs(60);
 
 impl BridgeState {
     /// The broker's refusal of the last epoch, while it is fresh.
-    fn epoch_refusal(&self) -> Option<Refusal> {
+    pub(crate) fn epoch_refusal(&self) -> Option<Refusal> {
         self.refused
             .filter(|(_, at)| at.elapsed() < EPOCH_REFUSAL_LIFETIME)
             .map(|(refusal, _)| refusal)
@@ -42,13 +42,32 @@ impl BridgeState {
 
 impl PreparedBridgeConnection {
     /// Keep the broker's refusal of this connection's epoch in place of
-    /// activating it. A refusal for an identity the bridge has since rotated
-    /// away from is dropped.
+    /// activating it, retiring any epoch still held for this identity so
+    /// requests and delivered logins fail closed at once (#6406). A refusal for
+    /// an identity the bridge has since rotated away from is dropped.
     pub async fn refuse(self, refusal: Refusal) {
-        if self.bridge.identity() != self.identity {
-            return;
+        let (closed, lost) = {
+            let mut state = self.bridge.inner.lock().await;
+            if self.bridge.identity() != self.identity {
+                return;
+            }
+            state.refused = Some((refusal, tokio::time::Instant::now()));
+            let closed = state
+                .active
+                .take()
+                .into_iter()
+                .chain(state.draining.take())
+                .collect::<Vec<_>>();
+            (closed, state.take_all())
+        };
+        for host in closed {
+            let _ = host.cancel.send(());
         }
-        self.bridge.inner.lock().await.refused = Some((refusal, tokio::time::Instant::now()));
+        lost.fail();
+        self.bridge.host_admitted.notify_waiters();
+        self.bridge.refusals.send_modify(|count| {
+            *count = count.wrapping_add(1);
+        });
     }
 }
 
@@ -122,5 +141,64 @@ mod tests {
             .await
             .unwrap();
         assert!(bridge.inner.lock().await.refused.is_none());
+    }
+
+    /// A refused successor retires any active epoch at once and wakes waiting
+    /// callers without spending `SUCCESSOR_EPOCH_WAIT` (#6406).
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_successor_ends_the_active_epoch_and_skips_successor_wait() {
+        let bridge = bridge();
+        let t0 = tokio::time::Instant::now();
+
+        // Before the first epoch, a refusal ends `wait_for_first_epoch` at once.
+        let waiter_bridge = bridge.clone();
+        let first_waiter = tokio::spawn(async move {
+            waiter_bridge
+                .wait_for_first_epoch(t0 + Duration::from_secs(30))
+                .await
+        });
+        tokio::task::yield_now().await;
+        let (prepared0, _output0) = bridge.prepare_connection().unwrap();
+        prepared0.refuse(Refusal::CredentialOwnerDeparted).await;
+        assert!(!first_waiter.await.unwrap());
+        assert_eq!(tokio::time::Instant::now(), t0);
+
+        // Admit epoch 1 so `next_epoch > 0` and an epoch is active.
+        let (prepared1, _output1) = bridge.prepare_connection().unwrap();
+        let (_input1, receiver1) = tokio::sync::mpsc::channel(1);
+        let _conn1 = prepared1
+            .activate_with_capabilities(
+                ReceiverStream::new(receiver1),
+                &[codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_CODEX_LOGIN.to_owned()],
+            )
+            .await
+            .unwrap();
+
+        // Refusing successor epoch 2 closes epoch 1 and answers HTTP + login
+        // calls immediately without advancing the clock by 10 s.
+        let (prepared2, _output2) = bridge.prepare_connection().unwrap();
+        prepared2.refuse(Refusal::CredentialOwnerDisabled).await;
+
+        let req = crate::Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header("host", "api.openai.com")
+            .body(crate::Body::empty())
+            .unwrap();
+        let resp = bridge.respond(req).await;
+        assert_eq!(resp.status(), crate::StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()[codewire_access::REFUSAL_HEADER],
+            "credential_owner_disabled"
+        );
+        assert_eq!(
+            bridge.codex_login().await.unwrap_err(),
+            LoginFailure::Denied
+        );
+        assert_eq!(
+            tokio::time::Instant::now(),
+            t0,
+            "refused epoch must not block for SUCCESSOR_EPOCH_WAIT"
+        );
     }
 }

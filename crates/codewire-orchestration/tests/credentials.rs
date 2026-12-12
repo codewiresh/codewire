@@ -332,6 +332,12 @@ async fn resolve_verified_sendblue_inbound_targets_matches_same_org_verified_san
         .execute(&h.db)
         .await?;
         sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) \
+             VALUES ('om-sb-1', 'org-sb-1', 'u-sb-1', 'owner')",
+        )
+        .execute(&h.db)
+        .await?;
+        sqlx::query(
             "INSERT INTO environments (id, org_id, created_by, type, name, project_spec) \
              VALUES ('env-sb-1', 'org-sb-1', 'u-sb-1', 'sandbox', 'sb-box', '{}'::jsonb)",
         )
@@ -405,6 +411,34 @@ async fn resolve_verified_sendblue_inbound_targets_matches_same_org_verified_san
         )
         .await?;
         ensure!(unverified.is_empty());
+
+        sqlx::query("UPDATE users SET enabled = FALSE WHERE id = 'u-sb-1'")
+            .execute(&h.db)
+            .await?;
+        ensure!(
+            codewire_orchestration::api::assistant_channels::webhooks::resolve_verified_sendblue_inbound_targets(
+                &h.db,
+                "+15551234567",
+            )
+            .await?
+            .is_empty(),
+            "disabled creator must not resolve as an inbound Sendblue target"
+        );
+        sqlx::query("UPDATE users SET enabled = TRUE WHERE id = 'u-sb-1'")
+            .execute(&h.db)
+            .await?;
+        sqlx::query("DELETE FROM org_members WHERE org_id = 'org-sb-1' AND user_id = 'u-sb-1'")
+            .execute(&h.db)
+            .await?;
+        ensure!(
+            codewire_orchestration::api::assistant_channels::webhooks::resolve_verified_sendblue_inbound_targets(
+                &h.db,
+                "+15551234567",
+            )
+            .await?
+            .is_empty(),
+            "departed creator must not resolve as an inbound Sendblue target"
+        );
         Ok(())
     }
     .await;

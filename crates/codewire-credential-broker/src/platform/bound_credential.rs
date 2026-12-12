@@ -101,6 +101,8 @@ impl EpochBoundCredentials {
 
 fn lease_error(error: BrokerLeaseError) -> BoundCredentialLeaseError {
     match error {
+        BrokerLeaseError::CreatorDeparted => BoundCredentialLeaseError::OwnerDeparted,
+        BrokerLeaseError::CreatorDisabled => BoundCredentialLeaseError::OwnerDisabled,
         BrokerLeaseError::Unavailable => BoundCredentialLeaseError::Unavailable,
         _ => BoundCredentialLeaseError::Denied,
     }
@@ -258,7 +260,12 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         host: &str,
     ) -> Result<Zeroizing<Vec<u8>>, BoundCredentialLeaseError> {
         let _budget = self.bound_budget().await?;
-        self.current_bound_authority().await?;
+        if let Err(error) = self.current_bound_authority().await {
+            if let Some(cache) = &self.material {
+                cache.evict(credential_id);
+            }
+            return Err(error);
+        }
         let record = self.recheck_bound_record(credential_id, host).await?;
         let (cache, reused) = self.reusable(&record, true);
         if let Some(value) = reused {
@@ -438,5 +445,25 @@ mod tests {
                     .placeholder
                     .ct_eq(expected_revoked_ph.as_str().as_bytes())
         }));
+    }
+
+    #[test]
+    fn lease_error_preserves_departed_and_disabled_creator_refusals() {
+        assert_eq!(
+            lease_error(BrokerLeaseError::CreatorDeparted),
+            BoundCredentialLeaseError::OwnerDeparted
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::CreatorDisabled),
+            BoundCredentialLeaseError::OwnerDisabled
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::Unavailable),
+            BoundCredentialLeaseError::Unavailable
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::Denied),
+            BoundCredentialLeaseError::Denied
+        );
     }
 }

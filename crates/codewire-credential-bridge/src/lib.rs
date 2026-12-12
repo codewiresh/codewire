@@ -163,6 +163,7 @@ pub struct CredentialBridge {
     inner: Arc<Mutex<BridgeState>>,
     host_admitted: Arc<Notify>,
     epochs: Arc<tokio::sync::watch::Sender<EpochActivation>>,
+    refusals: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// The environment and generation a bridge serves: what its Ready frame
@@ -424,6 +425,7 @@ impl CredentialBridge {
             })),
             host_admitted: Arc::new(Notify::new()),
             epochs: Arc::new(tokio::sync::watch::channel(EpochActivation::default()).0),
+            refusals: Arc::new(tokio::sync::watch::channel(0_u64).0),
         })
     }
 
@@ -431,6 +433,13 @@ impl CredentialBridge {
     /// (#6736).
     pub fn subscribe_epochs(&self) -> tokio::sync::watch::Receiver<EpochActivation> {
         self.epochs.subscribe()
+    }
+
+    /// Subscribe to epoch refusal notifications so delivered logins and
+    /// projected Docker entries withdraw immediately without waiting for their
+    /// periodic poll (#6406).
+    pub fn subscribe_refusals(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.refusals.subscribe()
     }
 
     /// Lower the response limit of requests whose body does not stream, for
@@ -881,7 +890,7 @@ impl CredentialBridge {
                 if state.active.is_some() {
                     return true;
                 }
-                if state.next_epoch == 0 {
+                if state.next_epoch == 0 || state.epoch_refusal().is_some() {
                     return false;
                 }
             }
@@ -909,7 +918,7 @@ impl CredentialBridge {
                 if state.active.is_some() {
                     return true;
                 }
-                if state.next_epoch != 0 {
+                if state.next_epoch != 0 || state.epoch_refusal().is_some() {
                     return false;
                 }
             }

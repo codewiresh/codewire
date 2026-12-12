@@ -1729,3 +1729,82 @@ async fn db_a_host_environments_daemon_status_is_asked_of_its_host() -> Result<(
     .await;
     db.finish(result).await
 }
+
+/// Host-placed `cwsb_` Sandbox API token issuance fails closed once the
+/// Sandbox creator is disabled, suspended, or leaves the organization, or
+/// once the organization is suspended (#6406).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_sandbox_api_token_refuses_departed_or_disabled_creator() -> Result<()> {
+    use codewire_proto::codewire::v1::HostSandboxApiTokenRequest;
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        setup(&db).await?;
+        let (id, key) = host(&db, "sandbox-api-creator-standing", 7).await?;
+        running_on_host(&db, &id, "running").await?;
+        let served = serve(&db, Timing::DEFAULT).await?;
+        let mut session = access_session(&served, &id, &key).await?;
+
+        let ask = || {
+            input(attach_host_request::Input::SandboxApiTokenRequest(
+                Box::new(HostSandboxApiTokenRequest {
+                    request_id: REQUEST.into(),
+                    environment_id: ENVIRONMENT.into(),
+                    local_environment_id: LOCAL.into(),
+                    generation: 1,
+                    ..Default::default()
+                }),
+            ))
+        };
+
+        session.send(ask()).await?;
+        match next_but_pongs(&mut session).await? {
+            attach_host_response::Output::SandboxApiTokenGrant(grant) => {
+                ensure!(grant.request_id == REQUEST);
+                ensure!(grant.token.starts_with("cwsb_"));
+            }
+            other => anyhow::bail!("expected SandboxApiTokenGrant, got {other:?}"),
+        }
+
+        for (label, apply_sql, restore_sql) in [
+            (
+                "disabled creator",
+                "UPDATE users SET enabled = FALSE WHERE id = 'host-session-owner'",
+                "UPDATE users SET enabled = TRUE WHERE id = 'host-session-owner'",
+            ),
+            (
+                "suspended creator",
+                "UPDATE users SET enabled = FALSE, suspended_at = NOW() WHERE id = 'host-session-owner'",
+                "UPDATE users SET enabled = TRUE, suspended_at = NULL WHERE id = 'host-session-owner'",
+            ),
+            (
+                "departed creator",
+                "DELETE FROM org_members WHERE org_id = 'host-session-org' AND user_id = 'host-session-owner'",
+                "INSERT INTO org_members (id, org_id, user_id, role) VALUES ('om-host-owner', 'host-session-org', 'host-session-owner', 'owner')",
+            ),
+            (
+                "suspended organization",
+                "UPDATE organizations SET suspended_at = NOW(), suspended_for = 'host-session-owner' WHERE id = 'host-session-org'",
+                "UPDATE organizations SET suspended_at = NULL, suspended_for = NULL WHERE id = 'host-session-org'",
+            ),
+        ] {
+            sqlx::query(apply_sql).execute(&db.pool).await?;
+            session.send(ask()).await?;
+            let code = access_refused(&mut session)
+                .await
+                .with_context(|| format!("{label}: expected AccessRefused"))?;
+            ensure!(code == "not_held", "{label}: expected not_held, got {code}");
+            sqlx::query(restore_sql).execute(&db.pool).await?;
+        }
+
+        session.send(ask()).await?;
+        ensure!(matches!(
+            next_but_pongs(&mut session).await?,
+            attach_host_response::Output::SandboxApiTokenGrant(_)
+        ));
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

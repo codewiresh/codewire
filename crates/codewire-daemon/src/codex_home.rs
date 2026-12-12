@@ -177,8 +177,9 @@ impl CodexHome {
         self.prepare_intercepted(clients, None);
     }
 
-    /// [`Self::prepare`], retiring the loopback managed provider when
-    /// `interception` is active (#4002).
+    /// [`Self::prepare`], retiring the loopback managed provider and clearing
+    /// any non-intercepted Codewire Codex login on disk when `interception` is
+    /// active (#3999, #4002, #6406).
     pub fn prepare_intercepted(
         &self,
         clients: ManagedCredentialClients,
@@ -194,15 +195,24 @@ impl CodexHome {
             ),
         }
         #[cfg(target_os = "linux")]
-        if !clients.contains(codewire_access::ManagedCredentialClient::Codex) {
-            match self.remove_codewire_login() {
-                Ok(removal) => {
-                    tracing::info!(codex_login = ?removal, "hosted Codex login cleared");
+        {
+            let intercepted = interception.is_some();
+            if !clients.contains(codewire_access::ManagedCredentialClient::Codex) || intercepted {
+                match self.remove_codewire_login() {
+                    Ok(removal) => {
+                        tracing::info!(codex_login = ?removal, "hosted Codex login cleared");
+                    }
+                    Err(error) if intercepted => tracing::error!(
+                        error_kind = ?error.kind(),
+                        outcome = "intercepted_login_not_cleared",
+                        agent = "codex",
+                        "hosted Codex login could not be cleared on an intercepting boot"
+                    ),
+                    Err(error) => tracing::warn!(
+                        error_kind = ?error.kind(),
+                        "hosted Codex login could not be cleared"
+                    ),
                 }
-                Err(error) => tracing::warn!(
-                    error_kind = ?error.kind(),
-                    "hosted Codex login could not be cleared"
-                ),
             }
         }
     }

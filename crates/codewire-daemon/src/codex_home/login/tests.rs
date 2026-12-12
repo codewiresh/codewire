@@ -638,6 +638,30 @@ fn an_intercepting_boot_clears_codewires_codex_login_before_the_workload() {
     assert_eq!(fs::read(fixture.auth()).unwrap(), users_login());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_intercepted_clears_codewires_codex_login_and_keeps_users_login() {
+    let fixture = Fixture::new();
+    let clients = codewire_access::ManagedCredentialClients::from_profile_slots(["codex"]).unwrap();
+    let interception = codewire_access::Interception::new(None);
+    fixture
+        .writer()
+        .apply(delivery(CREDENTIAL, 1, T0 + 86_400), T0)
+        .unwrap();
+    fixture.home().prepare_intercepted(clients, None);
+    assert!(fixture.auth().exists());
+    fixture
+        .home()
+        .prepare_intercepted(clients, Some(&interception));
+    assert!(!fixture.auth().exists());
+
+    fs::write(fixture.auth(), users_login()).unwrap();
+    fixture
+        .home()
+        .prepare_intercepted(clients, Some(&interception));
+    assert_eq!(fs::read(fixture.auth()).unwrap(), users_login());
+}
+
 #[test]
 fn only_an_explicit_denial_removes_codewires_login_and_restores_the_proxy() {
     let fixture = Fixture::new();

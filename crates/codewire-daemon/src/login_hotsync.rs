@@ -120,9 +120,11 @@ pub(crate) fn prepare_login_hotsync(
     };
     let mut current_clients = base_config.managed_credential_clients;
     let mut epochs = bridge.subscribe_epochs();
+    let mut refusals = bridge.subscribe_refusals();
 
     Some(async move {
         let mut last_epoch = epochs.borrow().epoch;
+        let mut last_refusal = 0_u64;
         if last_epoch > 0 {
             let snapshot = epochs.borrow().clone();
             apply_epoch(
@@ -139,11 +141,41 @@ pub(crate) fn prepare_login_hotsync(
             )
             .await;
         }
+        let initial_refusal = *refusals.borrow_and_update();
+        if initial_refusal != last_refusal {
+            last_refusal = initial_refusal;
+            apply_refusal(
+                &base_config,
+                &codex_home,
+                &claude_home,
+                &antigravity_home,
+                &writers,
+            )
+            .await;
+        }
 
         loop {
             tokio::select! {
                 biased;
                 () = crate::agent_login::stopped(&mut shutdown) => break,
+                changed = refusals.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let seq = *refusals.borrow_and_update();
+                    if seq == last_refusal {
+                        continue;
+                    }
+                    last_refusal = seq;
+                    apply_refusal(
+                        &base_config,
+                        &codex_home,
+                        &claude_home,
+                        &antigravity_home,
+                        &writers,
+                    )
+                    .await;
+                }
                 changed = epochs.changed() => {
                     if changed.is_err() {
                         break;
@@ -357,6 +389,54 @@ async fn apply_epoch(
             ));
         }
     }
+}
+
+/// Immediately withdraw delivered logins and managed Docker registry
+/// placeholders when the broker refuses an epoch (#6406).
+async fn apply_refusal(
+    base_config: &Config,
+    codex_home: &CodexHome,
+    claude_home: &ClaudeHome,
+    antigravity_home: &AntigravityHome,
+    writers: &ActiveWriters,
+) {
+    if let Some(running) = &writers.codex {
+        running.wakeup.notify_one();
+    }
+    if let Some(running) = &writers.claude {
+        running.wakeup.notify_one();
+    }
+    if let Some(running) = &writers.antigravity {
+        running.wakeup.notify_one();
+    }
+
+    let clear_codex = writers.codex.is_none().then(|| codex_home.clone());
+    let clear_claude = writers.claude.is_none().then(|| claude_home.clone());
+    let clear_antigravity = writers
+        .antigravity
+        .is_none()
+        .then(|| antigravity_home.clone());
+    let docker_dir = base_config.home_root.join(".docker");
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) =
+            crate::docker_config::DockerRegistryConfig::new(docker_dir).sync_with_entries(&[])
+        {
+            tracing::warn!(
+                error = %error,
+                "failed to clear managed Docker registry configuration on epoch refusal"
+            );
+        }
+        if let Some(home) = clear_codex {
+            let _ = clear_codex_login(&home);
+        }
+        if let Some(home) = clear_claude {
+            let _ = clear_claude_login(&home);
+        }
+        if let Some(home) = clear_antigravity {
+            let _ = clear_antigravity_login(&home);
+        }
+    })
+    .await;
 }
 
 fn spawn_codex(
@@ -709,5 +789,204 @@ mod tests {
             "antigravity",
         )
         .forget_written();
+    }
+
+    #[tokio::test]
+    async fn hotsync_clears_delivered_logins_and_registry_entries_immediately_on_epoch_refusal() {
+        use codewire_access::{
+            CLAUDE_MANAGED_REFRESH_TOKEN_PREFIX, CODEX_MANAGED_REFRESH_TOKEN, Refusal,
+            RegistryPlaceholder,
+        };
+        use codewire_credential_bridge::EpochRegistryProjection;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let env_id = uuid::Uuid::new_v4();
+        let generation = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let initial_clients =
+            ManagedCredentialClients::from_profile_slots(["codex", "anthropic", "antigravity"])
+                .unwrap()
+                .with_anthropic_sign_in()
+                .unwrap();
+
+        // Pre-seed Codewire-delivered Codex and Claude logins on disk (plus a
+        // user-owned sibling entry in Claude's `.credentials.json` that must survive).
+        let codex_dir = home.join(".codex");
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&codex_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&claude_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let codex_auth_path = codex_dir.join("auth.json");
+        std::fs::write(
+            &codex_auth_path,
+            serde_json::to_vec(&serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": antigravity_placeholder('X'),
+                    "refresh_token": CODEX_MANAGED_REFRESH_TOKEN,
+                    "id_token": "synthetic.jwt.token"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex_auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let claude_creds_path = claude_dir.join(".credentials.json");
+        let claude_refresh = format!("{CLAUDE_MANAGED_REFRESH_TOKEN_PREFIX}{}", "a".repeat(32));
+        std::fs::write(
+            &claude_creds_path,
+            serde_json::to_vec(&serde_json::json!({
+                "mcpOAuth": { "keep": true },
+                "claudeAiOauth": {
+                    "accessToken": format!("sk-ant-oat01-cwp1-{}", "A".repeat(43)),
+                    "refreshToken": claude_refresh,
+                    "expiresAt": 4_102_444_800_000_u64
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude_creds_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+
+        let config = Config {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            workspace_root: workspace,
+            home_root: home.clone(),
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: crate::DaemonAuthToken::new("synthetic-hotsync-refusal-token").unwrap(),
+            process_execution: crate::execution::ProcessExecution::Native,
+            credential_bridge: Some(CredentialBridgeConfig {
+                transport: CredentialBridgeTransport::Hosted,
+                ingress_socket: temp.path().join("credentials.sock"),
+                ingress_uid: uid,
+                ingress_gid: gid,
+                environment_id: env_id,
+                environment_generation: generation,
+            }),
+            managed_credential_clients: initial_clients,
+            interception: Some(Interception::new(None)),
+            launch_projection: None,
+            host: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+        };
+
+        let bridge = CredentialBridge::new(env_id, generation).unwrap();
+        let codex_home = CodexHome::at(&codex_dir);
+        let agy_token_path = AntigravityHome::new(&home).token_path();
+        let docker_cfg = crate::docker_config::DockerRegistryConfig::new(home.join(".docker"));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let supervisor = prepare_login_hotsync(
+            config,
+            codex_home,
+            // 1-hour check period proves epoch refusal triggers immediate cleanup.
+            Duration::from_secs(3600),
+            Some(bridge.clone()),
+            None,
+            None,
+            shutdown_rx,
+        )
+        .expect("supervisor");
+        let task = tokio::spawn(supervisor);
+
+        // Epoch 1 delivers Antigravity login and a registry placeholder while
+        // keeping Codex and Claude unsupported on the test host so their pre-seeded
+        // files stay on disk until the epoch is refused.
+        let p1 = antigravity_placeholder('D');
+        let reg_placeholder = RegistryPlaceholder::parse(&antigravity_placeholder('R')).unwrap();
+        let (prep1, out1) = bridge.prepare_connection().unwrap();
+        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let host1 =
+            spawn_antigravity_host(env_id, generation, out1, tx1, "cred-ag-ref", 1, p1.clone());
+        let conn1 = prep1
+            .activate_with_projection(
+                ReceiverStream::new(rx1),
+                &[
+                    codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_ANTIGRAVITY_LOGIN
+                        .to_owned(),
+                ],
+                EpochProjection {
+                    placeholders: ProjectedPlaceholders::default(),
+                    managed_credential_clients: Some(initial_clients),
+                    projection_selection_sha256: Some([0x55; 32]),
+                    registry_credentials: vec![EpochRegistryProjection {
+                        registry_hosts: vec!["ghcr.io".to_owned()],
+                        username: "octocat".to_owned(),
+                        placeholder: reg_placeholder,
+                    }],
+                    bound_credentials: Vec::new(),
+                },
+                EpochReplacement::Drain,
+            )
+            .await
+            .unwrap();
+        let driver1 = tokio::spawn(conn1.run_until(std::future::pending()));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if agy_token_path.exists() && docker_cfg.read_entries().unwrap().len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("Epoch 1 should deliver Antigravity login and Docker registry entry");
+        assert!(codex_auth_path.exists());
+
+        // Now the creator is disabled: the successor epoch is refused.
+        let (prep2, _out2) = bridge.prepare_connection().unwrap();
+        prep2.refuse(Refusal::CredentialOwnerDisabled).await;
+
+        tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                let claude_cleared = std::fs::read_to_string(&claude_creds_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .is_some_and(|v| {
+                        v.get("claudeAiOauth").is_none() && v["mcpOAuth"]["keep"] == true
+                    });
+                if !codex_auth_path.exists()
+                    && claude_cleared
+                    && !agy_token_path.exists()
+                    && docker_cfg.read_entries().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect(
+            "Epoch refusal must immediately clear Codex, Claude, Antigravity, and Docker entries",
+        );
+
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+        driver1.abort();
+        host1.abort();
+        for (dir, agent) in [
+            (codex_home::CODEX_LOGIN_STATE_DIRECTORY, "codex"),
+            (claude_home::CLAUDE_LOGIN_STATE_DIRECTORY, "claude"),
+            (
+                antigravity_home::ANTIGRAVITY_LOGIN_STATE_DIRECTORY,
+                "antigravity",
+            ),
+        ] {
+            crate::agent_login::LoginState::load(std::path::PathBuf::from(dir), generation, agent)
+                .forget_written();
+        }
     }
 }

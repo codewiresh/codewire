@@ -80,13 +80,24 @@ pub async fn messaging_webhook(
         "SELECT ic.environment_id, ic.organization_id, e.created_by, ic.agent, ic.wake_on_event, \
                 ic.messaging_allowed_senders, ic.messaging_webhook_secret_ciphertext \
          FROM environment_inbound_channels ic \
-         JOIN environments e ON e.id = ic.environment_id \
+         JOIN environments e \
+           ON e.id = ic.environment_id \
+          AND e.org_id = ic.organization_id \
          JOIN organizations o ON o.id = ic.organization_id \
+         JOIN users u ON u.id = e.created_by \
+         JOIN org_members m \
+           ON m.org_id = ic.organization_id \
+          AND m.user_id = u.id \
          WHERE ic.messaging_webhook_id = $1 \
            AND o.assistant_channels_enabled = TRUE \
+           AND o.deletion_state = 'active' \
+           AND o.suspended_at IS NULL \
+           AND u.enabled = TRUE \
+           AND u.suspended_at IS NULL \
            AND ic.enabled = TRUE \
            AND ic.messaging_enabled = TRUE \
-           AND e.created_by IS NOT NULL",
+           AND e.destroyed_at IS NULL \
+           AND e.deletion_requested_at IS NULL",
     )
     .bind(&webhook_id)
     .fetch_optional(&state.pool)
@@ -246,92 +257,13 @@ pub async fn sendblue_webhook(
     // silently returning 200 OK).
     for candidate in super::extract_sendblue_pairing_candidates(text) {
         let code_hash = super::hash_sendblue_pairing_code(&candidate);
-        let mut tx = match state.pool.begin().await {
-            Ok(tx) => tx,
+        match try_consume_sendblue_pairing(&state.pool, &sender, &code_hash).await {
+            Ok(true) => return StatusCode::OK.into_response(),
+            Ok(false) => {}
             Err(error) => {
-                tracing::warn!(%error, "failed to begin Sendblue pairing verification transaction");
+                tracing::warn!(%error, "failed to process Sendblue phone pairing candidate");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
-        };
-        let matched: Option<(String, String, String)> = match sqlx::query_as(
-            "UPDATE sendblue_phone_pairings \
-             SET status = 'verified', verified_at = NOW() \
-             WHERE phone_number = $1 \
-               AND code_hash = $2 \
-               AND status = 'pending' \
-               AND expires_at > NOW() \
-             RETURNING id, user_id, organization_id",
-        )
-        .bind(&sender)
-        .bind(&code_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        {
-            Ok(row) => row,
-            Err(error) => {
-                tracing::warn!(%error, "failed to update Sendblue phone pairing");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        };
-
-        if let Some((pairing_id, user_id, organization_id)) = matched {
-            if let Err(error) = sqlx::query(
-                "INSERT INTO verified_messaging_phones \
-                    (organization_id, user_id, phone_number, verified_at) \
-                 VALUES ($1, $2, $3, NOW()) \
-                 ON CONFLICT (organization_id, user_id, phone_number) \
-                 DO UPDATE SET verified_at = NOW()",
-            )
-            .bind(&organization_id)
-            .bind(&user_id)
-            .bind(&sender)
-            .execute(&mut *tx)
-            .await
-            {
-                tracing::warn!(%error, "failed to record verified messaging phone");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-            // Notify `codewire-credential-service` on commit so one replica
-            // immediately replies to confirm phone verification without
-            // exposing Sendblue API keys to orchestration.
-            if let Err(error) =
-                sqlx::query("SELECT pg_notify('codewire_sendblue_pairing_verified', $1)")
-                    .bind(format!("{pairing_id}|{sender}"))
-                    .execute(&mut *tx)
-                    .await
-            {
-                tracing::warn!(%error, "failed to emit Sendblue pairing verification notification");
-            }
-            if let Err(error) = tx.commit().await {
-                tracing::warn!(%error, "failed to commit Sendblue phone verification transaction");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-            return StatusCode::OK.into_response();
-        }
-        // If Sendblue redelivered an already-verified/completed pairing text,
-        // acknowledge without falling through to Sandbox routing.
-        let already_consumed: bool = match sqlx::query_scalar(
-            "SELECT EXISTS ( \
-                SELECT 1 FROM sendblue_phone_pairings \
-                WHERE phone_number = $1 \
-                  AND code_hash = $2 \
-                  AND status IN ('verified', 'completed') \
-                  AND expires_at > NOW() \
-             )",
-        )
-        .bind(&sender)
-        .bind(&code_hash)
-        .fetch_one(&mut *tx)
-        .await
-        {
-            Ok(found) => found,
-            Err(error) => {
-                tracing::warn!(%error, "failed to check Sendblue pairing replay");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        };
-        if already_consumed {
-            return StatusCode::OK.into_response();
         }
     }
 
@@ -377,6 +309,83 @@ pub async fn sendblue_webhook(
         });
     }
     StatusCode::OK.into_response()
+}
+
+/// Verify a pending Sendblue phone pairing candidate atomically, requiring the
+/// initiating user to still be an enabled, non-suspended member of an active,
+/// non-suspended organization (#6406). Returns `Ok(true)` when the message
+/// matched a pending or already-consumed pairing code.
+async fn try_consume_sendblue_pairing(
+    pool: &sqlx::PgPool,
+    sender: &str,
+    code_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let matched: Option<(String, String, String)> = sqlx::query_as(
+        "UPDATE sendblue_phone_pairings p \
+         SET status = 'verified', verified_at = NOW() \
+         FROM organizations o, users u, org_members m \
+         WHERE p.phone_number = $1 \
+           AND p.code_hash = $2 \
+           AND p.status = 'pending' \
+           AND p.expires_at > NOW() \
+           AND o.id = p.organization_id \
+           AND o.deletion_state = 'active' \
+           AND o.suspended_at IS NULL \
+           AND u.id = p.user_id \
+           AND u.enabled = TRUE \
+           AND u.suspended_at IS NULL \
+           AND m.org_id = p.organization_id \
+           AND m.user_id = p.user_id \
+         RETURNING p.id, p.user_id, p.organization_id",
+    )
+    .bind(sender)
+    .bind(code_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some((pairing_id, user_id, organization_id)) = matched {
+        sqlx::query(
+            "INSERT INTO verified_messaging_phones \
+                (organization_id, user_id, phone_number, verified_at) \
+             VALUES ($1, $2, $3, NOW()) \
+             ON CONFLICT (organization_id, user_id, phone_number) \
+             DO UPDATE SET verified_at = NOW()",
+        )
+        .bind(&organization_id)
+        .bind(&user_id)
+        .bind(sender)
+        .execute(&mut *tx)
+        .await?;
+        // Notify `codewire-credential-service` on commit so one replica
+        // immediately replies to confirm phone verification without
+        // exposing Sendblue API keys to orchestration.
+        if let Err(error) =
+            sqlx::query("SELECT pg_notify('codewire_sendblue_pairing_verified', $1)")
+                .bind(format!("{pairing_id}|{sender}"))
+                .execute(&mut *tx)
+                .await
+        {
+            tracing::warn!(%error, "failed to emit Sendblue pairing verification notification");
+        }
+        tx.commit().await?;
+        return Ok(true);
+    }
+
+    let already_consumed: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM sendblue_phone_pairings \
+            WHERE phone_number = $1 \
+              AND code_hash = $2 \
+              AND status IN ('verified', 'completed') \
+              AND expires_at > NOW() \
+         )",
+    )
+    .bind(sender)
+    .bind(code_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(already_consumed)
 }
 
 /// Select the single target Sandbox for an inbound Sendblue text (#6875).
@@ -434,6 +443,10 @@ pub async fn resolve_verified_sendblue_inbound_targets(
            ON e.id = ic.environment_id \
           AND e.org_id = ic.organization_id \
          JOIN organizations o ON o.id = ic.organization_id \
+         JOIN users u ON u.id = e.created_by \
+         JOIN org_members m \
+           ON m.org_id = ic.organization_id \
+          AND m.user_id = u.id \
          JOIN platform_environment_access_bindings b \
            ON b.environment_id = ic.environment_id \
          JOIN platform_access_profile_entries ape \
@@ -447,14 +460,26 @@ pub async fn resolve_verified_sendblue_inbound_targets(
           AND pc.user_id IS NOT NULL \
           AND pc.account_hint = $1 \
           AND (pc.organization_id IS NULL OR pc.organization_id = ic.organization_id) \
+         JOIN users cu \
+           ON cu.id = pc.user_id \
+          AND cu.enabled = TRUE \
+          AND cu.suspended_at IS NULL \
+         JOIN org_members cm \
+           ON cm.org_id = ic.organization_id \
+          AND cm.user_id = pc.user_id \
          JOIN verified_messaging_phones vp \
            ON vp.organization_id = ic.organization_id \
           AND vp.phone_number = $1 \
           AND vp.user_id = pc.user_id \
          WHERE o.assistant_channels_enabled = TRUE \
+           AND o.deletion_state = 'active' \
+           AND o.suspended_at IS NULL \
+           AND u.enabled = TRUE \
+           AND u.suspended_at IS NULL \
            AND ic.enabled = TRUE \
            AND ic.messaging_enabled = TRUE \
-           AND e.created_by IS NOT NULL \
+           AND e.destroyed_at IS NULL \
+           AND e.deletion_requested_at IS NULL \
          ORDER BY ic.messaging_default DESC, ic.updated_at DESC, ic.environment_id ASC",
     )
     .bind(sender)
@@ -531,9 +556,42 @@ async fn record_event_once(state: &ApiState, provider: &str, event_id: &str) -> 
     }
 }
 
+/// Re-verify live Sandbox creator membership, enabled status, and active
+/// organization standing before waking or prompting a Sandbox (#6406).
+async fn creator_has_inbound_authority(pool: &sqlx::PgPool, target: &InboundTarget) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS ( \
+            SELECT 1 \
+            FROM environments e \
+            JOIN organizations o ON o.id = e.org_id \
+            JOIN users u ON u.id = e.created_by \
+            JOIN org_members m ON m.org_id = e.org_id AND m.user_id = u.id \
+            WHERE e.id = $1 \
+              AND e.org_id = $2 \
+              AND e.created_by = $3 \
+              AND e.destroyed_at IS NULL \
+              AND e.deletion_requested_at IS NULL \
+              AND o.assistant_channels_enabled = TRUE \
+              AND o.deletion_state = 'active' \
+              AND o.suspended_at IS NULL \
+              AND u.enabled = TRUE \
+              AND u.suspended_at IS NULL \
+         )",
+    )
+    .bind(&target.environment_id)
+    .bind(&target.organization_id)
+    .bind(&target.creator_user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
 /// Wake target Sandbox if needed and route the event to its durable thread
 /// agent session (`Launch` for new thread, `Message` for existing thread).
 async fn dispatch_inbound_event(state: ApiState, target: InboundTarget, event: InboundEvent) {
+    if !creator_has_inbound_authority(&state.pool, &target).await {
+        return;
+    }
     let user = AuthUser {
         user_id: target.creator_user_id.clone(),
         org_id: Some(target.organization_id.clone()),
@@ -546,6 +604,9 @@ async fn dispatch_inbound_event(state: ApiState, target: InboundTarget, event: I
             channel = event.channel,
             "skipping inbound event: Sandbox not running and wake failed or disabled"
         );
+        return;
+    }
+    if !creator_has_inbound_authority(&state.pool, &target).await {
         return;
     }
 
@@ -683,21 +744,52 @@ async fn dispatch_inbound_event(state: ApiState, target: InboundTarget, event: I
     }
 }
 
-async fn ensure_sandbox_running(state: &ApiState, user: &AuthUser, target: &InboundTarget) -> bool {
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT state, pod_ip FROM environments WHERE id = $1 AND organization_id = $2",
+async fn load_sandbox_runtime_readiness(
+    pool: &sqlx::PgPool,
+    environment_id: &str,
+    organization_id: &str,
+) -> Option<(String, bool)> {
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT e.state, \
+                CASE \
+                  WHEN e.runtime_backend = 'host' THEN EXISTS ( \
+                    SELECT 1 FROM host_environments he \
+                    WHERE he.host_id = e.host_id \
+                      AND he.environment_id = e.id \
+                      AND he.state = 'running' \
+                  ) \
+                  ELSE COALESCE(seb.pod_ip, '') <> '' \
+                END \
+         FROM environments e \
+         LEFT JOIN sandbox_environment_backend seb ON seb.environment_id = e.id \
+         WHERE e.id = $1 \
+           AND e.org_id = $2 \
+           AND e.destroyed_at IS NULL \
+           AND e.deletion_requested_at IS NULL",
     )
-    .bind(&target.environment_id)
-    .bind(&target.organization_id)
-    .fetch_optional(&state.pool)
+    .bind(environment_id)
+    .bind(organization_id)
+    .fetch_optional(pool)
     .await
     .ok()
     .flatten();
+    row
+}
 
-    let Some((env_state, pod_ip)) = row else {
+async fn ensure_sandbox_running(state: &ApiState, user: &AuthUser, target: &InboundTarget) -> bool {
+    if !creator_has_inbound_authority(&state.pool, target).await {
+        return false;
+    }
+    let Some((env_state, endpoint_ready)) = load_sandbox_runtime_readiness(
+        &state.pool,
+        &target.environment_id,
+        &target.organization_id,
+    )
+    .await
+    else {
         return false;
     };
-    if env_state == "running" && pod_ip.as_deref().is_some_and(|ip| !ip.is_empty()) {
+    if env_state == "running" && endpoint_ready {
         return true;
     }
     if !target.wake_on_event {
@@ -715,18 +807,17 @@ async fn ensure_sandbox_running(state: &ApiState, user: &AuthUser, target: &Inbo
     let deadline = tokio::time::Instant::now() + WAKE_POLL_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(WAKE_POLL_INTERVAL).await;
-        let current: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT state, pod_ip FROM environments WHERE id = $1 AND organization_id = $2",
+        if !creator_has_inbound_authority(&state.pool, target).await {
+            return false;
+        }
+        if let Some((s, ready)) = load_sandbox_runtime_readiness(
+            &state.pool,
+            &target.environment_id,
+            &target.organization_id,
         )
-        .bind(&target.environment_id)
-        .bind(&target.organization_id)
-        .fetch_optional(&state.pool)
         .await
-        .ok()
-        .flatten();
-        if let Some((s, ip)) = current
             && s == "running"
-            && ip.as_deref().is_some_and(|ip| !ip.is_empty())
+            && ready
         {
             return true;
         }
@@ -822,5 +913,258 @@ mod tests {
         let (chosen, body) = select_sendblue_target(targets, "@everyone status update").unwrap();
         assert_eq!(chosen.environment_id, "env-default");
         assert_eq!(body, "@everyone status update");
+    }
+}
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn db_inbound_webhooks_refuse_departed_or_disabled_creators_and_suspended_orgs()
+    -> anyhow::Result<()> {
+        use anyhow::ensure;
+
+        let db = crate::test_database_support::TestDatabase::create().await?;
+        let result = async {
+            let state = crate::api::test_state::offline(db.pool.clone()).await;
+            sqlx::query("INSERT INTO users (id, email) VALUES ('u-wh-1', 'uwh1@example.test')")
+                .execute(&db.pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by, assistant_channels_enabled) \
+                 VALUES ('org-wh-1', 'WH Org', 'wh-org', 'u-wh-1', TRUE)",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO org_members (id, org_id, user_id, role) \
+                 VALUES ('om-wh-1', 'org-wh-1', 'u-wh-1', 'owner')",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO environments (id, org_id, created_by, type, name, state, project_spec) \
+                 VALUES ('env-wh-1', 'org-wh-1', 'u-wh-1', 'sandbox', 'wh-box', 'running', '{}'::jsonb)",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO sandbox_environment_backend (environment_id, namespace, pod_ip) \
+                 VALUES ('env-wh-1', 'dev-sandboxes', '10.42.0.5')",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO platform_credentials \
+                    (id, user_id, organization_id, provider, authentication_kind, display_name, account_hint, status, revocation_generation, material_generation) \
+                 VALUES ('cred-wh-1', 'u-wh-1', NULL, 'sendblue', 'api_key', 'iMessage', '+15557654321', 'active', 1, 1)",
+            )
+            .execute(&db.pool)
+            .await?;
+            let mut profile_tx = db.pool.begin().await?;
+            sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+                .execute(&mut *profile_tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO platform_access_profiles (id, user_id, organization_id, name, current_revision) \
+                 VALUES ('prof-wh-1', 'u-wh-1', NULL, 'default', 1)",
+            )
+            .execute(&mut *profile_tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO platform_access_profile_revisions (profile_id, revision) \
+                 VALUES ('prof-wh-1', 1)",
+            )
+            .execute(&mut *profile_tx)
+            .await?;
+            profile_tx.commit().await?;
+            sqlx::query(
+                "INSERT INTO platform_access_profile_entries (profile_id, revision, capability_slot, credential_id) \
+                 VALUES ('prof-wh-1', 1, 'messaging', 'cred-wh-1')",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO platform_environment_access_bindings (environment_id, profile_id, profile_revision) \
+                 VALUES ('env-wh-1', 'prof-wh-1', 1)",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO verified_messaging_phones (organization_id, user_id, phone_number) \
+                 VALUES ('org-wh-1', 'u-wh-1', '+15557654321')",
+            )
+            .execute(&db.pool)
+            .await?;
+
+            let webhook_id = "wh-6406-test";
+            let webhook_secret = "synthetic-webhook-signing-secret";
+            let sealed = super::super::seal_messaging_webhook_secret(
+                &state.session_secret,
+                "org-wh-1",
+                "env-wh-1",
+                webhook_id,
+                webhook_secret,
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            sqlx::query(
+                "INSERT INTO environment_inbound_channels \
+                    (environment_id, organization_id, enabled, agent, wake_on_event, messaging_enabled, messaging_default, \
+                     messaging_allowed_senders, messaging_webhook_id, messaging_webhook_secret_ciphertext) \
+                 VALUES ('env-wh-1', 'org-wh-1', TRUE, 'claude', TRUE, TRUE, TRUE, ARRAY['+15557654321'], $1, $2)",
+            )
+            .bind(webhook_id)
+            .bind(&sealed)
+            .execute(&db.pool)
+            .await?;
+
+            let sign_post = |event_id: &str| {
+                let payload = serde_json::json!({
+                    "event_id": event_id,
+                    "from": "+15557654321",
+                    "text": "hello sandbox"
+                })
+                .to_string();
+                let mut mac = HmacSha256::new_from_slice(webhook_secret.as_bytes()).unwrap();
+                mac.update(payload.as_bytes());
+                let sig = format!("sha256={}", hex_lower(&mac.finalize().into_bytes()));
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "x-codewire-messaging-signature",
+                    HeaderValue::from_str(&sig).unwrap(),
+                );
+                (headers, Bytes::from(payload))
+            };
+
+            let target = InboundTarget {
+                environment_id: "env-wh-1".into(),
+                environment_name: "wh-box".into(),
+                organization_id: "org-wh-1".into(),
+                creator_user_id: "u-wh-1".into(),
+                agent: "claude".into(),
+                wake_on_event: true,
+                messaging_default: true,
+            };
+            let auth_user = AuthUser {
+                user_id: "u-wh-1".into(),
+                org_id: Some("org-wh-1".into()),
+                is_admin: false,
+                via_api_key: false,
+            };
+
+            // Active, enabled member passes target resolution, running check, and webhook ingress.
+            ensure!(
+                resolve_verified_sendblue_inbound_targets(&db.pool, "+15557654321")
+                    .await?
+                    .len()
+                    == 1
+            );
+            ensure!(ensure_sandbox_running(&state, &auth_user, &target).await);
+            let (headers, body) = sign_post("ev-live");
+            let resp = messaging_webhook(
+                State(state.clone()),
+                Path(webhook_id.to_owned()),
+                headers,
+                body,
+            )
+            .await;
+            ensure!(resp.status() == StatusCode::OK);
+
+            // Each loss of standing must fail closed on both webhook ingress and Sendblue resolution.
+            for (label, apply_sql, restore_sql) in [
+                (
+                    "disabled creator",
+                    "UPDATE users SET enabled = FALSE WHERE id = 'u-wh-1'",
+                    "UPDATE users SET enabled = TRUE WHERE id = 'u-wh-1'",
+                ),
+                (
+                    "suspended creator",
+                    "UPDATE users SET enabled = FALSE, suspended_at = NOW() WHERE id = 'u-wh-1'",
+                    "UPDATE users SET enabled = TRUE, suspended_at = NULL WHERE id = 'u-wh-1'",
+                ),
+                (
+                    "departed creator",
+                    "DELETE FROM org_members WHERE org_id = 'org-wh-1' AND user_id = 'u-wh-1'",
+                    "INSERT INTO org_members (id, org_id, user_id, role) VALUES ('om-wh-1', 'org-wh-1', 'u-wh-1', 'owner')",
+                ),
+                (
+                    "suspended organization",
+                    "UPDATE organizations SET suspended_at = NOW(), suspended_for = 'u-wh-1' WHERE id = 'org-wh-1'",
+                    "UPDATE organizations SET suspended_at = NULL, suspended_for = NULL WHERE id = 'org-wh-1'",
+                ),
+                (
+                    "deleting organization",
+                    "UPDATE organizations SET deletion_state = 'deleting', deletion_generation = 1, \
+                     deletion_operation_id = 'op-1', deletion_workflow_id = 'wf-1', \
+                     deletion_requested_at = NOW(), deletion_phase = 'stopping' WHERE id = 'org-wh-1'",
+                    "UPDATE organizations SET deletion_state = 'active', deletion_generation = 0, \
+                     deletion_operation_id = NULL, deletion_workflow_id = NULL, \
+                     deletion_requested_at = NULL, deletion_phase = NULL WHERE id = 'org-wh-1'",
+                ),
+            ] {
+                sqlx::query(apply_sql).execute(&db.pool).await?;
+                let resolved =
+                    resolve_verified_sendblue_inbound_targets(&db.pool, "+15557654321").await?;
+                ensure!(
+                    resolved.is_empty(),
+                    "{label}: Sendblue target resolution did not fail closed"
+                );
+                let ev_id = format!("ev-denied-{}", label.replace(' ', "-"));
+                let (headers, body) = sign_post(&ev_id);
+                let resp = messaging_webhook(
+                    State(state.clone()),
+                    Path(webhook_id.to_owned()),
+                    headers,
+                    body,
+                )
+                .await;
+                ensure!(
+                    resp.status() == StatusCode::NOT_FOUND,
+                    "{label}: expected 404 NOT_FOUND from messaging_webhook, got {}",
+                    resp.status()
+                );
+                let recorded: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM environment_channel_events WHERE event_id = $1)",
+                )
+                .bind(format!("{webhook_id}:{ev_id}"))
+                .fetch_one(&db.pool)
+                .await?;
+                ensure!(!recorded, "{label}: denied webhook recorded an event");
+                ensure!(
+                    !ensure_sandbox_running(&state, &auth_user, &target).await,
+                    "{label}: ensure_sandbox_running did not fail closed"
+                );
+
+                // A pending Sendblue phone pairing must also refuse verification while standing is lost.
+                let pairing_id = format!("pair-{}", label.replace(' ', "-"));
+                let pairing_hash = format!("hash-{}", label.replace(' ', "-"));
+                sqlx::query(
+                    "INSERT INTO sendblue_phone_pairings \
+                        (id, user_id, organization_id, phone_number, code_hash, status, expires_at) \
+                     VALUES ($1, 'u-wh-1', 'org-wh-1', '+15550001111', $2, 'pending', NOW() + INTERVAL '10 minutes')",
+                )
+                .bind(&pairing_id)
+                .bind(&pairing_hash)
+                .execute(&db.pool)
+                .await?;
+                ensure!(
+                    !try_consume_sendblue_pairing(&db.pool, "+15550001111", &pairing_hash).await?,
+                    "{label}: Sendblue phone pairing should not verify while standing is lost"
+                );
+
+                sqlx::query(restore_sql).execute(&db.pool).await?;
+                ensure!(
+                    try_consume_sendblue_pairing(&db.pool, "+15550001111", &pairing_hash).await?,
+                    "{label}: Sendblue phone pairing should verify once standing is restored"
+                );
+            }
+
+            Ok(())
+        }
+        .await;
+        db.finish(result).await
     }
 }
