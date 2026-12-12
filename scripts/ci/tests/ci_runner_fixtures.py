@@ -56,5 +56,5 @@ MEDIUM_TOOLING = by_trust_or_docker(
 KIND = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_KIND", "CODEWIRE_CI_RUNNER_UNTRUSTED_KIND")
 # Compile once (infra#1632): main on trusted Heavy, every other run on the build runner.
 BUILD = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_BUILD", "CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD")
-# Parallel Rust checks on PR and merge-queue runs (infra#1534).
-CHECKS = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_BUILD", "CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS")
+# Parallel Rust checks on main, PR, and merge-queue runs (infra#1534, #7423).
+CHECKS = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_CHECKS", "CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS")
