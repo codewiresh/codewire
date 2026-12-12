@@ -1379,10 +1379,10 @@ class ScratchDiskBoundTest(unittest.TestCase):
             self.assertNotEqual(r["overlap_with"], "cw:x86_64-unknown-linux-musl")
         guests = {r["target"]: r for r in builds if r["kind"] == "guest-root"}
         for r in guests.values():
-            self.assertEqual(r["cargo_build_jobs"], "6")
+            self.assertEqual(r["cargo_build_jobs"], "8")
         cws = [r for r in builds if r["kind"] == "cw"]
         for r in cws:
-            self.assertEqual(r["jobs"], "6")
+            self.assertEqual(r["jobs"], "8")
 
         # Single-target mode keeps the default 4-job budget and excludes aarch64.
         events_path.unlink()

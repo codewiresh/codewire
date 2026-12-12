@@ -421,12 +421,12 @@ rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
 }
 
 # Parallelism for Cargo builds: when aarch64-parts and x86_64-parts run side
-# by side on the 20 GiB trusted VM (59 vCPU burst), cap each target at 6 jobs
-# (12 concurrent jobs total) to stay safely inside RAM while halving wall time
-# (codewire#7426); keep single-target local runs at 4 jobs.
+# by side on the trusted-medium VM (19.5 vCPU, 95 GiB RAM), give each target
+# 8 jobs (16 concurrent jobs total) to halve wall time (codewire#7426); keep
+# single-target local runs at 4 jobs.
 cargo_build_jobs() {
   if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ] && [ "$linux_target" = true ]; then
-    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-6}"
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-8}"
   else
     printf '%s\n' "${LOCAL_RUNTIME_JOBS:-4}"
   fi
