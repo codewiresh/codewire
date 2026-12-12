@@ -234,6 +234,7 @@ fn liveness_row(generation: i64, running_for: chrono::Duration) -> LivenessRow {
         claim_name: String::new(),
         pod_name: "sandbox-stopped".into(),
         pod_ip: "10.0.0.1".into(),
+        workspace_pvc_name: String::new(),
         bound_pod_uid: Some("pod-uid".into()),
         setup_owner_generation: None,
         setup_owner_status: String::new(),

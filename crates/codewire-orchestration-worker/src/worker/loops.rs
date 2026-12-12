@@ -37,6 +37,14 @@ const SANDBOX_LIVENESS_INTERVAL: Duration = Duration::from_secs(5);
 /// inside the 300 s termination grace.
 const PASS_DRAIN_BOUND: Duration = Duration::from_secs(60);
 const SANDBOX_TRANSITIONAL_LIVENESS_GRACE: Duration = Duration::from_secs(60);
+/// Extended transitional grace when a direct cold create has persisted its
+/// pre-binding `workspace_pvc_name` before Pod creation (#7674) while waiting
+/// up to `SNAPSHOT_PREBIND_MAX_WAIT` (60s) for CSI volume binding. Prevents
+/// `sandbox_liveness_loop` from racing `wait_for_snapshot_pvc_bound` at 60s
+/// and marking the sandbox `error: sandbox claim missing during creating`,
+/// while still failing closed if the create workflow dies before creating the
+/// Pod.
+const SANDBOX_PVC_PREBIND_LIVENESS_GRACE: Duration = Duration::from_secs(180);
 /// A sandbox that stops this soon after reaching `running` waits for the
 /// stuck-state sweep instead of restarting at once, so one that can't stay up
 /// doesn't restart in a tight loop (#3851).
@@ -1026,6 +1034,7 @@ pub(super) struct LivenessRow {
     pub(super) claim_name: String,
     pub(super) pod_name: String,
     pub(super) pod_ip: String,
+    pub(super) workspace_pvc_name: String,
     /// The bound workspace Pod UID (Program #2238 design §10).
     pub(super) bound_pod_uid: Option<String>,
     pub(super) setup_owner_generation: Option<i64>,
@@ -1038,6 +1047,16 @@ pub(super) struct LivenessRow {
 impl LivenessRow {
     fn is_direct_warm(&self) -> bool {
         crate::sandbox::direct_pool::is_direct_claim_name(&self.claim_name)
+    }
+
+    /// True while a direct cold create has persisted its pre-binding snapshot /
+    /// OCI-cache `workspace_pvc_name` on `sandbox_environment_backend` and has
+    /// not yet created its Pod (`claim_name` and `pod_name` still unset).
+    fn is_prebinding_workspace_pvc(&self) -> bool {
+        self.state == "creating"
+            && !self.workspace_pvc_name.is_empty()
+            && self.claim_name.is_empty()
+            && self.pod_name.is_empty()
     }
 }
 
@@ -1081,6 +1100,7 @@ pub(super) async fn sandbox_liveness_rows(pool: &PgPool) -> sqlx::Result<Vec<Liv
                   COALESCE(b.sandbox_claim_name, '') AS claim_name,
                   COALESCE(b.pod_name, '') AS pod_name,
                   COALESCE(b.pod_ip, '') AS pod_ip,
+                  COALESCE(b.workspace_pvc_name, '') AS workspace_pvc_name,
                   b.pod_uid AS bound_pod_uid,
                   b.setup_owner_generation,
                   COALESCE(b.setup_owner_status, '') AS setup_owner_status,
@@ -1120,6 +1140,7 @@ pub(super) async fn sandbox_liveness_rows(pool: &PgPool) -> sqlx::Result<Vec<Liv
             claim_name: row.try_get("claim_name").unwrap_or_default(),
             pod_name: row.try_get("pod_name").unwrap_or_default(),
             pod_ip: row.try_get("pod_ip").unwrap_or_default(),
+            workspace_pvc_name: row.try_get("workspace_pvc_name").unwrap_or_default(),
             bound_pod_uid: row.try_get("bound_pod_uid").unwrap_or(None),
             setup_owner_generation: row.try_get("setup_owner_generation").unwrap_or(None),
             setup_owner_status: row.try_get("setup_owner_status").unwrap_or_default(),
@@ -1397,6 +1418,11 @@ fn sandbox_liveness_reason(
             }
         }
         state @ ("creating" | "starting") => {
+            let grace = if row.is_prebinding_workspace_pvc() {
+                chrono::Duration::from_std(SANDBOX_PVC_PREBIND_LIVENESS_GRACE).unwrap()
+            } else {
+                grace
+            };
             if now - row.state_changed_at < grace {
                 return None;
             }
@@ -1623,6 +1649,7 @@ mod tests {
             claim_name: String::new(),
             pod_name: "p".into(),
             pod_ip: "10.0.0.1".into(),
+            workspace_pvc_name: String::new(),
             bound_pod_uid: None,
             setup_owner_generation: None,
             setup_owner_status: String::new(),
@@ -1912,6 +1939,30 @@ mod tests {
             sandbox_liveness_reason(
                 now,
                 &row("creating", 120),
+                &probe(false, false, "", false, "", "")
+            ),
+            Some("sandbox claim missing during creating".into())
+        );
+        // A direct cold create pre-binding a snapshot/OCI-cache PVC persists
+        // workspace_pvc_name before Pod creation and waits up to 60s for CSI
+        // binding; liveness extends grace to 180s instead of racing at 60s,
+        // while still failing closed if the create workflow dies permanently.
+        let mut prebinding = row("creating", 90);
+        prebinding.pod_name.clear();
+        prebinding.workspace_pvc_name =
+            "cw-dpool-2000m-8192mi-120gi-68d92c42-d00bf08e-workspace".into();
+        assert_eq!(
+            sandbox_liveness_reason(now, &prebinding, &probe(false, false, "", false, "", "")),
+            None
+        );
+        let mut prebinding_stuck = row("creating", 185);
+        prebinding_stuck.pod_name.clear();
+        prebinding_stuck.workspace_pvc_name =
+            "cw-dpool-2000m-8192mi-120gi-68d92c42-d00bf08e-workspace".into();
+        assert_eq!(
+            sandbox_liveness_reason(
+                now,
+                &prebinding_stuck,
                 &probe(false, false, "", false, "", "")
             ),
             Some("sandbox claim missing during creating".into())
