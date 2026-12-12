@@ -73,6 +73,24 @@ class Inputs(Base):
         self.assertEqual(wdi.pack_inputs(self.runtime, self.smoke, self.work / "a.tar"),
                          wdi.pack_inputs(self.runtime, self.smoke, self.work / "b.tar"))
 
+    def test_a_sealed_pod_runtime_tree_packs_to_identical_private_modes(self):
+        private_digest = wdi.pack_inputs(self.runtime, self.smoke, self.work / "private.tar")
+        sealed = runtime(self.work / "sealed-runtime")
+        # #7679 seals /opt/codewire/runtime 0555/0444 (plus pre-baked cw-runtime/).
+        cw_cat = sealed / "cw-runtime"
+        cw_cat.mkdir(mode=0o555)
+        for key, (name, _) in FILES.items():
+            (sealed / "artifacts" / name).chmod(0o555 if key in wdi.EXECUTABLES else 0o444)
+        (sealed / "artifacts.lock").chmod(0o444)
+        (sealed / "artifacts").chmod(0o555)
+        sealed.chmod(0o555)
+        sealed_digest = wdi.pack_inputs(sealed, self.smoke, self.work / "sealed.tar")
+        self.assertEqual(sealed_digest, private_digest)
+        wdi.unpack_inputs(self.work / "sealed.tar", sealed_digest, self.work / "sealed-out")
+        self.assertEqual(wdi.mode(self.work / "sealed-out" / "runtime"), 0o700)
+        self.assertEqual(wdi.mode(self.work / "sealed-out" / "runtime" / "artifacts" / "cloud-hypervisor"), 0o500)
+        self.assertEqual(wdi.mode(self.work / "sealed-out" / "runtime" / "artifacts" / "vmlinux"), 0o400)
+
     def test_another_tar_is_refused(self):
         digest = wdi.pack_inputs(self.runtime, self.smoke, self.work / "in.tar")
         with self.assertRaisesRegex(wdi.Refused, "not the one the job output names"):

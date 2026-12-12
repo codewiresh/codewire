@@ -81,20 +81,30 @@ def mode(path):
     return path.lstat().st_mode & 0o7777
 
 
-def check_runtime(runtime):
-    """RUNTIME holds exactly the lock's artifacts, with their bytes and modes."""
+def check_runtime(runtime, *, allow_sealed=False):
+    """RUNTIME holds exactly the lock's artifacts, with their bytes and modes.
+
+    `pack_inputs` reads `/opt/codewire/runtime` copied out of the signed
+    `pod-runtime` image (`allow_sealed=True`), where #7679 seals directories and
+    executables `0555` and data `0444` (`0:0`), or a private `0700`/`0500`/`0400`
+    tree. `unpack_inputs` on the KVM runner always requires private `0700`/`0500`/`0400`.
+    """
     artifacts = runtime / "artifacts"
+    allowed_dir_modes = (0o700, 0o555) if allow_sealed else (0o700,)
+    allowed_lock_modes = (0o400, 0o444) if allow_sealed else (0o400,)
     for directory in (runtime, artifacts):
         require(directory.is_dir() and not directory.is_symlink(), f"{directory.name} is not a directory")
-        require(mode(directory) == 0o700, f"{directory.name}/ is not mode 0700")
-    require(mode(runtime / "artifacts.lock") == 0o400, "artifacts.lock is not mode 0400")
+        require(mode(directory) in allowed_dir_modes, f"{directory.name}/ is not mode 0700")
+    require(mode(runtime / "artifacts.lock") in allowed_lock_modes, "artifacts.lock is not mode 0400")
     entries = lock_entries(runtime)
     require(sorted(os.listdir(artifacts)) == sorted(name for _, name, *_ in entries),
             "artifacts/ holds files the lock does not name, or misses one")
     for key, name, digest, size, wanted in entries:
         path = artifacts / name
+        sealed_wanted = 0o555 if key in EXECUTABLES else 0o444
+        allowed_modes = (wanted, sealed_wanted) if allow_sealed else (wanted,)
         require(path.is_file() and not path.is_symlink(), f"the {key} artifact is not a regular file")
-        require(mode(path) == wanted, f"the {key} artifact is not mode {wanted:o}")
+        require(mode(path) in allowed_modes, f"the {key} artifact is not mode {wanted:o}")
         require(path.stat().st_size == size and sha256_file(path) == digest, f"the {key} artifact is not the locked bytes")
     return entries
 
@@ -120,7 +130,7 @@ def write_tar(output, members):
 
 
 def pack_inputs(runtime, smoke, output):
-    entries = check_runtime(runtime)
+    entries = check_runtime(runtime, allow_sealed=True)
     require(smoke.is_file() and not smoke.is_symlink() and os.access(smoke, os.X_OK), "--smoke is not an executable file")
     members = [(smoke, SMOKE, 0o500), (None, "runtime", 0o700), (None, "runtime/artifacts", 0o700)]
     members += [(runtime / "artifacts" / name, f"runtime/artifacts/{name}", wanted) for _, name, _, _, wanted in entries]
