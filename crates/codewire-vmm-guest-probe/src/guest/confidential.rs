@@ -65,6 +65,8 @@ pub(super) const CONFIDENTIAL_CMDLINE_TOKEN: &str = "codewire.confidential=1";
 
 /// Linux `BLKGETSIZE64` ioctl number (`_IOR(0x12, 114, size_t)`).
 const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
+/// Linux `BLKFLSBUF` ioctl number (`_IO(0x12, 97)`).
+const BLKFLSBUF: libc::Ioctl = 0x1261 as libc::Ioctl;
 /// Linux `dm-integrity` on-disk superblock magic (`drivers/md/dm-integrity.c`).
 const DM_INTEGRITY_SB_MAGIC: [u8; 8] = *b"integrt\0";
 /// Byte offset of `le64 provided_data_sectors` inside `struct superblock`.
@@ -752,7 +754,22 @@ fn select_valid_metadata(
     }
 }
 
+fn flush_block_device_buffers(file: &File) -> Result<()> {
+    // SAFETY: `file` is an open Linux block device descriptor and `BLKFLSBUF`
+    // takes no pointer argument.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKFLSBUF) };
+    ensure!(
+        rc == 0,
+        "BLKFLSBUF failed on confidential block device: {}",
+        io::Error::last_os_error()
+    );
+    Ok(())
+}
+
 fn read_dm_integrity_provided_sectors(dev: &mut File) -> Result<u64> {
+    // Flush kernel page cache so readahead from `read_metadata_slots` never
+    // masks the superblock written directly by `dm-integrity` via bio.
+    flush_block_device_buffers(dev)?;
     let mut sb = [0u8; 64];
     dev.seek(SeekFrom::Start(DATA_OFFSET_BYTES))
         .context("seek to dm-integrity superblock")?;
