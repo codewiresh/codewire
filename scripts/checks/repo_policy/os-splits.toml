@@ -32,7 +32,7 @@ reach its credential brokers on an inherited descriptor only on Linux, the one O
 local VMs run the egress front door so far (#3999)."""
 
 [groups.terminal-tests]
-reason = """Protected-input PTY journeys verify terminal restoration on both OSes. \
+reason = """CLI PTY journeys verify terminal restoration on both OSes. \
 Darwin's stock stty raw/-g round-trip changes the transient PENDIN redraw bit, so only \
 macOS masks that bit. ECHO, ICANON and every other terminal attribute remain exact."""
 
@@ -117,6 +117,7 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli-bin/tests/native_supervisor.rs" = { group = "vm-backend", count = 1 }
 "crates/codewire-cli-bin/tests/network_delete.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli-bin/tests/retained_mesh.rs" = { group = "linux-tests", count = 6 }
+"crates/codewire-cli-bin/tests/run_pty_exit.rs" = { group = "terminal-tests", count = 2 }
 "crates/codewire-cli-bin/tests/support/cw_fixture.rs" = { group = "linux-tests", count = 10 }
 "crates/codewire-cli/src/build_record.rs" = { group = "executable", count = 1 }
 "crates/codewire-cli/src/commands/checkpoint.rs" = { group = "filevault", count = 2 }

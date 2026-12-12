@@ -1,7 +1,7 @@
 ---
 title: Access
 description: CLI reference for cw run, exec, ls, attach, logs, send, wait, stop, and restart.
-updated: 2026-12-07
+updated: 2026-12-12
 weight: 3
 aliases: ["/cli/sessions"]
 ---
@@ -33,6 +33,8 @@ Starts a durable session owned by the environment (survives disconnects; reconne
 | `--model M`, `--effort E` | Model and reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
 | `-o, --output json` | Print JSON session metadata without attaching |
 
+A foreground run streams output and returns when the command ends, keeping the session and its saved output. At a terminal, `cw` prints one dim line with the session's `cw logs` and `cw restart` commands and exits with the command's exit status; without a terminal (`--no-tty` or piped), a non-zero command exit fails the run. Detaching with `Ctrl+B d` leaves a running command in the background.
+
 ## cw exec
 
 ```sh
@@ -55,7 +57,7 @@ Without `ENV`, lists all environments ([Environments](@/reference/cli/environmen
 cw attach [ENV] [--session SESSION]
 ```
 
-Attaches to a running terminal session (auto-picks if only one exists; opens a picker at a terminal if several). Refused for managed conversations—use `cw msg`, `cw steer`, and `cw logs`.
+Attaches to a running or exited terminal session (auto-picks if only one exists; opens a picker at a terminal if several). Refused for managed conversations—use `cw msg`, `cw steer`, and `cw logs`.
 
 | Keys | Action |
 | --- | --- |
@@ -63,7 +65,7 @@ Attaches to a running terminal session (auto-picks if only one exists; opens a p
 | `Ctrl+B h` / `Ctrl+B l` | Previous / next session in this environment |
 | `Ctrl+B k` / `Ctrl+B j` | Previous / next environment |
 | `Ctrl+B w` | Environment list |
-| `Ctrl+B r` | Restart an exited session |
+| `Ctrl+B r` | Restart an exited session (in `cw attach`) |
 | `Ctrl+B b` | Send a literal `Ctrl+B` |
 
 ## cw logs

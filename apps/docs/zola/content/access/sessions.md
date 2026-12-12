@@ -1,7 +1,7 @@
 ---
 title: Terminal sessions
 description: Run commands that outlive your terminal, attach and detach, stream logs, send input, and wait for exit in scripts.
-updated: 2026-12-05
+updated: 2026-12-12
 weight: 1
 aliases: ["/guides/sessions"]
 ---
@@ -19,9 +19,26 @@ cw restart app --session dev                            # restart with same ID &
 
 Session names are unique per environment. Set a default environment with `cw use app` so subsequent commands can omit `--in app`.
 
+## Foreground runs
+
+At a terminal, a foreground `cw run` streams output and returns when its command ends, with the command's exit status:
+
+```sh
+cw run app -- sh -c 'echo hi; exit 3'
+```
+
+```text
+✓ Started session app/sh · local VM
+  Detach: Ctrl-B, then d · Reconnect: cw --local attach app --session sh
+hi
+Exited with status 3 · Output: cw --local logs app --session sh · Restart: cw --local restart app --session sh
+```
+
+The session stays listed in `cw ls app` with its saved output. Attach to an exited session with `cw attach` to restart it interactively with `Ctrl+B r`.
+
 ## Attach and keyboard shortcuts
 
-Attach to any running session with `cw attach app --session dev`.
+Attach to any running or exited session with `cw attach app --session dev`.
 
 | Keys | Action |
 | --- | --- |
@@ -29,7 +46,7 @@ Attach to any running session with `cw attach app --session dev`.
 | `Ctrl+B h` / `Ctrl+B l` | Previous / next session in this environment |
 | `Ctrl+B k` / `Ctrl+B j` | Previous / next environment |
 | `Ctrl+B w` | Show environment list |
-| `Ctrl+B r` | Restart an exited session |
+| `Ctrl+B r` | Restart an exited session (in `cw attach`) |
 | `Ctrl+B b` | Send a literal `Ctrl+B` |
 
 ## Send input without attaching
@@ -44,7 +61,7 @@ For managed agent conversations (`--agent`), use `cw msg` instead of `cw send`.
 
 ## Wait in scripts
 
-A foreground `cw run --no-tty` streams output and exits non-zero when the command fails. For detached sessions, use `cw wait`:
+Without a terminal (`--no-tty` or piped), a foreground `cw run` streams output and exits non-zero when the command fails. For detached sessions, use `cw wait`:
 
 ```sh
 cw run --in app --name tests --no-tty --detach -- npm test
