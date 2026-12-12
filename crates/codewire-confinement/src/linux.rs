@@ -321,8 +321,16 @@ const POD_RUNTIME_ARCH_DENIED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_uselib,
 ];
 
+/// Linux `aarch64` `__NR_kexec_file_load` (`include/uapi/asm-generic/unistd.h`);
+/// `libc`'s `aarch64-unknown-linux-musl` table omits `SYS_kexec_file_load`.
 #[cfg(target_arch = "aarch64")]
-const POD_RUNTIME_ARCH_DENIED_SYSCALLS: &[libc::c_long] = &[libc::SYS_kexec_file_load];
+const AARCH64_SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
+
+#[cfg(all(target_arch = "aarch64", not(target_env = "musl")))]
+const _: () = assert!(AARCH64_SYS_KEXEC_FILE_LOAD == libc::SYS_kexec_file_load);
+
+#[cfg(target_arch = "aarch64")]
+const POD_RUNTIME_ARCH_DENIED_SYSCALLS: &[libc::c_long] = &[AARCH64_SYS_KEXEC_FILE_LOAD];
 
 /// Lock `umask(0o077)` and `PR_SET_NO_NEW_PRIVS`, then install the inherited
 /// `cw __pod-runtime` seccomp floor across every thread in the process via
@@ -709,6 +717,7 @@ fn install_inet_socket_syscalls(
 }
 
 fn base_filter() -> Vec<libc::sock_filter> {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut filter = vec![
         bpf_statement(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET),
         bpf_equal(AUDIT_ARCH_NATIVE, 1, 0),
