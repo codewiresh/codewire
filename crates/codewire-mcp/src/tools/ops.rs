@@ -1,10 +1,11 @@
 //! Snapshots, preview ports, and bounded Sandbox log tools.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use codewire::{
-    CodewireClient, CreatePortRequest, CreateSnapshotRequest, EnumValue, ListPortsRequest,
-    ListSnapshotsRequest, PortAccess, Snapshot, SnapshotState, StreamLogsRequest,
+    CodewireClient, CreatePortRequest, CreateSnapshotRequest, EnumValue, GetSnapshotRequest,
+    ListPortsRequest, ListSnapshotsRequest, PortAccess, Snapshot, SnapshotState, StreamLogsRequest,
 };
 use codewire_proto::codewire::v1::stream_logs_response;
 use schemars::JsonSchema;
@@ -16,6 +17,8 @@ use crate::tools::{ToolExecError, resolve_org_id};
 
 const DEFAULT_LOG_LINES: usize = 100;
 const MAX_LOG_LINES: usize = 500;
+const DEFAULT_SNAPSHOT_WAIT_SECS: u64 = 90;
+const MAX_SNAPSHOT_WAIT_SECS: u64 = 120;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateSnapshotArgs {
@@ -25,6 +28,15 @@ pub struct CreateSnapshotArgs {
     pub sandbox_id: String,
     /// Optional human-readable snapshot name.
     pub name: Option<String>,
+    /// Wait until snapshot capture reaches `ready` (default: true).
+    #[serde(default = "default_true")]
+    pub wait_ready: bool,
+    /// Maximum seconds to wait when wait_ready is true (default: 90, max: 120).
+    pub wait_timeout_seconds: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -74,16 +86,48 @@ pub async fn create_snapshot(
     let org_id = resolve_org_id(client, args.organization_id.as_deref()).await?;
     let resp = client
         .create_snapshot(CreateSnapshotRequest {
-            org_id,
+            org_id: org_id.clone(),
             environment_id: args.sandbox_id.clone(),
             name: args.name.unwrap_or_default(),
             ..Default::default()
         })
         .await?;
-    let snap = resp
+    let mut snap = resp
         .snapshot
         .into_option()
         .ok_or_else(|| ToolExecError::UserFacing("server returned no snapshot".into()))?;
+
+    if args.wait_ready
+        && matches!(
+            snap.state.as_known(),
+            Some(SnapshotState::SNAPSHOT_STATE_CAPTURING)
+        )
+    {
+        let timeout_secs = args
+            .wait_timeout_seconds
+            .unwrap_or(DEFAULT_SNAPSHOT_WAIT_SECS)
+            .min(MAX_SNAPSHOT_WAIT_SECS);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        while Instant::now() < deadline
+            && matches!(
+                snap.state.as_known(),
+                Some(SnapshotState::SNAPSHOT_STATE_CAPTURING)
+            )
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let fetched = client
+                .get_snapshot(GetSnapshotRequest {
+                    org_id: org_id.clone(),
+                    snapshot_id: snap.id.clone(),
+                    ..Default::default()
+                })
+                .await?;
+            if let Some(updated) = fetched.snapshot.into_option() {
+                snap = updated;
+            }
+        }
+    }
+
     Ok(ToolCallResult::ok(
         format!(
             "Snapshot {} ({}) state: {}.",

@@ -6,7 +6,7 @@ in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-08. Written first; every step is not yet observed.
+Updated 2026-12-12. Written first; every step is not yet observed.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Updated 2026-12-08. Written first; every step is not yet observed.
 - Remove every Sandbox, snapshot, and registered OAuth client created during
   the walk by exact ID afterwards.
 
-## `mcp-discovery-and-auth`: metadata, bearer enforcement, and cookie rejection
+## `mcp-discovery-and-auth`: metadata, bearer enforcement, protocol negotiation, and resources
 
 - **Entry points:** `GET /.well-known/oauth-protected-resource/mcp`,
   `GET /.well-known/oauth-authorization-server`, `POST /mcp`.
@@ -36,8 +36,11 @@ Updated 2026-12-08. Written first; every step is not yet observed.
   2. `POST /mcp` with `initialize` and no `Authorization` header.
   3. `POST /mcp` with a valid browser `Cookie: codewire.session_token=...` and
      no `Authorization` header.
-  4. `POST /mcp` with `Authorization: Bearer <cw_api_key>` for `initialize` and
-     `tools/list`.
+  4. `POST /mcp` with `Authorization: Bearer <cw_api_key>` for `initialize`,
+     `notifications/initialized`, `tools/list`, `resources/list`,
+     `resources/templates/list`, `resources/read` (`codewire://organizations`
+     and `codewire://sandboxes`), a JSON-RPC batch array, and a negative call
+     sending an unsupported `MCP-Protocol-Version` header.
 - **What must be seen:**
   - Protected Resource Metadata returns JSON naming `resource` (`<origin>/mcp`),
     `authorization_servers` (`[<origin>]`), `scopes_supported` (`["codewire.api"]`),
@@ -48,23 +51,40 @@ Updated 2026-12-08. Written first; every step is not yet observed.
     `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`
     and `Cache-Control: no-store, private`.
   - Step 4 returns HTTP `200`, `Cache-Control: no-store, private`, server
-    capabilities, and all 19 sandbox tools with valid JSON schemas.
+    capabilities, and all 19 sandbox tools with self-contained object JSON
+    schemas (no `$schema`, no `$ref` / `$defs`, no nullable type arrays, and
+    root `type: "object"` with `properties`); notifications return `202 Accepted`;
+    batch requests return a matching JSON array; resources list and read
+    cleanly; and an unsupported `MCP-Protocol-Version` header returns `400`.
 
-## `mcp-oauth-cimd-and-dcr`: OAuth 2.1 onboarding for interactive MCP clients
+## `mcp-oauth-cimd-and-dcr`: OAuth 2.1 onboarding and interactive consent for MCP clients
 
 - **Entry points:** `POST /api/oauth/register`, `GET /api/oauth/authorize`,
-  `POST /api/oauth/token`.
+  `GET /api/oidc/callback`, `POST /api/oidc/callback`, `POST /api/oauth/token`.
 - **Driving it:**
   1. Register a public PKCE client via `POST /api/oauth/register` with a
-     loopback `redirect_uri` and complete an authorization-code + PKCE (`S256`)
-     flow with `resource=<origin>/mcp` and `scope=openid codewire.api`.
-  2. Start an authorization-code + PKCE flow using an HTTPS CIMD `client_id`
+     loopback `redirect_uri` and start an authorization-code + PKCE (`S256`)
+     flow with an active browser session cookie (both with
+     `resource=<origin>/mcp` + `scope=openid codewire.api` and with
+     `scope=codewire.api` alone).
+  2. Verify `GET /api/oauth/authorize` does not silently redirect to
+     `redirect_uri` with a `code`, instead redirecting to
+     `/api/oidc/callback?id=...` which renders the consent confirmation (`200`),
+     refuses cross-site or missing-CSRF `POST /api/oidc/callback` (`403`),
+     redirects `error=access_denied` on denial, and issues the PKCE code on
+     authenticated approval.
+  3. Start an authorization-code + PKCE flow using an HTTPS CIMD `client_id`
      URL whose document lists a matching `redirect_uri`, plus a negative test
      pointing at a private/loopback IP URL.
-  3. Call `POST /mcp` (`list_organizations`) with the issued OAuth access token.
+  4. Call `POST /mcp` (`list_organizations`) with the issued OAuth access token.
 - **What must be seen:**
   - DCR creates a public PKCE-only client (`token_endpoint_auth_method: "none"`)
     and refuses non-PKCE or invalid redirect URIs.
+  - DCR and CIMD clients never silently mint authorization codes on `GET`
+    requests; the consent page carries `X-Frame-Options: DENY`,
+    `frame-ancestors 'none'`, and a `form-action` CSP scoped to `'self'` and the
+    validated `redirect_uri` origin, and requires a valid session-bound CSRF
+    token on `POST /api/oidc/callback`.
   - CIMD fetches and validates HTTPS metadata documents, rejects private/SSRF
     URLs, and completes the PKCE code exchange.
   - An unknown or mismatched `resource` parameter is refused with

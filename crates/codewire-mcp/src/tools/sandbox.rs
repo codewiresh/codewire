@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use codewire::{
     CodewireClient, CreateEnvironmentRequest, DeleteEnvironmentRequest, EnumValue, Environment,
-    EnvironmentState, GetEnvironmentDaemonStatusRequest, GetEnvironmentRequest,
-    HibernateEnvironmentRequest, ListEnvironmentsRequest, ListOrganizationsRequest,
-    ResumeEnvironmentRequest, StartEnvironmentRequest, StopEnvironmentRequest,
-    SuspendEnvironmentRequest,
+    EnvironmentDaemonState, EnvironmentState, GetEnvironmentDaemonStatusRequest,
+    GetEnvironmentRequest, HibernateEnvironmentRequest, ListEnvironmentsRequest,
+    ListOrganizationsRequest, ResumeEnvironmentRequest, StartEnvironmentRequest,
+    StopEnvironmentRequest, SuspendEnvironmentRequest,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -83,6 +83,44 @@ pub enum SandboxControlAction {
     Hibernate,
 }
 
+impl SandboxControlAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Suspend => "suspend",
+            Self::Resume => "resume",
+            Self::Hibernate => "hibernate",
+        }
+    }
+
+    fn reached_steady_state(self, state: EnumValue<EnvironmentState>) -> bool {
+        matches!(
+            (self, state.as_known()),
+            (
+                Self::Start | Self::Resume,
+                Some(EnvironmentState::ENVIRONMENT_STATE_RUNNING)
+            ) | (
+                Self::Stop,
+                Some(EnvironmentState::ENVIRONMENT_STATE_STOPPED)
+            ) | (
+                Self::Suspend | Self::Hibernate,
+                Some(
+                    EnvironmentState::ENVIRONMENT_STATE_ARCHIVED
+                        | EnvironmentState::ENVIRONMENT_STATE_STOPPED
+                )
+            ) | (
+                _,
+                Some(
+                    EnvironmentState::ENVIRONMENT_STATE_ERROR
+                        | EnvironmentState::ENVIRONMENT_STATE_BUILD_FAILED
+                        | EnvironmentState::ENVIRONMENT_STATE_DESTROYED
+                )
+            )
+        )
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ControlSandboxArgs {
     /// Organization ID. Optional for cw_ API keys or single-org accounts.
@@ -91,6 +129,11 @@ pub struct ControlSandboxArgs {
     pub sandbox_id: String,
     /// Lifecycle action: start, stop, suspend, resume, or hibernate.
     pub action: SandboxControlAction,
+    /// Wait until the Sandbox reaches the target steady state (default: false).
+    #[serde(default)]
+    pub wait_ready: bool,
+    /// Maximum seconds to wait when wait_ready is true (default: 90, max: 120).
+    pub wait_timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -224,7 +267,7 @@ pub async fn get_sandbox(
         .and_then(|r| r.status.into_option())
         .map(|s| {
             json!({
-                "state": format!("{:?}", s.state),
+                "state": daemon_state_label(s.state),
                 "daemon_version": s.daemon_version,
             })
         });
@@ -298,16 +341,46 @@ pub async fn control_sandbox(
         }
     };
 
+    let mut observed_state: Option<&'static str> = None;
+    if args.wait_ready {
+        let timeout_secs = args
+            .wait_timeout_seconds
+            .unwrap_or(DEFAULT_WAIT_READY_SECS)
+            .min(MAX_WAIT_READY_SECS);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let fetched = client
+                .get_environment(GetEnvironmentRequest {
+                    org_id: org_id.clone(),
+                    environment_id: args.sandbox_id.clone(),
+                    ..Default::default()
+                })
+                .await?;
+            if let Some(env) = fetched.environment.into_option() {
+                observed_state = Some(state_label(env.state));
+                if args.action.reached_steady_state(env.state) {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    let action_str = args.action.as_str();
     Ok(ToolCallResult::ok(
         format!(
-            "Sandbox {} action {:?} accepted (status: {status}).",
-            args.sandbox_id, args.action
+            "Sandbox {} action {action_str} accepted (status: {status}).",
+            args.sandbox_id
         ),
         json!({
             "organization_id": org_id,
             "sandbox_id": args.sandbox_id,
-            "action": format!("{:?}", args.action),
+            "action": action_str,
             "status": status,
+            "state": observed_state,
         }),
     ))
 }
@@ -344,6 +417,19 @@ fn is_terminal_or_running(state: EnumValue<EnvironmentState>) -> bool {
                 | EnvironmentState::ENVIRONMENT_STATE_DESTROYED
         )
     )
+}
+
+fn daemon_state_label(state: EnumValue<EnvironmentDaemonState>) -> &'static str {
+    match state.as_known() {
+        Some(EnvironmentDaemonState::ENVIRONMENT_DAEMON_STATE_UNSUPPORTED) => "unsupported",
+        Some(EnvironmentDaemonState::ENVIRONMENT_DAEMON_STATE_STARTING) => "starting",
+        Some(EnvironmentDaemonState::ENVIRONMENT_DAEMON_STATE_READY) => "ready",
+        Some(EnvironmentDaemonState::ENVIRONMENT_DAEMON_STATE_UNHEALTHY) => "unhealthy",
+        Some(EnvironmentDaemonState::ENVIRONMENT_DAEMON_STATE_UPGRADE_REQUIRED) => {
+            "upgrade_required"
+        }
+        _ => "unknown",
+    }
 }
 
 fn state_label(state: EnumValue<EnvironmentState>) -> &'static str {

@@ -23,6 +23,7 @@ pub mod auth_requests;
 pub mod auth_session;
 pub mod client_address;
 pub mod clients;
+pub mod consent;
 pub mod customizer;
 pub mod device_authorizations;
 pub mod device_verification;

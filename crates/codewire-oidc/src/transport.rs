@@ -82,6 +82,7 @@ async fn authorize(
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned),
+        consent_approved: false,
     };
     let params = RawAuthorizeParams {
         client_id: q.get("client_id").cloned(),

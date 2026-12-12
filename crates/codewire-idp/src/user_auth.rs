@@ -39,6 +39,23 @@ impl PgUserAuthenticator {
             urlencode(auth_request_id)
         )
     }
+
+    fn consent_url(&self, auth_request_id: &str) -> String {
+        format!("/api/oidc/callback?id={}", urlencode(auth_request_id))
+    }
+
+    async fn client_skips_consent(&self, client_id: &str) -> StoreResult<bool> {
+        if client_id.starts_with("mcp_dcr_") || client_id.starts_with("https://") {
+            return Ok(false);
+        }
+        let skip: Option<bool> =
+            sqlx::query_scalar("SELECT skip_consent FROM oidc_clients WHERE id = $1")
+                .bind(client_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(StoreError::new)?;
+        Ok(skip.unwrap_or(false))
+    }
 }
 
 #[async_trait]
@@ -94,6 +111,28 @@ impl UserAuthenticator for PgUserAuthenticator {
         let Some((user_id, created_at)) = row else {
             return Ok(AuthOutcome::NeedsLogin(self.login_url(&request.id.0)));
         };
+
+        if !ctx.consent_approved {
+            let req = &request.request;
+            let may_need_consent = req.client_id.starts_with("mcp_dcr_")
+                || req.client_id.starts_with("https://")
+                || req.scopes.contains("codewire.api")
+                || req
+                    .prompt
+                    .as_deref()
+                    .is_some_and(|p| p.split_whitespace().any(|v| v == "consent"));
+            if may_need_consent {
+                let skip_consent = self.client_skips_consent(&req.client_id).await?;
+                if crate::consent::requires_interactive_consent(
+                    &req.client_id,
+                    skip_consent,
+                    &req.scopes,
+                    req.prompt.as_deref(),
+                ) {
+                    return Ok(AuthOutcome::NeedsLogin(self.consent_url(&request.id.0)));
+                }
+            }
+        }
 
         Ok(AuthOutcome::Authenticated {
             subject: Subject(user_id),

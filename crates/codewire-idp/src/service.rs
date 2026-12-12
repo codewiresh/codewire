@@ -5,21 +5,11 @@
 //! The public CLI uses the provider's RFC 8628 device grant. Its authenticated
 //! browser approval route is assembled beside this standards-based router.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use axum::{
-    Router,
-    extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
-};
-use codewire_oidc::{
-    AuthRequestId, AuthorizeOutcome, EndpointPaths, Issuer, KeyStore, Provider, ProviderConfig,
-    RawAuthorizeParams, RequestContext,
-};
+use axum::{Router, routing::get};
+use codewire_oidc::{EndpointPaths, Issuer, KeyStore, Provider, ProviderConfig};
 use sqlx::PgPool;
 
 use crate::{
@@ -209,76 +199,15 @@ pub async fn build_provider(
 }
 
 /// The full OIDC router: the library's endpoints plus the Codewire
-/// resume-after-login callback (`/api/oidc/callback`).
+/// resume-after-login and interactive OAuth consent callback (`/api/oidc/callback`).
 pub fn router(provider: Provider) -> Router {
     let callback = Router::new()
-        .route("/api/oidc/callback", get(callback).post(callback))
+        .route(
+            "/api/oidc/callback",
+            get(crate::consent::callback_get).post(crate::consent::callback_post),
+        )
         .with_state(provider.clone());
     codewire_oidc::transport::router(provider).merge(callback)
-}
-
-/// Resume an authorization after the user has logged in.
-///
-/// The login UI redirects here with `?id=<authRequestID>`; the user now has a
-/// session cookie. We reload the stored request, reconstruct the original
-/// `/authorize` parameters, and re-drive [`Provider::authorize`] — which now
-/// resolves the session and issues the code (redirecting back to the RP).
-async fn callback(
-    State(p): State<Provider>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let Some(id) = q.get("id") else {
-        return (StatusCode::BAD_REQUEST, "missing id parameter").into_response();
-    };
-    let stored = match p.auth_requests().get(&AuthRequestId(id.clone())).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return (StatusCode::BAD_REQUEST, "invalid or expired auth request").into_response();
-        }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-
-    let req = &stored.request;
-    let params = RawAuthorizeParams {
-        client_id: Some(req.client_id.clone()),
-        redirect_uri: Some(req.redirect_uri.clone()),
-        response_type: Some("code".into()),
-        scope: Some(req.scopes.to_space_delimited()),
-        state: req.state.clone(),
-        nonce: req.nonce.clone(),
-        code_challenge: req.code_challenge.clone(),
-        code_challenge_method: req.code_challenge_method.clone(),
-        // `get` returns `prompt=login` and `max_age` as one bound on the
-        // sign-in, counted from now (`auth_requests`). Re-driving with it
-        // sends a session older than the original request to sign in again.
-        prompt: req.prompt.clone(),
-        max_age: req.max_age,
-        resource: req.resource.clone(),
-    };
-    // The resumed authorize() creates its own request row; drop the original.
-    let _ = p.auth_requests().delete(&stored.id).await;
-
-    let ctx = RequestContext {
-        cookie: headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
-    };
-    match p.authorize(&ctx, params).await {
-        Ok(AuthorizeOutcome::Redirect(url)) | Ok(AuthorizeOutcome::RedirectToLogin(url)) => {
-            found(&url)
-        }
-        Ok(AuthorizeOutcome::Fail(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-fn found(location: &str) -> Response {
-    match header::HeaderValue::from_str(location) {
-        Ok(v) => (StatusCode::FOUND, [(header::LOCATION, v)]).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
 }
 
 /// The issuer is in every token and in discovery, so it must be `https`.

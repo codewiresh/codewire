@@ -328,6 +328,9 @@ impl fmt::Debug for DeviceAuthorization {
 pub struct RequestContext {
     /// Raw cookie header, if any (the host interprets it).
     pub cookie: Option<String>,
+    /// True only when the host has verified explicit end-user consent for an
+    /// authorization request (for example via a CSRF-protected consent POST).
+    pub consent_approved: bool,
 }
 
 impl fmt::Debug for RequestContext {
@@ -335,6 +338,7 @@ impl fmt::Debug for RequestContext {
         formatter
             .debug_struct("RequestContext")
             .field("cookie", &self.cookie.as_ref().map(|_| "[REDACTED]"))
+            .field("consent_approved", &self.consent_approved)
             .finish()
     }
 }
@@ -364,6 +368,7 @@ mod secret_debug_tests {
     fn request_context_debug_redacts_cookie() {
         let context = RequestContext {
             cookie: Some("session-cookie-marker".into()),
+            consent_approved: false,
         };
 
         let diagnostic = format!("{context:?}");

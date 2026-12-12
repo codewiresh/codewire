@@ -10,20 +10,28 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Maximum number of JSON-RPC messages accepted in one batch `POST /mcp`.
+pub const MAX_BATCH_SIZE: usize = 16;
+
 /// Server identity reported in `initialize`.
 pub const SERVER_NAME: &str = "codewire";
 /// Server version reported in `initialize`.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// JSON-RPC 2.0 request or notification envelope.
+/// JSON-RPC 2.0 incoming message (request, notification, or client response).
 #[derive(Debug, Clone, Deserialize)]
-pub struct JsonRpcRequest {
+pub struct JsonRpcIncoming {
     pub jsonrpc: String,
     #[serde(default)]
     pub id: Option<Value>,
-    pub method: String,
+    #[serde(default)]
+    pub method: Option<String>,
     #[serde(default)]
     pub params: Option<Value>,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub error: Option<Value>,
 }
 
 /// JSON-RPC 2.0 response envelope.
@@ -176,6 +184,11 @@ pub struct ProtectedResourceMetadata {
     pub authorization_servers: Vec<String>,
     pub scopes_supported: Vec<String>,
     pub bearer_methods_supported: Vec<String>,
+}
+
+/// Returns `true` if `version` is one of [`SUPPORTED_PROTOCOL_VERSIONS`].
+pub fn is_supported_protocol_version(version: &str) -> bool {
+    SUPPORTED_PROTOCOL_VERSIONS.contains(&version)
 }
 
 /// Negotiate the MCP protocol version requested by the client.

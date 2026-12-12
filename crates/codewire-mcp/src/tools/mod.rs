@@ -164,7 +164,10 @@ pub async fn verify_bearer(cfg: &McpConfig, bearer_token: &str) -> Result<(), To
         Err(err) if err.code() == codewire::ErrorCode::Unauthenticated => {
             Err(ToolDispatchError::Unauthenticated)
         }
-        Err(err) => Err(ToolDispatchError::InvalidParams(err.message().to_string())),
+        Err(err) => Err(ToolDispatchError::InvalidParams(redact_bearer(
+            err.message().to_string(),
+            bearer_token,
+        ))),
     }
 }
 
@@ -259,7 +262,9 @@ pub async fn call_tool(
     match result {
         Ok(tool_result) => Ok(tool_result),
         Err(ToolExecError::Unauthenticated) => Err(ToolDispatchError::Unauthenticated),
-        Err(ToolExecError::UserFacing(msg)) => Ok(ToolCallResult::error(msg)),
+        Err(ToolExecError::UserFacing(msg)) => {
+            Ok(ToolCallResult::error(redact_bearer(msg, bearer_token)))
+        }
     }
 }
 
@@ -280,14 +285,26 @@ impl From<ClientError> for ToolExecError {
     }
 }
 
+fn redact_bearer(message: String, bearer_token: &str) -> String {
+    let trimmed = bearer_token.trim();
+    if !trimmed.is_empty() && message.contains(trimmed) {
+        message.replace(trimmed, "[REDACTED]")
+    } else {
+        message
+    }
+}
+
 fn build_client(cfg: &McpConfig, bearer_token: &str) -> Result<CodewireClient, ToolDispatchError> {
     let client_cfg = ClientConfig::new(&cfg.upstream_api_url)
-        .map_err(|e| ToolDispatchError::InvalidParams(e.message().to_string()))?
+        .map_err(|e| {
+            ToolDispatchError::InvalidParams(redact_bearer(e.message().to_string(), bearer_token))
+        })?
         .with_unary_timeout(MCP_CLIENT_TIMEOUT);
     let token_provider =
         StaticTokenProvider::new(bearer_token).map_err(|_| ToolDispatchError::Unauthenticated)?;
-    CodewireClient::new(client_cfg, token_provider)
-        .map_err(|e| ToolDispatchError::InvalidParams(e.message().to_string()))
+    CodewireClient::new(client_cfg, token_provider).map_err(|e| {
+        ToolDispatchError::InvalidParams(redact_bearer(e.message().to_string(), bearer_token))
+    })
 }
 
 fn parse_args<T: DeserializeOwned>(value: Value) -> Result<T, ToolDispatchError> {
@@ -295,7 +312,90 @@ fn parse_args<T: DeserializeOwned>(value: Value) -> Result<T, ToolDispatchError>
 }
 
 fn schema_for<T: JsonSchema>() -> Value {
-    serde_json::to_value(schemars::schema_for!(T)).unwrap_or_else(|_| json!({ "type": "object" }))
+    let settings = schemars::generate::SchemaSettings::draft07().with(|s| {
+        s.inline_subschemas = true;
+        s.meta_schema = None;
+    });
+    let generator = settings.into_generator();
+    let mut val = serde_json::to_value(generator.into_root_schema_for::<T>())
+        .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
+    normalize_mcp_schema(&mut val, true);
+    val
+}
+
+fn normalize_mcp_schema(val: &mut Value, is_root: bool) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.remove("$schema");
+    obj.remove("$defs");
+    obj.remove("definitions");
+
+    for union_key in ["anyOf", "oneOf"] {
+        let collapsed = obj
+            .get(union_key)
+            .and_then(Value::as_array)
+            .and_then(|variants| {
+                let non_null: Vec<&Value> = variants
+                    .iter()
+                    .filter(|v| v.get("type").and_then(Value::as_str) != Some("null"))
+                    .collect();
+                if non_null.len() == 1 && non_null.len() < variants.len() {
+                    non_null[0].as_object().cloned()
+                } else {
+                    None
+                }
+            });
+        if let Some(inner) = collapsed {
+            obj.remove(union_key);
+            for (k, v) in inner {
+                obj.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    if let Some(Value::Array(types)) = obj.get_mut("type") {
+        types.retain(|t| t.as_str() != Some("null"));
+        if types.len() == 1 {
+            let single = types.swap_remove(0);
+            obj.insert("type".into(), single);
+        }
+    }
+
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        for prop_schema in props.values_mut() {
+            normalize_mcp_schema(prop_schema, false);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        match items {
+            Value::Object(_) => normalize_mcp_schema(items, false),
+            Value::Array(arr) => {
+                for item in arr {
+                    normalize_mcp_schema(item, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(additional) = obj.get_mut("additionalProperties")
+        && additional.is_object()
+    {
+        normalize_mcp_schema(additional, false);
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(arr)) = obj.get_mut(key) {
+            for item in arr {
+                normalize_mcp_schema(item, false);
+            }
+        }
+    }
+
+    if is_root {
+        obj.insert("type".into(), Value::String("object".into()));
+        obj.entry("properties")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    }
 }
 
 /// Resolve the target `org_id`.
@@ -334,14 +434,27 @@ pub async fn resolve_org_id(
     }
 }
 
-/// Safely truncate arbitrary bytes to at most `max_bytes` of valid UTF-8,
-/// returning `(text, truncated, total_bytes)`.
+/// Safely truncate arbitrary bytes to at most `max_bytes` on a valid UTF-8
+/// character boundary, returning `(text, truncated, total_bytes)`.
 pub fn truncate_utf8(bytes: &[u8], max_bytes: usize) -> (String, bool, usize) {
     let total = bytes.len();
     if total <= max_bytes {
         return (String::from_utf8_lossy(bytes).into_owned(), false, total);
     }
     let slice = &bytes[..max_bytes];
-    let text = String::from_utf8_lossy(slice).into_owned();
+    let safe_len = match std::str::from_utf8(slice) {
+        Ok(valid) => return (valid.to_owned(), true, total),
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        Err(_) => {
+            let tail_start = max_bytes.saturating_sub(3);
+            match std::str::from_utf8(&slice[tail_start..]) {
+                Err(tail_err) if tail_err.error_len().is_none() => {
+                    tail_start + tail_err.valid_up_to()
+                }
+                _ => max_bytes,
+            }
+        }
+    };
+    let text = String::from_utf8_lossy(&slice[..safe_len]).into_owned();
     (text, true, total)
 }

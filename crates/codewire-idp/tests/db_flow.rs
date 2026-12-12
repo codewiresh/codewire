@@ -438,6 +438,7 @@ async fn native_clients_full_flow(pool: PgPool) {
     // 1. authorize with a live session cookie → redirect carrying the code.
     let ctx = RequestContext {
         cookie: Some("codewire.session_token=sess_tok_e2e".into()),
+        consent_approved: false,
     };
     let params = RawAuthorizeParams {
         client_id: Some(CLIENT.into()),
@@ -879,6 +880,7 @@ async fn oidc_access_token_authenticates_product_api(pool: PgPool) {
     .unwrap();
     let ctx = RequestContext {
         cookie: Some(format!("codewire.session_token={session_token}")),
+        consent_approved: false,
     };
     let params = RawAuthorizeParams {
         client_id: Some(client.into()),
@@ -8006,6 +8008,7 @@ async fn prompt_and_max_age(pool: PgPool) {
         async move {
             let ctx = RequestContext {
                 cookie: Some(cookie.into()),
+                consent_approved: false,
             };
             match provider.authorize(&ctx, params).await.unwrap() {
                 AuthorizeOutcome::Redirect(url) | AuthorizeOutcome::RedirectToLogin(url) => url,

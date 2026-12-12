@@ -2875,9 +2875,14 @@ HTTP at `https://codewire.sh/mcp` (and the same `/mcp` path on self-hosted
 origins) so AI agents and IDE clients can manage cloud Sandboxes without the
 CLI.
 
-- **Transport:** Streamable HTTP MCP (JSON-RPC 2.0 over `POST /mcp`, returning
-  `application/json`; `GET /mcp` returns `405 Method Not Allowed` in stateless
-  mode; `DELETE /mcp` returns `204 No Content`). Every response carries
+- **Transport:** Streamable HTTP MCP (JSON-RPC 2.0 single requests,
+  notifications, client responses, and bounded JSON-RPC batches up to 16
+  messages over `POST /mcp`, returning `application/json` or `202 Accepted` when
+  no response payload is due; `GET /mcp` returns `405 Method Not Allowed` in
+  stateless mode; `DELETE /mcp` returns `204 No Content`). Protocol versions
+  `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` are negotiated and
+  echoed in `MCP-Protocol-Version` (an unsupported `MCP-Protocol-Version`
+  request header returns `400 Bad Request`). Every response carries
   `Cache-Control: no-store, private` and strips CDN cache directives.
 - **Authentication and scoping:** `/mcp` accepts only `Authorization: Bearer`
   credentials (`cw_` organization API keys, OAuth user tokens, or OIDC access
@@ -2889,19 +2894,34 @@ CLI.
   `/.well-known/oauth-protected-resource`).
 - **OAuth 2.1 for MCP clients:** `codewire-idp` / `codewire-oidc` supports
   interactive MCP clients via PKCE (`S256` only), RFC 8707 `resource` parameter
-  validation against the canonical MCP resource URL, Client ID Metadata
-  Documents (CIMD, HTTPS `client_id` URLs validated against SSRF and cached in
-  memory with a bounded TTL), and rate-limited RFC 7591 Dynamic Client
-  Registration (public PKCE-only clients at `/api/oauth/register`).
-- **Tools and isolation:** All tool calls delegate to `codewire-orchestration`'s
-  Connect-RPC API using the caller's bearer credential, inheriting all
-  organization membership checks, `ApiKeyPermissions`, revocation, rate limits,
-  and audit logs. Tools use `sandbox` naming and cover organization discovery,
-  Sandbox lifecycle (`create_sandbox`, `list_sandboxes`, `get_sandbox`,
-  `control_sandbox`, `delete_sandbox`), command execution (`exec_command`),
-  durable background sessions (`launch_session`, `list_sessions`,
-  `read_session_output`, `send_session_input`, `stop_session`), files
-  (`read_file`, `write_file`, `list_files`), disk snapshots (`create_snapshot`,
-  `list_snapshots`), preview ports (`expose_port`), and bounded logs
-  (`get_sandbox_logs`). Outputs are bounded and safely truncated.
+  validation against the canonical MCP resource URL, `codewire.api`
+  resource-scoped requests with or without `openid` or `resource`, Client ID
+  Metadata Documents (CIMD, HTTPS `client_id` URLs validated against SSRF and
+  cached in memory with a bounded TTL), and rate-limited RFC 7591 Dynamic Client
+  Registration (public PKCE-only clients at `/api/oauth/register`). All DCR,
+  CIMD, and `skip_consent = false` product-scoped clients require explicit
+  interactive end-user consent at `/api/oidc/callback`: `GET /api/oauth/authorize`
+  never silently issues an authorization code from an ambient browser session
+  cookie, and consent submission is protected by `Sec-Fetch-Site`, a
+  session-and-request-bound CSRF token, `X-Frame-Options: DENY` /
+  `frame-ancestors 'none'`, and a `form-action` CSP scoped to `'self'` plus the
+  validated `redirect_uri` origin.
+- **Tools, schemas, resources, and isolation:** All tool calls and resource
+  reads delegate to `codewire-orchestration`'s Connect-RPC API using the
+  caller's bearer credential, inheriting all organization membership checks,
+  `ApiKeyPermissions`, revocation, rate limits, and audit logs. Tool
+  `inputSchema` objects are emitted as self-contained Draft-07 object schemas
+  with inlined subschemas (no `$schema`, `$ref`, `$defs`, or nullable type
+  arrays). Resources expose `codewire://organizations`, `codewire://sandboxes`,
+  and the `resources/templates/list` URI template
+  `codewire://sandboxes/{sandbox_id}`. Tools use `sandbox` naming and cover
+  organization discovery, Sandbox lifecycle (`create_sandbox`, `list_sandboxes`,
+  `get_sandbox`, `control_sandbox`, `delete_sandbox`), command execution
+  (`exec_command`), durable background sessions (`launch_session`,
+  `list_sessions`, `read_session_output`, `send_session_input`, `stop_session`),
+  files (`read_file`, `write_file`, `list_files`), disk snapshots
+  (`create_snapshot`, `list_snapshots`), preview ports (`expose_port`), and
+  bounded logs (`get_sandbox_logs`). Outputs are bounded and truncated on valid
+  UTF-8 character boundaries, and bearer tokens are scrubbed from any upstream
+  error message.
 - **Journey:** [docs/journeys/mcp.md](docs/journeys/mcp.md).

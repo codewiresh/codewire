@@ -371,10 +371,363 @@ async fn expired_or_invalid_bearer_is_refused_with_401_on_handshake_and_notifica
 }
 
 #[test]
-fn truncate_utf8_respects_bound() {
+fn truncate_utf8_respects_bound_and_char_boundaries() {
     let big = vec![b'a'; 100];
     let (text, truncated, total) = crate::tools::truncate_utf8(&big, 32);
     assert!(truncated);
     assert_eq!(total, 100);
     assert_eq!(text.len(), 32);
+
+    // 4-byte emoji `🦀` (bytes 30..34) cut at max_bytes = 32 must not emit U+FFFD.
+    let mut emoji_buf = b"012345678901234567890123456789".to_vec(); // 30 bytes
+    emoji_buf.extend_from_slice("🦀tail".as_bytes());
+    let (emoji_text, emoji_trunc, emoji_total) = crate::tools::truncate_utf8(&emoji_buf, 32);
+    assert!(emoji_trunc);
+    assert_eq!(emoji_total, 38);
+    assert_eq!(emoji_text, "012345678901234567890123456789");
+    assert!(!emoji_text.contains('\u{fffd}'));
+
+    // 2-byte UTF-8 `é` (bytes 5..7) cut at max_bytes = 6.
+    let accented = "helloéworld".as_bytes();
+    let (acc_text, acc_trunc, _) = crate::tools::truncate_utf8(accented, 6);
+    assert!(acc_trunc);
+    assert_eq!(acc_text, "hello");
+    assert!(!acc_text.contains('\u{fffd}'));
+}
+
+fn assert_clean_mcp_schema(node: &Value, tool_name: &str, is_root: bool) {
+    let obj = node
+        .as_object()
+        .unwrap_or_else(|| panic!("tool {tool_name} schema node must be an object: {node}"));
+    for forbidden in ["$schema", "$ref", "$defs", "definitions"] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "tool {tool_name} schema contains forbidden key {forbidden}: {node}"
+        );
+    }
+    if let Some(ty) = obj.get("type") {
+        assert!(
+            ty.is_string(),
+            "tool {tool_name} schema has non-string type {ty}: {node}"
+        );
+    }
+    if is_root {
+        assert_eq!(
+            obj.get("type").and_then(Value::as_str),
+            Some("object"),
+            "tool {tool_name} root schema must have type=object"
+        );
+        assert!(
+            obj.get("properties").is_some_and(Value::is_object),
+            "tool {tool_name} root schema must have properties object: {node}"
+        );
+    }
+    if let Some(Value::Object(props)) = obj.get("properties") {
+        for sub in props.values() {
+            assert_clean_mcp_schema(sub, tool_name, false);
+        }
+    }
+    if let Some(items) = obj.get("items")
+        && items.is_object()
+    {
+        assert_clean_mcp_schema(items, tool_name, false);
+    }
+    if let Some(additional) = obj.get("additionalProperties")
+        && additional.is_object()
+    {
+        assert_clean_mcp_schema(additional, tool_name, false);
+    }
+}
+
+#[test]
+fn all_19_tool_schemas_are_self_contained_draft07_objects() {
+    let defs = crate::tools::tool_definitions();
+    assert_eq!(defs.len(), 19);
+    for def in &defs {
+        assert_clean_mcp_schema(&def.input_schema, def.name, true);
+    }
+}
+
+#[tokio::test]
+async fn protocol_version_negotiation_batching_and_client_responses() {
+    use buffa::Message;
+    use codewire::ListOrganizationsResponse;
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codewire.v1.OrganizationService/ListOrganizations"))
+        .and(wire_header("authorization", "Bearer cw_batch_key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/proto")
+                .set_body_bytes(ListOrganizationsResponse::default().encode_to_vec()),
+        )
+        // Batch of 4 items below should verify bearer only ONCE!
+        .expect(3)
+        .mount(&mock)
+        .await;
+
+    let app = router(test_config(&mock.uri()));
+
+    // 1. Unsupported MCP-Protocol-Version header -> 400 Bad Request (0 upstream calls)
+    let bad_ver = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer cw_batch_key")
+                .header("mcp-protocol-version", "1999-01-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Empty batch `[]` -> 400 Bad Request (-32600)
+    let empty_batch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer cw_batch_key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("[]"))
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(empty_batch.status(), StatusCode::BAD_REQUEST);
+    let empty_json = body_json(empty_batch.into_body()).await;
+    assert_eq!(empty_json["error"]["code"], -32600);
+
+    // 3. Negotiating 2025-06-18 echoes mcp-protocol-version: 2025-06-18 (upstream call #1)
+    let neg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer cw_batch_key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "initialize",
+                        "params": { "protocolVersion": "2025-06-18" }
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(neg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        neg_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2025-06-18")
+    );
+    let neg_json = body_json(neg_resp.into_body()).await;
+    assert_eq!(neg_json["result"]["protocolVersion"], "2025-06-18");
+
+    // 4. Client JSON-RPC response -> 202 Accepted with empty body (upstream call #2)
+    let client_reply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer cw_batch_key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": 99, "result": {} }).to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(client_reply.status(), StatusCode::ACCEPTED);
+
+    // 5. Batch mixing notification + ping + resources/templates/list + prompts/list
+    // verifies bearer only ONCE (upstream call #3) and returns 3 responses!
+    let batch_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer cw_batch_key")
+                .header("mcp-protocol-version", "2025-03-26")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!([
+                        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+                        { "jsonrpc": "2.0", "id": 21, "method": "ping" },
+                        { "jsonrpc": "2.0", "id": 22, "method": "resources/templates/list" },
+                        { "jsonrpc": "2.0", "id": 23, "method": "prompts/list" }
+                    ])
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    assert_eq!(
+        batch_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2025-03-26")
+    );
+    let batch_json = body_json(batch_resp.into_body()).await;
+    let arr = batch_json.as_array().expect("batch response array");
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["id"], 21);
+    assert_eq!(arr[1]["id"], 22);
+    assert_eq!(
+        arr[1]["result"]["resourceTemplates"][0]["uriTemplate"],
+        "codewire://sandboxes/{sandbox_id}"
+    );
+    assert_eq!(arr[2]["id"], 23);
+    assert_eq!(arr[2]["result"]["prompts"], json!([]));
+}
+
+#[tokio::test]
+async fn multi_org_disambiguation_permission_denial_and_secret_redaction() {
+    use buffa::Message;
+    use codewire::{ListOrganizationsResponse, Organization, OrganizationMembership};
+
+    let mock = MockServer::start().await;
+    let two_orgs = ListOrganizationsResponse {
+        organizations: vec![
+            OrganizationMembership {
+                organization: Some(Organization {
+                    id: "org_a".into(),
+                    name: "Alpha".into(),
+                    slug: "alpha".into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            OrganizationMembership {
+                organization: Some(Organization {
+                    id: "org_b".into(),
+                    name: "Beta".into(),
+                    slug: "beta".into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+    .encode_to_vec();
+
+    Mock::given(method("POST"))
+        .and(path("/codewire.v1.OrganizationService/ListOrganizations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/proto")
+                .set_body_bytes(two_orgs),
+        )
+        .mount(&mock)
+        .await;
+
+    let secret_token = "cw_super_secret_token_never_leak_998877";
+    Mock::given(method("POST"))
+        .and(path("/codewire.v1.EnvironmentService/DeleteEnvironment"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("content-type", "application/json")
+                .set_body_json(json!({
+                    "code": "permission_denied",
+                    "message": format!("API key {secret_token} lacks environments:write permission")
+                })),
+        )
+        .mount(&mock)
+        .await;
+
+    let app = router(test_config(&mock.uri()));
+
+    // 1. Omitting organization_id on a multi-org account returns actionable isError: true
+    let ambig = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {secret_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "list_sandboxes",
+                            "arguments": {}
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(ambig.status(), StatusCode::OK);
+    let ambig_json = body_json(ambig.into_body()).await;
+    assert_eq!(ambig_json["result"]["isError"], true);
+    let ambig_msg = ambig_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(ambig_msg.contains("multiple organizations available"));
+    assert!(ambig_msg.contains("org_a (Alpha)"));
+    assert!(ambig_msg.contains("org_b (Beta)"));
+
+    // 2. Permission refusal surfaces as isError: true and scrubs any bearer token
+    let denied = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {secret_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "delete_sandbox",
+                            "arguments": {
+                                "organization_id": "org_a",
+                                "sandbox_id": "env_1"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(denied.status(), StatusCode::OK);
+    let denied_raw = serde_json::to_string(&body_json(denied.into_body()).await).expect("json");
+    assert!(
+        !denied_raw.contains(secret_token),
+        "bearer token leaked in error response: {denied_raw}"
+    );
+    assert!(denied_raw.contains("environments:write"));
+    assert!(denied_raw.contains("[REDACTED]"));
 }

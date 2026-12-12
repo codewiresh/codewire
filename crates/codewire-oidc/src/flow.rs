@@ -192,13 +192,18 @@ impl Provider {
         }
 
         // 4. scopes — standard OIDC requires `openid`; OAuth 2.1 resource
-        // requests (RFC 8707 `resource` present) may request resource scopes
-        // such as `codewire.api` without `openid`.
+        // requests (RFC 8707 `resource` present, explicit `codewire.api`
+        // requested, or empty scope on a `skip_consent = false` client allowed
+        // `codewire.api`) may request `codewire.api` without `openid`.
         let mut scopes = Scopes::parse(params.scope.as_deref().unwrap_or(""));
-        if resource.is_some() && scopes.0.is_empty() && client.scopes.contains("codewire.api") {
+        if (resource.is_some() || !client.skip_consent)
+            && scopes.0.is_empty()
+            && client.scopes.contains("codewire.api")
+        {
             scopes = Scopes(vec!["codewire.api".into()]);
         }
-        if resource.is_none() && !scopes.contains("openid") {
+        let is_resource_request = resource.is_some() || scopes.contains("codewire.api");
+        if !is_resource_request && !scopes.contains("openid") {
             return Ok(err_redirect(OAuthError::new(
                 crate::ErrorCode::InvalidScope,
                 "the openid scope is required",
