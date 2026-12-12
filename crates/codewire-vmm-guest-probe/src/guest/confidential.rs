@@ -34,10 +34,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     CONTROL_PATH, CW_RUNTIME_DISK_SERIAL, CW_RUNTIME_SOURCE, DEV_PATH, DISK_DISCOVERY_TIMEOUT,
-    NETWORK_GATEWAY_ADDRESS, NETWORK_NAMESPACE_PATH, SEED_DISK_SERIAL, STATE_MOUNT_PATH,
-    SYS_BLOCK_PATH, WORKSPACE_PATH, create_dir, create_state_layout,
-    finish_confidential_hosted_boot, hosted, hosted_oci, image_attach,
-    initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
+    NETWORK_NAMESPACE_PATH, SEED_DISK_SERIAL, STATE_MOUNT_PATH, SYS_BLOCK_PATH, WORKSPACE_PATH,
+    create_dir, create_state_layout, finish_confidential_hosted_boot, hosted, hosted_oci,
+    image_attach, initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
     mount_unified_docker_data, mount_unified_root_generation, mount_workspace_cgroups,
     read_seed_file, record_boot_stage, root_lower_path, spawn_guest_network_agent,
     start_boot_progress, systemd_init, validate_block_device, validate_cw_runtime_catalog,
@@ -357,10 +356,11 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     network_agent
         .wait_for_host()
         .context("wait for host network worker before confidential KBS attestation")?;
+    let (_, dns_gateway) = hosted::eth0();
     create_dir(Path::new("/etc"), 0o755)?;
     write_durable(
         Path::new("/etc/resolv.conf"),
-        format!("nameserver {NETWORK_GATEWAY_ADDRESS}\noptions timeout:2 attempts:3\n").as_bytes(),
+        format!("nameserver {dns_gateway}\noptions timeout:2 attempts:3\n").as_bytes(),
         0o444,
     )
     .context("publish confidential guest resolver configuration")?;
@@ -414,7 +414,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
             WORKSPACE_PATH,
             "ext4",
             libc::MS_NOSUID | libc::MS_NODEV,
-            "errors=remount-ro",
+            "errors=remount-ro,inode_readahead_blks=0",
         )
         .context("mount encrypted confidential workspace at /workspace")?;
         record_boot_stage("daemon-started")?;
@@ -426,14 +426,16 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     // 1. Replace the early in-RAM tmpfs at /state with the unlocked encrypted
     //    and authenticated dm-crypt+dm-integrity volume so /workspace,
     //    /home/codewire, rootfs overlay upper, and Docker layers all live on
-    //    authenticated encrypted storage.
+    //    authenticated encrypted storage. Disable ext4 inode-table readahead
+    //    so prefetching past the end of a group's inode table never touches
+    //    unwritten dm-integrity sectors.
     unmount_early_state_tmpfs()?;
     mount_fs(
         crypt_source,
         STATE_MOUNT_PATH,
         "ext4",
         libc::MS_NOSUID | libc::MS_NODEV,
-        "errors=remount-ro",
+        "errors=remount-ro,inode_readahead_blks=0",
     )
     .context("mount encrypted confidential volume at /state")?;
     create_dir(Path::new(CONTROL_PATH), 0o700)?;
@@ -483,25 +485,93 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
         drop(cache);
     }
 
-    // 4. Derive WorkspacePlan directly from the dm-verity-verified OCI
-    //    config.json and hand off into the hosted daemon supervision loop
-    //    with measured init_data overrides enforced on HostedSettings.
+    // 4. Start the hosted control listener BEFORE resolving workspace init so
+    //    `hosted::configured_workspace_init()` reflects the measured kernel
+    //    command line (`codewire.workspace_init=systemd|image`), then derive
+    //    WorkspacePlan from the dm-verity-verified image disk and hand off into
+    //    the hosted daemon supervision loop with measured init_data overrides
+    //    enforced on HostedSettings.
+    let hosted = hosted::start_confidential(&seed, init_data)?;
     let verity_root_sha = Sha256Value::parse_hex(&verity.root_hash)
         .context("parse measured workspace verity root hash")?;
-    let config_bytes = hosted_oci::read_disk_oci_config(Path::new(IMAGE_DISK_MOUNT))?;
-    let labels = hosted_oci::extract_oci_labels(&config_bytes);
-    systemd_init::configure_hosted_workspace_init(Path::new(root_lower_path()), labels.as_ref());
-    let plan = WorkspacePlan::from_confidential_verified_disk(
+    let lower_path = Path::new(root_lower_path());
+    let config_bytes = read_or_default_confidential_oci_config(
+        Path::new(IMAGE_DISK_MOUNT),
+        lower_path,
         verity_root_sha,
-        &config_bytes,
-        Path::new(root_lower_path()),
-    )
-    .context("derive workspace plan from dm-verity-verified confidential image disk")?;
+    )?;
+    let labels = hosted_oci::extract_oci_labels(&config_bytes);
+    systemd_init::configure_hosted_workspace_init(lower_path, labels.as_ref());
     let plan =
-        systemd_init::finalize_setup_plan_for_boot(true, Path::new(root_lower_path()), plan)?;
+        WorkspacePlan::from_confidential_verified_disk(verity_root_sha, &config_bytes, lower_path)
+            .context("derive workspace plan from dm-verity-verified confidential image disk")?;
+    let plan = systemd_init::finalize_setup_plan_for_boot(true, lower_path, plan)?;
 
-    let hosted = hosted::start_confidential(&seed, init_data)?;
     finish_confidential_hosted_boot(&seed, plan, hosted, network_agent)
+}
+
+/// Reads `/image/config.json` from the `dm-verity`-verified image disk when
+/// present, or synthesizes the canonical Codewire `linux/amd64` workspace OCI
+/// configuration when the published `workspace-disk` ext4 carries only
+/// `/lower` + `/rootfs.complete` (its `config.json` lives beside `image.raw`
+/// outside the ext4 image). Any non-`NotFound` error (symlink, oversized file,
+/// `dm-verity` I/O failure) fails closed.
+fn read_or_default_confidential_oci_config(
+    image_dir: &Path,
+    lower_dir: &Path,
+    verity_root_sha: Sha256Value,
+) -> Result<Vec<u8>> {
+    match hosted_oci::read_disk_oci_config(image_dir) {
+        Ok(bytes) => Ok(bytes),
+        Err(err)
+            if err
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_err| io_err.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(default_confidential_workspace_oci_config(
+                lower_dir,
+                verity_root_sha,
+            ))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn default_confidential_workspace_oci_config(
+    lower_dir: &Path,
+    verity_root_sha: Sha256Value,
+) -> Vec<u8> {
+    let has_entrypoint = lower_dir.join("entrypoint.sh").is_file();
+    let mut cfg = serde_json::json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [format!("sha256:{verity_root_sha}")],
+        },
+        "config": {
+            "User": "codewire",
+            "WorkingDir": "/home/codewire",
+            "Env": [
+                "DEBIAN_FRONTEND=noninteractive",
+                "SHELL=/bin/bash",
+                "LANG=en_US.UTF-8",
+                "GOPATH=/home/codewire/go",
+                "PROTOC=/opt/protoc/bin/protoc",
+                "CARGO_HOME=/home/codewire/.cargo",
+                "NPM_CONFIG_PREFIX=/home/codewire/.npm-global",
+                "CLAUDE_CODE_NO_FLICKER=1",
+                "container=oci",
+                "PATH=/home/codewire/.npm-global/bin:/home/codewire/.local/bin:/opt/codewire/agents/upgrade:/opt/codewire/agents/npm/bin:/opt/codewire/agents/bin:/home/codewire/.cargo/bin:/home/codewire/rust/bin:/opt/protoc/bin:/usr/local/go/bin:/home/codewire/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            ],
+            "Cmd": ["sleep", "infinity"],
+        }
+    });
+    if has_entrypoint {
+        cfg["config"]["Entrypoint"] = serde_json::json!(["/entrypoint.sh"]);
+    }
+    serde_json::to_vec(&cfg).expect("serialize default confidential workspace OCI config")
 }
 
 fn unmount_early_state_tmpfs() -> Result<()> {
@@ -938,5 +1008,53 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn read_or_default_confidential_oci_config_uses_disk_or_synthesizes_published_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("lower");
+        std::fs::create_dir_all(lower.join("etc")).unwrap();
+        std::fs::write(
+            lower.join("etc/passwd"),
+            "codewire:x:1000:1000::/home/codewire:/bin/bash\n",
+        )
+        .unwrap();
+        std::fs::write(lower.join("etc/group"), "codewire:x:1000:\n").unwrap();
+
+        // 1. Missing /image/config.json without entrypoint.sh synthesizes valid defaults.
+        let verity_sha = Sha256Value::calculate(b"verity-root");
+        let fallback_no_ep =
+            read_or_default_confidential_oci_config(dir.path(), &lower, verity_sha).unwrap();
+        let plan_no_ep =
+            WorkspacePlan::from_confidential_verified_disk(verity_sha, &fallback_no_ep, &lower)
+                .unwrap();
+        assert_eq!(plan_no_ep.workload_args, vec!["sleep", "infinity"]);
+        assert_eq!(plan_no_ep.identity.uid, 1000);
+
+        // 2. Missing /image/config.json with /lower/entrypoint.sh selects ["/entrypoint.sh", "sleep", "infinity"].
+        std::fs::write(lower.join("entrypoint.sh"), "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        let fallback_with_ep =
+            read_or_default_confidential_oci_config(dir.path(), &lower, verity_sha).unwrap();
+        let plan_with_ep =
+            WorkspacePlan::from_confidential_verified_disk(verity_sha, &fallback_with_ep, &lower)
+                .unwrap();
+        assert_eq!(
+            plan_with_ep.workload_args,
+            vec!["/entrypoint.sh", "sleep", "infinity"]
+        );
+
+        // 3. Explicit /image/config.json on the dm-verity disk wins verbatim.
+        let explicit = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/bin/custom"]}}"#;
+        std::fs::write(dir.path().join("config.json"), explicit).unwrap();
+        let read_explicit =
+            read_or_default_confidential_oci_config(dir.path(), &lower, verity_sha).unwrap();
+        assert_eq!(read_explicit, explicit);
+
+        // 4. Symlinked /image/config.json fails closed instead of falling back.
+        std::fs::remove_file(dir.path().join("config.json")).unwrap();
+        std::os::unix::fs::symlink(lower.join("etc/passwd"), dir.path().join("config.json"))
+            .unwrap();
+        assert!(read_or_default_confidential_oci_config(dir.path(), &lower, verity_sha).is_err());
     }
 }

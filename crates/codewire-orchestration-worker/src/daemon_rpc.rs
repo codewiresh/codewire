@@ -314,15 +314,30 @@ fn runtime_daemon_endpoints(
     endpoints
 }
 
-/// Whether an observed direct warm-pool Pod matches the live bound backend row
-/// by UID, IP, readiness, service account, controller absence, pool label, and
-/// environment-id label (matching `api::proxy::direct_member_is_current`).
+/// Whether an observed direct warm-pool or confidential Pod matches the live
+/// bound backend row by UID, IP, readiness, service account, controller
+/// absence, pool/confidential tier label, and environment-id label (matching
+/// `api::proxy::direct_member_is_current`).
 fn direct_member_is_current(
     env_id: &str,
     pod_uid: &str,
     pod_ip: &str,
     member: &MemberFacts,
 ) -> bool {
+    let is_direct_warm = member
+        .labels
+        .get(DIRECT_WARM_POOL_LABEL)
+        .is_some_and(|v| !v.is_empty());
+    let is_direct_confidential = member
+        .name
+        .as_deref()
+        .is_some_and(|n| n.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX))
+        && member
+            .labels
+            .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+        && !member.labels.contains_key(DIRECT_WARM_POOL_LABEL);
     !pod_uid.is_empty()
         && !pod_ip.is_empty()
         && member.uid.as_deref() == Some(pod_uid)
@@ -331,10 +346,7 @@ fn direct_member_is_current(
         && !member.terminating
         && member.service_account.as_deref() == Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT)
         && member.controllers.is_empty()
-        && member
-            .labels
-            .get(DIRECT_WARM_POOL_LABEL)
-            .is_some_and(|v| !v.is_empty())
+        && (is_direct_warm || is_direct_confidential)
         && member.labels.get(LABEL_ENV_ID).map(String::as_str) == Some(env_id)
 }
 

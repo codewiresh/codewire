@@ -335,3 +335,77 @@ fn direct_workspace_pvc_labels_accept_standard_blank_pool_and_confidential_shape
         &BTreeMap::new()
     ));
 }
+
+#[test]
+fn valid_direct_warm_pod_for_env_accepts_confidential_direct_pods_and_rejects_ambiguous() {
+    use crate::sandbox::direct_pool::{ISOLATION_TIER_CONFIDENTIAL, ISOLATION_TIER_LABEL};
+    use crate::sandbox::{DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_TYPE};
+
+    let make_pod = |name: &str, labels: BTreeMap<String, String>| -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": "dev-sandboxes",
+                "uid": "11111111-2222-3333-4444-555555555555",
+                "labels": labels,
+            },
+            "spec": {
+                "serviceAccountName": codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT,
+            }
+        }))
+        .unwrap()
+    };
+
+    let confidential = make_pod(
+        "cw-dpool-2000m-4096mi-10gi-aabbccdd-11223344",
+        BTreeMap::from([
+            (LABEL_ENV_ID.to_owned(), "env-1".to_owned()),
+            (LABEL_TYPE.to_owned(), "workspace".to_owned()),
+            (
+                ISOLATION_TIER_LABEL.to_owned(),
+                ISOLATION_TIER_CONFIDENTIAL.to_owned(),
+            ),
+        ]),
+    );
+    assert!(is_valid_direct_warm_pod_for_env(
+        &confidential,
+        "dev-sandboxes",
+        "env-1"
+    ));
+    assert!(!is_valid_direct_warm_pod_for_env(
+        &confidential,
+        "dev-sandboxes",
+        "env-other"
+    ));
+
+    // Confidential tier without cw-dpool- slot prefix is rejected.
+    let non_slot = make_pod(
+        "sandbox-env-1",
+        confidential.metadata.labels.clone().unwrap(),
+    );
+    assert!(!is_valid_direct_warm_pod_for_env(
+        &non_slot,
+        "dev-sandboxes",
+        "env-1"
+    ));
+
+    // Standard direct warm Pod remains accepted.
+    let standard = make_pod(
+        "cw-dpool-2000m-4096mi-10gi-aabbccdd-55667788",
+        BTreeMap::from([
+            (LABEL_ENV_ID.to_owned(), "env-1".to_owned()),
+            (LABEL_TYPE.to_owned(), "workspace".to_owned()),
+            (
+                DIRECT_WARM_POOL_LABEL.to_owned(),
+                "cw-pool-2000m-4096mi-10gi-aabbccdd".to_owned(),
+            ),
+        ]),
+    );
+    assert!(is_valid_direct_warm_pod_for_env(
+        &standard,
+        "dev-sandboxes",
+        "env-1"
+    ));
+}

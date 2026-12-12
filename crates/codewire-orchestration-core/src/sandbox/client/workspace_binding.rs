@@ -1016,10 +1016,7 @@ impl SandboxClient {
         {
             return Ok(Some(pod));
         }
-        let selector = format!(
-            "{LABEL_ENV_ID}={env_id},{LABEL_TYPE}=workspace,{}",
-            crate::sandbox::DIRECT_WARM_POOL_LABEL
-        );
+        let selector = format!("{LABEL_ENV_ID}={env_id},{LABEL_TYPE}=workspace");
         let pods = self
             .pods()
             .list(&ListParams::default().labels(&selector))
@@ -1330,10 +1327,20 @@ fn is_valid_direct_warm_pod_for_env(pod: &Pod, namespace: &str, env_id: &str) ->
     let Some(labels) = pod.metadata.labels.as_ref() else {
         return false;
     };
-    let Some(pool) = labels.get(crate::sandbox::DIRECT_WARM_POOL_LABEL) else {
-        return false;
-    };
-    if pool.is_empty()
+    let is_direct_warm = labels
+        .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+        .is_some_and(|pool| !pool.is_empty());
+    let is_direct_confidential = pod
+        .metadata
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX))
+        && labels
+            .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+        && !labels.contains_key(crate::sandbox::DIRECT_WARM_POOL_LABEL);
+    if !(is_direct_warm || is_direct_confidential)
         || labels.get(LABEL_ENV_ID).map(String::as_str) != Some(env_id)
         || labels.get(LABEL_TYPE).map(String::as_str) != Some("workspace")
     {

@@ -157,10 +157,10 @@ impl WorkspacePlan {
         let project_bytes = ProjectSpec::default()
             .canonical_json()
             .map_err(|_| WorkspacePlanError::Project)?;
-        let header = SetupHeader::layout(
-            verity_root_hash,
+        let header = SetupHeader::layout_image_attach(
             verity_root_hash,
             SetupArchitecture::Amd64,
+            [0u8; 16],
             crate::SetupBlob {
                 size: project_bytes.len() as u64,
                 sha256: Sha256Value::calculate(&project_bytes),
@@ -169,7 +169,6 @@ impl WorkspacePlan {
                 size: config_bytes.len() as u64,
                 sha256: Sha256Value::calculate(config_bytes),
             },
-            Vec::new(),
         )
         .map_err(|_| WorkspacePlanError::ImageConfiguration)?;
         Self::from_verified_setup_with_mode(

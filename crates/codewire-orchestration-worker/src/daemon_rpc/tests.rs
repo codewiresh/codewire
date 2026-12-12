@@ -169,6 +169,33 @@ async fn verify_live_pod_ip_accepts_verified_direct_member_and_rejects_unverifie
         verify_live_pod_ip(Some(&failing), "dev-sandboxes", "env-123", &record).await,
         None
     );
+
+    // Direct confidential cold Pod (cw-dpool-*, isolation-tier=confidential, no direct-warm-pool)
+    // is accepted, while a non-cw-dpool- confidential Pod is refused.
+    let mut conf_member = current_direct_member();
+    conf_member.labels.remove(DIRECT_WARM_POOL_LABEL);
+    conf_member.labels.insert(
+        crate::sandbox::direct_pool::ISOLATION_TIER_LABEL.to_owned(),
+        crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.to_owned(),
+    );
+    let conf_driver = FakeRuntimeDriver {
+        member_facts: std::sync::Mutex::new(Some(conf_member.clone())),
+        ..FakeRuntimeDriver::default()
+    };
+    assert_eq!(
+        verify_live_pod_ip(Some(&conf_driver), "dev-sandboxes", "env-123", &record).await,
+        Some("10.92.2.45".to_owned())
+    );
+    let mut bad_conf_name = conf_member;
+    bad_conf_name.name = Some("sandbox-env-123".to_owned());
+    let bad_conf_driver = FakeRuntimeDriver {
+        member_facts: std::sync::Mutex::new(Some(bad_conf_name)),
+        ..FakeRuntimeDriver::default()
+    };
+    assert_eq!(
+        verify_live_pod_ip(Some(&bad_conf_driver), "dev-sandboxes", "env-123", &record).await,
+        None
+    );
 }
 
 #[tokio::test]

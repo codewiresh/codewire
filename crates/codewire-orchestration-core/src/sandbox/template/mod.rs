@@ -13,6 +13,7 @@ use super::{EXTENSIONS_API_VERSION, LABEL_ENV_ID, LABEL_TYPE};
 
 mod confidential;
 pub use confidential::CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY;
+pub(crate) use confidential::SEV_SNP_DEVICE_RESOURCE;
 #[cfg(test)]
 mod confidential_tests;
 mod credentials;

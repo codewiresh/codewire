@@ -28,7 +28,9 @@ use super::exec::{
     StderrTap, WORKSPACE_EXEC_CAPTURE_BYTES, WorkspaceExecHandle, WorkspaceExecResult,
 };
 use super::sidecar::PortForwardedStream;
-use super::template::RUNTIME_CLASS_STANDARD;
+use super::template::{
+    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_STANDARD, SEV_SNP_DEVICE_RESOURCE,
+};
 
 const WORKSPACE_DAEMON_PORT: u16 = super::template::WORKSPACE_DAEMON_PORT as u16;
 
@@ -69,17 +71,33 @@ impl RunOutputs for DaemonRunReceiver {
 }
 
 impl SandboxClient {
-    /// Whether the Pod named `pod_name` is of the `standard` class.
+    /// Whether the Pod named `pod_name` runs `pod-runtime` (`standard`, or
+    /// `confidential` with `codewire.sh/sev-snp`), where the `workspace`
+    /// container sits outside the guest VM and commands execute over the guest
+    /// daemon port.
     pub(crate) async fn is_standard_pod(&self, pod_name: &str) -> anyhow::Result<bool> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
         let pod = pods
             .get(pod_name)
             .await
             .map_err(|error| anyhow::anyhow!("workspace exec: get Pod {pod_name}: {error}"))?;
-        Ok(pod
-            .spec
-            .and_then(|spec| spec.runtime_class_name)
-            .is_some_and(|class| class == RUNTIME_CLASS_STANDARD))
+        let Some(spec) = pod.spec else {
+            return Ok(false);
+        };
+        let class = spec.runtime_class_name.as_deref();
+        if class == Some(RUNTIME_CLASS_STANDARD) {
+            return Ok(true);
+        }
+        if class == Some(RUNTIME_CLASS_CONFIDENTIAL) {
+            return Ok(spec.containers.iter().any(|c| {
+                c.name == "workspace"
+                    && c.resources
+                        .as_ref()
+                        .and_then(|r| r.limits.as_ref())
+                        .is_some_and(|limits| limits.contains_key(SEV_SNP_DEVICE_RESOURCE))
+            }));
+        }
+        Ok(false)
     }
 
     /// Starts `command` on the daemon of the Pod named `pod_name`, without

@@ -1020,8 +1020,8 @@ impl RuntimeLifecycle for KubernetesDriver {
         }
         let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), &placement.namespace);
         let direct_selector = kube::api::ListParams::default().labels(&format!(
-            "{},{}",
-            crate::sandbox::DIRECT_WARM_POOL_LABEL,
+            "{}=workspace,{}",
+            crate::sandbox::LABEL_TYPE,
             crate::sandbox::LABEL_ENV_ID
         ));
         let (sandboxes, direct_pods) = tokio::try_join!(client.list_sandboxes(), async {
