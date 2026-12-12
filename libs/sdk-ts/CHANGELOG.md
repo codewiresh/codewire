@@ -2,6 +2,12 @@
 
 All notable changes to `@codewire/sdk` are documented here.
 
+## 0.2.2
+
+### Fixed
+- Lowered the default per-session stream cap in `SharedHttp2Pool` from 128 to 64 (scaling up to 16 sessions per origin) so 100+ concurrent fan-outs stay below reverse-proxy `SETTINGS_MAX_CONCURRENT_STREAMS=100` limits instead of hitting `NGHTTP2_REFUSED_STREAM`.
+- Automatically retry unary RPCs once on an alternate HTTP/2 session when the peer rejects a stream before processing with `NGHTTP2_REFUSED_STREAM` (RFC 9113 §8.7).
+
 ## 0.2.1
 
 ### Added

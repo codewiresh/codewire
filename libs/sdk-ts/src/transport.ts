@@ -121,10 +121,14 @@ function boundedResponseFetch(fetcher: typeof globalThis.fetch, maximum: number,
   };
 }
 
-const SHARED_H2_MAX_STREAMS_PER_SESSION = 128;
-const SHARED_H2_MAX_SESSIONS_PER_ORIGIN = 8;
+// Cloudflare/Envoy edges advertise SETTINGS_MAX_CONCURRENT_STREAMS=100; cap
+// each shared session at 64 in-flight streams so 100+ concurrent calls spread
+// cleanly across sessions without tripping NGHTTP2_REFUSED_STREAM.
+const SHARED_H2_MAX_STREAMS_PER_SESSION = 64;
+const SHARED_H2_MAX_SESSIONS_PER_ORIGIN = 16;
 const SHARED_H2_IDLE_TIMEOUT_MS = 15_000;
 const SHARED_H2_PING_INTERVAL_MS = 30_000;
+const HTTP2_RST_REFUSED_STREAM = 7;
 
 interface SharedHttp2Slot {
   readonly manager: Http2SessionManager;
@@ -158,7 +162,7 @@ export class SharedHttp2Pool {
     this.createSlot = config.createSlot ?? defaultCreateSharedHttp2Slot;
   }
 
-  acquire(baseUrl: string): SharedHttp2Slot {
+  acquire(baseUrl: string, exclude?: SharedHttp2Slot): SharedHttp2Slot {
     const key = normalizeBaseUrl(baseUrl);
     let slots = this.pools.get(key);
     if (!slots) {
@@ -167,13 +171,16 @@ export class SharedHttp2Pool {
     }
     if (slots.length > 1) {
       for (let i = slots.length - 1; i >= 0 && slots.length > 1; i--) {
-        if (slots[i].inFlight === 0 && slots[i].manager.state() === "closed") {
+        if (slots[i] !== exclude && slots[i].inFlight === 0 && slots[i].manager.state() === "closed") {
           slots.splice(i, 1);
         }
       }
     }
     let chosen: SharedHttp2Slot | undefined;
     for (const slot of slots) {
+      if (slot === exclude) {
+        continue;
+      }
       if (!chosen || slot.inFlight < chosen.inFlight) {
         chosen = slot;
       }
@@ -182,8 +189,12 @@ export class SharedHttp2Pool {
       !chosen ||
       (chosen.inFlight >= this.maxStreamsPerSession && slots.length < this.maxSessionsPerOrigin)
     ) {
-      chosen = this.createSlot(key);
-      slots.push(chosen);
+      if (slots.length < this.maxSessionsPerOrigin) {
+        chosen = this.createSlot(key);
+        slots.push(chosen);
+      } else if (!chosen) {
+        chosen = exclude ?? slots[0];
+      }
     }
     chosen.inFlight += 1;
     return chosen;
@@ -206,19 +217,34 @@ export class SharedHttp2Pool {
     const pool = this;
     return {
       async unary(method, signal, timeoutMs, header, input, contextValues) {
-        const slot = pool.acquire(baseUrl);
+        const invokeOnSlot = async (slot: SharedHttp2Slot) => {
+          try {
+            const inner = useBinaryFormat ? slot.binaryTransport : slot.jsonTransport;
+            return await inner.unary(
+              method,
+              signal,
+              timeoutMs ?? defaultTimeoutMs,
+              withBearerHeader(header, bearer),
+              input,
+              contextValues,
+            );
+          } finally {
+            pool.release(slot);
+          }
+        };
+
+        const firstSlot = pool.acquire(baseUrl);
         try {
-          const inner = useBinaryFormat ? slot.binaryTransport : slot.jsonTransport;
-          return await inner.unary(
-            method,
-            signal,
-            timeoutMs ?? defaultTimeoutMs,
-            withBearerHeader(header, bearer),
-            input,
-            contextValues,
-          );
-        } finally {
-          pool.release(slot);
+          return await invokeOnSlot(firstSlot);
+        } catch (error) {
+          // RFC 9113 §8.7 guarantees REFUSED_STREAM was rejected prior to
+          // server-side processing, so one retry on an alternate session is
+          // safe even for non-idempotent mutations.
+          if (signal?.aborted || !isRefusedStreamError(error)) {
+            throw error;
+          }
+          const retrySlot = pool.acquire(baseUrl, firstSlot);
+          return await invokeOnSlot(retrySlot);
         }
       },
       async stream(method, signal, timeoutMs, header, input, contextValues) {
@@ -264,6 +290,39 @@ export class SharedHttp2Pool {
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
+}
+
+export function isRefusedStreamError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current != null; depth++) {
+    if (typeof current === "object") {
+      const obj = current as {
+        message?: unknown;
+        code?: unknown;
+        rstCode?: unknown;
+        cause?: unknown;
+      };
+      if (
+        typeof obj.message === "string" &&
+        (obj.message.includes("NGHTTP2_REFUSED_STREAM") || obj.message.includes("REFUSED_STREAM"))
+      ) {
+        return true;
+      }
+      if (obj.code === "ERR_HTTP2_STREAM_ERROR" && obj.rstCode === HTTP2_RST_REFUSED_STREAM) {
+        return true;
+      }
+      current = obj.cause;
+      continue;
+    }
+    if (
+      typeof current === "string" &&
+      (current.includes("NGHTTP2_REFUSED_STREAM") || current.includes("REFUSED_STREAM"))
+    ) {
+      return true;
+    }
+    break;
+  }
+  return false;
 }
 
 function withBearerHeader(header: HeadersInit | undefined, bearer: string): Headers {

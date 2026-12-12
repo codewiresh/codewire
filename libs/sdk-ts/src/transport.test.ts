@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { Transport } from "@connectrpc/connect";
-import { SharedHttp2Pool, shouldUseSharedHttp2 } from "./transport.js";
+import { SharedHttp2Pool, isRefusedStreamError, shouldUseSharedHttp2 } from "./transport.js";
 
 export async function runTransportTests(): Promise<void> {
   // 1. shouldUseSharedHttp2 only enables pooled HTTP/2 on HTTPS Node URLs without custom fetch.
@@ -126,6 +126,128 @@ export async function runTransportTests(): Promise<void> {
   }
   await Promise.all([reader, p6]);
   assert.equal(chunks.length, 2);
+
+  // 3. Default pool spreads >64 concurrent streams across sessions so it stays
+  //    below typical 100-stream edge SETTINGS_MAX_CONCURRENT_STREAMS limits.
+  const defaultResolvers: Array<() => void> = [];
+  const defaultLimitPool = new SharedHttp2Pool({
+    createSlot: () => {
+      const fakeTransport: Transport = {
+        async unary() {
+          await new Promise<void>((resolve) => defaultResolvers.push(resolve));
+          return {
+            stream: false,
+            service: {} as never,
+            method: {} as never,
+            header: new Headers(),
+            trailer: new Headers(),
+            message: {} as never,
+          };
+        },
+        async stream() {
+          throw new Error("unused");
+        },
+      };
+      return {
+        manager: { state: () => "open" } as never,
+        jsonTransport: fakeTransport,
+        binaryTransport: fakeTransport,
+        inFlight: 0,
+      };
+    },
+  });
+  const tDefault = defaultLimitPool.transportFor("https://codewire.sh", "tok", 5_000, false);
+  const burstPromises = Array.from({ length: 65 }, () =>
+    tDefault.unary({} as never, undefined, undefined, undefined, {} as never),
+  );
+  assert.equal(
+    defaultLimitPool.slotCount("https://codewire.sh"),
+    2,
+    "65th concurrent call spills onto a 2nd H2 session under default 64-stream cap",
+  );
+  while (defaultResolvers.length > 0) {
+    defaultResolvers.shift()!();
+  }
+  await Promise.all(burstPromises);
+
+  // 4. Unary NGHTTP2_REFUSED_STREAM retries once on an alternate session,
+  //    while non-REFUSED_STREAM errors and aborted calls do not retry.
+  assert.equal(
+    isRefusedStreamError(new Error("Stream closed with error code NGHTTP2_REFUSED_STREAM")),
+    true,
+  );
+  assert.equal(
+    isRefusedStreamError(
+      Object.assign(new Error("wrapped"), {
+        cause: Object.assign(new Error("rst"), { code: "ERR_HTTP2_STREAM_ERROR", rstCode: 7 }),
+      }),
+    ),
+    true,
+  );
+  assert.equal(isRefusedStreamError(new Error("internal server error")), false);
+
+  const callsPerSlot: number[] = [];
+  const retryPool = new SharedHttp2Pool({
+    maxStreamsPerSession: 64,
+    maxSessionsPerOrigin: 4,
+    createSlot: () => {
+      const idx = callsPerSlot.length;
+      callsPerSlot.push(0);
+      const fakeTransport: Transport = {
+        async unary(_method, _signal, _timeoutMs, _header, input) {
+          callsPerSlot[idx] += 1;
+          const mode = (input as unknown as { mode?: string })?.mode;
+          if (idx === 0 && mode === "refused") {
+            throw new Error("Stream closed with error code NGHTTP2_REFUSED_STREAM");
+          }
+          if (mode === "other") {
+            throw new Error("upstream unavailable");
+          }
+          return {
+            stream: false,
+            service: {} as never,
+            method: {} as never,
+            header: new Headers(),
+            trailer: new Headers(),
+            message: { slot: idx } as never,
+          };
+        },
+        async stream() {
+          throw new Error("unused");
+        },
+      };
+      return {
+        manager: { state: () => "open" } as never,
+        jsonTransport: fakeTransport,
+        binaryTransport: fakeTransport,
+        inFlight: 0,
+      };
+    },
+  });
+  const tRetry = retryPool.transportFor("https://codewire.sh", "tok", 5_000, false);
+  const retried = await tRetry.unary(
+    {} as never,
+    undefined,
+    undefined,
+    undefined,
+    { mode: "refused" } as never,
+  );
+  assert.equal((retried.message as unknown as { slot: number }).slot, 1, "retried on fresh slot 1");
+  assert.deepEqual(callsPerSlot, [1, 1], "slot 0 refused once and slot 1 served retry");
+
+  await assert.rejects(
+    tRetry.unary({} as never, undefined, undefined, undefined, { mode: "other" } as never),
+    /upstream unavailable/,
+  );
+  assert.equal(callsPerSlot[0] + callsPerSlot[1], 3, "non-refused error did not retry");
+
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(
+    tRetry.unary({} as never, aborted.signal, undefined, undefined, { mode: "refused" } as never),
+    /NGHTTP2_REFUSED_STREAM/,
+  );
+  assert.equal(callsPerSlot[0] + callsPerSlot[1], 4, "aborted call did not retry");
 
   console.log("transport tests passed");
 }
