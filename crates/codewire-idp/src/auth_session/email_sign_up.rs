@@ -398,6 +398,7 @@ async fn create_account(
             onboarding_completed: false,
             cloud_activated,
             created_at: format_time(created_at),
+            preferred_locale: None,
         },
         admission,
         verification_token,
@@ -486,6 +487,7 @@ mod tests {
             onboarding_completed: false,
             cloud_activated: true,
             created_at: String::new(),
+            preferred_locale: None,
         };
 
         let answered =

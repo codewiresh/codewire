@@ -15,6 +15,7 @@
     "/api/admin/organizations/{org_id}/delete",
     "/api/admin/organizations/{org_id}/deletion-plan",
     "/api/auth/complete-onboarding",
+    "/api/auth/preferred-locale",
     "/api/auth/forget-password",
     "/api/auth/get-session",
     "/api/auth/oauth/identities",

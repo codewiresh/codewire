@@ -180,6 +180,8 @@ pub(crate) struct UserResponse {
     /// false while waiting for capacity activation (docs/journeys/onboarding.md).
     pub(crate) cloud_activated: bool,
     pub(crate) created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_locale: Option<String>,
 }
 
 /// Browser-visible session metadata. The bearer capability is delivered only
@@ -288,6 +290,8 @@ pub(crate) struct UserAuthRow {
     pub(crate) onboarding_completed: bool,
     #[sqlx(default)]
     pub(crate) cloud_activated: bool,
+    #[sqlx(default)]
+    pub(crate) preferred_locale: Option<String>,
     pub(crate) enabled: bool,
     pub(crate) locked_until: Option<NaiveDateTime>,
     pub(crate) created_at: Option<NaiveDateTime>,
@@ -328,6 +332,8 @@ struct ApiKeySessionRow {
     onboarding_completed: bool,
     #[sqlx(default)]
     cloud_activated: bool,
+    #[sqlx(default)]
+    preferred_locale: Option<String>,
     enabled: bool,
     locked_until: Option<NaiveDateTime>,
     created_at: Option<NaiveDateTime>,
@@ -759,6 +765,7 @@ pub(crate) fn user_response(r: UserAuthRow) -> UserResponse {
         onboarding_completed: r.onboarding_completed,
         cloud_activated: r.cloud_activated,
         created_at: r.created_at.map(format_time).unwrap_or_default(),
+        preferred_locale: r.preferred_locale,
     }
 }
 
@@ -858,6 +865,7 @@ fn pending_access_user_response(row: &PendingAccessSignupRow) -> UserResponse {
         onboarding_completed: false,
         cloud_activated: false,
         created_at: format_time(row.created_at),
+        preferred_locale: None,
     }
 }
 
@@ -1006,6 +1014,7 @@ async fn sign_in_checked(
                two_factor_enabled, cli_signed_in_at IS NOT NULL AS cli_signed_in,
                onboarding_completed_at IS NOT NULL AS onboarding_completed,
                cloud_activated_at IS NOT NULL AS cloud_activated,
+               preferred_locale,
                enabled, locked_until, created_at,
                email_vouched_by IS NOT NULL AS email_vouched
         FROM users WHERE email = $1
@@ -1277,6 +1286,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
             cli_signed_in: row.cli_signed_in,
             onboarding_completed: row.onboarding_completed,
             cloud_activated: row.cloud_activated,
+            preferred_locale: row.preferred_locale,
             enabled: row.enabled,
             locked_until: row.locked_until,
             created_at: row.created_at,
@@ -1319,6 +1329,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
                two_factor_enabled, cli_signed_in_at IS NOT NULL AS cli_signed_in,
                onboarding_completed_at IS NOT NULL AS onboarding_completed,
                cloud_activated_at IS NOT NULL AS cloud_activated,
+               preferred_locale,
                enabled, locked_until, created_at
         FROM users WHERE id = $1 AND enabled
         "#,
@@ -1411,6 +1422,82 @@ async fn complete_onboarding_inner(
         AppError::InternalMsg("Failed to complete onboarding".into())
     })?;
     Ok(Json(CompleteOnboardingBody { completed: true }))
+}
+
+#[derive(Deserialize)]
+struct SetPreferredLocaleRequest {
+    locale: String,
+}
+
+#[derive(Serialize)]
+struct SetPreferredLocaleBody {
+    locale: String,
+}
+
+/// Persists the signed-in user's UI locale preference (`users.preferred_locale`)
+/// for cross-device sync.
+async fn set_preferred_locale(
+    State(state): State<SessionAuthState>,
+    headers: HeaderMap,
+    Json(body): Json<SetPreferredLocaleRequest>,
+) -> Response {
+    session_inventory::private(set_preferred_locale_inner(&state, &headers, body).await)
+}
+
+async fn set_preferred_locale_inner(
+    state: &SessionAuthState,
+    headers: &HeaderMap,
+    body: SetPreferredLocaleRequest,
+) -> Result<Json<SetPreferredLocaleBody>, AppError> {
+    session_inventory::exact_origin(headers, &state.frontend_url)?;
+    let locale = match body.locale.trim() {
+        "en" => "en",
+        "ja" => "ja",
+        "zh-CN" => "zh-CN",
+        _ => return Err(AppError::BadRequest("Unsupported locale".into())),
+    };
+    let token = session_cookie(headers).ok_or(AppError::Unauthorized)?;
+    let token_hash = hash_session_token(&token);
+    let user_id: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT s.user_id
+          FROM sessions s
+          JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = $1
+           AND s.expires_at > NOW()
+           AND u.enabled
+           AND (u.locked_until IS NULL OR u.locked_until <= NOW())
+        "#,
+    )
+    .bind(&token_hash)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "failed to resolve session for preferred-locale");
+        AppError::InternalMsg("Failed to update preferred locale".into())
+    })?;
+    let Some(user_id) = user_id else {
+        return Err(AppError::Unauthorized);
+    };
+    sqlx::query(
+        r#"
+        UPDATE users
+           SET preferred_locale = $1,
+               updated_at = NOW()
+         WHERE id = $2
+        "#,
+    )
+    .bind(locale)
+    .bind(&user_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, user_id = %user_id, "failed to update preferred_locale");
+        AppError::InternalMsg("Failed to update preferred locale".into())
+    })?;
+    Ok(Json(SetPreferredLocaleBody {
+        locale: locale.to_owned(),
+    }))
 }
 
 /// Attach a `Set-Cookie` header to a JSON response. Falls back to the
@@ -1557,6 +1644,7 @@ fn router_with_state(state: SessionAuthState) -> Router {
         // (`docs/dev/AUTH-POLICY.md`, "API key permissions and expiry").
         .route("/api/auth/get-session", get(get_session))
         .route("/api/auth/complete-onboarding", post(complete_onboarding))
+        .route("/api/auth/preferred-locale", post(set_preferred_locale))
         .merge(session_inventory::router())
         .merge(user_token_inventory::router())
         .with_state(state)
@@ -1867,6 +1955,7 @@ mod tests {
                 onboarding_completed: false,
                 cloud_activated: true,
                 created_at: "2021-01-01T00:00:00Z".into(),
+                preferred_locale: None,
             },
             session: SessionResponse {
                 id: "s".into(),

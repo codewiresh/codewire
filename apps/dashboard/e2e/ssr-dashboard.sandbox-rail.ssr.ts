@@ -1040,7 +1040,12 @@ test("sidebar Sandbox and session labels keep descenders unclipped with identica
   expect(polish.expandedMarginBottom).toBeGreaterThanOrEqual(8);
   expect(polish.vmTextBoxEdge).toBe("ex alphabetic");
   expect(polish.sessionTextBoxEdge).toBe("cap alphabetic");
-  expect(polish.menuItemEdges).toEqual(["cap alphabetic", "cap alphabetic", "cap alphabetic"]);
+  expect(polish.menuItemEdges).toEqual([
+    "cap alphabetic",
+    "cap alphabetic",
+    "cap alphabetic",
+    "cap alphabetic",
+  ]);
   expect(polish.themeValue).toBe("System");
   expect(polish.hasSeparator).toBe(true);
 });

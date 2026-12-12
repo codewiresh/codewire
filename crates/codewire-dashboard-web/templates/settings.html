@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
@@ -38,8 +38,16 @@
           </dl>
         </section>
         <section id="appearance" class="cw-section" aria-labelledby="appearance-title">
-          <header class="cw-section-header"><div><h2 id="appearance-title" class="cw-section-title">Appearance</h2><p class="cw-section-description">Choose your color mode and palette. Changes apply immediately across the console and terminal.</p></div></header>
+          <header class="cw-section-header"><div><h2 id="appearance-title" class="cw-section-title">{{ view.i18n.t("settings.appearance.title") }}</h2><p class="cw-section-description">{{ view.i18n.t("settings.appearance.description") }}</p></div></header>
           <div class="cw-appearance-stack">
+            <div class="cw-appearance-group">
+              <div class="cw-appearance-label-row"><span class="cw-label" id="appearance-language-label">{{ view.i18n.t("settings.language.label") }}</span><p class="cw-appearance-status">{{ view.i18n.t("settings.language.description") }}</p></div>
+              <div class="cw-mode-segmented" role="group" aria-labelledby="appearance-language-label">
+                <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ view.csrf_token }}"><input type="hidden" name="locale" value="en"><input type="hidden" name="return_to" value="/settings/"><button class="cw-mode-option" type="submit" data-locale-option="en" aria-pressed="{% if view.i18n.lang() == "en" %}true{% else %}false{% endif %}"><span>🇺🇸 English</span></button></form>
+                <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ view.csrf_token }}"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/settings/"><button class="cw-mode-option" type="submit" data-locale-option="ja" aria-pressed="{% if view.i18n.lang() == "ja" %}true{% else %}false{% endif %}"><span>🇯🇵 日本語</span></button></form>
+                <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ view.csrf_token }}"><input type="hidden" name="locale" value="zh-CN"><input type="hidden" name="return_to" value="/settings/"><button class="cw-mode-option" type="submit" data-locale-option="zh-CN" aria-pressed="{% if view.i18n.lang() == "zh-CN" %}true{% else %}false{% endif %}"><span>🇨🇳 简体中文</span></button></form>
+              </div>
+            </div>
             <div class="cw-appearance-group">
               <div class="cw-appearance-label-row"><span class="cw-label" id="appearance-mode-label">Color mode</span><p class="cw-appearance-status" role="status" data-appearance-status>Slate Cream · System</p></div>
               <div class="cw-mode-segmented" role="group" aria-labelledby="appearance-mode-label">

@@ -1499,6 +1499,7 @@ mod tests {
             support_mailto: String::new(),
             updates_enabled: false,
             updates_active: false,
+            i18n: Default::default(),
         }
     }
 
@@ -2148,6 +2149,8 @@ mod tests {
                 public_origin: "https://codewire.sh".into(),
                 signup_credit: signup_credit.map(str::to_owned),
                 rates: Some(crate::public_rates::fixture_rates()),
+                i18n: Default::default(),
+                csrf_token: Default::default(),
             }
             .render()
             .unwrap()

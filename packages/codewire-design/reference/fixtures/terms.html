@@ -42,6 +42,14 @@
       <div class="acct">
         <a class="login" href="/login">Log in</a>
         <a class="signup" href="/signup">Sign up</a>
+        <details class="cw-menu cw-site-locale-menu">
+          <summary class="nav-locale-btn" data-locale-switch aria-label="Language: English" title="Language: English">🇺🇸</summary>
+          <div class="nav-locale-panel" role="menu">
+            <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value=""><input type="hidden" name="locale" value="en"><input type="hidden" name="return_to" value="/terms"><button type="submit" class="cw-site-locale-option" role="menuitem" aria-current="true">🇺🇸 English</button></form>
+            <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value=""><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/terms"><button type="submit" class="cw-site-locale-option" role="menuitem" aria-current="false">🇯🇵 日本語</button></form>
+            <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value=""><input type="hidden" name="locale" value="zh-CN"><input type="hidden" name="return_to" value="/terms"><button type="submit" class="cw-site-locale-option" role="menuitem" aria-current="false">🇨🇳 简体中文</button></form>
+          </div>
+        </details>
         <button type="button" class="cw-site-icon" id="themeBtn" data-theme-switch data-theme-current="system" aria-label="Theme: System. Switch theme"><svg class="cw-site-theme-icon cw-site-theme-icon--system" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="9"/><path d="M5.5 14h5M8 11.5V14"/></svg><svg class="cw-site-theme-icon cw-site-theme-icon--light" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3"/></svg><svg class="cw-site-theme-icon cw-site-theme-icon--dark" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13.5 9.5A6 6 0 1 1 6.5 2.5a4.8 4.8 0 0 0 7 7z"/></svg></button>
         <button type="button" class="cw-site-icon menuBtn" id="menuBtn" aria-label="Menu" aria-expanded="false" aria-controls="menu"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 5h12M2 11h12"/></svg></button>
       </div>

@@ -8,6 +8,8 @@ use askama::Template;
 pub(crate) struct HomeTemplate {
     /// Where this deployment is served, for the share tags' absolute URLs.
     pub(crate) public_origin: String,
+    pub(crate) i18n: crate::i18n::I18n,
+    pub(crate) csrf_token: crate::view::PageCsrfToken,
 }
 
 #[derive(Template)]
@@ -21,6 +23,8 @@ pub(crate) struct PricingTemplate {
     /// Regular's rates, or `None` when billing has never answered and the
     /// page shows no prices.
     pub(crate) rates: Option<crate::public_rates::PricingRatesView>,
+    pub(crate) i18n: crate::i18n::I18n,
+    pub(crate) csrf_token: crate::view::PageCsrfToken,
 }
 
 impl PricingTemplate {
@@ -37,6 +41,8 @@ impl PricingTemplate {
 pub(crate) struct PrivacyTemplate {
     /// Where this deployment is served, for the share tags' absolute URLs.
     pub(crate) public_origin: String,
+    pub(crate) i18n: crate::i18n::I18n,
+    pub(crate) csrf_token: crate::view::PageCsrfToken,
 }
 
 #[derive(Template)]
@@ -44,6 +50,8 @@ pub(crate) struct PrivacyTemplate {
 pub(crate) struct TermsTemplate {
     /// Where this deployment is served, for the share tags' absolute URLs.
     pub(crate) public_origin: String,
+    pub(crate) i18n: crate::i18n::I18n,
+    pub(crate) csrf_token: crate::view::PageCsrfToken,
 }
 
 /// The public Updates page. `posts` is `None` when Liminal has never answered.
@@ -53,6 +61,7 @@ pub(crate) struct UpdatesTemplate {
     /// Where this deployment is served, for the share tags' absolute URLs.
     pub(crate) public_origin: String,
     pub(crate) posts: Option<std::sync::Arc<Vec<crate::updates_connect::UpdatePost>>>,
+    pub(crate) i18n: crate::i18n::I18n,
 }
 
 /// The Updates feed rendered inside the signed-in dashboard chrome (#6842).

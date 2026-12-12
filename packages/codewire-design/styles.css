@@ -236,6 +236,8 @@
   --shadow-current: inset 3px 0 0 var(--accent);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-sans-ja: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", "Noto Sans JP", "Segoe UI", system-ui, sans-serif;
+  --font-sans-zh-cn: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* One size per text role; nothing smaller than --text-micro. */
@@ -250,7 +252,9 @@
   --text-code: 0.8125rem;
   --leading-tight: 1.25;
   --leading-ui: 1.42857;
+  --leading-ui-cjk: 1.5;
   --leading-body: 1.5;
+  --leading-body-cjk: 1.65;
   /* Single-line controls (buttons, pills, chips) carry no leading: their
      min-height and padding set the size, and extra line box height would push
      the text off the control's centre. */
@@ -1908,5 +1912,35 @@ fieldset.cw-field > legend {
 @media (prefers-reduced-motion: no-preference) {
   @view-transition {
     navigation: auto;
+  }
+}
+
+/* CJK typography and layout safety: language-scoped system font stacks avoid
+   Han-unification glyph mixing; slightly taller leading improves ideographic
+   legibility; and Latin cap/alphabetic text-box trimming is disabled for CJK
+   controls so ideographs fill their em-box without vertical clipping. */
+:lang(ja) {
+  --font-sans: var(--font-sans-ja);
+  --leading-ui: var(--leading-ui-cjk);
+  --leading-body: var(--leading-body-cjk);
+  line-break: strict;
+}
+
+:lang(zh),
+:lang(zh-CN),
+:lang(zh-Hans) {
+  --font-sans: var(--font-sans-zh-cn);
+  --leading-ui: var(--leading-ui-cjk);
+  --leading-body: var(--leading-body-cjk);
+  line-break: strict;
+}
+
+@supports (text-box: trim-both cap alphabetic) {
+  :is(:lang(ja), :lang(zh)) :is(.cw-button, .cw-badge, .cw-toggle-chip > span):not(:has(> *)),
+  :is(:lang(ja), :lang(zh)) .cw-button > span:not(.cw-sr-only, :has(> *)),
+  :is(:lang(ja), :lang(zh)) .cw-nav-link > span:not(.cw-sr-only, :has(> *)),
+  :is(:lang(ja), :lang(zh)) .cw-input--small,
+  :is(:lang(ja), :lang(zh)) .cw-select--small {
+    text-box: normal;
   }
 }

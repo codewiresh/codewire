@@ -219,6 +219,8 @@ def _eval_atom(expr: str, env: dict[str, Any]) -> Any:
     if expr == "false":
         return False
 
+    if expr.startswith('view.i18n.t("') and expr.endswith('")'):
+        return env["view"].i18n.t(expr[len('view.i18n.t("') : -2])
     segments = expr.split(".")
     head = segments[0]
     if head not in env:
@@ -452,6 +454,44 @@ class SidebarFixtureSpec:
             if ch.isalnum():
                 return ch.upper()
         return "·"
+
+    @property
+    def i18n(self) -> "_FixtureI18n":
+        return _FIXTURE_I18N
+
+
+class _FixtureI18n:
+    def __init__(self) -> None:
+        self._catalog: dict[str, str] | None = None
+
+    def _load(self) -> dict[str, str]:
+        if self._catalog is None:
+            import tomllib
+
+            en_path = (
+                Path(__file__).resolve().parents[3]
+                / "crates"
+                / "codewire-dashboard-web"
+                / "locales"
+                / "en.toml"
+            )
+            self._catalog = tomllib.loads(en_path.read_text(encoding="utf-8"))
+        return self._catalog
+
+    def lang(self) -> str:
+        return "en"
+
+    def native_name(self) -> str:
+        return "English"
+
+    def next_locale_code(self) -> str:
+        return "ja"
+
+    def t(self, key: str) -> str:
+        return self._load().get(key, "")
+
+
+_FIXTURE_I18N = _FixtureI18n()
 
 
 # ---------------------------------------------------------------------------
@@ -1078,7 +1118,9 @@ def self_test() -> list[str]:
 
         # 3. Updating live sidebar.html must immediately fail drift check.
         (tmp_templates / "sidebar.html").write_text(
-            sidebar_text.replace("<span>Documentation</span>", "<span>Docs &amp; API</span>"),
+            sidebar_text.replace(
+                '<span>{{ view.i18n.t("nav.docs") }}</span>', "<span>Docs &amp; API</span>"
+            ),
             encoding="utf-8",
         )
         drifted_sidebar = verify_fixtures(tmp, specs)

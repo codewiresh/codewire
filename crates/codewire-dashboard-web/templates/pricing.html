@@ -1,17 +1,17 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ i18n.lang() }}">
 <head>
 <meta charset="utf-8">
 <script src="/assets/codewire/theme-v1.js"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" sizes="180x180" href="/assets/codewire/apple-touch-icon-v1.png">
-<title>Pricing — Codewire</title>
-<meta name="description" content="Local VMs are free forever. Cloud plans include monthly compute allowances, Credentials + Secrets Proxy, and Network Egress Controls on every level.">
+<title>{{ i18n.t("pricing.title") }}</title>
+<meta name="description" content="{{ i18n.t("pricing.description") }}">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Codewire">
-<meta property="og:title" content="Pricing — Codewire">
-<meta property="og:description" content="Local VMs are free forever. Cloud plans include monthly compute allowances, Credentials + Secrets Proxy, and Network Egress Controls on every level.">
+<meta property="og:title" content="{{ i18n.t("pricing.title") }}">
+<meta property="og:description" content="{{ i18n.t("pricing.description") }}">
 <meta property="og:url" content="{{ public_origin }}/pricing">
 <meta property="og:image" content="{{ public_origin }}/assets/codewire/share-1200x630-v2.png">
 <meta property="og:image:type" content="image/png">
@@ -27,7 +27,7 @@
 <script src="/assets/codewire/demo-modal-v1.js" defer></script>
 </head>
 <body data-route="pricing">
-<a class="skip" href="#main-content">Skip to content</a>
+<a class="skip" href="#main-content">{{ i18n.t("public.skip_to_content") }}</a>
 <canvas id="wire" aria-hidden="true"></canvas>
 
 <header class="float-nav scrolled" id="floatNav">
@@ -35,12 +35,20 @@
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 495 89" aria-hidden="true"><path fill="currentColor" d="M22.9844 40C31.9375 40.25 30.1563 53.4375 41.5469 53.8281C44.4844 53.9531 47.6875 53.0625 49.7344 51.3906C60.6094 43.4531 59.8438 25.6563 47.4375 25.6563C41.0313 25.6563 37.8281 29.125 38.8594 35.9063C38.9844 37.0625 38.9844 38.4688 38.2188 38.5938C37.0625 38.8438 36.5469 37.8281 36.2969 36.6719C34.8906 30.9063 30.6563 25.9219 22.7344 25.9219C10.9531 25.9219 0.9688 35.3906 0.9688 54.8438C0.9688 75.0781 18.5 88 35.1406 88C44.75 88 57.1563 82.375 57.1563 71.4844C57.1563 65.4688 51.7813 59.5781 44.6094 59.5781C36.4219 59.5781 34.7656 71.6094 24.6406 71.6094C17.2188 71.6094 11.8438 64.0625 11.7188 55.875C11.5938 47.2969 16.4531 39.875 22.9844 40ZM22.9844 40 M62.9688 55.3594C62.9688 72.25 76.2813 88 93.9375 88C110.0781 88 121.8438 74.5625 121.8438 58.6875C121.8438 41.9219 108.4063 25.9219 90.875 25.9219C74.75 25.9219 62.9688 39.6094 62.9688 55.3594ZM78.0781 64.8281C78.0781 53.7031 85.375 38.9688 96.25 37.5625C96.625 37.5625 97.1406 37.4375 97.5313 37.4375C102.1406 37.4375 105.2031 40.8906 105.8438 46.9063C107 58.9375 99.4531 73.0313 88.7031 75.5781C87.7969 75.8438 87.0313 75.8438 86.2656 75.8438C81.0156 75.8438 78.0781 71.2344 78.0781 64.8281ZM78.0781 64.8281 M181.8594 55.875C166.625 55.875 167.7813 73.0313 154.7188 73.1563C146.0156 73.4063 142.4375 65.4688 142.4375 59.7188C142.4375 52.0313 146.9063 45.5 154.5938 45.125C154.8438 45.125 155.1094 45.125 155.3594 45.125C163.4219 45.125 171.4844 52.5469 179.0469 52.5469C179.6875 52.5469 180.4531 52.4219 181.0938 52.2813C191.5781 50.2344 192.3594 40.25 192.3594 32.1875C192.3594 19.9063 186.2031 5.7031 171.3594 5.7031C164.7031 5.7031 158.1719 8.6406 158.1719 16.1875C158.1719 29.8906 175.2031 26.5625 180.0625 35.5156C181.5938 38.0781 180.9531 40.6406 178.6563 40.6406C178.0156 40.6406 177.25 40.3906 176.3594 40C172.6406 37.9531 164.8281 31.8125 155.75 31.8125C140.125 31.8125 127.9688 43.9688 127.9688 59.9688C127.9688 76.6094 140.3906 88 156 88C166.75 88 175.5781 80.0625 178.5313 70.0781C178.9063 68.5469 179.2969 65.7344 181.2188 66.5C182.625 67.1406 181.7344 69.5625 181.2188 71.3594C179.9375 74.5625 178.4063 77.125 178.5313 81.0938C178.6563 85.7031 182.75 88 186.8438 88C194.1406 88 197.5938 82.1094 197.5938 75.3281C197.5938 66.75 191.4531 55.875 181.8594 55.875ZM181.8594 55.875 M222.0156 56.7656C218.6875 56.7656 216.3906 53.9531 219.8438 48.8281C223.9375 42.6875 230.7188 38.9688 237.375 38.9688C240.4531 38.9688 241.5938 41.7969 240.0625 45.125C238.4063 49.3438 226.75 56.7656 222.0156 56.7656ZM203.9688 61.7656C203.4531 73.5313 208.7031 82.75 218.4375 86.3438C221.375 87.3594 225.0938 87.875 229.0625 87.875C236.6094 87.875 244.9219 85.9531 249.9219 82.875C260.7969 76.2188 253.375 61.7656 243.5156 62.9063C233.1563 64.0625 232.8906 74.2969 225.4688 75.5781C222.7813 76.2188 219.9688 74.4375 218.8125 72.25C216.6406 68.0313 220.4844 64.4531 225.4688 63.5469C235.7188 61.375 256.1875 56.7656 256.1875 41.6563C256.1875 33.0938 248.25 25.5313 237.7656 25.5313C236.9844 25.5313 236.3594 25.6563 235.7188 25.6563C216.7656 27.3281 204.8594 43.9688 203.9688 61.7656ZM203.9688 61.7656 M286.5469 71.3594C285.3906 72 284.1094 72.3906 283.0938 72.3906C280.4063 72.3906 278.6094 70.3438 279.8906 66.375C283.2188 55.75 300.5 47.4219 300.375 36.7969C300.2344 26.4375 289.6094 25.6563 282.4531 25.6563C274.6406 25.6563 265.0469 28.8594 265.0469 38.0781C265.0469 42.8125 269.3906 47.9375 274.25 47.9375C280.9063 47.9375 285.6406 40.25 288.5938 40.25C289.2344 40.25 289.6094 40.8906 289.6094 41.5313C289.6094 43.9688 261.9688 59.9688 261.9688 73.0313C261.9688 83.0156 269.6406 88 278.7344 88C300.625 88 299.8594 52.7969 309.0781 52.7969C315.7344 52.7969 312.6563 65.4688 312.6563 69.0625C312.6563 78.2656 315.7344 88.25 326.8594 88.25C337.75 88.25 341.0781 79.0469 342.7344 69.7031C344.0156 62.9063 344.7813 55.875 344.7813 48.8281C344.7813 39.2344 342.0938 25.5313 329.8125 25.5313C321.6094 25.6563 319.4375 31.8125 320.3438 36.6719C321.3594 44.0938 332.2344 46.0156 332.2344 62.0156C332.2344 64.8281 331.7344 73.1563 327.25 73.1563C320.3438 73.1563 322.25 58.6875 322.6406 54.3438C323.0313 46.9063 319.1875 38.8438 311.5 38.8438C296.2656 38.8438 296.2656 65.4688 286.5469 71.3594ZM286.5469 71.3594 M351.2188 10.9375C351.2188 16.7031 356.2188 21.0625 361.8438 21.0625C367.3594 21.0625 371.7031 17.0938 371.7031 11.3281C371.7031 5.7031 367.2188 0.9531 361.4688 0.9531C355.9531 0.9531 351.2188 5.5625 351.2188 10.9375ZM373.625 36.4219C373.625 29.375 368.25 25.9219 361.9688 25.9219C356.3438 25.9219 350.9688 29.375 351.2188 36.6719C351.4844 42.8125 358.5156 45.7656 358.5156 53.4375C358.5156 62.4063 351.2188 68.6719 350.9688 78.1406C350.9688 84.4219 356.2188 88 361.8438 88C370.4219 88 376.7031 83.2656 375.2813 74.8125C374.3906 68.6719 365.8125 66.5 365.8125 57.4063C365.8125 51.3906 373.625 45.125 373.625 36.4219ZM373.625 36.4219 M403.5938 43.4531C414.4844 43.4531 415.8906 57.4063 424.4688 58.8125C432.2656 60.0938 437.5156 56 439.1875 43.9688C440.4688 35.7813 441.1094 25.4063 430.2188 25.5313C426.5156 25.5313 421.6406 27.9688 421.3906 32.3125C421.0156 37.4375 423.1875 41.4063 425.3594 45.625C425.6094 46.1406 426.5156 47.6875 425.6094 48.1875C424.8438 48.7031 424.0781 47.6875 423.7031 47.1719C420.375 42.5625 411.0313 25.6563 398.8594 25.6563C391.0625 25.6563 383.7656 29.125 383.8906 40.125C384.0156 48.4531 390.4219 53.5625 390.7969 59.3281C391.4375 67.2656 381.9688 67.7813 381.9688 77.125C382.0938 84.1563 387.8594 88 395.5313 88C401.2969 88 407.9531 84.2813 408.0781 77.25C408.2031 65.4688 400.5313 62.4063 398.8594 53.4375C398.3594 49.7344 398.2188 43.4531 403.5938 43.4531ZM403.5938 43.4531 M460.0156 56.7656C456.6875 56.7656 454.3906 53.9531 457.8438 48.8281C461.9375 42.6875 468.7188 38.9688 475.375 38.9688C478.4531 38.9688 479.5938 41.7969 478.0625 45.125C476.4063 49.3438 464.75 56.7656 460.0156 56.7656ZM441.9688 61.7656C441.4531 73.5313 446.7031 82.75 456.4375 86.3438C459.375 87.3594 463.0938 87.875 467.0625 87.875C474.6094 87.875 482.9219 85.9531 487.9219 82.875C498.7969 76.2188 491.375 61.7656 481.5156 62.9063C471.1563 64.0625 470.8906 74.2969 463.4688 75.5781C460.7813 76.2188 457.9688 74.4375 456.8125 72.25C454.6406 68.0313 458.4844 64.4531 463.4688 63.5469C473.7188 61.375 494.1875 56.7656 494.1875 41.6563C494.1875 33.0938 486.25 25.5313 475.7656 25.5313C474.9844 25.5313 474.3594 25.6563 473.7188 25.6563C454.7656 27.3281 442.8594 43.9688 441.9688 61.7656ZM441.9688 61.7656"/></svg>
   </a>
   <nav class="nav-links" aria-label="Main">
-    <a href="/docs">Docs</a>
-    <a href="/pricing" aria-current="page">Pricing</a>
-    <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-header">Book a demo</a>
-    <a href="/login">Log in</a>
+    <a href="/docs">{{ i18n.t("nav.docs") }}</a>
+    <a href="/pricing" aria-current="page">{{ i18n.t("nav.pricing") }}</a>
+    <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-header">{{ i18n.t("public.book_a_demo") }}</a>
+    <a href="/login">{{ i18n.t("public.log_in") }}</a>
   </nav>
-  <a class="nav-cta" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-header">Get started</a>
+  <a class="nav-cta" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-header">{{ i18n.t("common.get_started") }}</a>
+  <details class="cw-menu cw-site-locale-menu">
+    <summary class="nav-locale-btn" data-locale-switch aria-label="{{ i18n.t("common.language") }}: {{ i18n.native_name() }}" title="{{ i18n.t("common.language") }}: {{ i18n.native_name() }}">{{ i18n.flag() }}</summary>
+    <div class="nav-locale-panel" role="menu">
+      <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="locale" value="en"><input type="hidden" name="return_to" value="/pricing"><button type="submit" class="cw-site-locale-option" role="menuitem" aria-current="{% if i18n.lang() == "en" %}true{% else %}false{% endif %}">🇺🇸 English</button></form>
+      <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/pricing"><button type="submit" class="cw-site-locale-option" role="menuitem" aria-current="{% if i18n.lang() == "ja" %}true{% else %}false{% endif %}">🇯🇵 日本語</button></form>
+      <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="locale" value="zh-CN"><input type="hidden" name="return_to" value="/pricing"><button type="submit" class="cw-site-locale-option" role="menuitem" aria-current="{% if i18n.lang() == "zh-CN" %}true{% else %}false{% endif %}">🇨🇳 简体中文</button></form>
+    </div>
+  </details>
   <a class="nav-icon-link" href="https://github.com/codewiresh/codewire" target="_blank" rel="noopener noreferrer" aria-label="Codewire on GitHub" title="Codewire on GitHub">
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
   </a>
@@ -61,11 +69,11 @@
 
 <nav class="menu" id="menu" aria-label="Menu">
   <ul>
-    <li><a href="/docs">Docs</a></li>
-    <li><a href="/pricing" aria-current="page">Pricing</a></li>
-    <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-menu">Book a demo</a></li>
-    <li><a href="/login">Log in</a></li>
-    <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-menu">Get started</a></li>
+    <li><a href="/docs">{{ i18n.t("nav.docs") }}</a></li>
+    <li><a href="/pricing" aria-current="page">{{ i18n.t("nav.pricing") }}</a></li>
+    <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-menu">{{ i18n.t("public.book_a_demo") }}</a></li>
+    <li><a href="/login">{{ i18n.t("public.log_in") }}</a></li>
+    <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-menu">{{ i18n.t("common.get_started") }}</a></li>
   </ul>
 </nav>
 
@@ -73,13 +81,13 @@
 
   <section class="pricing-hero-row" data-st="0" data-st-key="top" aria-labelledby="pricing-title">
     <div class="tile tile--light pricing-hero-tile">
-      <p class="kicker"><i aria-hidden="true"></i>Local VMs free forever · Cloud billed per second</p>
-      <h1 class="pricing-hero-title" id="pricing-title">Pricing</h1>
-      <p class="pricing-hero-lead"><strong>Security isn’t an enterprise upsell.</strong> Local VMs are free forever, and every plan — from Local to Ultra — includes our Credentials + Secrets Proxy and Network Egress Controls.</p>
+      <p class="kicker"><i aria-hidden="true"></i>{{ i18n.t("pricing.hero.kicker") }}</p>
+      <h1 class="pricing-hero-title" id="pricing-title">{{ i18n.t("pricing.hero.title") }}</h1>
+      <p class="pricing-hero-lead"><strong>{{ i18n.t("pricing.hero.lead_strong") }}</strong> {{ i18n.t("pricing.hero.lead_body") }}</p>
       <div class="pill-row">
-        <a class="pill pill--primary" href="#plans">View plans</a>
-        <a class="pill pill--secondary" href="#compare">Compare plans</a>
-        <a class="pill pill--secondary" href="#estimate">Calculator</a>
+        <a class="pill pill--primary" href="#plans">{{ i18n.t("pricing.hero.view_plans") }}</a>
+        <a class="pill pill--secondary" href="#compare">{{ i18n.t("pricing.hero.compare_plans") }}</a>
+        <a class="pill pill--secondary" href="#estimate">{{ i18n.t("pricing.hero.calculator") }}</a>
       </div>
     </div>
 
@@ -94,8 +102,8 @@
         <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>Amp</title><path d="M15.087 23.18L12.03 24l-2.097-7.823-5.738 5.738-2.251-2.251 5.718-5.719-7.769-2.082.82-3.057 11.294 3.08 3.08 11.295z" /><path d="M19.505 18.762l-3.057.82-2.564-9.573-9.572-2.564.819-3.057 11.295 3.079 3.08 11.295z" /><path d="M23.893 14.374l-3.057.82-2.565-9.572L8.7 3.057 9.52 0l11.295 3.08 3.079 11.294z" /></svg></li>
       </ul>
       <div class="pricing-byok-head">
-        <h2 class="pricing-byok-title">Bring your own subscription or API keys.</h2>
-        <p class="pricing-byok-copy">Use your existing Claude, Codex, Cursor, or provider API keys. Pay Codewire only for sandbox compute — keys stay outside the VM in our proxy.</p>
+        <h2 class="pricing-byok-title">{{ i18n.t("home.agents.title") }}</h2>
+        <p class="pricing-byok-copy">{{ i18n.t("pricing.byok.copy") }}</p>
       </div>
     </div>
   </section>
@@ -106,59 +114,59 @@
     <article class="tile tile--light pricing-plan-wide" aria-labelledby="plan-local-title">
       <div class="pricing-plan-intro">
         <header class="pricing-plan-head">
-          <h3 id="plan-local-title">Local sandboxes</h3>
-          <p class="pricing-plan-price">Free forever</p>
+          <h3 id="plan-local-title">{{ i18n.t("pricing.local.title") }}</h3>
+          <p class="pricing-plan-price">{{ i18n.t("pricing.local.price") }}</p>
         </header>
-        <p class="pricing-plan-copy">Run isolated Linux VMs on your own machine with full credential proxy and network egress controls. No account needed.</p>
+        <p class="pricing-plan-copy">{{ i18n.t("pricing.local.copy") }}</p>
         <div class="pricing-local-controls">
           <div class="hero-install-bar">
             <code id="pricing-install-command">curl -fsSL https://get.codewire.sh | sh</code>
             <button type="button" class="mini-copy cw-site-copy" data-copy-target="pricing-install-command" data-umami-event="cta-copy-install-command" data-umami-event-location="pricing-local" aria-label="Copy install command">
               <svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>
               <svg class="ok" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>
-              <span data-copy-label>Copy</span>
+              <span data-copy-label>{{ i18n.t("home.qs.copy") }}</span>
             </button>
           </div>
           <p class="pricing-agent-row">
-            <span>Or hand it to your agent:</span>
-            <button type="button" class="pill pill--secondary cw-site-copy" data-umami-event="cta-copy-install-prompt" data-umami-event-location="pricing-local" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then run `cw setup --local` to install the local VM runtime. Create a local VM for this project with `cw create --local --name app --path .`. If a host requirement is missing, cw names it and its fix. Docs for agents: https://codewire.sh/docs/llms.txt">Copy install prompt</button>
+            <span>{{ i18n.t("pricing.local.or_agent") }}</span>
+            <button type="button" class="pill pill--secondary cw-site-copy" data-umami-event="cta-copy-install-prompt" data-umami-event-location="pricing-local" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then run `cw setup --local` to install the local VM runtime. Create a local VM for this project with `cw create --local --name app --path .`. If a host requirement is missing, cw names it and its fix. Docs for agents: https://codewire.sh/docs/llms.txt">{{ i18n.t("home.qs.copy_prompt") }}</button>
           </p>
         </div>
       </div>
       <ul class="pricing-feats">
-        <li>Open source · Linux, macOS, and Windows</li>
-        <li>Unlimited VMs, as many as your machine can run</li>
-        <li>Credentials + Secrets Proxy (Keychain / Secret Service)</li>
-        <li>Network Egress Controls on every VM</li>
-        <li>Your project folder mounted live</li>
-        <li>Docker and systemd inside every VM</li>
-        <li>Claude Code, Codex, and every CLI agent supported</li>
+        <li>{{ i18n.t("pricing.local.f1") }}</li>
+        <li>{{ i18n.t("pricing.local.f2") }}</li>
+        <li>{{ i18n.t("pricing.local.f3") }}</li>
+        <li>{{ i18n.t("pricing.local.f4") }}</li>
+        <li>{{ i18n.t("pricing.local.f5") }}</li>
+        <li>{{ i18n.t("pricing.local.f6") }}</li>
+        <li>{{ i18n.t("pricing.local.f7") }}</li>
       </ul>
     </article>
 
     {% let payg_limits = self.plan_limits("payg") -%}{% let pro_limits = self.plan_limits("pro") -%}{% let max_limits = self.plan_limits("max") -%}{% let ultra_limits = self.plan_limits("ultra") -%}<ul class="pricing-cloud-grid">
       <li class="tile tile--light pricing-plan-card">
         <header class="pricing-plan-head">
-          <h3 id="plan-payg-title">Pay as you go</h3>
-          <p class="pricing-plan-price">$0 / month</p>
+          <h3 id="plan-payg-title">{{ i18n.t("pricing.payg.title") }}</h3>
+          <p class="pricing-plan-price">{{ i18n.t("pricing.payg.price") }}</p>
         </header>
         <p class="pricing-plan-copy">{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up — no card required to start. Then pay{% else %}Pay{% endif %} per second, only while your sandboxes run{% if signup_credit.is_none() %}. Card required{% endif %}.</p>
-        <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">{{ i18n.t("pricing.payg.cta") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>{{ payg_limits.sandboxes_card_line() }}</li>
           <li>{{ payg_limits.create_rate_card_line() }}</li>
           <li>{{ payg_limits.machine_card_line() }}</li>
-          <li>Credentials + Secrets Proxy included</li>
-          <li>Network Egress Controls included</li>
-          <li>Instant HTTPS preview URLs</li>
-          <li>No monthly fee</li>
+          <li>{{ i18n.t("pricing.shared.cred_proxy") }}</li>
+          <li>{{ i18n.t("pricing.shared.egress") }}</li>
+          <li>{{ i18n.t("pricing.shared.previews") }}</li>
+          <li>{{ i18n.t("pricing.payg.no_monthly") }}</li>
         </ul>
       </li>
 
       <li class="tile tile--light pricing-plan-card">
         <header class="pricing-plan-head">
           <h3 id="plan-pro-title">Pro</h3>
-          <p class="pricing-plan-price">$40 / month</p>
+          <p class="pricing-plan-price">{{ i18n.t("pricing.pro.price") }}</p>
         </header>
         <div class="pricing-multiplier">
           <div class="pricing-multiplier-head">
@@ -170,16 +178,16 @@
             <span class="pricing-multiplier-bonus"></span>
           </div>
         </div>
-        <p class="pricing-plan-copy">$100/mo of included cloud compute every billing cycle, then pay per second.</p>
-        <a class="pill pill--primary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <p class="pricing-plan-copy">{{ i18n.t("pricing.pro.copy") }}</p>
+        <a class="pill pill--primary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">{{ i18n.t("pricing.pro.cta") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
-          <li>$100/mo included compute allowance</li>
+          <li>{{ i18n.t("pricing.pro.allowance") }}</li>
           <li>{{ pro_limits.sandboxes_card_line() }}</li>
           <li>{{ pro_limits.create_rate_card_line() }}</li>
           <li>{{ pro_limits.machine_card_line() }}</li>
           <li>{{ pro_limits.teammates_card_line() }}</li>
-          <li>Credentials + Secrets Proxy included</li>
-          <li>Network Egress Controls included</li>
+          <li>{{ i18n.t("pricing.shared.cred_proxy") }}</li>
+          <li>{{ i18n.t("pricing.shared.egress") }}</li>
         </ul>
       </li>
 
@@ -187,9 +195,9 @@
         <header class="pricing-plan-head">
           <div class="pricing-plan-head-row">
             <h3 id="plan-max-title">Max</h3>
-            <span class="pricing-plan-badge">Recommended</span>
+            <span class="pricing-plan-badge">{{ i18n.t("pricing.max.badge") }}</span>
           </div>
-          <p class="pricing-plan-price">$100 / month</p>
+          <p class="pricing-plan-price">{{ i18n.t("pricing.max.price") }}</p>
         </header>
         <div class="pricing-multiplier">
           <div class="pricing-multiplier-head">
@@ -201,23 +209,23 @@
             <span class="pricing-multiplier-bonus"></span>
           </div>
         </div>
-        <p class="pricing-plan-copy">$250/mo of included cloud compute every billing cycle, with unlimited sandboxes and teammates.</p>
-        <a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <p class="pricing-plan-copy">{{ i18n.t("pricing.max.copy") }}</p>
+        <a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">{{ i18n.t("pricing.max.cta") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
-          <li>$250/mo included compute allowance</li>
+          <li>{{ i18n.t("pricing.max.allowance") }}</li>
           <li>{{ max_limits.sandboxes_card_line() }}</li>
           <li>{{ max_limits.create_rate_card_line() }}</li>
           <li>{{ max_limits.machine_card_line() }}</li>
           <li>{{ max_limits.teammates_card_line() }}</li>
-          <li>Credentials + Secrets Proxy included</li>
-          <li>Network Egress Controls included</li>
+          <li>{{ i18n.t("pricing.shared.cred_proxy") }}</li>
+          <li>{{ i18n.t("pricing.shared.egress") }}</li>
         </ul>
       </li>
 
       <li class="tile tile--light pricing-plan-card">
         <header class="pricing-plan-head">
           <h3 id="plan-ultra-title">Ultra</h3>
-          <p class="pricing-plan-price">$500 / month</p>
+          <p class="pricing-plan-price">{{ i18n.t("pricing.ultra.price") }}</p>
         </header>
         <div class="pricing-multiplier">
           <div class="pricing-multiplier-head">
@@ -229,16 +237,16 @@
             <span class="pricing-multiplier-bonus"></span>
           </div>
         </div>
-        <p class="pricing-plan-copy">$1,250/mo of included cloud compute every billing cycle, with unlimited sandboxes and teammates.</p>
-        <a class="pill pill--primary" href="/signup?plan=ultra" data-umami-event="cta-plan-select" data-umami-event-plan="ultra">Choose Ultra<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <p class="pricing-plan-copy">{{ i18n.t("pricing.ultra.copy") }}</p>
+        <a class="pill pill--primary" href="/signup?plan=ultra" data-umami-event="cta-plan-select" data-umami-event-plan="ultra">{{ i18n.t("pricing.ultra.cta") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
-          <li>$1,250/mo included compute allowance</li>
+          <li>{{ i18n.t("pricing.ultra.allowance") }}</li>
           <li>{{ ultra_limits.sandboxes_card_line() }}</li>
           <li>{{ ultra_limits.create_rate_card_line() }}</li>
           <li>{{ ultra_limits.machine_card_line() }}</li>
           <li>{{ ultra_limits.teammates_card_line() }}</li>
-          <li>Credentials + Secrets Proxy included</li>
-          <li>Network Egress Controls included</li>
+          <li>{{ i18n.t("pricing.shared.cred_proxy") }}</li>
+          <li>{{ i18n.t("pricing.shared.egress") }}</li>
         </ul>
       </li>
     </ul>
@@ -246,22 +254,22 @@
     <article class="tile tile--light pricing-plan-wide" aria-labelledby="plan-custom-title">
       <div class="pricing-plan-intro">
         <header class="pricing-plan-head">
-          <h3 id="plan-custom-title">Custom</h3>
-          <p class="pricing-plan-price">Talk to us</p>
+          <h3 id="plan-custom-title">{{ i18n.t("pricing.custom.title") }}</h3>
+          <p class="pricing-plan-price">{{ i18n.t("pricing.custom.price") }}</p>
         </header>
-        <p class="pricing-plan-copy">Install Codewire on your own infrastructure, or run high-volume fleets with dedicated support.</p>
+        <p class="pricing-plan-copy">{{ i18n.t("pricing.custom.copy") }}</p>
         <div class="pill-row">
-          <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-custom">Book a demo<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
-          <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-plan-select" data-umami-event-plan="custom">Email us</a>
+          <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-custom">{{ i18n.t("public.book_a_demo") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+          <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-plan-select" data-umami-event-plan="custom">{{ i18n.t("pricing.custom.email") }}</a>
         </div>
       </div>
       <ul class="pricing-feats">
-        <li>Cluster setup on your own infrastructure</li>
-        <li>Self-hosted control plane</li>
-        <li>Bigger machines (up to 32 vCPU · 128 GB RAM)</li>
-        <li>Volume pricing for companies small and large</li>
-        <li>EU and US data residency</li>
-        <li>SSO and audit logs</li>
+        <li>{{ i18n.t("pricing.custom.f1") }}</li>
+        <li>{{ i18n.t("pricing.custom.f2") }}</li>
+        <li>{{ i18n.t("pricing.custom.f3") }}</li>
+        <li>{{ i18n.t("pricing.custom.f4") }}</li>
+        <li>{{ i18n.t("pricing.custom.f5") }}</li>
+        <li>{{ i18n.t("pricing.custom.f6") }}</li>
       </ul>
     </article>
   </section>
@@ -269,8 +277,8 @@
   <section class="tile tile--light pricing-compare-tile" id="compare" data-st="2" data-st-key="safety" aria-labelledby="compare-title">
     <div class="pricing-compare-head">
       <div class="statement-block">
-        <h2 class="statement statement--lg" id="compare-title">Compare plans.</h2>
-        <p class="statement-sub">Every level gets full VM isolation, Credentials + Secrets Proxy, and Network Egress Controls — never locked behind an enterprise tier.</p>
+        <h2 class="statement statement--lg" id="compare-title">{{ i18n.t("pricing.compare.title") }}</h2>
+        <p class="statement-sub">{{ i18n.t("pricing.compare.sub") }}</p>
       </div>
     </div>
 
@@ -446,9 +454,9 @@
     <form class="pricing-calc-row" aria-label="Sandbox price calculator" data-pricing-estimator data-rate-cpu="{{ rates.cpu }}" data-rate-memory="{{ rates.memory }}" data-rate-disk="{{ rates.disk }}">
       <div class="tile tile--light pricing-calc-card">
         <div class="statement-block">
-          <p class="kicker"><i aria-hidden="true"></i>Calculator</p>
-          <h2 class="statement statement--lg" id="estimate-title">Price a sandbox.</h2>
-          <p class="statement-sub">Pick a size, or set each resource yourself. You pay per second while a sandbox runs, and nothing while it’s stopped.</p>
+          <p class="kicker"><i aria-hidden="true"></i>{{ i18n.t("pricing.hero.calculator") }}</p>
+          <h2 class="statement statement--lg" id="estimate-title">{{ i18n.t("pricing.calc.title") }}</h2>
+          <p class="statement-sub">{{ i18n.t("pricing.calc.sub") }}</p>
         </div>
 
         <div class="seg-pills" role="group" aria-label="Common sizes" hidden data-pricing-controls>
@@ -476,16 +484,16 @@
           </div>
         </div>
 
-        <p class="pricing-calc-note">A sandbox can have up to 16 vCPU, 32 GB of memory and 200 GB of disk on standard plans.</p>
+        <p class="pricing-calc-note">{{ i18n.t("pricing.calc.note") }}</p>
       </div>
 
       <div class="tile tile--dark pricing-calc-card">
         <div class="seg-pills" role="group" aria-label="Show the price per" hidden data-pricing-controls>
-          <button type="button" class="cw-site-segment" data-period="second" aria-pressed="false">Second</button>
-          <button type="button" class="cw-site-segment" data-period="hour" aria-pressed="true">Hour</button>
-          <button type="button" class="cw-site-segment" data-period="day" aria-pressed="false">Day</button>
-          <button type="button" class="cw-site-segment" data-period="week" aria-pressed="false">Week</button>
-          <button type="button" class="cw-site-segment" data-period="month" aria-pressed="false">Month</button>
+          <button type="button" class="cw-site-segment" data-period="second" aria-pressed="false">{{ i18n.t("pricing.calc.second") }}</button>
+          <button type="button" class="cw-site-segment" data-period="hour" aria-pressed="true">{{ i18n.t("pricing.calc.hour") }}</button>
+          <button type="button" class="cw-site-segment" data-period="day" aria-pressed="false">{{ i18n.t("pricing.calc.day") }}</button>
+          <button type="button" class="cw-site-segment" data-period="week" aria-pressed="false">{{ i18n.t("pricing.calc.week") }}</button>
+          <button type="button" class="cw-site-segment" data-period="month" aria-pressed="false">{{ i18n.t("pricing.calc.month") }}</button>
         </div>
 
         <p class="pricing-total"><output for="estimate-cpu estimate-memory estimate-disk" data-pricing-cost="total">{{ rates.total }}</output> <span class="pricing-total-unit" data-pricing-period-label>per hour</span></p>
@@ -502,16 +510,16 @@
           </table>
         </div>
 
-        <p class="pricing-calc-note">Billed per second on the sandbox’s size while it runs. A month is 730 hours.</p>
+        <p class="pricing-calc-note">{{ i18n.t("pricing.calc.billing_note") }}</p>
         <a class="pill pill--primary" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-calculator">{% if let Some(credit) = signup_credit %}Start with {{ credit }} of free compute{% else %}Start building{% endif %}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
       </div>
     </form>
     {%- else -%}
     <div class="tile tile--light pricing-calc-card">
       <div class="statement-block">
-        <p class="kicker"><i aria-hidden="true"></i>Calculator</p>
-        <h2 class="statement statement--lg" id="estimate-title">Price a sandbox.</h2>
-        <p class="statement-sub">Prices can’t be shown right now.</p>
+        <p class="kicker"><i aria-hidden="true"></i>{{ i18n.t("pricing.hero.calculator") }}</p>
+        <h2 class="statement statement--lg" id="estimate-title">{{ i18n.t("pricing.calc.title") }}</h2>
+        <p class="statement-sub">{{ i18n.t("pricing.calc.unavailable") }}</p>
       </div>
     </div>
     {%- endif %}
@@ -520,18 +528,18 @@
   <section class="tile tile--light pricing-faq-tile" id="questions" data-st="4" data-st-key="open" aria-labelledby="faq-title">
     <div class="statement-block">
       <p class="kicker"><i aria-hidden="true"></i>FAQ</p>
-      <h2 class="statement statement--lg" id="faq-title">Questions.</h2>
+      <h2 class="statement statement--lg" id="faq-title">{{ i18n.t("pricing.faq.title") }}</h2>
     </div>
     <dl class="pricing-faq-grid">
-      <div><dt>Do local VMs cost anything?</dt><dd>No. A local VM runs on your own machine and is never billed. <a href="/docs/install">Download the Codewire CLI</a> to run sandboxes as local VMs.</dd></div>
-      <div><dt>Are Credentials + Secrets Proxy and Network Egress Controls on every plan?</dt><dd>Yes. Both are included on every level — Local, Pay as you go, Pro, Max, Ultra, and Custom. Security controls are never gated behind an enterprise tier.</dd></div>
-      <div><dt>Where do the sandboxes run?</dt><dd>On a private network of bare-metal machines in Amsterdam, Netherlands, and Frankfurt, Germany. Locations in the US are coming soon.</dd></div>
-      <div><dt>How does billing work?</dt><dd>Your organization keeps a balance. Running sandboxes draw it down per second at the rates above. Paid plans include a monthly compute allowance.</dd></div>
-      <div><dt>What do I get for free?</dt><dd>{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up (no card required to start), and local sandboxes are always free.{% else %}Local sandboxes are always free. In the cloud you pay only while your sandboxes run.{% endif %} Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
-      <div><dt>What happens if my balance runs out?</dt><dd>Without a card, or if a top-up fails, new sandboxes and starts are refused at once, and running sandboxes stop after 24 hours. Their storage is kept.</dd></div>
-      <div><dt>Do credits expire?</dt><dd>No.</dd></div>
-      <div><dt>Do agents or teammates cost extra?</dt><dd>No. Agents are processes in your sandboxes, and teammates are included within your plan’s limit (unlimited on Max, Ultra, and Custom).</dd></div>
-      <div><dt>What if I want to run Codewire myself?</dt><dd>Codewire is <a href="https://github.com/codewiresh/codewire">open source</a>. You can run it on a Kubernetes cluster. If you’d like our help, email <a href="mailto:hello@codewire.sh">hello@codewire.sh</a>.</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q1") }}</dt><dd>No. A local VM runs on your own machine and is never billed. <a href="/docs/install">Download the Codewire CLI</a> to run sandboxes as local VMs.</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q2") }}</dt><dd>{{ i18n.t("pricing.faq.a2") }}</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q3") }}</dt><dd>{{ i18n.t("pricing.faq.a3") }}</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q4") }}</dt><dd>{{ i18n.t("pricing.faq.a4") }}</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q5") }}</dt><dd>{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up (no card required to start), and local sandboxes are always free.{% else %}Local sandboxes are always free. In the cloud you pay only while your sandboxes run.{% endif %} Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q6") }}</dt><dd>{{ i18n.t("pricing.faq.a6") }}</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q7") }}</dt><dd>{{ i18n.t("pricing.faq.a7") }}</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q8") }}</dt><dd>{{ i18n.t("pricing.faq.a8") }}</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q9") }}</dt><dd>Codewire is <a href="https://github.com/codewiresh/codewire">open source</a>. You can run it on a Kubernetes cluster. If you’d like our help, email <a href="mailto:hello@codewire.sh">hello@codewire.sh</a>.</dd></div>
     </dl>
   </section>
 
@@ -539,11 +547,11 @@
     <section class="tile tile--light cta-strip" aria-labelledby="access-title">
       <div class="cta-left">
         <h2 id="access-title">{% if let Some(credit) = signup_credit %}Start with {{ credit }} of free compute.{% else %}Start building.{% endif %}</h2>
-        <p>Sign up to set up your organization and billing now. Local sandboxes stay free forever.</p>
+        <p>{{ i18n.t("pricing.cta.sub") }}</p>
       </div>
       <div class="cta-right">
-        <a class="pill pill--primary" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-footer">Get started</a>
-        <a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-footer">Book a demo</a>
+        <a class="pill pill--primary" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-footer">{{ i18n.t("common.get_started") }}</a>
+        <a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-footer">{{ i18n.t("public.book_a_demo") }}</a>
       </div>
     </section>
 
@@ -553,9 +561,9 @@
       </div>
       <footer class="site-footer">
         <span>© 2026 Codewire</span>
-        <span>Open source · AGPL-3.0 / MIT</span>
+        <span>{{ i18n.t("home.footer.oss") }}</span>
         <div class="footer-navs">
-          <nav aria-label="Legal"><ul><li><a href="/privacy">Privacy</a></li><li><a href="/terms">Terms</a></li></ul></nav>
+          <nav aria-label="Legal"><ul><li><a href="/privacy">{{ i18n.t("nav.privacy") }}</a></li><li><a href="/terms">{{ i18n.t("nav.terms") }}</a></li></ul></nav>
         </div>
         <span>codewire.sh</span>
       </footer>

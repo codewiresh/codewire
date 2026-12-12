@@ -923,10 +923,13 @@ fn the_design_fixtures_are_what_the_home_renders() {
             assert!(fixture.contains(shell), "{name} lacks {shell}");
         }
     }
+    let i18n = crate::i18n::I18n::default();
+    assert_eq!(i18n.t("account_home.breadcrumb"), "home");
+    assert_eq!(i18n.t("account_home.title"), "Welcome to Codewire");
     let page = include_str!("../../templates/account-home.html");
     for shell in [
-        r#"<div class="cw-console-breadcrumb"><strong>home</strong></div>"#,
-        r#"<header class="cw-page-header"><div class="cw-list-title"><h1 class="cw-page-title">Welcome to Codewire</h1></div></header>"#,
+        r#"<div class="cw-console-breadcrumb"><strong>{{ view.i18n.t("account_home.breadcrumb") }}</strong></div>"#,
+        r#"<header class="cw-page-header"><div class="cw-list-title"><h1 class="cw-page-title">{{ view.i18n.t("account_home.title") }}</h1></div></header>"#,
         r#"<link rel="stylesheet" href="/assets/codewire/routes/billing-admin-v1.css">"#,
         r#"<link rel="stylesheet" href="/assets/codewire/routes/overview-v1.css">"#,
         r#"<body class="cw-body" data-route="overview">"#,

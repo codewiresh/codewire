@@ -4,7 +4,7 @@
 {% let is_signup_complete = view.action == "/signup/complete/_actions/complete" %}
 {% let is_link_confirm = view.action == "/login/link/_actions/confirm" %}
 {% let has_turnstile = (is_signup || is_signup_complete) && !view.turnstile_site_key.is_empty() %}
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
@@ -27,14 +27,14 @@
       </a>
       <section class="cw-auth-panel" aria-labelledby="auth-title">
         <header class="cw-auth-header">
-          <h1 id="auth-title" class="cw-page-title">{% if view.preview_sign_in %}Sign in to view preview{% else if is_login %}Log in to Codewire{% else %}{{ view.title }}{% endif %}</h1>
+          <h1 id="auth-title" class="cw-page-title">{% if view.preview_sign_in %}{{ view.i18n.t("auth.preview.title") }}{% else if is_login %}{{ view.i18n.t("auth.login.title") }}{% else %}{{ view.title }}{% endif %}</h1>
           {% if view.preview_sign_in %}
-          <p class="cw-auth-copy">You'll return to the preview after signing in.</p>
+          <p class="cw-auth-copy">{{ view.i18n.t("auth.preview.copy") }}</p>
           {% endif %}
           {% if is_login %}
-          <p class="cw-auth-switch">Don't have an account? <a href="{{ view.secondary_url }}">Sign up.</a></p>
+          <p class="cw-auth-switch">{{ view.i18n.t("auth.no_account") }} <a href="{{ view.secondary_url }}">{{ view.i18n.t("auth.sign_up_link") }}</a></p>
           {% else if is_signup %}
-          <p class="cw-auth-switch">Already have an account? <a href="{{ view.secondary_url }}">Sign in.</a></p>
+          <p class="cw-auth-switch">{{ view.i18n.t("auth.have_account") }} <a href="{{ view.secondary_url }}">{{ view.i18n.t("auth.sign_in_link") }}</a></p>
           {% if !view.invitation_email.is_empty() %}
           <p class="cw-auth-copy">Your invitation is for <strong>{{ view.invitation_email }}</strong>. Sign up with that address.</p>
           {% endif %}
@@ -75,13 +75,13 @@
           {% endif %}
           {% if view.show_name %}
           <div class="cw-field">
-            <label class="cw-label" for="name">Name</label>
+            <label class="cw-label" for="name">{{ view.i18n.t("auth.name") }}</label>
             <input class="cw-input cw-input--large" id="name" name="name" autocomplete="name" required>
           </div>
           {% endif %}
           {% if view.show_email %}
           <div class="cw-field">
-            <label class="cw-label" for="email">Email</label>
+            <label class="cw-label" for="email">{{ view.i18n.t("auth.email") }}</label>
             <input class="cw-input cw-input--large" id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
           </div>
           {% endif %}

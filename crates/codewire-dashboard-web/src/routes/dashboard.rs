@@ -175,6 +175,7 @@ fn build_dashboard_view(
     }
     let has_organizations = !organizations.is_empty();
     let user_name = identity.display_name().to_owned();
+    let preferred_locale = identity.preferred_locale();
     DashboardView {
         account_id: identity.id,
         user_name,
@@ -207,6 +208,9 @@ fn build_dashboard_view(
         support_mailto: state.support_mailto.clone(),
         updates_enabled: state.updates.is_some(),
         updates_active: false,
+        i18n: crate::i18n::I18n::new(
+            preferred_locale.unwrap_or_else(|| crate::i18n::Locale::from_headers(headers)),
+        ),
     }
 }
 
@@ -314,6 +318,11 @@ fn shell_from_organizations(
         support_mailto: state.support_mailto.clone(),
         updates_enabled: state.updates.is_some(),
         updates_active: false,
+        i18n: crate::i18n::I18n::new(
+            identity
+                .preferred_locale()
+                .unwrap_or_else(|| crate::i18n::Locale::from_headers(headers)),
+        ),
     }
 }
 

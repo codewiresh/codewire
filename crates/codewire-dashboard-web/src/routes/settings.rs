@@ -1190,6 +1190,7 @@ mod tests {
             support_mailto: String::new(),
             updates_enabled: false,
             updates_active: false,
+            i18n: Default::default(),
         }
     }
 

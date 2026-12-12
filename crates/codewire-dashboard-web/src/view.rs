@@ -173,6 +173,7 @@ pub(crate) struct AuthFormView {
     /// On an invite-only server the IdP admits the invitation's sign-up with
     /// no Turnstile, reason or invite code (#4121).
     pub(crate) invited: bool,
+    pub(crate) i18n: crate::i18n::I18n,
 }
 
 impl fmt::Debug for AuthFormView {
@@ -1099,6 +1100,8 @@ pub(crate) struct DashboardView {
     pub(crate) updates_enabled: bool,
     /// Currently viewing the signed-in Updates page, so the sidebar marks it active.
     pub(crate) updates_active: bool,
+    /// Resolved UI locale and translation helper for this request.
+    pub(crate) i18n: crate::i18n::I18n,
 }
 
 impl DashboardView {

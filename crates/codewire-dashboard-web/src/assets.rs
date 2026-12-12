@@ -532,6 +532,8 @@ mod tests {
                 include_str!("../../../packages/codewire-design/reference/fixtures/home.html"),
                 crate::templates::HomeTemplate {
                     public_origin: "https://codewire.sh".into(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render()
                 .unwrap(),
@@ -542,6 +544,8 @@ mod tests {
                     public_origin: "https://codewire.sh".into(),
                     signup_credit: None,
                     rates: Some(crate::public_rates::fixture_rates()),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render()
                 .unwrap(),
@@ -554,6 +558,8 @@ mod tests {
                     public_origin: "https://codewire.sh".into(),
                     signup_credit: None,
                     rates: None,
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render()
                 .unwrap(),
@@ -562,6 +568,8 @@ mod tests {
                 include_str!("../../../packages/codewire-design/reference/fixtures/privacy.html"),
                 crate::templates::PrivacyTemplate {
                     public_origin: "https://codewire.sh".into(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render()
                 .unwrap(),
@@ -570,6 +578,8 @@ mod tests {
                 include_str!("../../../packages/codewire-design/reference/fixtures/terms.html"),
                 crate::templates::TermsTemplate {
                     public_origin: "https://codewire.sh".into(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render()
                 .unwrap(),
@@ -579,6 +589,7 @@ mod tests {
                 crate::templates::UpdatesTemplate {
                     public_origin: "https://codewire.sh".into(),
                     posts: Some(std::sync::Arc::new(crate::updates_connect::fixture_posts())),
+                    i18n: Default::default(),
                 }
                 .render()
                 .unwrap(),
@@ -590,6 +601,7 @@ mod tests {
                 crate::templates::UpdatesTemplate {
                     public_origin: "https://codewire.sh".into(),
                     posts: None,
+                    i18n: Default::default(),
                 }
                 .render()
                 .unwrap(),
@@ -853,6 +865,8 @@ mod tests {
         let home = versioned(
             &crate::templates::HomeTemplate {
                 public_origin: "https://codewire.sh".into(),
+                i18n: Default::default(),
+                csrf_token: Default::default(),
             }
             .render()
             .unwrap(),
@@ -1266,6 +1280,10 @@ mod tests {
                 .replace(
                     r#"<a class="cw-brand cw-console-brand" href="/dashboard/">"#,
                     r#"<a class="cw-brand cw-console-brand" href="index.html">"#,
+                )
+                .replace(
+                    r#"<input type="hidden" name="csrf_token" value="">"#,
+                    r#"<input type="hidden" name="csrf_token" value="fixture-csrf">"#,
                 )
                 .replace(
                     r#"<form method="post" action="/settings/_actions/sign-out" data-sign-out><input type="hidden" name="_csrf" value="">"#,

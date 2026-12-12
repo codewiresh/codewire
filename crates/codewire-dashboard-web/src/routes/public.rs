@@ -33,9 +33,15 @@ struct VerifyEmailResponse {
 }
 
 /// The homepage, which a shared cache keeps one copy of (#5054).
-pub(super) async fn home(State(state): State<AppState>) -> Response {
+pub(super) async fn home(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: crate::i18n::I18n,
+) -> Response {
     let mut response = render_public_home_page(HomeTemplate {
         public_origin: state.public_origin.clone(),
+        i18n,
+        csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
     });
     if response.status() == StatusCode::OK {
         response.headers_mut().insert(
@@ -46,26 +52,44 @@ pub(super) async fn home(State(state): State<AppState>) -> Response {
     response
 }
 
-pub(super) async fn pricing(State(state): State<AppState>) -> Response {
+pub(super) async fn pricing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: crate::i18n::I18n,
+) -> Response {
     let credit = crate::billing_connect::signup_credit_nano_eur(&state).await;
     render_public_page(PricingTemplate {
         public_origin: state.public_origin.clone(),
         signup_credit: crate::billing_connect::signup_credit_text(credit),
         rates: crate::public_rates::public_rates(&state).await,
+        i18n,
+        csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
     })
 }
 
 /// The privacy policy: public, the same signed in or out.
-pub(super) async fn privacy(State(state): State<AppState>) -> Response {
+pub(super) async fn privacy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: crate::i18n::I18n,
+) -> Response {
     render_public_page(PrivacyTemplate {
         public_origin: state.public_origin.clone(),
+        i18n,
+        csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
     })
 }
 
 /// The terms of service: public, the same signed in or out.
-pub(super) async fn terms(State(state): State<AppState>) -> Response {
+pub(super) async fn terms(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: crate::i18n::I18n,
+) -> Response {
     render_public_page(TermsTemplate {
         public_origin: state.public_origin.clone(),
+        i18n,
+        csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
     })
 }
 
@@ -79,6 +103,7 @@ pub(super) async fn updates(
     State(state): State<AppState>,
     Query(query): Query<UpdatesQuery>,
     headers: HeaderMap,
+    i18n: crate::i18n::I18n,
 ) -> Response {
     let Some(updates) = state.updates.clone() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -104,6 +129,7 @@ pub(super) async fn updates(
         UpdatesTemplate {
             public_origin: state.public_origin.clone(),
             posts,
+            i18n,
         },
         updates.site().media_origin(),
     )
@@ -282,6 +308,8 @@ mod tests {
                 "/",
                 HomeTemplate {
                     public_origin: origin(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render(),
             ),
@@ -292,6 +320,8 @@ mod tests {
                     public_origin: origin(),
                     signup_credit: None,
                     rates: None,
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render(),
             ),
@@ -300,6 +330,8 @@ mod tests {
                 "/privacy",
                 PrivacyTemplate {
                     public_origin: origin(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render(),
             ),
@@ -308,6 +340,8 @@ mod tests {
                 "/terms",
                 TermsTemplate {
                     public_origin: origin(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
                 }
                 .render(),
             ),
@@ -317,6 +351,7 @@ mod tests {
                 UpdatesTemplate {
                     public_origin: origin(),
                     posts: None,
+                    i18n: Default::default(),
                 }
                 .render(),
             ),

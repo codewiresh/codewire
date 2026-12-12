@@ -104,6 +104,7 @@ fn admin_audit_template_escapes_sensitive_upstream_fields() {
         support_mailto: String::new(),
         updates_enabled: false,
         updates_active: false,
+        i18n: Default::default(),
     };
     let logs = vec![AuditLogRow {
         occurred: "Just now".into(),
@@ -478,6 +479,7 @@ fn admin_accounts_template_escapes_access_request_fields() {
         support_mailto: String::new(),
         updates_enabled: false,
         updates_active: false,
+        i18n: Default::default(),
     };
     let accounts = vec![AccountAccessView {
         id: "user-safe".into(),
@@ -565,6 +567,7 @@ fn admin_account_access_formats_microsecond_timestamps_as_dates() {
         support_mailto: String::new(),
         updates_enabled: false,
         updates_active: false,
+        i18n: Default::default(),
     };
     let accounts = vec![AccountAccessView {
         id: "user-micro".into(),
@@ -649,6 +652,7 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         support_mailto: String::new(),
         updates_enabled: false,
         updates_active: false,
+        i18n: Default::default(),
     };
     let account = |id: &str, email_verified: bool| AccountAccessView {
         id: id.into(),
@@ -747,6 +751,7 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         support_mailto: String::new(),
         updates_enabled: false,
         updates_active: false,
+        i18n: Default::default(),
     };
     let account = |id: &str, suspended: bool, own: bool| AccountAccessView {
         id: id.into(),

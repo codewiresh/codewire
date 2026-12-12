@@ -34,6 +34,7 @@ mod organization_governance;
 mod organizations;
 mod personal_api_keys;
 mod personal_secrets;
+pub(crate) mod preferences;
 mod presets;
 mod public;
 pub(crate) mod sandbox_audit;
@@ -80,6 +81,7 @@ pub(crate) use organization_context::remember_organization;
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .merge(public_routes())
+        .merge(preferences::router())
         .merge(account_routes())
         .merge(onboarding_routes())
         .merge(admin_routes())

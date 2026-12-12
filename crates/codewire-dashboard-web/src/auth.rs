@@ -45,6 +45,8 @@ pub(crate) struct IdentityUser {
     cloud_activated: bool,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    preferred_locale: Option<String>,
     #[serde(skip)]
     skip_2fa_setup: bool,
 }
@@ -83,6 +85,12 @@ impl IdentityUser {
 
     pub(crate) fn created_at(&self) -> &str {
         &self.created_at
+    }
+
+    pub(crate) fn preferred_locale(&self) -> Option<crate::i18n::Locale> {
+        self.preferred_locale
+            .as_deref()
+            .and_then(crate::i18n::Locale::from_code)
     }
 }
 
@@ -232,6 +240,7 @@ mod tests {
             onboarding_completed: true,
             cloud_activated: true,
             created_at: String::new(),
+            preferred_locale: None,
             skip_2fa_setup: false,
         };
         assert!(matches!(

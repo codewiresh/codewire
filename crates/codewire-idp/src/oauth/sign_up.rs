@@ -346,6 +346,7 @@ async fn complete_signup(
         onboarding_completed: false,
         cloud_activated,
         created_at: format_time(created_at),
+        preferred_locale: None,
     };
 
     if !enabled {

@@ -1296,6 +1296,7 @@ fn auth_form_response(
 ) -> Response {
     let csrf = page_csrf_token(headers);
     view.csrf_token = csrf.clone();
+    view.i18n = crate::i18n::I18n::new(crate::i18n::Locale::from_headers(headers));
     if (view.action == SIGNUP_ACTION || view.action == SIGNUP_COMPLETE_ACTION) && !view.invited {
         view.turnstile_site_key = state.turnstile_site_key.clone();
     }
@@ -1384,6 +1385,7 @@ fn base_view(query: AuthQuery) -> AuthFormView {
         invitation_token: String::new(),
         invitation_email: String::new(),
         invited: false,
+        i18n: Default::default(),
     }
 }
 
@@ -1766,7 +1768,10 @@ mod tests {
         let (origin, server) = serve_dashboard().await;
 
         let continuation = preview_continuation();
-        let body = login_page(&origin, &[("return_to", &continuation)]).await;
+        let body = login_page(&origin, &[("return_to", &continuation)])
+            .await
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'");
         for fragment in [PREVIEW_TITLE, PREVIEW_HEADING, PREVIEW_CONTEXT] {
             assert!(body.contains(fragment), "missing {fragment}");
         }
@@ -1980,7 +1985,8 @@ mod tests {
         let fixture = include_str!(
             "../../../../packages/codewire-design/reference/fixtures/login-preview.html"
         );
-        for html in [product.as_str(), fixture] {
+        let product_normalized = product.replace("&#39;", "'").replace("&#x27;", "'");
+        for html in [product_normalized.as_str(), fixture] {
             let mut from = 0;
             for fragment in [
                 PREVIEW_TITLE,

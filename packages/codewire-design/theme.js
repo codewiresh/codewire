@@ -6,7 +6,19 @@
   const PALETTE_KEY = 'codewire-palette';
   const DEFAULT_PALETTE = 'slate-cream';
   const NEXT = { system: 'light', light: 'dark', dark: 'system' };
-  const MODE_NAMES = { system: 'System', light: 'Light', dark: 'Dark' };
+  const MODE_NAMES_BY_LANG = {
+    en: { system: 'System', light: 'Light', dark: 'Dark' },
+    ja: { system: 'システム', light: 'ライト', dark: 'ダーク' },
+    'zh-CN': { system: '系统', light: '浅色', dark: '深色' },
+  };
+  const modeNames = () => {
+    const lang = (document.documentElement.lang || 'en').trim();
+    if (lang in MODE_NAMES_BY_LANG) return MODE_NAMES_BY_LANG[lang];
+    const primary = lang.split('-')[0].toLowerCase();
+    if (primary === 'ja') return MODE_NAMES_BY_LANG.ja;
+    if (primary === 'zh') return MODE_NAMES_BY_LANG['zh-CN'];
+    return MODE_NAMES_BY_LANG.en;
+  };
   const PALETTES = {
     'slate-cream': 'Slate Cream',
     'enterprise-cream': 'Enterprise Cream',
@@ -46,13 +58,14 @@
   // Settings mode pills ([data-theme-mode]), Settings palette cards ([data-palette-choice]),
   // and the Settings live summary ([data-appearance-status]).
   const sync = () => {
+    const names = modeNames();
     document.querySelectorAll('[data-theme-switch]').forEach((button) => {
       button.dataset.themeCurrent = choice;
       const value = button.querySelector('[data-theme-value]');
       const label = button.querySelector('[data-theme-label]');
-      if (value) value.textContent = MODE_NAMES[choice];
-      else if (label) label.textContent = 'Theme: ' + MODE_NAMES[choice];
-      else button.setAttribute('aria-label', 'Theme: ' + MODE_NAMES[choice] + '. Switch theme');
+      if (value) value.textContent = names[choice];
+      else if (label) label.textContent = 'Theme: ' + names[choice];
+      else button.setAttribute('aria-label', 'Theme: ' + names[choice] + '. Switch theme');
     });
     document.querySelectorAll('[data-theme-mode]').forEach((button) => {
       button.setAttribute('aria-pressed', String(button.getAttribute('data-theme-mode') === choice));
@@ -61,7 +74,7 @@
       button.setAttribute('aria-pressed', String(button.getAttribute('data-palette-choice') === palette));
     });
     document.querySelectorAll('[data-appearance-status]').forEach((node) => {
-      node.textContent = PALETTES[palette] + ' · ' + MODE_NAMES[choice];
+      node.textContent = PALETTES[palette] + ' · ' + names[choice];
     });
   };
 

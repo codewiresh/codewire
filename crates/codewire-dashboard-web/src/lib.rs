@@ -35,6 +35,7 @@ mod environment_sources;
 mod error;
 mod github_check;
 mod hosts_connect;
+pub(crate) mod i18n;
 mod live_connect;
 mod mailto;
 mod mesh_connect;
@@ -103,6 +104,7 @@ pub fn app(config: Config) -> Router {
         ))
         .merge(playground::router())
         .with_state(state)
+        .layer(axum::middleware::from_fn(i18n::resolve_locale))
         .layer(axum::middleware::map_response(
             security::mark_unmarked_responses_private,
         ))
