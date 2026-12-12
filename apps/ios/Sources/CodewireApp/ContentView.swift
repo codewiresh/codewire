@@ -13,7 +13,7 @@ struct ContentView: View {
             }
         }
         .task {
-            auth.checkExistingToken()
+            await auth.checkExistingToken()
         }
     }
 }

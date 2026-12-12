@@ -1,6 +1,21 @@
+import Foundation
+import CodewireKit
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(SwiftUI)
 import SwiftUI
-import CodewireKit
+#else
+/// Minimal stand-ins so AuthViewModel builds and runs unit tests on Linux
+/// hosts where SwiftUI and Combine are unavailable.
+protocol ObservableObject: AnyObject {}
+
+@propertyWrapper
+struct Published<Value> {
+    var wrappedValue: Value
+    init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
+}
+#endif
 #if canImport(AuthenticationServices) && canImport(UIKit)
 import AuthenticationServices
 import UIKit
@@ -20,6 +35,9 @@ final class AuthViewModel: ObservableObject {
     private(set) var baseURL: URL
     private(set) var client: CodewireClient
     private var tokenStore: TokenStore
+    private let session: HTTPSession
+    private var refreshTask: Task<Void, Never>?
+    private var refreshGeneration: UInt64 = 0
 
     #if DEBUG
     private static let environmentPreferenceKey = "codewire.ios.debug.endpoint"
@@ -32,7 +50,8 @@ final class AuthViewModel: ObservableObject {
 
     init(
         environment: CodewireEndpoint? = nil,
-        tokenStore: TokenStore? = nil
+        tokenStore: TokenStore? = nil,
+        session: HTTPSession = URLSession.shared
     ) {
         #if DEBUG
         let selected = environment ?? Self.selectedDebugEnvironment()
@@ -42,8 +61,17 @@ final class AuthViewModel: ObservableObject {
         #endif
         self.environment = selected
         self.baseURL = selected.baseURL
-        self.tokenStore = tokenStore ?? KeychainTokenStore(account: selected.keychainAccount)
-        self.client = CodewireClient(baseURL: selected.baseURL)
+        self.session = session
+        self.tokenStore = tokenStore ?? Self.defaultTokenStore(for: selected)
+        self.client = CodewireClient(baseURL: selected.baseURL, session: session)
+    }
+
+    private static func defaultTokenStore(for environment: CodewireEndpoint) -> TokenStore {
+        #if canImport(Security)
+        KeychainTokenStore(account: environment.keychainAccount)
+        #else
+        InMemoryTokenStore()
+        #endif
     }
 
     #if DEBUG
@@ -53,13 +81,13 @@ final class AuthViewModel: ObservableObject {
         Self.saveDebugEnvironment(environment)
         self.environment = environment
         baseURL = environment.baseURL
-        client = CodewireClient(baseURL: environment.baseURL)
-        tokenStore = KeychainTokenStore(account: environment.keychainAccount)
+        client = CodewireClient(baseURL: environment.baseURL, session: session)
+        tokenStore = Self.defaultTokenStore(for: environment)
         accessToken = nil
         signIn = nil
         isAuthenticated = false
         error = nil
-        checkExistingToken()
+        Task { await checkExistingToken() }
     }
 
     private static func selectedDebugEnvironment() -> CodewireEndpoint {
@@ -76,7 +104,13 @@ final class AuthViewModel: ObservableObject {
     }
     #endif
 
-    func checkExistingToken() {
+    func checkExistingToken() async {
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        guard !isLoading, !isAuthenticated else { return }
+
         do {
             guard let stored = try tokenStore.load() else { return }
             guard stored.expiresAt <= Date() else {
@@ -89,14 +123,29 @@ final class AuthViewModel: ObservableObject {
             }
 
             isLoading = true
-            Task {
-                defer { isLoading = false }
+            refreshGeneration &+= 1
+            let generation = refreshGeneration
+            let baseURL = baseURL
+            let session = session
+            let tokenStore = tokenStore
+            // Unstructured so cancelling one caller's view task does not drop a
+            // rotated refresh token before it is saved or abort sibling waiters.
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.refreshGeneration == generation {
+                        self.isLoading = false
+                        self.refreshTask = nil
+                    }
+                }
                 do {
                     var refreshed = try await OIDCFlow.refresh(
                         baseURL: baseURL,
                         clientID: OIDCFlow.nativeClientID,
-                        refreshToken: refreshToken
+                        refreshToken: refreshToken,
+                        session: session
                     )
+                    guard !Task.isCancelled, self.refreshGeneration == generation else { return }
                     if refreshed.refreshToken == nil {
                         refreshed = TokenInfo(
                             accessToken: refreshed.accessToken,
@@ -105,20 +154,23 @@ final class AuthViewModel: ObservableObject {
                         )
                     }
                     try tokenStore.save(refreshed)
-                    completeLogin(refreshed)
+                    self.completeLogin(refreshed)
                 } catch {
+                    guard !Task.isCancelled, self.refreshGeneration == generation else { return }
                     do {
                         try tokenStore.delete()
                     } catch {
                         // The expired credential remains unusable in memory;
                         // surface the persistence failure without exposing it.
                     }
-                    accessToken = nil
-                    signIn = nil
-                    isAuthenticated = false
+                    self.accessToken = nil
+                    self.signIn = nil
+                    self.isAuthenticated = false
                     self.error = "Your session expired. Please sign in again."
                 }
             }
+            refreshTask = task
+            await task.value
         } catch {
             accessToken = nil
             signIn = nil
@@ -194,7 +246,8 @@ final class AuthViewModel: ObservableObject {
             let token = try await OIDCFlow.exchangeNativeAuthorizationCode(
                 baseURL: baseURL,
                 code: code,
-                verifier: request.verifier
+                verifier: request.verifier,
+                session: session
             )
             try tokenStore.save(token)
             completeLogin(token)
@@ -218,6 +271,10 @@ final class AuthViewModel: ObservableObject {
             self.error = "Unable to sign out. Please try again."
             return
         }
+        refreshGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        isLoading = false
         accessToken = nil
         signIn = nil
         isAuthenticated = false
@@ -227,26 +284,30 @@ final class AuthViewModel: ObservableObject {
         // End the sign-in on the server as well, so a copy of either token
         // stops working. Best effort: this device has already forgotten it.
         let baseURL = baseURL
+        let session = session
         Task.detached {
             if let refreshToken = stored.refreshToken, !refreshToken.isEmpty {
                 try? await OIDCFlow.revoke(
                     baseURL: baseURL,
                     clientID: OIDCFlow.nativeClientID,
                     token: refreshToken,
-                    tokenTypeHint: "refresh_token"
+                    tokenTypeHint: "refresh_token",
+                    session: session
                 )
             }
             try? await OIDCFlow.revoke(
                 baseURL: baseURL,
                 clientID: OIDCFlow.nativeClientID,
                 token: stored.accessToken,
-                tokenTypeHint: "access_token"
+                tokenTypeHint: "access_token",
+                session: session
             )
         }
     }
 
     private func completeLogin(_ token: TokenInfo) {
         let baseURL = baseURL
+        let session = session
         signIn = SignIn(
             token: token,
             store: tokenStore,
@@ -254,7 +315,8 @@ final class AuthViewModel: ObservableObject {
                 try await OIDCFlow.refresh(
                     baseURL: baseURL,
                     clientID: OIDCFlow.nativeClientID,
-                    refreshToken: refreshToken
+                    refreshToken: refreshToken,
+                    session: session
                 )
             },
             renewed: { [weak self] renewed in
@@ -278,5 +340,4 @@ private final class AuthorizationPresentationContext: NSObject, ASWebAuthenticat
         ?? ASPresentationAnchor()
     }
 }
-#endif
 #endif

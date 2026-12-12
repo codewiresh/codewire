@@ -3,9 +3,9 @@ import Foundation
 import PackageDescription
 
 // Keep the manifest unconditional because xtool strips env vars during
-// evaluation. CodewireApp sources are guarded with #if canImport(SwiftUI), and
-// the SwiftTerm product dependency is platform-conditional so Linux host tests
-// can run without Apple CoreText.
+// evaluation. SwiftUI views in CodewireApp are guarded with
+// #if canImport(SwiftUI), and the SwiftTerm product dependency is
+// platform-conditional so Linux host tests can run without Apple CoreText.
 //
 // `xtool dev`: builds everything for iOS via --swift-sdk darwin.
 //
@@ -63,6 +63,11 @@ let package = Package(
             name: "CodewireKitTests",
             dependencies: ["CodewireKit"],
             path: "Tests/CodewireKitTests"
+        ),
+        .testTarget(
+            name: "CodewireAppTests",
+            dependencies: ["CodewireApp", "CodewireKit"],
+            path: "Tests/CodewireAppTests"
         ),
     ] + (rustShell ? [
         .binaryTarget(
