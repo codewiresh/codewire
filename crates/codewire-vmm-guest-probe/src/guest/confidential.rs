@@ -471,7 +471,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
         &verity_params,
     )
     .context("activate dm-verity over confidential CWIMAGE1")?;
-    image_attach::mount_verified_device(Path::new("/dev/mapper/cw-conf-image"))?;
+    image_attach::mount_verified_device(Path::new("/dev/mapper/cw-conf-image"), &verity.root_hash)?;
 
     // 3. Mount unified root generation & Docker data on encrypted /state and
     //    publish measured CWRUNTM1 (verified strictly against init_data).

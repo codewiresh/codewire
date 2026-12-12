@@ -25,8 +25,16 @@ use crate::{SetupHeader, SetupImage, Sha256Value};
 
 /// The record of the build this VM's root generation sits on.
 const RECORD_NAME: &str = "image-build";
+/// The record of the measured `dm-verity` root hash this confidential VM's
+/// root generation sits on (`For #76`).
+const VERITY_RECORD_NAME: &str = "image-verity";
 
-static ATTACHED: OnceLock<()> = OnceLock::new();
+enum AttachedMode {
+    Standard,
+    ConfidentialVerity(String),
+}
+
+static ATTACHED: OnceLock<AttachedMode> = OnceLock::new();
 
 /// The overlay's lower: the image disk's when attached, else the root disk's.
 pub(super) fn lower_path(root_lower: &'static str) -> &'static str {
@@ -67,13 +75,13 @@ pub(super) fn mount(others: &[&Path]) -> Result<()> {
         "noload",
     )
     .context("mount the image disk read-only")?;
-    let _ = ATTACHED.set(());
+    let _ = ATTACHED.set(AttachedMode::Standard);
     Ok(())
 }
 
 /// Mounts an already-verified `dm-verity` image mapper device read-only at
 /// `/image` for confidential SEV-SNP guests (`For #76`).
-pub(super) fn mount_verified_device(device: &Path) -> Result<()> {
+pub(super) fn mount_verified_device(device: &Path, verity_root_hash: &str) -> Result<()> {
     validate_block_device(device)?;
     create_dir(Path::new(IMAGE_DISK_MOUNT), 0o755)?;
     let source = device
@@ -87,7 +95,9 @@ pub(super) fn mount_verified_device(device: &Path) -> Result<()> {
         "noload",
     )
     .context("mount the dm-verity image disk read-only")?;
-    let _ = ATTACHED.set(());
+    let _ = ATTACHED.set(AttachedMode::ConfidentialVerity(
+        verity_root_hash.to_owned(),
+    ));
     Ok(())
 }
 
@@ -125,8 +135,17 @@ pub(super) fn bind_first_boot(header: &SetupHeader) -> Result<()> {
     }
 }
 
-/// A later boot's check: the attached disk is still the recorded build.
+/// A later boot's check: the attached disk is still the recorded build (or, for
+/// confidential `dm-verity` image disks, matches the measured verity root hash
+/// recorded on first boot).
 pub(super) fn verify_recorded() -> Result<()> {
+    if let Some(AttachedMode::ConfidentialVerity(verity_root_hash)) = ATTACHED.get() {
+        return verify_or_record_verity_at(
+            Path::new(ROOT_MOUNT_PATH),
+            Path::new(IMAGE_DISK_MOUNT),
+            verity_root_hash,
+        );
+    }
     let bytes = read_bounded(&Path::new(ROOT_MOUNT_PATH).join(RECORD_NAME), READ_LIMIT)
         .context("read the recorded image disk build")?;
     let text = std::str::from_utf8(&bytes).context("the image disk record is not text")?;
@@ -137,6 +156,37 @@ pub(super) fn verify_recorded() -> Result<()> {
     let disk = Sha256Value::parse_hex(disk).context("the recorded image disk id")?;
     let build_id = parse_build_id(build).context("the recorded build id")?;
     check_marker(disk, build_id)
+}
+
+fn verify_or_record_verity_at(
+    root_mount: &Path,
+    image_mount: &Path,
+    verity_root_hash: &str,
+) -> Result<()> {
+    let parsed = Sha256Value::parse_hex(verity_root_hash)
+        .context("validate confidential image dm-verity root hash")?;
+    let marker = read_bounded(&image_mount.join(COMPLETION_FILE), 4096)
+        .context("read the confidential dm-verity image disk marker")?;
+    ensure!(
+        !marker.is_empty(),
+        "the confidential dm-verity image disk marker is empty"
+    );
+    let record_path = root_mount.join(VERITY_RECORD_NAME);
+    let expected = format!("{parsed}\n");
+    match read_bounded(&record_path, READ_LIMIT) {
+        Ok(bytes) => {
+            ensure!(
+                bytes == expected.as_bytes(),
+                "confidential image dm-verity root hash changed across boots; refusing to reuse existing overlay state"
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            write_durable(&record_path, expected.as_bytes(), 0o400)
+                .context("record the confidential dm-verity image root hash")
+        }
+        Err(err) => Err(err).context("read the recorded confidential dm-verity image root hash"),
+    }
 }
 
 fn check_marker(disk: Sha256Value, build_id: BuildId) -> Result<()> {
@@ -181,5 +231,31 @@ mod tests {
         assert_eq!(parse_build_id(build), Some(build_id));
         assert_eq!(parse_build_id("zz"), None);
         assert_eq!(parse_build_id(&"g".repeat(32)), None);
+    }
+
+    #[test]
+    fn confidential_verity_record_writes_once_and_rejects_root_hash_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_mount = dir.path().join("generation");
+        let image_mount = dir.path().join("image");
+        std::fs::create_dir_all(&root_mount).unwrap();
+        std::fs::create_dir_all(&image_mount).unwrap();
+        std::fs::write(image_mount.join(COMPLETION_FILE), b"complete\n").unwrap();
+
+        let hash_a = Sha256Value::calculate(b"image-a").to_string();
+        let hash_b = Sha256Value::calculate(b"image-b").to_string();
+
+        // First boot records the measured dm-verity root hash.
+        verify_or_record_verity_at(&root_mount, &image_mount, &hash_a).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root_mount.join(VERITY_RECORD_NAME)).unwrap(),
+            format!("{hash_a}\n")
+        );
+
+        // Second boot with the same measured dm-verity root hash succeeds.
+        verify_or_record_verity_at(&root_mount, &image_mount, &hash_a).unwrap();
+
+        // Changing the dm-verity root hash against existing overlay state fails closed.
+        assert!(verify_or_record_verity_at(&root_mount, &image_mount, &hash_b).is_err());
     }
 }
