@@ -173,6 +173,16 @@ fn main() {
         }
         return;
     }
+    // A hosted Sandbox's readiness probe (#6207), before any configuration,
+    // Store or Tokio runtime: stats the readiness marker directly so the probe
+    // needs no shell and never wakes a suspended VM.
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == "__pod-runtime-ready")
+    {
+        std::process::exit(codewire_cli::run_pod_runtime_ready_from(std::env::args_os()));
+    }
     // A hosted Sandbox's init container, before any configuration, Store or
     // runtime: its exact command is all it takes (#4000).
     #[cfg(target_os = "linux")]

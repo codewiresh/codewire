@@ -891,12 +891,48 @@ async fn dispatch_packets<B: EgressBroker>(
         };
         let broker = Arc::clone(&broker);
         dials.spawn(async move {
+            // Keep broker.authorize_tcp first so refusal telemetry (#7479) always
+            // records blocked attempts, then enforce the worker's own
+            // unconditional protected-range floor (#4000) before connecting.
             let upstream = match broker.authorize_tcp(tcp_flow).await {
-                Ok(()) => broker.connect_tcp(tcp_flow).await.ok(),
-                Err(_) => None,
+                Ok(()) if !worker_forbids_destination(tcp_flow.destination.ip()) => {
+                    broker.connect_tcp(tcp_flow).await.ok()
+                }
+                _ => None,
             };
             (flow, packet, upstream)
         });
+    }
+}
+
+/// Unconditional worker-side protected-range floor (#4000): even if a broker
+/// implementation ever returned `Allow` or resolved one of these addresses,
+/// the packet worker refuses to connect to or advertise link-local/metadata,
+/// loopback, unspecified, multicast, reserved, or the `192.0.2.0/24` transit
+/// prefix. RFC 1918 cluster Service ranges remain governed by the broker so
+/// pinned `platform_peers` still connect on `eth0`.
+pub(crate) fn worker_forbids_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            a == 0
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (a == 192 && b == 0 && c == 2)
+                || v4.is_multicast()
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return worker_forbids_destination(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
     }
 }
 
@@ -911,7 +947,7 @@ async fn answer_dns_question<B: EgressBroker>(
     broker: Arc<B>,
     outbound: mpsc::Sender<Vec<u8>>,
 ) -> Result<(), NetworkSessionError> {
-    let answer = broker
+    let mut answer = broker
         .resolve_dns(&question)
         .await
         .unwrap_or_else(|error| BrokerDnsAnswer {
@@ -922,6 +958,17 @@ async fn answer_dns_question<B: EgressBroker>(
             },
             ttl_seconds: 0,
         });
+    let forbidden_dns = match answer.answer {
+        DnsAnswer::Ipv4(v4) => worker_forbids_destination(IpAddr::V4(v4)),
+        DnsAnswer::Ipv6(v6) => worker_forbids_destination(IpAddr::V6(v6)),
+        _ => false,
+    };
+    if forbidden_dns {
+        answer = BrokerDnsAnswer {
+            answer: DnsAnswer::NameError,
+            ttl_seconds: 0,
+        };
+    }
     let response =
         build_ipv4_dns_response(&question, answer.answer, answer.ttl_seconds, NETWORK_MTU)
             .map_err(|_| NetworkSessionError::Engine)?;
@@ -2060,5 +2107,81 @@ mod tests {
             sum = (sum & u32::from(u16::MAX)) + (sum >> 16);
         }
         !(sum as u16)
+    }
+
+    #[test]
+    fn worker_floor_forbids_protected_ranges_and_allows_public_and_platform_peers() {
+        for forbidden in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.169.254",
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.5",
+            "192.0.2.6",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = forbidden.parse().unwrap();
+            assert!(
+                worker_forbids_destination(ip),
+                "expected worker floor to forbid {forbidden}"
+            );
+        }
+        for allowed in [
+            "198.51.100.12",
+            "203.0.113.10",
+            "10.44.76.238",
+            "10.44.173.213",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !worker_forbids_destination(ip),
+                "expected worker floor to allow {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_floor_blocks_dns_answer_even_when_broker_returns_imds() {
+        struct ImDsBroker;
+        #[async_trait]
+        impl EgressBroker for ImDsBroker {
+            async fn authorize_tcp(&self, _flow: TcpFlow) -> io::Result<()> {
+                Ok(())
+            }
+            async fn connect_tcp(&self, _flow: TcpFlow) -> io::Result<BoxedBrokerStream> {
+                panic!("connect_tcp must not be called for worker-forbidden IP");
+            }
+            async fn resolve_dns(&self, _question: &DnsQuestion) -> io::Result<BrokerDnsAnswer> {
+                Ok(BrokerDnsAnswer {
+                    answer: DnsAnswer::Ipv4(Ipv4Addr::new(169, 254, 169, 254)),
+                    ttl_seconds: 60,
+                })
+            }
+        }
+
+        let raw_query = dns_query_packet(WORKER_IP, 53, "metadata.example");
+        let question =
+            parse_ipv4_dns_question(&raw_query, WORKER_IP, DNS_MESSAGE_LIMIT).expect("dns query");
+        let (tx, mut rx) = mpsc::channel(1);
+        answer_dns_question(question, Arc::new(ImDsBroker), tx)
+            .await
+            .expect("dns reply");
+        let packet = rx.recv().await.expect("dns response packet");
+        // IPv4 (20) + UDP (8) + DNS header (12): RCODE is low 4 bits of byte 3 of DNS header.
+        let rcode = packet[20 + 8 + 3] & 0x0f;
+        assert_eq!(rcode, 3, "expected NXDOMAIN (3) for IMDS DNS answer");
     }
 }

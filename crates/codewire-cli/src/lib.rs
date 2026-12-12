@@ -55,6 +55,8 @@ mod output;
 mod platform_cw_runtime;
 #[cfg(target_os = "linux")]
 mod pod_api_proxy;
+#[cfg(unix)]
+mod pod_runtime_ready;
 #[cfg(target_os = "linux")]
 mod pod_tailnet;
 mod presentation;
@@ -86,6 +88,8 @@ pub use hosted_exec::run_hosted_exec_from;
 pub use platform_cw_runtime::redirect_from as redirect_platform_cw_default_from;
 #[cfg(target_os = "linux")]
 pub use platform_cw_runtime::run_from as run_platform_cw_runtime_from;
+#[cfg(unix)]
+pub use pod_runtime_ready::run_pod_runtime_ready_from;
 #[cfg(target_os = "linux")]
 pub use snapshot_clear::run_snapshot_clear_from;
 
