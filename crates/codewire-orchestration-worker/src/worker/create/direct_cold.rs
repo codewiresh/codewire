@@ -495,59 +495,19 @@ async fn create_fresh_direct_cold_slot(
         },
     )?;
 
-    // Run access-stack setup in parallel with PVC acquisition (pre-provisioned
-    // blank PVC lease or snapshot pre-bind when applicable) + Pod creation
-    // without holding an open Postgres transaction across kube-apiserver latency.
-    let ((pvc_name, pvc_uid, pod_uid, leased_blank), ()) = await_external_mutation(async {
-        let pod_pvc_fut = async {
-            let (pvc_name, pvc_uid, leased_blank) = acquire_direct_cold_pvc(
-                kube,
-                authority.pool(),
-                pvcs_api,
-                &placement.namespace,
-                env_id,
-                &objects.pvc_name,
-                &objects.pvc,
-                require_kvm,
-                ready_timeout,
-            )
-            .await?;
-            if leased_blank {
-                set_pod_workspace_pvc_claim(&mut objects.pod, &pvc_name)?;
-            }
-            match pods_api.create(&PostParams::default(), &objects.pod).await {
-                Ok(created_pod) => {
-                    let pod_uid = created_pod
-                        .metadata
-                        .uid
-                        .filter(|u| !u.is_empty())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "created direct cold Pod {} missing UID",
-                                objects.slot_name
-                            )
-                        })?;
-                    Ok((pvc_name, pvc_uid, pod_uid, leased_blank))
-                }
-                Err(err) => {
-                    // Best-effort cleanup of the newly created or leased PVC; reconciler sweeps any remnant.
-                    let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
-                    if leased_blank {
-                        let _ = delete_blank_pvc_row(authority.pool(), &pvc_uid).await;
-                    }
-                    Err(anyhow::anyhow!(
-                        "create direct cold Pod {}: {err}",
-                        objects.slot_name
-                    ))
-                }
-            }
-        };
-        let access_fut = async {
-            runtime.ensure_access(placement, intent).await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(pod_pvc_fut, access_fut)
-    })
+    let (pvc_name, pvc_uid, pod_uid, leased_blank) = provision_direct_cold_slot_objects(
+        kube,
+        pods_api,
+        pvcs_api,
+        runtime,
+        authority,
+        placement,
+        env_id,
+        intent,
+        &mut objects,
+        require_kvm,
+        ready_timeout,
+    )
     .await?;
 
     let claim_name = direct_claim_name(env_id);
@@ -651,10 +611,96 @@ async fn create_fresh_direct_cold_slot(
     })
 }
 
+/// Provision the direct cold PVC (with `ensure_access` in parallel), wait for
+/// snapshot-backed PVCs to pre-bind under `authority` (outside the 30s
+/// `await_external_mutation` cap), and create the direct Pod.
+#[allow(clippy::too_many_arguments)]
+async fn provision_direct_cold_slot_objects(
+    kube: &kube::Client,
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    placement: &Placement,
+    env_id: &str,
+    intent: &RenderingIntent,
+    objects: &mut crate::sandbox::direct_pool::DirectSlotObjects,
+    require_kvm: bool,
+    ready_timeout: Duration,
+) -> anyhow::Result<(String, String, String, bool)> {
+    let ((pvc_name, pvc_uid, leased_blank, prebind), ()) = await_external_mutation(async {
+        let pvc_fut = acquire_direct_cold_pvc(
+            kube,
+            authority.pool(),
+            pvcs_api,
+            &placement.namespace,
+            env_id,
+            &objects.pvc_name,
+            &objects.pvc,
+            require_kvm,
+        );
+        let access_fut = async {
+            runtime.ensure_access(placement, intent).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(pvc_fut, access_fut)
+    })
+    .await?;
+
+    if prebind
+        && let Err(err) = authority
+            .run_while_authoritative_for_states(
+                CREATE_MUTATION_STATES,
+                wait_for_snapshot_pvc_bound(pvcs_api, &pvc_name, &pvc_uid, ready_timeout),
+            )
+            .await
+    {
+        // Best-effort cleanup of the newly created PVC when pre-bind fails or authority is lost.
+        let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+        if is_authority_lost(&err) {
+            let _ = runtime.delete_access(placement, env_id).await;
+        }
+        return Err(err);
+    }
+
+    if leased_blank {
+        set_pod_workspace_pvc_claim(&mut objects.pod, &pvc_name)?;
+    }
+
+    let pod_uid = match await_external_mutation(async {
+        let created_pod = pods_api
+            .create(&PostParams::default(), &objects.pod)
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("create direct cold Pod {}: {err}", objects.slot_name)
+            })?;
+        created_pod
+            .metadata
+            .uid
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("created direct cold Pod {} missing UID", objects.slot_name)
+            })
+    })
+    .await
+    {
+        Ok(uid) => uid,
+        Err(err) => {
+            // Best-effort cleanup of the newly created or leased PVC; reconciler sweeps any remnant.
+            let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            if leased_blank {
+                let _ = delete_blank_pvc_row(authority.pool(), &pvc_uid).await;
+            }
+            return Err(err);
+        }
+    };
+
+    Ok((pvc_name, pvc_uid, pod_uid, leased_blank))
+}
+
 /// Lease a pre-provisioned `Bound` blank PVC matching `pvc_template` when one
-/// is available; otherwise create `default_pvc_name` on demand. Snapshot-backed
-/// PVCs on KVM/local-storage clusters are pre-bound before Pod creation so
-/// `kube-scheduler` places the Pod directly on the PV's node.
+/// is available; otherwise create `default_pvc_name` on demand. Returns
+/// `(pvc_name, pvc_uid, leased_blank, should_prebind)`.
 #[allow(clippy::too_many_arguments)]
 async fn acquire_direct_cold_pvc(
     kube: &kube::Client,
@@ -665,8 +711,7 @@ async fn acquire_direct_cold_pvc(
     default_pvc_name: &str,
     pvc_template: &PersistentVolumeClaim,
     require_kvm: bool,
-    ready_timeout: Duration,
-) -> anyhow::Result<(String, String, bool)> {
+) -> anyhow::Result<(String, String, bool, bool)> {
     if let Some((storage_class, size_gib)) = blank_pvc_lease_key(pvc_template) {
         match lease_ready_blank_pvc(pool, namespace, &storage_class, size_gib, env_id).await {
             Ok(Some(leased)) => {
@@ -686,7 +731,7 @@ async fn acquire_direct_cold_pvc(
                         node = %leased.node_name,
                         "create: leased pre-provisioned blank PVC"
                     );
-                    return Ok((leased.pvc_name, leased.pvc_uid, true));
+                    return Ok((leased.pvc_name, leased.pvc_uid, true, false));
                 }
                 tracing::warn!(
                     env = env_id,
@@ -727,15 +772,7 @@ async fn acquire_direct_cold_pvc(
         .uid
         .filter(|u| !u.is_empty())
         .ok_or_else(|| anyhow::anyhow!("created direct cold PVC {default_pvc_name} missing UID"))?;
-    if prebind
-        && let Err(err) =
-            wait_for_snapshot_pvc_bound(pvcs_api, default_pvc_name, &pvc_uid, ready_timeout).await
-    {
-        // Best-effort cleanup of the newly created PVC when pre-bind fails before Pod creation.
-        let _ = delete_with_uid(pvcs_api, default_pvc_name, &pvc_uid).await;
-        return Err(err);
-    }
-    Ok((default_pvc_name.to_owned(), pvc_uid, false))
+    Ok((default_pvc_name.to_owned(), pvc_uid, false, prebind))
 }
 
 #[allow(clippy::too_many_arguments)]

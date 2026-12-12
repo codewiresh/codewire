@@ -12,8 +12,6 @@
 //! `delete_incarnation_resources` and leaves the untouched prior incarnation
 //! intact.
 
-use std::time::Duration;
-
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use kube::api::{Api, PostParams};
 use tokio::sync::watch;
@@ -112,53 +110,31 @@ pub(super) async fn stage_and_wait_restored_direct_slot(
     let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, env);
     let require_kvm = ctx.sandbox_cfg.runtime_profile == RUNTIME_PROFILE_STANDARD
         || ctx.sandbox_cfg.standard_runtime.is_some();
-    let ((pvc_uid, pod_uid), ()) = await_external_mutation(async {
-        let pod_pvc_fut = async {
-            let pvc_uid = ensure_staged_direct_pvc(
-                kube,
-                &pvcs_api,
-                &pvc_name,
-                &objects.pvc,
-                require_kvm,
-                ready_timeout,
-            )
-            .await?;
-            let pod_uid = match pods_api.get_opt(&slot_name).await? {
-                Some(existing) => {
-                    if existing.metadata.deletion_timestamp.is_some() {
-                        anyhow::bail!("staged direct restore Pod {slot_name} is terminating");
-                    }
-                    existing
-                        .metadata
-                        .uid
-                        .filter(|u| !u.is_empty())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "existing staged direct restore Pod {slot_name} missing UID"
-                            )
-                        })?
-                }
-                None => pods_api
-                    .create(&PostParams::default(), &objects.pod)
-                    .await
-                    .map_err(|err| {
-                        anyhow::anyhow!("create staged direct restore Pod {slot_name}: {err}")
-                    })?
-                    .metadata
-                    .uid
-                    .filter(|u| !u.is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("created staged direct restore Pod {slot_name} missing UID")
-                    })?,
-            };
-            Ok::<_, anyhow::Error>((pvc_uid, pod_uid))
-        };
+    let ((pvc_uid, prebind), ()) = await_external_mutation(async {
+        let pvc_fut =
+            ensure_staged_direct_pvc(kube, &pvcs_api, &pvc_name, &objects.pvc, require_kvm);
         let access_fut = async {
             runtime.ensure_access(placement, intent).await?;
             Ok::<_, anyhow::Error>(())
         };
-        tokio::try_join!(pod_pvc_fut, access_fut)
+        tokio::try_join!(pvc_fut, access_fut)
     })
+    .await?;
+
+    if prebind {
+        authority
+            .run_while_authoritative_for_states(
+                RESTORE_MUTATION_STATES,
+                wait_for_snapshot_pvc_bound(&pvcs_api, &pvc_name, &pvc_uid, ready_timeout),
+            )
+            .await?;
+    }
+
+    let pod_uid = await_external_mutation(ensure_staged_direct_pod(
+        &pods_api,
+        &slot_name,
+        &objects.pod,
+    ))
     .await?;
 
     let claim_name = direct_claim_name(env_id);
@@ -255,9 +231,8 @@ async fn ensure_staged_direct_pvc(
     pvc_name: &str,
     pvc_template: &PersistentVolumeClaim,
     require_kvm: bool,
-    ready_timeout: Duration,
-) -> anyhow::Result<String> {
-    let (pvc_uid, prebind) = match pvcs_api.get_opt(pvc_name).await? {
+) -> anyhow::Result<(String, bool)> {
+    match pvcs_api.get_opt(pvc_name).await? {
         Some(existing) => {
             let has_selected_node = existing
                 .metadata
@@ -273,7 +248,7 @@ async fn ensure_staged_direct_pvc(
                 .ok_or_else(|| {
                     anyhow::anyhow!("existing staged direct restore PVC {pvc_name} missing UID")
                 })?;
-            (uid, should_wait)
+            Ok((uid, should_wait))
         }
         None => {
             let mut pvc_to_create = pvc_template.clone();
@@ -297,13 +272,40 @@ async fn ensure_staged_direct_pvc(
                 .ok_or_else(|| {
                     anyhow::anyhow!("created staged direct restore PVC {pvc_name} missing UID")
                 })?;
-            (uid, should_wait)
+            Ok((uid, should_wait))
         }
-    };
-    if prebind {
-        wait_for_snapshot_pvc_bound(pvcs_api, pvc_name, &pvc_uid, ready_timeout).await?;
     }
-    Ok(pvc_uid)
+}
+
+async fn ensure_staged_direct_pod(
+    pods_api: &Api<Pod>,
+    slot_name: &str,
+    pod_template: &Pod,
+) -> anyhow::Result<String> {
+    match pods_api.get_opt(slot_name).await? {
+        Some(existing) => {
+            if existing.metadata.deletion_timestamp.is_some() {
+                anyhow::bail!("staged direct restore Pod {slot_name} is terminating");
+            }
+            existing
+                .metadata
+                .uid
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("existing staged direct restore Pod {slot_name} missing UID")
+                })
+        }
+        None => pods_api
+            .create(&PostParams::default(), pod_template)
+            .await
+            .map_err(|err| anyhow::anyhow!("create staged direct restore Pod {slot_name}: {err}"))?
+            .metadata
+            .uid
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("created staged direct restore Pod {slot_name} missing UID")
+            }),
+    }
 }
 
 fn resolve_staged_direct_slot(
