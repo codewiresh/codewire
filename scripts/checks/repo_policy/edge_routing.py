@@ -2112,7 +2112,8 @@ def assert_environment_session_grpc_service_shape(
         if not re.search(selector, document):
             fail(f"{label}: isolated gRPC Service must select orchestration pods")
     if not re.search(
-        r"ports:\s*\n\s*-\s+name:\s+grpc\s*\n\s+port:\s+8084\s*\n"
+        r"ports:\s*\n\s*-\s+(?:appProtocol:\s+kubernetes\.io/h2c\s*\n\s+)?"
+        r"name:\s+grpc\s*\n\s+port:\s+8084\s*\n"
         r"\s+targetPort:\s+http\b",
         document,
     ):
@@ -2129,10 +2130,25 @@ def isolated_grpc_service_self_test() -> None:
         "    app.kubernetes.io/component: orchestration\n"
         "  ports:\n    - name: grpc\n      port: 8084\n      targetPort: http\n"
     )
-    failures: list[str] = []
-    assert_environment_session_grpc_service_shape(base, "self-test", failures.append)
-    if failures:
-        raise RuntimeError(f"isolated gRPC Service fixture rejected: {failures!r}")
+    h2c_base = (
+        "kind: Service\nmetadata:\n  name: codewire-orchestration-grpc\nspec:\n"
+        "  selector:\n    app.kubernetes.io/name: codewire\n"
+        "    app.kubernetes.io/component: orchestration\n"
+        "  ports:\n  - appProtocol: kubernetes.io/h2c\n    name: grpc\n    port: 8084\n    targetPort: http\n"
+    )
+    for valid_fixture in (base, h2c_base):
+        failures: list[str] = []
+        assert_environment_session_grpc_service_shape(valid_fixture, "self-test", failures.append)
+        if failures:
+            raise RuntimeError(f"isolated gRPC Service fixture rejected: {failures!r}")
+    wrong_proto_failures: list[str] = []
+    assert_environment_session_grpc_service_shape(
+        h2c_base.replace("kubernetes.io/h2c", "http"),
+        "self-test",
+        wrong_proto_failures.append,
+    )
+    if not any("must expose 8084 -> named target http" in f for f in wrong_proto_failures):
+        raise RuntimeError(f"isolated gRPC Service accepted wrong appProtocol: {wrong_proto_failures!r}")
     for listener, port in [("internal-api", 8085), ("internal-tls", 8088)]:
         failures = []
         assert_environment_session_grpc_service_shape(
