@@ -7,6 +7,9 @@
 //!   `cw network nodes`, `cw msg`, `cw wait --message`, `cw inbox`, `cw exec`,
 //!   `cw run --in`.
 
+#[cfg(test)]
+mod tests;
+
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
@@ -23,7 +26,8 @@ use super::{
     AgentMessageArgs, EnvironmentRunArgs, ExecArgs, Globals, InboxArgs, NetworkPolicyArgs,
     OutputFormat, WaitArgs, resolve_platform, trimmed_required,
 };
-use crate::config::{OsEnv, ResolvePaths, ResolvedPlatformConfig};
+use crate::config::{Env, OsEnv, ResolvePaths, ResolvedPlatformConfig};
+use crate::sandbox_api_client::SandboxSelfContext;
 
 fn build_platform_client(
     platform: &ResolvedPlatformConfig,
@@ -107,22 +111,42 @@ fn is_terminal_message_state(state: MeshMessageState) -> bool {
     )
 }
 
-/// Returns `(platform, org_id)` when running in in-sandbox API socket mode
+/// True when an optional target environment flag/positional refers to the
+/// calling sandbox itself (omitted, `"self"`, `self_ctx.environment_id`, or
+/// `$CW_ENVIRONMENT`), so self-VM session commands pass through instead of
+/// routing as cross-peer Mesh RPCs.
+fn targets_self_sandbox(
+    requested: Option<&str>,
+    self_ctx: &SandboxSelfContext,
+    env: &impl Env,
+) -> bool {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if raw == "self" || raw == self_ctx.environment_id {
+        return true;
+    }
+    env.var("CW_ENVIRONMENT")
+        .map(|s| s.trim().to_owned())
+        .is_some_and(|cw_env| !cw_env.is_empty() && raw == cw_env)
+}
+
+/// Returns `(platform, self_ctx)` when running in in-sandbox API socket mode
 /// (`/codewire/run/cw-api.sock` present and selected by `resolve_platform`),
 /// or `None` when running with normal user credentials.
-async fn sandbox_api_session(
+async fn sandbox_api_session_with(
     globals: &Globals,
-) -> anyhow::Result<Option<(ResolvedPlatformConfig, String)>> {
-    let env = OsEnv;
-    let paths = ResolvePaths::from_env(&env)?;
-    let Ok(platform) = resolve_platform(globals, &paths, &env) else {
+    env: &impl Env,
+) -> anyhow::Result<Option<(ResolvedPlatformConfig, SandboxSelfContext)>> {
+    let paths = ResolvePaths::from_env(env)?;
+    let Ok(platform) = resolve_platform(globals, &paths, env) else {
         return Ok(None);
     };
     let Some(socket) = platform.sandbox_api_socket.as_deref() else {
         return Ok(None);
     };
     let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
-    Ok(Some((platform, self_ctx.org_id)))
+    Ok(Some((platform, self_ctx)))
 }
 
 /// Applies `--access` after `cw network create` on Cloud Mesh.
@@ -245,13 +269,13 @@ pub(crate) async fn try_handle_sandbox_network_nodes(
     globals: &Globals,
     output: OutputFormat,
 ) -> anyhow::Result<bool> {
-    let Some((platform, org_id)) = sandbox_api_session(globals).await? else {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, &OsEnv).await? else {
         return Ok(false);
     };
     let client = build_platform_client(&platform)?;
     let resp = client
         .list_mesh_peers(ListMeshPeersRequest {
-            org_id,
+            org_id: self_ctx.org_id,
             ..Default::default()
         })
         .await
@@ -295,7 +319,9 @@ fn peer_json(peer: &MeshPeer) -> serde_json::Value {
                 "session_id": s.session_id,
                 "name": s.name,
                 "managed": s.managed,
+                "agent_kind": s.agent_kind,
                 "state": s.state,
+                "busy": s.busy,
             })
         })
         .collect();
@@ -341,10 +367,19 @@ pub(crate) fn format_peers_table(
             peer.sessions
                 .iter()
                 .map(|s| {
-                    if s.name.is_empty() {
+                    let label = if s.name.is_empty() {
                         s.session_id.as_str()
                     } else {
                         s.name.as_str()
+                    };
+                    if s.managed {
+                        if s.agent_kind.is_empty() {
+                            format!("{label} (managed)")
+                        } else {
+                            format!("{label} ({})", s.agent_kind)
+                        }
+                    } else {
+                        label.to_owned()
                     }
                 })
                 .collect::<Vec<_>>()
@@ -375,16 +410,33 @@ pub(crate) async fn try_handle_sandbox_msg(
     globals: &Globals,
     args: &AgentMessageArgs,
 ) -> anyhow::Result<bool> {
-    let Some((platform, org_id)) = sandbox_api_session(globals).await? else {
+    try_handle_sandbox_msg_with(globals, args, &OsEnv).await
+}
+
+async fn try_handle_sandbox_msg_with(
+    globals: &Globals,
+    args: &AgentMessageArgs,
+    env: &impl Env,
+) -> anyhow::Result<bool> {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
         return Ok(false);
     };
     let (target_peer, text) = if let Some(env_flag) = args.in_environment.as_deref() {
+        if targets_self_sandbox(Some(env_flag), &self_ctx, env) {
+            return Ok(false);
+        }
         let text = args.positionals.join(" ");
         (env_flag.trim().to_owned(), text)
     } else {
+        if args.positionals.len() <= 1 {
+            return Ok(false);
+        }
         let Some((first, rest)) = args.positionals.split_first() else {
-            anyhow::bail!("usage: cw msg <PEER> <TEXT>");
+            return Ok(false);
         };
+        if targets_self_sandbox(Some(first), &self_ctx, env) {
+            return Ok(false);
+        }
         (first.trim().to_owned(), rest.join(" "))
     };
     if target_peer.is_empty() || text.trim().is_empty() {
@@ -395,15 +447,15 @@ pub(crate) async fn try_handle_sandbox_msg(
         .request_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string());
-    let notify_sender_session = std::env::var("CW_SESSION_ID")
-        .ok()
+    let notify_sender_session = env
+        .var("CW_SESSION_ID")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
     let client = build_platform_client(&platform)?;
     let resp = client
         .send_mesh_message(SendMeshMessageRequest {
-            org_id: org_id.clone(),
+            org_id: self_ctx.org_id.clone(),
             target_peer,
             target_session: args.session.clone().unwrap_or_default(),
             text,
@@ -428,9 +480,13 @@ pub(crate) async fn try_handle_sandbox_msg(
                 .unwrap_or(MeshMessageState::Unspecified),
         )
     {
-        message =
-            wait_for_mesh_message(&client, &org_id, &message.message_id, DEFAULT_WAIT_TIMEOUT)
-                .await?;
+        message = wait_for_mesh_message(
+            &client,
+            &self_ctx.org_id,
+            &message.message_id,
+            DEFAULT_WAIT_TIMEOUT,
+        )
+        .await?;
     }
 
     render_mesh_message(&message, args.output)?;
@@ -442,18 +498,31 @@ pub(crate) async fn try_handle_sandbox_wait(
     globals: &Globals,
     args: &WaitArgs,
 ) -> anyhow::Result<bool> {
-    let Some((platform, org_id)) = sandbox_api_session(globals).await? else {
+    try_handle_sandbox_wait_with(globals, args, &OsEnv).await
+}
+
+async fn try_handle_sandbox_wait_with(
+    globals: &Globals,
+    args: &WaitArgs,
+    env: &impl Env,
+) -> anyhow::Result<bool> {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
         return Ok(false);
     };
-    let message_id = args
+    let Some(message_id) = args
         .message
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("inside a sandbox, specify `--message MESSAGE_ID`"))?;
+    else {
+        if args.session.is_some() || args.environment.is_some() || args.in_environment.is_some() {
+            return Ok(false);
+        }
+        anyhow::bail!("inside a sandbox, specify `--message MESSAGE_ID` or `--session SESSION`");
+    };
     let timeout = codewire_client::parse_duration(&args.timeout).unwrap_or(DEFAULT_WAIT_TIMEOUT);
     let client = build_platform_client(&platform)?;
-    let message = wait_for_mesh_message(&client, &org_id, message_id, timeout).await?;
+    let message = wait_for_mesh_message(&client, &self_ctx.org_id, message_id, timeout).await?;
     render_mesh_message(&message, args.output)?;
     Ok(true)
 }
@@ -542,13 +611,30 @@ pub(crate) async fn try_handle_sandbox_inbox(
     globals: &Globals,
     args: &InboxArgs,
 ) -> anyhow::Result<bool> {
-    let Some((platform, org_id)) = sandbox_api_session(globals).await? else {
+    try_handle_sandbox_inbox_with(globals, args, &OsEnv).await
+}
+
+async fn try_handle_sandbox_inbox_with(
+    globals: &Globals,
+    args: &InboxArgs,
+    env: &impl Env,
+) -> anyhow::Result<bool> {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
         return Ok(false);
     };
+    let explicit_env = args
+        .in_environment
+        .as_deref()
+        .or(args.environment.as_deref());
+    if !targets_self_sandbox(explicit_env, &self_ctx, env) {
+        anyhow::bail!(
+            "a sandbox can only read its own inbox; use `cw wait --message MESSAGE_ID` to read a sent peer message"
+        );
+    }
     let client = build_platform_client(&platform)?;
     let resp = client
         .read_self_inbox(ReadSelfInboxRequest {
-            org_id,
+            org_id: self_ctx.org_id,
             session_id: args.session.clone().unwrap_or_default(),
             limit: 20,
             ..Default::default()
@@ -609,9 +695,20 @@ pub(crate) async fn try_handle_sandbox_exec(
     globals: &Globals,
     args: &ExecArgs,
 ) -> anyhow::Result<bool> {
-    let Some((platform, org_id)) = sandbox_api_session(globals).await? else {
+    try_handle_sandbox_exec_with(globals, args, &OsEnv).await
+}
+
+async fn try_handle_sandbox_exec_with(
+    globals: &Globals,
+    args: &ExecArgs,
+    env: &impl Env,
+) -> anyhow::Result<bool> {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
         return Ok(false);
     };
+    if targets_self_sandbox(args.environment.as_deref(), &self_ctx, env) {
+        return Ok(false);
+    }
     let target_peer = args
         .environment
         .as_deref()
@@ -624,7 +721,7 @@ pub(crate) async fn try_handle_sandbox_exec(
     let client = build_platform_client(&platform)?;
     let resp = client
         .exec_mesh_peer_command(ExecMeshPeerCommandRequest {
-            org_id,
+            org_id: self_ctx.org_id,
             target_peer: target_peer.to_owned(),
             command: args.command.clone(),
             working_dir: args.workdir.clone().unwrap_or_default(),
@@ -634,9 +731,11 @@ pub(crate) async fn try_handle_sandbox_exec(
         .await
         .context("execute command on Mesh peer")?;
     if !resp.stdout.is_empty() {
+        // Stdout pipe closure by the caller is non-fatal after remote command execution.
         let _ = std::io::stdout().write_all(&resp.stdout);
     }
     if !resp.stderr.is_empty() {
+        // Stderr pipe closure by the caller is non-fatal after remote command execution.
         let _ = std::io::stderr().write_all(&resp.stderr);
     }
     if resp.truncated {
@@ -654,9 +753,20 @@ pub(crate) async fn try_handle_sandbox_run(
     globals: &Globals,
     args: &EnvironmentRunArgs,
 ) -> anyhow::Result<bool> {
-    let Some((platform, org_id)) = sandbox_api_session(globals).await? else {
+    try_handle_sandbox_run_with(globals, args, &OsEnv).await
+}
+
+async fn try_handle_sandbox_run_with(
+    globals: &Globals,
+    args: &EnvironmentRunArgs,
+    env: &impl Env,
+) -> anyhow::Result<bool> {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
         return Ok(false);
     };
+    if targets_self_sandbox(args.environment.as_deref(), &self_ctx, env) {
+        return Ok(false);
+    }
     let target_peer = args
         .environment
         .as_deref()
@@ -666,7 +776,7 @@ pub(crate) async fn try_handle_sandbox_run(
     let client = build_platform_client(&platform)?;
     let resp = client
         .launch_mesh_peer_session(LaunchMeshPeerSessionRequest {
-            org_id,
+            org_id: self_ctx.org_id,
             target_peer: target_peer.to_owned(),
             name: args.name.clone().unwrap_or_default(),
             command: args.command.clone(),
@@ -685,144 +795,4 @@ pub(crate) async fn try_handle_sandbox_run(
         session.session_id, session.name, target_peer, session.state
     );
     Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mesh_network_access_arg_round_trips_labels() {
-        assert_eq!(
-            access_label(MeshNetworkAccessArg::Ports.to_proto()),
-            MeshNetworkAccessArg::Ports.as_str()
-        );
-        assert_eq!(
-            access_label(MeshNetworkAccessArg::Managed.to_proto()),
-            MeshNetworkAccessArg::Managed.as_str()
-        );
-        assert_eq!(
-            access_label(MeshNetworkAccessArg::Commands.to_proto()),
-            MeshNetworkAccessArg::Commands.as_str()
-        );
-    }
-
-    #[test]
-    fn format_peers_table_renders_self_and_sessions() {
-        let peers = vec![
-            MeshPeer {
-                peer_id: "env-1".into(),
-                node_name: "frontend".into(),
-                placement: MeshPeerPlacement::Cloud.into(),
-                online: true,
-                is_self: true,
-                effective_access: MeshNetworkAccess::Managed.into(),
-                sessions: vec![codewire_client::MeshPeerSession {
-                    session_id: "sess-1".into(),
-                    name: "agent".into(),
-                    managed: true,
-                    state: "running".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            MeshPeer {
-                peer_id: "env-2".into(),
-                node_name: "backend".into(),
-                placement: MeshPeerPlacement::HostVm.into(),
-                online: false,
-                is_self: false,
-                effective_access: MeshNetworkAccess::Ports.into(),
-                ..Default::default()
-            },
-        ];
-        let rendered = format_peers_table("team-net", MeshNetworkAccess::Managed, &peers);
-        assert!(rendered.contains("Network: team-net (access: managed)"));
-        assert!(rendered.contains("frontend (self)"));
-        assert!(rendered.contains("agent"));
-        assert!(rendered.contains("backend"));
-        assert!(rendered.contains("host-vm"));
-        assert!(rendered.contains("ports"));
-    }
-
-    #[test]
-    fn network_nodes_parses_without_org_for_in_sandbox_use() {
-        use clap::Parser;
-        let cli = crate::commands::Cli::try_parse_from(["cw", "network", "nodes"])
-            .expect("cw network nodes must parse without --org inside a Sandbox");
-        match cli.command {
-            crate::commands::Command::Network { command } => match command {
-                crate::commands::NetworkCommand::Nodes(args) => {
-                    assert!(args.org.is_none());
-                }
-                other => panic!("unexpected network subcommand: {other:?}"),
-            },
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn resolve_policy_org_id_resolves_slug_and_skips_listing_for_ids() {
-        use buffa::Message as _;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        const ORG_UUID: &str = "d1573a66-b8cb-40b8-b00e-48ab97aa7c48";
-        let server = MockServer::start().await;
-        let body = codewire_client::ListOrganizationsResponse {
-            organizations: vec![codewire_client::OrganizationMembership {
-                organization: Some(codewire_client::Organization {
-                    id: ORG_UUID.into(),
-                    name: "Prod Smoke".into(),
-                    slug: "codewire-prod-smoke".into(),
-                    ..Default::default()
-                })
-                .into(),
-                role: codewire_client::OrgRole::Owner.into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-        .encode_to_vec();
-        Mock::given(method("POST"))
-            .and(path("/codewire.v1.OrganizationService/ListOrganizations"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "application/proto")
-                    .set_body_bytes(body),
-            )
-            .expect(2)
-            .mount(&server)
-            .await;
-
-        let platform = ResolvedPlatformConfig::static_token(
-            server.uri(),
-            "synthetic-policy-token",
-            false,
-            None,
-        );
-        assert_eq!(
-            resolve_policy_org_id(&platform, Some(ORG_UUID))
-                .await
-                .unwrap(),
-            ORG_UUID
-        );
-        assert_eq!(
-            resolve_policy_org_id(&platform, Some("codewire-prod-smoke"))
-                .await
-                .unwrap(),
-            ORG_UUID
-        );
-        let missing = resolve_policy_org_id(&platform, Some("unknown-slug"))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            missing.root_cause().to_string(),
-            "organization \"unknown-slug\" not found"
-        );
-        assert_eq!(
-            crate::error_report::next_step(&missing).as_deref(),
-            Some("cw org list")
-        );
-    }
 }
