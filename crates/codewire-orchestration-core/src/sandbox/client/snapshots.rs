@@ -42,22 +42,34 @@ pub enum ClearingProgress {
     Failed,
 }
 
+/// True when `VolumeSnapshot.status.error.message` reports a transient CSI
+/// transport/timeout error that `external-snapshotter` automatically retries
+/// in-place on the same `VolumeSnapshot` object. Keeping the wait open until
+/// the outer capture timeout lets the retry succeed instead of aborting live
+/// snapshots on a single CSI RPC deadline.
+fn is_transient_snapshot_driver_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("deadlineexceeded")
+        || lower.contains("context deadline exceeded")
+        || lower.contains("code = unavailable")
+        || lower.contains("code = resourceexhausted")
+        || lower.contains("code = aborted")
+}
+
 fn volume_snapshot_progress(object: &DynamicObject) -> VolumeSnapshotProgress {
     let status = object.data.get("status");
-    if status
-        .and_then(|status| status.pointer("/error/message"))
-        .is_some()
-        && status
-            .and_then(|status| status.get("readyToUse"))
-            .and_then(Value::as_bool)
-            != Some(true)
-    {
-        return VolumeSnapshotProgress::Failed;
-    }
     let ready = status
         .and_then(|status| status.get("readyToUse"))
         .and_then(Value::as_bool)
         == Some(true);
+    if !ready
+        && let Some(message) = status
+            .and_then(|status| status.pointer("/error/message"))
+            .and_then(Value::as_str)
+        && !is_transient_snapshot_driver_error(message)
+    {
+        return VolumeSnapshotProgress::Failed;
+    }
     match status
         .and_then(|status| status.get("restoreSize"))
         .and_then(Value::as_str)
@@ -741,6 +753,22 @@ mod tests {
             )),
             VolumeSnapshotProgress::Failed
         );
+        // Transient CSI timeouts/unavailable errors are retried in-place by
+        // external-snapshotter and stay Pending until ready or the outer wait
+        // timeout expires.
+        for transient in [
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded",
+            "rpc error: code = Unavailable desc = controller busy",
+            "rpc error: code = Aborted desc = lock busy",
+        ] {
+            assert_eq!(
+                volume_snapshot_progress(&snapshot(
+                    json!({ "readyToUse": false, "error": { "message": transient } })
+                )),
+                VolumeSnapshotProgress::Pending,
+                "expected transient CSI error to keep waiting: {transient}"
+            );
+        }
         // An error the driver later recovered from doesn't undo readiness.
         assert_eq!(
             volume_snapshot_progress(&snapshot(json!({
