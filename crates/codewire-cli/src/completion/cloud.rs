@@ -104,7 +104,9 @@ fn read_only_platform(
         true,
         platform.default_org.clone(),
     )
-    .with_deployment_ca(platform.deployment_ca().cloned());
+    .with_deployment_ca(platform.deployment_ca().cloned())
+    .with_config_dir(platform.config_dir)
+    .with_server_alias(platform.server_alias);
     Some(Resolved {
         platform,
         cacheable: true,

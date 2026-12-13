@@ -11,6 +11,14 @@ fn paths(home: &Path) -> ResolvePaths {
     ResolvePaths::from_home_and_env(home.to_path_buf(), &env).unwrap()
 }
 
+fn empty_globals() -> Globals {
+    Globals {
+        server: None,
+        placement: None,
+        org: None,
+    }
+}
+
 fn store_login(dir: &Path, server_url: &str, org: &str, token: &str) {
     save_platform_config(
         dir,
@@ -174,5 +182,109 @@ fn cross_server_guard_refuses_implicit_selection_from_another_server_and_stays_q
     assert_eq!(
         refusal,
         "current environment app is on dev (codewire-dev.sh), while the target server is prod (codewire.sh); pass `-s dev` or run `cw use`"
+    );
+}
+
+#[test]
+fn explicit_platform_override_recognizes_server_flag_and_all_env_selectors() {
+    let empty = empty_globals();
+    assert!(!has_explicit_platform_override(&empty, &MapEnv::default()));
+    assert!(!has_explicit_platform_override(
+        &empty,
+        &MapEnv::new([
+            (config::servers::CODEWIRE_SERVER_ENV, "   "),
+            (config::CODEWIRE_API_KEY_ENV, ""),
+        ])
+    ));
+
+    let flagged = Globals {
+        server: Some("dev".to_owned()),
+        ..empty_globals()
+    };
+    assert!(has_explicit_platform_override(&flagged, &MapEnv::default()));
+    for key in [
+        config::servers::CODEWIRE_SERVER_ENV,
+        config::CODEWIRE_SERVER_URL_ENV,
+        config::CODEWIRE_API_URL_ENV,
+        config::CODEWIRE_API_KEY_ENV,
+    ] {
+        assert!(
+            has_explicit_platform_override(&empty, &MapEnv::new([(key, "dev")])),
+            "expected {key} to count as an explicit platform override"
+        );
+    }
+}
+
+#[test]
+fn destructive_credential_prompts_include_target_server_only_when_multiple_servers_are_saved() {
+    use crate::commands::credentials::output::{delete_question_on, revoke_question_on};
+
+    assert_eq!(
+        revoke_question_on("cloud", "work", None),
+        "Revoke cloud credential \"work\"? Codewire stops using it."
+    );
+    assert_eq!(
+        revoke_question_on("cloud", "work", Some("dev (codewire-dev.sh)")),
+        "Revoke cloud credential \"work\" on dev (codewire-dev.sh)? Codewire stops using it."
+    );
+    assert_eq!(
+        delete_question_on("cloud", "work", true, &[], None),
+        "Revoke and delete cloud credential \"work\"?"
+    );
+    assert_eq!(
+        delete_question_on(
+            "cloud",
+            "work",
+            true,
+            &["daily".to_owned()],
+            Some("prod (codewire.sh)")
+        ),
+        "Revoke and delete cloud credential \"work\" on prod (codewire.sh)? It will also be removed from profile \"daily\"."
+    );
+}
+
+#[test]
+fn host_leave_targets_enrolled_server_across_active_server_switches_and_refuses_mismatched_override()
+ {
+    use crate::commands::hosts::{Enrollment, KeyStore, resolve_leave_platform};
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = paths(home.path());
+    let env = MapEnv::default();
+
+    for (alias, url, org, token) in [
+        ("prod", "https://codewire.sh", "org-prod", "prod-token"),
+        ("dev", "https://codewire-dev.sh", "org-dev", "dev-token"),
+    ] {
+        let target = servers::prepare_login_target(Some(url), Some(alias), &paths, &env).unwrap();
+        store_login(&target.target_dir, &target.server_url, org, token);
+        servers::commit_login_target(&paths.platform_config_dir, &target).unwrap();
+    }
+
+    // Active server is now `dev`, while this computer enrolled its host on `prod`.
+    let enrollment = Enrollment {
+        host_id: "host-123".to_owned(),
+        org_id: "org-prod".to_owned(),
+        name: "workstation".to_owned(),
+        server_url: "https://codewire.sh".to_owned(),
+        key_entry: "host-key-123".to_owned(),
+        deployment_ca: None,
+        key_store: KeyStore::File,
+    };
+
+    let resolved = resolve_leave_platform(&empty_globals(), &enrollment, &paths, &env).unwrap();
+    assert_eq!(resolved.server_url, "https://codewire.sh");
+    assert_eq!(resolved.server_alias.as_deref(), Some("prod"));
+
+    let wrong_flag = Globals {
+        server: Some("dev".to_owned()),
+        ..empty_globals()
+    };
+    let err = resolve_leave_platform(&wrong_flag, &enrollment, &paths, &env)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("prod (codewire.sh)") && err.contains("dev (codewire-dev.sh)"),
+        "expected cross-server host leave refusal naming both servers, got: {err}"
     );
 }

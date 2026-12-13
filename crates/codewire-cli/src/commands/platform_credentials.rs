@@ -62,12 +62,21 @@ pub(super) async fn generate_ssh(
 /// provider's OAuth kind, enrolled by paste.
 const CLAUDE_SUBSCRIPTION: &str = "claude-subscription";
 
+#[cfg(test)]
 pub(super) async fn execute(
     client: &CodewireClient,
     command: CredentialsCommand,
 ) -> anyhow::Result<super::credential_input::CredentialExecution> {
+    execute_on_server(client, command, None).await
+}
+
+pub(super) async fn execute_on_server(
+    client: &CodewireClient,
+    command: CredentialsCommand,
+    server: Option<&str>,
+) -> anyhow::Result<super::credential_input::CredentialExecution> {
     let mut execution = super::credential_input::CredentialExecution::Unchanged;
-    handle_with_receipt(client, command, &mut execution).await?;
+    handle_with_receipt(client, command, server, &mut execution).await?;
     Ok(execution)
 }
 
@@ -86,6 +95,7 @@ fn remember_platform(
 async fn handle_with_receipt(
     client: &CodewireClient,
     command: CredentialsCommand,
+    server: Option<&str>,
     execution: &mut super::credential_input::CredentialExecution,
 ) -> anyhow::Result<()> {
     match command {
@@ -118,7 +128,7 @@ async fn handle_with_receipt(
             report_live_github_status(client, std::slice::from_ref(&credential), args.output).await;
             Ok(())
         }
-        CredentialsCommand::Revoke(args) => revoke_credential(client, args).await,
+        CredentialsCommand::Revoke(args) => revoke_credential(client, args, server).await,
         CredentialsCommand::Delete(args) => {
             let current = resolve(
                 client,
@@ -127,7 +137,7 @@ async fn handle_with_receipt(
                     .context("delete requires a credential selector")?,
             )
             .await?;
-            delete_credential(client, current, args.yes).await
+            delete_credential(client, current, server, args.yes).await
         }
         CredentialsCommand::Add(args) => {
             if args.provider.as_deref().and_then(add_kind) == Some(AddKind::SshKey) {
@@ -1200,13 +1210,15 @@ async fn print_listing(
 async fn revoke_credential(
     client: &CodewireClient,
     args: super::credentials::confirm::CredentialRevokeArgs,
+    server: Option<&str>,
 ) -> anyhow::Result<()> {
     use super::credentials::confirm;
     use super::credentials::output;
     let current = resolve(client, &args.credential).await?;
-    if !confirm::confirm(
+    if !confirm::confirm_on_server(
         "cloud",
         &current.name,
+        server,
         confirm::Change::Revoke,
         args.yes,
         args.output,

@@ -25,6 +25,8 @@ pub(super) async fn handle_platform_credentials(
         }
         Err(error) => return Err(error),
     };
+    let server_label =
+        super::servers::multi_server_target_label(&platform, &paths.platform_config_dir);
     let client = CodewireClient::with_token_provider(
         platform
             .client_config()?
@@ -32,15 +34,22 @@ pub(super) async fn handle_platform_credentials(
         platform.token_provider()?,
     )?;
     match operation {
-        CredentialOperation::Profile(command) => handle_profile(&client, command)
-            .await
-            .map(|_| super::credential_input::CredentialExecution::Unchanged),
+        CredentialOperation::Profile(command) => {
+            handle_profile_on_server(&client, command, server_label.as_deref())
+                .await
+                .map(|_| super::credential_input::CredentialExecution::Unchanged)
+        }
         CredentialOperation::Credential(command) => {
-            super::platform_credentials::execute(&client, *command).await
+            super::platform_credentials::execute_on_server(
+                &client,
+                *command,
+                server_label.as_deref(),
+            )
+            .await
         }
         CredentialOperation::GenerateIntoProfile(args, profile) => {
             let credential = super::platform_credentials::generate_ssh(&client, &args).await?;
-            handle_profile(
+            handle_profile_on_server(
                 &client,
                 CredentialProfileCommand::Set(CredentialProfileSetArgs {
                     profile,
@@ -48,6 +57,7 @@ pub(super) async fn handle_platform_credentials(
                     credential: Some(format!("id:{}", credential.id)),
                     yes: false,
                 }),
+                server_label.as_deref(),
             )
             .await
             .map(|_| super::credential_input::CredentialExecution::Unchanged)
@@ -55,9 +65,18 @@ pub(super) async fn handle_platform_credentials(
     }
 }
 
+#[cfg(test)]
 async fn handle_profile(
     client: &CodewireClient,
     command: CredentialProfileCommand,
+) -> anyhow::Result<()> {
+    handle_profile_on_server(client, command, None).await
+}
+
+async fn handle_profile_on_server(
+    client: &CodewireClient,
+    command: CredentialProfileCommand,
+    server: Option<&str>,
 ) -> anyhow::Result<()> {
     match command {
         CredentialProfileCommand::List(args) => {
@@ -225,8 +244,11 @@ async fn handle_profile(
                 !profile.is_default,
                 default_delete_refusal(&profile.name, "--cloud")
             );
+            let on_server = server
+                .map(|server| format!(" on {server}"))
+                .unwrap_or_default();
             let question = format!(
-                "Delete cloud profile {:?} ({}) at revision {}?",
+                "Delete cloud profile {:?} ({}) at revision {}{on_server}?",
                 profile.name, profile.id, profile.revision
             );
             let change = confirm::Change::DeleteProfile {

@@ -62,6 +62,7 @@ pub(crate) fn single_org_display(orgs: &[OrgWithRole]) -> Option<String> {
 pub(crate) fn whoami_json_value(
     user: &PlatformUser,
     server_url: &str,
+    server_alias: Option<&str>,
     org: Option<&str>,
     api_key_prefix: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
@@ -73,6 +74,8 @@ pub(crate) fn whoami_json_value(
         api_key_prefix: &'a str,
         server_url: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
+        server_alias: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         org: Option<&'a str>,
     }
 
@@ -82,6 +85,7 @@ pub(crate) fn whoami_json_value(
             auth: "api_key",
             api_key_prefix: prefix,
             server_url,
+            server_alias: server_alias.and_then(trimmed_str),
             org: org.and_then(trimmed_str),
         })?);
     }
@@ -97,7 +101,13 @@ pub(crate) fn print_platform_user(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => {
-            let value = whoami_json_value(user, &platform.server_url, org, api_key_prefix)?;
+            let value = whoami_json_value(
+                user,
+                &platform.server_url,
+                platform.server_alias.as_deref(),
+                org,
+                api_key_prefix,
+            )?;
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         OutputFormat::Text => {

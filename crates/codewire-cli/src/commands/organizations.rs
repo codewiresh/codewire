@@ -259,7 +259,7 @@ pub(crate) async fn handle_org_command(
         OrgCommand::Leave(args) => leave(&client, &platform, &paths, args).await?,
         OrgCommand::Member {
             command: OrgMemberCommand::Rm(args),
-        } => remove(&client, &platform, args).await?,
+        } => remove(&client, &platform, &paths, args).await?,
         OrgCommand::Invitation { command } => match command {
             OrgInvitationCommand::List(args) => {
                 let orgs = client.list_orgs().await.context("list orgs")?;
@@ -271,7 +271,7 @@ pub(crate) async fn handle_org_command(
                 print_org_invitations(&invitations, args.output)?;
             }
             OrgInvitationCommand::Revoke(args) => {
-                revoke_invitation(&client, &platform, args).await?;
+                revoke_invitation(&client, &platform, &paths, args).await?;
             }
         },
     }
@@ -482,10 +482,13 @@ async fn leave(
 ) -> anyhow::Result<()> {
     let user =
         current_platform_user(&codewire_client(platform)?, &platform.oauth_client()?).await?;
+    let on_server = super::servers::multi_server_target_label(platform, &paths.platform_config_dir)
+        .map(|server| format!(" on {server}"))
+        .unwrap_or_default();
     let confirm = |org: &OrgWithRole| {
         Ok(args.yes
             || prompt_confirm_default_no(&format!(
-                "Leave {}? You lose access to its sandboxes, secrets and billing.",
+                "Leave {}{on_server}? You lose access to its sandboxes, secrets and billing.",
                 org.name
             ))?)
     };
@@ -532,6 +535,7 @@ async fn leave_organization(
 async fn remove(
     client: &OrganizationClient,
     platform: &config::ResolvedPlatformConfig,
+    paths: &ResolvePaths,
     args: OrgMemberRmArgs,
 ) -> anyhow::Result<()> {
     let orgs = client.list_orgs().await.context("list orgs")?;
@@ -540,10 +544,15 @@ async fn remove(
         .iter()
         .find(|org| org.id == org_id)
         .map_or(org_id.as_str(), |org| org.name.as_str());
+    let target_org =
+        match super::servers::multi_server_target_label(platform, &paths.platform_config_dir) {
+            Some(server) => format!("{org_name} on {server}"),
+            None => org_name.to_owned(),
+        };
     let confirm = |member: &Member| {
         Ok(args.yes
             || prompt_confirm_default_no(&format!(
-                "Remove {} ({}) from {org_name}?",
+                "Remove {} ({}) from {target_org}?",
                 member.email, member.role
             ))?)
     };
@@ -557,6 +566,7 @@ async fn remove(
 async fn revoke_invitation(
     client: &OrganizationClient,
     platform: &config::ResolvedPlatformConfig,
+    paths: &ResolvePaths,
     args: OrgInvitationRevokeArgs,
 ) -> anyhow::Result<()> {
     let target = trimmed_required(&args.target, "invitation email or ID")?;
@@ -566,12 +576,17 @@ async fn revoke_invitation(
         .iter()
         .find(|org| org.id == org_id)
         .map_or(org_id.as_str(), |org| org.name.as_str());
+    let target_org =
+        match super::servers::multi_server_target_label(platform, &paths.platform_config_dir) {
+            Some(server) => format!("{org_name} on {server}"),
+            None => org_name.to_owned(),
+        };
     let json = matches!(args.output, OutputFormat::Json);
     let confirm = |invitation: &OrgInvitation| {
         let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
         confirm_invitation_revoke(
             invitation,
-            org_name,
+            &target_org,
             args.yes,
             json,
             terminal,

@@ -25,16 +25,30 @@ pub(in crate::commands) struct BoundHolder {
 /// The question before `delete`, the same in both placements: an active
 /// credential is revoked first (#4717 C6) and unbound profiles selecting it
 /// are detached automatically (#7263).
+#[cfg(test)]
 pub(in crate::commands) fn delete_question(
     placement: &str,
     name: &str,
     active: bool,
     profiles: &[String],
 ) -> String {
+    delete_question_on(placement, name, active, profiles, None)
+}
+
+pub(in crate::commands) fn delete_question_on(
+    placement: &str,
+    name: &str,
+    active: bool,
+    profiles: &[String],
+    server: Option<&str>,
+) -> String {
+    let on_server = server
+        .map(|server| format!(" on {server}"))
+        .unwrap_or_default();
     let base = if active {
-        format!("Revoke and delete {placement} credential {name:?}?")
+        format!("Revoke and delete {placement} credential {name:?}{on_server}?")
     } else {
-        format!("Delete {placement} credential {name:?}?")
+        format!("Delete {placement} credential {name:?}{on_server}?")
     };
     match profiles {
         [] => base,

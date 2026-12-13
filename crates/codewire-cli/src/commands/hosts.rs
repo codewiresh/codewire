@@ -963,12 +963,64 @@ fn confirm(question: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn resolve_leave_platform(
+    globals: &Globals,
+    enrollment: &Enrollment,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+) -> anyhow::Result<config::ResolvedPlatformConfig> {
+    let has_override = super::servers::has_explicit_platform_override(globals, env);
+    let requested_server = if has_override {
+        globals.server.clone()
+    } else {
+        Some(enrollment.server_url.clone())
+    };
+    let platform = config::resolve_platform(
+        config::PlatformResolveOptions {
+            server_url: requested_server,
+            org: globals
+                .org
+                .clone()
+                .or_else(|| Some(enrollment.org_id.clone())),
+        },
+        paths,
+        env,
+    )?;
+    if !config::same_server_url(&platform.server_url, &enrollment.server_url) {
+        let view =
+            config::servers::list_saved_servers(&paths.platform_config_dir).unwrap_or_default();
+        let enrolled_alias = view
+            .entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .server_url()
+                    .is_some_and(|saved| config::same_server_url(saved, &enrollment.server_url))
+            })
+            .map(|entry| entry.alias.as_str());
+        let enrolled_label =
+            super::servers::describe_server(enrolled_alias, &enrollment.server_url);
+        let target_label =
+            super::servers::describe_server(platform.server_alias.as_deref(), &platform.server_url);
+        anyhow::bail!(
+            "host `{}` is enrolled on {enrolled_label}, while the target server is {target_label}; omit `-s` or target {enrolled_label}",
+            enrollment.name
+        );
+    }
+    Ok(platform)
+}
+
 async fn revoke(globals: &Globals, args: HostRevokeArgs) -> anyhow::Result<()> {
     let signed = signed_in(globals).await?;
     let host = resolve_host(&signed, Some(&args.host)).await?;
     if !args.yes {
+        let on_server = config_dir()
+            .ok()
+            .and_then(|dir| super::servers::multi_server_target_label(&signed.platform, &dir))
+            .map(|server| format!(" on {server}"))
+            .unwrap_or_default();
         confirm(&format!(
-            "Revoke host `{}` ({}) for good? It can never attach again.",
+            "Revoke host `{}` ({}){on_server} for good? It can never attach again.",
             host.name, host.id
         ))?;
     }
@@ -990,17 +1042,22 @@ async fn revoke(globals: &Globals, args: HostRevokeArgs) -> anyhow::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn leave(globals: &Globals, args: HostLeaveArgs) -> anyhow::Result<()> {
-    let dir = config_dir()?;
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+    let dir = paths.platform_config_dir.clone();
     let enrollment = enrolled(&dir)?;
+    let platform = resolve_leave_platform(globals, &enrollment, &paths, &env)?;
     if !args.yes {
+        let on_server = super::servers::multi_server_target_label(&platform, &dir)
+            .map(|server| format!(" on {server}"))
+            .unwrap_or_default();
         confirm(&format!(
-            "Remove host `{}` ({}) and this computer's host key?",
+            "Remove host `{}` ({}){on_server} and this computer's host key?",
             enrollment.name, enrollment.host_id
         ))?;
     }
-    let signed = signed_in(globals).await?;
-    let left = signed
-        .hosts
+    let hosts = HostClient::new(platform.client_config()?, platform.token_provider()?)?;
+    let left = hosts
         .leave_host(LeaveHostRequest {
             org_id: enrollment.org_id.clone(),
             host_id: enrollment.host_id.clone(),

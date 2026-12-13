@@ -147,9 +147,7 @@ async fn sandbox_api_session_with(
     globals: &Globals,
     env: &impl Env,
 ) -> anyhow::Result<Option<(ResolvedPlatformConfig, SandboxSelfContext)>> {
-    let explicit_override = globals.server.is_some()
-        || env.var(crate::config::CODEWIRE_SERVER_URL_ENV).is_some()
-        || env.var(crate::config::CODEWIRE_API_KEY_ENV).is_some();
+    let explicit_override = super::servers::has_explicit_platform_override(globals, env);
     if !explicit_override
         && let Some(socket) = crate::sandbox_api_client::discover_sandbox_api_socket(env)
     {

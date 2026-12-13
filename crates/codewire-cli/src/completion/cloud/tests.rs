@@ -366,3 +366,83 @@ fn org_flag_override_isolates_cache_for_account_name_families() {
         "an --org override must never read another organization's cached names"
     );
 }
+
+#[test]
+fn secondary_server_profile_isolates_completion_cache_and_reads_its_own_account() {
+    let home = Home::signed_in(NOW + 600, "acme");
+    home.keep("acme", &["prod-only"], NOW - 5);
+
+    let env = no_env();
+    let dev_url = "https://codewire-dev.example";
+    let target =
+        config::servers::prepare_login_target(Some(dev_url), Some("dev"), &home.paths, &env)
+            .unwrap();
+    save_platform_config(
+        &target.target_dir,
+        &PlatformConfig {
+            server_url: target.server_url.clone(),
+            default_org: "dev-org".to_owned(),
+            deployment_ca: None,
+        },
+    )
+    .unwrap();
+    save_account(
+        &target.target_dir,
+        &SavedAccount {
+            server_url: target.server_url.clone(),
+            user_id: "user-dev".to_owned(),
+        },
+    )
+    .unwrap();
+    let dev_creds = OAuthCredentials::new(
+        &target.server_url,
+        codewire_client::CODEWIRE_CLI_OAUTH_CLIENT_ID,
+        "dev-access",
+        "dev-refresh",
+        NOW + 600,
+        codewire_client::CODEWIRE_CLI_OAUTH_SCOPES,
+    )
+    .unwrap();
+    FileCredentialStore::new(&target.target_dir)
+        .save(&dev_creds)
+        .unwrap();
+    config::servers::commit_login_target_with_account(
+        &home.paths.platform_config_dir,
+        &target,
+        Some("dev@example.com"),
+    )
+    .unwrap();
+
+    let dev_names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &home.paths,
+        &env,
+        at(NOW),
+        answers(&["dev-sandbox"]),
+    );
+    assert_eq!(dev_names, ["dev-sandbox"]);
+
+    let dev_cache = cache::directory(&target.target_dir);
+    let dev_owner = Owner {
+        server: dev_url.to_owned(),
+        user: "user-dev".to_owned(),
+        organization: "dev-org".to_owned(),
+    };
+    let held_dev = cache::read_in(&dev_cache, &dev_owner, Kind::Environments, at(NOW + 1));
+    assert!(
+        matches!(held_dev, Held::Fresh(ref names) if names == &["dev-sandbox"]),
+        "secondary server cache must live in its own slot directory under user-dev"
+    );
+
+    let held_prod = cache::read_in(
+        &home.cache(),
+        &home.owner("acme"),
+        Kind::Environments,
+        at(NOW + 1),
+    );
+    assert!(
+        matches!(held_prod, Held::Fresh(ref names) if names == &["prod-only"]),
+        "root server completion cache must stay untouched when completing on dev"
+    );
+}

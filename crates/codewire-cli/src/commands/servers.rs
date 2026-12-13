@@ -592,6 +592,20 @@ pub(crate) fn format_server_current(current: Option<&CurrentServerView>, style: 
 
 // ── Multi-server guardrails ────────────────────────────────────────────────
 
+/// True when the caller explicitly selected a platform server or API key via
+/// CLI flags or environment variables, bypassing implicit in-sandbox socket
+/// discovery.
+pub(crate) fn has_explicit_platform_override(globals: &Globals, env: &impl config::Env) -> bool {
+    globals
+        .server
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || servers::env_server_override(env).is_some()
+        || env
+            .var(config::CODEWIRE_API_KEY_ENV)
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
 /// Compact human-readable server label (`dev (codewire-dev.sh)`, or
 /// `codewire-dev.sh` when the alias equals the host), returned **only** when
 /// two or more server entries are saved in `config_dir` so single-server CLI

@@ -285,11 +285,27 @@ pub(in crate::commands) fn deleted(placement: &str, name: &str) -> String {
     format!("{placement} credential {name:?} deleted.")
 }
 
-pub(in crate::commands) use delete_refusal::{BoundHolder, BoundRevision, delete_question};
+#[cfg(test)]
+pub(in crate::commands) use delete_refusal::delete_question;
+pub(in crate::commands) use delete_refusal::{BoundHolder, BoundRevision, delete_question_on};
 
 /// The question before `revoke`, the same in both placements.
+#[cfg(test)]
 pub(in crate::commands) fn revoke_question(placement: &str, name: &str) -> String {
-    format!("Revoke {placement} credential {name:?}? Codewire stops using it.")
+    revoke_question_on(placement, name, None)
+}
+
+pub(in crate::commands) fn revoke_question_on(
+    placement: &str,
+    name: &str,
+    server: Option<&str>,
+) -> String {
+    match server {
+        Some(server) => {
+            format!("Revoke {placement} credential {name:?} on {server}? Codewire stops using it.")
+        }
+        None => format!("Revoke {placement} credential {name:?}? Codewire stops using it."),
+    }
 }
 
 /// The line after a credential is revoked, the same in both placements;

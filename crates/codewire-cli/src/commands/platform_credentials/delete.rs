@@ -24,6 +24,7 @@ pub(super) const CREDENTIAL_IN_USE: &str = "CREDENTIAL_IN_USE";
 pub(super) async fn delete_credential(
     client: &CodewireClient,
     current: rpc::Credential,
+    server: Option<&str>,
     yes: bool,
 ) -> anyhow::Result<()> {
     let profiles = platform_profiles::list_profiles(client)
@@ -45,7 +46,14 @@ pub(super) async fn delete_credential(
         active,
         profiles: &selected_profiles,
     };
-    if !confirm::confirm("cloud", &current.name, change, yes, OutputFormat::Text)? {
+    if !confirm::confirm_on_server(
+        "cloud",
+        &current.name,
+        server,
+        change,
+        yes,
+        OutputFormat::Text,
+    )? {
         return Ok(());
     }
     let deleted = client

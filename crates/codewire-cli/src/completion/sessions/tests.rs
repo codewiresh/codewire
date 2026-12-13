@@ -119,6 +119,71 @@ fn target_environment_prefers_in_flag_then_positional_then_saved_selection() {
 }
 
 #[test]
+fn saved_cloud_selection_is_hidden_from_session_completion_across_server_switches() {
+    use crate::config::{MapEnv, PlatformConfig, servers};
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = ResolvePaths {
+        platform_config_dir: home.path().join("config"),
+        mesh_data_dir: home.path().join("mesh"),
+    };
+    let env = MapEnv::default();
+
+    for (alias, url) in [
+        ("prod", "https://codewire.sh"),
+        ("dev", "https://codewire-dev.sh"),
+    ] {
+        let target = servers::prepare_login_target(Some(url), Some(alias), &paths, &env).unwrap();
+        crate::config::save_platform_config(
+            &target.target_dir,
+            &PlatformConfig {
+                server_url: target.server_url.clone(),
+                default_org: "org-1".to_owned(),
+                deployment_ca: None,
+            },
+        )
+        .unwrap();
+        servers::commit_login_target(&paths.platform_config_dir, &target).unwrap();
+    }
+
+    let selected_dev = selection::EnvironmentSelection {
+        location: selection::SelectionLocation::Cloud,
+        id: "22222222-2222-2222-2222-222222222222".to_owned(),
+        name: "dev-app".to_owned(),
+        organization_id: Some("org-1".to_owned()),
+        server_url: Some("https://codewire-dev.sh".to_owned()),
+    };
+    selection::save(&paths.mesh_data_dir, &selected_dev).unwrap();
+
+    assert_eq!(
+        saved_selection_for_completion(&words(&["attach", "--session"]), &paths, &env),
+        Some(selected_dev.clone())
+    );
+    assert_eq!(
+        saved_selection_for_completion(
+            &words(&["-s", "prod", "attach", "--session"]),
+            &paths,
+            &env
+        ),
+        None
+    );
+
+    servers::set_active_server(
+        &paths.platform_config_dir,
+        &servers::ServerAlias::parse("prod").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved_selection_for_completion(&words(&["attach", "--session"]), &paths, &env),
+        None
+    );
+    assert_eq!(
+        saved_selection_for_completion(&words(&["-s", "dev", "attach", "--session"]), &paths, &env),
+        Some(selected_dev)
+    );
+}
+
+#[test]
 fn unnamed_session_offers_short_id_and_never_leaks_command_arguments() {
     let now = 1_700_000_300_u64;
     let sessions = vec![

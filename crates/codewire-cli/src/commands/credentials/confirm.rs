@@ -57,6 +57,17 @@ pub(in crate::commands) fn confirm(
     yes: bool,
     output: OutputFormat,
 ) -> anyhow::Result<bool> {
+    confirm_on_server(placement, name, None, change, yes, output)
+}
+
+pub(in crate::commands) fn confirm_on_server(
+    placement: &str,
+    name: &str,
+    server: Option<&str>,
+    change: Change<'_>,
+    yes: bool,
+    output: OutputFormat,
+) -> anyhow::Result<bool> {
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let json = matches!(output, OutputFormat::Json);
     match removal_confirmation(yes, json, terminal) {
@@ -66,9 +77,9 @@ pub(in crate::commands) fn confirm(
         }
         RemovalConfirmation::Ask => {
             let question = match change {
-                Change::Revoke => output::revoke_question(placement, name),
+                Change::Revoke => output::revoke_question_on(placement, name, server),
                 Change::Delete { active, profiles } => {
-                    output::delete_question(placement, name, active, profiles)
+                    output::delete_question_on(placement, name, active, profiles, server)
                 }
                 Change::DeleteProfile { question } => question.to_owned(),
                 Change::DeliverSignIn { details, question } => {

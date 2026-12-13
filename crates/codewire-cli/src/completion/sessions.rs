@@ -313,6 +313,30 @@ fn local_sessions_for(_target: &str) -> Option<Vec<EnvironmentSession>> {
     None
 }
 
+fn saved_selection_for_completion(
+    words: &[String],
+    paths: &ResolvePaths,
+    env: &impl crate::config::Env,
+) -> Option<selection::EnvironmentSelection> {
+    let selected = selection::load(&paths.mesh_data_dir).ok().flatten()?;
+    if selected.location == selection::SelectionLocation::Cloud
+        && let Some(selected_server) = selected
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let explicit = cloud::Overrides::from_words(words)
+            .server
+            .map(str::to_owned);
+        let target_server = crate::config::resolve_platform_server_url(explicit, paths, env)?;
+        if !crate::config::same_server_url(selected_server, &target_server) {
+            return None;
+        }
+    }
+    Some(selected)
+}
+
 pub(crate) fn sessions(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(prefix) = current.to_str() else {
         return Vec::new();
@@ -320,7 +344,7 @@ pub(crate) fn sessions(current: &OsStr) -> Vec<CompletionCandidate> {
     let words = super::words_before_cursor();
     let saved = ResolvePaths::from_env(&OsEnv)
         .ok()
-        .and_then(|paths| selection::load(&paths.mesh_data_dir).ok().flatten());
+        .and_then(|paths| saved_selection_for_completion(&words, &paths, &OsEnv));
     let Some(target) = resolve_target_environment(&words, saved.as_ref()) else {
         return Vec::new();
     };

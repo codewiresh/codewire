@@ -1775,15 +1775,22 @@ fn format_whoami_text_and_json_report_api_key_identity() {
         )
     );
 
-    let json = whoami_json_value(&user, "https://codewire-dev.sh", Some("acme"), Some(&prefix))
-        .unwrap();
+    let json = whoami_json_value(
+        &user,
+        "https://codewire-dev.sh",
+        Some("dev"),
+        Some("acme"),
+        Some(&prefix),
+    )
+    .unwrap();
     assert_eq!(json["email"], "ci@example.invalid");
     assert_eq!(json["auth"], "api_key");
     assert_eq!(json["api_key_prefix"], "cw_00000000...");
     assert_eq!(json["org"], "acme");
     assert_eq!(json["server_url"], "https://codewire-dev.sh");
+    assert_eq!(json["server_alias"], "dev");
 
-    let oauth_json = whoami_json_value(&user, "https://codewire-dev.sh", Some("acme"), None)
+    let oauth_json = whoami_json_value(&user, "https://codewire-dev.sh", None, Some("acme"), None)
         .unwrap();
     assert_eq!(oauth_json["email"], "ci@example.invalid");
     assert!(oauth_json.get("auth").is_none());
