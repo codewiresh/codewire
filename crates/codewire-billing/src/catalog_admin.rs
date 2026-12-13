@@ -661,6 +661,9 @@ pub struct AdminPlanDefinition {
     pub max_memory_gib: i32,
     pub max_disk_gib: i32,
     pub max_team_members: Option<i32>,
+    pub max_creates_per_minute: i32,
+    pub max_creates_per_hour: i32,
+    pub max_starts_per_minute: i32,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -685,6 +688,7 @@ pub async fn list_plan_definitions_core<'e>(
         r#"SELECT plan_key, display_name, monthly_price_cents,
                   included_compute_nano_usd, max_concurrent_sandboxes,
                   max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
+                  max_creates_per_minute, max_creates_per_hour, max_starts_per_minute,
                   updated_at
              FROM billing_plan_definitions
             ORDER BY CASE plan_key
@@ -780,6 +784,7 @@ pub async fn update_plan_definition_core(
         r#"SELECT plan_key, display_name, monthly_price_cents,
                   included_compute_nano_usd, max_concurrent_sandboxes,
                   max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
+                  max_creates_per_minute, max_creates_per_hour, max_starts_per_minute,
                   updated_at
              FROM billing_plan_definitions
             WHERE plan_key = $1
@@ -860,6 +865,7 @@ pub async fn update_plan_definition_core(
         RETURNING plan_key, display_name, monthly_price_cents,
                   included_compute_nano_usd, max_concurrent_sandboxes,
                   max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
+                  max_creates_per_minute, max_creates_per_hour, max_starts_per_minute,
                   updated_at"#,
     )
     .bind(plan_key)

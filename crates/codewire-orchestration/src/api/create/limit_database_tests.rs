@@ -284,10 +284,10 @@ async fn db_plan_based_create_and_start_rate_limits_enforce_per_tier_caps() -> a
             );
         }
 
-        // 3. Max (360/min), Ultra (720/min), billing_exempt (720/min), and
-        // unlimited rate card (720/min) enforce their higher create and start caps.
-        // Pre-seed the counter to cap - 1 so each tier verifies its exact boundary
-        // without hundreds of serial round-trips.
+        // 3. Max (360/min), Ultra (720/min), and billing_exempt (720/min)
+        // enforce their higher create and start caps. Pre-seed the counter to
+        // cap - 1 so each tier verifies its exact boundary without hundreds of
+        // serial round-trips.
         let high_tier_cases = [
             (
                 "max-org",
@@ -314,15 +314,6 @@ async fn db_plan_based_create_and_start_rate_limits_enforce_per_tier_caps() -> a
                 "exempt-user",
                 OrgBillingSeed {
                     billing_exempt: true,
-                    ..OrgBillingSeed::FREE
-                },
-                720_i32,
-            ),
-            (
-                "unlimited-org",
-                "unlimited-user",
-                OrgBillingSeed {
-                    rate_card: "unlimited",
                     ..OrgBillingSeed::FREE
                 },
                 720_i32,
@@ -423,6 +414,246 @@ async fn db_plan_based_create_and_start_rate_limits_enforce_per_tier_caps() -> a
             detail.starts_with("at most 10 sandbox starts a minute; try again after "),
             "{detail}"
         );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_plan_rate_limits_honor_org_subscriptions_and_live_plan_definition_updates()
+-> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+
+        let seed_member = |org_id: &'static str, user_id: &'static str| async move {
+            sqlx::query(
+                "INSERT INTO org_members (id, org_id, user_id, role) \
+                 VALUES ($1, $2, $3, 'owner')",
+            )
+            .bind(format!("m-{org_id}-{user_id}"))
+            .bind(org_id)
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+
+        // 1. Authoritative active org_subscriptions row elevates an org even when
+        // denormalized organizations.billing_plan is unset ('none').
+        seed_user(pool, "os-pro-user").await?;
+        seed_org(pool, "os-pro-org", "os-pro-user", OrgBillingSeed::FREE).await?;
+        seed_member("os-pro-org", "os-pro-user").await?;
+        sqlx::query(
+            "INSERT INTO org_subscriptions (org_id, plan, status) \
+             VALUES ('os-pro-org', 'pro', 'active')",
+        )
+        .execute(pool)
+        .await?;
+
+        let auth_os_pro = AuthUser {
+            user_id: "os-pro-user".into(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let ctx = load_create_org_admission_context(pool, &auth_os_pro, "os-pro-org").await?;
+        anyhow::ensure!(
+            ctx.rate_limits
+                == rate_limits::SandboxRatePolicy::Bounded(rate_limits::SandboxRateLimits {
+                    creates_per_minute: 120,
+                    creates_per_hour: 1_200,
+                    starts_per_minute: 120,
+                }),
+            "expected Pro rate limits from active org_subscriptions in admission context, got {:?}",
+            ctx.rate_limits
+        );
+        for n in 0..15 {
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, "os-pro-user", "os-pro-org").await).is_none(),
+                "active org_subscriptions Pro create {n} was refused"
+            );
+            anyhow::ensure!(
+                refusal(take_start_limit(pool, "os-pro-user", "os-pro-org").await).is_none(),
+                "active org_subscriptions Pro start {n} was refused"
+            );
+        }
+
+        // 2. Canceled org_subscriptions row prevents stale organizations.billing_plan='pro'
+        // from granting paid limits without a card on file.
+        seed_user(pool, "os-canceled-user").await?;
+        seed_org(
+            pool,
+            "os-canceled-org",
+            "os-canceled-user",
+            OrgBillingSeed {
+                plan: "pro",
+                status: "active",
+                ..OrgBillingSeed::FREE
+            },
+        )
+        .await?;
+        seed_member("os-canceled-org", "os-canceled-user").await?;
+        sqlx::query(
+            "INSERT INTO org_subscriptions (org_id, plan, status) \
+             VALUES ('os-canceled-org', 'pro', 'canceled')",
+        )
+        .execute(pool)
+        .await?;
+
+        let auth_os_canceled = AuthUser {
+            user_id: "os-canceled-user".into(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let canceled_ctx =
+            load_create_org_admission_context(pool, &auth_os_canceled, "os-canceled-org").await?;
+        anyhow::ensure!(
+            canceled_ctx.rate_limits == rate_limits::SandboxRatePolicy::FREE,
+            "canceled org_subscriptions without card must drop to FREE, got {:?}",
+            canceled_ctx.rate_limits
+        );
+        for n in 0..10 {
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, "os-canceled-user", "os-canceled-org").await)
+                    .is_none(),
+                "canceled org_subscriptions create {n} under 10/min was refused"
+            );
+        }
+        let (code, detail) =
+            refusal(take_create_limits(pool, "os-canceled-user", "os-canceled-org").await)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("canceled org_subscriptions exceeded free 10/min create cap")
+                })?;
+        anyhow::ensure!(code == "rate_limited", "{code}");
+        anyhow::ensure!(
+            detail.starts_with("at most 10 sandbox creates a minute; try again after "),
+            "{detail}"
+        );
+
+        // 3. Updating billing_plan_definitions rows for payg and ultra immediately
+        // governs card-on-file and billing_exempt organizations.
+        sqlx::query(
+            "UPDATE billing_plan_definitions \
+             SET max_creates_per_minute = 25, max_creates_per_hour = 250, max_starts_per_minute = 25 \
+             WHERE plan_key = 'payg'",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE billing_plan_definitions \
+             SET max_creates_per_minute = 800, max_creates_per_hour = 18000, max_starts_per_minute = 800 \
+             WHERE plan_key = 'ultra'",
+        )
+        .execute(pool)
+        .await?;
+
+        for (org_id, user_id, billing, expected) in [
+            (
+                "live-card-org",
+                "live-card-user",
+                OrgBillingSeed {
+                    has_payment_method: true,
+                    ..OrgBillingSeed::FREE
+                },
+                rate_limits::SandboxRateLimits {
+                    creates_per_minute: 25,
+                    creates_per_hour: 250,
+                    starts_per_minute: 25,
+                },
+            ),
+            (
+                "live-exempt-org",
+                "live-exempt-user",
+                OrgBillingSeed {
+                    billing_exempt: true,
+                    ..OrgBillingSeed::FREE
+                },
+                rate_limits::SandboxRateLimits {
+                    creates_per_minute: 800,
+                    creates_per_hour: 18_000,
+                    starts_per_minute: 800,
+                },
+            ),
+        ] {
+            seed_user(pool, user_id).await?;
+            seed_org(pool, org_id, user_id, billing).await?;
+            seed_member(org_id, user_id).await?;
+            let auth = AuthUser {
+                user_id: user_id.into(),
+                org_id: None,
+                is_admin: false,
+                via_api_key: false,
+            };
+            let ctx = load_create_org_admission_context(pool, &auth, org_id).await?;
+            anyhow::ensure!(
+                ctx.rate_limits == rate_limits::SandboxRatePolicy::Bounded(expected),
+                "{org_id} admission context expected {expected:?}, got {:?}",
+                ctx.rate_limits
+            );
+
+            let now_ms: i64 = sqlx::query_scalar(
+                "SELECT (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000))::bigint",
+            )
+            .fetch_one(pool)
+            .await?;
+            for (prefix, id_suffix) in [("env_create", "c"), ("env_start", "s")] {
+                sqlx::query(
+                    "INSERT INTO rate_limit (id, key, count, last_request) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(format!("rl-{user_id}-{id_suffix}"))
+                .bind(format!("{prefix}:{user_id}"))
+                .bind(expected.creates_per_minute - 1)
+                .bind(now_ms)
+                .execute(pool)
+                .await?;
+            }
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, user_id, org_id).await).is_none(),
+                "{org_id} create at live cap {} was refused",
+                expected.creates_per_minute
+            );
+            let (code, detail) = refusal(take_create_limits(pool, user_id, org_id).await)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{org_id} exceeded live {} create cap",
+                        expected.creates_per_minute
+                    )
+                })?;
+            anyhow::ensure!(code == "rate_limited", "{code}");
+            anyhow::ensure!(
+                detail.starts_with(&format!(
+                    "at most {} sandbox creates a minute; try again after ",
+                    expected.creates_per_minute
+                )),
+                "{detail}"
+            );
+            anyhow::ensure!(
+                refusal(take_start_limit(pool, user_id, org_id).await).is_none(),
+                "{org_id} start at live cap {} was refused",
+                expected.starts_per_minute
+            );
+            let (code, detail) = refusal(take_start_limit(pool, user_id, org_id).await)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{org_id} exceeded live {} start cap",
+                        expected.starts_per_minute
+                    )
+                })?;
+            anyhow::ensure!(code == "rate_limited", "{code}");
+            anyhow::ensure!(
+                detail.starts_with(&format!(
+                    "at most {} sandbox starts a minute; try again after ",
+                    expected.starts_per_minute
+                )),
+                "{detail}"
+            );
+        }
+
         Ok(())
     }
     .await;
@@ -873,6 +1104,127 @@ async fn db_sandbox_spawn_refuses_preset_repositories_while_allowing_image_prese
         };
         resolve_create_defaults(pool, &user, "spawn-preset-org", &mut clean_preset_body, "standard", None).await?;
         anyhow::ensure!(clean_preset_body.project_spec.repositories.is_empty());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_unlimited_rate_card_is_never_rate_limited_on_create_hourly_or_start()
+-> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        seed_user(pool, "unlimited-user").await?;
+        seed_org(
+            pool,
+            "unlimited-org",
+            "unlimited-user",
+            OrgBillingSeed {
+                rate_card: "unlimited",
+                ..OrgBillingSeed::FREE
+            },
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) \
+             VALUES ('m-unlimited', 'unlimited-org', 'unlimited-user', 'owner')",
+        )
+        .execute(pool)
+        .await?;
+
+        // Seed counters well above Ultra's 720/min and 15,000/hr caps plus
+        // max_requests = 1 global settings and per-user overrides on all three
+        // limits to prove the unlimited rate card is never rate limited.
+        let now_ms: i64 = sqlx::query_scalar(
+            "SELECT (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000))::bigint",
+        )
+        .fetch_one(pool)
+        .await?;
+        for (name, prefix, count) in [
+            ("sandbox_create", "env_create", 50_000_i32),
+            ("sandbox_create_hourly", "env_create_hourly", 100_000_i32),
+            ("sandbox_start", "env_start", 50_000_i32),
+        ] {
+            set_count(pool, name, 1).await?;
+            sqlx::query(
+                "INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by) \
+                 VALUES ('unlimited-user', $1, 1, 'admin')",
+            )
+            .bind(name)
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO rate_limit (id, key, count, last_request) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(format!("rl-unlimited-{name}"))
+            .bind(format!("{prefix}:unlimited-user"))
+            .bind(count)
+            .bind(now_ms)
+            .execute(pool)
+            .await?;
+        }
+
+        let auth = AuthUser {
+            user_id: "unlimited-user".into(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let ctx = load_create_org_admission_context(pool, &auth, "unlimited-org").await?;
+        anyhow::ensure!(
+            ctx.rate_limits == rate_limits::SandboxRatePolicy::Unlimited,
+            "expected SandboxRatePolicy::Unlimited for unlimited rate card, got {:?}",
+            ctx.rate_limits
+        );
+        for n in 0..5 {
+            anyhow::ensure!(
+                refusal(
+                    rate_limits::take_create_limits_with_defaults(
+                        pool,
+                        "unlimited-user",
+                        ctx.rate_limits,
+                    )
+                    .await
+                )
+                .is_none(),
+                "unlimited rate card admission-context create {n} was rate limited"
+            );
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, "unlimited-user", "unlimited-org").await)
+                    .is_none(),
+                "unlimited rate card create {n} was rate limited"
+            );
+            anyhow::ensure!(
+                refusal(take_start_limit(pool, "unlimited-user", "unlimited-org").await).is_none(),
+                "unlimited rate card start {n} was rate limited"
+            );
+        }
+
+        // Non-active organizations fail closed to FREE rather than bypassing limits.
+        sqlx::query(
+            "UPDATE organizations \
+             SET deletion_state = 'deleting', deletion_generation = 1, \
+                 deletion_operation_id = 'op-1', deletion_workflow_id = 'wf-1', \
+                 deletion_requested_at = now(), deletion_phase = 'fencing' \
+             WHERE id = 'unlimited-org'",
+        )
+        .execute(pool)
+        .await?;
+        let deleting_ctx = load_create_org_admission_context(pool, &auth, "unlimited-org").await?;
+        anyhow::ensure!(deleting_ctx.rate_limits == rate_limits::SandboxRatePolicy::FREE);
+        anyhow::ensure!(
+            refusal(take_create_limits(pool, "unlimited-user", "unlimited-org").await)
+                .is_some_and(|(code, _)| code == "rate_limited")
+        );
+        anyhow::ensure!(
+            refusal(take_start_limit(pool, "unlimited-user", "unlimited-org").await)
+                .is_some_and(|(code, _)| code == "rate_limited")
+        );
+
         Ok(())
     }
     .await;

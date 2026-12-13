@@ -136,6 +136,9 @@ impl BillingService for BillingConnectService {
                     max_memory_gib: plan.max_memory_gib,
                     max_disk_gib: plan.max_disk_gib,
                     max_team_members: plan.max_team_members,
+                    max_creates_per_minute: plan.max_creates_per_minute,
+                    max_creates_per_hour: plan.max_creates_per_hour,
+                    max_starts_per_minute: plan.max_starts_per_minute,
                     ..Default::default()
                 },
             )

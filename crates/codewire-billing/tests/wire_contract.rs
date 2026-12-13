@@ -656,6 +656,27 @@ async fn without_a_credential_billing_answers_only_its_public_reads() {
             (cpu, memory, disk, parked, gvisor_bps)
         );
         assert_eq!(rates.plans.len() as i64, expected_plan_count);
+        for (plan_key, cpm, cph, spm) in [
+            ("payg", 20, 200, 20),
+            ("pro", 120, 1_200, 120),
+            ("max", 360, 4_500, 360),
+            ("ultra", 720, 15_000, 720),
+        ] {
+            let plan = rates
+                .plans
+                .iter()
+                .find(|p| p.plan_key == plan_key)
+                .unwrap_or_else(|| panic!("missing public plan {plan_key}"));
+            assert_eq!(
+                (
+                    plan.max_creates_per_minute,
+                    plan.max_creates_per_hour,
+                    plan.max_starts_per_minute,
+                ),
+                (cpm, cph, spm),
+                "unexpected GetPublicRates rate limits for {plan_key}"
+            );
+        }
         assert!(
             rates
                 .plans

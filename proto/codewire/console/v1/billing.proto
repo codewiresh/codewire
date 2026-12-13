@@ -198,6 +198,9 @@ message PublicPlanDefinition {
   int32 max_memory_gib = 7;
   int32 max_disk_gib = 8;
   optional int32 max_team_members = 9;
+  int32 max_creates_per_minute = 10;
+  int32 max_creates_per_hour = 11;
+  int32 max_starts_per_minute = 12;
 }
 
 // Regular's rates, in whole nano-euros per unit-hour, plus public cloud plan

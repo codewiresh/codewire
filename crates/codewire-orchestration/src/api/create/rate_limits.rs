@@ -1,19 +1,19 @@
 //! Organization-aware sandbox creation and start rate limits (#3297, #7338, #7536).
 //!
-//! Free organizations without a payment card on file stay at the strict
-//! abuse-resistance defaults (10 creates/min, 60 creates/hr, 10 starts/min).
-//! Active paid plans read their per-plan defaults from
-//! `billing_plan_definitions` (`payg`: 20/200/20, `pro`: 120/1,200/120,
-//! `max`: 360/4,500/360, `ultra`: 720/15,000/720). Organizations with a
-//! cached saved card (`has_payment_method`) and no active paid plan default to
-//! the `payg` cap (20/200/20), while billing-exempt and `unlimited` rate-card
-//! organizations default to the `ultra` cap (720/15,000/720) — all with zero
-//! Stripe API calls on the create or start path. Per-user
-//! `rate_limit_overrides` and global `rate_limit_settings` remain higher
-//! precedence than any plan default.
+//! Active organizations on `rate_card = 'unlimited'` bypass sandbox creation
+//! and start rate limits completely. Free organizations without a payment card
+//! on file stay at the strict abuse-resistance defaults (10 creates/min,
+//! 60 creates/hr, 10 starts/min). Paid plans, card-on-file organizations
+//! (`payg` row), and `billing_exempt` organizations (`ultra` row) read their
+//! caps from `billing_plan_definitions` in Postgres, honoring authoritative
+//! `org_subscriptions` over denormalized `organizations.billing_plan` with zero
+//! Stripe API calls on the create or start path. For bounded organizations,
+//! per-user `rate_limit_overrides` and global `rate_limit_settings` remain
+//! higher precedence than any plan default.
 
 use axum::http::StatusCode;
 use codewire_server_core::AppResult;
+use codewire_server_core::auth::AuthUser;
 use codewire_server_core::rate_limit;
 use sqlx::PgPool;
 
@@ -46,10 +46,112 @@ impl SandboxRateLimits {
         creates_per_hour: 15_000,
         starts_per_minute: 720,
     };
+
+    fn from_columns(
+        creates_per_minute: Option<i32>,
+        creates_per_hour: Option<i32>,
+        starts_per_minute: Option<i32>,
+    ) -> Option<Self> {
+        match (creates_per_minute, creates_per_hour, starts_per_minute) {
+            (Some(cpm), Some(cph), Some(spm)) if cpm > 0 && cph > 0 && spm > 0 => Some(Self {
+                creates_per_minute: cpm,
+                creates_per_hour: cph,
+                starts_per_minute: spm,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Organization-level sandbox create and start rate-limit policy (#7536).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SandboxRatePolicy {
+    /// Active organizations on `rate_card = 'unlimited'` are never rate limited
+    /// on `sandbox_create`, `sandbox_create_hourly`, or `sandbox_start`.
+    Unlimited,
+    Bounded(SandboxRateLimits),
+}
+
+impl SandboxRatePolicy {
+    pub(crate) const FREE: Self = Self::Bounded(SandboxRateLimits::FREE);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrgRateLimitFacts<'a> {
+    pub(crate) sub_plan: Option<&'a str>,
+    pub(crate) sub_status: Option<&'a str>,
+    pub(crate) billing_plan: &'a str,
+    pub(crate) billing_status: &'a str,
+    pub(crate) billing_exempt: bool,
+    pub(crate) has_payment_method: bool,
+    pub(crate) rate_card: &'a str,
+    pub(crate) plan_limits: Option<SandboxRateLimits>,
+}
+
+fn active_paid_plan_key<'a>(plan: &'a str, status: &str) -> Option<&'a str> {
+    let plan = plan.trim();
+    let status = status.trim();
+    (matches!(plan, "payg" | "pro" | "max" | "ultra")
+        && matches!(status, "active" | "trialing" | "past_due"))
+    .then_some(plan)
+}
+
+/// Resolves an organization's sandbox rate-limit policy from its Postgres
+/// subscription/billing state and joined `billing_plan_definitions` row (#7536).
+/// Fails closed to [`SandboxRatePolicy::FREE`] for any unknown or inactive
+/// plan state without a saved card, billing exemption, or `unlimited` rate card.
+pub(crate) fn classify_sandbox_rate_policy(facts: OrgRateLimitFacts<'_>) -> SandboxRatePolicy {
+    if facts.rate_card.trim() == "unlimited" {
+        return SandboxRatePolicy::Unlimited;
+    }
+    if facts.billing_exempt {
+        return SandboxRatePolicy::Bounded(facts.plan_limits.unwrap_or(SandboxRateLimits::EXEMPT));
+    }
+    let active_plan = match (facts.sub_plan, facts.sub_status) {
+        (Some(plan), Some(status)) => active_paid_plan_key(plan, status),
+        _ => active_paid_plan_key(facts.billing_plan, facts.billing_status),
+    };
+    if active_plan.is_some()
+        && let Some(limits) = facts.plan_limits
+    {
+        return SandboxRatePolicy::Bounded(limits);
+    }
+    if facts.has_payment_method {
+        SandboxRatePolicy::Bounded(facts.plan_limits.unwrap_or(SandboxRateLimits::CARD_ON_FILE))
+    } else {
+        SandboxRatePolicy::FREE
+    }
+}
+
+/// SQL join predicate selecting the `billing_plan_definitions` row that governs
+/// `o`'s bounded sandbox create and start rate limits, keeping
+/// `org_subscriptions` authoritative when present.
+macro_rules! effective_rate_limit_plan_join_sql {
+    () => {
+        r#"CASE
+            WHEN btrim(o.rate_card) = 'unlimited' THEN NULL
+            WHEN o.billing_exempt THEN 'ultra'
+            WHEN os.org_id IS NOT NULL THEN
+                CASE
+                    WHEN btrim(os.plan) IN ('payg', 'pro', 'max', 'ultra')
+                     AND btrim(os.status) IN ('active', 'trialing', 'past_due')
+                    THEN btrim(os.plan)
+                    WHEN o.has_payment_method THEN 'payg'
+                    ELSE NULL
+                END
+            WHEN btrim(o.billing_plan) IN ('payg', 'pro', 'max', 'ultra')
+             AND btrim(o.billing_status) IN ('active', 'trialing', 'past_due')
+            THEN btrim(o.billing_plan)
+            WHEN o.has_payment_method THEN 'payg'
+            ELSE NULL
+        END"#
+    };
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct OrgRateLimitRow {
+    sub_plan: Option<String>,
+    sub_status: Option<String>,
     billing_plan: String,
     billing_status: String,
     billing_exempt: bool,
@@ -60,57 +162,20 @@ struct OrgRateLimitRow {
     plan_starts_per_minute: Option<i32>,
 }
 
-/// Resolves an organization's fallback sandbox rate limits from its Postgres
-/// billing columns and optional joined `billing_plan_definitions` row (#7536).
-/// Fails closed to [`SandboxRateLimits::FREE`] for any unknown or inactive
-/// plan state without a saved card or billing exemption.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn classify_sandbox_rate_limits(
-    billing_plan: &str,
-    billing_status: &str,
-    billing_exempt: bool,
-    has_payment_method: bool,
-    rate_card: &str,
-    plan_creates_per_minute: Option<i32>,
-    plan_creates_per_hour: Option<i32>,
-    plan_starts_per_minute: Option<i32>,
-) -> SandboxRateLimits {
-    if billing_exempt || rate_card.trim() == "unlimited" {
-        return SandboxRateLimits::EXEMPT;
-    }
-    let active_paid_plan = matches!(billing_plan.trim(), "payg" | "pro" | "max" | "ultra")
-        && matches!(billing_status.trim(), "active" | "trialing" | "past_due");
-    if active_paid_plan
-        && let (Some(creates_per_minute), Some(creates_per_hour), Some(starts_per_minute)) = (
-            plan_creates_per_minute,
-            plan_creates_per_hour,
-            plan_starts_per_minute,
-        )
-    {
-        return SandboxRateLimits {
-            creates_per_minute,
-            creates_per_hour,
-            starts_per_minute,
-        };
-    }
-    if has_payment_method {
-        SandboxRateLimits::CARD_ON_FILE
-    } else {
-        SandboxRateLimits::FREE
-    }
-}
-
-async fn resolve_sandbox_rate_limits(pool: &PgPool, org_id: &str) -> AppResult<SandboxRateLimits> {
-    let row: Option<OrgRateLimitRow> = sqlx::query_as(
-        r#"SELECT o.billing_plan, o.billing_status, o.billing_exempt,
+async fn resolve_sandbox_rate_policy(pool: &PgPool, org_id: &str) -> AppResult<SandboxRatePolicy> {
+    let row: Option<OrgRateLimitRow> = sqlx::query_as(concat!(
+        r#"SELECT os.plan AS sub_plan, os.status AS sub_status,
+                  o.billing_plan, o.billing_status, o.billing_exempt,
                   o.has_payment_method, o.rate_card,
-                  d.max_creates_per_minute AS plan_creates_per_minute,
-                  d.max_creates_per_hour AS plan_creates_per_hour,
-                  d.max_starts_per_minute AS plan_starts_per_minute
+                  pd.max_creates_per_minute AS plan_creates_per_minute,
+                  pd.max_creates_per_hour AS plan_creates_per_hour,
+                  pd.max_starts_per_minute AS plan_starts_per_minute
              FROM organizations o
-             LEFT JOIN billing_plan_definitions d ON d.plan_key = o.billing_plan
-            WHERE o.id = $1 AND o.deletion_state = 'active'"#,
-    )
+             LEFT JOIN org_subscriptions os ON os.org_id = o.id
+             LEFT JOIN billing_plan_definitions pd ON pd.plan_key = "#,
+        effective_rate_limit_plan_join_sql!(),
+        "\n            WHERE o.id = $1 AND o.deletion_state = 'active'",
+    ))
     .bind(org_id)
     .fetch_optional(pool)
     .await
@@ -123,43 +188,165 @@ async fn resolve_sandbox_rate_limits(pool: &PgPool, org_id: &str) -> AppResult<S
         )
     })?;
     Ok(match row {
-        Some(row) => classify_sandbox_rate_limits(
-            &row.billing_plan,
-            &row.billing_status,
-            row.billing_exempt,
-            row.has_payment_method,
-            &row.rate_card,
-            row.plan_creates_per_minute,
-            row.plan_creates_per_hour,
-            row.plan_starts_per_minute,
-        ),
-        // Missing or non-active organizations fail closed to the strictest tier.
-        None => SandboxRateLimits::FREE,
+        Some(row) => classify_sandbox_rate_policy(OrgRateLimitFacts {
+            sub_plan: row.sub_plan.as_deref(),
+            sub_status: row.sub_status.as_deref(),
+            billing_plan: &row.billing_plan,
+            billing_status: &row.billing_status,
+            billing_exempt: row.billing_exempt,
+            has_payment_method: row.has_payment_method,
+            rate_card: &row.rate_card,
+            plan_limits: SandboxRateLimits::from_columns(
+                row.plan_creates_per_minute,
+                row.plan_creates_per_hour,
+                row.plan_starts_per_minute,
+            ),
+        }),
+        None => SandboxRatePolicy::FREE,
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct CreateOrgAdmissionRow {
+    org_active: bool,
+    sub_plan: Option<String>,
+    sub_status: Option<String>,
+    billing_plan: String,
+    billing_status: String,
+    billing_exempt: bool,
+    has_payment_method: bool,
+    rate_card: String,
+    max_concurrent_environments: Option<i32>,
+    max_concurrent_sandbox: Option<i32>,
+    max_cpu_millicores: Option<i32>,
+    max_memory_mb: Option<i32>,
+    plan_key: Option<String>,
+    plan_max_concurrent_sandboxes: Option<i32>,
+    plan_creates_per_minute: Option<i32>,
+    plan_creates_per_hour: Option<i32>,
+    plan_starts_per_minute: Option<i32>,
+}
+
+pub(super) struct CreateOrgAdmissionContext {
+    pub(super) org_active: bool,
+    pub(super) rate_limits: SandboxRatePolicy,
+    pub(super) quota_row: crate::quota::OrgQuotaRow,
+}
+
+/// Loads live organization membership, plan rate-limit policy, and quota rows
+/// in one Postgres round-trip before `insert_environment` (#7140, #7536).
+/// Preserves exact `org_not_found` and fail-closed [`SandboxRatePolicy::FREE`]
+/// semantics; `insert_environment_attempt` still re-locks `organizations` and
+/// `org_members` atomically at write time.
+pub(super) async fn load_create_org_admission_context(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+) -> AppResult<CreateOrgAdmissionContext> {
+    if !user.permits_organization(org_id) {
+        return Err(coded(
+            StatusCode::NOT_FOUND,
+            "org_not_found",
+            "organization not found",
+        ));
+    }
+    let row: Option<CreateOrgAdmissionRow> = sqlx::query_as(concat!(
+        r#"SELECT (o.deletion_state = 'active') AS org_active,
+                  os.plan AS sub_plan,
+                  os.status AS sub_status,
+                  o.billing_plan,
+                  o.billing_status,
+                  o.billing_exempt,
+                  o.has_payment_method,
+                  o.rate_card,
+                  q.max_concurrent_environments,
+                  q.max_concurrent_sandbox,
+                  q.max_cpu_millicores,
+                  q.max_memory_mb,
+                  d.plan_key,
+                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes,
+                  pd.max_creates_per_minute AS plan_creates_per_minute,
+                  pd.max_creates_per_hour AS plan_creates_per_hour,
+                  pd.max_starts_per_minute AS plan_starts_per_minute
+             FROM org_members m
+             JOIN organizations o ON o.id = m.org_id
+             LEFT JOIN environment_quotas q ON q.org_id = o.id
+             LEFT JOIN org_subscriptions os ON os.org_id = o.id
+             LEFT JOIN billing_plan_definitions d
+               ON d.plan_key = os.plan
+              AND os.status IN ('active', 'trialing', 'past_due')
+             LEFT JOIN billing_plan_definitions pd ON pd.plan_key = "#,
+        effective_rate_limit_plan_join_sql!(),
+        "\n            WHERE m.org_id = $1 AND m.user_id = $2",
+    ))
+    .bind(org_id)
+    .bind(&user.user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(coded(
+            StatusCode::NOT_FOUND,
+            "org_not_found",
+            "organization not found",
+        ));
+    };
+    let rate_limits = if row.org_active {
+        classify_sandbox_rate_policy(OrgRateLimitFacts {
+            sub_plan: row.sub_plan.as_deref(),
+            sub_status: row.sub_status.as_deref(),
+            billing_plan: &row.billing_plan,
+            billing_status: &row.billing_status,
+            billing_exempt: row.billing_exempt,
+            has_payment_method: row.has_payment_method,
+            rate_card: &row.rate_card,
+            plan_limits: SandboxRateLimits::from_columns(
+                row.plan_creates_per_minute,
+                row.plan_creates_per_hour,
+                row.plan_starts_per_minute,
+            ),
+        })
+    } else {
+        SandboxRatePolicy::FREE
+    };
+    Ok(CreateOrgAdmissionContext {
+        org_active: row.org_active,
+        rate_limits,
+        quota_row: crate::quota::OrgQuotaRow {
+            rate_card: row.rate_card,
+            max_concurrent_environments: row.max_concurrent_environments,
+            max_concurrent_sandbox: row.max_concurrent_sandbox,
+            max_cpu_millicores: row.max_cpu_millicores,
+            max_memory_mb: row.max_memory_mb,
+            plan_key: row.plan_key,
+            plan_max_concurrent_sandboxes: row.plan_max_concurrent_sandboxes,
+        },
     })
 }
 
 /// Counts one Sandbox create against both of its limits (#3297, #7338, #7536):
 /// per-minute (`sandbox_create`) and per-hour (`sandbox_create_hourly`),
-/// selecting the fallback defaults from `org_id`'s plan and billing state in
-/// Postgres while preserving `rate_limit_overrides` and `rate_limit_settings`
-/// precedence and leader/follower batch coalescing.
+/// bypassing completely on `rate_card = 'unlimited'` and otherwise selecting
+/// the fallback defaults from `org_id`'s plan and billing state in Postgres.
 pub(crate) async fn take_create_limits(
     pool: &PgPool,
     user_id: &str,
     org_id: &str,
 ) -> AppResult<()> {
-    let limits = resolve_sandbox_rate_limits(pool, org_id).await?;
-    take_create_limits_with_defaults(pool, user_id, limits).await
+    let policy = resolve_sandbox_rate_policy(pool, org_id).await?;
+    take_create_limits_with_defaults(pool, user_id, policy).await
 }
 
 /// Counts one Sandbox create against both rate limits concurrently using
-/// already-loaded organization plan defaults from the pre-insert admission
-/// query (#7140).
+/// the already-loaded [`SandboxRatePolicy`] from the pre-insert admission
+/// query (#7140, #7536).
 pub(crate) async fn take_create_limits_with_defaults(
     pool: &PgPool,
     user_id: &str,
-    limits: SandboxRateLimits,
+    policy: SandboxRatePolicy,
 ) -> AppResult<()> {
+    let SandboxRatePolicy::Bounded(limits) = policy else {
+        return Ok(());
+    };
     let per_minute = take_user_rate_limit_with_default(
         pool,
         &rate_limit::SANDBOX_CREATE,
@@ -178,11 +365,14 @@ pub(crate) async fn take_create_limits_with_defaults(
     Ok(())
 }
 
-/// Counts one Sandbox start against `sandbox_start` (#7536), scaling the
-/// fallback cap by `org_id`'s plan and billing state while preserving
-/// `rate_limit_overrides` and `rate_limit_settings` precedence.
+/// Counts one Sandbox start against `sandbox_start` (#7536), bypassing
+/// completely on `rate_card = 'unlimited'` and otherwise scaling the fallback
+/// cap by `org_id`'s plan and billing state.
 pub(crate) async fn take_start_limit(pool: &PgPool, user_id: &str, org_id: &str) -> AppResult<()> {
-    let limits = resolve_sandbox_rate_limits(pool, org_id).await?;
+    let SandboxRatePolicy::Bounded(limits) = resolve_sandbox_rate_policy(pool, org_id).await?
+    else {
+        return Ok(());
+    };
     take_user_rate_limit_with_default(
         pool,
         &rate_limit::SANDBOX_START,
@@ -194,174 +384,4 @@ pub(crate) async fn take_start_limit(pool: &PgPool, user_id: &str, org_id: &str)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn free_no_card_org_stays_at_free_limits() {
-        assert_eq!(
-            classify_sandbox_rate_limits("none", "none", false, false, "regular", None, None, None),
-            SandboxRateLimits::FREE
-        );
-        assert_eq!(
-            classify_sandbox_rate_limits("", "", false, false, "discounted", None, None, None),
-            SandboxRateLimits::FREE
-        );
-        assert_eq!(
-            classify_sandbox_rate_limits(
-                "free",
-                "active",
-                false,
-                false,
-                "regular",
-                Some(120),
-                Some(1_200),
-                Some(120)
-            ),
-            SandboxRateLimits::FREE
-        );
-    }
-
-    #[test]
-    fn inactive_or_canceled_paid_plans_without_card_stay_at_free_limits() {
-        for plan in ["payg", "pro", "max", "ultra"] {
-            for status in [
-                "none",
-                "",
-                "canceled",
-                "unpaid",
-                "incomplete",
-                "incomplete_expired",
-                "paused",
-            ] {
-                assert_eq!(
-                    classify_sandbox_rate_limits(
-                        plan,
-                        status,
-                        false,
-                        false,
-                        "regular",
-                        Some(360),
-                        Some(4_500),
-                        Some(360)
-                    ),
-                    SandboxRateLimits::FREE,
-                    "plan={plan} status={status} must stay Free without a card"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn active_paid_plans_use_their_plan_definition_limits() {
-        let cases = [
-            ("payg", 20, 200, 20),
-            ("pro", 120, 1_200, 120),
-            ("max", 360, 4_500, 360),
-            ("ultra", 720, 15_000, 720),
-        ];
-        for (plan, cpm, cph, spm) in cases {
-            for status in ["active", "trialing", "past_due"] {
-                assert_eq!(
-                    classify_sandbox_rate_limits(
-                        plan,
-                        status,
-                        false,
-                        true,
-                        "regular",
-                        Some(cpm),
-                        Some(cph),
-                        Some(spm)
-                    ),
-                    SandboxRateLimits {
-                        creates_per_minute: cpm,
-                        creates_per_hour: cph,
-                        starts_per_minute: spm,
-                    },
-                    "plan={plan} status={status} must receive its plan caps"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn card_on_file_without_active_plan_gets_payg_limits() {
-        assert_eq!(
-            classify_sandbox_rate_limits("none", "none", false, true, "regular", None, None, None),
-            SandboxRateLimits::CARD_ON_FILE
-        );
-        // Canceled Pro org that still has a card on file falls back to PAYG (20/200/20), not Pro.
-        assert_eq!(
-            classify_sandbox_rate_limits(
-                "pro",
-                "canceled",
-                false,
-                true,
-                "regular",
-                Some(120),
-                Some(1_200),
-                Some(120)
-            ),
-            SandboxRateLimits::CARD_ON_FILE
-        );
-    }
-
-    #[test]
-    fn billing_exempt_and_unlimited_orgs_get_exempt_limits() {
-        assert_eq!(
-            classify_sandbox_rate_limits("none", "none", true, false, "regular", None, None, None),
-            SandboxRateLimits::EXEMPT
-        );
-        assert_eq!(
-            classify_sandbox_rate_limits(
-                "none",
-                "none",
-                false,
-                false,
-                "unlimited",
-                None,
-                None,
-                None
-            ),
-            SandboxRateLimits::EXEMPT
-        );
-        // Exempt/unlimited overrides a lower plan cap.
-        assert_eq!(
-            classify_sandbox_rate_limits(
-                "payg",
-                "active",
-                true,
-                true,
-                "regular",
-                Some(20),
-                Some(200),
-                Some(20)
-            ),
-            SandboxRateLimits::EXEMPT
-        );
-    }
-
-    #[tokio::test]
-    async fn closed_pool_fails_closed_with_rate_limit_unavailable() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
-            .unwrap();
-        pool.close().await;
-        for err in [
-            take_create_limits(&pool, "u1", "org1")
-                .await
-                .expect_err("closed pool must fail closed for create"),
-            take_start_limit(&pool, "u1", "org1")
-                .await
-                .expect_err("closed pool must fail closed for start"),
-        ] {
-            match err {
-                codewire_server_core::AppError::Coded { status, code, .. } => {
-                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-                    assert_eq!(code, "rate_limit_unavailable");
-                }
-                other => panic!("unexpected error: {other:?}"),
-            }
-        }
-    }
-}
+mod tests;

@@ -271,8 +271,24 @@ async fn read(state: &AppState) -> Option<Rates> {
         .plans
         .into_iter()
         .map(|plan| {
-            let (max_creates_per_minute, max_creates_per_hour, max_starts_per_minute) =
-                plan_rate_limit_defaults(&plan.plan_key);
+            let (default_cpm, default_cph, default_spm) = plan_rate_limit_defaults(&plan.plan_key);
+            // Zero means an older billing server omitted fields 10..12 during
+            // a rolling deploy; billing_plan_definitions enforces > 0.
+            let max_creates_per_minute = if plan.max_creates_per_minute > 0 {
+                plan.max_creates_per_minute
+            } else {
+                default_cpm
+            };
+            let max_creates_per_hour = if plan.max_creates_per_hour > 0 {
+                plan.max_creates_per_hour
+            } else {
+                default_cph
+            };
+            let max_starts_per_minute = if plan.max_starts_per_minute > 0 {
+                plan.max_starts_per_minute
+            } else {
+                default_spm
+            };
             PublicPlanLimits {
                 plan_key: plan.plan_key,
                 max_concurrent_sandboxes: plan.max_concurrent_sandboxes,
@@ -588,18 +604,33 @@ mod tests {
             memory_nano_eur_per_gib_hour: 14_100_000,
             disk_nano_eur_per_gib_hour: 87_000,
             gvisor_compute_multiplier_bps: 6_000,
-            plans: vec![PublicPlanDefinition {
-                plan_key: "pro".into(),
-                display_name: "Pro".into(),
-                monthly_price_cents: 4_000,
-                included_compute_nano_usd: 100_000_000_000,
-                max_concurrent_sandboxes: Some(75),
-                max_vcpu: 12,
-                max_memory_gib: 24,
-                max_disk_gib: 160,
-                max_team_members: Some(8),
-                ..Default::default()
-            }],
+            plans: vec![
+                PublicPlanDefinition {
+                    plan_key: "payg".into(),
+                    display_name: "Pay as you go".into(),
+                    max_concurrent_sandboxes: Some(10),
+                    max_vcpu: 8,
+                    max_memory_gib: 16,
+                    max_disk_gib: 120,
+                    max_team_members: Some(1),
+                    ..Default::default()
+                },
+                PublicPlanDefinition {
+                    plan_key: "pro".into(),
+                    display_name: "Pro".into(),
+                    monthly_price_cents: 4_000,
+                    included_compute_nano_usd: 100_000_000_000,
+                    max_concurrent_sandboxes: Some(75),
+                    max_vcpu: 12,
+                    max_memory_gib: 24,
+                    max_disk_gib: 160,
+                    max_team_members: Some(8),
+                    max_creates_per_minute: 180,
+                    max_creates_per_hour: 1_800,
+                    max_starts_per_minute: 150,
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         }))
         .await;
@@ -609,11 +640,12 @@ mod tests {
         assert!(html.contains("$0.05 per vCPU-hour"));
         assert!(html.contains(r#"data-pricing-cost="total">$0.2232</output>"#));
         assert!(html.contains("Up to 75 concurrent sandboxes"));
-        assert!(html.contains("Up to 120 creates/min · 1,200/hr"));
+        assert!(html.contains("Up to 180 creates/min · 1,800/hr"));
         assert!(html.contains("Up to 360 creates/min · 4,500/hr"));
         assert!(html.contains("Up to 720 creates/min · 15,000/hr"));
         assert!(html.contains("20 / min · 200 / hr"));
-        assert!(html.contains("120 / min · 1,200 / hr"));
+        assert!(html.contains("180 / min · 1,800 / hr"));
+        assert!(html.contains("150 / min"));
         assert!(html.contains("360 / min · 4,500 / hr"));
         assert!(html.contains("720 / min · 15,000 / hr"));
         assert!(html.contains("Up to 12 vCPU · 24 GB RAM · 160 GB disk"));

@@ -151,7 +151,7 @@ class GetPublicRatesRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class PublicPlanDefinition(_message.Message):
-    __slots__ = ("plan_key", "display_name", "monthly_price_cents", "included_compute_nano_usd", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members")
+    __slots__ = ("plan_key", "display_name", "monthly_price_cents", "included_compute_nano_usd", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members", "max_creates_per_minute", "max_creates_per_hour", "max_starts_per_minute")
     PLAN_KEY_FIELD_NUMBER: _ClassVar[int]
     DISPLAY_NAME_FIELD_NUMBER: _ClassVar[int]
     MONTHLY_PRICE_CENTS_FIELD_NUMBER: _ClassVar[int]
@@ -161,6 +161,9 @@ class PublicPlanDefinition(_message.Message):
     MAX_MEMORY_GIB_FIELD_NUMBER: _ClassVar[int]
     MAX_DISK_GIB_FIELD_NUMBER: _ClassVar[int]
     MAX_TEAM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
+    MAX_CREATES_PER_MINUTE_FIELD_NUMBER: _ClassVar[int]
+    MAX_CREATES_PER_HOUR_FIELD_NUMBER: _ClassVar[int]
+    MAX_STARTS_PER_MINUTE_FIELD_NUMBER: _ClassVar[int]
     plan_key: str
     display_name: str
     monthly_price_cents: int
@@ -170,7 +173,10 @@ class PublicPlanDefinition(_message.Message):
     max_memory_gib: int
     max_disk_gib: int
     max_team_members: int
-    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ...) -> None: ...
+    max_creates_per_minute: int
+    max_creates_per_hour: int
+    max_starts_per_minute: int
+    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
 
 class GetPublicRatesResponse(_message.Message):
     __slots__ = ("cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "gvisor_compute_multiplier_bps", "plans")

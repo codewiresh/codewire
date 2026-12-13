@@ -433,8 +433,10 @@ Orchestration bounds cloud Sandbox creation and starts per user with fixed-windo
 counters (`sandbox_create` per minute, `sandbox_create_hourly` per hour, and
 `sandbox_start` per minute) backed by PostgreSQL (#3297, #7338, #7536). The
 default cap depends on the target organization's billing plan and card state in
-PostgreSQL (`organizations` joined to `billing_plan_definitions`, with zero
-Stripe API calls on the create or start path):
+PostgreSQL (`organizations` and authoritative `org_subscriptions` joined to
+`billing_plan_definitions`, with zero Stripe API calls on the create or start
+path), and `GetPublicRates` (`PublicPlanDefinition`) serves the same
+`billing_plan_definitions` columns so `/pricing` reflects live plan limits:
 
 | Plan / State | `sandbox_create` (/min) | `sandbox_create_hourly` (/hr) | `sandbox_start` (/min) |
 |---|---|---|---|
@@ -442,7 +444,8 @@ Stripe API calls on the create or start path):
 | **Pay as you go (`payg`)** or saved card with no active plan | 20 | 200 | 20 |
 | **Pro (`pro`)** | 120 | 1,200 | 120 |
 | **Max (`max`)** | 360 | 4,500 | 360 |
-| **Ultra (`ultra`)**, `billing_exempt = true`, or `rate_card = 'unlimited'` | 720 | 15,000 | 720 |
+| **Ultra (`ultra`)** or `billing_exempt = true` | 720 | 15,000 | 720 |
+| **Unlimited rate card (`rate_card = 'unlimited'`)** | Unlimited | Unlimited | Unlimited |
 
 Active plan statuses are `active`, `trialing`, and `past_due`; canceled,
 incomplete, unpaid, or paused plans without a saved card fall back to the free
@@ -453,13 +456,16 @@ counter read fails, orchestration fails closed with `503 rate_limit_unavailable`
 
 Effective cap precedence (highest wins):
 
-1. Per-user `rate_limit_overrides` row for `(user_id, name)` — can raise a
+1. Active organization on `rate_card = 'unlimited'` — never rate limited on
+   `sandbox_create`, `sandbox_create_hourly`, or `sandbox_start`.
+2. Per-user `rate_limit_overrides` row for `(user_id, name)` — can raise a
    specific user above the plan default or throttle an individual user below it.
-2. Global `rate_limit_settings` row for `name`.
-3. Organization's plan / card-on-file / billing-exempt default from
-   `billing_plan_definitions` (or `payg` fallback for card-on-file without a
-   plan, or `ultra` cap for billing-exempt / `unlimited`).
-4. Free default (10/min creates, 60/hr creates, 10/min starts).
+3. Global `rate_limit_settings` row for `name`.
+4. Organization's plan / card-on-file / billing-exempt default from
+   `billing_plan_definitions` (using `org_subscriptions` when present, else
+   `organizations.billing_plan`, and joining the `payg` row for card-on-file
+   without an active plan and the `ultra` row for `billing_exempt`).
+5. Free default (10/min creates, 60/hr creates, 10/min starts).
 
 To set a per-user override in SQL:
 

@@ -817,14 +817,18 @@ Issues: #7338, #7536. The configuration and precedence rules are in
     60 an hour (`sandbox_create_hourly`), and 10 starts a minute (`sandbox_start`);
   - Pay as you go (`payg`) or an organization with a saved card on file
     (`organizations.has_payment_method = true`) and no active paid plan:
-    defaults to 20 creates a minute, 200 an hour, and 20 starts a minute;
-  - Pro (`pro`): defaults to 120 creates a minute, 1,200 an hour, and 120
-    starts a minute (admitting a 100-way concurrent burst without manual
-    `rate_limit_overrides` SQL);
-  - Max (`max`): defaults to 360 creates a minute, 4,500 an hour, and 360
-    starts a minute;
-  - Ultra (`ultra`), `billing_exempt = true`, or the `unlimited` rate card:
-    defaults to 720 creates a minute, 15,000 an hour, and 720 starts a minute;
+    reads the `payg` row from `billing_plan_definitions` (defaulting to 20
+    creates a minute, 200 an hour, and 20 starts a minute);
+  - Pro (`pro`), Max (`max`), and Ultra (`ultra`): read their configured caps
+    from `billing_plan_definitions` (`pro` 120 / 1,200 / 120, admitting a
+    100-way concurrent burst without manual `rate_limit_overrides` SQL; `max`
+    360 / 4,500 / 360; `ultra` 720 / 15,000 / 720), honoring authoritative
+    `org_subscriptions` over denormalized `organizations.billing_plan`;
+  - `billing_exempt = true`: reads the `ultra` row from
+    `billing_plan_definitions` (defaulting to 720 creates a minute, 15,000 an
+    hour, and 720 starts a minute);
+  - `unlimited` rate card (`organizations.rate_card = 'unlimited'`): never rate
+    limited on `sandbox_create`, `sandbox_create_hourly`, or `sandbox_start`;
   - removing the last saved card from an organization with no active paid plan:
     refreshes `organizations.has_payment_method = false` so subsequent creates
     and starts return to the 10/min, 60/hr, and 10/min defaults;
@@ -840,10 +844,17 @@ Issues: #7338, #7536. The configuration and precedence rules are in
   Also inspect `/pricing` to confirm each plan card and the comparison table
   display the matching creation and start rate limits.
 - **Proof:** the free organization refuses the 11th create with "at most 10
-  sandbox creates a minute"; each paid plan admits up to its configured
-  `billing_plan_definitions` create and start rates with zero Stripe API calls
-  on the create/start path; `/pricing` matches the live limits; and an explicit
-  `rate_limit_overrides` row still overrides the effective cap.
+  sandbox creates a minute"; each paid plan, card-on-file (`payg`), and
+  `billing_exempt` (`ultra`) tier admits up to its configured
+  `billing_plan_definitions` create and start rates (honoring
+  `org_subscriptions`) with zero Stripe API calls on the create/start path;
+  organizations on `rate_card = 'unlimited'` are never rate limited on
+  `sandbox_create`, `sandbox_create_hourly`, or `sandbox_start`; `/pricing`
+  reads `max_creates_per_minute`, `max_creates_per_hour`, and
+  `max_starts_per_minute` live through `GetPublicRates` (`PublicPlanDefinition`)
+  so it matches `billing_plan_definitions`; and an explicit
+  `rate_limit_overrides` row still overrides bounded organizations' effective
+  caps.
 - **Observed:**
   - Dev, 2026-12-07, Dev running source `2176b94711` (`codewire/deploy`
     `1e3e126c37`, `services` `sha256:acc5f6c8dae2`, migration `0103` applied,

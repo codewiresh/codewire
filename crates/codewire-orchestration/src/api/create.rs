@@ -30,6 +30,7 @@ use crate::worker::create::SandboxWorkerCfg;
 
 pub(crate) mod environment_name;
 mod rate_limits;
+use rate_limits::load_create_org_admission_context;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use rate_limits::{take_create_limits, take_start_limit};
 
@@ -1543,114 +1544,6 @@ fn build_plain_inserted_environment(
         spawn_depth: p.body.spawn.spawn_depth,
         spawn_max_depth: p.body.spawn.spawn_max_depth,
         spawn_max_children: p.body.spawn.spawn_max_children,
-    })
-}
-
-#[derive(sqlx::FromRow)]
-struct CreateOrgAdmissionRow {
-    org_active: bool,
-    billing_plan: String,
-    billing_status: String,
-    billing_exempt: bool,
-    has_payment_method: bool,
-    rate_card: String,
-    max_concurrent_environments: Option<i32>,
-    max_concurrent_sandbox: Option<i32>,
-    max_cpu_millicores: Option<i32>,
-    max_memory_mb: Option<i32>,
-    plan_key: Option<String>,
-    plan_max_concurrent_sandboxes: Option<i32>,
-    plan_creates_per_minute: Option<i32>,
-    plan_creates_per_hour: Option<i32>,
-    plan_starts_per_minute: Option<i32>,
-}
-
-struct CreateOrgAdmissionContext {
-    org_active: bool,
-    rate_limits: rate_limits::SandboxRateLimits,
-    quota_row: crate::quota::OrgQuotaRow,
-}
-
-/// Loads live organization membership, plan rate-limit defaults, and quota rows
-/// in one Postgres round-trip instead of three separate queries before
-/// `insert_environment` (#7140, #7536). Preserves exact `org_not_found` and
-/// fail-closed `SandboxRateLimits::FREE` semantics; `insert_environment_attempt`
-/// still re-locks `organizations` and `org_members` atomically at write time.
-async fn load_create_org_admission_context(
-    pool: &PgPool,
-    user: &AuthUser,
-    org_id: &str,
-) -> AppResult<CreateOrgAdmissionContext> {
-    if !user.permits_organization(org_id) {
-        return Err(coded(
-            StatusCode::NOT_FOUND,
-            "org_not_found",
-            "organization not found",
-        ));
-    }
-    let row: Option<CreateOrgAdmissionRow> = sqlx::query_as(
-        r#"SELECT (o.deletion_state = 'active') AS org_active,
-                  o.billing_plan,
-                  o.billing_status,
-                  o.billing_exempt,
-                  o.has_payment_method,
-                  o.rate_card,
-                  q.max_concurrent_environments,
-                  q.max_concurrent_sandbox,
-                  q.max_cpu_millicores,
-                  q.max_memory_mb,
-                  d.plan_key,
-                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes,
-                  pd.max_creates_per_minute AS plan_creates_per_minute,
-                  pd.max_creates_per_hour AS plan_creates_per_hour,
-                  pd.max_starts_per_minute AS plan_starts_per_minute
-             FROM org_members m
-             JOIN organizations o ON o.id = m.org_id
-             LEFT JOIN environment_quotas q ON q.org_id = o.id
-             LEFT JOIN org_subscriptions os
-               ON os.org_id = o.id
-              AND os.status IN ('active', 'trialing', 'past_due')
-             LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
-             LEFT JOIN billing_plan_definitions pd ON pd.plan_key = o.billing_plan
-            WHERE m.org_id = $1 AND m.user_id = $2"#,
-    )
-    .bind(org_id)
-    .bind(&user.user_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some(row) = row else {
-        return Err(coded(
-            StatusCode::NOT_FOUND,
-            "org_not_found",
-            "organization not found",
-        ));
-    };
-    let rate_limits = if row.org_active {
-        rate_limits::classify_sandbox_rate_limits(
-            &row.billing_plan,
-            &row.billing_status,
-            row.billing_exempt,
-            row.has_payment_method,
-            &row.rate_card,
-            row.plan_creates_per_minute,
-            row.plan_creates_per_hour,
-            row.plan_starts_per_minute,
-        )
-    } else {
-        rate_limits::SandboxRateLimits::FREE
-    };
-    Ok(CreateOrgAdmissionContext {
-        org_active: row.org_active,
-        rate_limits,
-        quota_row: crate::quota::OrgQuotaRow {
-            rate_card: row.rate_card,
-            max_concurrent_environments: row.max_concurrent_environments,
-            max_concurrent_sandbox: row.max_concurrent_sandbox,
-            max_cpu_millicores: row.max_cpu_millicores,
-            max_memory_mb: row.max_memory_mb,
-            plan_key: row.plan_key,
-            plan_max_concurrent_sandboxes: row.plan_max_concurrent_sandboxes,
-        },
     })
 }
 
