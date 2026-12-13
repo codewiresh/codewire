@@ -79,6 +79,32 @@ const RESOLVE_WORKSPACE: ResolveFlags = ResolveFlags::BENEATH
 const MAX_SYMLINK_HOPS: usize = 16;
 /// Maximum directory nesting depth removed by recursive `remove_path`.
 const MAX_REMOVE_DEPTH: usize = 256;
+/// Maximum `EAGAIN` retries when `openat2(..., RESOLVE_BENEATH)` races an
+/// unrelated system-wide `rename(2)` or `mount(2)` (`rename_lock` / `mount_lock`
+/// seqlock retry in `fs/namei.c`) while stepping through `".."`.
+const MAX_OPENAT2_EAGAIN_RETRIES: usize = 128;
+
+fn openat2_workspace(
+    dirfd: BorrowedFd<'_>,
+    path: impl AsRef<OsStr>,
+    flags: OFlags,
+    mode: Mode,
+) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    let path = Path::new(path.as_ref());
+    for attempt in 0..MAX_OPENAT2_EAGAIN_RETRIES {
+        match openat2(dirfd, path, flags, mode, RESOLVE_WORKSPACE) {
+            Err(rustix::io::Errno::AGAIN) => {
+                if attempt >= 16 {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                } else if attempt >= 4 {
+                    std::thread::yield_now();
+                }
+            }
+            other => return other,
+        }
+    }
+    openat2(dirfd, path, flags, mode, RESOLVE_WORKSPACE)
+}
 
 #[derive(Debug)]
 struct WorkspaceRoot {
@@ -209,12 +235,11 @@ impl WorkspaceRoot {
         if relative.as_os_str().is_empty() {
             return Ok(OpenResult::Ready(self.directory.try_clone()?));
         }
-        match openat2(
+        match openat2_workspace(
             self.directory.as_fd(),
             relative,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
-            RESOLVE_WORKSPACE,
         ) {
             Ok(owned) => {
                 self.verify_opened_fd(owned.as_fd())?;
@@ -245,12 +270,11 @@ impl WorkspaceRoot {
         } else {
             Mode::empty()
         };
-        match openat2(
+        match openat2_workspace(
             self.directory.as_fd(),
             relative,
             flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
             mode,
-            RESOLVE_WORKSPACE,
         ) {
             Ok(owned) => {
                 self.verify_opened_fd(owned.as_fd())?;
@@ -775,12 +799,11 @@ fn open_confined_target(
         } else {
             Mode::empty()
         };
-        let owned = openat2(
+        let owned = openat2_workspace(
             opened.parent.as_fd(),
             opened.leaf.as_os_str(),
             flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             open_mode,
-            RESOLVE_WORKSPACE,
         )
         .map_err(confined_error)?;
         opened.target.root.verify_opened_fd(owned.as_fd())?;
@@ -836,12 +859,11 @@ pub fn stat(config: &Config, path: &str, follow: bool) -> Result<v1::FileMetadat
             if target.relative.as_os_str().is_empty() {
                 return Ok(OpenResult::Ready(target.root.directory.metadata()?));
             }
-            match openat2(
+            match openat2_workspace(
                 target.root.directory.as_fd(),
                 &target.relative,
                 OFlags::PATH | OFlags::CLOEXEC,
                 Mode::empty(),
-                RESOLVE_WORKSPACE,
             ) {
                 Ok(opened) => {
                     target.root.verify_opened_fd(opened.as_fd())?;
@@ -1029,12 +1051,11 @@ fn remove_dir_recursive(
     // `O_NOFOLLOW` plus `RESOLVE_WORKSPACE` guarantees we never follow a
     // symlink and never enter a nested mount point while recursively removing
     // a directory tree.
-    let dir_fd = openat2(
+    let dir_fd = openat2_workspace(
         parent,
         name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-        RESOLVE_WORKSPACE,
     )
     .map_err(confined_error)?;
     let dir_file = File::from(dir_fd);
@@ -2253,5 +2274,67 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn dotdot_symlink_under_concurrent_rename_contention_retries_openat2_eagain() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_root = temp.path().canonicalize().expect("canonical").join("root");
+        let workspace = fake_root.join("workspace");
+        let home = fake_root.join("home");
+        let opt = fake_root.join("opt");
+        let churn_a = temp.path().join("churn-a");
+        let churn_b = temp.path().join("churn-b");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&home).expect("home");
+        fs::create_dir_all(&opt).expect("opt");
+        fs::create_dir_all(&churn_a).expect("churn");
+        symlink("..", opt.join("root-link")).expect("root-link");
+
+        let config = Config {
+            interception: None,
+            listen_addr: "127.0.0.1:0".into(),
+            workspace_root: workspace,
+            home_root: home,
+            mount_roots: Vec::new(),
+            file_roots: vec![fake_root],
+            auth_token: crate::DaemonAuthToken::new("daemon-linux-files-test-token").unwrap(),
+            process_execution: ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let renamer = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                fs::rename(&churn_a, &churn_b).expect("rename a->b");
+                fs::rename(&churn_b, &churn_a).expect("rename b->a");
+            }
+        });
+
+        let via_ws = opt.join("root-link/workspace");
+        let stolen = opt.join("stolen");
+        for _ in 0..200 {
+            assert!(matches!(
+                remove_path(&config, via_ws.to_str().unwrap(), true),
+                Err(FileError::InvalidPath)
+            ));
+            assert!(matches!(
+                rename(&config, via_ws.to_str().unwrap(), stolen.to_str().unwrap()),
+                Err(FileError::InvalidPath)
+            ));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        renamer.join().expect("join renamer");
     }
 }

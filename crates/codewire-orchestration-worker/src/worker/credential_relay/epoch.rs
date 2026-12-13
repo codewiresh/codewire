@@ -34,9 +34,9 @@ use super::connection::{self, DaemonTarget};
 use super::front_door::EpochJoins;
 use crate::front_door::{BindingKey, FrontDoorEpochs};
 
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
-const BROKER_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
-const EPOCH_MAX_LIFETIME: Duration = Duration::from_secs(600);
+pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const BROKER_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+pub const EPOCH_MAX_LIFETIME: Duration = Duration::from_secs(600);
 /// Before the next epoch when none is admitted.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// The successor is started this long before the current epoch ends. Kubelet
@@ -61,7 +61,7 @@ const EXPIRY_MAX_AHEAD_SECS: u64 = 660;
 /// Decimal digits in a `u64` Unix time.
 const EXPIRY_MAX_DIGITS: usize = 20;
 /// Frames queued toward the broker; their bytes are bounded separately.
-const FRAME_BUFFER: usize = 32;
+pub const FRAME_BUFFER: usize = 32;
 const WORKSPACE_AUTHORIZATION: &str = codewire_daemon::client::HOSTED_WORKSPACE_AUTHORIZATION;
 
 /// What every epoch of one environment's relay presents.
@@ -83,9 +83,8 @@ pub(super) struct EpochConfig {
 }
 
 #[derive(Clone)]
-pub(super) enum BrokerEndpoint {
+pub enum BrokerEndpoint {
     Tls(ClientTlsEndpoint),
-    #[cfg(test)]
     Preconfigured(tonic::transport::Channel),
 }
 
@@ -94,35 +93,35 @@ pub(super) enum BrokerEndpoint {
 /// can leave an epoch's frames behind.
 #[derive(Debug, thiserror::Error)]
 #[error("credential relay epoch failed")]
-pub(super) struct DrainFailure;
+pub struct DrainFailure;
 
 /// The broker's identity expiry for one admitted epoch, from its response
 /// header. It only schedules and checks the successor; it grants nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BrokerExpiry {
-    unix: u64,
-    at: Instant,
+pub struct BrokerExpiry {
+    pub unix: u64,
+    pub at: Instant,
 }
 
 /// Reported once the daemon has been sent this epoch's Open.
 #[derive(Debug)]
-struct Admitted {
+pub struct Admitted {
     /// Absent from a malformed header: the epoch then renews after it ends.
-    expiry: Option<BrokerExpiry>,
+    pub expiry: Option<BrokerExpiry>,
     /// The relay's own bound on the epoch.
-    lifetime_ends: Instant,
+    pub lifetime_ends: Instant,
 }
 
 /// What the relay asks one new epoch to do.
-struct EpochStart {
-    cancellation: CancellationToken,
-    admitted: oneshot::Sender<Admitted>,
+pub struct EpochStart {
+    pub cancellation: CancellationToken,
+    pub admitted: oneshot::Sender<Admitted>,
     /// For a successor: the current epoch's expiry, which it must extend by
     /// at least [`SUCCESSOR_MIN_EXTENSION_SECS`] before its Open is sent.
-    succeeds: Option<u64>,
+    pub succeeds: Option<u64>,
 }
 
-type EpochFuture<'a> = Pin<Box<dyn Future<Output = Result<(), DrainFailure>> + Send + 'a>>;
+pub type EpochFuture<'a> = Pin<Box<dyn Future<Output = Result<(), DrainFailure>> + Send + 'a>>;
 
 /// Relays one environment's bridge until `shutdown` completes. Readiness
 /// never awaits it. New epochs reread both tokens; no request from an old
@@ -204,7 +203,7 @@ enum StartingEvent {
 
 /// Owns every epoch future until it completes. A failed drain or shutdown
 /// cancels and awaits all of them; dropping one would abandon its producers.
-async fn relay<'a, S, D>(
+pub async fn relay<'a, S, D>(
     environment_id: Uuid,
     mut admissible: watch::Receiver<bool>,
     mut start: S,
@@ -549,7 +548,7 @@ fn log_ended(environment_id: Uuid) {
 /// Why an epoch's relay stopped forwarding. Fixed reasons only: no frame
 /// content or size is logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ended {
+pub enum Ended {
     /// A frame toward the broker is larger than a whole budget.
     Oversized,
     /// A frame made no progress for the stall timeout.
@@ -560,7 +559,7 @@ enum Ended {
 }
 
 impl Ended {
-    fn log(self, environment_id: Uuid) {
+    pub fn log(self, environment_id: Uuid) {
         tracing::warn!(
             event = "credential_bridge_relay_bounded",
             %environment_id,
@@ -629,7 +628,7 @@ enum Unadmitted {
 
 /// Whether tonic made `status` from a local transport failure rather than
 /// receiving it from the peer.
-fn transport_failure(status: &Status) -> bool {
+pub fn transport_failure(status: &Status) -> bool {
     std::error::Error::source(status).is_some()
 }
 
@@ -663,7 +662,7 @@ async fn refused_to_daemon<T>(
 /// The broker's named refusal of an admission (#6406), only from a
 /// PermissionDenied it answered: one bounded decimal value, which reads as a
 /// plain denial unless it is a 403 refusal this relay knows.
-fn named_refusal(status: &Status) -> Option<codewire_access::Refusal> {
+pub fn named_refusal(status: &Status) -> Option<codewire_access::Refusal> {
     if status.code() != tonic::Code::PermissionDenied || transport_failure(status) {
         return None;
     }
@@ -798,7 +797,6 @@ async fn run_epoch_on(
                     .connect()
                     .await
                     .map_err(|_| Unadmitted::BrokerConnect)?,
-                #[cfg(test)]
                 BrokerEndpoint::Preconfigured(channel) => channel.clone(),
             };
             Ok::<_, Unadmitted>((prepared, output, metadata, channel))
@@ -1053,7 +1051,7 @@ fn credential_metadata(
 }
 
 /// Whether a successor's reported expiry outlives the current epoch.
-fn extends(expiry: Option<BrokerExpiry>, current: u64) -> bool {
+pub fn extends(expiry: Option<BrokerExpiry>, current: u64) -> bool {
     let Some(required) = current.checked_add(SUCCESSOR_MIN_EXTENSION_SECS) else {
         return false;
     };
@@ -1063,7 +1061,7 @@ fn extends(expiry: Option<BrokerExpiry>, current: u64) -> bool {
 /// Why a broker's expiry header was not used. Fixed reasons only: the value
 /// itself is never logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExpiryRejected {
+pub enum ExpiryRejected {
     /// An older broker.
     Absent,
     /// More than one value.
@@ -1077,7 +1075,7 @@ enum ExpiryRejected {
 }
 
 impl ExpiryRejected {
-    fn reason(self) -> &'static str {
+    pub fn reason(self) -> &'static str {
         match self {
             Self::Absent => "absent",
             Self::Ambiguous => "ambiguous",
@@ -1092,7 +1090,9 @@ impl ExpiryRejected {
 /// ASCII digits, later than now and at most 660 seconds ahead. Anything else
 /// is unused, as from an older broker. This is never a JWT claim and grants
 /// no authority; the broker still ends the epoch itself.
-fn broker_expiry(metadata: &tonic::metadata::MetadataMap) -> Result<BrokerExpiry, ExpiryRejected> {
+pub fn broker_expiry(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<BrokerExpiry, ExpiryRejected> {
     let mut values = metadata
         .get_all(codewire_daemon_proto::CREDENTIAL_BRIDGE_EXPIRES_AT_HEADER)
         .iter();
@@ -1133,7 +1133,7 @@ fn parse_expiry(value: &str, now: Duration) -> Result<u64, ExpiryRejected> {
 /// Each frame is read only after the previous one was queued, and is queued
 /// only once its bytes fit the stream's and the environment's budgets: the
 /// daemon's stream carries the back-pressure.
-async fn forward_guest(
+pub async fn forward_guest(
     mut output: Streaming<v1::CredentialBridgeGuestMessage>,
     sender: mpsc::Sender<Queued>,
     budget: &StreamBudget,
@@ -1237,7 +1237,7 @@ async fn forward_host(
 /// The broker's advertised optional operations, bounded and canonical. A
 /// malformed or unknown value is dropped, never forwarded; the daemon client
 /// forwards only names this build knows.
-pub(super) fn broker_capabilities(metadata: &tonic::metadata::MetadataMap) -> Vec<String> {
+pub fn broker_capabilities(metadata: &tonic::metadata::MetadataMap) -> Vec<String> {
     metadata
         .get_all(codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITIES_HEADER)
         .iter()
@@ -1255,7 +1255,7 @@ pub(super) fn broker_capabilities(metadata: &tonic::metadata::MetadataMap) -> Ve
 /// header on one is refused. `None` leaves the epoch unadmitted. The header
 /// is never logged or forwarded: only the parsed set reaches the daemon's
 /// Open.
-pub(super) fn broker_placeholders(
+pub fn broker_placeholders(
     metadata: &tonic::metadata::MetadataMap,
     intercepted: bool,
 ) -> Option<ProjectedPlaceholders> {
@@ -1272,7 +1272,7 @@ pub(super) fn broker_placeholders(
 /// Host-bound Docker/OCI registry credentials admitted on an intercepted epoch
 /// (#5967): prost-encoded `CredentialBridgeOpen.registry_credentials`. Absent
 /// when none are selected; refused on a non-intercepted epoch or when malformed.
-pub(super) fn broker_registry_credentials(
+pub fn broker_registry_credentials(
     metadata: &tonic::metadata::MetadataMap,
     intercepted: bool,
 ) -> Option<Vec<v1::CredentialBridgeRegistryCredential>> {
@@ -1298,7 +1298,7 @@ pub(super) fn broker_registry_credentials(
 /// intercepted epoch (#5043): prost-encoded
 /// `CredentialBridgeOpen.bound_credentials`. Absent when none are selected;
 /// refused on a non-intercepted epoch or when malformed.
-pub(super) fn broker_bound_credentials(
+pub fn broker_bound_credentials(
     metadata: &tonic::metadata::MetadataMap,
     intercepted: bool,
 ) -> Option<Vec<v1::CredentialBridgeBoundCredential>> {
@@ -1323,7 +1323,7 @@ pub(super) fn broker_bound_credentials(
 /// The hot-synced managed credential clients the broker admitted for this
 /// epoch (#6736). Absent from an older broker (`Some(None)`), refused if
 /// repeated or malformed (`None`).
-pub(super) fn broker_managed_clients(
+pub fn broker_managed_clients(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Option<Option<codewire_access::ManagedCredentialClients>> {
     let mut values = metadata
@@ -1343,7 +1343,7 @@ pub(super) fn broker_managed_clients(
 /// The hot-synced 32-byte projection selection digest the broker admitted for
 /// this epoch (#6736). Absent from an older broker (`Some(None)`), refused if
 /// repeated or not 64 lowercase hex characters (`None`).
-pub(super) fn broker_selection_sha256(
+pub fn broker_selection_sha256(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Option<Option<[u8; 32]>> {
     let mut values = metadata
@@ -1376,16 +1376,16 @@ fn parse_hex_sha256(hex: &str) -> Option<[u8; 32]> {
 }
 
 /// One frame on its way to the broker, with the bytes it holds.
-struct Queued {
-    frame: v1::CredentialBridgeGuestMessage,
-    charge: Option<Charge>,
+pub struct Queued {
+    pub frame: v1::CredentialBridgeGuestMessage,
+    pub charge: Option<Charge>,
 }
 
 /// The broker leg's queue, shared with the request body tonic owns. Sealing
 /// it drops every queued frame, returning its bytes at once, and leaves the
 /// body nothing more to yield.
 #[derive(Clone)]
-struct OutgoingQueue(Arc<Mutex<Option<QueueState>>>);
+pub struct OutgoingQueue(Arc<Mutex<Option<QueueState>>>);
 
 struct QueueState {
     frames: mpsc::Receiver<Queued>,
@@ -1396,23 +1396,23 @@ struct QueueState {
 }
 
 impl OutgoingQueue {
-    fn new(frames: mpsc::Receiver<Queued>) -> Self {
+    pub fn new(frames: mpsc::Receiver<Queued>) -> Self {
         Self(Arc::new(Mutex::new(Some(QueueState {
             frames,
             held: None,
         }))))
     }
 
-    fn seal(&self) {
+    pub fn seal(&self) {
         let state = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(state);
     }
 }
 
 /// Cancelling an epoch wins over queued frames.
-struct RelayOutput {
-    queue: OutgoingQueue,
-    cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
+pub struct RelayOutput {
+    pub queue: OutgoingQueue,
+    pub cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 impl Stream for RelayOutput {
     type Item = v1::CredentialBridgeGuestMessage;

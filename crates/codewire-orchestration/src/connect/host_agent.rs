@@ -38,11 +38,14 @@ use crate::api::hosts::{HostPlatform, OFFLINE_AFTER_SECS};
 use crate::drain::Drain;
 
 mod access;
+pub(crate) mod credential_relay;
 mod operations;
 mod tunnel_stream;
 
 use access::ACCESS_CAPABILITY;
 pub use access::HostAccessSettings;
+use credential_relay::HostCredentialSessionGuard;
+pub use credential_relay::{CREDENTIALS_CAPABILITY, HostCredentialRelaySettings};
 use operations::{Heard, OPERATIONS_CAPABILITY, Relay};
 
 #[cfg(test)]
@@ -82,7 +85,31 @@ pub fn router(
     state: &crate::api::ApiState,
     signals: Arc<HostOperationSignals>,
 ) -> connectrpc::Router {
-    router_with(
+    let credential_relay = state
+        .sandbox_cfg
+        .credential_runtime
+        .as_ref()
+        .and_then(|runtime| {
+            match codewire_tls::ClientTlsEndpoint::new(
+                runtime.broker_https_origin(),
+                std::path::PathBuf::from(
+                    crate::credential_relay_client::CREDENTIAL_RELAY_BROKER_ROOTS_FILE,
+                ),
+            ) {
+                Ok(broker) => Some(HostCredentialRelaySettings::production(
+                    state.pool.clone(),
+                    broker,
+                )),
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "host credential relay: invalid broker endpoint; inert"
+                    );
+                    None
+                }
+            }
+        });
+    router_with_credential_relay(
         state.pool.clone(),
         Timing::DEFAULT,
         MAX_HANDSHAKES,
@@ -98,6 +125,7 @@ pub fn router(
             sandbox_api_auth_enabled: codewire_server_core::sandbox_api_token::enabled_from_env(),
             agent_mesh_enabled: state.agent_mesh_enabled,
         })),
+        credential_relay,
     )
 }
 
@@ -110,6 +138,29 @@ pub fn router_with(
     tunnels: Arc<HostTunnels>,
     access: Option<Arc<HostAccessSettings>>,
 ) -> connectrpc::Router {
+    router_with_credential_relay(
+        pool,
+        timing,
+        max_handshakes,
+        drain,
+        signals,
+        tunnels,
+        access,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_credential_relay(
+    pool: PgPool,
+    timing: Timing,
+    max_handshakes: usize,
+    drain: Drain,
+    signals: Arc<HostOperationSignals>,
+    tunnels: Arc<HostTunnels>,
+    access: Option<Arc<HostAccessSettings>>,
+    credential_relay: Option<Arc<HostCredentialRelaySettings>>,
+) -> connectrpc::Router {
     connectrpc::Router::new().add_service(Arc::new(HostAgentConnectService {
         pool,
         timing,
@@ -118,6 +169,7 @@ pub fn router_with(
         signals,
         tunnels,
         access,
+        credential_relay,
     }))
 }
 
@@ -136,6 +188,9 @@ struct HostAgentConnectService {
     /// What a grant to a host's tailnet peer names; none, and access calls
     /// are refused as unavailable.
     access: Option<Arc<HostAccessSettings>>,
+    /// Relays `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnels to the credential
+    /// service for capability >= 4 host sessions (#3609, slice 3b).
+    credential_relay: Option<Arc<HostCredentialRelaySettings>>,
 }
 
 type Outbound = mpsc::Sender<Result<AttachHostResponse, ConnectError>>;
@@ -147,6 +202,7 @@ struct Session {
     signals: Arc<HostOperationSignals>,
     tunnels: Arc<HostTunnels>,
     access: Option<Arc<HostAccessSettings>>,
+    credential_relay: Option<Arc<HostCredentialRelaySettings>>,
 }
 
 #[allow(refining_impl_trait)]
@@ -169,6 +225,7 @@ impl HostAgentService for HostAgentConnectService {
                 signals: self.signals.clone(),
                 tunnels: self.tunnels.clone(),
                 access: self.access.clone(),
+                credential_relay: self.credential_relay.clone(),
             },
             permit,
             requests,
@@ -337,6 +394,21 @@ async fn attached_session(
     let tunnels = relay
         .as_ref()
         .map(|_| context.tunnels.register(&host.id, session_generation));
+    let credential_session = if capability_version >= CREDENTIALS_CAPABILITY && tunnels.is_some() {
+        context.credential_relay.as_ref().and_then(|settings| {
+            settings.start_session(
+                context.pool.clone(),
+                Arc::clone(&context.tunnels),
+                &host.id,
+                session_generation,
+            )
+        })
+    } else {
+        None
+    };
+    if let Some(session) = &credential_session {
+        session.poke();
+    }
     Serving {
         context,
         host: &host,
@@ -346,6 +418,7 @@ async fn attached_session(
         access_calls: capability_version >= ACCESS_CAPABILITY,
         signals,
         tunnels,
+        credential_session,
     }
     .serve(requests, tx)
     .await
@@ -489,6 +562,8 @@ struct Serving<'a> {
     signals: tokio::sync::broadcast::Receiver<HostOperationSignal>,
     /// Ends this session's tunnels when the session ends.
     tunnels: Option<Registration>,
+    /// Ends this session's credential-bridge relays when the session ends.
+    credential_session: Option<HostCredentialSessionGuard>,
 }
 
 impl Serving<'_> {
@@ -546,9 +621,15 @@ impl Serving<'_> {
                     }
                     attach_host_request::Input::OperationResult(result) => {
                         self.operations()?.record_result(&self.context.pool, *result).await?;
+                        if let Some(session) = &self.credential_session {
+                            session.poke();
+                        }
                     }
                     attach_host_request::Input::EnvironmentObserved(observation) => {
                         self.operations()?.record_observed(&self.context.pool, *observation).await?;
+                        if let Some(session) = &self.credential_session {
+                            session.poke();
+                        }
                     }
                     // Advisory; only a result completes an operation.
                     attach_host_request::Input::OperationProgress(_) => {

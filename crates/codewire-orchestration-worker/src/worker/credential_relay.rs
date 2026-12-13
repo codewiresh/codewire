@@ -50,11 +50,19 @@ mod connection;
 mod epoch;
 mod front_door;
 
-use budget::{EnvironmentBudget, Limits};
+pub use budget::{Charge, EnvironmentBudget, Limits, Oversized, StreamBudget};
 pub use connection::inject_broker_trace_metadata;
 use connection::{DaemonEndpoint, DaemonTarget};
+use epoch::EpochConfig;
 pub use epoch::read_relay_token;
-use epoch::{BrokerEndpoint, EpochConfig};
+pub use epoch::{
+    Admitted, BROKER_ADMISSION_TIMEOUT, BrokerEndpoint, BrokerExpiry, DrainFailure,
+    EPOCH_MAX_LIFETIME, Ended, EpochFuture, EpochStart, ExpiryRejected, FRAME_BUFFER,
+    OutgoingQueue, PREPARE_TIMEOUT, Queued, RelayOutput, broker_bound_credentials,
+    broker_capabilities, broker_expiry, broker_managed_clients, broker_placeholders,
+    broker_registry_credentials, broker_selection_sha256, extends, forward_guest, named_refusal,
+    relay as relay_epochs, transport_failure,
+};
 
 /// Between passes over the live bindings.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);

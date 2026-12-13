@@ -28,14 +28,14 @@ const _: () =
     assert!(STALL_TIMEOUT.as_millis() <= codewire_daemon_proto::ssh::MAX_DEADLINE.as_millis());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Limits {
-    pub(super) stream: usize,
-    pub(super) environment: usize,
-    pub(super) stall: Duration,
+pub struct Limits {
+    pub stream: usize,
+    pub environment: usize,
+    pub stall: Duration,
 }
 
 impl Limits {
-    pub(super) const DEFAULT: Self = Self {
+    pub const DEFAULT: Self = Self {
         stream: STREAM_BUDGET_BYTES,
         environment: ENVIRONMENT_BUDGET_BYTES,
         stall: STALL_TIMEOUT,
@@ -44,25 +44,25 @@ impl Limits {
 
 /// One environment's budget, shared by all of its epochs.
 #[derive(Clone)]
-pub(super) struct EnvironmentBudget {
+pub struct EnvironmentBudget {
     limits: Limits,
     environment: Arc<Semaphore>,
 }
 
 impl EnvironmentBudget {
-    pub(super) fn new(limits: Limits) -> Self {
+    pub fn new(limits: Limits) -> Self {
         Self {
             limits,
             environment: Arc::new(Semaphore::new(limits.environment)),
         }
     }
 
-    pub(super) fn stall(&self) -> Duration {
+    pub fn stall(&self) -> Duration {
         self.limits.stall
     }
 
     /// A fresh budget for one epoch stream, drawing on this environment's.
-    pub(super) fn stream(&self) -> StreamBudget {
+    pub fn stream(&self) -> StreamBudget {
         StreamBudget {
             limit: self.limits.stream.min(self.limits.environment),
             stream: Arc::new(Semaphore::new(self.limits.stream)),
@@ -76,7 +76,7 @@ impl EnvironmentBudget {
     }
 }
 
-pub(super) struct StreamBudget {
+pub struct StreamBudget {
     limit: usize,
     stream: Arc<Semaphore>,
     environment: Arc<Semaphore>,
@@ -84,17 +84,17 @@ pub(super) struct StreamBudget {
 
 /// The frame can never fit: it is larger than a whole budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Oversized;
+pub struct Oversized;
 
 /// Bytes held for one queued frame, returned to both budgets on drop.
-pub(super) struct Charge {
+pub struct Charge {
     _stream: OwnedSemaphorePermit,
     _environment: OwnedSemaphorePermit,
 }
 
 impl StreamBudget {
     /// Waits until `bytes` fit both budgets. The caller bounds the wait.
-    pub(super) async fn charge(&self, bytes: usize) -> Result<Charge, Oversized> {
+    pub async fn charge(&self, bytes: usize) -> Result<Charge, Oversized> {
         if bytes > self.limit {
             return Err(Oversized);
         }
