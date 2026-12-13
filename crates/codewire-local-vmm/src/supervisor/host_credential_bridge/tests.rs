@@ -130,6 +130,10 @@ fn host_credential_bridge_admits_platform_sources_without_authority_and_persists
     let project = platform_project_spec();
     let request = host_create_request(&project, sample_host_boot(true));
     super::super::validate_create(&request).unwrap();
+    assert_eq!(
+        super::super::create_request_access_binding(&request, Uuid::new_v4()).unwrap(),
+        None
+    );
 
     let plan =
         WorkspacePlan::from_inputs(vec![crate::workspace_plan::WorkspaceInput::Repository {
@@ -622,4 +626,35 @@ async fn get_credential_bridge_access_serves_starting_and_running_without_quiet_
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn host_credential_bridge_stop_environment_broker_skips_local_authority() {
+    let project = platform_project_spec();
+    let request = host_create_request(&project, sample_host_boot(true));
+    let mut env = project_environment();
+    env.workspace_plan =
+        WorkspacePlan::from_inputs(vec![crate::workspace_plan::WorkspaceInput::Repository {
+            source: "https://github.com/org/private-repo.git".to_owned(),
+            commit: "a".repeat(40),
+            branch: "main".to_owned(),
+            destination: "/workspace/private-repo".to_owned(),
+            bundle_digest: crate::oci::Sha256Digest::parse(&format!("sha256:{}", "b".repeat(64)))
+                .unwrap(),
+            bundle_size: 128,
+        }])
+        .unwrap();
+    env.project_spec_json = Some(request.project_spec_json.clone());
+    env.project_spec_sha256 = Some(request.project_spec_sha256.clone());
+    env.host_credential_bridge = of_create(&request).unwrap();
+    let (_parent, core) = test_supervisor_core(env.clone());
+    let service = test_supervisor_service(core);
+    let mut running = env;
+    running.generation = 1;
+    running.state = StoredEnvironmentState::Running;
+    service
+        .supervisor
+        .stop_environment_broker_if_present(&running)
+        .await
+        .unwrap();
 }

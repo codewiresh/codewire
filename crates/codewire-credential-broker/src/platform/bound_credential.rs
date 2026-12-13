@@ -153,9 +153,18 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         &self,
     ) -> Result<AvailableBoundCredentialGrants, BrokerLeaseError> {
         match &self.session.identity {
-            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. } => timing::timed(
+            RuntimeIdentity::Hosted { .. } => timing::timed(
                 Phase::Grants,
                 self.profiles.evaluate_bound_credential_grants(
+                    &self.session.context,
+                    &ReservedHosts::default(),
+                ),
+            )
+            .await
+            .map_err(profile_lease_error),
+            RuntimeIdentity::Host { .. } => timing::timed(
+                Phase::Grants,
+                self.profiles.evaluate_host_bound_credential_grants(
                     &self.session.context,
                     &ReservedHosts::default(),
                 ),

@@ -38,6 +38,25 @@ pub(super) fn validate_create(
     Ok(true)
 }
 
+/// Validates create-time access-profile metadata, returning `Ok(None)` when
+/// `request.host_credential_bridge` owns platform source admission instead of
+/// local credential authority (#3609, slice 3b).
+pub(super) fn access_selection(
+    request: &v1::CreateEnvironmentRequest,
+    project: &codewire_project::ProjectSpec,
+) -> Result<Option<(AccessProfileId, u64, AccessProfileReference)>, SupervisorError> {
+    if validate_create(request, project)? {
+        return Ok(None);
+    }
+    sources::validate_source_metadata(
+        project,
+        &request.access_profile_id,
+        request.access_profile_revision,
+        &request.access_profile_reference,
+        request.platform_source_authority.as_ref(),
+    )
+}
+
 pub(super) fn of_create(
     request: &v1::CreateEnvironmentRequest,
 ) -> Result<Option<HostCredentialBridge>, SupervisorError> {

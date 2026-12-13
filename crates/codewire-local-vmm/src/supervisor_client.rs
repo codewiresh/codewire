@@ -1190,7 +1190,7 @@ impl NativeSupervisorClient {
         self.get(name).await
     }
 
-    async fn follow_operation(
+    pub async fn follow_operation(
         &mut self,
         operation: v1::Operation,
         observe: &mut (dyn FnMut(&v1::Operation) + Send),

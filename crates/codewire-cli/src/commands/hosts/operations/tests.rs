@@ -347,7 +347,23 @@ impl Supervisor for FakeSupervisor {
         Ok(self.journal.get(&request_id.to_string()).cloned())
     }
 
-    async fn follow(&mut self, _operation: local::Operation) -> Result<(), tonic::Status> {
+    async fn follow(
+        &mut self,
+        operation: local::Operation,
+        vm_name: &str,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
+    ) -> Result<(), tonic::Status> {
+        if let Some(starting) = starting
+            && matches!(
+                local::OperationKind::try_from(operation.kind),
+                Ok(local::OperationKind::Create | local::OperationKind::Start)
+            )
+            && let Some(env) = self.environments.get(vm_name)
+            && local::EnvironmentState::try_from(env.state) == Ok(local::EnvironmentState::Starting)
+        {
+            let _ = starting.send(super::observation(environment_id, env)).await;
+        }
         Ok(())
     }
 
@@ -363,6 +379,8 @@ impl Supervisor for FakeSupervisor {
     async fn create(
         &mut self,
         request: local::CreateEnvironmentRequest,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
     ) -> Result<(), tonic::Status> {
         if self.environments.contains_key(&request.name) {
             return Err(tonic::Status::already_exists("the name is taken"));
@@ -370,6 +388,13 @@ impl Supervisor for FakeSupervisor {
         self.creates += 1;
         self.last_create = Some(request.clone());
         self.journal(&request.request_id, local::OperationKind::Create, LOCAL);
+        if let Some(starting) = starting {
+            let mut starting_env = local_environment(LOCAL, 1, local::EnvironmentState::Starting);
+            starting_env.name = request.name.clone();
+            let _ = starting
+                .send(super::observation(environment_id, &starting_env))
+                .await;
+        }
         let mut environment = local_environment(LOCAL, 1, local::EnvironmentState::Running);
         environment.name = request.name.clone();
         self.environments.insert(request.name, environment);
@@ -387,6 +412,8 @@ impl Supervisor for FakeSupervisor {
         &mut self,
         lifecycle: Lifecycle,
         selector: local::EnvironmentSelector,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
     ) -> Result<(), tonic::Status> {
         self.changes += 1;
         self.last_selector = Some(selector.clone());
@@ -402,6 +429,15 @@ impl Supervisor for FakeSupervisor {
         }
         let environment = self.environments.get_mut(&selector.name).unwrap();
         environment.generation += 1;
+        if lifecycle == Lifecycle::Start
+            && let Some(starting) = starting
+        {
+            let mut starting_env = environment.clone();
+            starting_env.state = local::EnvironmentState::Starting as i32;
+            let _ = starting
+                .send(super::observation(environment_id, &starting_env))
+                .await;
+        }
         environment.state = match lifecycle {
             Lifecycle::Start => local::EnvironmentState::Running,
             _ => local::EnvironmentState::Stopped,
@@ -765,4 +801,91 @@ fn capability_4_refuses_local_sources_unsafe_urls_and_unintercepted_bound_hosts(
         )),
         "bound hosts require credential-bridge interception"
     );
+}
+
+#[tokio::test]
+async fn create_and_start_emit_starting_observation_before_running_completion() {
+    let mut supervisor = FakeSupervisor::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+    let create_op = parsed(
+        host_operation::Kind::Create(Box::new(host_create(
+            &codewire_project::ProjectSpec::default(),
+        ))),
+        "",
+        0,
+    );
+    let Attempt::Finished(Outcome::Done(created)) =
+        attempt_with_observed(&mut supervisor, &create_op, Some(&tx)).await
+    else {
+        panic!("expected create Done");
+    };
+    let starting_1 = rx.try_recv().expect("expected create Starting observation");
+    assert_eq!(starting_1.local_environment_id, LOCAL);
+    assert_eq!(starting_1.generation, 1);
+    assert_eq!(
+        starting_1.state.as_known(),
+        Some(HostEnvironmentState::HOST_ENVIRONMENT_STATE_STARTING)
+    );
+    assert_eq!(created.generation, 1);
+    assert_eq!(
+        created.state.as_known(),
+        Some(HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING)
+    );
+    assert!(rx.try_recv().is_err());
+
+    // Stop emits no Starting observation.
+    let stop_op = Operation {
+        id: Uuid::new_v4(),
+        ..parsed(stop(), LOCAL, 1)
+    };
+    let Attempt::Finished(Outcome::Done(stopped)) =
+        attempt_with_observed(&mut supervisor, &stop_op, Some(&tx)).await
+    else {
+        panic!("expected stop Done");
+    };
+    assert_eq!(stopped.generation, 2);
+    assert!(rx.try_recv().is_err());
+
+    // Start emits Starting at the new generation before returning Running.
+    let start_op = Operation {
+        id: Uuid::new_v4(),
+        ..parsed(host_operation::Kind::Start(Box::default()), LOCAL, 2)
+    };
+    let Attempt::Finished(Outcome::Done(started)) =
+        attempt_with_observed(&mut supervisor, &start_op, Some(&tx)).await
+    else {
+        panic!("expected start Done");
+    };
+    let starting_3 = rx.try_recv().expect("expected start Starting observation");
+    assert_eq!(starting_3.generation, 3);
+    assert_eq!(
+        starting_3.state.as_known(),
+        Some(HostEnvironmentState::HOST_ENVIRONMENT_STATE_STARTING)
+    );
+    assert_eq!(started.generation, 3);
+    assert_eq!(
+        started.state.as_known(),
+        Some(HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING)
+    );
+    assert!(rx.try_recv().is_err());
+
+    // And runner_waiting_for_guest triggers only during StartVm guest wait stages.
+    let mut progress = local::Operation {
+        stage: local::OperationStage::EnsureRunner as i32,
+        runner_stage: local::RunnerStage::WaitingGuest as i32,
+        ..Default::default()
+    };
+    assert!(!super::runner_waiting_for_guest(&progress));
+    progress.stage = local::OperationStage::StartVm as i32;
+    progress.runner_stage = local::RunnerStage::PreparingVm as i32;
+    assert!(!super::runner_waiting_for_guest(&progress));
+    for stage in [
+        local::RunnerStage::WaitingGuest,
+        local::RunnerStage::GuestInit,
+        local::RunnerStage::DaemonReady,
+    ] {
+        progress.runner_stage = stage as i32;
+        assert!(super::runner_waiting_for_guest(&progress));
+    }
 }

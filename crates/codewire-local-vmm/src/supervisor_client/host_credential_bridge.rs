@@ -43,4 +43,19 @@ impl NativeSupervisorClient {
             .await?
             .into_inner())
     }
+
+    /// [`Self::start_selected`], reporting each non-terminal operation update
+    /// to `observe` so the host agent can announce `Starting` once the runner
+    /// enters guest wait (#3609, slice 3b).
+    pub async fn start_selected_observed(
+        &mut self,
+        selector: v1::EnvironmentSelector,
+        observe: &mut (dyn FnMut(&v1::Operation) + Send),
+    ) -> Result<v1::Operation, Status> {
+        if selector.host_credential_bridge.is_some() {
+            self.require_host_credential_bridge()?;
+        }
+        let operation = self.inner.start_environment(selector).await?.into_inner();
+        self.follow_operation(operation, observe).await
+    }
 }

@@ -11,7 +11,9 @@ use std::pin::Pin;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 
-use codewire_client::hosts::{HostOperation, HostOperationResult, host_operation_result};
+use codewire_client::hosts::{
+    HostEnvironmentObservation, HostOperation, HostOperationResult, host_operation_result,
+};
 use tokio::sync::mpsc;
 
 use super::operations::{self, Outcome};
@@ -307,18 +309,25 @@ async fn session(
                 }
             }
             Some(()) = open_tunnels.next(), if !open_tunnels.is_empty() => {}
-            Some(result) = running.next(), if !running.is_empty() => {
-                let done = match &result.outcome {
-                    Some(host_operation_result::Outcome::Done(done)) => Some((**done).clone()),
-                    _ => None,
-                };
-                if let Err(error) = host.send_result(result).await {
-                    return attached_end(ended(error));
+            Some(event) = running.next_event() => match event {
+                RunningEvent::Observed(observation) => {
+                    if let Err(error) = host.send_observed(observation).await {
+                        return attached_end(ended(error));
+                    }
                 }
-                if let Some(done) = done {
-                    peers.reported(&done);
+                RunningEvent::Finished(result) => {
+                    let done = match &result.outcome {
+                        Some(host_operation_result::Outcome::Done(done)) => Some((**done).clone()),
+                        _ => None,
+                    };
+                    if let Err(error) = host.send_result(result).await {
+                        return attached_end(ended(error));
+                    }
+                    if let Some(done) = done {
+                        peers.reported(&done);
+                    }
                 }
-            }
+            },
             Some(call) = calls.recv() => {
                 if let Some(call) = pending.take(call)
                     && let Err(error) = host.send_access(call).await
@@ -390,8 +399,15 @@ fn attached_end(end: SessionEnd) -> SessionEnd {
     }
 }
 
-/// One operation running to its result, with its ID.
-type RunningOperation = Pin<Box<dyn Future<Output = (String, HostOperationResult)>>>;
+/// One ordered message an in-flight operation emits on the host session:
+/// intermediate `Starting` observations strictly precede the terminal result.
+enum RunningEvent {
+    Observed(HostEnvironmentObservation),
+    Finished(HostOperationResult),
+}
+
+/// One operation task running to completion, returning its operation ID.
+type RunningOperation = Pin<Box<dyn Future<Output = String>>>;
 
 /// The operations one session is running, each to its outcome. They run
 /// inside the session's own task, as `cw --local` runs its lifecycle
@@ -400,19 +416,20 @@ struct Running {
     placement: operations::Placement,
     operations: FuturesUnordered<RunningOperation>,
     ids: HashSet<String>,
+    events_tx: mpsc::Sender<RunningEvent>,
+    events_rx: mpsc::Receiver<RunningEvent>,
 }
 
 impl Running {
     fn new(placement: operations::Placement) -> Self {
+        let (events_tx, events_rx) = mpsc::channel(64);
         Self {
             placement,
             operations: FuturesUnordered::new(),
             ids: HashSet::new(),
+            events_tx,
+            events_rx,
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.operations.is_empty()
     }
 
     /// Starts `operation`, or answers at once when it is malformed. The same
@@ -427,19 +444,40 @@ impl Running {
             Err(failure) => Some(Outcome::Failed(failure).into_result(&id)),
             Ok(parsed) => {
                 self.ids.insert(id.clone());
+                let events_tx = self.events_tx.clone();
                 self.operations.push(Box::pin(async move {
-                    let result = operations::run(&parsed).await.into_result(&id);
-                    (id, result)
+                    let (starting_tx, mut starting_rx) = mpsc::channel(4);
+                    let forward_tx = events_tx.clone();
+                    let forward = async move {
+                        while let Some(observation) = starting_rx.recv().await {
+                            let _ = forward_tx.send(RunningEvent::Observed(observation)).await;
+                        }
+                    };
+                    let run = async {
+                        let outcome = operations::run_observed(&parsed, &starting_tx).await;
+                        drop(starting_tx);
+                        outcome
+                    };
+                    let (outcome, ()) = tokio::join!(run, forward);
+                    let _ = events_tx
+                        .send(RunningEvent::Finished(outcome.into_result(&id)))
+                        .await;
+                    id
                 }));
                 None
             }
         }
     }
 
-    /// The next result.
-    async fn next(&mut self) -> Option<HostOperationResult> {
-        let (id, result) = self.operations.next().await?;
-        self.ids.remove(&id);
-        Some(result)
+    async fn next_event(&mut self) -> Option<RunningEvent> {
+        loop {
+            tokio::select! {
+                biased;
+                event = self.events_rx.recv() => return event,
+                Some(id) = self.operations.next(), if !self.operations.is_empty() => {
+                    self.ids.remove(&id);
+                }
+            }
+        }
     }
 }

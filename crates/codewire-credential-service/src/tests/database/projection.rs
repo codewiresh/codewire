@@ -1056,4 +1056,236 @@ async fn a_user_token_confirmation_keeps_proxied_grants_but_no_codex_login() -> 
     f.finish(result).await
 }
 
+#[tokio::test]
+#[ignore = "requires isolated synthetic PostgreSQL via TEST_DATABASE_URL"]
+async fn host_placed_environment_projects_and_leases_grants_across_boot_and_running_without_backend_row()
+-> Result<()> {
+    let f = Fixture::create().await?;
+    let result = async {
+        grant_projection(&f).await?;
+        let kek = Arc::new(support::SyntheticKek::default());
+        let (_codex, _anthropic) = bind_two_capabilities(&f, kek.clone()).await?;
+        let (broker_pool, _) = f.db.broker_pool().await?;
+
+        // Create a dedicated host-placed Sandbox with no
+        // sandbox_workspace_bindings or sandbox_environment_backend rows.
+        let host_id = Uuid::new_v4().to_string();
+        let host_env_id = Uuid::new_v4().to_string();
+        let vm_env_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO hosts \
+                (id, org_id, owner_user_id, name, platform, capability_version, public_key, provide, max_vms) \
+             VALUES ($1, $2, $3, 'host-s3b', 'linux-x86_64-kvm', 4, $4, TRUE, 2)",
+        )
+        .bind(&host_id)
+        .bind(&f.scope.organization)
+        .bind(&f.scope.creator)
+        .bind([9_u8; 32].as_slice())
+        .execute(&f.db.pool)
+        .await?;
+        let spec = json!({
+            "schema_version": 1,
+            "working_directory": "/workspace",
+            "secrets": { "user": "platform" },
+            "credentials": { "profile": format!("platform:id:{}", f.profile.id) }
+        });
+        sqlx::query(
+            "INSERT INTO environments \
+                (id, org_id, created_by, type, preset_id, runtime_backend, host_id, \
+                 state, desired_state, environment_operation_generation, project_spec) \
+             VALUES ($1, $2, $3, 'sandbox', 'synthetic-preset', 'host', $4, \
+                     'creating', 'started', 7, $5)",
+        )
+        .bind(&host_env_id)
+        .bind(&f.scope.organization)
+        .bind(&f.scope.creator)
+        .bind(&host_id)
+        .bind(spec)
+        .execute(&f.db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform_environment_access_bindings \
+                (environment_id, profile_id, profile_revision, \
+                 personal_owner_confirmed_by, personal_owner_confirmed_by_user_token) \
+             SELECT $1, profile_id, profile_revision, \
+                    personal_owner_confirmed_by, personal_owner_confirmed_by_user_token \
+             FROM platform_environment_access_bindings \
+             WHERE environment_id = $2",
+        )
+        .bind(&host_env_id)
+        .bind(&f.scope.environment_id)
+        .execute(&f.db.pool)
+        .await?;
+
+        let user_path = format!("/users/{}", f.scope.creator);
+        put(&f, &user_path, "HOST_PLAIN_SECRET", b"host-secret-ok").await?;
+
+        let host_metadata = |expires: u64| -> MetadataMap {
+            let mut metadata = MetadataMap::new();
+            metadata.insert(
+                "authorization",
+                format!("Bearer {}", crate::tests::token("relay", expires + 60))
+                    .parse()
+                    .unwrap(),
+            );
+            metadata.insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER,
+                host_env_id.parse().unwrap(),
+            );
+            metadata.insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_ID_HEADER,
+                host_id.parse().unwrap(),
+            );
+            metadata.insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER,
+                MetadataValue::from_static("7"),
+            );
+            metadata.insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER,
+                vm_env_id.parse().unwrap(),
+            );
+            metadata.insert(
+                codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER,
+                MetadataValue::from_static("1"),
+            );
+            metadata
+        };
+
+        for state in ["creating", "starting", "running"] {
+            sqlx::query(
+                "UPDATE environments SET state=$2, desired_state='started', deletion_requested_at=NULL WHERE id=$1",
+            )
+            .bind(&host_env_id)
+            .bind(state)
+            .execute(&f.db.pool)
+            .await?;
+
+            let provider = Arc::new(ObservedProvider::default());
+            let authorities =
+                crate::authority::RuntimeKekAuthorities::new(Arc::new(TestKekProvider), provider);
+            let authority = authorities
+                .kubernetes_authenticator(
+                    f.kube.client(),
+                    f.pool.clone(),
+                    RELAY_NAMESPACE.to_owned(),
+                )
+                .authenticate(&host_metadata(unix_now()? + 600))
+                .await?;
+
+            let (bad_message, bad_recipient, cloud_context) = request(&authority)?;
+            let bad_sealed = authority.project_environment(bad_message, None).await?;
+            ensure!(
+                bad_recipient
+                    .open(&bad_sealed, &cloud_context, now_ms())
+                    .is_err(),
+                "host projection envelope must bind VM coordinates rather than cloud coordinates"
+            );
+
+            let (message, recipient, cloud_context) = request(&authority)?;
+            let sealed = authority.project_environment(message, None).await?;
+            let vm_context = ProjectionContext {
+                environment_id: *Uuid::parse_str(&vm_env_id)?.as_bytes(),
+                operation_generation: 1,
+                ..cloud_context
+            };
+            let values = recipient.open(&sealed, &vm_context, now_ms())?;
+            ensure!(
+                values.entries().collect::<BTreeMap<_, _>>()
+                    == BTreeMap::from([("HOST_PLAIN_SECRET", "host-secret-ok")]),
+                "unexpected projection in state {state}"
+            );
+
+            let broker = PlatformBrokerLeaseProvider::connect(
+                authority,
+                Arc::new(PlatformCredentialStore::new(
+                    broker_pool.clone(),
+                    kek.clone(),
+                    builtin_provider_catalog(),
+                )),
+                PlatformAccessProfileStore::new(broker_pool.clone(), builtin_provider_catalog()),
+            )
+            .await?;
+            let leased = broker
+                .lease_operation(
+                    Uuid::new_v4(),
+                    CapabilitySlot::codex(),
+                    codewire_access::BrokerOperationId::parse("responses")?,
+                    codewire_access::BrokerRouteId::parse("openai-api")?,
+                )
+                .await
+                .with_context(|| format!("expected proxied lease in state {state}"))?;
+            ensure!(
+                leased.with_material(|m| m == b"synthetic-codex-bundle-never-projected"),
+                "unexpected leased material in state {state}"
+            );
+        }
+
+        // Hosted Kubernetes Sandboxes remain strictly running-only even with
+        // migration 0119 applied.
+        sqlx::query("UPDATE environments SET state='starting' WHERE id=$1")
+            .bind(&f.scope.environment_id)
+            .execute(&f.db.pool)
+            .await?;
+        ensure!(
+            admitted(&f, Arc::new(ObservedProvider::default()))
+                .await
+                .is_err(),
+            "hosted Kubernetes Sandbox must remain strictly running-only"
+        );
+
+        // Fencing into stopping/stopped/error or desired_state='stopped' immediately
+        // revokes both new authentication and live sessions.
+        let live_provider = Arc::new(ObservedProvider::default());
+        let live_auth =
+            crate::authority::RuntimeKekAuthorities::new(Arc::new(TestKekProvider), live_provider)
+                .kubernetes_authenticator(
+                    f.kube.client(),
+                    f.pool.clone(),
+                    RELAY_NAMESPACE.to_owned(),
+                )
+                .authenticate(&host_metadata(unix_now()? + 600))
+                .await?;
+        let live_broker = PlatformBrokerLeaseProvider::connect(
+            live_auth.clone(),
+            Arc::new(PlatformCredentialStore::new(
+                broker_pool.clone(),
+                kek,
+                builtin_provider_catalog(),
+            )),
+            PlatformAccessProfileStore::new(broker_pool, builtin_provider_catalog()),
+        )
+        .await?;
+
+        for refused in ["stopping", "stopped", "error"] {
+            sqlx::query("UPDATE environments SET state=$2 WHERE id=$1")
+                .bind(&host_env_id)
+                .bind(refused)
+                .execute(&f.db.pool)
+                .await?;
+            let (msg, _, _) = request(&live_auth)?;
+            ensure!(
+                live_auth.project_environment(msg, None).await.is_err(),
+                "projection must fail closed in state {refused}"
+            );
+            ensure!(
+                matches!(
+                    live_broker
+                        .lease_operation(
+                            Uuid::new_v4(),
+                            CapabilitySlot::codex(),
+                            codewire_access::BrokerOperationId::parse("responses")?,
+                            codewire_access::BrokerRouteId::parse("openai-api")?,
+                        )
+                        .await,
+                    Err(BrokerLeaseError::Denied)
+                ),
+                "lease must fail closed in state {refused}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    f.finish(result).await
+}
+
 mod bound;

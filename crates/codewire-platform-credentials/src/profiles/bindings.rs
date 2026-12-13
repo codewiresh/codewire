@@ -36,7 +36,7 @@ impl PlatformAccessProfileStore {
         personal_confirmation: &PersonalConfirmation,
     ) -> Result<EnvironmentAccessBinding, Error> {
         validate_binding(context, &binding)?;
-        lock_environment(tx, context, false, true).await?;
+        lock_environment(tx, context, RuntimeFence::Metadata, true).await?;
         self.admit_binding(tx, context, &binding, personal_confirmation)
             .await?;
         let (confirmed_by, confirmed_by_user_token) = personal_confirmation.columns();
@@ -157,7 +157,7 @@ impl PlatformAccessProfileStore {
     ) -> Result<EnvironmentAccessBinding, Error> {
         validate_binding(context, expected)?;
         validate_binding(context, &replacement)?;
-        lock_environment(tx, context, false, true).await?;
+        lock_environment(tx, context, RuntimeFence::Metadata, true).await?;
         if load_binding(tx, context).await?.binding != *expected {
             return Err(Error::StaleBinding);
         }
@@ -205,7 +205,7 @@ impl PlatformAccessProfileStore {
         tx: &mut Transaction<'_, Postgres>,
         context: &GrantContext,
     ) -> Result<PlatformBindingMetadata, Error> {
-        lock_environment(tx, context, false, false).await?;
+        lock_environment(tx, context, RuntimeFence::Metadata, false).await?;
         let binding = load_binding(tx, context).await?;
         profile_for_context(tx, context, &binding.binding).await?;
         Ok(binding)
@@ -239,7 +239,7 @@ impl PlatformAccessProfileStore {
             return Err(Error::InvalidInput);
         }
         let mut tx = self.begin_transaction().await?;
-        lock_runtime_environment(&mut tx, context, false).await?;
+        lock_runtime_environment(&mut tx, context, RuntimeFence::Metadata).await?;
         let bound = load_bound_profile(&mut tx, context, Some(owner))
             .await?
             .ok_or(Error::NotFound)?;
@@ -266,7 +266,7 @@ impl PlatformAccessProfileStore {
         expected: &EnvironmentAccessBinding,
     ) -> Result<(), Error> {
         validate_binding(context, expected)?;
-        lock_environment(tx, context, false, true).await?;
+        lock_environment(tx, context, RuntimeFence::Metadata, true).await?;
         if load_binding(tx, context).await?.binding != *expected {
             return Err(Error::StaleBinding);
         }

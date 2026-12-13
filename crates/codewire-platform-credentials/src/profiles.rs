@@ -32,6 +32,7 @@ use crate::model::{
 };
 mod bindings;
 mod bound;
+mod host_runtime;
 mod locks;
 mod revisions;
 use bound::load_bound_profile;
@@ -759,82 +760,6 @@ impl PlatformAccessProfileStore {
     /// consuming material. A stopped or superseded runtime cannot derive grants.
     /// Each capability is admitted separately: a selected credential that needs
     /// Reconnect is reported, without a grant, and never withholds the others.
-    ///
-    /// It runs twice per proxied request, so it uses the merged statements
-    /// `ENVIRONMENT_FENCE`, `BOUND_PROFILE` and `LOCK_CREDENTIALS_IN_ORDER`,
-    /// whose residual differences from one statement per lock and read are
-    /// documented there. Binding writes and owner-local admission keep
-    /// `bound_profile` and its one statement per lock.
-    pub async fn evaluate_grants(&self, context: &GrantContext) -> Result<AvailableGrants, Error> {
-        let mut tx = self.begin_transaction().await?;
-        lock_runtime_environment(&mut tx, context, true).await?;
-        let grants = match load_bound_profile(&mut tx, context, None).await? {
-            // Hosted runtime admission. A selected credential that needs
-            // Reconnect withholds only its own capability; every other fence
-            // still rejects the whole binding.
-            Some(bound) => {
-                validate_personal_confirmation(
-                    context,
-                    &bound.profile,
-                    &bound.binding.personal_confirmation,
-                )?;
-                let credentials = lock_profile_credentials(&mut tx, &bound.profile).await?;
-                derive_available_grants(
-                    context,
-                    &bound.binding.binding,
-                    &bound.profile,
-                    &credentials,
-                    &self.catalog,
-                    unix_now()?,
-                )
-                .map_err(access_error)?
-            }
-            // Selecting a GitHub repository needs no profile: without a
-            // binding, the creator's one GitHub connection is the only grant,
-            // and without a current connection there is no profile to fix.
-            None => self.admit_account_github(&mut tx, context).await?,
-        };
-        tx.commit().await.map_err(database_error)?;
-        Ok(grants)
-    }
-
-    /// Evaluate the host-bound Docker/OCI registry credentials selected by a
-    /// hosted environment's bound profile revision (#5967). Mirrors
-    /// [`Self::evaluate_grants`]: re-fences the environment, locks the bound
-    /// profile and its credentials, and returns active registry grants plus
-    /// withheld entries without decrypting any material.
-    pub async fn evaluate_registry_grants(
-        &self,
-        context: &GrantContext,
-        reserved: &ReservedHosts,
-    ) -> Result<AvailableRegistryGrants, Error> {
-        let mut tx = self.begin_transaction().await?;
-        lock_runtime_environment(&mut tx, context, true).await?;
-        let grants = match load_bound_profile(&mut tx, context, None).await? {
-            Some(bound) => {
-                validate_personal_confirmation(
-                    context,
-                    &bound.profile,
-                    &bound.binding.personal_confirmation,
-                )?;
-                let credentials = lock_profile_credentials(&mut tx, &bound.profile).await?;
-                derive_registry_grants(
-                    context,
-                    &bound.binding.binding,
-                    &bound.profile,
-                    &credentials,
-                    &self.catalog,
-                    reserved,
-                    unix_now()?,
-                )
-                .map_err(access_error)?
-            }
-            None => AvailableRegistryGrants::default(),
-        };
-        tx.commit().await.map_err(database_error)?;
-        Ok(grants)
-    }
-
     /// Evaluate host-bound Docker/OCI registry credentials for an explicit
     /// owner-authenticated local selection in the caller's transaction (#5967).
     pub async fn evaluate_owner_registry_selection_in(
@@ -900,40 +825,6 @@ impl PlatformAccessProfileStore {
             out.push((credential_id, binding));
         }
         Ok(out)
-    }
-
-    /// Evaluate the generic host-bound credentials (`header` and `basic`)
-    /// selected by a hosted environment's bound profile revision (#5043).
-    pub async fn evaluate_bound_credential_grants(
-        &self,
-        context: &GrantContext,
-        reserved: &ReservedHosts,
-    ) -> Result<AvailableBoundCredentialGrants, Error> {
-        let mut tx = self.begin_transaction().await?;
-        lock_runtime_environment(&mut tx, context, true).await?;
-        let grants = match load_bound_profile(&mut tx, context, None).await? {
-            Some(bound) => {
-                validate_personal_confirmation(
-                    context,
-                    &bound.profile,
-                    &bound.binding.personal_confirmation,
-                )?;
-                let credentials = lock_profile_credentials(&mut tx, &bound.profile).await?;
-                derive_bound_credential_grants(
-                    context,
-                    &bound.binding.binding,
-                    &bound.profile,
-                    &credentials,
-                    &self.catalog,
-                    reserved,
-                    unix_now()?,
-                )
-                .map_err(access_error)?
-            }
-            None => AvailableBoundCredentialGrants::default(),
-        };
-        tx.commit().await.map_err(database_error)?;
-        Ok(grants)
     }
 
     /// Evaluate generic host-bound credentials for an explicit
@@ -1425,10 +1316,17 @@ fn credential_metadata(
     Ok(metadata)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RuntimeFence {
+    Metadata,
+    Running,
+    HostBootingOrRunning,
+}
+
 async fn lock_environment(
     tx: &mut Transaction<'_, Postgres>,
     context: &GrantContext,
-    runtime: bool,
+    fence: RuntimeFence,
     write: bool,
 ) -> Result<(), Error> {
     let org = environment_organization(context)?;
@@ -1450,40 +1348,39 @@ async fn lock_environment(
         .fetch_optional(&mut **tx)
         .await
         .map_err(database_error)?;
-    current_environment(context, row, runtime)
+    current_environment(context, row, fence)
 }
 
-/// `lock_environment(tx, context, runtime, false)` for the two runtime
-/// authority paths, with its three locks in the one statement
-/// `ENVIRONMENT_FENCE`.
+/// `lock_environment(tx, context, fence, false)` for the runtime authority
+/// paths, with its three locks in the one statement `ENVIRONMENT_FENCE`.
 async fn lock_runtime_environment(
     tx: &mut Transaction<'_, Postgres>,
     context: &GrantContext,
-    runtime: bool,
+    fence: RuntimeFence,
 ) -> Result<(), Error> {
     let org = environment_organization(context)?;
-    let fence: EnvironmentFenceRow = sqlx::query_as(ENVIRONMENT_FENCE)
+    let row_fence: EnvironmentFenceRow = sqlx::query_as(ENVIRONMENT_FENCE)
         .bind(context.environment_id.as_str())
         .bind(context.user_id.as_str())
         .bind(org.as_str())
         .fetch_one(&mut **tx)
         .await
         .map_err(database_error)?;
-    if !fence.user_found || !fence.organization_found {
+    if !row_fence.user_found || !row_fence.organization_found {
         return Err(Error::NotFound);
     }
-    let row = if fence.environment_found == Some(true) {
+    let row = if row_fence.environment_found == Some(true) {
         Some((
-            fence
+            row_fence
                 .environment_operation_generation
                 .ok_or(Error::DatabaseUnavailable)?,
-            fence.desired_state.ok_or(Error::DatabaseUnavailable)?,
-            fence.state.ok_or(Error::DatabaseUnavailable)?,
+            row_fence.desired_state.ok_or(Error::DatabaseUnavailable)?,
+            row_fence.state.ok_or(Error::DatabaseUnavailable)?,
         ))
     } else {
         None
     };
-    current_environment(context, row, runtime)
+    current_environment(context, row, fence)
 }
 
 /// The checks `lock_environment` makes before it locks anything.
@@ -1503,13 +1400,20 @@ fn environment_organization(context: &GrantContext) -> Result<&OwnerId, Error> {
 fn current_environment(
     context: &GrantContext,
     row: Option<(i64, String, String)>,
-    runtime: bool,
+    fence: RuntimeFence,
 ) -> Result<(), Error> {
     let (current, desired, state) = row.ok_or(Error::NotFound)?;
+    let runtime_allowed = match fence {
+        RuntimeFence::Metadata => true,
+        RuntimeFence::Running => desired == "started" && state == "running",
+        RuntimeFence::HostBootingOrRunning => {
+            desired == "started" && matches!(state.as_str(), "creating" | "starting" | "running")
+        }
+    };
     if current != generation(context.environment_generation)?
         || desired == "destroyed"
         || state == "destroyed"
-        || (runtime && (desired != "started" || state != "running"))
+        || !runtime_allowed
     {
         return Err(Error::StaleEnvironment);
     }

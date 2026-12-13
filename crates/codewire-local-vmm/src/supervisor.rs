@@ -2024,7 +2024,7 @@ impl Supervisor {
         &self,
         environment: &EnvironmentRecord,
     ) -> Result<(), SupervisorError> {
-        if environment.generation == 0 {
+        if environment.generation == 0 || environment.host_credential_bridge.is_some() {
             return Ok(());
         }
         let project: codewire_project::ProjectSpec = serde_json::from_slice(
@@ -8312,9 +8312,7 @@ fn validate_create(request: &v1::CreateEnvironmentRequest) -> Result<Uuid, Super
         }
         validate_mesh_for_project(mesh, &project)?;
     }
-    if !host_credential_bridge::validate_create(request, &project)? {
-        create_request_access_selection(request, &project)?;
-    }
+    create_request_access_selection(request, &project)?;
     validate_local_mount_requests(&request.local_mounts)?;
     validate_request_destinations(&project, &request.local_mounts)?;
     if project.repositories.is_empty() && request.local_mounts.is_empty() {
@@ -8417,13 +8415,7 @@ fn create_request_access_selection(
     request: &v1::CreateEnvironmentRequest,
     project: &codewire_project::ProjectSpec,
 ) -> Result<Option<(AccessProfileId, u64, AccessProfileReference)>, SupervisorError> {
-    sources::validate_source_metadata(
-        project,
-        &request.access_profile_id,
-        request.access_profile_revision,
-        &request.access_profile_reference,
-        request.platform_source_authority.as_ref(),
-    )
+    host_credential_bridge::access_selection(request, project)
 }
 
 fn create_request_access_binding(

@@ -30,6 +30,7 @@ use codewire_local_vmm::control::v1 as local;
 use codewire_local_vmm::supervisor::NativeSupervisorClient;
 use codewire_local_vmm::supervisor_client::operation_error_code;
 use sha2::{Digest as _, Sha256};
+use tokio::sync::mpsc;
 use tonic::Code;
 use uuid::Uuid;
 
@@ -284,11 +285,14 @@ fn failed(failure: Failure) -> Attempt {
 }
 
 /// Runs `operation` to a definitive outcome, trying again while the
-/// supervisor cannot be reached. It ends only with an outcome, or when the
-/// caller drops it.
-pub(super) async fn run(operation: &Operation) -> Outcome {
+/// supervisor cannot be reached and reporting any early-boot `Starting`
+/// observation on `starting` once the runner enters guest wait.
+pub(super) async fn run_observed(
+    operation: &Operation,
+    starting: &mpsc::Sender<HostEnvironmentObservation>,
+) -> Outcome {
     loop {
-        match attempt(operation).await {
+        match attempt(operation, Some(starting)).await {
             Attempt::Finished(outcome) => return outcome,
             Attempt::Retry(reason) => {
                 eprintln!(
@@ -309,7 +313,13 @@ pub(super) trait Supervisor {
         &mut self,
         request_id: Uuid,
     ) -> Result<Option<local::Operation>, tonic::Status>;
-    async fn follow(&mut self, operation: local::Operation) -> Result<(), tonic::Status>;
+    async fn follow(
+        &mut self,
+        operation: local::Operation,
+        vm_name: &str,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
+    ) -> Result<(), tonic::Status>;
     /// Installs the VM runtime this cw pins, as `cw --local create` does
     /// before a create.
     async fn ensure_runtime(&mut self) -> Result<(), Failure>;
@@ -319,13 +329,65 @@ pub(super) trait Supervisor {
     async fn create(
         &mut self,
         request: local::CreateEnvironmentRequest,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
     ) -> Result<(), tonic::Status>;
     async fn get(&mut self, name: &str) -> Result<local::Environment, tonic::Status>;
     async fn change(
         &mut self,
         lifecycle: Lifecycle,
         selector: local::EnvironmentSelector,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
     ) -> Result<(), tonic::Status>;
+}
+
+fn runner_waiting_for_guest(operation: &local::Operation) -> bool {
+    local::OperationStage::try_from(operation.stage) == Ok(local::OperationStage::StartVm)
+        && matches!(
+            local::RunnerStage::try_from(operation.runner_stage),
+            Ok(local::RunnerStage::WaitingGuest
+                | local::RunnerStage::GuestInit
+                | local::RunnerStage::DaemonReady)
+        )
+}
+
+struct StartingTrigger(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl StartingTrigger {
+    fn observe(&mut self, op: &local::Operation) {
+        if runner_waiting_for_guest(op)
+            && let Some(tx) = self.0.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn run_reporting_starting<F>(
+    mut reader: NativeSupervisorClient,
+    vm_name: String,
+    environment_id: Uuid,
+    starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
+    run_op: impl FnOnce(StartingTrigger) -> F,
+) -> Result<(), tonic::Status>
+where
+    F: std::future::Future<Output = Result<(), tonic::Status>>,
+{
+    let Some(starting) = starting else {
+        return run_op(StartingTrigger(None)).await;
+    };
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let report = async {
+        if ready_rx.await.is_ok()
+            && let Ok(env) = reader.get(&vm_name).await
+            && local::EnvironmentState::try_from(env.state) == Ok(local::EnvironmentState::Starting)
+        {
+            let _ = starting.send(observation(environment_id, &env)).await;
+        }
+    };
+    let (outcome, ()) = tokio::join!(run_op(StartingTrigger(Some(ready_tx))), report);
+    outcome
 }
 
 impl Supervisor for NativeSupervisorClient {
@@ -336,10 +398,35 @@ impl Supervisor for NativeSupervisorClient {
         NativeSupervisorClient::operation_for_request(self, request_id).await
     }
 
-    async fn follow(&mut self, operation: local::Operation) -> Result<(), tonic::Status> {
-        NativeSupervisorClient::follow(self, operation)
-            .await
-            .map(drop)
+    async fn follow(
+        &mut self,
+        operation: local::Operation,
+        vm_name: &str,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
+    ) -> Result<(), tonic::Status> {
+        let watches_boot = matches!(
+            local::OperationKind::try_from(operation.kind),
+            Ok(local::OperationKind::Create | local::OperationKind::Start)
+        );
+        if !watches_boot {
+            return NativeSupervisorClient::follow(self, operation)
+                .await
+                .map(drop);
+        }
+        let reader = self.clone();
+        run_reporting_starting(
+            reader,
+            vm_name.to_owned(),
+            environment_id,
+            starting,
+            |mut trigger| async move {
+                self.follow_operation(operation, &mut |op| trigger.observe(op))
+                    .await
+                    .map(drop)
+            },
+        )
+        .await
     }
 
     async fn ensure_runtime(&mut self) -> Result<(), Failure> {
@@ -367,10 +454,23 @@ impl Supervisor for NativeSupervisorClient {
     async fn create(
         &mut self,
         request: local::CreateEnvironmentRequest,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
     ) -> Result<(), tonic::Status> {
-        NativeSupervisorClient::create(self, request)
-            .await
-            .map(drop)
+        let vm_name = request.name.clone();
+        let reader = self.clone();
+        run_reporting_starting(
+            reader,
+            vm_name,
+            environment_id,
+            starting,
+            |mut trigger| async move {
+                self.create_observed(request, &mut |op| trigger.observe(op))
+                    .await
+                    .map(drop)
+            },
+        )
+        .await
     }
 
     async fn get(&mut self, name: &str) -> Result<local::Environment, tonic::Status> {
@@ -381,13 +481,29 @@ impl Supervisor for NativeSupervisorClient {
         &mut self,
         lifecycle: Lifecycle,
         selector: local::EnvironmentSelector,
+        environment_id: Uuid,
+        starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
     ) -> Result<(), tonic::Status> {
         match lifecycle {
-            Lifecycle::Start => self.start_selected(selector).await,
-            Lifecycle::Stop => self.stop_selected(selector).await,
-            Lifecycle::Destroy => self.delete_selected(selector).await,
+            Lifecycle::Start => {
+                let vm_name = selector.name.clone();
+                let reader = self.clone();
+                run_reporting_starting(
+                    reader,
+                    vm_name,
+                    environment_id,
+                    starting,
+                    |mut trigger| async move {
+                        self.start_selected_observed(selector, &mut |op| trigger.observe(op))
+                            .await
+                            .map(drop)
+                    },
+                )
+                .await
+            }
+            Lifecycle::Stop => self.stop_selected(selector).await.map(drop),
+            Lifecycle::Destroy => self.delete_selected(selector).await.map(drop),
         }
-        .map(drop)
     }
 }
 
@@ -408,17 +524,29 @@ async fn supervisor(kind: &Kind) -> Result<NativeSupervisorClient, Attempt> {
     client.map_err(|error| Attempt::Retry(format!("{error:#}")))
 }
 
-async fn attempt(operation: &Operation) -> Attempt {
+async fn attempt(
+    operation: &Operation,
+    starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
+) -> Attempt {
     let mut client = match supervisor(&operation.kind).await {
         Ok(client) => client,
         Err(attempt) => return attempt,
     };
-    attempt_with(&mut client, operation).await
+    attempt_with_observed(&mut client, operation, starting).await
 }
 
 /// One try at `operation` against `client`.
+#[cfg(test)]
 pub(super) async fn attempt_with(client: &mut impl Supervisor, operation: &Operation) -> Attempt {
-    match journal_then_observe(client, operation).await {
+    attempt_with_observed(client, operation, None).await
+}
+
+pub(super) async fn attempt_with_observed(
+    client: &mut impl Supervisor,
+    operation: &Operation,
+    starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
+) -> Attempt {
+    match journal_then_observe(client, operation, starting).await {
         Ok(observation) => Attempt::Finished(Outcome::Done(Box::new(observation))),
         Err(attempt) => attempt,
     }
@@ -427,6 +555,7 @@ pub(super) async fn attempt_with(client: &mut impl Supervisor, operation: &Opera
 async fn journal_then_observe(
     client: &mut impl Supervisor,
     operation: &Operation,
+    starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
 ) -> Result<HostEnvironmentObservation, Attempt> {
     let journaled = client
         .operation_for_request(operation.id)
@@ -436,7 +565,10 @@ async fn journal_then_observe(
         // Sent before: how it ended, whatever the generation is now.
         (Some(journaled), kind) => {
             same_operation(&journaled, kind).map_err(failed)?;
-            client.follow(journaled).await.map_err(ended)?;
+            client
+                .follow(journaled, &operation.vm, operation.environment_id, starting)
+                .await
+                .map_err(ended)?;
         }
         (None, Kind::Create(create, bridge)) => {
             let spec = accepted_project(create).map_err(failed)?;
@@ -460,7 +592,11 @@ async fn journal_then_observe(
             )
             .map_err(failed)?;
             client.ensure_runtime().await.map_err(failed)?;
-            created(client.create(request).await)?;
+            created(
+                client
+                    .create(request, operation.environment_id, starting)
+                    .await,
+            )?;
         }
         (
             None,
@@ -476,6 +612,7 @@ async fn journal_then_observe(
                 *lifecycle,
                 *local_id,
                 credential_bridge.as_ref(),
+                starting,
             )
             .await?
         }
@@ -535,6 +672,7 @@ async fn apply(
     lifecycle: Lifecycle,
     local_id: Uuid,
     credential_bridge: Option<&local::HostCredentialBridgeBoot>,
+    starting: Option<&mpsc::Sender<HostEnvironmentObservation>>,
 ) -> Result<(), Attempt> {
     let environment = match client.get(&operation.vm).await {
         Ok(environment) => environment,
@@ -559,7 +697,10 @@ async fn apply(
         host_credential_bridge: credential_bridge.cloned(),
         ..Default::default()
     };
-    client.change(lifecycle, selector).await.map_err(ended)
+    client
+        .change(lifecycle, selector, operation.environment_id, starting)
+        .await
+        .map_err(ended)
 }
 
 /// The host's environment must be the one the control plane names, at the

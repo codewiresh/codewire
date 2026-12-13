@@ -438,12 +438,12 @@ async fn live_host_targets(
              JOIN hosts h ON h.id = he.host_id
              JOIN organizations o ON o.id = e.org_id AND o.deletion_state = 'active'
             WHERE he.host_id = $1
-              AND he.state = 'running'
+              AND he.state IN ('starting', 'running')
               AND he.generation > 0
               AND e.runtime_backend = 'host'
               AND e.host_id = $1
               AND e.type = 'sandbox'
-              AND e.state = 'running'
+              AND e.state IN ('creating', 'starting', 'running')
               AND e.desired_state = 'started'
               AND e.deletion_requested_at IS NULL
               AND e.environment_operation_generation > 0

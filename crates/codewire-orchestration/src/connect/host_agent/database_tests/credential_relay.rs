@@ -1281,3 +1281,147 @@ async fn db_capability_4_host_waits_for_credential_epoch_and_runs_in_guest_setup
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_host_credential_relay_opens_during_early_boot_starting_and_persists_into_running()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let (host_id, key) = seed_org_and_providing_host(&db).await?;
+        let env_id = Uuid::new_v4().to_string();
+        let local_id = Uuid::new_v4().to_string();
+
+        // Environment starts in `creating` (as during `HostCreate` before the VM
+        // finishes `StartVm` / `BootstrapPhase::Image`).
+        sqlx::query(
+            "INSERT INTO environments \
+                (id, org_id, name, type, state, desired_state, created_by, runtime_backend, \
+                 host_id, environment_operation_generation, project_spec) \
+             VALUES ($1, $2, 'early-boot', 'sandbox', 'creating', 'started', $3, 'host', $4, 1, \
+                     '{\"schema_version\":1,\"working_directory\":\"/workspace\",\"secrets\":{\"user\":\"platform\"}}'::jsonb)",
+        )
+        .bind(&env_id)
+        .bind(ORG)
+        .bind(OWNER)
+        .bind(&host_id)
+        .execute(&db.pool)
+        .await?;
+
+        let broker = RecordingBroker {
+            admitted: Arc::new(AtomicUsize::new(0)),
+            front_doors: Arc::new(AtomicUsize::new(0)),
+            broker_stream_closed: Arc::new(AtomicBool::new(false)),
+            seen_metadata: Arc::new(Mutex::new(None)),
+        };
+        let broker_channel = in_memory_broker(broker.clone()).await;
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("relay-token");
+        std::fs::write(&token_path, RELAY_JWT)?;
+
+        let relay_settings = HostCredentialRelaySettings::with_endpoint(
+            db.pool.clone(),
+            token_path,
+            BrokerEndpoint::Preconfigured(broker_channel),
+            Limits::DEFAULT,
+        );
+        let served = serve_with_relay(&db, relay_settings).await?;
+        let mut session = attach_host_with_capability(&served, &host_id, &key, 4).await?;
+
+        // Host reports `Starting` once local VMM enters guest wait.
+        session
+            .send(AttachHostRequest {
+                input: Some(attach_host_request::Input::EnvironmentObserved(Box::new(
+                    HostEnvironmentObservation {
+                        environment_id: env_id.clone(),
+                        local_environment_id: local_id.clone(),
+                        generation: 1,
+                        state: HostEnvironmentState::HOST_ENVIRONMENT_STATE_STARTING.into(),
+                        vcpus: 2,
+                        memory_mib: 2048,
+                        disk_bytes: 10 << 30,
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            })
+            .await?;
+
+        let opened = Arc::new(AtomicUsize::new(0));
+        let vm_bridge = SimulatedHostVmBridge {
+            environment_id: local_id.clone(),
+            operation_generation: 1,
+            opened: Arc::clone(&opened),
+            fd_opened: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let tunnel_req = loop {
+            match tokio::time::timeout(BOUND, next_output(&mut session)).await?? {
+                attach_host_response::Output::OpenTunnel(req) => break req,
+                attach_host_response::Output::Pong(_) => {}
+                other => anyhow::bail!("unexpected AttachHost output {other:?}"),
+            }
+        };
+        ensure!(
+            tunnel_req.kind.as_known() == Some(HostTunnelKind::HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE)
+        );
+        let pump =
+            answer_credential_bridge_tunnel(&served, &host_id, &key, &tunnel_req, vm_bridge)
+                .await?;
+
+        let deadline = tokio::time::Instant::now() + BOUND;
+        while opened.load(Ordering::Acquire) == 0 {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for early-boot CredentialBridgeOpen"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ensure!(opened.load(Ordering::Acquire) == 1);
+
+        // Transitioning both rows to `running` at the same generation keeps the
+        // existing relay alive without opening a second tunnel.
+        sqlx::query("UPDATE environments SET state = 'running' WHERE id = $1")
+            .bind(&env_id)
+            .execute(&db.pool)
+            .await?;
+        session
+            .send(AttachHostRequest {
+                input: Some(attach_host_request::Input::EnvironmentObserved(Box::new(
+                    HostEnvironmentObservation {
+                        environment_id: env_id.clone(),
+                        local_environment_id: local_id,
+                        generation: 1,
+                        state: HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING.into(),
+                        vcpus: 2,
+                        memory_mib: 2048,
+                        disk_bytes: 10 << 30,
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            })
+            .await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ensure!(
+            opened.load(Ordering::Acquire) == 1,
+            "transition to running should preserve the admitted epoch"
+        );
+        ensure!(!pump.is_finished(), "relay tunnel should remain active");
+
+        // Fencing into `stopping` (as `cw env sources --allow-restart` does)
+        // tears down the credential-bridge tunnel promptly.
+        sqlx::query("UPDATE environments SET state = 'stopping' WHERE id = $1")
+            .bind(&env_id)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("SELECT pg_notify('codewire_environment_logs', $1)")
+            .bind(&env_id)
+            .execute(&db.pool)
+            .await?;
+        tokio::time::timeout(BOUND, pump).await??;
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

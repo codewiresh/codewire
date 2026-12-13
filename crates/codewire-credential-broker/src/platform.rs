@@ -386,9 +386,15 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
     ) -> Result<AvailableGrants, BrokerLeaseError> {
         let available = async {
             match &session.identity {
-                RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. } => timing::timed(
+                RuntimeIdentity::Hosted { .. } => timing::timed(
                     Phase::Grants,
                     self.profiles.evaluate_grants(&session.context),
+                )
+                .await
+                .map_err(profile_error),
+                RuntimeIdentity::Host { .. } => timing::timed(
+                    Phase::Grants,
+                    self.profiles.evaluate_host_grants(&session.context),
                 )
                 .await
                 .map_err(profile_error),

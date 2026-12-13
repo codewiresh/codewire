@@ -350,7 +350,8 @@ macro_rules! host_scope_query {
          LEFT JOIN public.org_members m ON m.org_id = e.org_id AND m.user_id = e.created_by \
          LEFT JOIN public.platform_environment_access_bindings b ON b.environment_id = e.id \
          LEFT JOIN public.platform_access_profiles p ON p.id = b.profile_id \
-         WHERE e.id = $1 AND e.type = 'sandbox' AND e.state = 'running' \
+         WHERE e.id = $1 AND e.type = 'sandbox' \
+         AND e.state IN ('creating', 'starting', 'running') \
          AND e.desired_state = 'started' AND e.deletion_requested_at IS NULL \
          AND e.environment_operation_generation = $2"
     };
