@@ -59,11 +59,15 @@ release's Linux side.
 In a CI job container, LOCAL_RUNTIME_JOB_CONTAINER names that container so the
 container builds can reach its files (build-runtime-kernel.sh --job-container);
 DIR must then be on its workspace. The build's scratch is a directory beside
-DIR, whose filesystem must allow executing files. LOCAL_RUNTIME_JOBS (default 4)
-bounds each kernel and cw build's parallel jobs. The linux side fetches every
-pinned download first, builds missing kernels side by side, and then builds
-each target's guest root and cw runtime sequentially (one Cargo build at a
-time) so at most one Rust target tree sits on disk at once.
+DIR, whose filesystem must allow executing files. LOCAL_RUNTIME_JOBS bounds each kernel, cache-prep and cw build's parallel jobs
+(default 16 for full builds, 4 for single-target LOCAL_RUNTIME_LINUX_X86_64_ONLY
+builds); CARGO_BUILD_JOBS overrides guest-root parallelism (default 6 for full
+builds, where each guest root compiles two independent reproducibility builds at
+once, or 4 for single-target builds). The linux side fetches every pinned
+download first, builds missing kernels side by side, and then builds all four
+independent guest-root and cw-runtime artifacts side by side in disjoint staging
+directories (or serialized x86_64 cw -> guest-root when
+LOCAL_RUNTIME_LINUX_X86_64_ONLY=1).
 EOF
 }
 
@@ -413,20 +417,34 @@ rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
   docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
     -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$root" -e PREP="$prep" \
     -e FETCH_TARGETS="$fetch_targets" \
-    -e ZIGBUILD="$zigbuild" -e JOBS="${LOCAL_RUNTIME_JOBS:-4}" \
+    -e ZIGBUILD="$zigbuild" -e JOBS="$(cw_cargo_build_jobs)" \
     -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY \
     "$image" bash -c "$inner" || die "shared Cargo cache and cargo-zigbuild preparation failed"
   rm -rf "${prep:?}/home"
   log "prepared shared Cargo cache and cargo-zigbuild in $(( $(date +%s) - started ))s"
 }
 
-# Parallelism for Cargo builds: when aarch64-parts and x86_64-parts run side
-# by side on the trusted-medium VM (19.5 vCPU, 95 GiB RAM), give each target
-# 8 jobs (16 concurrent jobs total) to halve wall time (codewire#7426); keep
-# single-target local runs at 4 jobs.
-cargo_build_jobs() {
-  if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ] && [ "$linux_target" = true ]; then
-    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-8}"
+# Parallelism for Cargo builds: on the trusted-medium warm VM (59 vCPUs,
+# 95 GiB RAM, 156 GiB free Docker disk), full runs launch all four independent
+# builds at once — both cw runtimes at 16 jobs each and both guest roots at 6
+# jobs each (build-local-vmm-initramfs.sh runs two concurrent reproducibility
+# builds per guest root, so 16+16+12+12 = 56 peak jobs, dropping to 32 once the
+# guest roots finish in ~3-5 min). Single-target runs
+# (LOCAL_RUNTIME_LINUX_X86_64_ONLY=1, e.g. deploy-dev.yaml at
+# LOCAL_RUNTIME_CPUS=4) keep serialized 4-job builds (codewire#7426).
+cw_cargo_build_jobs() {
+  if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-16}"
+  else
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-4}"
+  fi
+}
+
+guest_root_cargo_build_jobs() {
+  if [ -n "${CARGO_BUILD_JOBS:-}" ]; then
+    printf '%s\n' "$CARGO_BUILD_JOBS"
+  elif [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-6}"
   else
     printf '%s\n' "${LOCAL_RUNTIME_JOBS:-4}"
   fi
@@ -436,44 +454,56 @@ cargo_build_jobs() {
 # Alpine BusyBox and official runc, in the pinned Rust container (not on the
 # runner's sealed toolchain).
 guest_root() {
-  local target="$1" file="$2" member jobs
-  jobs="${CARGO_BUILD_JOBS:-$(cargo_build_jobs)}"
+  local target="$1" file="$2" member jobs stage
+  jobs="$(guest_root_cargo_build_jobs)"
   log "building the $target guest root (jobs=$jobs)"
   member="$(pin initramfs_inputs "$target" busybox member)"
   mkdir "$work/busybox-$target"
   tar -xzf "$work/busybox-$target.apk" -C "$work/busybox-$target" "$member" 2>/dev/null ||
     die "the $target BusyBox package holds no $member"
+  # Stage in a disjoint parent directory under $work so concurrent builders'
+  # orphan-scratch sweeps cannot race before .pid files are written.
+  stage="$work/stage-guest-root-$target"
+  mkdir -m 0700 "$stage"
   CARGO_BUILD_JOBS="$jobs" \
     "$release_dir/build-runtime-guest-root.sh" --target "$target" --busybox "$work/busybox-$target/$member" \
     --runc "$work/runc-$target" "${rust_std[@]}" --protoc-zip "$work/protoc.zip" \
     --cargo-cache "$work/rust-cache/cargo-home" \
-    --output "$file" ${job_container_args[@]+"${job_container_args[@]}"}
+    --output "$stage/$(basename "$file")" ${job_container_args[@]+"${job_container_args[@]}"}
+  mv "$stage/$(basename "$file")" "$file"
+  rmdir "$stage"
   rm -rf "${work:?}/busybox-$target"
 }
 
 # The sealed TARGET cw runtime in DIR, a cw of the release version built from
 # this checkout with no local runtime embedded.
 cw_runtime() {
-  local target="$1" dir="$2" jobs
-  jobs="$(cargo_build_jobs)"
+  local target="$1" dir="$2" jobs stage
+  jobs="$(cw_cargo_build_jobs)"
   log "building the $target cw runtime (jobs=$jobs)"
+  # Stage in a disjoint parent directory under $work so concurrent builders'
+  # orphan-scratch sweeps cannot race before .pid files are written.
+  stage="$work/stage-cw-runtime-$target"
+  mkdir -m 0700 "$stage"
   "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
     --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
     --cargo-cache "$work/rust-cache/cargo-home" --zigbuild-tools "$work/rust-cache/tools" \
-    --output "$dir" --jobs "$jobs" ${job_container_args[@]+"${job_container_args[@]}"}
+    --output "$stage/$(basename "$dir")" --jobs "$jobs" ${job_container_args[@]+"${job_container_args[@]}"}
+  mv "$stage/$(basename "$dir")" "$dir"
+  rmdir "$stage"
 }
 
-# The two targets' guest roots and sealed cw runtimes, one chain per target.
-# linux() runs these chains sequentially so build-runtime-guest-root.sh and
-# build-runtime-cw.sh never overlap on disk and each builder removes its
-# .guest-root.* / .cw-runtime.* scratch dir before the next build starts (#7308).
-aarch64-parts() {
-  guest_root aarch64-unknown-linux-musl "$output/initramfs.cpio"
-  cw_runtime aarch64-unknown-linux-musl "$output/cw-runtime-aarch64"
-}
+# The four independent Rust builds (guest root and sealed cw runtime for each
+# target). Full runs execute all four side by side; single-target
+# LOCAL_RUNTIME_LINUX_X86_64_ONLY runs keep x86_64-parts serialized so
+# deploy-dev.yaml stays within its 4-core CPU budget.
+aarch64-guest-root() { guest_root aarch64-unknown-linux-musl "$output/initramfs.cpio"; }
+aarch64-cw-runtime() { cw_runtime aarch64-unknown-linux-musl "$output/cw-runtime-aarch64"; }
+x86_64-cw-runtime() { cw_runtime x86_64-unknown-linux-musl "$work/cw-runtime-x86_64"; }
+x86_64-guest-root() { guest_root x86_64-unknown-linux-musl "$work/initramfs-x86_64.cpio"; }
 x86_64-parts() {
-  cw_runtime x86_64-unknown-linux-musl "$work/cw-runtime-x86_64"
-  guest_root x86_64-unknown-linux-musl "$work/initramfs-x86_64.cpio"
+  x86_64-cw-runtime
+  x86_64-guest-root
 }
 
 linux_part_lookup() {
@@ -492,7 +522,7 @@ linux_part_lookup() {
 cloud_hypervisor_build() {
   local dir="$work/cloud-hypervisor-x86_64" recipe jobs
   recipe="$(python3 "$parts" recipe --part cloud-hypervisor-x86_64)"
-  jobs="$(cargo_build_jobs)"
+  jobs="$(cw_cargo_build_jobs)"
   mkdir -m 0700 "$work/ch-build"
   "$release_dir/build-runtime-cloud-hypervisor.sh" \
     --source-tarball "$work/cloud-hypervisor-src.tar.xz" \
@@ -511,7 +541,7 @@ cloud_hypervisor_build() {
 igvm_stage0_build() {
   local dir="$work/igvm-stage0-x86_64" recipe jobs
   recipe="$(python3 "$parts" recipe --part igvm-stage0-x86_64)"
-  jobs="$(cargo_build_jobs)"
+  jobs="$(cw_cargo_build_jobs)"
   mkdir -m 0700 "$work/igvm-build"
   "$release_dir/build-runtime-igvm.sh" \
     --oak-tarball "$work/oak-src.tar.gz" \
@@ -577,10 +607,10 @@ linux() {
     side_by_side "${kernels_missing[@]/#/kernel-}"
     rm -rf "${work:?}/linux" "${work:?}/bc"
   fi
-  # Build each target chain sequentially so at most one Cargo release target/
-  # tree (guest root or cw runtime) sits on disk at once (#7308). Prepare the
-  # Cargo cache and cargo-zigbuild once first so every build reuses them
-  # read-only.
+  # Prepare the Cargo cache and cargo-zigbuild once first so every build reuses
+  # them read-only, then run the independent guest-root and cw-runtime builds
+  # side by side in disjoint staging directories (keeping x86_64-only runs
+  # serialized for single-target CPU/disk budgets).
   prepare_rust_cache
   if [[ " ${linux_parts_missing[*]} " == *" cloud-hypervisor-x86_64 "* ]]; then
     cloud_hypervisor_build
@@ -594,9 +624,9 @@ linux() {
     [ "$linux_target" = true ] || die "the Linux x86_64 target cannot be packed without its kernel"
     side_by_side x86_64-parts
   elif [ "$linux_target" = true ]; then
-    side_by_side aarch64-parts x86_64-parts
+    side_by_side aarch64-guest-root aarch64-cw-runtime x86_64-cw-runtime x86_64-guest-root
   else
-    side_by_side aarch64-parts
+    side_by_side aarch64-guest-root aarch64-cw-runtime
   fi
   chmod -R u+w "${work:?}/rust-cache" 2>/dev/null || true
   rm -rf "${work:?}/rust-cache"

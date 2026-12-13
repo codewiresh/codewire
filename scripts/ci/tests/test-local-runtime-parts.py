@@ -452,7 +452,7 @@ class BuildScriptTest(unittest.TestCase):
         self.assertIn("this run builds only $LOCAL_RUNTIME_BUILD_ONLY\" >&2\n         exit 4", cached)
         linux = script.split("\nlinux() {\n", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('  [ "$linux_target" = true ] || return 0\n', linux)
-        self.assertIn("    side_by_side aarch64-parts\n", linux)
+        self.assertIn("    side_by_side aarch64-guest-root aarch64-cw-runtime\n", linux)
 
     def test_the_linux_side_may_build_only_the_x86_64_target(self):
         # #5602: the standard pod-runtime image packs only linux-x86_64, so its
@@ -481,7 +481,7 @@ class BuildScriptTest(unittest.TestCase):
         only = linux.split('if [ -n "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then\n', 1)[1].split("  elif", 1)[0]
         self.assertIn('[ "$linux_target" = true ] || die', only)
         self.assertIn("    side_by_side x86_64-parts\n", only)
-        self.assertNotIn("aarch64-parts", only)
+        self.assertNotIn("aarch64", only)
 
     def test_a_noexec_output_parent_is_refused_before_anything_is_written(self):
         # #4324: the parts' builds run tools from the scratch beside DIR.
@@ -1255,6 +1255,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "        fh.write(json.dumps({\n"
             "            'kind': 'guest-root', 'target': target,\n"
             "            'cargo_build_jobs': os.environ.get('CARGO_BUILD_JOBS', ''),\n"
+            "            'out_parent': str(out.parent),\n"
             "            'overlap_with': overlap_with,\n"
             "            'lingering_scratch': lingering_scratch,\n"
             "        }) + '\\n')\n"
@@ -1289,6 +1290,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
             f"    with open({str(events)!r}, 'a') as fh:\n"
             "        fh.write(json.dumps({\n"
             "            'kind': 'cw', 'target': target, 'jobs': jobs,\n"
+            "            'out_parent': str(out.parent),\n"
             "            'overlap_with': overlap_with,\n"
             "            'lingering_scratch': lingering_scratch,\n"
             "        }) + '\\n')\n"
@@ -1327,7 +1329,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "zb.write_text('#!/bin/sh\\nexit 0\\n')\n"
             "zb.chmod(0o755)\n"
             f"with open({str(events)!r}, 'a') as fh:\n"
-            "    fh.write(json.dumps({'kind': 'prepare', 'fetch_targets': env_map.get('FETCH_TARGETS', '')}) + '\\n')\n"
+            "    fh.write(json.dumps({'kind': 'prepare', 'fetch_targets': env_map.get('FETCH_TARGETS', ''), 'jobs': env_map.get('JOBS', '')}) + '\\n')\n"
         )
         docker.chmod(0o755)
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
@@ -1339,7 +1341,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
                               check=True).stdout.strip()
         return repo, bin_dir, head, events
 
-    def test_orchestrator_serializes_all_cargo_builds_bounds_jobs_and_scopes_fetch(self):
+    def test_orchestrator_parallelizes_all_four_builds_and_keeps_single_target_serialized(self):
         base = fx.scratch("runtime-orchestrator-serial.")
         self.addCleanup(shutil.rmtree, base)
         repo, bin_dir, head, events_path = self._make_orchestrator_harness(base)
@@ -1363,28 +1365,34 @@ class ScratchDiskBoundTest(unittest.TestCase):
             prep[0]["fetch_targets"],
             "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl",
         )
+        self.assertEqual(prep[0]["jobs"], "16")
         builds = [r for r in records if r["kind"] in ("guest-root", "cw")]
-        # aarch64-parts and x86_64-parts run side by side, while each target
-        # keeps its own two Cargo builds serialized (guest-root -> cw for
-        # aarch64; cw -> guest-root for x86_64).
-        aarch64_builds = [r for r in builds if r["target"] == "aarch64-unknown-linux-musl"]
-        x86_64_builds = [r for r in builds if r["target"] == "x86_64-unknown-linux-musl"]
-        self.assertEqual([r["kind"] for r in aarch64_builds], ["guest-root", "cw"])
-        self.assertEqual([r["kind"] for r in x86_64_builds], ["cw", "guest-root"])
-        for r in aarch64_builds:
-            self.assertNotEqual(r["overlap_with"], "guest-root:aarch64-unknown-linux-musl")
-            self.assertNotEqual(r["overlap_with"], "cw:aarch64-unknown-linux-musl")
-        for r in x86_64_builds:
-            self.assertNotEqual(r["overlap_with"], "guest-root:x86_64-unknown-linux-musl")
-            self.assertNotEqual(r["overlap_with"], "cw:x86_64-unknown-linux-musl")
+        # All four independent builds run side by side in disjoint staging
+        # directories so orphan-scratch sweeps cannot race, then move outputs
+        # into their final locations.
+        self.assertEqual(
+            sorted((r["kind"], r["target"]) for r in builds),
+            [
+                ("cw", "aarch64-unknown-linux-musl"),
+                ("cw", "x86_64-unknown-linux-musl"),
+                ("guest-root", "aarch64-unknown-linux-musl"),
+                ("guest-root", "x86_64-unknown-linux-musl"),
+            ],
+        )
+        self.assertEqual(len({r["out_parent"] for r in builds}), 4)
+        self.assertTrue((out_parent / "out" / "initramfs.cpio").is_file())
+        self.assertTrue((out_parent / "out" / "cw-runtime-aarch64" / "cw-runtime.lock.json").is_file())
+        self.assertTrue((out_parent / "out" / "cw-runtime-aarch64" / "runtime.pack").is_file())
+        self.assertTrue((out_parent / "out" / "linux-x86_64").is_dir())
         guests = {r["target"]: r for r in builds if r["kind"] == "guest-root"}
         for r in guests.values():
-            self.assertEqual(r["cargo_build_jobs"], "8")
+            self.assertEqual(r["cargo_build_jobs"], "6")
         cws = [r for r in builds if r["kind"] == "cw"]
         for r in cws:
-            self.assertEqual(r["jobs"], "8")
+            self.assertEqual(r["jobs"], "16")
 
-        # Single-target mode keeps the default 4-job budget and excludes aarch64.
+        # Single-target mode keeps serialized cw -> guest-root with the default
+        # 4-job budget and excludes aarch64.
         events_path.unlink()
         x86_only = subprocess.run(
             ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux",
@@ -1394,16 +1402,21 @@ class ScratchDiskBoundTest(unittest.TestCase):
         )
         self.assertEqual(x86_only.returncode, 0, x86_only.stderr + x86_only.stdout)
         x86_records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
+        x86_prep = [r for r in x86_records if r["kind"] == "prepare"]
+        self.assertEqual(x86_prep[0]["jobs"], "4")
         x86_builds = [r for r in x86_records if r["kind"] in ("guest-root", "cw")]
         self.assertEqual(
             [(r["kind"], r["target"]) for r in x86_builds],
             [("cw", "x86_64-unknown-linux-musl"), ("guest-root", "x86_64-unknown-linux-musl")],
         )
+        self.assertIsNone(x86_builds[0]["overlap_with"])
+        self.assertIsNone(x86_builds[1]["overlap_with"])
         self.assertEqual(x86_builds[0]["jobs"], "4")
         self.assertEqual(x86_builds[1]["cargo_build_jobs"], "4")
 
-    def test_orchestrator_serialized_cargo_builds_fail_fast(self):
-        # Failure in the first guest-root stops before cw_runtime or x86_64-parts runs.
+    def test_orchestrator_parallel_and_serialized_cargo_builds_fail_cleanly(self):
+        # Failure in any parallel leg fails the side_by_side run cleanly without
+        # packing linux-x86_64, while honoring LOCAL_RUNTIME_JOBS across all builds.
         base = fx.scratch("runtime-orchestrator-failfast-guest.")
         self.addCleanup(shutil.rmtree, base)
         repo, bin_dir, head, events_path = self._make_orchestrator_harness(base, fail_first_guest=True)
@@ -1421,17 +1434,20 @@ class ScratchDiskBoundTest(unittest.TestCase):
             capture_output=True, text=True, check=False, env=env, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((out_parent / "out" / "linux-x86_64").exists())
         records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
+        prep = [r for r in records if r["kind"] == "prepare"]
+        self.assertEqual(prep[0]["jobs"], "3")
         builds = [r for r in records if r["kind"] in ("guest-root", "cw")]
-        aarch64_builds = [r for r in builds if r["target"] == "aarch64-unknown-linux-musl"]
-        self.assertEqual(
-            [r["kind"] for r in aarch64_builds],
-            ["guest-root"],
-            f"aarch64 cw_runtime should not run after aarch64 guest-root fails: {builds}",
-        )
-        self.assertEqual(aarch64_builds[0]["cargo_build_jobs"], "3")
+        guest_builds = [r for r in builds if r["kind"] == "guest-root"]
+        self.assertTrue(guest_builds, f"expected guest-root builds before failing: {builds}")
+        for r in guest_builds:
+            self.assertEqual(r["cargo_build_jobs"], "3")
+        cw_builds = [r for r in builds if r["kind"] == "cw"]
+        for r in cw_builds:
+            self.assertEqual(r["jobs"], "3")
 
-        # Failure in the first cw_runtime fails the side_by_side run cleanly.
+        # In single-target mode, failure in cw_runtime stops before guest_root runs.
         base2 = fx.scratch("runtime-orchestrator-failfast-cw.")
         self.addCleanup(shutil.rmtree, base2)
         repo2, bin_dir2, head2, events_path2 = self._make_orchestrator_harness(base2, fail_first_cw=True)
@@ -1442,6 +1458,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "HOME": str(base2),
             "CI": "true",
             "LOCAL_RUNTIME_JOBS": "3",
+            "LOCAL_RUNTIME_LINUX_X86_64_ONLY": "1",
         }
         result2 = subprocess.run(
             ["bash", str(repo2 / "scripts/ci/release/build-local-runtime.sh"), "linux",
@@ -1451,9 +1468,12 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertNotEqual(result2.returncode, 0)
         records2 = [json.loads(line) for line in events_path2.read_text().splitlines() if line.strip()]
         builds2 = [r for r in records2 if r["kind"] in ("guest-root", "cw")]
-        cw_builds2 = [r for r in builds2 if r["kind"] == "cw"]
-        self.assertTrue(cw_builds2, f"expected at least one cw build before failing: {builds2}")
-        self.assertEqual(cw_builds2[0]["jobs"], "3")
+        self.assertEqual(
+            [(r["kind"], r["target"]) for r in builds2],
+            [("cw", "x86_64-unknown-linux-musl")],
+            f"x86_64 guest-root should not run after cw_runtime fails: {builds2}",
+        )
+        self.assertEqual(builds2[0]["jobs"], "3")
 
     def _make_fake_initramfs_toolchain(self, base):
         bin_dir = base / "fake-bin"
