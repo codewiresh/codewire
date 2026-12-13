@@ -21,4 +21,4 @@ resources:
 
 images:
   - name: git.example.com/codewire/egress
-    digest: sha256:25dfac7ab8771717318b284d0f236dad0ff942d430ce39a11b57698bcc48c23b
+    digest: sha256:40a6858b2ed2440ec70a67fda1ee9c0992f5b48bff964bb5fad13a8c2789a485
