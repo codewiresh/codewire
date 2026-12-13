@@ -136,8 +136,7 @@ pub async fn run_rewrap(
 
     let outcome = async {
         let kube_config = kube::Config::incluster().map_err(|_| RewrapCommandError::Kubernetes)?;
-        let client =
-            kube::Client::try_from(kube_config).map_err(|_| RewrapCommandError::Kubernetes)?;
+        let client = build_kube_client(kube_config).map_err(|_| RewrapCommandError::Kubernetes)?;
         let (authorities, _seal) =
             kek_authorities(config.keks, &client)
                 .await
@@ -394,6 +393,13 @@ async fn kek_authorities(
     })
 }
 
+/// Builds the in-cluster Kubernetes client on the shared span-free transport
+/// so blackholed API server endpoints fail over across Service dials and
+/// trigger TCP/HTTP2 keepalive eviction (#7481).
+fn build_kube_client(kube_config: kube::Config) -> kube::Result<kube::Client> {
+    codewire_server_core::span_free::kube_client(kube_config)
+}
+
 async fn run_connected(
     config: CredentialServiceConfig,
     pool: PgPool,
@@ -401,7 +407,7 @@ async fn run_connected(
 ) -> Result<(), RuntimeError> {
     // Explicit in-cluster configuration never searches the user's kubeconfig.
     let kube_config = kube::Config::incluster().map_err(|_| RuntimeError::Kubernetes)?;
-    let client = kube::Client::try_from(kube_config).map_err(|_| RuntimeError::Kubernetes)?;
+    let client = build_kube_client(kube_config).map_err(|_| RuntimeError::Kubernetes)?;
     let (authorities, seal) = kek_authorities(config.keks, &client).await?;
     // The platform process serves many environments. Resolve the finite product
     // destination families; each operation still requires its exact profile lease.

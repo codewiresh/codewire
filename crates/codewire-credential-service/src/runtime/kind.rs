@@ -46,7 +46,7 @@ async fn serve_kind_credential_fixture() -> Result<(), RuntimeError> {
     if kube_config.default_namespace != config::NAMESPACE {
         return Err(RuntimeError::Configuration("managed Kind namespace"));
     }
-    let client = kube::Client::try_from(kube_config).map_err(|_| RuntimeError::Kubernetes)?;
+    let client = build_kube_client(kube_config).map_err(|_| RuntimeError::Kubernetes)?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| RuntimeError::Signal)?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())

@@ -1089,3 +1089,82 @@ async fn startup_requires_select_on_the_first_bind_record() -> Result<()> {
     .await;
     database.finish(result).await
 }
+
+/// When the first TCP connection to the Kubernetes API Service blackholes
+/// before completing TLS (simulating 1 of 3 control-plane endpoints silently
+/// dropping packets), the credential service's kube client bounds that dial
+/// and fails over automatically to a healthy backend (#7481).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kube_client_recovers_when_first_tls_endpoint_blackholes() -> Result<()> {
+    let identity = Identity::new("localhost")?;
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_addr = backend_listener.local_addr()?;
+    let incoming = codewire_tls::TlsListener::new(backend_listener, identity.files()?)?;
+    let backend_task = tokio::spawn(async move {
+        let app = Router::new().route("/version", axum::routing::get(|| async { "{}" }));
+        // Teardown on test abort is expected.
+        let _ = axum::serve(incoming, app).await;
+    });
+
+    let front_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let front_addr = front_listener.local_addr()?;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let proxy_task = tokio::spawn({
+        let accepted = accepted.clone();
+        async move {
+            let mut blackholed = Vec::new();
+            while let Ok((mut client, _)) = front_listener.accept().await {
+                if accepted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Hold the first socket open without forwarding bytes so
+                    // TLS stalls without FIN/RST.
+                    blackholed.push(client);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(backend_addr).await {
+                        // Teardown on client disconnect is expected.
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+            drop(blackholed);
+        }
+    });
+
+    let pem = std::fs::read_to_string(&identity.roots)?;
+    let der_roots: Vec<Vec<u8>> = pem
+        .split("-----BEGIN CERTIFICATE-----")
+        .skip(1)
+        .map(|block| {
+            let body: String = block
+                .split("-----END CERTIFICATE-----")
+                .next()
+                .expect("PEM footer present")
+                .split_whitespace()
+                .collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .expect("valid base64 PEM body")
+        })
+        .collect();
+    let mut config = kube::Config::new(format!("https://{front_addr}").parse()?);
+    config.tls_server_name = Some("localhost".to_owned());
+    config.root_cert = Some(der_roots);
+
+    let client = super::build_kube_client(config)?;
+    let body = tokio::time::timeout(
+        Duration::from_secs(6),
+        client.request_text(Request::get("/version").body(Vec::new())?),
+    )
+    .await
+    .context("kube client wedged on blackholed TLS endpoint instead of failing over")??;
+    assert_eq!(body, "{}");
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 2,
+        "client must open a second connection after the first blackholes"
+    );
+
+    proxy_task.abort();
+    backend_task.abort();
+    Ok(())
+}
