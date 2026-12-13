@@ -26,7 +26,7 @@ use super::{
     AgentMessageArgs, EnvironmentRunArgs, ExecArgs, Globals, InboxArgs, NetworkPolicyArgs,
     OutputFormat, WaitArgs, resolve_platform, trimmed_required,
 };
-use crate::config::{Env, OsEnv, ResolvePaths, ResolvedPlatformConfig};
+use crate::config::{Env, OsEnv, ResolvePaths, ResolvedMeshConfig, ResolvedPlatformConfig};
 use crate::sandbox_api_client::SandboxSelfContext;
 
 fn build_platform_client(
@@ -36,6 +36,12 @@ fn build_platform_client(
     let provider = platform.token_provider()?;
     codewire_client::CodewireClient::with_token_provider(config, provider)
         .context("build Codewire API client")
+}
+
+fn build_mesh_client(mesh: &ResolvedMeshConfig) -> anyhow::Result<codewire_client::CodewireClient> {
+    let config = codewire_client::ClientConfig::new(&mesh.mesh_url)?;
+    codewire_client::CodewireClient::with_token_provider(config, mesh.token_provider())
+        .context("build Mesh API client")
 }
 
 const LONG_POLL_STEP_SECONDS: u32 = 8;
@@ -123,7 +129,10 @@ fn targets_self_sandbox(
     let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    if raw == "self" || raw == self_ctx.environment_id {
+    if raw == "self"
+        || raw == self_ctx.environment_id
+        || self_ctx.environment_name.as_deref() == Some(raw)
+    {
         return true;
     }
     env.var("CW_ENVIRONMENT")
@@ -132,12 +141,28 @@ fn targets_self_sandbox(
 }
 
 /// Returns `(platform, self_ctx)` when running in in-sandbox API socket mode
-/// (`/codewire/run/cw-api.sock` present and selected by `resolve_platform`),
-/// or `None` when running with normal user credentials.
+/// (`/codewire/run/cw-api.sock` or `CODEWIRE_SANDBOX_API_SOCKET`), or `None`
+/// when running with normal user credentials.
 async fn sandbox_api_session_with(
     globals: &Globals,
     env: &impl Env,
 ) -> anyhow::Result<Option<(ResolvedPlatformConfig, SandboxSelfContext)>> {
+    let explicit_override = globals.server.is_some()
+        || env.var(crate::config::CODEWIRE_SERVER_URL_ENV).is_some()
+        || env.var(crate::config::CODEWIRE_API_KEY_ENV).is_some();
+    if !explicit_override
+        && let Some(socket) = crate::sandbox_api_client::discover_sandbox_api_socket(env)
+    {
+        let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(&socket).await?;
+        let platform = ResolvedPlatformConfig::static_token(
+            "http://localhost",
+            String::new(),
+            false,
+            Some(self_ctx.org_id.clone()),
+        )
+        .with_sandbox_api_socket(Some(socket));
+        return Ok(Some((platform, self_ctx)));
+    }
     let paths = ResolvePaths::from_env(env)?;
     let Ok(platform) = resolve_platform(globals, &paths, env) else {
         return Ok(None);
@@ -149,17 +174,23 @@ async fn sandbox_api_session_with(
     Ok(Some((platform, self_ctx)))
 }
 
-/// Applies `--access` after `cw network create` on Cloud Mesh.
+/// Applies `--access` after `cw network create` on Cloud or standalone Local Mesh.
 pub(crate) async fn apply_network_policy_on_create(
     globals: &Globals,
+    direct_endpoint: Option<&ResolvedMeshConfig>,
     org_id: &str,
     network_id: &str,
     access: MeshNetworkAccessArg,
 ) -> anyhow::Result<()> {
-    let env = OsEnv;
-    let paths = ResolvePaths::from_env(&env)?;
-    let platform = resolve_platform(globals, &paths, &env)?;
-    let client = build_platform_client(&platform)?;
+    let client = match direct_endpoint {
+        Some(endpoint) => build_mesh_client(endpoint)?,
+        None => {
+            let env = OsEnv;
+            let paths = ResolvePaths::from_env(&env)?;
+            let platform = resolve_platform(globals, &paths, &env)?;
+            build_platform_client(&platform)?
+        }
+    };
     client
         .update_mesh_network_policy(UpdateMeshNetworkPolicyRequest {
             org_id: org_id.to_owned(),
@@ -198,28 +229,52 @@ async fn resolve_policy_org_id(
     super::resolve_org_id(platform, &orgs, None)
 }
 
-/// Handles `cw network policy [NAME] [--org ORG] [--access ports|managed|commands]`.
+/// Handles `cw network policy [NAME] [--org ORG] [--access ports|managed|commands]`
+/// across both Codewire Cloud Mesh and standalone Local Mesh (`cw mesh up`).
 pub(crate) async fn handle_network_policy(
     globals: &Globals,
     args: NetworkPolicyArgs,
 ) -> anyhow::Result<()> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let platform = resolve_platform(globals, &paths, &env)?;
-    let org_id = resolve_policy_org_id(&platform, args.org.as_deref()).await?;
-    let network_id = match args.name.as_deref() {
-        Some(raw) => trimmed_required(raw, "network name")?.to_owned(),
-        None => {
-            let selection = super::mesh_commands::load_network_selection(&paths.mesh_data_dir)?
-                .ok_or_else(|| {
+    let selection = super::mesh_commands::load_network_selection(&paths.mesh_data_dir)?;
+    let resolved_mesh =
+        super::mesh_commands::resolve_network_mesh(globals, &paths, &env, None).ok();
+    let use_local_mesh = resolved_mesh
+        .as_ref()
+        .is_some_and(|m| m.kind == Some(super::mesh_commands::MeshKind::Local));
+
+    let (client, org_id, network_id) = if let Some(mesh) = resolved_mesh.filter(|_| use_local_mesh)
+    {
+        let org_id = match args.org.as_deref() {
+            Some(raw) => {
+                super::mesh_commands::resolve_network_org_id(globals, &paths, &env, &mesh, raw)
+                    .await?
+            }
+            None => mesh
+                .owner_organization
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("organization ID is required (--org <ID>)"))?,
+        };
+        let network_id =
+            super::mesh_commands::network_for(&mesh, &paths, &env, &org_id, args.name)?;
+        (build_mesh_client(&mesh.resolved)?, org_id, network_id)
+    } else {
+        let platform = resolve_platform(globals, &paths, &env)?;
+        let org_id = resolve_policy_org_id(&platform, args.org.as_deref()).await?;
+        let network_id = match args.name.as_deref() {
+            Some(raw) => trimmed_required(raw, "network name")?.to_owned(),
+            None => {
+                let sel = selection.ok_or_else(|| {
                     anyhow::anyhow!(
                         "specify a network name or select one with `cw network use NAME`"
                     )
                 })?;
-            selection.network_id
-        }
+                sel.network_id
+            }
+        };
+        (build_platform_client(&platform)?, org_id, network_id)
     };
-    let client = build_platform_client(&platform)?;
     let peer_access = if let Some(access) = args.access {
         let resp = client
             .update_mesh_network_policy(UpdateMeshNetworkPolicyRequest {

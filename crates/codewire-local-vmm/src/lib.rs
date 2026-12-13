@@ -50,6 +50,8 @@ pub mod generation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod guest_loopback;
 pub mod host_addresses;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod host_mesh_peer_bridge;
 #[cfg(target_os = "linux")]
 pub mod host_port;
 #[cfg(target_os = "macos")]

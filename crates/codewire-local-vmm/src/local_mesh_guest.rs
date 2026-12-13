@@ -262,7 +262,7 @@ fn select_managed_session<'a>(
     }
 }
 
-fn select_terminal_session<'a>(
+pub fn select_terminal_daemon_session<'a>(
     sessions: &'a [daemon_v1::SessionRecord],
     target_session: &str,
 ) -> Result<&'a daemon_v1::SessionRecord, LocalMeshGuestError> {
@@ -570,7 +570,7 @@ pub async fn execute_local_mesh_task(
                 .into_iter()
                 .filter(is_daemon_session_running)
                 .collect();
-            let chosen = select_terminal_session(&running, &req.target_session)?;
+            let chosen = select_terminal_daemon_session(&running, &req.target_session)?;
             let mut data = req.framed_text.into_bytes();
             data.push(b'\n');
             clients
@@ -668,101 +668,143 @@ pub async fn execute_local_mesh_task(
             Ok(Some(Output::DeliverReply(Box::default())))
         }
         Kind::ExecCommand(req) => {
-            let timeout_secs = if req.timeout_seconds == 0 {
-                DEFAULT_EXEC_TIMEOUT_SECONDS
-            } else {
-                req.timeout_seconds.min(MAX_EXEC_TIMEOUT_SECONDS)
-            };
-            let mut session = clients
-                .daemon
-                .start_run(DaemonRunStart {
-                    command: req.command,
-                    working_dir: req.working_dir,
-                    env: Vec::new(),
-                    allocate_tty: false,
-                    term: String::new(),
-                    columns: 0,
-                    rows: 0,
-                })
-                .await
-                .map_err(|err| {
-                    LocalMeshGuestError::Upstream(format!("peer command failed to start: {err}"))
-                })?;
-            session
-                .send_input(DaemonRunInput::CloseStdin)
-                .await
-                .map_err(|err| {
-                    LocalMeshGuestError::Upstream(format!("peer command stdin close failed: {err}"))
-                })?;
-            let resp =
-                tokio::time::timeout(Duration::from_secs(u64::from(timeout_secs)), async move {
-                    let mut stdout = Vec::new();
-                    let mut stderr = Vec::new();
-                    let mut truncated = false;
-                    loop {
-                        match session.next_output().await {
-                            Ok(Some(DaemonRunOutput::Stdout(chunk))) => {
-                                append_bounded(&mut stdout, &stderr, &chunk, &mut truncated);
-                            }
-                            Ok(Some(DaemonRunOutput::Stderr(chunk))) => {
-                                append_bounded(&mut stderr, &stdout, &chunk, &mut truncated);
-                            }
-                            Ok(Some(DaemonRunOutput::Exit(exit_code))) => {
-                                return Ok(proto::ExecMeshPeerCommandResponse {
-                                    exit_code,
-                                    stdout,
-                                    stderr,
-                                    truncated,
-                                    ..Default::default()
-                                });
-                            }
-                            Ok(None) => {
-                                return Err(LocalMeshGuestError::Upstream(
-                                    "peer command ended without an exit status".into(),
-                                ));
-                            }
-                            Err(err) => {
-                                return Err(LocalMeshGuestError::Upstream(format!(
-                                    "peer command failed: {err}"
-                                )));
-                            }
-                        }
-                    }
-                })
-                .await
-                .map_err(|_| LocalMeshGuestError::Timeout("peer command timed out".into()))??;
+            let resp = exec_daemon_command(
+                &clients.daemon,
+                req.command,
+                req.working_dir,
+                req.timeout_seconds,
+            )
+            .await?;
             Ok(Some(Output::ExecCommand(Box::new(resp))))
         }
         Kind::LaunchSession(req) => {
-            clients.sessions.require_ready().await.map_err(|err| {
-                LocalMeshGuestError::Upstream(format!("local daemon not ready: {err}"))
-            })?;
-            let record = clients
-                .sessions
-                .launch(daemon_v1::LaunchSessionRequest {
-                    command: req.command,
-                    working_dir: req.working_dir,
-                    env: Default::default(),
-                    pty: req.pty,
-                    term: String::new(),
-                    width: 0,
-                    height: 0,
-                    name: req.name,
-                    parent_session_id: None,
-                    end_after_detached_seconds: 0,
-                })
-                .await
-                .map_err(|err| {
-                    LocalMeshGuestError::Upstream(format!("launch peer session failed: {err}"))
-                })?;
-            Ok(Some(Output::LaunchSession(Box::new(
-                proto::LaunchMeshPeerSessionResponse {
-                    session: Some(daemon_session_to_peer_session(&record)).into(),
-                    ..Default::default()
-                },
-            ))))
+            let resp = launch_daemon_session(
+                &clients.sessions,
+                req.name,
+                req.command,
+                req.working_dir,
+                req.pty,
+            )
+            .await?;
+            Ok(Some(Output::LaunchSession(Box::new(resp))))
         }
     }
+}
+
+pub async fn exec_daemon_command_from_channel(
+    channel: tonic::transport::Channel,
+    token: &str,
+    command: Vec<String>,
+    working_dir: String,
+    timeout_seconds: u32,
+) -> Result<proto::ExecMeshPeerCommandResponse, LocalMeshGuestError> {
+    let daemon = DaemonClient::from_channel(channel, token).map_err(|_| {
+        LocalMeshGuestError::Upstream("local environment daemon is unavailable".into())
+    })?;
+    exec_daemon_command(&daemon, command, working_dir, timeout_seconds).await
+}
+
+pub async fn exec_daemon_command(
+    daemon: &DaemonClient,
+    command: Vec<String>,
+    working_dir: String,
+    timeout_seconds: u32,
+) -> Result<proto::ExecMeshPeerCommandResponse, LocalMeshGuestError> {
+    let timeout_secs = if timeout_seconds == 0 {
+        DEFAULT_EXEC_TIMEOUT_SECONDS
+    } else {
+        timeout_seconds.min(MAX_EXEC_TIMEOUT_SECONDS)
+    };
+    let mut session = daemon
+        .start_run(DaemonRunStart {
+            command,
+            working_dir,
+            env: Vec::new(),
+            allocate_tty: false,
+            term: String::new(),
+            columns: 0,
+            rows: 0,
+        })
+        .await
+        .map_err(|err| {
+            LocalMeshGuestError::Upstream(format!("peer command failed to start: {err}"))
+        })?;
+    session
+        .send_input(DaemonRunInput::CloseStdin)
+        .await
+        .map_err(|err| {
+            LocalMeshGuestError::Upstream(format!("peer command stdin close failed: {err}"))
+        })?;
+    tokio::time::timeout(Duration::from_secs(u64::from(timeout_secs)), async move {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut truncated = false;
+        loop {
+            match session.next_output().await {
+                Ok(Some(DaemonRunOutput::Stdout(chunk))) => {
+                    append_bounded(&mut stdout, &stderr, &chunk, &mut truncated);
+                }
+                Ok(Some(DaemonRunOutput::Stderr(chunk))) => {
+                    append_bounded(&mut stderr, &stdout, &chunk, &mut truncated);
+                }
+                Ok(Some(DaemonRunOutput::Exit(exit_code))) => {
+                    return Ok(proto::ExecMeshPeerCommandResponse {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        truncated,
+                        ..Default::default()
+                    });
+                }
+                Ok(None) => {
+                    return Err(LocalMeshGuestError::Upstream(
+                        "peer command ended without an exit status".into(),
+                    ));
+                }
+                Err(err) => {
+                    return Err(LocalMeshGuestError::Upstream(format!(
+                        "peer command failed: {err}"
+                    )));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| LocalMeshGuestError::Timeout("peer command timed out".into()))?
+}
+
+pub async fn launch_daemon_session(
+    sessions: &SessionClient,
+    name: String,
+    command: Vec<String>,
+    working_dir: String,
+    pty: bool,
+) -> Result<proto::LaunchMeshPeerSessionResponse, LocalMeshGuestError> {
+    sessions
+        .require_ready()
+        .await
+        .map_err(|err| LocalMeshGuestError::Upstream(format!("local daemon not ready: {err}")))?;
+    let record = sessions
+        .launch(daemon_v1::LaunchSessionRequest {
+            command,
+            working_dir,
+            env: Default::default(),
+            pty,
+            term: String::new(),
+            width: 0,
+            height: 0,
+            name,
+            parent_session_id: None,
+            end_after_detached_seconds: 0,
+        })
+        .await
+        .map_err(|err| {
+            LocalMeshGuestError::Upstream(format!("launch peer session failed: {err}"))
+        })?;
+    Ok(proto::LaunchMeshPeerSessionResponse {
+        session: Some(daemon_session_to_peer_session(&record)).into(),
+        ..Default::default()
+    })
 }
 
 fn append_bounded(target: &mut Vec<u8>, other: &[u8], chunk: &[u8], truncated: &mut bool) {
@@ -776,12 +818,12 @@ fn append_bounded(target: &mut Vec<u8>, other: &[u8], chunk: &[u8], truncated: &
     }
 }
 
-fn to_message_state_proto(raw: &str) -> proto::MeshMessageState {
+pub fn to_message_state_proto(raw: &str) -> proto::MeshMessageState {
     match raw {
-        "requested" | "accepted" | "written" => proto::MeshMessageState::Accepted,
-        "running" => proto::MeshMessageState::Running,
+        "requested" | "pipe_written" | "accepted" | "written" => proto::MeshMessageState::Accepted,
+        "running" | "paused" => proto::MeshMessageState::Running,
         "completed" => proto::MeshMessageState::Completed,
-        "error" | "failed" | "ambiguous_failure" => proto::MeshMessageState::Error,
+        "error" | "failed" | "ambiguous_failure" | "undelivered" => proto::MeshMessageState::Error,
         "interrupted" | "cancelled" | "canceled" => proto::MeshMessageState::Interrupted,
         "unknown" => proto::MeshMessageState::Unknown,
         _ => proto::MeshMessageState::Unspecified,

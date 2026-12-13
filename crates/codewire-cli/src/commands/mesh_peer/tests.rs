@@ -150,6 +150,7 @@ async fn self_targeted_sandbox_commands_pass_through_and_cross_peer_inbox_refuse
         get(move || async move {
             axum::Json(SandboxSelfContext {
                 environment_id: self_env_id.to_owned(),
+                environment_name: Some("host-lead".to_owned()),
                 org_id: "org-mesh-1".to_owned(),
                 server_url: "https://codewire.sh".to_owned(),
                 capabilities: vec![
@@ -189,6 +190,7 @@ async fn self_targeted_sandbox_commands_pass_through_and_cross_peer_inbox_refuse
         vec!["cw", "run", "--in", "self", "--", "sleep", "5"],
         vec!["cw", "run", "--in", self_env_id, "--", "sleep", "5"],
         vec!["cw", "run", "--in", "lead-sandbox", "--", "sleep", "5"],
+        vec!["cw", "run", "--in", "host-lead", "--", "sleep", "5"],
     ] {
         let cli = Cli::try_parse_from(&argv).unwrap();
         let Command::Run(run_args) = cli.command else {

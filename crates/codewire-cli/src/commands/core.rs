@@ -186,22 +186,38 @@ pub(crate) async fn handle_whoami_command(
     globals: &Globals,
     args: WhoamiArgs,
 ) -> anyhow::Result<()> {
+    use crate::config::{Env as _, ResolvedPlatformConfig};
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let platform = resolve_platform(globals, &paths, &env)?;
-    if let Some(socket) = platform.sandbox_api_socket.as_deref() {
-        let context = crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
-        let env_client = EnvironmentClient::new(&platform)?;
+    let explicit_override = globals.server.is_some()
+        || env.var(config::CODEWIRE_SERVER_URL_ENV).is_some()
+        || env.var(config::CODEWIRE_API_KEY_ENV).is_some();
+    if !explicit_override
+        && let Some(socket) = crate::sandbox_api_client::discover_sandbox_api_socket(&env)
+    {
+        let context = crate::sandbox_api_client::fetch_sandbox_self_context(&socket).await?;
+        let socket_platform = ResolvedPlatformConfig::static_token(
+            "http://localhost",
+            String::new(),
+            false,
+            Some(context.org_id.clone()),
+        )
+        .with_sandbox_api_socket(Some(socket.clone()));
+        let env_client = EnvironmentClient::new(&socket_platform)?;
         let environment = env_client
             .get_environment(&context.org_id, &context.environment_id)
             .await
             .context("verify sandbox identity with platform API")?;
+        let name = environment
+            .name
+            .as_deref()
+            .or(context.environment_name.as_deref());
         match args.output {
             OutputFormat::Json => {
                 let json = serde_json::json!({
                     "kind": "sandbox",
                     "environment_id": context.environment_id,
-                    "environment_name": environment.name,
+                    "environment_name": name,
                     "org_id": context.org_id,
                     "server_url": context.server_url,
                     "capabilities": context.capabilities,
@@ -212,16 +228,13 @@ pub(crate) async fn handle_whoami_command(
             OutputFormat::Text => {
                 println!(
                     "{}",
-                    crate::sandbox_api_client::format_sandbox_whoami_text(
-                        &context,
-                        environment.name.as_deref(),
-                        socket,
-                    )
+                    crate::sandbox_api_client::format_sandbox_whoami_text(&context, name, &socket)
                 );
             }
         }
         return Ok(());
     }
+    let platform = resolve_platform(globals, &paths, &env)?;
     let user =
         current_platform_user(&codewire_client(&platform)?, &platform.oauth_client()?).await?;
     let api_key_prefix = api_key_display_prefix(&platform.session_token);

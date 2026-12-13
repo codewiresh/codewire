@@ -7,6 +7,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use tokio::net::{UnixListener, UnixStream};
 use tokio_stream::{StreamExt, wrappers::UnixListenerStream};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mesh_bridge;
+
 const HOST_DATA_DIR_ENV: &str = "CW_HOST_DATA_DIR";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -422,22 +425,54 @@ pub(crate) async fn create_host_environment(args: &EnvCreateArgs) -> anyhow::Res
         anyhow::bail!("host --path must be an existing directory");
     }
     let root = host_data_dir();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let resolved_mesh = match (args.network.as_deref(), args.network_access) {
+        (Some(raw_network), Some(access)) => {
+            let paths = ResolvePaths::from_env(&OsEnv)?;
+            Some(super::resolve_host_mesh_attachment(
+                &paths,
+                name,
+                raw_network,
+                access.as_str(),
+            )?)
+        }
+        (Some(_), None) => {
+            anyhow::bail!(
+                "trusted host environments attaching to a Mesh network require an explicit --access (ports, managed, or commands)"
+            );
+        }
+        (None, Some(_)) => {
+            anyhow::bail!("--network-access / --access requires --network");
+        }
+        (None, None) => None,
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let resolved_mesh: Option<(String, ())> = None;
+
+    let canonical_network = resolved_mesh
+        .as_ref()
+        .map(|(reference, _)| reference.clone())
+        .or_else(|| {
+            args.network
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
     let environment = HostEnvironment {
         id: uuid::Uuid::new_v4().to_string(),
         name: name.into(),
         path,
         created_at: Utc::now().to_rfc3339(),
         state: "running".into(),
-        network: args
-            .network
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
+        network: canonical_network,
         network_access: args.network_access.map(|access| access.as_str().to_owned()),
         runtime_root: None,
     };
     check_socket_path(&environment.root().join("daemon.sock"))?;
+    if environment.network.is_some() {
+        check_socket_path(&environment.root().join("cw-api.sock"))?;
+    }
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -453,6 +488,10 @@ pub(crate) async fn create_host_environment(args: &EnvCreateArgs) -> anyhow::Res
     private_directory(&staging)?;
     write_private_json(&staging.join("host.json"), &environment)?;
     write_private_json(&staging.join("daemon-token.json"), &token)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some((_, attachment)) = &resolved_mesh {
+        write_private_json(&staging.join("mesh-attachment.json"), attachment)?;
+    }
     fs::rename(&staging, environment.root()).context("publish completed host registry entry")?;
     fs::File::open(&root)?.sync_all()?;
     let _client = host_session_client(&environment).await?;
@@ -647,6 +686,14 @@ async fn connect_or_start_host(
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
+        if current.network.is_some() {
+            command.env(
+                crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV,
+                root.join("cw-api.sock"),
+            );
+        } else {
+            command.env_remove(crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV);
+        }
         use std::os::unix::process::CommandExt;
         // SAFETY: setsid is async-signal-safe and runs only in this child before exec.
         unsafe {
@@ -857,6 +904,12 @@ pub(crate) async fn run_host_daemon(args: HostDaemonArgs) -> anyhow::Result<()> 
     // its takedown paused starts again with it, and no other.
     #[cfg(target_os = "linux")]
     let resume = tokio::spawn(resume_paused_conversations(environment.clone()));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mesh_bridge_guard = if environment.network.is_some() {
+        Some(mesh_bridge::start_host_mesh_bridge(&environment)?)
+    } else {
+        None
+    };
     #[cfg(target_os = "linux")]
     let result = codewire_daemon::serve_host_control_grpc_with_incoming(
         config,
@@ -870,6 +923,10 @@ pub(crate) async fn run_host_daemon(args: HostDaemonArgs) -> anyhow::Result<()> 
     resume.abort();
     #[cfg(not(target_os = "linux"))]
     let result = codewire_daemon::serve_grpc_with_incoming(config, incoming, shutdown).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(guard) = mesh_bridge_guard {
+        guard.shutdown().await;
+    }
     if let Ok(after) = fs::symlink_metadata(&socket)
         && (after.dev(), after.ino()) == (socket_identity.dev(), socket_identity.ino())
     {

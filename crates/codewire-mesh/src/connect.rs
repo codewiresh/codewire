@@ -44,8 +44,10 @@ pub(crate) fn router(state: AppState) -> connectrpc::Router {
     let list_kv_state = state.clone();
     let get_kv_state = state.clone();
     let set_kv_state = state.clone();
+    let is_local = state.config.local_authorization.is_some();
+    let peer_state = state.clone();
 
-    connectrpc::Router::new()
+    let router = connectrpc::Router::new()
         .route_idempotent(
             MESH_NETWORK_SERVICE_SERVICE_NAME,
             "ListMeshNetworks",
@@ -211,7 +213,13 @@ pub(crate) fn router(state: AppState) -> connectrpc::Router {
             "DeleteMeshKeyValue",
             handler_fn(move |ctx, request| delete_mesh_key_value(state.clone(), ctx, request)),
         )
-        .with_spec(MESH_KEY_VALUE_SERVICE_DELETE_MESH_KEY_VALUE_SPEC)
+        .with_spec(MESH_KEY_VALUE_SERVICE_DELETE_MESH_KEY_VALUE_SPEC);
+
+    if is_local {
+        crate::mesh_peer::mount(router, peer_state)
+    } else {
+        router
+    }
 }
 
 async fn list_mesh_networks(

@@ -217,16 +217,16 @@ pub(crate) async fn handle_network_command(
                 )
             })?;
             if let Some(access) = args.access {
-                if mesh.kind == Some(MeshKind::Cloud) {
-                    Box::pin(super::mesh_peer::apply_network_policy_on_create(
-                        globals, org_id, network_id, access,
-                    ))
-                    .await?;
-                } else {
-                    eprintln!(
-                        "Note: --access is currently applied on Codewire Cloud Mesh networks only."
-                    );
-                }
+                let direct_endpoint =
+                    (mesh.kind != Some(MeshKind::Cloud)).then_some(&mesh.resolved);
+                Box::pin(super::mesh_peer::apply_network_policy_on_create(
+                    globals,
+                    direct_endpoint,
+                    org_id,
+                    network_id,
+                    access,
+                ))
+                .await?;
             }
             let (selection, save_error) = if args.no_use {
                 (CreateSelection::Skipped, None)

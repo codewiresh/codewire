@@ -28,6 +28,7 @@ pub(crate) struct AppState {
     pub(crate) config: Config,
     pub(crate) product: MeshProductService,
     pub(crate) mesh_coordinate: crate::mesh_coordinate::MeshCoordinateState,
+    pub(crate) mesh_peers: crate::mesh_peer::hub::StandaloneMeshPeerHub,
     /// In-memory credential revocation fence for hosted Mesh Dial sessions
     /// (#3586); `None` for local standalone Mesh.
     pub(crate) revocations: Option<crate::revocation_relay::MeshRevocationFence>,
@@ -57,6 +58,7 @@ impl AppState {
             config,
             product,
             mesh_coordinate: crate::mesh_coordinate::MeshCoordinateState::new(),
+            mesh_peers: crate::mesh_peer::hub::StandaloneMeshPeerHub::new(),
             revocations,
             draining: Arc::new(AtomicBool::new(false)),
         }
@@ -178,6 +180,8 @@ pub fn router_with_store_offline_after(
     let mut state = AppState::new(config, store);
     state.mesh_coordinate =
         crate::mesh_coordinate::MeshCoordinateState::offline_after(offline_after);
+    state.mesh_peers =
+        crate::mesh_peer::hub::StandaloneMeshPeerHub::with_offline_after(offline_after);
     router_from_state(state)
 }
 

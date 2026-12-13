@@ -176,3 +176,55 @@ pub(super) fn resolve_native_mesh_attachment(
         network_access: attachment.network_access.unwrap_or_default(),
     }))
 }
+
+/// Resolves an explicit `--network` + mandatory `--access` attachment for a
+/// Trusted Local Host (`cw create --local --type host --network … --access …`,
+/// #7478). Never auto-joins a saved selection silently.
+pub(crate) fn resolve_host_mesh_attachment(
+    paths: &ResolvePaths,
+    name: &str,
+    requested_network: &str,
+    requested_access: &str,
+) -> anyhow::Result<(String, codewire_local_vmm::mesh_ingress::MeshAttachment)> {
+    let reference = NetworkReference::parse(
+        trimmed_str(requested_network).context("--network cannot be empty")?,
+    )?;
+    let access = trimmed_str(requested_access).context(
+        "trusted host environments attaching to a Mesh network require an explicit --access (ports, managed, or commands)",
+    )?;
+    let selection = load_network_selection(&paths.mesh_data_dir)?;
+    let (kind, network_id) = match reference {
+        NetworkReference {
+            mesh: Some(kind),
+            network,
+        } => (kind, network),
+        NetworkReference {
+            mesh: None,
+            network,
+        } => (
+            native_default_mesh(paths, selection.as_ref(), &network)?,
+            network,
+        ),
+    };
+    let owner = native_mesh_owner(paths, kind, &network_id)?;
+    let auth_source = match owner.kind {
+        MeshKind::Local => {
+            codewire_local_vmm::mesh_ingress::MeshEnrollmentAuthSource::StandaloneLocal
+        }
+        MeshKind::Cloud => {
+            codewire_local_vmm::mesh_ingress::MeshEnrollmentAuthSource::HostedCurrent
+        }
+    };
+    let attachment = codewire_local_vmm::mesh_ingress::MeshAttachment::new_with_auth_source(
+        auth_source,
+        &owner.mesh_url,
+        &owner.organization_id,
+        &network_id,
+        name,
+        std::iter::empty(),
+    )
+    .and_then(|att| att.with_network_access(Some(access)))
+    .context("validate trusted host Mesh attachment")?;
+    let canonical_reference = format!("{}:{}", owner.kind.prefix(), attachment.network_id);
+    Ok((canonical_reference, attachment))
+}

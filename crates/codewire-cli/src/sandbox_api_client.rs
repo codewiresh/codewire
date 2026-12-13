@@ -20,6 +20,8 @@ const SELF_CONTEXT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct SandboxSelfContext {
     pub(crate) environment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) environment_name: Option<String>,
     pub(crate) org_id: String,
     pub(crate) server_url: String,
     pub(crate) capabilities: Vec<String>,
@@ -115,10 +117,10 @@ pub(crate) fn format_sandbox_whoami_text(
     } else {
         context.capabilities.join(", ")
     };
-    let authority_label = if context.server_url == "local://supervisor" {
-        "host supervisor"
-    } else {
-        "host pod-runtime"
+    let authority_label = match context.server_url.as_str() {
+        "local://supervisor" => "host supervisor",
+        "local://host-daemon" => "local host daemon",
+        _ => "host pod-runtime",
     };
     format!(
         "Identity:     {identity}\n\
@@ -142,6 +144,7 @@ mod tests {
     fn format_sandbox_whoami_text_is_plain_and_readable() {
         let ctx = SandboxSelfContext {
             environment_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            environment_name: None,
             org_id: "org-123".into(),
             server_url: "https://codewire.sh".into(),
             capabilities: vec!["self-read".into()],
@@ -161,6 +164,7 @@ mod tests {
     fn format_sandbox_whoami_text_labels_local_supervisor_authority() {
         let ctx = SandboxSelfContext {
             environment_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            environment_name: None,
             org_id: "local".into(),
             server_url: "local://supervisor".into(),
             capabilities: vec!["self-read".into()],
@@ -259,6 +263,7 @@ mod tests {
                     async move {
                         axum::Json(SandboxSelfContext {
                             environment_id: id,
+                            environment_name: None,
                             org_id: "local".into(),
                             server_url: "local://supervisor".into(),
                             capabilities: vec!["self-read".into()],

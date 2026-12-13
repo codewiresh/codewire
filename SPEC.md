@@ -1473,8 +1473,17 @@ server-side. Cloud `standard` Sandboxes and BYOM Host VMs authenticate over
 --network … [--network-access …]`) serve self-only `ListSelfSessions` and
 `ReadSelfInbox` locally in the supervisor and proxy outbound and inbound
 `MeshPeerService` operations through a host-side Mesh peer bridge process so
-neither the guest VM nor the supervisor holds the owner's bearer credential; the
-journey is [docs/journeys/agent-mesh.md](docs/journeys/agent-mesh.md).
+neither the guest VM nor the supervisor holds the owner's bearer credential;
+Mesh-attached Trusted Local Hosts (`cw create --local --type host --name …
+--network … --access ports|managed|commands`, requiring an explicit local
+`--access`) run an in-process `MeshPeerService` bridge inside `_host-daemon`,
+enforce their local `--access` ceiling on inbound peer tasks, and expose an
+owner-only `cw-api.sock` (`CODEWIRE_SANDBOX_API_SOCKET`) in their private state
+directory so sessions inside the host environment use the same peer commands;
+and the standalone local Mesh service (`cw mesh up`) serves `MeshPeerService` in
+memory so Local VMs and Trusted Local Hosts discover and message each other
+offline as well as on Codewire Cloud Mesh; the journey is
+[docs/journeys/agent-mesh.md](docs/journeys/agent-mesh.md).
 
 ### Credentials on the host
 
@@ -1505,10 +1514,12 @@ mediation.
 `HOME` and tools, through the ordinary environment daemon started natively by
 that user, with no VM and no credential bridge, over an owner-private
 `daemon.sock` in its state directory (`~/.local/state/codewire/hosts/<id>/`
-by default; `CW_HOST_DATA_DIR` overrides it). VM, secret and network flags are
-refused. Codewire provides owned process cleanup only. Stop and remove retire
-the daemon's runtime and keep the project directory. Linux and macOS are the
-admitted hosts.
+by default; `CW_HOST_DATA_DIR` overrides it). VM, image and secret projection
+flags are refused; `--network` is accepted only with an explicit `--access`
+(`ports`, `managed`, or `commands`, #7478), never auto-joining a saved network
+selection silently. Codewire provides owned process cleanup only. Stop and
+remove retire the daemon's runtime and keep the project directory. Linux and
+macOS are the admitted hosts.
 
 ### Hosts
 

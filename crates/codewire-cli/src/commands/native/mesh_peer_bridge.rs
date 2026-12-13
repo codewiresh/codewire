@@ -55,7 +55,7 @@ pub(crate) async fn run_native_mesh_peer_bridge(
     .context("run native local VM Mesh peer bridge")
 }
 
-fn resolve_bridge_client(
+pub(crate) fn resolve_bridge_client(
     paths: &ResolvePaths,
     attachment: &MeshAttachment,
 ) -> anyhow::Result<CodewireClient> {

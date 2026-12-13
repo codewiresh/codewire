@@ -222,6 +222,19 @@ guest VM nor `Supervisor` holds the owner's OAuth/API credential:
   `/run/codewire-runtime/cw/<64-hex>/cw` guest launcher, storing zero message
   bodies or command outputs in PostgreSQL.
 
+For a Mesh-attached Trusted Local Host (`cw create --local --type host --name
+NAME --network cloud:NAME|local:NAME --access ports|managed|commands`, which
+requires an explicit `--access` and never auto-attaches to a saved network
+selection), `_host-daemon` serves an owner-only `cw-api.sock` (`0600`) inside
+its `0700` runtime directory (`CODEWIRE_SANDBOX_API_SOCKET`, `server_url =
+"local://host-daemon"`), runs the `HeartbeatLocalMeshPeer` (`placement = HOST`)
+and `PollLocalMeshPeerTask` / `CompleteLocalMeshPeerTask` loop in-process, and
+enforces its own `host.json` `network_access` ceiling as defence in depth before
+executing any inbound task. When `cw mesh up` runs a standalone local Mesh
+(`local_authorization`), `codewire-mesh` serves `MeshPeerService` in memory so
+Local VMs and Trusted Local Hosts attached to `local:NAME` discover, message,
+and run peer commands offline under the same capability and access ladder.
+
 | RPC Method | Required Capability | Enforcement |
 | --- | --- | --- |
 | `/codewire.v1.MeshPeerService/ListMeshPeers` | `MeshMessage` | Peers on caller's own active `(org_id, network_id)` that caller is authorized to reach; never returns `pod_uid`, `claim_uid`, `pvc_uid`, or non-mesh org environments |

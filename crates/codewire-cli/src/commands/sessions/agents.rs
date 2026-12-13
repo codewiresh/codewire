@@ -25,6 +25,10 @@ mod guest_custody;
 mod guest_peer;
 #[cfg(target_os = "linux")]
 pub(super) mod host_control;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod host_mesh;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use host_mesh::*;
 #[cfg(target_os = "linux")]
 mod native;
 mod native_host;
