@@ -788,7 +788,7 @@ test("Suspend frost canvas covers the full terminal viewport across DPRs and res
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
 
-  for (const dpr of [1, 2]) {
+  for (const dpr of [1, 2, 3]) {
     const context = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       deviceScaleFactor: dpr,
@@ -813,11 +813,16 @@ test("Suspend frost canvas covers the full terminal viewport across DPRs and res
 
       await openFixture(page);
       await expect.poll(() => state.connections.length).toBe(1);
-      const lines = Array.from({ length: 60 }, (_, idx) =>
-        `${(idx + 1) * 16}K\t/usr/lib/python3/dist-packages/pip/_internal/operations/build/item_${idx}.py 0123456789abcdef\r\n`,
-      ).join("");
-      output(state.connections[0], lines);
-      await expect(page.locator(".xterm-rows")).toContainText("item_59.py");
+      const bar = "─".repeat(20);
+      const lines = Array.from({ length: 70 }, (_, idx) => {
+        const tag = String(idx).padStart(3, "0");
+        return `\x1b[32m[${tag}]\x1b[0m \x1b[1;36m╭${bar}╮\x1b[0m /usr/lib/python3/dist-packages/pip/_internal/operations/build/item_${tag}.py :: \x1b[33m✓ OK\x1b[0m [0123456789ABCDEF_${tag}]\r\n`;
+      }).join("");
+      let nextOff = 0n;
+      for (let pos = 0; pos < lines.length; pos += 2048) {
+        nextOff = output(state.connections[0], lines.slice(pos, pos + 2048), nextOff);
+      }
+      await expect(page.locator(".xterm-rows")).toContainText("item_069.py");
 
       const menu = await openMenu(page, "More actions");
       await menu.getByRole("button", { name: "Suspend", exact: true }).click();
@@ -834,6 +839,9 @@ test("Suspend frost canvas covers the full terminal viewport across DPRs and res
         const canvasRect = fxCanvas.getBoundingClientRect();
         const w = gl?.drawingBufferWidth ?? 0;
         const h = gl?.drawingBufferHeight ?? 0;
+        const maxTex = gl ? (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096 : 4096;
+        const maxVp = gl ? (gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | null) : null;
+        const maxDim = Math.max(1, Math.min(maxTex, maxVp ? maxVp[0] : maxTex, maxVp ? maxVp[1] : maxTex));
         const viewport = gl ? Array.from(gl.getParameter(gl.VIEWPORT) as Int32Array) : [];
         const read = (x: number, y: number) => {
           if (!gl || w < 1 || h < 1) return [0, 0, 0, 0];
@@ -841,8 +849,30 @@ test("Suspend frost canvas covers the full terminal viewport across DPRs and res
           gl.readPixels(Math.min(w - 1, Math.max(0, x)), Math.min(h - 1, Math.max(0, y)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
           return Array.from(px);
         };
+        const quadrantContrast = (x0: number, y0: number, qw: number, qh: number) => {
+          if (!gl || qw < 4 || qh < 4) return 0;
+          const sw = Math.min(qw, 240);
+          const sh = Math.min(qh, 160);
+          const sx = Math.max(0, Math.min(w - sw, Math.floor(x0 + (qw - sw) / 2)));
+          const sy = Math.max(0, Math.min(h - sh, Math.floor(y0 + (qh - sh) / 2)));
+          const buf = new Uint8Array(sw * sh * 4);
+          gl.readPixels(sx, sy, sw, sh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+          let edges = 0;
+          for (let y = 1; y < sh - 1; y += 2) {
+            for (let x = 1; x < sw - 3; x += 2) {
+              const i = (y * sw + x) * 4;
+              const j = (y * sw + x + 2) * 4;
+              const diff = Math.abs(buf[i] - buf[j]) + Math.abs(buf[i + 1] - buf[j + 1]) + Math.abs(buf[i + 2] - buf[j + 2]);
+              if (diff >= 10) edges += 1;
+            }
+          }
+          return edges;
+        };
+        const hw = Math.floor(w / 2);
+        const hh = Math.floor(h / 2);
         return {
           dpr: window.devicePixelRatio,
+          maxDim,
           panelsRect: { width: panelsRect.width, height: panelsRect.height },
           layerRect: { width: layerRect.width, height: layerRect.height },
           canvasRect: { width: canvasRect.width, height: canvasRect.height },
@@ -858,6 +888,12 @@ test("Suspend frost canvas covers the full terminal viewport across DPRs and res
               bl: read(8, 8),
               br: read(w - 8, 8),
             },
+            quadrantEdges: {
+              tl: quadrantContrast(0, hh, hw, h - hh),
+              tr: quadrantContrast(hw, hh, w - hw, h - hh),
+              bl: quadrantContrast(0, 0, hw, hh),
+              br: quadrantContrast(hw, 0, w - hw, hh),
+            },
           },
         };
       });
@@ -865,8 +901,9 @@ test("Suspend frost canvas covers the full terminal viewport across DPRs and res
       const expectFullViewport = async () => {
         await expect.poll(async () => {
           const info = await inspectCanvas();
-          const expectedW = Math.round(info.layerRect.width * Math.min(info.dpr, 2));
-          const expectedH = Math.round(info.layerRect.height * Math.min(info.dpr, 2));
+          const scale = Math.min(info.dpr, info.maxDim / Math.max(info.layerRect.width, 1), info.maxDim / Math.max(info.layerRect.height, 1));
+          const expectedW = Math.round(info.layerRect.width * scale);
+          const expectedH = Math.round(info.layerRect.height * scale);
           return {
             layerMatchesPane: Math.abs(info.layerRect.width - info.panelsRect.width) <= 1
               && Math.abs(info.layerRect.height - info.panelsRect.height) <= 1,
@@ -882,12 +919,15 @@ test("Suspend frost canvas covers the full terminal viewport across DPRs and res
                 && info.gl.viewport[3] === info.gl.drawingBufferHeight),
             cornersPainted: !info.gl.available
               || Object.values(info.gl.corners).every(([r, g, b, a]) => a === 255 && (r + g + b) > 0),
+            allQuadrantsCarryFrostedText: !info.gl.available
+              || Object.values(info.gl.quadrantEdges).every((edges) => edges > 20),
           };
         }).toEqual({
           layerMatchesPane: true,
           canvasMatchesLayer: true,
           bufferMatchesExpected: true,
           cornersPainted: true,
+          allQuadrantsCarryFrostedText: true,
         });
       };
 

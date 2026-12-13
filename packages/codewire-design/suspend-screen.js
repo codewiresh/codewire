@@ -126,62 +126,122 @@
     const rects = range.getClientRects();
     if (!rects.length) return;
 
-    ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-    ctx.fillStyle = cs.color;
-    ctx.textBaseline = "alphabetic";
-    const metrics = ctx.measureText("Hg");
-    const fontSizePx = parseFloat(cs.fontSize) || 14;
-    const ascent = metrics.fontBoundingBoxAscent ?? fontSizePx * 0.8;
-    const descent = metrics.fontBoundingBoxDescent ?? fontSizePx * 0.2;
-    const boxH = ascent + descent;
-    const isPre = cs.whiteSpace.startsWith("pre");
-
-    if (rects.length === 1) {
-      const r = rects[0];
-      if (r.width === 0 || r.height === 0) return;
-      const x = r.left - originRect.left;
-      const y = (r.top - originRect.top) + (r.height - boxH) / 2 + ascent;
-      ctx.fillText(isPre ? raw : raw.replace(/\s+/g, " "), x, y);
-      return;
-    }
-
-    let lineStart = 0;
-    let currentRect = null;
-    const flushLine = (endIdx, rect) => {
-      if (!rect || endIdx <= lineStart) return;
-      let segment = raw.slice(lineStart, endIdx);
-      if (!isPre) segment = segment.replace(/\s+/g, " ").trim();
-      if (!segment) return;
-      const x = rect.left - originRect.left;
-      const y = (rect.top - originRect.top) + (rect.height - boxH) / 2 + ascent;
-      ctx.fillText(segment, x, y);
-    };
-
-    const charRange = document.createRange();
-    for (let i = 0; i < raw.length; i += 1) {
-      if (raw[i] === "\n") {
-        flushLine(i, currentRect);
-        lineStart = i + 1;
-        currentRect = null;
-        continue;
+    ctx.save();
+    try {
+      ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      if ("letterSpacing" in ctx) {
+        ctx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
       }
-      charRange.setStart(textNode, i);
-      charRange.setEnd(textNode, i + 1);
-      const cr = charRange.getBoundingClientRect();
-      if (cr.width === 0 && cr.height === 0) continue;
-      if (!currentRect) {
-        if (!isPre && /\s/.test(raw[i])) {
-          lineStart = i + 1;
+      if ("fontKerning" in ctx) {
+        ctx.fontKerning = cs.fontKerning || "auto";
+      }
+      ctx.fillStyle = cs.color;
+      ctx.textBaseline = "alphabetic";
+      const metrics = ctx.measureText("Hg");
+      const fontSizePx = parseFloat(cs.fontSize) || 14;
+      const ascent = metrics.fontBoundingBoxAscent ?? fontSizePx * 0.8;
+      const descent = metrics.fontBoundingBoxDescent ?? fontSizePx * 0.2;
+      const boxH = ascent + descent;
+      const isPre = cs.whiteSpace.startsWith("pre");
+
+      const drawPreChars = (startIdx, endIdx, fallbackY) => {
+        const charRange = document.createRange();
+        for (let idx = startIdx; idx < endIdx;) {
+          const cp = raw.codePointAt(idx);
+          const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+          const ch = raw.slice(idx, idx + step);
+          if (ch.trim()) {
+            charRange.setStart(textNode, idx);
+            charRange.setEnd(textNode, idx + step);
+            const cr = charRange.getBoundingClientRect();
+            if (cr.width > 0 || cr.height > 0) {
+              const y = cr.height > 0 ? (cr.top - originRect.top) + (cr.height - boxH) / 2 + ascent : fallbackY;
+              ctx.fillText(ch, cr.left - originRect.left, y);
+            }
+          }
+          idx += step;
+        }
+      };
+
+      if (rects.length === 1) {
+        const r = rects[0];
+        if (r.width === 0 || r.height === 0) return;
+        const x = r.left - originRect.left;
+        const y = (r.top - originRect.top) + (r.height - boxH) / 2 + ascent;
+        const text = isPre ? raw : raw.replace(/\s+/g, " ");
+        if (isPre && !raw.includes("\n") && Math.abs(ctx.measureText(text).width - r.width) > 2) {
+          if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
+          drawPreChars(0, raw.length, y);
+        } else {
+          ctx.fillText(text, x, y);
+        }
+        return;
+      }
+
+      let lineStart = 0;
+      let currentRect = null;
+      let lineRight = 0;
+      const flushLine = (endIdx, rect, rightEdge) => {
+        if (!rect || endIdx <= lineStart) return;
+        let segment = raw.slice(lineStart, endIdx);
+        if (!isPre) segment = segment.replace(/\s+/g, " ").trim();
+        if (!segment) return;
+        const x = rect.left - originRect.left;
+        const y = (rect.top - originRect.top) + (rect.height - boxH) / 2 + ascent;
+        const spanWidth = Math.max(0, rightEdge - rect.left);
+        if (isPre && spanWidth > 0 && Math.abs(ctx.measureText(segment).width - spanWidth) > 2) {
+          const prevSpacing = "letterSpacing" in ctx ? ctx.letterSpacing : "0px";
+          if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
+          drawPreChars(lineStart, endIdx, y);
+          if ("letterSpacing" in ctx) ctx.letterSpacing = prevSpacing;
+        } else {
+          ctx.fillText(segment, x, y);
+        }
+      };
+
+      const charRange = document.createRange();
+      for (let i = 0; i < raw.length;) {
+        const cp = raw.codePointAt(i);
+        const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+        const ch = raw.slice(i, i + step);
+        if (ch === "\n") {
+          flushLine(i, currentRect, lineRight);
+          lineStart = i + step;
+          currentRect = null;
+          lineRight = 0;
+          i += step;
           continue;
         }
-        currentRect = cr;
-      } else if (Math.abs(cr.top - currentRect.top) > 2) {
-        flushLine(i, currentRect);
-        lineStart = (!isPre && /\s/.test(raw[i])) ? i + 1 : i;
-        currentRect = (!isPre && /\s/.test(raw[i])) ? null : cr;
+        charRange.setStart(textNode, i);
+        charRange.setEnd(textNode, i + step);
+        const cr = charRange.getBoundingClientRect();
+        if (cr.width === 0 && cr.height === 0) {
+          i += step;
+          continue;
+        }
+        if (!currentRect) {
+          if (!isPre && /\s/.test(ch)) {
+            lineStart = i + step;
+            i += step;
+            continue;
+          }
+          currentRect = cr;
+          lineRight = cr.right;
+        } else if (Math.abs(cr.top - currentRect.top) > Math.max(4, currentRect.height * 0.5)) {
+          flushLine(i, currentRect, lineRight);
+          const skipWs = !isPre && /\s/.test(ch);
+          lineStart = skipWs ? i + step : i;
+          currentRect = skipWs ? null : cr;
+          lineRight = skipWs ? 0 : cr.right;
+        } else {
+          lineRight = Math.max(lineRight, cr.right);
+        }
+        i += step;
       }
+      flushLine(raw.length, currentRect, lineRight);
+    } finally {
+      ctx.restore();
     }
-    flushLine(raw.length, currentRect);
   }
 
   function paintSubtree(ctx, rootEl, originRect) {
@@ -255,7 +315,8 @@
         return;
       }
 
-      const clips = cs.overflow === "hidden" || cs.overflowY === "auto" || cs.overflowY === "scroll" || cs.overflowX === "hidden";
+      const clipsOverflow = (val) => val === "hidden" || val === "clip" || val === "auto" || val === "scroll";
+      const clips = clipsOverflow(cs.overflow) || clipsOverflow(cs.overflowX) || clipsOverflow(cs.overflowY);
       if (clips) {
         ctx.save();
         ctx.beginPath();
@@ -275,7 +336,8 @@
   }
 
   function backingSize(width, height, maxDim) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawDpr = Number(window.devicePixelRatio);
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
     const limit = maxDim > 0 ? maxDim : 4096;
     const scale = Math.min(dpr, limit / Math.max(width, 1), limit / Math.max(height, 1));
     return {
@@ -341,6 +403,11 @@
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
     const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     const maxDim = Math.max(1, Math.min(maxTex, maxVp ? maxVp[0] : maxTex, maxVp ? maxVp[1] : maxTex));
+    if (typeof gl.disable === "function") {
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+    }
 
     // Keep the drawing buffer matched to the visible CSS box at current DPR
     // so WebGL never clips to a stale or default 300x150 sub-rectangle.
@@ -367,6 +434,7 @@
       isLost: () => typeof gl.isContextLost === "function" && gl.isContextLost(),
       upload(sourceCanvas) {
         syncBuffer(sourceCanvas.width, sourceCanvas.height);
+        if (typeof gl.disable === "function") gl.disable(gl.SCISSOR_TEST);
         gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -378,6 +446,7 @@
         const w = gl.drawingBufferWidth;
         const h = gl.drawingBufferHeight;
         if (w < 1 || h < 1) return;
+        if (typeof gl.disable === "function") gl.disable(gl.SCISSOR_TEST);
         gl.viewport(0, 0, w, h);
         const bg = parseCssColor(cssVar("--bg-base", "#191919"), "#191919");
         const accent = parseCssColor(cssVar("--accent", "#dbd1ad"), "#dbd1ad");
@@ -409,6 +478,13 @@
     let progress = 0;
     let pendingOnSettled = null;
     let resizeObserver = null;
+    let listeningWindowResize = false;
+
+    function onViewportChange() {
+      if (hasSnapshot && glRenderer && !fxLayer.hidden) {
+        glRenderer.draw(progress);
+      }
+    }
 
     function stopAnimation() {
       if (rafId !== null) {
@@ -422,17 +498,22 @@
         resizeObserver.disconnect();
         resizeObserver = null;
       }
+      if (listeningWindowResize && typeof window.removeEventListener === "function") {
+        window.removeEventListener("resize", onViewportChange);
+        listeningWindowResize = false;
+      }
     }
 
     function startResizeObserver() {
       stopResizeObserver();
-      if (typeof ResizeObserver !== "function") return;
-      resizeObserver = new ResizeObserver(() => {
-        if (hasSnapshot && glRenderer && !fxLayer.hidden) {
-          glRenderer.draw(progress);
-        }
-      });
-      resizeObserver.observe(fxLayer);
+      if (typeof ResizeObserver === "function") {
+        resizeObserver = new ResizeObserver(onViewportChange);
+        resizeObserver.observe(fxLayer);
+      }
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("resize", onViewportChange);
+        listeningWindowResize = true;
+      }
     }
 
     fxCanvas.addEventListener("webglcontextlost", (event) => {
@@ -519,15 +600,17 @@
       }
       stopAnimation();
       pendingOnSettled = onSettled || null;
-      const maxDim = glRenderer && !glRenderer.isLost() ? glRenderer.maxDimension() : 4096;
-      const snap = capturePane(maxDim);
-      if (snap) {
-        // Reveal the layer before creating/sizing the WebGL context so the
-        // canvas has a non-zero layout box and never allocates a 0x0 or 300x150
-        // backing store in Safari/Chrome while display:none (#7512).
+      // Reveal the layer and resolve WebGL's real MAX_TEXTURE_SIZE /
+      // MAX_VIEWPORT_DIMS before capturing the active pane so the canvas has a
+      // non-zero layout box and the offscreen snapshot matches GPU limits and
+      // current devicePixelRatio from the first suspend.
+      const target = activePane();
+      const targetRect = target.getBoundingClientRect();
+      if (targetRect.width >= 2 && targetRect.height >= 2) {
         fxLayer.hidden = false;
         if (!glRenderer || glRenderer.isLost()) glRenderer = createGlRenderer(fxCanvas);
-        if (glRenderer) {
+        const snap = glRenderer ? capturePane(glRenderer.maxDimension()) : null;
+        if (glRenderer && snap) {
           glRenderer.upload(snap);
           hasSnapshot = true;
           glRenderer.draw(0);
