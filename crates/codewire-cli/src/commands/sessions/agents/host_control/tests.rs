@@ -158,6 +158,7 @@ impl Fixture {
             stopping: false,
             heartbeat: Default::default(),
             noel: noel::Recovery::default(),
+            pi: Default::default(),
             cw: None,
             takedown_marker_wait: pause::TAKEDOWN_MARKER_WAIT,
         }

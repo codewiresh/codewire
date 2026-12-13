@@ -308,7 +308,7 @@ pub(super) fn generation(
     );
     Ok(Some(g.generation))
 }
-fn same_scope(a: &Origin, b: &Origin) -> bool {
+pub(super) fn same_scope(a: &Origin, b: &Origin) -> bool {
     a.environment_id == b.environment_id
         && a.org_id == b.org_id
         && a.pod_uid == b.pod_uid
@@ -490,6 +490,14 @@ fn prepare(environment: &DriverEnvironment, request: Envelope) -> anyhow::Result
         },
     )?;
     lockdown::prepare(&stage, &config, route)?;
+    let consumed_fork_seed = super::pi::hydrate_fork_messages(
+        environment,
+        &agents,
+        &stage,
+        &request.origin,
+        &config,
+        &request.session_id,
+    )?;
     if let (Some(message), Some(text)) = (&config.initial_message_id, prompt) {
         let mut record = MessageRecord::new(
             &config.driver_id,
@@ -520,6 +528,10 @@ fn prepare(environment: &DriverEnvironment, request: Envelope) -> anyhow::Result
         rustix::fs::RenameFlags::NOREPLACE,
     )?;
     fs::File::open(&agents)?.sync_all()?;
+    if let Some(seed_path) = consumed_fork_seed {
+        // Best-effort cleanup of the consumed fork seed once the child driver is committed.
+        let _ = fs::remove_file(&seed_path);
+    }
     root.check()?;
     Ok(
         json!({"driver_id":config.driver_id,"message_id":config.initial_message_id.unwrap_or_default()}),

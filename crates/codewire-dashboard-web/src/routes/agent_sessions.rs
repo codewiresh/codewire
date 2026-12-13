@@ -98,15 +98,17 @@ struct AgentInventoryResponse {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentOperationView {
-    request_id: String,
-    session_id: String,
-    driver_id: String,
-    launch_generation: u64,
-    message_id: String,
-    phase: &'static str,
-    state: &'static str,
-    reason: String,
+pub(super) struct AgentOperationView {
+    pub(super) request_id: String,
+    pub(super) session_id: String,
+    pub(super) driver_id: String,
+    pub(super) launch_generation: u64,
+    pub(super) message_id: String,
+    pub(super) phase: &'static str,
+    pub(super) state: &'static str,
+    pub(super) reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -150,17 +152,17 @@ pub(super) struct LaunchAgentBody {
 #[serde(deny_unknown_fields)]
 pub(super) struct ControlAgentBody {
     #[serde(rename = "_csrf")]
-    csrf: String,
-    account_id: String,
-    request_id: String,
-    action: String,
-    session_id: String,
-    driver_id: String,
-    launch_generation: u64,
+    pub(super) csrf: String,
+    pub(super) account_id: String,
+    pub(super) request_id: String,
+    pub(super) action: String,
+    pub(super) session_id: String,
+    pub(super) driver_id: String,
+    pub(super) launch_generation: u64,
     #[serde(default)]
-    text: String,
+    pub(super) text: String,
     #[serde(default)]
-    attachments: Vec<AttachmentInput>,
+    pub(super) attachments: Vec<AttachmentInput>,
 }
 
 #[derive(Deserialize)]
@@ -228,14 +230,14 @@ fn valid_session_id(value: &str) -> bool {
         .is_some_and(canonical_environment_id)
 }
 
-fn valid_working_dir(value: &str) -> bool {
+pub(super) fn valid_working_dir(value: &str) -> bool {
     value.is_empty()
         || (value.len() <= MAX_WORKING_DIR_BYTES
             && value.starts_with('/')
             && !value.chars().any(char::is_control))
 }
 
-fn valid_model_token(value: &str) -> bool {
+pub(super) fn valid_model_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_MODEL_BYTES
         && value
@@ -243,7 +245,7 @@ fn valid_model_token(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
 
-fn normalize_effort(effort: Option<&str>) -> Result<Option<String>, ()> {
+pub(super) fn normalize_effort(effort: Option<&str>) -> Result<Option<String>, ()> {
     let Some(raw) = effort.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -289,7 +291,7 @@ fn parse_agent_action(value: &str) -> Option<EnvironmentAgentAction> {
     }
 }
 
-fn phase_name(phase: i32) -> &'static str {
+pub(super) fn phase_name(phase: i32) -> &'static str {
     match phase {
         v if v == EnvironmentAgentPhase::Admitted as i32 => "admitted",
         v if v == EnvironmentAgentPhase::Issued as i32 => "issued",
@@ -300,7 +302,7 @@ fn phase_name(phase: i32) -> &'static str {
     }
 }
 
-fn session_state_name(state: i32) -> &'static str {
+pub(super) fn session_state_name(state: i32) -> &'static str {
     match state {
         v if v == EnvironmentSessionState::Starting as i32 => "starting",
         v if v == EnvironmentSessionState::Running as i32 => "running",
@@ -574,6 +576,7 @@ pub(super) async fn launch(
                     phase: phase_name(op.phase.to_i32()),
                     state: session_state_name(op.lifecycle.to_i32()),
                     reason: op.reason_code,
+                    name: None,
                 },
             )
         }
@@ -650,6 +653,43 @@ pub(super) async fn control(
     {
         return failure(StatusCode::CONFLICT, "agent-attachments-unsupported");
     }
+    if action == EnvironmentAgentAction::Fork {
+        return super::agent_sessions_pi::execute_fork(
+            &rpc,
+            ctx.org_id,
+            environment_id,
+            scope,
+            &info.agents,
+            body,
+        )
+        .await;
+    }
+    let (expected_active_message_id, expected_turn_id) = if matches!(
+        action,
+        EnvironmentAgentAction::Interrupt | EnvironmentAgentAction::Steer
+    ) {
+        let current = match super::agent_sessions_pi::read_current_json(
+            &rpc,
+            &ctx.org_id,
+            &environment_id,
+            &scope,
+            &body.session_id,
+            &body.driver_id,
+            body.launch_generation,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(response) => return *response,
+        };
+        let (active_msg, turn_id) = super::agent_sessions_pi::extract_active_turn(&current);
+        if active_msg.is_none() || (action == EnvironmentAgentAction::Steer && turn_id.is_none()) {
+            return failure(StatusCode::CONFLICT, "no-active-turn");
+        }
+        (active_msg, turn_id)
+    } else {
+        (None, None)
+    };
     let request = MutateEnvironmentAgentRequest {
         org_id: ctx.org_id,
         environment_id,
@@ -662,6 +702,8 @@ pub(super) async fn control(
                 driver_id: body.driver_id,
                 expected_launch_generation: body.launch_generation,
                 text: body.text,
+                expected_turn_id,
+                expected_active_message_id,
                 attachments,
                 ..Default::default()
             }),
@@ -684,6 +726,7 @@ pub(super) async fn control(
                     phase: phase_name(op.phase.to_i32()),
                     state: session_state_name(op.lifecycle.to_i32()),
                     reason: op.reason_code,
+                    name: None,
                 },
             )
         }
@@ -1016,6 +1059,7 @@ fn parse_event_line(raw: &[u8]) -> Option<(&'static str, String)> {
         "tool_end" => "tool_end",
         "turn_end" => "turn_end",
         "inbox" => "inbox",
+        "user_message" => "user_message",
         "usage" => "usage",
         _ => return None,
     };

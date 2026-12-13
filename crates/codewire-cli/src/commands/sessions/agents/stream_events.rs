@@ -91,6 +91,24 @@ pub(super) fn emit_inbox(items: &Value) {
     }));
 }
 
+pub(super) fn emit_user_message(message_id: &str, text: &str) {
+    emit(&json!({
+        "v": 1,
+        "t": "user_message",
+        "msg": message_id,
+        "text": text,
+    }));
+}
+
+pub(super) fn emit_usage(used: u64, size: u64) {
+    emit(&json!({
+        "v": 1,
+        "t": "usage",
+        "used": used,
+        "size": size,
+    }));
+}
+
 pub(super) fn emit_delta(message_id: &str, text: &str) {
     if text.is_empty() {
         return;

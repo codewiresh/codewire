@@ -5497,32 +5497,43 @@ test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Cont
       },
     });
   });
+  const forkedDriverId = "55555555-5555-4555-8555-555555555555";
+  const forkedSessionId = `session-${forkedDriverId}`;
+  let queuedOneId = "";
   await page.route("**/_actions/agents/control", async (route) => {
     const body = route.request().postDataJSON();
     controls.push(body);
-    if (body.action === "interrupt") {
+    const reqId = body.request_id || body.requestId;
+    if (body.action === "message" && body.text === "Follow-up one") {
+      queuedOneId = reqId;
+    } else if (body.action === "interrupt") {
       sseBodies.push(
         `retry: 50\nevent: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msg1, state: "interrupted" })}\n\n`,
       );
     } else if (body.action === "continue") {
-      const msgCont = body.requestId;
+      const msgCont = reqId;
       sseBodies.push(
         [
           "retry: 50\n",
           `event: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: msgCont })}\n\n`,
           `event: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: msgCont, text: "Resumed durable output." })}\n\n`,
           `event: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: msgCont, state: "completed" })}\n\n`,
+          `event: inbox\ndata: ${JSON.stringify({ v: 1, t: "inbox", items: [] })}\n\n`,
+          `event: user_message\ndata: ${JSON.stringify({ v: 1, t: "user_message", msg: queuedOneId, text: "Follow-up one" })}\n\n`,
+          `event: turn_start\ndata: ${JSON.stringify({ v: 1, t: "turn_start", msg: queuedOneId })}\n\n`,
+          `event: delta\ndata: ${JSON.stringify({ v: 1, t: "delta", msg: queuedOneId, text: "Dequeued follow-up answer." })}\n\n`,
+          `event: turn_end\ndata: ${JSON.stringify({ v: 1, t: "turn_end", msg: queuedOneId, state: "completed" })}\n\n`,
         ].join(""),
       );
     } else if (body.action === "fork") {
       await route.fulfill({
         json: {
-          requestId: body.requestId,
-          sessionId: "session-55555555-5555-4555-8555-555555555555",
-          driverId: "55555555-5555-4555-8555-555555555555",
+          requestId: reqId,
+          sessionId: forkedSessionId,
+          driverId: forkedDriverId,
           launchGeneration: 1,
           phase: "completed",
-          lifecycle: "running",
+          state: "running",
           name: "Pi Durable (fork)",
         },
       });
@@ -5530,13 +5541,46 @@ test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Cont
     }
     await route.fulfill({
       json: {
-        requestId: body.requestId,
+        requestId: reqId,
+        messageId: reqId,
         sessionId: agentSessionId,
         driverId,
         launchGeneration: 1,
         phase: "completed",
-        lifecycle: "running",
+        state: "running",
       },
+    });
+  });
+  await page.route(`**/_fragments/agents/${forkedSessionId}**`, async (route) => {
+    await route.fulfill({
+      json: {
+        sessionId: forkedSessionId,
+        driverId: forkedDriverId,
+        launchGeneration: 1,
+        current: {
+          config: { agent: "pi", model: "claude-opus-5-5", name: "Pi Durable (fork)" },
+          driver: { phase: "idle" },
+        },
+        messages: [
+          {
+            id: msg1,
+            action: "prompt",
+            text: "Audit the durable journal",
+            state: "completed",
+            result: "Turn 1 hydrated transcript.",
+          },
+        ],
+        hasMore: false,
+        remainingCount: 0,
+        totalMessages: 1,
+      },
+    });
+  });
+  await page.route(`**/_events/agents/${forkedSessionId}**`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+      body: "retry: 50\n: keepalive\n\n",
     });
   });
   await page.route(`**/_events/agents/${agentSessionId}**`, async (route) => {
@@ -5552,11 +5596,18 @@ test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Cont
   await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="agent"]').click();
   const agentPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
 
-  // Select Pi Durable -> Opus 5.5 and verify tab + pill show Pi icon and "Pi Durable · Opus 5.5".
+  // Select Pi Durable -> GPT-6.1 Sol, then Opus 5.5 to prove cross-provider multi-model picker + Pi icon.
   const trigger = agentPanel.locator("[data-agent-menu-trigger]");
   await trigger.click();
   const menu1 = agentPanel.locator("[data-agent-menu-root]");
   const menu2 = agentPanel.locator("[data-agent-menu-l2]");
+  await menu1.locator('[data-agent-menu-cat="agent"]').hover();
+  await menu2.getByRole("menuitem", { name: "Pi Durable", exact: true }).hover();
+  await agentPanel.locator(".cw-agent-menu-models").getByRole("menuitemradio", { name: "GPT-6.1 Sol", exact: true }).click();
+  await expect(trigger.locator("[data-agent-trigger-model]")).toHaveText("Pi Durable · GPT-6.1 Sol");
+  await expect(trigger.locator("use").first()).toHaveAttribute("href", /#icon-pi$/);
+
+  await trigger.click();
   await menu1.locator('[data-agent-menu-cat="agent"]').hover();
   await menu2.getByRole("menuitem", { name: "Pi Durable", exact: true }).hover();
   await agentPanel.locator(".cw-agent-menu-models").getByRole("menuitemradio", { name: "Opus 5.5", exact: true }).click();
@@ -5586,7 +5637,7 @@ test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Cont
   await expect(queue.locator(".cw-agent-queue-head")).toContainText("Queued · 1");
   await expect.poll(() => controls.some((c) => c.action === "cancel_queued")).toBe(true);
 
-  // Stop the active turn, verify Continue appears, click Continue, then complete and Fork.
+  // Stop the active turn, verify Continue appears, click Continue, and watch Follow-up one auto-dequeue.
   await agentPanel.locator("[data-agent-stop]").click();
   await expect.poll(() => controls.some((c) => c.action === "interrupt")).toBe(true);
 
@@ -5594,14 +5645,21 @@ test("Agent tab supports Pi Durable icon/pill, follow-up queue with cancel, Cont
   await expect(continueBtn).toBeVisible();
   await continueBtn.click();
   await expect.poll(() => controls.some((c) => c.action === "continue")).toBe(true);
-  await expect(agentPanel.locator(".cw-agent-prose").last()).toContainText("Resumed durable output.");
+  await expect(agentPanel.locator(".cw-agent-prose").nth(1)).toContainText("Resumed durable output.");
+  await expect(queue).toBeHidden();
+  await expect(agentPanel.locator(".cw-agent-turn-user")).toContainText(["Audit the durable journal", "Follow-up one"]);
+  await expect(agentPanel.locator(".cw-agent-prose").last()).toContainText("Dequeued follow-up answer.");
 
+  // Fork from Turn 1 and verify a second Agent tab opens hydrated with Turn 1's transcript.
   const tabsBeforeFork = await page.locator('[role="tab"]').count();
   const forkBtn = agentPanel.locator("[data-agent-fork]").first();
   await expect(forkBtn).toBeVisible();
   await forkBtn.click();
   await expect.poll(() => controls.some((c) => c.action === "fork")).toBe(true);
   await expect(page.locator('[role="tab"]')).toHaveCount(tabsBeforeFork + 1);
+  const forkedPanel = page.locator("[data-agent-tab-panel]:not([hidden])");
+  await expect(forkedPanel.locator(".cw-agent-prose").first()).toContainText("Turn 1 hydrated transcript.");
+  await expect(forkedPanel.locator(".cw-agent-turn-user")).toHaveCount(1);
 });
 
 test("Agent tab composer attaches images, supports image-only turns, and renders reattached thumbnails @mobile", async ({ page }) => {

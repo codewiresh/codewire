@@ -157,6 +157,8 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/commands/sessions/agents/native_host/verified_runtime.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/commands/sessions/agents/noel.rs" = { group = "member", count = 6 }
 "crates/codewire-cli/src/commands/sessions/agents/pause.rs" = { group = "member", count = 11 }
+"crates/codewire-cli/src/commands/sessions/agents/pi.rs" = { group = "hosted", count = 2 }
+"crates/codewire-cli/src/commands/sessions/agents/pi_tests.rs" = { group = "linux-tests", count = 2 }
 "crates/codewire-cli/src/commands/sessions/agents/turn_failure_tests.rs" = { group = "linux-tests", count = 2 }
 "crates/codewire-cli/src/commands/sessions/desktop/viewer.rs" = { group = "desktop-viewer", count = 9 }
 "crates/codewire-cli/src/commands/storage_placement.rs" = { group = "credentials", count = 1 }

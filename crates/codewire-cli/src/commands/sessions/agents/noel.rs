@@ -1526,6 +1526,7 @@ mod tests {
             stopping: false,
             heartbeat: Default::default(),
             noel: Recovery::default(),
+            pi: Default::default(),
             cw: env::current_exe().ok(),
             takedown_marker_wait: HANG,
         }

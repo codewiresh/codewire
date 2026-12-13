@@ -2585,7 +2585,7 @@
           });
           if (tab.disposed) return;
           const payload = await response.json().catch(() => ({}));
-          if (!response.ok || !payload.sessionId) {
+          if (!response.ok || !payload.sessionId || payload.sessionId === tab.agentSession.sessionId) {
             showNote("Could not fork that conversation right now.", "danger");
             return;
           }

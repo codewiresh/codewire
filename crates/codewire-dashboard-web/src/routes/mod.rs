@@ -9,6 +9,7 @@ mod admin;
 mod admin_credit;
 mod agent_attachments;
 mod agent_sessions;
+mod agent_sessions_pi;
 mod authentication;
 pub(crate) mod automations;
 mod billing;

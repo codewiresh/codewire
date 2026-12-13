@@ -401,3 +401,254 @@ fn unwrap_message_record_extracts_daemon_envelope_and_detects_complete_records()
     assert!(!is_complete_message_record(&summary));
     assert!(unwrap_message_record(json!({ "session": {} })).is_none());
 }
+
+#[tokio::test]
+async fn agent_control_fork_commits_parent_fork_and_launches_branched_pi_session() {
+    use codewire_proto::codewire::v1::{
+        EnvironmentAgentAction, EnvironmentAgentOperation, EnvironmentAgentPhase,
+        EnvironmentSessionState, MutateEnvironmentAgentRequest, MutateEnvironmentAgentResponse,
+        mutate_environment_agent_request,
+    };
+
+    let fork_req_id = "abababab-abab-4bab-8bab-abababababab";
+    let expected_child_id = crate::routes::agent_sessions_pi::fork_driver_id(fork_req_id).unwrap();
+    let expected_child_session = format!("session-{expected_child_id}");
+    let mutations: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = mutations.clone();
+    let child_id_for_mock = expected_child_id.clone();
+    let child_session_for_mock = expected_child_session.clone();
+
+    let router = Router::new().fallback(any(move |request: axum::extract::Request| {
+        let recorded = recorded.clone();
+        let child_id_for_mock = child_id_for_mock.clone();
+        let child_session_for_mock = child_session_for_mock.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            if path == "/api/auth/get-session" {
+                return Json(json!({
+                    "user": {
+                        "id": ACTOR,
+                        "email": "agent@example.test",
+                        "two_factor_enabled": true,
+                        "cloud_activated": true
+                    }
+                }))
+                .into_response();
+            }
+            let body = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+            let bytes = if path.ends_with("/ListOrganizations") {
+                ListOrganizationsResponse {
+                    organizations: vec![OrganizationMembership {
+                        organization: Some(Organization {
+                            id: ORG.into(),
+                            name: "Synthetic Org".into(),
+                            slug: "synthetic".into(),
+                            agent_chat: true,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else if path.ends_with("/ListEnvironments") {
+                ListEnvironmentsResponse::default().encode_to_vec()
+            } else if path.ends_with("/GetEnvironmentAgentInfo") {
+                GetEnvironmentAgentInfoResponse {
+                    scope: Some(sample_scope()).into(),
+                    agents: vec![EnvironmentAgentSupport {
+                        agent: EnvironmentAgentKind::Pi.into(),
+                        provider_sha256: vec![0xcc; 32],
+                        provider_size: 2048,
+                        provider_version: "1.7.0".into(),
+                        proxy_only_qualified: true,
+                        steer: true,
+                        interrupt: true,
+                        attachments: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else if path.ends_with("/ReadEnvironmentAgent") {
+                let req = ReadEnvironmentAgentRequest::decode_from_slice(&body).unwrap();
+                let payload = json!({
+                    "config": {
+                        "agent": "pi",
+                        "model": "gpt-6.1-sol",
+                        "effort": "high",
+                        "working_dir": "/workspace",
+                        "name": "Audit durable journal"
+                    },
+                    "driver": {
+                        "phase": "busy",
+                        "active_message_id": MSG_TEXT_ONLY,
+                        "current_turn_id": "run-7"
+                    },
+                    "messages": [],
+                });
+                ReadEnvironmentAgentResponse {
+                    scope: Some(sample_scope()).into(),
+                    session_id: req.session_id,
+                    driver_id: req.driver_id,
+                    launch_generation: 1,
+                    kind: req.kind,
+                    record_json: serde_json::to_vec(&payload).unwrap(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else if path.ends_with("/MutateEnvironmentAgent") {
+                let req = MutateEnvironmentAgentRequest::decode_from_slice(&body).unwrap();
+                let op = match req.operation.as_ref().unwrap() {
+                    mutate_environment_agent_request::Operation::Control(c) => {
+                        let action = c.action.as_known().unwrap();
+                        if action == EnvironmentAgentAction::Fork {
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push(format!("control:fork:{}:{}", req.request_id, c.text));
+                            EnvironmentAgentOperation {
+                                request_id: req.request_id,
+                                session_id: c.session_id.clone(),
+                                driver_id: c.driver_id.clone(),
+                                launch_generation: 1,
+                                message_id: fork_req_id.into(),
+                                phase: EnvironmentAgentPhase::Completed.into(),
+                                lifecycle: EnvironmentSessionState::Running.into(),
+                                ..Default::default()
+                            }
+                        } else if action == EnvironmentAgentAction::Interrupt {
+                            recorded.lock().unwrap().push(format!(
+                                "control:interrupt:{}:{}",
+                                c.expected_active_message_id.as_deref().unwrap_or(""),
+                                c.expected_turn_id.as_deref().unwrap_or("")
+                            ));
+                            EnvironmentAgentOperation {
+                                request_id: req.request_id,
+                                session_id: c.session_id.clone(),
+                                driver_id: c.driver_id.clone(),
+                                launch_generation: 1,
+                                phase: EnvironmentAgentPhase::Completed.into(),
+                                lifecycle: EnvironmentSessionState::Running.into(),
+                                ..Default::default()
+                            }
+                        } else {
+                            panic!("unexpected action {action:?}");
+                        }
+                    }
+                    mutate_environment_agent_request::Operation::Launch(l) => {
+                        assert_eq!(req.request_id, child_id_for_mock);
+                        assert_eq!(l.agent.as_known(), Some(EnvironmentAgentKind::Pi));
+                        assert_eq!(l.model, "gpt-6.1-sol");
+                        assert_eq!(l.effort.as_deref(), Some("high"));
+                        assert_eq!(l.working_dir, "/workspace");
+                        assert!(l.prompt.is_none(), "fork launch carries no new prompt");
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(format!("launch:pi:{}:{}", req.request_id, l.name));
+                        EnvironmentAgentOperation {
+                            request_id: req.request_id,
+                            session_id: child_session_for_mock.clone(),
+                            driver_id: child_id_for_mock.clone(),
+                            launch_generation: 1,
+                            phase: EnvironmentAgentPhase::Completed.into(),
+                            lifecycle: EnvironmentSessionState::Running.into(),
+                            ..Default::default()
+                        }
+                    }
+                };
+                MutateEnvironmentAgentResponse {
+                    operation: Some(op).into(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            ([(header::CONTENT_TYPE, "application/proto")], bytes).into_response()
+        }
+    }));
+
+    let upstream = serve(router).await;
+    let dashboard = serve(crate::app(config(&upstream.origin))).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+        .build()
+        .unwrap();
+
+    // 1. Fork commits parent Control(Fork) and launches branched child session.
+    let fork_resp = client
+        .post(format!(
+            "{}/synthetic/{ENV_ID}/_actions/agents/control",
+            dashboard.origin
+        ))
+        .headers(session_headers())
+        .json(&json!({
+            "_csrf": CSRF,
+            "account_id": ACTOR,
+            "request_id": fork_req_id,
+            "action": "fork",
+            "session_id": SESSION_ID,
+            "driver_id": DRIVER_ID,
+            "launch_generation": 1,
+            "text": MSG_TEXT_ONLY,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fork_resp.status(), StatusCode::OK);
+    let fork_body: Value = fork_resp.json().await.unwrap();
+    assert_eq!(fork_body["sessionId"], expected_child_session);
+    assert_eq!(fork_body["driverId"], expected_child_id);
+    assert_eq!(fork_body["name"], "Audit durable journal (fork)");
+
+    // 2. Interrupt populates expected_active_message_id and expected_turn_id from CURRENT.
+    let int_resp = client
+        .post(format!(
+            "{}/synthetic/{ENV_ID}/_actions/agents/control",
+            dashboard.origin
+        ))
+        .headers(session_headers())
+        .json(&json!({
+            "_csrf": CSRF,
+            "account_id": ACTOR,
+            "request_id": "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+            "action": "interrupt",
+            "session_id": SESSION_ID,
+            "driver_id": DRIVER_ID,
+            "launch_generation": 1,
+            "text": "",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(int_resp.status(), StatusCode::OK);
+
+    let ops = mutations.lock().unwrap().clone();
+    assert_eq!(
+        ops,
+        vec![
+            format!("control:fork:{fork_req_id}:{MSG_TEXT_ONLY}"),
+            format!("launch:pi:{expected_child_id}:Audit durable journal (fork)"),
+            format!("control:interrupt:{MSG_TEXT_ONLY}:run-7"),
+        ]
+    );
+
+    // 3. SSE parser forwards user_message alongside inbox and usage.
+    let user_msg_line =
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"user_message\",\"msg\":\"11111111-1111-4111-8111-111111111111\",\"text\":\"Follow-up one\"}";
+    assert_eq!(
+        super::parse_event_line(user_msg_line).map(|(t, _)| t),
+        Some("user_message")
+    );
+
+    // 4. Deterministic fork driver ID matches codewire-daemon-proto golden vector.
+    assert_eq!(
+        crate::routes::agent_sessions_pi::fork_driver_id("11111111-1111-4111-8111-111111111111")
+            .unwrap(),
+        "9aa0eea8-b620-8154-bfb0-12ad112fcd63"
+    );
+}

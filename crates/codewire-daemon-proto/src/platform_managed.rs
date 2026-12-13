@@ -370,16 +370,27 @@ pub fn platform_managed_request_fingerprint(
 /// RFC9562 version8/variant10 from the first16 SHA256 bytes over the fixed
 /// domain plus canonical ASCII request UUID; no v5 feature or random replay.
 pub fn platform_managed_initial_prompt_id(request_id: &str) -> Result<String, &'static str> {
+    derive_platform_managed_uuid(b"codewire.platform-managed-initial-prompt.v1\0", request_id)
+}
+
+/// Deterministic forked conversation driver ID derived from a Pi Durable
+/// `Fork` control request UUID, disjoint from both the fork request and any
+/// initial prompt identity.
+pub fn platform_managed_fork_driver_id(request_id: &str) -> Result<String, &'static str> {
+    derive_platform_managed_uuid(b"codewire.platform-managed-fork-driver.v1\0", request_id)
+}
+
+fn derive_platform_managed_uuid(domain: &[u8], request_id: &str) -> Result<String, &'static str> {
     if !valid_uuid(request_id) {
         return Err("invalid platform request");
     }
     let mut h = Sha256::new();
-    h.update(b"codewire.platform-managed-initial-prompt.v1\0");
+    h.update(domain);
     h.update(request_id.as_bytes());
     let digest = h.finalize();
     let mut id: [u8; 16] = digest[..16]
         .try_into()
-        .map_err(|_| "invalid prompt identity")?;
+        .map_err(|_| "invalid derived identity")?;
     id[6] = (id[6] & 0x0f) | 0x80;
     id[8] = (id[8] & 0x3f) | 0x80;
     Ok(format!(
@@ -871,5 +882,18 @@ mod tests {
         control.action = v1::PlatformManagedAction::Stop as i32;
         control.attachments = vec![valid_item];
         assert!(validate_mutation(&req).is_err());
+    }
+
+    #[test]
+    fn platform_managed_fork_driver_id_is_deterministic_canonical_and_disjoint() {
+        let req = "11111111-1111-4111-8111-111111111111";
+        let fork_id = platform_managed_fork_driver_id(req).unwrap();
+        let prompt_id = platform_managed_initial_prompt_id(req).unwrap();
+        assert_eq!(fork_id, "9aa0eea8-b620-8154-bfb0-12ad112fcd63");
+        assert!(valid_uuid(&fork_id));
+        assert_eq!(fork_id, platform_managed_fork_driver_id(req).unwrap());
+        assert_ne!(fork_id, req);
+        assert_ne!(fork_id, prompt_id);
+        assert!(platform_managed_fork_driver_id("not-a-uuid").is_err());
     }
 }

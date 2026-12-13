@@ -34,6 +34,7 @@ mod native;
 mod native_host;
 mod noel;
 mod pause;
+mod pi;
 pub(crate) use dispatch::{handle_inbox_command, handle_message_command};
 #[cfg(target_os = "linux")]
 mod platform_control;
@@ -2423,6 +2424,7 @@ async fn run_agent_driver_inner(args: AgentDriverArgs, platform: bool) -> anyhow
         stopping: false,
         heartbeat: Default::default(),
         noel: noel::Recovery::default(),
+        pi: pi::PiState::default(),
         cw: env::current_exe().ok(),
         takedown_marker_wait: pause::TAKEDOWN_MARKER_WAIT,
     };
@@ -3220,7 +3222,10 @@ enum Decision {
     Queue,
     Steer(String),
     Interrupt(Option<String>),
-    PiControl(&'static str),
+    PiQueueFollowUp,
+    PiContinue,
+    PiCancelQueued,
+    PiFork,
 }
 
 enum DriverEvent {
@@ -3277,6 +3282,8 @@ struct Driver {
     heartbeat: turn_heartbeat::TurnHeartbeat,
     /// noel only: recovery of a run a crash interrupted.
     noel: noel::Recovery,
+    /// Pi Durable only: durable inbox queue and pending fork tracking.
+    pi: pi::PiState,
     /// The `cw` that runs this driver, resolved once when the driver starts:
     /// Linux names an executable replaced on disk `PATH (deleted)` from then
     /// on. noel's delegation skill names it.
@@ -3311,7 +3318,7 @@ impl Driver {
         }
     }
     fn persist_state(&mut self) -> anyhow::Result<()> {
-        self.state.queued = self.queue.len();
+        self.state.queued = self.queue.len() + self.pi.queued.len();
         self.state.updated_at = now();
         write_private_json(&self.dir.join("state.json"), &self.state)
     }
@@ -4195,7 +4202,11 @@ impl Driver {
             match r.action {
                 MessageAction::Prompt | MessageAction::Message | MessageAction::Notification => {
                     r.transition(MessageState::Accepted);
-                    decision = Decision::Queue;
+                    decision = if agent == AgentKind::Pi && active.is_some() {
+                        Decision::PiQueueFollowUp
+                    } else {
+                        Decision::Queue
+                    };
                 }
                 MessageAction::Steer => match &active {
                     _ if !capabilities.steer => {
@@ -4278,7 +4289,25 @@ impl Driver {
                         decision = Decision::Interrupt(turn.clone());
                     }
                 },
-                MessageAction::Continue | MessageAction::CancelQueued | MessageAction::Fork => {
+                MessageAction::Continue => {
+                    if agent != AgentKind::Pi {
+                        r.fail(
+                            MessageState::Error,
+                            "continue is only supported for Pi Durable",
+                        );
+                    } else if active.is_some() {
+                        r.fail(
+                            MessageState::Error,
+                            "cannot continue while a turn is active",
+                        );
+                    } else {
+                        r.transition(MessageState::Accepted);
+                        r.transition(MessageState::Running);
+                        r.native_acknowledged = true;
+                        decision = Decision::PiContinue;
+                    }
+                }
+                MessageAction::CancelQueued | MessageAction::Fork => {
                     if agent != AgentKind::Pi {
                         r.fail(
                             MessageState::Error,
@@ -4287,7 +4316,11 @@ impl Driver {
                     } else {
                         r.transition(MessageState::Accepted);
                         r.transition(MessageState::Running);
-                        decision = Decision::PiControl(r.action.name());
+                        decision = if r.action == MessageAction::CancelQueued {
+                            Decision::PiCancelQueued
+                        } else {
+                            Decision::PiFork
+                        };
                     }
                 }
             }
@@ -4413,18 +4446,10 @@ impl Driver {
                 }
                 AgentKind::Noel => self.interrupt_noel(peer, &record, turn).await?,
             },
-            Decision::PiControl(op) => {
-                let payload = match op {
-                    "cancel_queued" => json!({"op": "cancel_queued", "item_id": record.text}),
-                    "fork" => json!({"op": "fork", "entry_id": record.text}),
-                    _ => json!({"op": op}),
-                };
-                peer.send(&payload).await?;
-                update_message(&self.dir, &record.id, |r| {
-                    r.native_acknowledged = true;
-                    r.transition(MessageState::Completed);
-                })?;
-            }
+            Decision::PiQueueFollowUp => self.pi_queue_follow_up(peer, &record).await?,
+            Decision::PiContinue => self.pi_continue(peer, &record).await?,
+            Decision::PiCancelQueued => self.pi_cancel_queued(peer, &record).await?,
+            Decision::PiFork => self.pi_fork(peer, &record).await?,
         }
         Ok(())
     }
@@ -4434,7 +4459,7 @@ impl Driver {
             AgentKind::Codex => self.on_codex(peer, value).await,
             AgentKind::Claude => self.on_claude(peer, value).await,
             AgentKind::Agy => self.on_agy(peer, value).await,
-            AgentKind::Pi => self.on_pi(value).await,
+            AgentKind::Pi => self.handle_pi_event(value).await,
             AgentKind::Noel => self.on_noel(peer, value).await,
         }
     }
@@ -5059,117 +5084,6 @@ impl Driver {
             }
         }
         Ok(())
-    }
-
-    async fn on_pi(&mut self, value: Value) -> anyhow::Result<()> {
-        match value
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-        {
-            "ready" => Ok(()),
-            "turn_start" => {
-                if let Some(turn_id) = value
-                    .get("turn_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    && let Some(active) = self.active.as_mut()
-                {
-                    active.turn_id = Some(turn_id.clone());
-                    active.acknowledged = true;
-                    let msg_id = active.message_id.clone();
-                    self.record_turn(&msg_id, &turn_id)?;
-                }
-                Ok(())
-            }
-            "delta" => {
-                if let Some(delta) = value.get("text").and_then(Value::as_str)
-                    && !delta.is_empty()
-                    && let Some(active) = self.active.as_mut()
-                {
-                    active.streamed_delta = true;
-                    stream_events::emit_delta(&active.message_id, delta);
-                    active.texts.push(delta.to_owned());
-                }
-                Ok(())
-            }
-            "tool_start" => {
-                let id = value
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let name = value.get("name").and_then(Value::as_str).unwrap_or("tool");
-                log(format!("tool {name}"));
-                if let Some(active) = self.active.as_ref() {
-                    stream_events::emit_tool_start(&active.message_id, id, "tool", name);
-                }
-                Ok(())
-            }
-            "tool_end" => {
-                let id = value
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let name = value.get("name").and_then(Value::as_str).unwrap_or("tool");
-                let ok = !value
-                    .get("failed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(active) = self.active.as_ref() {
-                    stream_events::emit_tool_end(&active.message_id, id, ok, name);
-                }
-                Ok(())
-            }
-            "inbox" => {
-                if let Some(items) = value.get("items") {
-                    stream_events::emit_inbox(items);
-                }
-                Ok(())
-            }
-            "turn_end" => {
-                let Some(active) = self.active.as_ref() else {
-                    return Ok(());
-                };
-                let text = (!active.texts.is_empty()).then(|| active.texts.concat());
-                let status_str = value
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("completed");
-                let (status, error) = match status_str {
-                    "completed" => (TurnStatus::Completed, None),
-                    "interrupted" | "aborted" => (TurnStatus::Interrupted, None),
-                    _ => {
-                        let detail = value
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("Pi Durable turn failed");
-                        (TurnStatus::Failed, Some(turn_failure::sanitize(detail)))
-                    }
-                };
-                self.finish_turn(status, text, error, None).await
-            }
-            "error" => {
-                let detail = value
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Pi Durable runner error");
-                log(format!("pi error: {}", turn_failure::sanitize(detail)));
-                if self.active.is_some() {
-                    self.finish_turn(
-                        TurnStatus::Failed,
-                        None,
-                        Some(turn_failure::sanitize(detail)),
-                        None,
-                    )
-                    .await?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
     }
 
     async fn finish_turn(
@@ -5812,6 +5726,7 @@ for raw in sys.stdin:
                 stopping: false,
                 heartbeat: turn_heartbeat::TurnHeartbeat::default(),
                 noel: noel::Recovery::default(),
+                pi: pi::PiState::default(),
                 cw: None,
                 takedown_marker_wait: crate::agents::pause::TAKEDOWN_MARKER_WAIT,
             };
