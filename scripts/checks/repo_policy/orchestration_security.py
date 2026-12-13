@@ -2203,7 +2203,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "!variables.pod.shareProcessNamespace",
                 "variables.volumes.all(v, !has(v.hostPath))",
                 "variables.hostedEgress && v.name == 'workspace-egress-identity'",
-                "e.name != 'CODEWIRE_IMAGE_SOURCE' || ((variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')",
+                "e.name != 'CODEWIRE_IMAGE_SOURCE' || (variables.standardPod && c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')",
                 "e.name == 'CODEWIRE_OCI_PULL_ONLY'",
                 "e.name == 'CODEWIRE_OCI_MIRROR_ADDR' && dyn(e).all(k, k in ['name', 'value']) && has(e.value) && size(variables.ociMirrorAddr) > 0 && e.value == variables.ociMirrorAddr",
                 "(variables.standardOciPull || variables.confidentialPod) ? !c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION') : (c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION')",

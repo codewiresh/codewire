@@ -342,10 +342,10 @@ fn render_direct_slot_objects_inner(
     attach_workspace_pvc_volume(&mut pod_spec, &pvc_name)?;
     // Kyverno's `standard-runtime-pod-shape` classifies any Pod carrying
     // `CODEWIRE_WORKSPACE_POOL_REVISION` as a warm-pool member and forbids
-    // `oci-pull` on warm-pool Pods. Identity-labeled per-environment
-    // `standard` `oci-pull` and confidential Pods are never pooled, so omit
-    // that env var.
-    if start_identity.is_some() && (is_standard_oci_pull_pod_spec(&pod_spec) || is_confidential) {
+    // `oci-pull` on warm-pool Pods. Standard `oci-pull` direct Pods (including
+    // seeded OCI cache warm-pool slots, which keep their revision in the Pod
+    // annotation) and per-environment confidential Pods omit that env var.
+    if is_standard_oci_pull_pod_spec(&pod_spec) || (start_identity.is_some() && is_confidential) {
         strip_workspace_pool_revision_env(&mut pod_spec)?;
     } else {
         ensure_workspace_pool_revision_env(&mut pod_spec, pool_revision)?;

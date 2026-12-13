@@ -113,7 +113,7 @@ pub fn render_pool(
 }
 
 /// Render one wanted pool from the options `opts` of its shape.
-pub(crate) fn render_pool_from(
+pub fn render_pool_from(
     namespace: &str,
     opts: &crate::sandbox::template::TemplateOpts,
     wanted: &WantedPool,

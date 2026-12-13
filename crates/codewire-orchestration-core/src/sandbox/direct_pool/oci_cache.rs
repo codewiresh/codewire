@@ -54,6 +54,8 @@ pub const OCI_CACHE_KEY_LABEL: &str = "codewire.sh/oci-image-cache-key";
 
 const DEFAULT_CACHE_SIZE_GIB: i32 = 20;
 const DEFAULT_REFRESH_HOURS: u64 = 6;
+const DEFAULT_SEEDED_WARM_MEMBERS: i32 = 2;
+const MAX_SEEDED_WARM_MEMBERS: i32 = 16;
 const MAX_CACHE_ENTRIES: usize = 128;
 const MAX_CACHE_SIZE_GIB: i32 = 512;
 const MAX_CONCURRENT_BUILDS: usize = 2;
@@ -68,6 +70,10 @@ pub struct OciCacheConfig {
     pub size_gib: i32,
     pub refresh_hours: u64,
     pub seed_images: Vec<String>,
+    /// Number of pre-warmed direct `standard` warm-Pod slots maintained per
+    /// ready seeded OCI image on the primary `standard` pool shape (`0` disables
+    /// OCI warm-Pod pre-warming while keeping snapshot caching active).
+    pub warm_members: i32,
 }
 
 /// Parse `CODEWIRE_OCI_IMAGE_CACHE_SPEC`. Returns `None` when empty or
@@ -81,6 +87,7 @@ pub fn parse_oci_cache_spec(raw: &str) -> Option<OciCacheConfig> {
     let mut size_gib: i32 = DEFAULT_CACHE_SIZE_GIB;
     let mut refresh_hours: u64 = DEFAULT_REFRESH_HOURS;
     let mut seed_images: Vec<String> = Vec::new();
+    let mut warm_members: Option<i32> = None;
 
     for entry in trimmed.split(',') {
         let entry = entry.trim();
@@ -106,6 +113,10 @@ pub fn parse_oci_cache_spec(raw: &str) -> Option<OciCacheConfig> {
                 Ok(n) if n <= 24 * 30 => refresh_hours = n,
                 _ => tracing::warn!(val, "ignoring out-of-bounds oci cache refresh_hours"),
             },
+            "warm_members" => match val.parse::<i32>() {
+                Ok(n) if (0..=MAX_SEEDED_WARM_MEMBERS).contains(&n) => warm_members = Some(n),
+                _ => tracing::warn!(val, "ignoring out-of-bounds oci cache warm_members"),
+            },
             "seed" => {
                 for raw_img in val.split('|') {
                     let raw_img = raw_img.trim();
@@ -128,11 +139,17 @@ pub fn parse_oci_cache_spec(raw: &str) -> Option<OciCacheConfig> {
     if max_entries == 0 {
         return None;
     }
+    let warm_members = warm_members.unwrap_or(if seed_images.is_empty() {
+        0
+    } else {
+        DEFAULT_SEEDED_WARM_MEMBERS
+    });
     Some(OciCacheConfig {
         max_entries,
         size_gib,
         refresh_hours,
         seed_images,
+        warm_members,
     })
 }
 
@@ -141,6 +158,55 @@ pub fn configured_oci_cache_config() -> Option<OciCacheConfig> {
     std::env::var(OCI_IMAGE_CACHE_SPEC_ENV)
         .ok()
         .and_then(|raw| parse_oci_cache_spec(&raw))
+}
+
+/// Returns the canonical image reference when `image_ref` resolves to one of
+/// `cache_cfg.seed_images` and seeded OCI warm-Pod pre-warming is enabled.
+pub fn match_seeded_oci_warm_image(cache_cfg: &OciCacheConfig, image_ref: &str) -> Option<String> {
+    if cache_cfg.warm_members <= 0 || cache_cfg.seed_images.is_empty() {
+        return None;
+    }
+    let canonical = normalize_public_oci_image(image_ref)?;
+    cache_cfg
+        .seed_images
+        .iter()
+        .any(|seed| seed == &canonical)
+        .then_some(canonical)
+}
+
+/// Picks the primary configured `standard` warm-pool shape (the active
+/// `standard` pool entry with the largest member count) used for seeded OCI
+/// image warm-Pod slots.
+pub fn primary_standard_oci_warm_shape<'a>(
+    pools: impl IntoIterator<Item = (crate::sandbox::warm_pool::ConfiguredShape, Option<&'a str>)>,
+    default_profile: &str,
+) -> Option<WorkspaceShape> {
+    pools
+        .into_iter()
+        .filter(|(configured, profile_override)| {
+            let profile = profile_override
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .unwrap_or(default_profile);
+            configured.members > 0 && profile == RUNTIME_PROFILE_STANDARD
+        })
+        .max_by_key(|(configured, _)| configured.members)
+        .map(|(configured, _)| configured.shape)
+}
+
+/// Renders identity-free [`TemplateOpts`] for a seeded public OCI image warm
+/// pool slot on `shape` (keeping `workspace_source_snapshot = None` so its
+/// `pool_revision` matches a plain user create for the same canonical image).
+pub fn render_seeded_oci_warm_pool_opts(
+    render_cfg: &KubernetesRenderConfig,
+    shape: WorkspaceShape,
+    canonical_image: &str,
+) -> anyhow::Result<crate::sandbox::template::TemplateOpts> {
+    let mut opts = render_cfg.pool_for_profile(shape, Some(RUNTIME_PROFILE_STANDARD))?;
+    opts.image = canonical_image.to_owned();
+    opts.workspace_source_snapshot = None;
+    opts.workspace_source_snapshot_min_gib = None;
+    Ok(opts)
 }
 
 /// Look up a ready cached `VolumeSnapshot` (`cw-ocicache-<16hex>`) for a public
@@ -685,12 +751,22 @@ mod tests {
         assert_eq!(cfg.max_entries, 16);
         assert_eq!(cfg.size_gib, 20);
         assert_eq!(cfg.refresh_hours, 6);
+        assert_eq!(cfg.warm_members, DEFAULT_SEEDED_WARM_MEMBERS);
         assert_eq!(
             cfg.seed_images,
             vec![
                 "docker.io/library/ubuntu:24.04".to_owned(),
                 "docker.io/library/alpine:3.21".to_owned(),
             ]
+        );
+        let explicit =
+            parse_oci_cache_spec("max_entries=16,size_gib=20,warm_members=0,seed=ubuntu:24.04")
+                .unwrap();
+        assert_eq!(explicit.warm_members, 0);
+        assert!(match_seeded_oci_warm_image(&explicit, "ubuntu:24.04").is_none());
+        assert_eq!(
+            match_seeded_oci_warm_image(&cfg, "ubuntu:24.04").as_deref(),
+            Some("docker.io/library/ubuntu:24.04")
         );
     }
 
@@ -782,5 +858,109 @@ mod tests {
             labels.get(OCI_CACHE_KEY_LABEL).map(String::as_str),
             Some(key)
         );
+    }
+
+    #[test]
+    fn render_seeded_oci_warm_slot_omits_pool_revision_env_and_matches_env_revision() {
+        crate::egress::gateway_check::assume_verified();
+        let cfg = SandboxWorkerCfg {
+            pod_namespace: "prod".to_owned(),
+            coordinator_url: "https://coord.example.com".to_owned(),
+            workspace_storage_class: "linstor-local".to_owned(),
+            runtime_profile: RUNTIME_PROFILE_STANDARD.to_owned(),
+            hosted_egress: crate::egress::own_mode::HostedEgress::on(
+                crate::sandbox::template::HostedEgressTemplate {
+                    stream_addr: "10.96.0.10:8089".to_owned(),
+                    binding_addr: "10.96.0.11:8087".to_owned(),
+                    fence_revision: "rev-1".to_owned(),
+                    derp_tls_port: 8443,
+                    gateway: crate::sandbox::template::GatewayPeer {
+                        namespace: "envoy-gateway".to_owned(),
+                        gateway_name: "codewire".to_owned(),
+                        gateway_namespace: "prod".to_owned(),
+                        port: 443,
+                    },
+                    gateway_addr: "10.96.0.12:443".to_owned(),
+                    derp_addr: "derp.example.com=10.96.0.13:8443".to_owned(),
+                    cluster_dns_ip: "10.96.0.10".to_owned(),
+                    udp_relay_peers: Vec::new(),
+                    oci_mirror_addr: None,
+                },
+            ),
+            standard_runtime: Some(
+                StandardRuntime::from_config(
+                    &format!("registry.example/pod-runtime@sha256:{}", "a".repeat(64)),
+                    &[crate::sandbox::runtime_config::WorkspaceDiskConfig {
+                        workspace_image: crate::sandbox::canonical_workspace_runtime_image()
+                            .to_owned(),
+                        disk_image: format!(
+                            "registry.example/workspace-disk@sha256:{}",
+                            "b".repeat(64)
+                        ),
+                        verity_root_hash: "c".repeat(64),
+                        verity_salt: "d".repeat(32),
+                        dm_verity_root_hash: None,
+                        dm_verity_data_blocks: None,
+                    }],
+                )
+                .unwrap()
+                .with_arbitrary_images(true),
+            ),
+            ..Default::default()
+        };
+        let render_cfg = KubernetesRenderConfig::from(&cfg);
+        let shape = WorkspaceShape {
+            cpu_millicores: 2000,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let canonical = "docker.io/library/ubuntu:24.04";
+        let opts = render_seeded_oci_warm_pool_opts(&render_cfg, shape, canonical).unwrap();
+        let wanted = crate::runtime::WantedPool {
+            configured: crate::sandbox::warm_pool::ConfiguredShape { shape, members: 2 },
+            profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+            allow_unpinned_images: false,
+        };
+        let desired =
+            crate::runtime::kubernetes::warm_pools::render_pool_from("sandboxes", &opts, &wanted)
+                .unwrap();
+        let slot = super::super::generate_slot_name(&desired.objects.name).unwrap();
+        let objects = super::super::render_direct_slot_objects(
+            "sandboxes",
+            &desired.objects.name,
+            &desired.objects.revision,
+            &slot,
+            &desired.objects.template,
+            None,
+        )
+        .unwrap();
+
+        let pod_spec = objects.pod.spec.as_ref().unwrap();
+        let ws = &pod_spec.containers[0];
+        let env = ws.env.as_deref().unwrap();
+        let find_env = |name: &str| {
+            env.iter()
+                .find(|e| e.name == name)
+                .and_then(|e| e.value.as_deref())
+        };
+        assert_eq!(find_env("CODEWIRE_IMAGE_SOURCE"), Some("oci-pull"));
+        assert_eq!(find_env("CODEWIRE_VM_STATE"), Some("new"));
+        assert_eq!(find_env("CODEWIRE_WORKSPACE_INIT"), Some("auto"));
+        assert_eq!(find_env("CODEWIRE_WORKSPACE_IMAGE"), Some(canonical));
+        assert_eq!(find_env("CODEWIRE_WORKSPACE_POOL_REVISION"), None);
+        assert_eq!(find_env(POD_RUNTIME_OCI_PULL_ONLY_ENV), None);
+        assert_eq!(
+            objects
+                .pod
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION))
+                .map(String::as_str),
+            Some(desired.objects.revision.as_str())
+        );
+        // Unclaimed warm slot carries no identity labels.
+        let labels = objects.pod.metadata.labels.as_ref().unwrap();
+        assert!(!labels.contains_key(crate::sandbox::LABEL_ENV_ID));
     }
 }

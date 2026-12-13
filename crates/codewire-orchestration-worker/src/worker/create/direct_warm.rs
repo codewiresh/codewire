@@ -82,9 +82,11 @@ pub struct DirectWarmPoolTarget {
     pub pool_revision: String,
 }
 
-/// Match an environment create against the configured direct warm pools,
-/// requiring exact rendering-revision equality between the environment's own
-/// rendering and the pool's identity-free rendering.
+/// Match an environment create against the configured direct warm pools
+/// (including seeded public OCI image warm-Pod pools from
+/// `CODEWIRE_OCI_IMAGE_CACHE_SPEC`), requiring exact rendering-revision
+/// equality between the environment's own rendering and the pool's
+/// identity-free rendering.
 pub fn match_direct_warm_pool(
     cfg: &SandboxWorkerCfg,
     env: &EnvironmentRow,
@@ -94,21 +96,102 @@ pub fn match_direct_warm_pool(
     if !direct_warm_pool_enabled() {
         return None;
     }
-    let wanted = pool_route::pool_candidate(cfg, env, image_ref, intent).ok()?;
     let namespace = cfg.sandbox_namespace.trim();
     if namespace.is_empty() {
         return None;
     }
     let render_cfg = KubernetesRenderConfig::from(cfg);
-    let desired = warm_pools::render_pool(&render_cfg, namespace, &wanted).ok()?;
-    let own_opts = render_cfg.environment(intent).ok()?;
+    match pool_route::pool_candidate(cfg, env, image_ref, intent) {
+        Ok(wanted) => {
+            let desired = warm_pools::render_pool(&render_cfg, namespace, &wanted).ok()?;
+            let own_opts = render_cfg.environment(intent).ok()?;
+            let own_rev = pool_revision(&render_sandbox_template(namespace, &own_opts)["spec"]);
+            if own_rev != desired.objects.revision {
+                return None;
+            }
+            Some(DirectWarmPoolTarget {
+                shape: shape_label(wanted.configured.shape),
+                runtime_profile: own_opts.runtime_profile_spec().profile,
+                pool_name: desired.objects.name,
+                pool_revision: desired.objects.revision,
+            })
+        }
+        Err(pool_route::ColdReason::Image) => {
+            match_seeded_oci_direct_warm_pool(cfg, &render_cfg, namespace, env, image_ref, intent)
+        }
+        Err(_) => None,
+    }
+}
+
+fn match_seeded_oci_direct_warm_pool(
+    cfg: &SandboxWorkerCfg,
+    render_cfg: &KubernetesRenderConfig,
+    namespace: &str,
+    env: &EnvironmentRow,
+    image_ref: &str,
+    intent: &RenderingIntent,
+) -> Option<DirectWarmPoolTarget> {
+    use crate::sandbox::direct_pool::oci_cache::{
+        configured_oci_cache_config, match_seeded_oci_warm_image, primary_standard_oci_warm_shape,
+        render_seeded_oci_warm_pool_opts,
+    };
+    use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+    use crate::sandbox::warm_pool::ConfiguredShape;
+
+    if env.isolation_tier != RUNTIME_PROFILE_STANDARD
+        || env.source_snapshot_id.is_some()
+        || intent.identity.source_snapshot_id.is_some()
+        || (env.dedicated_cpu
+            && cfg.cpu_sharing_ratio != crate::sandbox::template::CpuSharingRatio::NONE)
+        || !super::workspace_binding_configured(cfg)
+    {
+        return None;
+    }
+    let sr = cfg.standard_runtime.as_ref()?;
+    let cache_cfg = configured_oci_cache_config()?;
+    let canonical = match_seeded_oci_warm_image(&cache_cfg, image_ref)?;
+    if !sr.uses_oci_pull(&canonical) {
+        return None;
+    }
+    let resolved = cfg.configured_warm_pools().ok()??;
+    let primary_shape = primary_standard_oci_warm_shape(
+        resolved
+            .pools
+            .iter()
+            .map(|entry| (entry.configured, entry.profile.as_deref())),
+        cfg.runtime_profile.trim(),
+    )?;
+    if intent.shape != primary_shape {
+        return None;
+    }
+
+    let mut own_opts = render_cfg.environment(intent).ok()?;
+    if own_opts.runtime_profile_spec().profile != RUNTIME_PROFILE_STANDARD
+        || own_opts.workspace_source_snapshot.is_some()
+    {
+        return None;
+    }
+    // Canonicalize public OCI image aliases (e.g. `ubuntu:24.04` ->
+    // `docker.io/library/ubuntu:24.04`) so they match the seeded pool revision.
+    own_opts.image = canonical.clone();
+
+    let pool_opts = render_seeded_oci_warm_pool_opts(render_cfg, primary_shape, &canonical).ok()?;
+    let synthetic_wanted = crate::runtime::WantedPool {
+        configured: ConfiguredShape {
+            shape: primary_shape,
+            members: cache_cfg.warm_members,
+        },
+        profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+        allow_unpinned_images: cfg.allow_diagnostic_runtime,
+    };
+    let desired = warm_pools::render_pool_from(namespace, &pool_opts, &synthetic_wanted).ok()?;
     let own_rev = pool_revision(&render_sandbox_template(namespace, &own_opts)["spec"]);
     if own_rev != desired.objects.revision {
         return None;
     }
     Some(DirectWarmPoolTarget {
-        shape: shape_label(wanted.configured.shape),
-        runtime_profile: own_opts.runtime_profile_spec().profile,
+        shape: shape_label(primary_shape),
+        runtime_profile: RUNTIME_PROFILE_STANDARD.to_owned(),
         pool_name: desired.objects.name,
         pool_revision: desired.objects.revision,
     })

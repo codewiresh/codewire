@@ -280,7 +280,7 @@ spec:
         request.name.matches('^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}$')
     - name: standardOciPull
       expression: >-
-        (variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod &&
+        variables.standardPod &&
         variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
         c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE' && has(e.value) && e.value == 'oci-pull'))
     - name: isClearing
@@ -397,7 +397,7 @@ spec:
         dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
         variables.confidentialPod && c.name == 'workspace' && e.name in variables.confidentialEnvironment &&
         dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
-        (variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' &&
+        variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_IMAGE_SOURCE' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value == 'oci-pull' ||
         variables.standardOciPull && c.name == 'workspace' &&
@@ -576,15 +576,17 @@ spec:
         c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && !has(e.valueFrom) && has(e.value) && e.value in ['systemd', 'image']) &&
         !c.env.exists(e, e.name in ['CODEWIRE_IMAGE_SOURCE', 'CODEWIRE_VM_RESTORE_GENERATION', 'CODEWIRE_TAILNET_HOST_TERMINATED', 'CODEWIRE_SANDBOX_API_PROXY'])))))
       message: a direct confidential pod-runtime Pod runs with hosted egress on, a single workspace container with no init containers, codewire.sh/sev-snp=1, no codewire.sh/kvm, pinned image-disk at /image, downwardAPI init-data, 64Mi Memory runtime-state, workspace block device at /dev/codewire-workspace, and literal SEV-SNP env vars
-    # CODEWIRE_IMAGE_SOURCE is never set on unclaimed warm-pool Pods and may only
-    # be set to oci-pull on an identity-labeled standard direct Pod or an OCI
-    # image cache builder Pod.
+    # CODEWIRE_IMAGE_SOURCE may only be set to literal oci-pull on a standard
+    # direct Pod's workspace container (per-environment cold/start, seeded OCI
+    # cache warm-pool slot, or OCI image cache builder Pod). Unclaimed warm-pool
+    # slots stay under cw-direct-warm-pool + cw-egress Unbound isolation and
+    # omit CODEWIRE_WORKSPACE_POOL_REVISION so Kyverno's warmPool check stays false.
     - expression: >-
         !variables.isCreate ||
         variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_IMAGE_SOURCE' ||
-        ((variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' &&
+        (variables.standardPod && c.name == 'workspace' &&
         !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')))
-      message: CODEWIRE_IMAGE_SOURCE may only be set to oci-pull on an identity-labeled standard direct Pod or OCI cache builder Pod's workspace container
+      message: CODEWIRE_IMAGE_SOURCE may only be set to oci-pull on a standard direct Pod's workspace container
     # OCI image cache builder Pods must run in CODEWIRE_OCI_PULL_ONLY=true mode
     # and no other direct Pod may set CODEWIRE_OCI_PULL_ONLY.
     - expression: >-

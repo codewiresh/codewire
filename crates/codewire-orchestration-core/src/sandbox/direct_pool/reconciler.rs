@@ -8,13 +8,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod, TypedLocalObjectReference};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
 use sqlx::PgPool;
 
 use super::attest::{
     attest_warming_slot, expected_runtime_facts_from_template, pod_is_ready, pod_terminally_failed,
+};
+use super::oci_cache::{
+    configured_oci_cache_config, primary_standard_oci_warm_shape, render_seeded_oci_warm_pool_opts,
+};
+use super::oci_cache_store::{OciCacheState, list_oci_cache_entries};
+use super::snapshot_prebind::{
+    SNAPSHOT_PREBIND_MAX_WAIT, annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc,
+    wait_for_snapshot_pvc_bound,
 };
 use super::store::{
     DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, delete_slot_row, insert_warming_slot,
@@ -27,9 +35,11 @@ use crate::runtime::kubernetes::warm_pools::{
     image_cache_gate, member_reservation, node_budget, node_unfit, plan::MEMBER_MAX_AGE,
     pod_overhead, runtime_classes, selector_of, settle_budget,
 };
-use crate::runtime::{Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPools};
+use crate::runtime::{
+    Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPool, WantedPools,
+};
 use crate::sandbox::template::{RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, TemplateOpts};
-use crate::sandbox::warm_pool::shape_label;
+use crate::sandbox::warm_pool::{ConfiguredShape, shape_label};
 use crate::sandbox::{
     DIRECT_WARM_CLAIMED_NETWORK_POLICY, DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY,
     LABEL_ENV_ID,
@@ -67,7 +77,7 @@ const UNRECORDED_ORPHAN_GRACE: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct DirectPoolReconcilerState {
     budget: Option<(Budget, u8)>,
-    clamped: BTreeMap<(String, String), i32>,
+    clamped: BTreeMap<(String, String, String), i32>,
 }
 
 impl DirectPoolReconcilerState {
@@ -83,6 +93,9 @@ struct RenderedDirectPool {
     profile: String,
     opts: TemplateOpts,
     expected_runtime: RuntimeFacts,
+    /// Optional ready OCI image cache `VolumeSnapshot` (`cw-ocicache-<16hex>`)
+    /// used as the PVC `dataSource` for seeded custom-OCI warm-Pod slots.
+    source_snapshot_name: Option<String>,
 }
 
 /// Run one leader reconciliation pass for direct warm-Pod pools.
@@ -97,7 +110,8 @@ pub async fn reconcile_once(
 ) -> anyhow::Result<PoolPass> {
     let namespace = placement.namespace.as_str();
     let render_cfg = KubernetesRenderConfig::from(cfg);
-    let rendered = render_wanted_pools(&render_cfg, namespace, wanted)?;
+    let mut rendered = render_wanted_pools(&render_cfg, namespace, wanted)?;
+    append_seeded_oci_warm_pools(&render_cfg, cfg, pool, namespace, wanted, &mut rendered).await;
     let rendered_pools = RenderedPools {
         pools: rendered.iter().map(|p| p.desired.clone()).collect(),
         max_node_percent: wanted.max_host_percent,
@@ -163,17 +177,27 @@ pub async fn reconcile_once(
         .filter_map(|p| Some((p.metadata.name.clone()?, p)))
         .collect();
 
-    let by_pool_key: BTreeMap<(String, String), (&RenderedDirectPool, i32)> = rendered
+    let by_pool_key: BTreeMap<(String, String, String), (&RenderedDirectPool, i32)> = rendered
         .iter()
         .zip(allowed_targets.iter().copied())
-        .map(|(p, target)| ((p.shape.clone(), p.profile.clone()), (p, target)))
+        .map(|(p, target)| {
+            (
+                (
+                    p.shape.clone(),
+                    p.profile.clone(),
+                    p.desired.objects.name.clone(),
+                ),
+                (p, target),
+            )
+        })
         .collect();
 
     let now = Timestamp::now();
     let mut wrote = false;
 
     // 1. Evaluate warming & ready slots: promote attested warming slots, drain unhealthy/stale/excess.
-    let mut active_by_key: BTreeMap<(String, String), Vec<&WarmPoolSlotRow>> = BTreeMap::new();
+    let mut active_by_key: BTreeMap<(String, String, String), Vec<&WarmPoolSlotRow>> =
+        BTreeMap::new();
     let mut to_teardown: Vec<&WarmPoolSlotRow> = Vec::new();
     let mut in_flight_warming: usize = 0;
 
@@ -188,7 +212,11 @@ pub async fn reconcile_once(
             }
             DirectSlotState::Leased => {}
             DirectSlotState::Warming => {
-                let key = (slot.shape.clone(), slot.runtime_profile.clone());
+                let key = (
+                    slot.shape.clone(),
+                    slot.runtime_profile.clone(),
+                    slot.pool_name.clone(),
+                );
                 let matched = by_pool_key.get(&key).filter(|(p, target)| {
                     *target > 0
                         && p.desired.objects.name == slot.pool_name
@@ -267,7 +295,11 @@ pub async fn reconcile_once(
                 }
             }
             DirectSlotState::Ready => {
-                let key = (slot.shape.clone(), slot.runtime_profile.clone());
+                let key = (
+                    slot.shape.clone(),
+                    slot.runtime_profile.clone(),
+                    slot.pool_name.clone(),
+                );
                 let wanted_current = by_pool_key.get(&key).is_some_and(|(p, target)| {
                     *target > 0
                         && p.desired.objects.name == slot.pool_name
@@ -340,7 +372,11 @@ pub async fn reconcile_once(
         let mut create_queue: Vec<&RenderedDirectPool> = Vec::new();
         for (pool_def, target) in rendered.iter().zip(allowed_targets.iter().copied()) {
             let target = usize::try_from(target.max(0)).unwrap_or(0);
-            let key = (pool_def.shape.clone(), pool_def.profile.clone());
+            let key = (
+                pool_def.shape.clone(),
+                pool_def.profile.clone(),
+                pool_def.desired.objects.name.clone(),
+            );
             let current = active_by_key.get(&key).map_or(0, Vec::len);
             let needed = target.saturating_sub(current);
             for _ in 0..needed {
@@ -353,7 +389,8 @@ pub async fn reconcile_once(
 
         if !create_queue.is_empty() {
             let created =
-                create_slots_bounded(&pods_api, &pvcs_api, pool, namespace, &create_queue).await;
+                create_slots_bounded(client, &pods_api, &pvcs_api, pool, namespace, &create_queue)
+                    .await;
             if created > 0 {
                 wrote = true;
             }
@@ -413,9 +450,94 @@ fn render_wanted_pools(
             profile,
             opts,
             expected_runtime,
+            source_snapshot_name: None,
         });
     }
     Ok(out)
+}
+
+/// Appends pre-warmed direct `standard` pools for ready seeded public OCI
+/// images (from `CODEWIRE_OCI_IMAGE_CACHE_SPEC`) after the primary configured
+/// warm pools so primary pools always keep node-budget priority (#7140).
+async fn append_seeded_oci_warm_pools(
+    render_cfg: &KubernetesRenderConfig,
+    cfg: &SandboxWorkerCfg,
+    pool: &PgPool,
+    namespace: &str,
+    wanted: &WantedPools,
+    rendered: &mut Vec<RenderedDirectPool>,
+) {
+    let Some(cache_cfg) = configured_oci_cache_config() else {
+        return;
+    };
+    if cache_cfg.warm_members <= 0 || cache_cfg.seed_images.is_empty() {
+        return;
+    }
+    let Some(sr) = cfg.standard_runtime.as_ref() else {
+        return;
+    };
+    let Some(shape) = primary_standard_oci_warm_shape(
+        wanted
+            .pools
+            .iter()
+            .map(|entry| (entry.configured, entry.profile.as_deref())),
+        cfg.runtime_profile.trim(),
+    ) else {
+        return;
+    };
+    let entries = match list_oci_cache_entries(pool, namespace).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(namespace, error = %error, "direct warm pool: failed to list oci cache entries for seeded warm pools");
+            return;
+        }
+    };
+    let storage_class = cfg.workspace_storage_class.trim();
+    let max_size_gib = i32::try_from(shape.disk_gib).unwrap_or(i32::MAX);
+    for seed_image in &cache_cfg.seed_images {
+        if !sr.uses_oci_pull(seed_image) {
+            continue;
+        }
+        let Some(entry) = entries.iter().find(|e| {
+            e.canonical_image == *seed_image
+                && e.storage_class == storage_class
+                && e.state == OciCacheState::Ready.as_str()
+                && e.size_gib <= max_size_gib
+        }) else {
+            continue;
+        };
+        let opts = match render_seeded_oci_warm_pool_opts(render_cfg, shape, seed_image) {
+            Ok(opts) => opts,
+            Err(error) => {
+                tracing::warn!(image = %seed_image, error = %format!("{error:#}"), "direct warm pool: failed to render seeded OCI pool opts");
+                continue;
+            }
+        };
+        let synthetic_wanted = WantedPool {
+            configured: ConfiguredShape {
+                shape,
+                members: cache_cfg.warm_members,
+            },
+            profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+            allow_unpinned_images: cfg.allow_diagnostic_runtime,
+        };
+        let desired = match warm_pools::render_pool_from(namespace, &opts, &synthetic_wanted) {
+            Ok(desired) => desired,
+            Err(error) => {
+                tracing::warn!(image = %seed_image, error = %format!("{error:#}"), "direct warm pool: failed to render seeded OCI pool");
+                continue;
+            }
+        };
+        let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
+        rendered.push(RenderedDirectPool {
+            desired,
+            shape: shape_label(shape),
+            profile: RUNTIME_PROFILE_STANDARD.to_owned(),
+            opts,
+            expected_runtime,
+            source_snapshot_name: Some(entry.snapshot_name.clone()),
+        });
+    }
 }
 
 /// Whether `pod` in the sandbox namespace is an active non-pool workload
@@ -487,7 +609,11 @@ async fn compute_targets(
     let effective_budget = settled_budget.min_with(headroom_budget);
     let allowed = clamp_members(&rendered_pools.pools, &reservations, effective_budget);
     for (pool_def, &target) in rendered.iter().zip(&allowed) {
-        let key = (pool_def.shape.clone(), pool_def.profile.clone());
+        let key = (
+            pool_def.shape.clone(),
+            pool_def.profile.clone(),
+            pool_def.desired.objects.name.clone(),
+        );
         let configured = pool_def.desired.configured.members;
         if target < configured && state.clamped.get(&key) != Some(&target) {
             tracing::info!(
@@ -751,6 +877,7 @@ async fn sweep_unrecorded_orphans(
 }
 
 async fn create_slots_bounded(
+    client: &kube::Client,
     pods_api: &Api<Pod>,
     pvcs_api: &Api<PersistentVolumeClaim>,
     pool: &PgPool,
@@ -761,7 +888,7 @@ async fn create_slots_bounded(
     for chunk in queue.chunks(CREATE_CONCURRENCY) {
         let futs = chunk
             .iter()
-            .map(|pool_def| create_one_slot(pods_api, pvcs_api, pool, namespace, pool_def));
+            .map(|pool_def| create_one_slot(client, pods_api, pvcs_api, pool, namespace, pool_def));
         let results = futures::future::join_all(futs).await;
         for result in results {
             match result {
@@ -776,6 +903,7 @@ async fn create_slots_bounded(
 }
 
 async fn create_one_slot(
+    client: &kube::Client,
     pods_api: &Api<Pod>,
     pvcs_api: &Api<PersistentVolumeClaim>,
     pool: &PgPool,
@@ -785,7 +913,7 @@ async fn create_one_slot(
     let pool_name = &pool_def.desired.objects.name;
     let pool_revision = &pool_def.desired.objects.revision;
     let slot = generate_slot_name(pool_name)?;
-    let objects = render_direct_slot_objects(
+    let mut objects = render_direct_slot_objects(
         namespace,
         pool_name,
         pool_revision,
@@ -793,6 +921,24 @@ async fn create_one_slot(
         &pool_def.desired.objects.template,
         None,
     )?;
+
+    let prebind_snapshot = if let Some(snapshot_name) = pool_def.source_snapshot_name.as_deref() {
+        if let Some(spec) = objects.pvc.spec.as_mut() {
+            spec.data_source = Some(TypedLocalObjectReference {
+                api_group: Some("snapshot.storage.k8s.io".to_owned()),
+                kind: "VolumeSnapshot".to_owned(),
+                name: snapshot_name.to_owned(),
+            });
+        }
+        if let Some(selected_node) = pick_storage_node_for_snapshot_pvc(client, true).await {
+            annotate_pvc_selected_node(&mut objects.pvc, &selected_node);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     let created_pvc = pvcs_api
         .create(&PostParams::default(), &objects.pvc)
@@ -807,6 +953,19 @@ async fn create_one_slot(
                 objects.pvc_name
             )
         })?;
+
+    if prebind_snapshot
+        && let Err(error) = wait_for_snapshot_pvc_bound(
+            pvcs_api,
+            &objects.pvc_name,
+            &pvc_uid,
+            SNAPSHOT_PREBIND_MAX_WAIT,
+        )
+        .await
+    {
+        let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+        return Err(error);
+    }
 
     let created_pod = match pods_api.create(&PostParams::default(), &objects.pod).await {
         Ok(pod) => pod,
