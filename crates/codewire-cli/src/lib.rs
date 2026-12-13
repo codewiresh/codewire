@@ -567,6 +567,9 @@ enum Command {
     #[command(name = "__native-mesh-enrollment-broker", hide = true)]
     NativeMeshEnrollmentBroker(NativeMeshEnrollmentBrokerArgs),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(name = "__native-mesh-peer-bridge", hide = true)]
+    NativeMeshPeerBridge(NativeMeshPeerBridgeArgs),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(name = "__local-credential-authority", hide = true)]
     LocalCredentialAuthority(LocalCredentialAuthorityArgs),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1060,6 +1063,8 @@ where
         Command::NativeMeshTransport(args) => run_native_mesh_transport(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::NativeMeshEnrollmentBroker(args) => run_native_mesh_enrollment_broker(args).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::NativeMeshPeerBridge(args) => run_native_mesh_peer_bridge(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::LocalCredentialAuthority(args) => run_local_credential_authority(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -620,6 +620,7 @@ pub(crate) fn mesh_attachment_to_proto(
             .map(|port| u32::from(*port))
             .collect(),
         auth_source: mesh_auth_source_to_proto(attachment.auth_source) as i32,
+        network_access: attachment.network_access.clone().unwrap_or_default(),
     })
 }
 

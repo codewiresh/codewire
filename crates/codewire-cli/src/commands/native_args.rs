@@ -105,3 +105,19 @@ pub(crate) struct NativeMeshEnrollmentBrokerArgs {
     #[arg(long)]
     pub(crate) platform_config_dir: PathBuf,
 }
+
+#[derive(Debug, Args)]
+pub(crate) struct NativeMeshPeerBridgeArgs {
+    #[arg(long)]
+    pub(crate) environment_id: String,
+    #[arg(long)]
+    pub(crate) generation: u64,
+    #[arg(long)]
+    pub(crate) bridge_socket: PathBuf,
+    #[arg(long)]
+    pub(crate) guest_socket: PathBuf,
+    #[arg(long)]
+    pub(crate) mesh_data_dir: PathBuf,
+    #[arg(long)]
+    pub(crate) platform_config_dir: PathBuf,
+}

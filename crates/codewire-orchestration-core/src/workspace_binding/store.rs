@@ -1088,15 +1088,15 @@ impl BindingStore for PgBindingStore {
         }
         let row: Option<Row> = sqlx::query_as(
             r#"SELECT m.org_id,
-                      m.from_peer_id,
-                      ef.created_by AS from_peer_creator_user_id,
+                      COALESCE(m.from_peer_id, '') AS from_peer_id,
+                      COALESCE(ef.created_by, m.from_user_id) AS from_peer_creator_user_id,
                       m.to_peer_id,
                       COALESCE(NULLIF(m.to_peer_name, ''), ma_to.node_name, et.name, m.to_peer_id) AS to_peer_name,
                       m.to_session_id,
                       m.notify_sender_session,
                       (m.reply_delivered_at IS NOT NULL) AS already_delivered
                  FROM mesh_agent_messages m
-                 JOIN environments ef ON ef.id = m.from_peer_id
+                 LEFT JOIN environments ef ON ef.id = m.from_peer_id
                  JOIN environments et ON et.id = m.to_peer_id
                  LEFT JOIN environment_mesh_attachments ma_to ON ma_to.environment_id = m.to_peer_id
                 WHERE m.message_id = $1

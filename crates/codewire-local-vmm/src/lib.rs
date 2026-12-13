@@ -63,10 +63,14 @@ mod lifecycle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod local_https;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod local_mesh_guest;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod mesh_enrollment;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod mesh_ingress;
 mod mesh_ingress_ack;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod mesh_peer_bridge;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod mesh_process;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

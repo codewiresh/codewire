@@ -3116,6 +3116,7 @@ mod tests {
                 node_name: "dev".to_owned(),
                 guest_ports: vec![3_000, 8_080],
                 auth_source: v1::MeshEnrollmentAuthSource::StandaloneLocal as i32,
+                ..Default::default()
             }),
             ..Default::default()
         };

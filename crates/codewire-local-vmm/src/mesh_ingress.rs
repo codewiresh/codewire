@@ -103,6 +103,8 @@ pub struct MeshAttachment {
     pub network_id: String,
     pub node_name: String,
     pub guest_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<String>,
 }
 
 impl MeshAttachment {
@@ -141,7 +143,13 @@ impl MeshAttachment {
             node_name: canonical_mesh_node_name(node_name)
                 .ok_or(MeshIngressError::InvalidAttachment)?,
             guest_ports: canonical_mesh_ingress_ports(guest_ports)?,
+            network_access: None,
         })
+    }
+
+    pub fn with_network_access(mut self, raw: Option<&str>) -> Result<Self, MeshIngressError> {
+        self.network_access = canonical_mesh_network_access(raw)?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), MeshIngressError> {
@@ -152,11 +160,26 @@ impl MeshAttachment {
             &self.network_id,
             &self.node_name,
             self.guest_ports.iter().copied(),
-        )?;
+        )?
+        .with_network_access(self.network_access.as_deref())?;
         if canonical != *self {
             return Err(MeshIngressError::InvalidAttachment);
         }
         Ok(())
+    }
+}
+
+fn canonical_mesh_network_access(raw: Option<&str>) -> Result<Option<String>, MeshIngressError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed {
+        "ports" | "managed" | "commands" => Ok(Some(trimmed.to_owned())),
+        _ => Err(MeshIngressError::InvalidAttachment),
     }
 }
 

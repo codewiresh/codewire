@@ -287,6 +287,16 @@ mod tests {
             )
             .is_err()
         );
+        for local_bridge_only in [
+            "/codewire.v1.MeshPeerService/HeartbeatLocalMeshPeer",
+            "/codewire.v1.MeshPeerService/PollLocalMeshPeerTask",
+            "/codewire.v1.MeshPeerService/CompleteLocalMeshPeerTask",
+        ] {
+            assert!(
+                require_sandbox_capability(commands, local_bridge_only).is_err(),
+                "expected {local_bridge_only} to be refused for sandbox tokens"
+            );
+        }
     }
 
     #[test]

@@ -94,6 +94,7 @@ fn complete_environment() -> EnvironmentRecord {
         network_id: "synthetic-network".to_owned(),
         node_name: "dev".to_owned(),
         guest_ports: vec![3_000],
+        network_access: None,
     });
     environment.project_spec_json = Some(b"{}".to_vec());
     environment.project_spec_sha256 = Some("d".repeat(64));

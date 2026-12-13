@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .mesh_peer_pb2 import ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse, ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse
+from .mesh_peer_pb2 import CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse, ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse, ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -63,6 +63,15 @@ class MeshPeerService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def list_mesh_network_summaries(self, request: ListMeshNetworkSummariesRequest, ctx: RequestContext[ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse]) -> ListMeshNetworkSummariesResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def heartbeat_local_mesh_peer(self, request: HeartbeatLocalMeshPeerRequest, ctx: RequestContext[HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse]) -> HeartbeatLocalMeshPeerResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def poll_local_mesh_peer_task(self, request: PollLocalMeshPeerTaskRequest, ctx: RequestContext[PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse]) -> PollLocalMeshPeerTaskResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def complete_local_mesh_peer_task(self, request: CompleteLocalMeshPeerTaskRequest, ctx: RequestContext[CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse]) -> CompleteLocalMeshPeerTaskResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -178,6 +187,36 @@ class MeshPeerServiceASGIApplication(ConnectASGIApplication[MeshPeerService]):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=svc.list_mesh_network_summaries,
+                ),
+                "/codewire.v1.MeshPeerService/HeartbeatLocalMeshPeer": Endpoint.unary(
+                    method=MethodInfo(
+                        name="HeartbeatLocalMeshPeer",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=HeartbeatLocalMeshPeerRequest,
+                        output=HeartbeatLocalMeshPeerResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.heartbeat_local_mesh_peer,
+                ),
+                "/codewire.v1.MeshPeerService/PollLocalMeshPeerTask": Endpoint.unary(
+                    method=MethodInfo(
+                        name="PollLocalMeshPeerTask",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=PollLocalMeshPeerTaskRequest,
+                        output=PollLocalMeshPeerTaskResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.poll_local_mesh_peer_task,
+                ),
+                "/codewire.v1.MeshPeerService/CompleteLocalMeshPeerTask": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CompleteLocalMeshPeerTask",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=CompleteLocalMeshPeerTaskRequest,
+                        output=CompleteLocalMeshPeerTaskResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.complete_local_mesh_peer_task,
                 ),
             },
             interceptors=interceptors,
@@ -429,6 +468,66 @@ class MeshPeerServiceClient(ConnectClient):
             use_get=use_get,
         )
 
+    async def heartbeat_local_mesh_peer(
+        self,
+        request: HeartbeatLocalMeshPeerRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> HeartbeatLocalMeshPeerResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="HeartbeatLocalMeshPeer",
+                service_name="codewire.v1.MeshPeerService",
+                input=HeartbeatLocalMeshPeerRequest,
+                output=HeartbeatLocalMeshPeerResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def poll_local_mesh_peer_task(
+        self,
+        request: PollLocalMeshPeerTaskRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> PollLocalMeshPeerTaskResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="PollLocalMeshPeerTask",
+                service_name="codewire.v1.MeshPeerService",
+                input=PollLocalMeshPeerTaskRequest,
+                output=PollLocalMeshPeerTaskResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def complete_local_mesh_peer_task(
+        self,
+        request: CompleteLocalMeshPeerTaskRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteLocalMeshPeerTaskResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteLocalMeshPeerTask",
+                service_name="codewire.v1.MeshPeerService",
+                input=CompleteLocalMeshPeerTaskRequest,
+                output=CompleteLocalMeshPeerTaskResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class MeshPeerServiceSync(Protocol):
     def list_mesh_peers(self, request: ListMeshPeersRequest, ctx: RequestContext[ListMeshPeersRequest, ListMeshPeersResponse]) -> ListMeshPeersResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -458,6 +557,15 @@ class MeshPeerServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def list_mesh_network_summaries(self, request: ListMeshNetworkSummariesRequest, ctx: RequestContext[ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse]) -> ListMeshNetworkSummariesResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def heartbeat_local_mesh_peer(self, request: HeartbeatLocalMeshPeerRequest, ctx: RequestContext[HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse]) -> HeartbeatLocalMeshPeerResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def poll_local_mesh_peer_task(self, request: PollLocalMeshPeerTaskRequest, ctx: RequestContext[PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse]) -> PollLocalMeshPeerTaskResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def complete_local_mesh_peer_task(self, request: CompleteLocalMeshPeerTaskRequest, ctx: RequestContext[CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse]) -> CompleteLocalMeshPeerTaskResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -571,6 +679,36 @@ class MeshPeerServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=service.list_mesh_network_summaries,
+                ),
+                "/codewire.v1.MeshPeerService/HeartbeatLocalMeshPeer": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="HeartbeatLocalMeshPeer",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=HeartbeatLocalMeshPeerRequest,
+                        output=HeartbeatLocalMeshPeerResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.heartbeat_local_mesh_peer,
+                ),
+                "/codewire.v1.MeshPeerService/PollLocalMeshPeerTask": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="PollLocalMeshPeerTask",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=PollLocalMeshPeerTaskRequest,
+                        output=PollLocalMeshPeerTaskResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.poll_local_mesh_peer_task,
+                ),
+                "/codewire.v1.MeshPeerService/CompleteLocalMeshPeerTask": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CompleteLocalMeshPeerTask",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=CompleteLocalMeshPeerTaskRequest,
+                        output=CompleteLocalMeshPeerTaskResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.complete_local_mesh_peer_task,
                 ),
             },
             interceptors=interceptors,
@@ -811,4 +949,61 @@ class MeshPeerServiceClientSync(ConnectClientSync):
             headers=headers,
             timeout_ms=timeout_ms,
             use_get=use_get,
+        )
+    def heartbeat_local_mesh_peer(
+        self,
+        request: HeartbeatLocalMeshPeerRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> HeartbeatLocalMeshPeerResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="HeartbeatLocalMeshPeer",
+                service_name="codewire.v1.MeshPeerService",
+                input=HeartbeatLocalMeshPeerRequest,
+                output=HeartbeatLocalMeshPeerResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def poll_local_mesh_peer_task(
+        self,
+        request: PollLocalMeshPeerTaskRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> PollLocalMeshPeerTaskResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="PollLocalMeshPeerTask",
+                service_name="codewire.v1.MeshPeerService",
+                input=PollLocalMeshPeerTaskRequest,
+                output=PollLocalMeshPeerTaskResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def complete_local_mesh_peer_task(
+        self,
+        request: CompleteLocalMeshPeerTaskRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteLocalMeshPeerTaskResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteLocalMeshPeerTask",
+                service_name="codewire.v1.MeshPeerService",
+                input=CompleteLocalMeshPeerTaskRequest,
+                output=CompleteLocalMeshPeerTaskResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
         )

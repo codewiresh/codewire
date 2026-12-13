@@ -20,6 +20,7 @@ mod commands;
 mod database_tests;
 mod host_managed;
 mod inbox;
+pub mod local_peers;
 mod messages;
 mod peers;
 mod policy;
@@ -40,6 +41,10 @@ use crate::workspace_binding::MeshReplyTarget;
 
 pub use commands::{exec_mesh_peer_command, launch_mesh_peer_session};
 pub use inbox::read_self_inbox;
+pub use local_peers::{
+    LocalMeshPeerHub, complete_local_mesh_peer_task, heartbeat_local_mesh_peer,
+    poll_local_mesh_peer_task,
+};
 pub use messages::{get_mesh_message, send_mesh_message};
 pub use peers::{list_mesh_peers, list_self_sessions};
 pub use policy::{

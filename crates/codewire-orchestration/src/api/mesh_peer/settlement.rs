@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::host_managed::{
     is_host_placed_environment, notify_host_sender, read_single_host_managed_message_record,
 };
+use super::local_peers::notify_local_sender;
 use super::messages::{MeshMessageRow, fetch_mesh_message_row};
 use super::{
     ManagedRecordState, format_mesh_reply_notification, is_running_environment_state,
@@ -150,15 +151,15 @@ pub(super) async fn settle_mesh_message_in_pool(
     }
     let row: Option<SettlementRow> = sqlx::query_as(
         r#"SELECT m.org_id,
-                  m.from_peer_id,
-                  ef.created_by AS from_peer_creator_user_id,
+                  COALESCE(m.from_peer_id, '') AS from_peer_id,
+                  COALESCE(ef.created_by, m.from_user_id) AS from_peer_creator_user_id,
                   m.to_peer_id,
                   COALESCE(NULLIF(m.to_peer_name, ''), ma_to.node_name, et.name, m.to_peer_id) AS to_peer_name,
                   m.to_session_id,
                   m.notify_sender_session,
                   (m.reply_delivered_at IS NOT NULL) AS already_delivered
              FROM mesh_agent_messages m
-             JOIN environments ef ON ef.id = m.from_peer_id
+             LEFT JOIN environments ef ON ef.id = m.from_peer_id
              JOIN environments et ON et.id = m.to_peer_id
              LEFT JOIN environment_mesh_attachments ma_to ON ma_to.environment_id = m.to_peer_id
             WHERE m.message_id = $1
@@ -371,6 +372,25 @@ impl MeshReplyNotifier for OrchestrationMeshReplyNotifier {
         let Some(notify_session) = target.notify_sender_session.as_deref() else {
             return;
         };
+        if let Some(from_local_peer_id) = self
+            .state
+            .local_mesh_peers
+            .local_sender_for_message(&target.message_id)
+        {
+            notify_local_sender(
+                &self.state,
+                &from_local_peer_id,
+                target,
+                terminal_state,
+                reply_text,
+                error_reason,
+            )
+            .await;
+            return;
+        }
+        if target.from_peer_id.is_empty() {
+            return;
+        }
         let user = AuthUser {
             user_id: target.from_peer_creator_user_id.clone(),
             org_id: Some(target.org_id.clone()),

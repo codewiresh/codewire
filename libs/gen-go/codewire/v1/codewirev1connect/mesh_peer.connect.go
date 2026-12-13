@@ -63,6 +63,15 @@ const (
 	// MeshPeerServiceListMeshNetworkSummariesProcedure is the fully-qualified name of the
 	// MeshPeerService's ListMeshNetworkSummaries RPC.
 	MeshPeerServiceListMeshNetworkSummariesProcedure = "/codewire.v1.MeshPeerService/ListMeshNetworkSummaries"
+	// MeshPeerServiceHeartbeatLocalMeshPeerProcedure is the fully-qualified name of the
+	// MeshPeerService's HeartbeatLocalMeshPeer RPC.
+	MeshPeerServiceHeartbeatLocalMeshPeerProcedure = "/codewire.v1.MeshPeerService/HeartbeatLocalMeshPeer"
+	// MeshPeerServicePollLocalMeshPeerTaskProcedure is the fully-qualified name of the
+	// MeshPeerService's PollLocalMeshPeerTask RPC.
+	MeshPeerServicePollLocalMeshPeerTaskProcedure = "/codewire.v1.MeshPeerService/PollLocalMeshPeerTask"
+	// MeshPeerServiceCompleteLocalMeshPeerTaskProcedure is the fully-qualified name of the
+	// MeshPeerService's CompleteLocalMeshPeerTask RPC.
+	MeshPeerServiceCompleteLocalMeshPeerTaskProcedure = "/codewire.v1.MeshPeerService/CompleteLocalMeshPeerTask"
 )
 
 // MeshPeerServiceClient is a client for the codewire.v1.MeshPeerService service.
@@ -96,6 +105,16 @@ type MeshPeerServiceClient interface {
 	// configured policies and active environment attachments) with their access
 	// policy and attached/online peer counts (#7478).
 	ListMeshNetworkSummaries(context.Context, *connect.Request[v1.ListMeshNetworkSummariesRequest]) (*connect.Response[v1.ListMeshNetworkSummariesResponse], error)
+	// Registers or refreshes an active host-side Mesh peer bridge for a Local VM
+	// or Trusted Local Host owned by the authenticated user (#7478).
+	HeartbeatLocalMeshPeer(context.Context, *connect.Request[v1.HeartbeatLocalMeshPeerRequest]) (*connect.Response[v1.HeartbeatLocalMeshPeerResponse], error)
+	// Bounded long-poll (0..=10s) used by a host-side Mesh peer bridge to claim
+	// the next inbound peer operation targeting its Local VM or Trusted Local
+	// Host (#7478).
+	PollLocalMeshPeerTask(context.Context, *connect.Request[v1.PollLocalMeshPeerTaskRequest]) (*connect.Response[v1.PollLocalMeshPeerTaskResponse], error)
+	// Reports completion of an inbound peer operation previously claimed via
+	// PollLocalMeshPeerTask (#7478).
+	CompleteLocalMeshPeerTask(context.Context, *connect.Request[v1.CompleteLocalMeshPeerTaskRequest]) (*connect.Response[v1.CompleteLocalMeshPeerTaskResponse], error)
 }
 
 // NewMeshPeerServiceClient constructs a client for the codewire.v1.MeshPeerService service. By
@@ -175,21 +194,42 @@ func NewMeshPeerServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		heartbeatLocalMeshPeer: connect.NewClient[v1.HeartbeatLocalMeshPeerRequest, v1.HeartbeatLocalMeshPeerResponse](
+			httpClient,
+			baseURL+MeshPeerServiceHeartbeatLocalMeshPeerProcedure,
+			connect.WithSchema(meshPeerServiceMethods.ByName("HeartbeatLocalMeshPeer")),
+			connect.WithClientOptions(opts...),
+		),
+		pollLocalMeshPeerTask: connect.NewClient[v1.PollLocalMeshPeerTaskRequest, v1.PollLocalMeshPeerTaskResponse](
+			httpClient,
+			baseURL+MeshPeerServicePollLocalMeshPeerTaskProcedure,
+			connect.WithSchema(meshPeerServiceMethods.ByName("PollLocalMeshPeerTask")),
+			connect.WithClientOptions(opts...),
+		),
+		completeLocalMeshPeerTask: connect.NewClient[v1.CompleteLocalMeshPeerTaskRequest, v1.CompleteLocalMeshPeerTaskResponse](
+			httpClient,
+			baseURL+MeshPeerServiceCompleteLocalMeshPeerTaskProcedure,
+			connect.WithSchema(meshPeerServiceMethods.ByName("CompleteLocalMeshPeerTask")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // meshPeerServiceClient implements MeshPeerServiceClient.
 type meshPeerServiceClient struct {
-	listMeshPeers            *connect.Client[v1.ListMeshPeersRequest, v1.ListMeshPeersResponse]
-	sendMeshMessage          *connect.Client[v1.SendMeshMessageRequest, v1.SendMeshMessageResponse]
-	getMeshMessage           *connect.Client[v1.GetMeshMessageRequest, v1.GetMeshMessageResponse]
-	listSelfSessions         *connect.Client[v1.ListSelfSessionsRequest, v1.ListSelfSessionsResponse]
-	readSelfInbox            *connect.Client[v1.ReadSelfInboxRequest, v1.ReadSelfInboxResponse]
-	execMeshPeerCommand      *connect.Client[v1.ExecMeshPeerCommandRequest, v1.ExecMeshPeerCommandResponse]
-	launchMeshPeerSession    *connect.Client[v1.LaunchMeshPeerSessionRequest, v1.LaunchMeshPeerSessionResponse]
-	getMeshNetworkPolicy     *connect.Client[v1.GetMeshNetworkPolicyRequest, v1.GetMeshNetworkPolicyResponse]
-	updateMeshNetworkPolicy  *connect.Client[v1.UpdateMeshNetworkPolicyRequest, v1.UpdateMeshNetworkPolicyResponse]
-	listMeshNetworkSummaries *connect.Client[v1.ListMeshNetworkSummariesRequest, v1.ListMeshNetworkSummariesResponse]
+	listMeshPeers             *connect.Client[v1.ListMeshPeersRequest, v1.ListMeshPeersResponse]
+	sendMeshMessage           *connect.Client[v1.SendMeshMessageRequest, v1.SendMeshMessageResponse]
+	getMeshMessage            *connect.Client[v1.GetMeshMessageRequest, v1.GetMeshMessageResponse]
+	listSelfSessions          *connect.Client[v1.ListSelfSessionsRequest, v1.ListSelfSessionsResponse]
+	readSelfInbox             *connect.Client[v1.ReadSelfInboxRequest, v1.ReadSelfInboxResponse]
+	execMeshPeerCommand       *connect.Client[v1.ExecMeshPeerCommandRequest, v1.ExecMeshPeerCommandResponse]
+	launchMeshPeerSession     *connect.Client[v1.LaunchMeshPeerSessionRequest, v1.LaunchMeshPeerSessionResponse]
+	getMeshNetworkPolicy      *connect.Client[v1.GetMeshNetworkPolicyRequest, v1.GetMeshNetworkPolicyResponse]
+	updateMeshNetworkPolicy   *connect.Client[v1.UpdateMeshNetworkPolicyRequest, v1.UpdateMeshNetworkPolicyResponse]
+	listMeshNetworkSummaries  *connect.Client[v1.ListMeshNetworkSummariesRequest, v1.ListMeshNetworkSummariesResponse]
+	heartbeatLocalMeshPeer    *connect.Client[v1.HeartbeatLocalMeshPeerRequest, v1.HeartbeatLocalMeshPeerResponse]
+	pollLocalMeshPeerTask     *connect.Client[v1.PollLocalMeshPeerTaskRequest, v1.PollLocalMeshPeerTaskResponse]
+	completeLocalMeshPeerTask *connect.Client[v1.CompleteLocalMeshPeerTaskRequest, v1.CompleteLocalMeshPeerTaskResponse]
 }
 
 // ListMeshPeers calls codewire.v1.MeshPeerService.ListMeshPeers.
@@ -242,6 +282,21 @@ func (c *meshPeerServiceClient) ListMeshNetworkSummaries(ctx context.Context, re
 	return c.listMeshNetworkSummaries.CallUnary(ctx, req)
 }
 
+// HeartbeatLocalMeshPeer calls codewire.v1.MeshPeerService.HeartbeatLocalMeshPeer.
+func (c *meshPeerServiceClient) HeartbeatLocalMeshPeer(ctx context.Context, req *connect.Request[v1.HeartbeatLocalMeshPeerRequest]) (*connect.Response[v1.HeartbeatLocalMeshPeerResponse], error) {
+	return c.heartbeatLocalMeshPeer.CallUnary(ctx, req)
+}
+
+// PollLocalMeshPeerTask calls codewire.v1.MeshPeerService.PollLocalMeshPeerTask.
+func (c *meshPeerServiceClient) PollLocalMeshPeerTask(ctx context.Context, req *connect.Request[v1.PollLocalMeshPeerTaskRequest]) (*connect.Response[v1.PollLocalMeshPeerTaskResponse], error) {
+	return c.pollLocalMeshPeerTask.CallUnary(ctx, req)
+}
+
+// CompleteLocalMeshPeerTask calls codewire.v1.MeshPeerService.CompleteLocalMeshPeerTask.
+func (c *meshPeerServiceClient) CompleteLocalMeshPeerTask(ctx context.Context, req *connect.Request[v1.CompleteLocalMeshPeerTaskRequest]) (*connect.Response[v1.CompleteLocalMeshPeerTaskResponse], error) {
+	return c.completeLocalMeshPeerTask.CallUnary(ctx, req)
+}
+
 // MeshPeerServiceHandler is an implementation of the codewire.v1.MeshPeerService service.
 type MeshPeerServiceHandler interface {
 	// Lists peers on the caller's active Mesh network that the caller is
@@ -273,6 +328,16 @@ type MeshPeerServiceHandler interface {
 	// configured policies and active environment attachments) with their access
 	// policy and attached/online peer counts (#7478).
 	ListMeshNetworkSummaries(context.Context, *connect.Request[v1.ListMeshNetworkSummariesRequest]) (*connect.Response[v1.ListMeshNetworkSummariesResponse], error)
+	// Registers or refreshes an active host-side Mesh peer bridge for a Local VM
+	// or Trusted Local Host owned by the authenticated user (#7478).
+	HeartbeatLocalMeshPeer(context.Context, *connect.Request[v1.HeartbeatLocalMeshPeerRequest]) (*connect.Response[v1.HeartbeatLocalMeshPeerResponse], error)
+	// Bounded long-poll (0..=10s) used by a host-side Mesh peer bridge to claim
+	// the next inbound peer operation targeting its Local VM or Trusted Local
+	// Host (#7478).
+	PollLocalMeshPeerTask(context.Context, *connect.Request[v1.PollLocalMeshPeerTaskRequest]) (*connect.Response[v1.PollLocalMeshPeerTaskResponse], error)
+	// Reports completion of an inbound peer operation previously claimed via
+	// PollLocalMeshPeerTask (#7478).
+	CompleteLocalMeshPeerTask(context.Context, *connect.Request[v1.CompleteLocalMeshPeerTaskRequest]) (*connect.Response[v1.CompleteLocalMeshPeerTaskResponse], error)
 }
 
 // NewMeshPeerServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -348,6 +413,24 @@ func NewMeshPeerServiceHandler(svc MeshPeerServiceHandler, opts ...connect.Handl
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	meshPeerServiceHeartbeatLocalMeshPeerHandler := connect.NewUnaryHandler(
+		MeshPeerServiceHeartbeatLocalMeshPeerProcedure,
+		svc.HeartbeatLocalMeshPeer,
+		connect.WithSchema(meshPeerServiceMethods.ByName("HeartbeatLocalMeshPeer")),
+		connect.WithHandlerOptions(opts...),
+	)
+	meshPeerServicePollLocalMeshPeerTaskHandler := connect.NewUnaryHandler(
+		MeshPeerServicePollLocalMeshPeerTaskProcedure,
+		svc.PollLocalMeshPeerTask,
+		connect.WithSchema(meshPeerServiceMethods.ByName("PollLocalMeshPeerTask")),
+		connect.WithHandlerOptions(opts...),
+	)
+	meshPeerServiceCompleteLocalMeshPeerTaskHandler := connect.NewUnaryHandler(
+		MeshPeerServiceCompleteLocalMeshPeerTaskProcedure,
+		svc.CompleteLocalMeshPeerTask,
+		connect.WithSchema(meshPeerServiceMethods.ByName("CompleteLocalMeshPeerTask")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.MeshPeerService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case MeshPeerServiceListMeshPeersProcedure:
@@ -370,6 +453,12 @@ func NewMeshPeerServiceHandler(svc MeshPeerServiceHandler, opts ...connect.Handl
 			meshPeerServiceUpdateMeshNetworkPolicyHandler.ServeHTTP(w, r)
 		case MeshPeerServiceListMeshNetworkSummariesProcedure:
 			meshPeerServiceListMeshNetworkSummariesHandler.ServeHTTP(w, r)
+		case MeshPeerServiceHeartbeatLocalMeshPeerProcedure:
+			meshPeerServiceHeartbeatLocalMeshPeerHandler.ServeHTTP(w, r)
+		case MeshPeerServicePollLocalMeshPeerTaskProcedure:
+			meshPeerServicePollLocalMeshPeerTaskHandler.ServeHTTP(w, r)
+		case MeshPeerServiceCompleteLocalMeshPeerTaskProcedure:
+			meshPeerServiceCompleteLocalMeshPeerTaskHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -417,4 +506,16 @@ func (UnimplementedMeshPeerServiceHandler) UpdateMeshNetworkPolicy(context.Conte
 
 func (UnimplementedMeshPeerServiceHandler) ListMeshNetworkSummaries(context.Context, *connect.Request[v1.ListMeshNetworkSummariesRequest]) (*connect.Response[v1.ListMeshNetworkSummariesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.ListMeshNetworkSummaries is not implemented"))
+}
+
+func (UnimplementedMeshPeerServiceHandler) HeartbeatLocalMeshPeer(context.Context, *connect.Request[v1.HeartbeatLocalMeshPeerRequest]) (*connect.Response[v1.HeartbeatLocalMeshPeerResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.HeartbeatLocalMeshPeer is not implemented"))
+}
+
+func (UnimplementedMeshPeerServiceHandler) PollLocalMeshPeerTask(context.Context, *connect.Request[v1.PollLocalMeshPeerTaskRequest]) (*connect.Response[v1.PollLocalMeshPeerTaskResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.PollLocalMeshPeerTask is not implemented"))
+}
+
+func (UnimplementedMeshPeerServiceHandler) CompleteLocalMeshPeerTask(context.Context, *connect.Request[v1.CompleteLocalMeshPeerTaskRequest]) (*connect.Response[v1.CompleteLocalMeshPeerTaskResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.CompleteLocalMeshPeerTask is not implemented"))
 }

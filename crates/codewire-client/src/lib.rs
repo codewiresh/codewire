@@ -51,17 +51,23 @@ pub use codewire_proto::codewire::console::v1::{
     UsageSummary,
 };
 pub use codewire_proto::codewire::v1::{
+    CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
     EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
     EnvironmentCredentialPlaceholder, EnvironmentCredentialPlaceholdersRequest,
     EnvironmentCredentialPlaceholdersResponse, ExecMeshPeerCommandRequest,
     ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse,
-    GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, LaunchMeshPeerSessionRequest,
-    LaunchMeshPeerSessionResponse, ListMeshPeersRequest, ListMeshPeersResponse,
-    ListSelfSessionsRequest, ListSelfSessionsResponse, LocalBootBinding, LocalBootBoundSecret,
-    LocalBootBoundSecrets, MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer,
-    MeshPeerMessage, MeshPeerPlacement, MeshPeerSession, ReadSelfInboxRequest,
-    ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse,
-    UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse,
+    GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest,
+    HeartbeatLocalMeshPeerResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse,
+    ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse,
+    LocalBootBinding, LocalBootBoundSecret, LocalBootBoundSecrets, LocalMeshDeliverManagedResult,
+    LocalMeshDeliverManagedTask, LocalMeshDeliverReplyResult, LocalMeshDeliverReplyTask,
+    LocalMeshExecCommandTask, LocalMeshLaunchSessionTask, LocalMeshPeerTask,
+    LocalMeshReadManagedRecordResult, LocalMeshReadManagedRecordTask, LocalMeshSendTerminalResult,
+    LocalMeshSendTerminalTask, MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer,
+    MeshPeerMessage, MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest,
+    PollLocalMeshPeerTaskResponse, ReadSelfInboxRequest, ReadSelfInboxResponse,
+    SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest,
+    UpdateMeshNetworkPolicyResponse, complete_local_mesh_peer_task_request, local_mesh_peer_task,
 };
 pub use coordinator::{
     COORDINATOR_SETUP_TIMEOUT, CoordinatorPeerSession, Error as CoordinatorError,
@@ -279,6 +285,39 @@ impl CodewireClient {
     ) -> Result<LaunchMeshPeerSessionResponse, ClientError> {
         self.mesh_peer_client()?
             .launch_mesh_peer_session_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn heartbeat_local_mesh_peer(
+        &self,
+        request: HeartbeatLocalMeshPeerRequest,
+    ) -> Result<HeartbeatLocalMeshPeerResponse, ClientError> {
+        self.mesh_peer_client()?
+            .heartbeat_local_mesh_peer_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn poll_local_mesh_peer_task(
+        &self,
+        request: PollLocalMeshPeerTaskRequest,
+    ) -> Result<PollLocalMeshPeerTaskResponse, ClientError> {
+        self.mesh_peer_client()?
+            .poll_local_mesh_peer_task_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn complete_local_mesh_peer_task(
+        &self,
+        request: CompleteLocalMeshPeerTaskRequest,
+    ) -> Result<CompleteLocalMeshPeerTaskResponse, ClientError> {
+        self.mesh_peer_client()?
+            .complete_local_mesh_peer_task_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

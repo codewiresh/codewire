@@ -1116,6 +1116,9 @@ message MeshAttachment {
   // Explicit non-secret owner store used to mint one fresh enrollment for
   // every VM generation. Unspecified is always rejected.
   MeshEnrollmentAuthSource auth_source = 6;
+  // Optional per-environment Mesh peer access narrowing ("ports", "managed",
+  // or "commands"; empty inherits the Mesh network's peer access policy).
+  string network_access = 7;
 }
 
 enum MeshEnrollmentAuthSource {

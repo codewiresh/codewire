@@ -8,10 +8,8 @@ use codewire_server_core::auth::AuthUser;
 use codewire_server_core::connect::{AuthenticatedCaller, sandbox_permission_denied};
 use codewire_server_core::{AppError, AppResult};
 
-use super::{
-    PeerTargetRow, effective_access, require_active_sandbox_mesh_attachment,
-    require_agent_mesh_enabled, sandbox_as_creator_user, to_access_proto,
-};
+use super::local_peers::resolve_peer_caller;
+use super::{PeerTargetRow, effective_access, sandbox_as_creator_user, to_access_proto};
 use crate::api::ApiState;
 use crate::api::environment_daemon::list_environment_daemon_sessions_core;
 use crate::api::environments::require_org_member;
@@ -31,26 +29,50 @@ pub async fn list_mesh_peers(
     request: &proto::ListMeshPeersRequest,
 ) -> AppResult<proto::ListMeshPeersResponse> {
     let (org_id, network_id, network_policy, caller_user, self_env_id) = match caller {
-        AuthenticatedCaller::Sandbox(sandbox) => {
-            require_agent_mesh_enabled(state)?;
-            let attachment = require_active_sandbox_mesh_attachment(
-                &state.pool,
-                sandbox,
+        AuthenticatedCaller::Sandbox(_) => {
+            let resolved = resolve_peer_caller(
+                state,
+                caller,
                 &request.org_id,
                 Some(&request.network_id),
+                &request.from_local_peer_id,
+                "org_id and valid network_id are required",
             )
             .await?;
-            if effective_access(&attachment.network_policy, None) == "ports" {
+            if effective_access(&resolved.network_policy, None) == "ports" {
                 return Err(sandbox_permission_denied(
                     "this Mesh network is restricted to ports-only access",
                 ));
             }
             (
-                sandbox.org_id.clone(),
-                attachment.network_id,
-                attachment.network_policy,
-                sandbox_as_creator_user(sandbox),
-                Some(sandbox.environment_id.clone()),
+                resolved.org_id,
+                resolved.network_id,
+                resolved.network_policy,
+                resolved.caller_user,
+                Some(resolved.peer_id),
+            )
+        }
+        AuthenticatedCaller::User(_) if !request.from_local_peer_id.trim().is_empty() => {
+            let resolved = resolve_peer_caller(
+                state,
+                caller,
+                &request.org_id,
+                Some(&request.network_id),
+                &request.from_local_peer_id,
+                "org_id and valid network_id are required",
+            )
+            .await?;
+            if effective_access(&resolved.network_policy, None) == "ports" {
+                return Err(sandbox_permission_denied(
+                    "this Mesh network is restricted to ports-only access",
+                ));
+            }
+            (
+                resolved.org_id,
+                resolved.network_id,
+                resolved.network_policy,
+                resolved.caller_user,
+                Some(resolved.peer_id),
             )
         }
         AuthenticatedCaller::User(user) => {
@@ -148,6 +170,26 @@ pub async fn list_mesh_peers(
             ..Default::default()
         });
     }
+
+    for local in state
+        .local_mesh_peers
+        .list_for_network(&org_id, &network_id, &caller_user.user_id)
+    {
+        let eff = effective_access(&network_policy, local.network_access.as_deref());
+        let is_self = self_env_id.as_deref() == Some(local.peer_id.as_str());
+        peers.push(proto::MeshPeer {
+            peer_id: local.peer_id,
+            node_name: local.node_name,
+            placement: local.placement.into(),
+            host_name: String::new(),
+            online: local.online,
+            is_self,
+            effective_access: to_access_proto(eff).into(),
+            sessions: local.sessions,
+            ..Default::default()
+        });
+    }
+    peers.sort_by(|a, b| a.node_name.cmp(&b.node_name));
 
     Ok(proto::ListMeshPeersResponse {
         network_id,

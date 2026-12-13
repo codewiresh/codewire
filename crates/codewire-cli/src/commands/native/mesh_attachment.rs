@@ -22,6 +22,15 @@ impl MeshJoinConsent {
     }
 }
 
+/// Explicit `--network`, `--network-access` / `--access`, and `--no-network`
+/// flags requested for a native local VM.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RequestedNativeMesh<'a> {
+    pub(super) network: Option<&'a str>,
+    pub(super) access: Option<&'a str>,
+    pub(super) disable: bool,
+}
+
 /// The Mesh attachment of a new local VM. VM location and Mesh location are
 /// independent: `--network cloud:NAME` joins the hosted Mesh even while a
 /// local Mesh service runs, and `local:NAME` the local service. A bare name
@@ -33,18 +42,22 @@ pub(super) fn resolve_native_mesh_attachment(
     env: &impl config::Env,
     name: &str,
     project: &NativeProjectPlan,
-    requested_network: Option<&str>,
-    disable_network: bool,
+    requested_mesh: RequestedNativeMesh<'_>,
     consent: MeshJoinConsent,
 ) -> anyhow::Result<Option<v1::MeshAttachment>> {
-    let requested = requested_network
+    let requested = requested_mesh
+        .network
         .and_then(trimmed_str)
         .map(NetworkReference::parse)
         .transpose()?;
-    if disable_network && requested.is_some() {
+    let requested_access = requested_mesh.access.and_then(trimmed_str);
+    if requested_mesh.disable && requested.is_some() {
         anyhow::bail!("--network and --no-network cannot be used together");
     }
-    if disable_network {
+    if requested_mesh.disable && requested_access.is_some() {
+        anyhow::bail!("--network-access and --no-network cannot be used together");
+    }
+    if requested_mesh.disable {
         return Ok(None);
     }
 
@@ -76,6 +89,9 @@ pub(super) fn resolve_native_mesh_attachment(
             ),
             (None, Some(selection)) => (selection.mesh, selection.network_id.clone(), false, true),
             (None, None) => {
+                if requested_access.is_some() {
+                    anyhow::bail!("--network-access / --access requires --network");
+                }
                 if let Some(legacy) = load_local_mesh_owner_context(&paths.mesh_data_dir)
                     .ok()
                     .flatten()
@@ -94,6 +110,9 @@ pub(super) fn resolve_native_mesh_attachment(
     let auto_connect = from_selection && selection.as_ref().is_some_and(|s| s.auto_connect);
     let needs_confirmation = !explicit && !auto_connect;
     if needs_confirmation && consent == MeshJoinConsent::NonInteractive {
+        if requested_access.is_some() {
+            anyhow::bail!("--network-access / --access requires --network");
+        }
         return Ok(None);
     }
     let owner = native_mesh_owner(paths, kind, &network_id)?;
@@ -145,6 +164,7 @@ pub(super) fn resolve_native_mesh_attachment(
         name,
         project.spec.application_ports.iter().map(|port| port.port),
     )
+    .and_then(|att| att.with_network_access(requested_access))
     .context("validate native local Mesh attachment")?;
     Ok(Some(v1::MeshAttachment {
         mesh_url: attachment.mesh_url,
@@ -153,5 +173,6 @@ pub(super) fn resolve_native_mesh_attachment(
         node_name: attachment.node_name,
         guest_ports: attachment.guest_ports.into_iter().map(u32::from).collect(),
         auth_source: proto_auth_source as i32,
+        network_access: attachment.network_access.unwrap_or_default(),
     }))
 }

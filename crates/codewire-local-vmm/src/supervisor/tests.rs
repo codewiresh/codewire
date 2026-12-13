@@ -4012,6 +4012,7 @@ fn create_journal_reconstructs_exact_canonical_project_intent() {
             node_name: "dev".to_owned(),
             guest_ports: vec![3_000],
             auth_source: v1::MeshEnrollmentAuthSource::StandaloneLocal as i32,
+            ..Default::default()
         }),
         access_profile_id: "11111111-1111-4111-8111-111111111111".to_owned(),
         access_profile_revision: 7,
@@ -4315,6 +4316,7 @@ fn local_mesh_attachment_is_exact_environment_and_project_port_intent() {
         node_name: " dev ".to_owned(),
         guest_ports: vec![8_080, 3_000],
         auth_source: v1::MeshEnrollmentAuthSource::HostedCurrent as i32,
+        ..Default::default()
     };
     let canonical = canonicalize_mesh_attachment_proto(Some(&raw))
         .unwrap()

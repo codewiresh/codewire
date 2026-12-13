@@ -184,12 +184,43 @@ placing any credential inside the guest VM.
 
 ## Mesh Peer Capabilities (`MeshMessage` & `MeshCommand`, #7478)
 
-Target, not shipped (#7478): when a hosted `standard` Sandbox is attached to an
-active, non-revoked Codewire Mesh Network whose peer access policy allows
-`managed` or `commands` (and `CODEWIRE_AGENT_MESH_ENABLED=true`),
+Target, not shipped (#7478): when a hosted `standard` Sandbox or BYOM Host VM is
+attached to an active, non-revoked Codewire Mesh Network whose peer access policy
+allows `managed` or `commands` (and `CODEWIRE_AGENT_MESH_ENABLED=true`),
 `IssueSandboxApiToken` includes `SandboxCapability::MeshMessage` (bit 1,
-`"mesh-message"`) and, when the network allows `commands`,
+`"mesh-message"`) and, when effective access allows `commands`,
 `SandboxCapability::MeshCommand` (bit 2, `"mesh-command"`).
+
+For a Mesh-attached Local VM (`cw --local create --network cloud:NAME
+[--network-access ports|managed|commands]`), the host supervisor serves
+self-only `ListSelfSessions` and `ReadSelfInbox` locally (available under
+`self-read` even offline) and spawns an isolated host-side Mesh peer bridge
+(`cw __native-mesh-peer-bridge`) per running Mesh-attached VM. Neither the
+guest VM nor `Supervisor` holds the owner's OAuth/API credential:
+- The host bridge resolves the owner credential in host memory, registers and
+  heartbeats the local peer on `MeshPeerService` (`HeartbeatLocalMeshPeer`),
+  learns the live `effective_access = min(network_policy, vm_network_access)`
+  and active capabilities (`mesh-message`, `mesh-command`), and exposes an
+  owner-only Unix socket (`mesh-peer.sock`) inside the VM's private `vsock/`
+  directory.
+- `GET /_codewire/sandbox/self` on `<vsock_socket>_7785` reports the attached
+  Mesh organization and live capabilities (`["self-read"]` under `ports`,
+  `["self-read", "mesh-message"]` under `managed`, and
+  `["self-read", "mesh-message", "mesh-command"]` under `commands`), and
+  `<vsock_socket>_7785` forwards only the permitted outbound `MeshPeerService`
+  peer RPCs (`ListMeshPeers`, `SendMeshMessage`, `GetMeshMessage`,
+  `ExecMeshPeerCommand`, `LaunchMeshPeerSession`) through `mesh-peer.sock`
+  (works under `--policy locked` egress).
+- Inbound peer operations targeting the Local VM (`SendMeshMessage`,
+  single-message `GetMeshMessage` reconciliation, `[Mesh reply …]` sender
+  notifications, `ExecMeshPeerCommand`, and `LaunchMeshPeerSession`) are
+  polled and completed by the host bridge (`PollLocalMeshPeerTask` /
+  `CompleteLocalMeshPeerTask`; `AuthUser`-only, refused for `SandboxPrincipal`,
+  and gated on `manage:mesh` for `cw_` API keys alongside
+  `HeartbeatLocalMeshPeer`)
+  against the VM's `hybrid_vsock` daemon using the digest-pinned
+  `/run/codewire-runtime/cw/<64-hex>/cw` guest launcher, storing zero message
+  bodies or command outputs in PostgreSQL.
 
 | RPC Method | Required Capability | Enforcement |
 | --- | --- | --- |

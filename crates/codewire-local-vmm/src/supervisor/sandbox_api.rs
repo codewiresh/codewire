@@ -9,8 +9,12 @@
 //! credentials in the guest VM and zero cloud account required.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+mod mesh_peer;
+#[cfg(test)]
+mod mesh_peer_tests;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -71,6 +75,8 @@ pub(crate) struct LocalSandboxSnapshot {
     pub(crate) host_ports: Vec<HostPortBinding>,
     /// True while the VM is starting or running; false once stopped/error/orphaned.
     pub(crate) active: bool,
+    pub(crate) mesh: Option<crate::mesh_ingress::MeshAttachment>,
+    pub(crate) mesh_bridge_socket: Option<PathBuf>,
 }
 
 /// Abstraction over supervisor state for unit testing without a full VMM.
@@ -81,10 +87,39 @@ pub(crate) trait LocalSandboxApiBackend: Send + Sync + 'static {
         &self,
         environment_id: Uuid,
     ) -> Result<proto::EnvironmentDaemonStatus, ConnectError>;
+    async fn list_self_sessions(
+        &self,
+        _environment_id: Uuid,
+    ) -> Result<Vec<proto::MeshPeerSession>, ConnectError> {
+        Ok(Vec::new())
+    }
+    async fn read_self_inbox(
+        &self,
+        _environment_id: Uuid,
+        _session_id: &str,
+        _limit: u32,
+    ) -> Result<proto::ReadSelfInboxResponse, ConnectError> {
+        Err(ConnectError::failed_precondition(
+            "no running managed conversation on target peer",
+        ))
+    }
+    async fn execute_mesh_task(
+        &self,
+        _environment_id: Uuid,
+        _task: proto::LocalMeshPeerTask,
+    ) -> Result<
+        Option<proto::complete_local_mesh_peer_task_request::Output>,
+        crate::local_mesh_guest::LocalMeshGuestError,
+    > {
+        Err(crate::local_mesh_guest::LocalMeshGuestError::Precondition(
+            "local sandbox is not running".into(),
+        ))
+    }
 }
 
 struct SupervisorSandboxBackend {
     supervisor: Arc<Supervisor>,
+    vsock_dir: PathBuf,
 }
 
 #[async_trait]
@@ -108,7 +143,14 @@ impl LocalSandboxApiBackend for SupervisorSandboxBackend {
         );
         let env_proto = record.proto(selected);
         let mut environment = public_environment(namespace_id, &env_proto).ok()?;
-        environment.org_id = LOCAL_SANDBOX_ORG_ID.to_owned();
+        let mesh = record.mesh.clone();
+        environment.org_id = mesh.as_ref().map_or_else(
+            || LOCAL_SANDBOX_ORG_ID.to_owned(),
+            |m| m.organization_id.clone(),
+        );
+        let mesh_bridge_socket = mesh
+            .is_some()
+            .then(|| self.vsock_dir.join(mesh_peer::MESH_PEER_BRIDGE_SOCKET_NAME));
         Some(LocalSandboxSnapshot {
             environment_id: record.id,
             name: record.name,
@@ -116,6 +158,8 @@ impl LocalSandboxApiBackend for SupervisorSandboxBackend {
             environment,
             host_ports: record.host_ports,
             active,
+            mesh,
+            mesh_bridge_socket,
         })
     }
 
@@ -202,6 +246,45 @@ impl LocalSandboxApiBackend for SupervisorSandboxBackend {
         };
         Ok(project_daemon_status(&capabilities, &health))
     }
+
+    async fn list_self_sessions(
+        &self,
+        environment_id: Uuid,
+    ) -> Result<Vec<proto::MeshPeerSession>, ConnectError> {
+        let clients = mesh_peer::connect_supervisor_guest_clients(&self.supervisor, environment_id)
+            .await
+            .map_err(|err| err.into_connect_error())?;
+        crate::local_mesh_guest::list_running_peer_sessions(&clients)
+            .await
+            .map_err(|err| err.into_connect_error())
+    }
+
+    async fn read_self_inbox(
+        &self,
+        environment_id: Uuid,
+        session_id: &str,
+        limit: u32,
+    ) -> Result<proto::ReadSelfInboxResponse, ConnectError> {
+        let clients = mesh_peer::connect_supervisor_guest_clients(&self.supervisor, environment_id)
+            .await
+            .map_err(|err| err.into_connect_error())?;
+        crate::local_mesh_guest::read_self_inbox_via_daemon(&clients, session_id, limit)
+            .await
+            .map_err(|err| err.into_connect_error())
+    }
+
+    async fn execute_mesh_task(
+        &self,
+        environment_id: Uuid,
+        task: proto::LocalMeshPeerTask,
+    ) -> Result<
+        Option<proto::complete_local_mesh_peer_task_request::Output>,
+        crate::local_mesh_guest::LocalMeshGuestError,
+    > {
+        let clients =
+            mesh_peer::connect_supervisor_guest_clients(&self.supervisor, environment_id).await?;
+        crate::local_mesh_guest::execute_local_mesh_task(&clients, task).await
+    }
 }
 
 struct ArmedSandboxApiProxy {
@@ -247,7 +330,15 @@ impl SandboxApiProxies {
         let mut supervisor_shutdown = supervisor.shutdown.subscribe();
         let backend: Arc<dyn LocalSandboxApiBackend> = Arc::new(SupervisorSandboxBackend {
             supervisor: Arc::clone(&supervisor),
+            vsock_dir: vsock_dir.clone(),
         });
+        let bridge_done = mesh_peer::spawn_mesh_bridge_if_attached(
+            Arc::clone(&supervisor),
+            environment_id,
+            &vsock_dir,
+            Arc::clone(&backend),
+            cancel_rx.clone(),
+        );
         let router = sandbox_api_router(environment_id, backend);
         drop(tokio::spawn(async move {
             let _ = axum::serve(listener, router)
@@ -258,6 +349,9 @@ impl SandboxApiProxies {
                     }
                 })
                 .await;
+            if let Some(done) = bridge_done {
+                let _ = done.await;
+            }
             // Best-effort cleanup on shutdown; the VM directory may already be gone.
             let _ = remove_bound_socket(&socket_path, &socket_identity);
             let _ = closed_tx.send(());
@@ -331,6 +425,8 @@ pub(crate) fn sandbox_api_router(
     let get_env_state = state.clone();
     let daemon_status_state = state.clone();
     let list_ports_state = state.clone();
+    let list_self_sessions_state = state.clone();
+    let read_self_inbox_state = state.clone();
 
     let connect_router = connectrpc::Router::new()
         .route(
@@ -360,6 +456,26 @@ pub(crate) fn sandbox_api_router(
                 let state = list_ports_state.clone();
                 async move { handle_list_ports(state, req).await }
             }),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "ListSelfSessions",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::ListSelfSessionsRequest| {
+                    let state = list_self_sessions_state.clone();
+                    async move { mesh_peer::handle_list_self_sessions(state, req).await }
+                },
+            ),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "ReadSelfInbox",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::ReadSelfInboxRequest| {
+                    let state = read_self_inbox_state.clone();
+                    async move { mesh_peer::handle_read_self_inbox(state, req).await }
+                },
+            ),
         );
     let connect_service = connectrpc::ConnectRpcService::new(connect_router);
 
@@ -367,7 +483,29 @@ pub(crate) fn sandbox_api_router(
         .route(SANDBOX_API_SELF_PATH, get(handle_self_context))
         .route_service(GET_ENVIRONMENT_PATH, connect_service.clone())
         .route_service(GET_DAEMON_STATUS_PATH, connect_service.clone())
-        .route_service(LIST_PORTS_PATH, connect_service)
+        .route_service(LIST_PORTS_PATH, connect_service.clone())
+        .route_service(mesh_peer::LIST_SELF_SESSIONS_PATH, connect_service.clone())
+        .route_service(mesh_peer::READ_SELF_INBOX_PATH, connect_service)
+        .route(
+            mesh_peer::LIST_MESH_PEERS_PATH,
+            axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
+        )
+        .route(
+            mesh_peer::SEND_MESH_MESSAGE_PATH,
+            axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
+        )
+        .route(
+            mesh_peer::GET_MESH_MESSAGE_PATH,
+            axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
+        )
+        .route(
+            mesh_peer::EXEC_MESH_PEER_COMMAND_PATH,
+            axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
+        )
+        .route(
+            mesh_peer::LAUNCH_MESH_PEER_SESSION_PATH,
+            axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
+        )
         .fallback(handle_forbidden)
         .with_state(state)
         .layer(middleware::from_fn(enforce_sandbox_boundary))
@@ -392,10 +530,10 @@ async fn enforce_sandbox_boundary(mut req: Request, next: Next) -> Response {
 
     let allowed = (method == Method::GET && path == SANDBOX_API_SELF_PATH)
         || (method == Method::POST
-            && matches!(
+            && (matches!(
                 path,
                 GET_ENVIRONMENT_PATH | GET_DAEMON_STATUS_PATH | LIST_PORTS_PATH
-            ));
+            ) || mesh_peer::is_allowed_mesh_peer_post_path(path)));
     if !allowed {
         return forbidden_for_path(path);
     }
@@ -443,11 +581,16 @@ async fn handle_self_context(State(state): State<SandboxApiState>) -> Response {
             "local sandbox is not running",
         );
     }
+    let (org_id, capabilities) = mesh_peer::resolve_self_org_and_capabilities(
+        snapshot.mesh.as_ref(),
+        snapshot.mesh_bridge_socket.as_deref(),
+    )
+    .await;
     let payload = SelfContextPayload {
         environment_id: snapshot.environment_id.to_string(),
-        org_id: LOCAL_SANDBOX_ORG_ID.to_owned(),
+        org_id,
         server_url: LOCAL_SANDBOX_SERVER_URL.to_owned(),
-        capabilities: vec!["self-read".to_owned()],
+        capabilities,
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return json_error(
@@ -549,7 +692,11 @@ pub(crate) fn targets_self(
     let org_id = requested_org_id.trim();
     let org_ok = org_id.is_empty()
         || org_id == LOCAL_SANDBOX_ORG_ID
-        || Uuid::parse_str(org_id).ok() == Some(snapshot.namespace_id);
+        || Uuid::parse_str(org_id).ok() == Some(snapshot.namespace_id)
+        || snapshot
+            .mesh
+            .as_ref()
+            .is_some_and(|mesh| org_id == mesh.organization_id);
     let env_id = requested_environment_id.trim();
     let env_ok = env_id.is_empty()
         || env_id == "self"
@@ -668,6 +815,8 @@ mod tests {
                 host_port: 18080,
             }],
             active: true,
+            mesh: None,
+            mesh_bridge_socket: None,
         };
         (
             env_id,

@@ -8,7 +8,7 @@ use codewire_daemon_proto::daemon::v1 as daemon_v1;
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::connect::{AuthenticatedCaller, sandbox_permission_denied};
-use codewire_server_core::sandbox_api_token::{SandboxCapability, SandboxPrincipal};
+use codewire_server_core::sandbox_api_token::SandboxCapability;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::postgres::PgListener;
 use uuid::Uuid;
@@ -17,13 +17,15 @@ use super::host_managed::{
     list_running_host_managed_sessions, queue_and_deliver_host_managed_message,
     select_host_managed_session,
 };
+use super::local_peers::{
+    ResolvedPeerCaller, dispatch_to_local_peer, get_local_target_message, resolve_peer_caller,
+};
 use super::peers::{is_daemon_session_running, is_managed_driver_command};
 use super::settlement::{reconcile_managed_mesh_message, spawn_managed_settlement_watcher};
 use super::{
-    ActiveAttachmentRow, MAX_IN_FLIGHT_PER_PAIR, MAX_MESH_HOP_COUNT, MAX_MESH_MESSAGE_BYTES,
-    MAX_SENDS_PER_MINUTE, MAX_WAIT_UP_TO_SECONDS, PeerTargetRow, access_rank, effective_access,
-    format_mesh_framed_text, is_terminal_state, managed_driver_id,
-    require_active_sandbox_mesh_attachment, require_agent_mesh_enabled, resolve_authorized_peer,
+    MAX_IN_FLIGHT_PER_PAIR, MAX_MESH_HOP_COUNT, MAX_MESH_MESSAGE_BYTES, MAX_WAIT_UP_TO_SECONDS,
+    PeerTargetRow, access_rank, effective_access, format_mesh_framed_text, is_terminal_state,
+    managed_driver_id, require_agent_mesh_enabled, resolve_authorized_peer,
     sandbox_as_creator_user, select_managed_session, sha256_hex, timestamp_from_dt,
     to_message_state_proto,
 };
@@ -40,6 +42,7 @@ pub(super) struct MeshMessageRow {
     pub(super) org_id: String,
     pub(super) from_peer_id: Option<String>,
     pub(super) from_peer_name: String,
+    pub(super) from_user_id: String,
     pub(super) from_session_id: String,
     pub(super) to_peer_id: String,
     pub(super) to_peer_name: String,
@@ -57,13 +60,18 @@ pub(super) struct MeshMessageRow {
 
 fn row_to_proto_message(
     row: &MeshMessageRow,
+    local_sender_override: Option<String>,
     reply_text: String,
     error_reason: String,
 ) -> proto::MeshPeerMessage {
     proto::MeshPeerMessage {
         message_id: row.message_id.clone(),
         request_id: row.request_id.clone(),
-        from_peer_id: row.from_peer_id.clone().unwrap_or_default(),
+        from_peer_id: row
+            .from_peer_id
+            .clone()
+            .or(local_sender_override)
+            .unwrap_or_default(),
         from_peer_name: row.from_peer_name.clone(),
         from_session_id: row.from_session_id.clone(),
         to_peer_id: row.to_peer_id.clone(),
@@ -110,7 +118,8 @@ fn validate_send_ids(
 
 async fn lookup_idempotent_message(
     pool: &sqlx::PgPool,
-    sandbox: &SandboxPrincipal,
+    org_id: &str,
+    from_peer_id: &str,
     request_id_str: &str,
 ) -> AppResult<Option<MeshMessageRow>> {
     let row = sqlx::query_as(
@@ -119,6 +128,7 @@ async fn lookup_idempotent_message(
                   m.org_id,
                   m.from_peer_id,
                   COALESCE(NULLIF(m.from_peer_name, ''), ma_from.node_name, ef.name, m.from_peer_id, '') AS from_peer_name,
+                  m.from_user_id,
                   m.from_session_id,
                   m.to_peer_id,
                   COALESCE(NULLIF(m.to_peer_name, ''), ma_to.node_name, et.name, m.to_peer_id) AS to_peer_name,
@@ -141,8 +151,8 @@ async fn lookup_idempotent_message(
               AND m.from_peer_id = $2
               AND m.request_id = $3"#,
     )
-    .bind(&sandbox.org_id)
-    .bind(&sandbox.environment_id)
+    .bind(org_id)
+    .bind(from_peer_id)
     .bind(request_id_str)
     .fetch_optional(pool)
     .await?;
@@ -150,36 +160,40 @@ async fn lookup_idempotent_message(
 }
 
 async fn enforce_send_bounds(
-    pool: &sqlx::PgPool,
-    sandbox: &SandboxPrincipal,
-    network_id: &str,
-    target_env_id: &str,
+    state: &ApiState,
+    caller: &ResolvedPeerCaller,
+    target_peer_id: &str,
+    target_is_local: bool,
     reply_to_str: Option<&str>,
 ) -> AppResult<i32> {
-    let recent_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM mesh_agent_messages \
-         WHERE from_peer_id = $1 AND created_at > NOW() - INTERVAL '60 seconds'",
-    )
-    .bind(&sandbox.environment_id)
-    .fetch_one(pool)
-    .await?;
-    if recent_count >= MAX_SENDS_PER_MINUTE {
-        return Err(AppError::Coded {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: "rate_limited",
-            detail: "Mesh message rate limit exceeded (30/min per sandbox)".into(),
-        });
-    }
+    let sql_recent: i64 = if caller.is_local {
+        0
+    } else {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM mesh_agent_messages \
+             WHERE from_peer_id = $1 AND created_at > NOW() - INTERVAL '60 seconds'",
+        )
+        .bind(&caller.peer_id)
+        .fetch_one(&state.pool)
+        .await?
+    };
 
-    let in_flight: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM mesh_agent_messages \
-         WHERE from_peer_id = $1 AND to_peer_id = $2 AND state IN ('accepted', 'running')",
-    )
-    .bind(&sandbox.environment_id)
-    .bind(target_env_id)
-    .fetch_one(pool)
-    .await?;
-    if in_flight >= MAX_IN_FLIGHT_PER_PAIR {
+    let sql_in_flight: i64 = if caller.is_local || target_is_local {
+        0
+    } else {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM mesh_agent_messages \
+             WHERE from_peer_id = $1 AND to_peer_id = $2 AND state IN ('accepted', 'running')",
+        )
+        .bind(&caller.peer_id)
+        .bind(target_peer_id)
+        .fetch_one(&state.pool)
+        .await?
+    };
+    let local_in_flight = state
+        .local_mesh_peers
+        .local_in_flight_count(&caller.peer_id, target_peer_id);
+    if sql_in_flight.saturating_add(local_in_flight) >= MAX_IN_FLIGHT_PER_PAIR {
         return Err(AppError::Coded {
             status: StatusCode::TOO_MANY_REQUESTS,
             code: "in_flight_limit_exceeded",
@@ -187,33 +201,44 @@ async fn enforce_send_bounds(
         });
     }
 
-    let Some(parent_id) = reply_to_str else {
-        return Ok(0);
+    let hop_count = if let Some(parent_id) = reply_to_str {
+        let sql_hop: Option<i32> = sqlx::query_scalar(
+            "SELECT hop_count FROM mesh_agent_messages \
+             WHERE message_id = $1 AND org_id = $2 AND network_id = $3",
+        )
+        .bind(parent_id)
+        .bind(&caller.org_id)
+        .bind(&caller.network_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        let parent_hop = sql_hop
+            .or_else(|| {
+                state.local_mesh_peers.lookup_local_hop(
+                    &caller.org_id,
+                    &caller.network_id,
+                    parent_id,
+                )
+            })
+            .ok_or_else(|| AppError::NotFound("reply_to message not found".into()))?;
+        let next = parent_hop.saturating_add(1);
+        if next > MAX_MESH_HOP_COUNT {
+            return Err(AppError::Precondition(
+                format!("Mesh message hop limit ({MAX_MESH_HOP_COUNT}) exceeded").into(),
+            ));
+        }
+        next
+    } else {
+        0
     };
-    let parent_hop: Option<i32> = sqlx::query_scalar(
-        "SELECT hop_count FROM mesh_agent_messages \
-         WHERE message_id = $1 AND org_id = $2 AND network_id = $3",
-    )
-    .bind(parent_id)
-    .bind(&sandbox.org_id)
-    .bind(network_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some(parent_hop) = parent_hop else {
-        return Err(AppError::NotFound("reply_to message not found".into()));
-    };
-    let next = parent_hop.saturating_add(1);
-    if next > MAX_MESH_HOP_COUNT {
-        return Err(AppError::Precondition(
-            format!("Mesh message hop limit ({MAX_MESH_HOP_COUNT}) exceeded").into(),
-        ));
-    }
-    Ok(next)
+
+    state
+        .local_mesh_peers
+        .record_send_and_check_rate(&caller.peer_id, sql_recent)?;
+    Ok(hop_count)
 }
 
 struct DispatchContext<'a> {
-    sandbox: &'a SandboxPrincipal,
-    attachment: &'a ActiveAttachmentRow,
+    caller: &'a ResolvedPeerCaller,
     target: &'a PeerTargetRow,
     request_id_str: &'a str,
     message_id_str: &'a str,
@@ -233,7 +258,7 @@ async fn dispatch_terminal_message(
     let sessions = list_environment_daemon_sessions_core(
         state,
         caller_user,
-        &ctx.sandbox.org_id,
+        &ctx.caller.org_id,
         &ctx.target.environment_id,
     )
     .await?;
@@ -244,17 +269,18 @@ async fn dispatch_terminal_message(
     let chosen = select_terminal_session(&running, ctx.target_session)?;
     let sid = chosen.session_id.clone();
     let sname = chosen.name.clone();
+    let sql_from_peer_id = (!ctx.caller.is_local).then_some(ctx.caller.peer_id.as_str());
 
     insert_mesh_message_row(
         &state.pool,
         InsertMeshMessage {
             message_id: ctx.message_id_str,
             request_id: ctx.request_id_str,
-            org_id: &ctx.sandbox.org_id,
-            network_id: &ctx.attachment.network_id,
-            from_peer_id: &ctx.sandbox.environment_id,
-            from_peer_name: &ctx.attachment.node_name,
-            from_user_id: &ctx.sandbox.creator_user_id,
+            org_id: &ctx.caller.org_id,
+            network_id: &ctx.caller.network_id,
+            from_peer_id: sql_from_peer_id,
+            from_peer_name: &ctx.caller.node_name,
+            from_user_id: &ctx.caller.caller_user.user_id,
             from_session_id: ctx.from_session_id,
             to_peer_id: &ctx.target.environment_id,
             to_peer_name: &ctx.target.node_name,
@@ -263,20 +289,28 @@ async fn dispatch_terminal_message(
             to_driver_id: "",
             notify_sender_session: ctx.from_session_id,
             delivery: "terminal",
-            state: "accepted",
+            state: "completed",
             fingerprint_sha256: ctx.fingerprint_sha256,
             reply_to_message_id: ctx.reply_to_str,
             hop_count: ctx.hop_count,
         },
     )
     .await?;
+    if ctx.caller.is_local {
+        state.local_mesh_peers.record_local_sender_sql_message(
+            &ctx.caller.org_id,
+            &ctx.caller.peer_id,
+            ctx.request_id_str,
+            ctx.message_id_str,
+        );
+    }
 
     let mut data = ctx.framed_text.into_bytes();
     data.push(b'\n');
     send_environment_daemon_session_input_core(
         state,
         caller_user,
-        &ctx.sandbox.org_id,
+        &ctx.caller.org_id,
         &ctx.target.environment_id,
         daemon_v1::SendSessionInputRequest {
             session_id: sid.clone(),
@@ -303,24 +337,25 @@ async fn dispatch_host_managed_message(
     let running = list_running_host_managed_sessions(
         state,
         &caller_user,
-        &ctx.sandbox.org_id,
+        &ctx.caller.org_id,
         &ctx.target.environment_id,
     )
     .await?;
     let chosen = select_host_managed_session(&running, ctx.target_session)?.clone();
     let sid = chosen.session_id.clone();
     let sname = chosen.session_name.clone();
+    let sql_from_peer_id = (!ctx.caller.is_local).then_some(ctx.caller.peer_id.as_str());
 
     insert_mesh_message_row(
         &state.pool,
         InsertMeshMessage {
             message_id: ctx.message_id_str,
             request_id: ctx.request_id_str,
-            org_id: &ctx.sandbox.org_id,
-            network_id: &ctx.attachment.network_id,
-            from_peer_id: &ctx.sandbox.environment_id,
-            from_peer_name: &ctx.attachment.node_name,
-            from_user_id: &ctx.sandbox.creator_user_id,
+            org_id: &ctx.caller.org_id,
+            network_id: &ctx.caller.network_id,
+            from_peer_id: sql_from_peer_id,
+            from_peer_name: &ctx.caller.node_name,
+            from_user_id: &ctx.caller.caller_user.user_id,
             from_session_id: ctx.from_session_id,
             to_peer_id: &ctx.target.environment_id,
             to_peer_name: &ctx.target.node_name,
@@ -336,11 +371,19 @@ async fn dispatch_host_managed_message(
         },
     )
     .await?;
+    if ctx.caller.is_local {
+        state.local_mesh_peers.record_local_sender_sql_message(
+            &ctx.caller.org_id,
+            &ctx.caller.peer_id,
+            ctx.request_id_str,
+            ctx.message_id_str,
+        );
+    }
 
     if let Err(err) = queue_and_deliver_host_managed_message(
         state,
         &caller_user,
-        &ctx.sandbox.org_id,
+        &ctx.caller.org_id,
         &ctx.target.environment_id,
         &chosen,
         ctx.message_id_str,
@@ -380,7 +423,7 @@ async fn dispatch_managed_message(
         state,
         &caller_user,
         &proto::GetEnvironmentAgentInfoRequest {
-            org_id: ctx.sandbox.org_id.clone(),
+            org_id: ctx.caller.org_id.clone(),
             environment_id: ctx.target.environment_id.clone(),
             ..Default::default()
         },
@@ -394,7 +437,7 @@ async fn dispatch_managed_message(
         state,
         &caller_user,
         &proto::ListEnvironmentAgentsRequest {
-            org_id: ctx.sandbox.org_id.clone(),
+            org_id: ctx.caller.org_id.clone(),
             environment_id: ctx.target.environment_id.clone(),
             expected_scope: Some(scope.clone()).into(),
             ..Default::default()
@@ -406,17 +449,18 @@ async fn dispatch_managed_message(
     let sname = chosen.name.clone();
     let driver_id = managed_driver_id(&sid);
     let launch_generation = chosen.launch_generation;
+    let sql_from_peer_id = (!ctx.caller.is_local).then_some(ctx.caller.peer_id.as_str());
 
     insert_mesh_message_row(
         &state.pool,
         InsertMeshMessage {
             message_id: ctx.message_id_str,
             request_id: ctx.request_id_str,
-            org_id: &ctx.sandbox.org_id,
-            network_id: &ctx.attachment.network_id,
-            from_peer_id: &ctx.sandbox.environment_id,
-            from_peer_name: &ctx.attachment.node_name,
-            from_user_id: &ctx.sandbox.creator_user_id,
+            org_id: &ctx.caller.org_id,
+            network_id: &ctx.caller.network_id,
+            from_peer_id: sql_from_peer_id,
+            from_peer_name: &ctx.caller.node_name,
+            from_user_id: &ctx.caller.caller_user.user_id,
             from_session_id: ctx.from_session_id,
             to_peer_id: &ctx.target.environment_id,
             to_peer_name: &ctx.target.node_name,
@@ -432,9 +476,17 @@ async fn dispatch_managed_message(
         },
     )
     .await?;
+    if ctx.caller.is_local {
+        state.local_mesh_peers.record_local_sender_sql_message(
+            &ctx.caller.org_id,
+            &ctx.caller.peer_id,
+            ctx.request_id_str,
+            ctx.message_id_str,
+        );
+    }
 
     let control_req = proto::MutateEnvironmentAgentRequest {
-        org_id: ctx.sandbox.org_id.clone(),
+        org_id: ctx.caller.org_id.clone(),
         environment_id: ctx.target.environment_id.clone(),
         request_id: ctx.message_id_str.to_owned(),
         expected_scope: Some(scope).into(),
@@ -477,35 +529,82 @@ pub async fn send_mesh_message(
     caller: AuthenticatedCaller<'_>,
     request: &proto::SendMeshMessageRequest,
 ) -> AppResult<proto::SendMeshMessageResponse> {
-    let sandbox = match caller {
-        AuthenticatedCaller::Sandbox(s) => s,
-        AuthenticatedCaller::User(_) => {
-            return Err(AppError::BadRequest(
-                "SendMeshMessage is for Mesh peer-to-peer messaging; use EnvironmentAgentService for user messages".into(),
+    let resolved = resolve_peer_caller(
+        state,
+        caller,
+        &request.org_id,
+        None,
+        &request.from_local_peer_id,
+        "SendMeshMessage is for Mesh peer-to-peer messaging; use EnvironmentAgentService for user messages",
+    )
+    .await?;
+    if !resolved.capabilities.allows(SandboxCapability::MeshMessage) {
+        return Err(sandbox_permission_denied(
+            "this sandbox lacks the mesh-message capability",
+        ));
+    }
+    let (request_id_str, reply_to_str) = validate_send_ids(request)?;
+    let fingerprint_sha256 = sha256_hex(&request.text);
+
+    if let Some(local_target) = state.local_mesh_peers.resolve_target(
+        &resolved.org_id,
+        &resolved.network_id,
+        &resolved.caller_user.user_id,
+        request.target_peer.trim(),
+    ) {
+        if let Some(existing) = state.local_mesh_peers.lookup_local_idempotent(
+            &resolved.org_id,
+            &resolved.peer_id,
+            &request_id_str,
+        ) {
+            if existing.fingerprint_sha256 == fingerprint_sha256
+                && existing.to_peer_id == local_target.peer_id
+            {
+                return Ok(proto::SendMeshMessageResponse {
+                    message: Some(existing.to_proto(String::new(), String::new())).into(),
+                    ..Default::default()
+                });
+            }
+            return Err(AppError::Conflict(
+                "request_id was already used for a different message".into(),
             ));
         }
-    };
-    require_agent_mesh_enabled(state)?;
-    let (request_id_str, reply_to_str) = validate_send_ids(request)?;
+        let hop_count = enforce_send_bounds(
+            state,
+            &resolved,
+            &local_target.peer_id,
+            true,
+            reply_to_str.as_deref(),
+        )
+        .await?;
+        return dispatch_to_local_peer(
+            state,
+            &resolved,
+            &local_target,
+            request,
+            &request_id_str,
+            &fingerprint_sha256,
+            hop_count,
+        )
+        .await;
+    }
 
-    let attachment =
-        require_active_sandbox_mesh_attachment(&state.pool, sandbox, &request.org_id, None).await?;
     let target = resolve_authorized_peer(
         &state.pool,
-        &sandbox.org_id,
-        &attachment.network_id,
-        &sandbox.creator_user_id,
+        &resolved.org_id,
+        &resolved.network_id,
+        &resolved.caller_user.user_id,
         &request.target_peer,
     )
     .await?;
     target.require_online()?;
 
     let eff = effective_access(
-        &attachment.network_policy,
+        &resolved.network_policy,
         target.target_network_access.as_deref(),
     );
     if request.allow_terminal {
-        if !sandbox.capabilities.allows(SandboxCapability::MeshCommand) || eff != "commands" {
+        if !resolved.capabilities.allows(SandboxCapability::MeshCommand) || eff != "commands" {
             return Err(sandbox_permission_denied(
                 "sending to a terminal session requires commands access on the Mesh network and target peer",
             ));
@@ -516,11 +615,35 @@ pub async fn send_mesh_message(
         ));
     }
 
-    let fingerprint_sha256 = sha256_hex(&request.text);
-    if let Some(row) = lookup_idempotent_message(&state.pool, sandbox, &request_id_str).await? {
+    let idempotent_row = if resolved.is_local {
+        match state.local_mesh_peers.lookup_local_sender_sql_idempotent(
+            &resolved.org_id,
+            &resolved.peer_id,
+            &request_id_str,
+        ) {
+            Some(msg_id) => fetch_mesh_message_row(&state.pool, &msg_id).await?,
+            None => None,
+        }
+    } else {
+        lookup_idempotent_message(
+            &state.pool,
+            &resolved.org_id,
+            &resolved.peer_id,
+            &request_id_str,
+        )
+        .await?
+    };
+    if let Some(row) = idempotent_row {
         if row.fingerprint_sha256 == fingerprint_sha256 && row.to_peer_id == target.environment_id {
+            let override_sender = resolved.is_local.then(|| resolved.peer_id.clone());
             return Ok(proto::SendMeshMessageResponse {
-                message: Some(row_to_proto_message(&row, String::new(), String::new())).into(),
+                message: Some(row_to_proto_message(
+                    &row,
+                    override_sender,
+                    String::new(),
+                    String::new(),
+                ))
+                .into(),
                 ..Default::default()
             });
         }
@@ -530,15 +653,15 @@ pub async fn send_mesh_message(
     }
 
     let hop_count = enforce_send_bounds(
-        &state.pool,
-        sandbox,
-        &attachment.network_id,
+        state,
+        &resolved,
         &target.environment_id,
+        false,
         reply_to_str.as_deref(),
     )
     .await?;
 
-    let caller_user = sandbox_as_creator_user(sandbox);
+    let caller_user = resolved.caller_user.clone();
     let message_id_str = Uuid::new_v4().hyphenated().to_string();
     let from_session_id = request
         .notify_sender_session
@@ -547,13 +670,12 @@ pub async fn send_mesh_message(
         .unwrap_or("");
     let framed_text = format_mesh_framed_text(
         &message_id_str,
-        &attachment.node_name,
+        &resolved.node_name,
         from_session_id,
         &request.text,
     );
     let dispatch_ctx = DispatchContext {
-        sandbox,
-        attachment: &attachment,
+        caller: &resolved,
         target: &target,
         request_id_str: &request_id_str,
         message_id_str: &message_id_str,
@@ -576,8 +698,8 @@ pub async fn send_mesh_message(
         message: Some(proto::MeshPeerMessage {
             message_id: message_id_str,
             request_id: request_id_str,
-            from_peer_id: sandbox.environment_id.clone(),
-            from_peer_name: attachment.node_name,
+            from_peer_id: resolved.peer_id,
+            from_peer_name: resolved.node_name,
             from_session_id: from_session_id.to_owned(),
             to_peer_id: target.environment_id,
             to_peer_name: target.node_name,
@@ -606,7 +728,7 @@ pub(super) struct InsertMeshMessage<'a> {
     pub(super) request_id: &'a str,
     pub(super) org_id: &'a str,
     pub(super) network_id: &'a str,
-    pub(super) from_peer_id: &'a str,
+    pub(super) from_peer_id: Option<&'a str>,
     pub(super) from_peer_name: &'a str,
     pub(super) from_user_id: &'a str,
     pub(super) from_session_id: &'a str,
@@ -708,6 +830,7 @@ pub(super) async fn fetch_mesh_message_row(
                   m.org_id,
                   m.from_peer_id,
                   COALESCE(NULLIF(m.from_peer_name, ''), ma_from.node_name, ef.name, m.from_peer_id, '') AS from_peer_name,
+                  m.from_user_id,
                   m.from_session_id,
                   m.to_peer_id,
                   COALESCE(NULLIF(m.to_peer_name, ''), ma_to.node_name, et.name, m.to_peer_id) AS to_peer_name,
@@ -743,9 +866,16 @@ pub async fn get_mesh_message(
         .map_err(|_| AppError::BadRequest("message_id must be a canonical UUID".into()))?
         .hyphenated()
         .to_string();
+    if let Some(local_msg) = state.local_mesh_peers.get_local_message(&message_id_str) {
+        return get_local_target_message(state, caller, request, local_msg).await;
+    }
+
     let mut row = fetch_mesh_message_row(&state.pool, &message_id_str)
         .await?
         .ok_or_else(|| AppError::NotFound("Mesh message not found".into()))?;
+    let local_sender = state
+        .local_mesh_peers
+        .local_sender_for_message(&message_id_str);
 
     let caller_user = match caller {
         AuthenticatedCaller::Sandbox(sandbox) => {
@@ -768,18 +898,32 @@ pub async fn get_mesh_message(
             if !request.org_id.is_empty() && request.org_id != row.org_id {
                 return Err(AppError::NotFound("Mesh message not found".into()));
             }
-            let Some(from_peer_id) = row.from_peer_id.as_deref() else {
+            let local_caller_id = request.from_local_peer_id.trim();
+            if !local_caller_id.is_empty() {
+                require_agent_mesh_enabled(state)?;
+                let snap = state.local_mesh_peers.verify_caller(
+                    &user.user_id,
+                    &row.org_id,
+                    local_caller_id,
+                )?;
+                if local_sender.as_deref() != Some(snap.peer_id.as_str()) {
+                    return Err(sandbox_permission_denied(
+                        "a Mesh peer can only read messages it sent",
+                    ));
+                }
+            } else if let Some(from_peer_id) = row.from_peer_id.as_deref() {
+                require_environment_access(
+                    &state.pool,
+                    user,
+                    from_peer_id,
+                    &row.org_id,
+                    "viewer",
+                    "access denied",
+                )
+                .await?;
+            } else if row.from_user_id != user.user_id {
                 return Err(AppError::NotFound("Mesh message not found".into()));
-            };
-            require_environment_access(
-                &state.pool,
-                user,
-                from_peer_id,
-                &row.org_id,
-                "viewer",
-                "access denied",
-            )
-            .await?;
+            }
             user.clone()
         }
     };
@@ -842,7 +986,13 @@ pub async fn get_mesh_message(
     }
 
     Ok(proto::GetMeshMessageResponse {
-        message: Some(row_to_proto_message(&row, latest_reply.0, latest_reply.1)).into(),
+        message: Some(row_to_proto_message(
+            &row,
+            local_sender,
+            latest_reply.0,
+            latest_reply.1,
+        ))
+        .into(),
         ..Default::default()
     })
 }

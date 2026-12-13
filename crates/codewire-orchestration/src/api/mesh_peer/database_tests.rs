@@ -231,7 +231,7 @@ async fn mesh_peer_sql_policy_idempotency_and_settlement_against_postgres() {
             request_id: &req_id,
             org_id: &org_id,
             network_id: &network_id,
-            from_peer_id: &env_from,
+            from_peer_id: Some(&env_from),
             from_peer_name: "frontend",
             from_user_id: &owner_id,
             from_session_id: "",
@@ -372,7 +372,7 @@ async fn mesh_peer_sql_policy_idempotency_and_settlement_against_postgres() {
             request_id: &watched_req_id,
             org_id: &org_id,
             network_id: &network_id,
-            from_peer_id: &env_from,
+            from_peer_id: Some(&env_from),
             from_peer_name: "frontend",
             from_user_id: &owner_id,
             from_session_id: "session-sender-1",
@@ -1112,3 +1112,5 @@ async fn byom_host_vm_mesh_peer_discovery_managed_messaging_and_self_inbox_over_
         .await
         .unwrap();
 }
+
+mod local_peer_tests;

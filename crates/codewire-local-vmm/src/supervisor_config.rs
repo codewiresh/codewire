@@ -15,7 +15,7 @@ use crate::control::v1;
 // Bump for every detached-supervisor behavior change, even if the protobuf
 // message layout itself remains wire-compatible. Linux and Darwin serve the
 // same shared supervisor; Darwin's former stopped-state dispatcher was 8.
-pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 34;
+pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 35;
 /// The oldest supervisor protocol this cw works with: v0.3.388's (#2826). After a cw
 /// update, a supervisor in [minimum, current] keeps serving its VMs; only an
 /// idle older one is replaced (`supervisor_upgrade`).
@@ -121,6 +121,10 @@ pub const SUPERVISOR_PROTOCOL_CHANGES: &[(u32, &str)] = &[
         34,
         "host credential bridge (#3609, slice 3b): GetCredentialBridgeAccess returns a running generation's daemon access and front-door pairing secret over the owner-only socket, and CreateEnvironmentRequest/EnvironmentSelector host_credential_bridge configures material-free interception and seed placeholders without the host's local credential authority; an older supervisor has neither",
     ),
+    (
+        35,
+        "local VM Mesh peer bridge and network_access (#7478): MeshAttachment.network_access, in-sandbox ListSelfSessions and ReadSelfInbox, and host-side MeshPeerService peer bridge for Mesh-attached local VMs; an older supervisor serves self-read only and ignores network_access",
+    ),
 ];
 
 /// A supervisor capability newer than the minimum protocol.
@@ -169,10 +173,13 @@ pub enum SupervisorFeature {
     /// `GetCredentialBridgeAccess` and `HostCredentialBridgeBoot` for
     /// host-placed environments (#3609, slice 3b).
     HostCredentialBridge,
+    /// Host-side `MeshPeerService` bridge, self-session/inbox RPCs, and
+    /// `MeshAttachment.network_access` for local VMs (#7478).
+    LocalMeshPeerBridge,
 }
 
 impl SupervisorFeature {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Retire,
         Self::Ssh,
         Self::NetworkPolicies,
@@ -192,6 +199,7 @@ impl SupervisorFeature {
         Self::LocalIdleSleep,
         Self::Labels,
         Self::HostCredentialBridge,
+        Self::LocalMeshPeerBridge,
     ];
 
     /// The protocol that introduced it.
@@ -216,6 +224,7 @@ impl SupervisorFeature {
             Self::LocalIdleSleep => 32,
             Self::Labels => 33,
             Self::HostCredentialBridge => 34,
+            Self::LocalMeshPeerBridge => 35,
         }
     }
 }
@@ -523,7 +532,7 @@ mod tests {
     fn compatibility_requires_the_expected_configuration_but_not_host_effects() {
         let config = test_config();
         let info = supervisor_info(&config);
-        assert_eq!(info.protocol_version, 34);
+        assert_eq!(info.protocol_version, 35);
         assert!(admit_supervisor_info(&info, None).is_ok());
         assert!(admit_supervisor_info(&info, Some(&config.configuration_digest())).is_ok());
         assert!(matches!(

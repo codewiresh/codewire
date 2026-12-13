@@ -146,6 +146,8 @@ pub struct ApiState {
     pub live: Arc<live::LiveNotifications>,
     /// Tunnels to the environments of hosts attached to this replica.
     pub host_tunnels: Arc<host_tunnels::HostTunnels>,
+    /// Live Mesh peer bridge sessions for Local VMs and Trusted Local Hosts (#7478).
+    pub local_mesh_peers: Arc<mesh_peer::LocalMeshPeerHub>,
     /// This replica's drain, which ends its public streams (#4426).
     pub drain: crate::drain::Drain,
     /// This process's lease-owner lock, and whether it is fenced (#4523).

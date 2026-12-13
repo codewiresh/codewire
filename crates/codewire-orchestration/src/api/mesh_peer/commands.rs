@@ -10,11 +10,11 @@ use codewire_server_core::connect::{AuthenticatedCaller, sandbox_permission_deni
 use codewire_server_core::sandbox_api_token::SandboxCapability;
 use codewire_server_core::{AppError, AppResult};
 
+use super::local_peers::{exec_on_local_peer, launch_on_local_peer, resolve_peer_caller};
 use super::peers::daemon_session_to_peer_session;
 use super::{
     DEFAULT_EXEC_TIMEOUT_SECONDS, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_SECONDS,
-    effective_access, require_active_sandbox_mesh_attachment, require_agent_mesh_enabled,
-    resolve_authorized_peer, sandbox_as_creator_user,
+    effective_access, resolve_authorized_peer,
 };
 use crate::api::ApiState;
 use crate::api::environment_daemon::{
@@ -26,16 +26,16 @@ pub async fn exec_mesh_peer_command(
     caller: AuthenticatedCaller<'_>,
     request: &proto::ExecMeshPeerCommandRequest,
 ) -> AppResult<proto::ExecMeshPeerCommandResponse> {
-    let sandbox = match caller {
-        AuthenticatedCaller::Sandbox(s) => s,
-        AuthenticatedCaller::User(_) => {
-            return Err(AppError::BadRequest(
-                "ExecMeshPeerCommand is for Mesh peer callers; use ExecService".into(),
-            ));
-        }
-    };
-    require_agent_mesh_enabled(state)?;
-    if !sandbox.capabilities.allows(SandboxCapability::MeshCommand) {
+    let resolved = resolve_peer_caller(
+        state,
+        caller,
+        &request.org_id,
+        None,
+        &request.from_local_peer_id,
+        "ExecMeshPeerCommand is for Mesh peer callers; use ExecService",
+    )
+    .await?;
+    if !resolved.capabilities.allows(SandboxCapability::MeshCommand) {
         return Err(sandbox_permission_denied(
             "this sandbox lacks the mesh-command capability",
         ));
@@ -44,19 +44,27 @@ pub async fn exec_mesh_peer_command(
         return Err(AppError::BadRequest("command must not be empty".into()));
     }
 
-    let attachment =
-        require_active_sandbox_mesh_attachment(&state.pool, sandbox, &request.org_id, None).await?;
+    let target_name = request.target_peer.trim();
+    if let Some(local_target) = state.local_mesh_peers.resolve_target(
+        &resolved.org_id,
+        &resolved.network_id,
+        &resolved.caller_user.user_id,
+        target_name,
+    ) {
+        return exec_on_local_peer(state, &resolved, &local_target, request).await;
+    }
+
     let target = resolve_authorized_peer(
         &state.pool,
-        &sandbox.org_id,
-        &attachment.network_id,
-        &sandbox.creator_user_id,
+        &resolved.org_id,
+        &resolved.network_id,
+        &resolved.caller_user.user_id,
         &request.target_peer,
     )
     .await?;
     target.require_online()?;
     let eff = effective_access(
-        &attachment.network_policy,
+        &resolved.network_policy,
         target.target_network_access.as_deref(),
     );
     if eff != "commands" {
@@ -65,11 +73,10 @@ pub async fn exec_mesh_peer_command(
         ));
     }
 
-    let caller_user = sandbox_as_creator_user(sandbox);
     let daemon = connect_running_environment_daemon_bridge_client(
         state,
-        &caller_user,
-        &sandbox.org_id,
+        &resolved.caller_user,
+        &resolved.org_id,
         &target.environment_id,
     )
     .await?;
@@ -164,35 +171,42 @@ pub async fn launch_mesh_peer_session(
     caller: AuthenticatedCaller<'_>,
     request: &proto::LaunchMeshPeerSessionRequest,
 ) -> AppResult<proto::LaunchMeshPeerSessionResponse> {
-    let sandbox = match caller {
-        AuthenticatedCaller::Sandbox(s) => s,
-        AuthenticatedCaller::User(_) => {
-            return Err(AppError::BadRequest(
-                "LaunchMeshPeerSession is for Mesh peer callers; use EnvironmentSessionService"
-                    .into(),
-            ));
-        }
-    };
-    require_agent_mesh_enabled(state)?;
-    if !sandbox.capabilities.allows(SandboxCapability::MeshCommand) {
+    let resolved = resolve_peer_caller(
+        state,
+        caller,
+        &request.org_id,
+        None,
+        &request.from_local_peer_id,
+        "LaunchMeshPeerSession is for Mesh peer callers; use EnvironmentSessionService",
+    )
+    .await?;
+    if !resolved.capabilities.allows(SandboxCapability::MeshCommand) {
         return Err(sandbox_permission_denied(
             "this sandbox lacks the mesh-command capability",
         ));
     }
 
-    let attachment =
-        require_active_sandbox_mesh_attachment(&state.pool, sandbox, &request.org_id, None).await?;
+    let target_name = request.target_peer.trim();
+    if let Some(local_target) = state.local_mesh_peers.resolve_target(
+        &resolved.org_id,
+        &resolved.network_id,
+        &resolved.caller_user.user_id,
+        target_name,
+    ) {
+        return launch_on_local_peer(state, &resolved, &local_target, request).await;
+    }
+
     let target = resolve_authorized_peer(
         &state.pool,
-        &sandbox.org_id,
-        &attachment.network_id,
-        &sandbox.creator_user_id,
+        &resolved.org_id,
+        &resolved.network_id,
+        &resolved.caller_user.user_id,
         &request.target_peer,
     )
     .await?;
     target.require_online()?;
     let eff = effective_access(
-        &attachment.network_policy,
+        &resolved.network_policy,
         target.target_network_access.as_deref(),
     );
     if eff != "commands" {
@@ -201,11 +215,10 @@ pub async fn launch_mesh_peer_session(
         ));
     }
 
-    let caller_user = sandbox_as_creator_user(sandbox);
     let record = launch_environment_daemon_session_core(
         state,
-        &caller_user,
-        &sandbox.org_id,
+        &resolved.caller_user,
+        &resolved.org_id,
         &target.environment_id,
         daemon_v1::LaunchSessionRequest {
             command: request.command.clone(),

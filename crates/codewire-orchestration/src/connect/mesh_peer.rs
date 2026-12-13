@@ -149,4 +149,43 @@ impl proto::MeshPeerService for MeshPeerServiceImpl {
             .map_err(|err| workspace_rpc_error(&err, &ctx))?;
         connectrpc::Response::ok(resp)
     }
+
+    async fn heartbeat_local_mesh_peer(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::HeartbeatLocalMeshPeerRequest>,
+    ) -> ServiceResult<proto::HeartbeatLocalMeshPeerResponse> {
+        let user = auth_user(&ctx)?;
+        let req = request.to_owned_message();
+        let resp = mesh_peer::heartbeat_local_mesh_peer(&self.state, user, &req)
+            .await
+            .map_err(|err| workspace_rpc_error(&err, &ctx))?;
+        connectrpc::Response::ok(resp)
+    }
+
+    async fn poll_local_mesh_peer_task(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::PollLocalMeshPeerTaskRequest>,
+    ) -> ServiceResult<proto::PollLocalMeshPeerTaskResponse> {
+        let user = auth_user(&ctx)?;
+        let req = request.to_owned_message();
+        let resp = mesh_peer::poll_local_mesh_peer_task(&self.state, user, &req)
+            .await
+            .map_err(|err| workspace_rpc_error(&err, &ctx))?;
+        connectrpc::Response::ok(resp)
+    }
+
+    async fn complete_local_mesh_peer_task(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::CompleteLocalMeshPeerTaskRequest>,
+    ) -> ServiceResult<proto::CompleteLocalMeshPeerTaskResponse> {
+        let user = auth_user(&ctx)?;
+        let req = request.to_owned_message();
+        let resp = mesh_peer::complete_local_mesh_peer_task(&self.state, user, &req)
+            .await
+            .map_err(|err| workspace_rpc_error(&err, &ctx))?;
+        connectrpc::Response::ok(resp)
+    }
 }

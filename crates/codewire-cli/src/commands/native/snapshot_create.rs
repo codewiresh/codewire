@@ -159,8 +159,11 @@ pub(super) async fn create_from_snapshot(
             &env,
             name,
             &mesh_project,
-            args.network.as_deref(),
-            args.no_network,
+            RequestedNativeMesh {
+                network: args.network.as_deref(),
+                access: args.network_access.map(|access| access.as_str()),
+                disable: args.no_network,
+            },
             MeshJoinConsent::from_process(args.yes),
         )?;
         requests.push(v1::CreateEnvironmentRequest {

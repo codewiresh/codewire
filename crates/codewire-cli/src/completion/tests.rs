@@ -100,6 +100,7 @@ const NOT_AN_ENVIRONMENT: &[&str] = &[
     "__native-egress-broker environment_id",
     "__native-mesh-transport environment_id",
     "__native-mesh-enrollment-broker environment_id",
+    "__native-mesh-peer-bridge environment_id",
     "__local-credential-broker environment_id",
     "__local-credential-broker environment_generation",
     "__local-credential-broker environment_name",

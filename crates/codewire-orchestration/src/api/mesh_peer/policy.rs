@@ -150,16 +150,33 @@ pub async fn list_mesh_network_summaries(
     .fetch_all(&state.pool)
     .await?;
 
-    let networks = rows
+    let mut local_counts = state.local_mesh_peers.network_counts(&request.org_id);
+    let mut networks: Vec<proto::MeshNetworkSummary> = rows
         .into_iter()
-        .map(|row| proto::MeshNetworkSummary {
-            network_id: row.network_id,
-            peer_access: to_access_proto(&row.peer_access).into(),
-            attached_count: u32::try_from(row.attached_count.max(0)).unwrap_or(u32::MAX),
-            online_count: u32::try_from(row.online_count.max(0)).unwrap_or(u32::MAX),
-            ..Default::default()
+        .map(|row| {
+            let (local_attached, local_online) =
+                local_counts.remove(&row.network_id).unwrap_or((0, 0));
+            let attached = row.attached_count.saturating_add(local_attached).max(0);
+            let online = row.online_count.saturating_add(local_online).max(0);
+            proto::MeshNetworkSummary {
+                network_id: row.network_id,
+                peer_access: to_access_proto(&row.peer_access).into(),
+                attached_count: u32::try_from(attached).unwrap_or(u32::MAX),
+                online_count: u32::try_from(online).unwrap_or(u32::MAX),
+                ..Default::default()
+            }
         })
         .collect();
+    for (network_id, (local_attached, local_online)) in local_counts {
+        networks.push(proto::MeshNetworkSummary {
+            network_id,
+            peer_access: to_access_proto("managed").into(),
+            attached_count: u32::try_from(local_attached.max(0)).unwrap_or(u32::MAX),
+            online_count: u32::try_from(local_online.max(0)).unwrap_or(u32::MAX),
+            ..Default::default()
+        });
+    }
+    networks.sort_by(|a, b| a.network_id.cmp(&b.network_id));
 
     Ok(proto::ListMeshNetworkSummariesResponse {
         org_id: request.org_id.clone(),

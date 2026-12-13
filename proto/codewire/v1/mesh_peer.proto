@@ -64,6 +64,22 @@ service MeshPeerService {
       returns (ListMeshNetworkSummariesResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+
+  // Registers or refreshes an active host-side Mesh peer bridge for a Local VM
+  // or Trusted Local Host owned by the authenticated user (#7478).
+  rpc HeartbeatLocalMeshPeer(HeartbeatLocalMeshPeerRequest)
+      returns (HeartbeatLocalMeshPeerResponse);
+
+  // Bounded long-poll (0..=10s) used by a host-side Mesh peer bridge to claim
+  // the next inbound peer operation targeting its Local VM or Trusted Local
+  // Host (#7478).
+  rpc PollLocalMeshPeerTask(PollLocalMeshPeerTaskRequest)
+      returns (PollLocalMeshPeerTaskResponse);
+
+  // Reports completion of an inbound peer operation previously claimed via
+  // PollLocalMeshPeerTask (#7478).
+  rpc CompleteLocalMeshPeerTask(CompleteLocalMeshPeerTaskRequest)
+      returns (CompleteLocalMeshPeerTaskResponse);
 }
 
 // MeshNetworkAccess bounds what peers on one Mesh network may do to each other
@@ -156,6 +172,8 @@ message ListMeshPeersRequest {
   string network_id = 2;
   int32 page_size = 3;
   string page_token = 4;
+  // Optional active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 5;
 }
 
 message ListMeshPeersResponse {
@@ -181,6 +199,8 @@ message SendMeshMessageRequest {
   optional string notify_sender_session = 7;
   // Must be true to target a non-managed terminal session (requires COMMANDS).
   bool allow_terminal = 8;
+  // Active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 9;
 }
 
 message SendMeshMessageResponse {
@@ -192,6 +212,8 @@ message GetMeshMessageRequest {
   string message_id = 2;
   // Bounded server-side long-poll duration (0..=10 seconds).
   uint32 wait_up_to_seconds = 3;
+  // Active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 4;
 }
 
 message GetMeshMessageResponse {
@@ -228,6 +250,8 @@ message ExecMeshPeerCommandRequest {
   repeated string command = 3;
   string working_dir = 4;
   uint32 timeout_seconds = 5;
+  // Active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 6;
 }
 
 message ExecMeshPeerCommandResponse {
@@ -244,6 +268,8 @@ message LaunchMeshPeerSessionRequest {
   repeated string command = 4;
   string working_dir = 5;
   bool pty = 6;
+  // Active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 7;
 }
 
 message LaunchMeshPeerSessionResponse {
@@ -288,3 +314,123 @@ message ListMeshNetworkSummariesResponse {
   string org_id = 1;
   repeated MeshNetworkSummary networks = 2;
 }
+
+message HeartbeatLocalMeshPeerRequest {
+  string org_id = 1;
+  string network_id = 2;
+  string peer_id = 3;
+  string node_name = 4;
+  MeshPeerPlacement placement = 5;
+  string session_id = 6;
+  uint64 generation = 7;
+  // Optional per-environment narrowing; UNSPECIFIED inherits network policy.
+  MeshNetworkAccess network_access = 8;
+  repeated MeshPeerSession sessions = 9;
+  bool disconnect = 10;
+}
+
+message HeartbeatLocalMeshPeerResponse {
+  MeshNetworkAccess network_access = 1;
+  MeshNetworkAccess effective_access = 2;
+  repeated string capabilities = 3;
+}
+
+message PollLocalMeshPeerTaskRequest {
+  string org_id = 1;
+  string peer_id = 2;
+  string session_id = 3;
+  // Bounded server-side long-poll duration (0..=10 seconds).
+  uint32 wait_up_to_seconds = 4;
+}
+
+message PollLocalMeshPeerTaskResponse {
+  LocalMeshPeerTask task = 1;
+}
+
+message LocalMeshPeerTask {
+  string task_id = 1;
+  oneof kind {
+    LocalMeshDeliverManagedTask deliver_managed = 2;
+    LocalMeshSendTerminalTask send_terminal = 3;
+    LocalMeshReadManagedRecordTask read_managed_record = 4;
+    LocalMeshDeliverReplyTask deliver_reply = 5;
+    LocalMeshExecCommandTask exec_command = 6;
+    LocalMeshLaunchSessionTask launch_session = 7;
+  }
+}
+
+message LocalMeshDeliverManagedTask {
+  string message_id = 1;
+  string target_session = 2;
+  string framed_text = 3;
+}
+
+message LocalMeshSendTerminalTask {
+  string target_session = 1;
+  string framed_text = 2;
+}
+
+message LocalMeshReadManagedRecordTask {
+  string message_id = 1;
+  string session_id = 2;
+  string driver_id = 3;
+}
+
+message LocalMeshDeliverReplyTask {
+  string session_id = 1;
+  string framed_notification = 2;
+}
+
+message LocalMeshExecCommandTask {
+  repeated string command = 1;
+  string working_dir = 2;
+  uint32 timeout_seconds = 3;
+}
+
+message LocalMeshLaunchSessionTask {
+  string name = 1;
+  repeated string command = 2;
+  string working_dir = 3;
+  bool pty = 4;
+}
+
+message CompleteLocalMeshPeerTaskRequest {
+  string org_id = 1;
+  string peer_id = 2;
+  string session_id = 3;
+  string task_id = 4;
+  string error = 5;
+  oneof output {
+    LocalMeshDeliverManagedResult deliver_managed = 6;
+    LocalMeshSendTerminalResult send_terminal = 7;
+    LocalMeshReadManagedRecordResult read_managed_record = 8;
+    LocalMeshDeliverReplyResult deliver_reply = 9;
+    ExecMeshPeerCommandResponse exec_command = 10;
+    LaunchMeshPeerSessionResponse launch_session = 11;
+  }
+}
+
+message LocalMeshDeliverManagedResult {
+  string session_id = 1;
+  string session_name = 2;
+  string driver_id = 3;
+}
+
+message LocalMeshSendTerminalResult {
+  string session_id = 1;
+  string session_name = 2;
+}
+
+message LocalMeshReadManagedRecordResult {
+  bool found = 1;
+  MeshMessageState state = 2;
+  string reply_text = 3;
+  string error_reason = 4;
+}
+
+message LocalMeshDeliverReplyResult {
+  bool delivered = 1;
+}
+
+message CompleteLocalMeshPeerTaskResponse {}
+

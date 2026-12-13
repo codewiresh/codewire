@@ -26,7 +26,7 @@ use uuid::Uuid;
 use super::*;
 use crate::commands::progress::terminal_text;
 use info_text::format_native_environment;
-use mesh_attachment::{MeshJoinConsent, resolve_native_mesh_attachment};
+use mesh_attachment::{MeshJoinConsent, RequestedNativeMesh, resolve_native_mesh_attachment};
 use policy_view::{network_policy_text, print_network_policy_update};
 use unsupported_options::{
     reject_unsupported_native_create_options, reject_unsupported_native_update_options,
@@ -44,6 +44,8 @@ pub(crate) use labels::{native_environments_labelled, update_native_labels};
 mod lifecycle;
 mod local_https;
 mod mesh_attachment;
+pub(crate) mod mesh_peer_bridge;
+pub(crate) use mesh_peer_bridge::run_native_mesh_peer_bridge;
 mod policy_view;
 mod ports;
 mod profile;
@@ -266,14 +268,14 @@ pub(crate) async fn run_native_mesh_enrollment_broker(
     .context("run native Mesh enrollment issuer")
 }
 
-fn absolute_auth_root_argument(path: PathBuf) -> anyhow::Result<PathBuf> {
+pub(super) fn absolute_auth_root_argument(path: PathBuf) -> anyhow::Result<PathBuf> {
     if !path.is_absolute() {
         anyhow::bail!("native Mesh enrollment auth root must be absolute");
     }
     Ok(path)
 }
 
-fn canonical_private_auth_root(path: PathBuf) -> Result<PathBuf, ()> {
+pub(super) fn canonical_private_auth_root(path: PathBuf) -> Result<PathBuf, ()> {
     if !path.is_absolute() {
         return Err(());
     }
@@ -289,7 +291,7 @@ fn canonical_private_auth_root(path: PathBuf) -> Result<PathBuf, ()> {
     Ok(canonical)
 }
 
-fn validate_private_auth_file(path: &Path) -> Result<(), ()> {
+pub(super) fn validate_private_auth_file(path: &Path) -> Result<(), ()> {
     let metadata = std::fs::symlink_metadata(path).map_err(|_| ())?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
@@ -532,8 +534,11 @@ pub(crate) async fn create_native_environment(
         &env,
         &name,
         &project,
-        args.network.as_deref(),
-        args.no_network,
+        RequestedNativeMesh {
+            network: args.network.as_deref(),
+            access: args.network_access.map(|access| access.as_str()),
+            disable: args.no_network,
+        },
         MeshJoinConsent::from_process(args.yes),
     )?;
     let needs_authority = native_project_requires_credential_authority(&project.spec);
@@ -4527,8 +4532,10 @@ mod tests {
                 &config::MapEnv::default(),
                 "native-dev",
                 &project,
-                requested,
-                false,
+                RequestedNativeMesh {
+                    network: requested,
+                    ..RequestedNativeMesh::default()
+                },
                 if yes {
                     MeshJoinConsent::AssumeYes
                 } else {
@@ -4611,8 +4618,11 @@ mod tests {
                 &config::MapEnv::default(),
                 "native-dev",
                 &project,
-                requested,
-                disable,
+                RequestedNativeMesh {
+                    network: requested,
+                    access: None,
+                    disable,
+                },
                 MeshJoinConsent::AssumeYes,
             )
         };
@@ -4630,6 +4640,41 @@ mod tests {
         assert_eq!(
             conflict.to_string(),
             "--network and --no-network cannot be used together"
+        );
+        let access_without_network = resolve_native_mesh_attachment(
+            &paths,
+            &config::MapEnv::default(),
+            "native-dev",
+            &project,
+            RequestedNativeMesh {
+                access: Some("commands"),
+                ..RequestedNativeMesh::default()
+            },
+            MeshJoinConsent::AssumeYes,
+        )
+        .unwrap_err();
+        assert!(
+            access_without_network
+                .to_string()
+                .contains("requires --network"),
+            "{access_without_network}"
+        );
+        let access_with_no_network = resolve_native_mesh_attachment(
+            &paths,
+            &config::MapEnv::default(),
+            "native-dev",
+            &project,
+            RequestedNativeMesh {
+                network: None,
+                access: Some("managed"),
+                disable: true,
+            },
+            MeshJoinConsent::AssumeYes,
+        )
+        .unwrap_err();
+        assert_eq!(
+            access_with_no_network.to_string(),
+            "--network-access and --no-network cannot be used together"
         );
     }
 
@@ -4659,8 +4704,10 @@ mod tests {
             &config::MapEnv::default(),
             "native-dev",
             &NativeProjectPlan::default(),
-            None,
-            false,
+            RequestedNativeMesh {
+                access: Some("commands"),
+                ..RequestedNativeMesh::default()
+            },
             MeshJoinConsent::NonInteractive,
         )
         .unwrap()
@@ -4669,6 +4716,7 @@ mod tests {
         assert_eq!(attachment.organization_id, "org-hosted");
         assert_eq!(attachment.network_id, "project-alpha");
         assert_eq!(attachment.node_name, "native-dev");
+        assert_eq!(attachment.network_access, "commands");
         assert_eq!(
             attachment.auth_source,
             v1::MeshEnrollmentAuthSource::HostedCurrent as i32

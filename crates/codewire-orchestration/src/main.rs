@@ -984,6 +984,9 @@ async fn main() -> anyhow::Result<()> {
         environment_logs: codewire_orchestration::api::log_notifications::start(pool.clone()),
         live: codewire_orchestration::api::live::start(pool.clone()),
         host_tunnels: codewire_orchestration::api::host_tunnels::HostTunnels::new(),
+        local_mesh_peers: std::sync::Arc::new(
+            codewire_orchestration::api::mesh_peer::LocalMeshPeerHub::new(),
+        ),
         drain: drain.clone(),
         lease_owner: lease_owner.clone(),
         cw_runtime_staging,

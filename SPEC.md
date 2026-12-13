@@ -1467,8 +1467,13 @@ shared organization Mesh Network require `A.creator == B.creator` or an explicit
 revocation, rate (`30/min`, burst `10`), payload (`64 KiB`), in-flight (`16` per
 pair), and reply-chain (`hop_count <= 16`) bounds, stores routing metadata and a
 SHA-256 digest only (never message bodies), and attests sender identity
-server-side. Cloud `standard` Sandboxes authenticate over `/codewire/run/cw-api.sock`
-with host-injected `cwsb_` capabilities (`MeshMessage` / `MeshCommand`); the
+server-side. Cloud `standard` Sandboxes and BYOM Host VMs authenticate over
+`/codewire/run/cw-api.sock` with host-injected `cwsb_` capabilities
+(`MeshMessage` / `MeshCommand`); Mesh-attached Local VMs (`cw --local create
+--network … [--network-access …]`) serve self-only `ListSelfSessions` and
+`ReadSelfInbox` locally in the supervisor and proxy outbound and inbound
+`MeshPeerService` operations through a host-side Mesh peer bridge process so
+neither the guest VM nor the supervisor holds the owner's bearer credential; the
 journey is [docs/journeys/agent-mesh.md](docs/journeys/agent-mesh.md).
 
 ### Credentials on the host

@@ -205,11 +205,13 @@ pub(super) fn parse_mesh_attachment(
         &raw.node_name,
         guest_ports,
     )
+    .and_then(|att| att.with_network_access(Some(&raw.network_access)))
     .map_err(|_| Status::invalid_argument("invalid Mesh attachment"))?;
     if attachment.mesh_url != raw.mesh_url
         || attachment.organization_id != raw.organization_id
         || attachment.network_id != raw.network_id
         || attachment.node_name != raw.node_name
+        || attachment.network_access.as_deref().unwrap_or("") != raw.network_access
         || match attachment.auth_source {
             MeshEnrollmentAuthSource::StandaloneLocal => {
                 raw.auth_source != v1::MeshEnrollmentAuthSource::StandaloneLocal as i32

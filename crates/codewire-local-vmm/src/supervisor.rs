@@ -8228,6 +8228,7 @@ fn canonicalize_mesh_attachment_proto(
         &attachment.node_name,
         guest_ports,
     )
+    .and_then(|att| att.with_network_access(Some(&attachment.network_access)))
     .map_err(|_| SupervisorError::InvalidRequest)?;
     Ok(mesh_attachment_to_proto(Some(&attachment)))
 }
@@ -8252,6 +8253,7 @@ fn mesh_attachment_from_proto(
                     .into_iter()
                     .map(|port| u16::try_from(port).expect("canonical Mesh port fits u16")),
             )
+            .and_then(|att| att.with_network_access(Some(&attachment.network_access)))
             .map_err(|_| SupervisorError::InvalidRequest)
         })
         .transpose()
