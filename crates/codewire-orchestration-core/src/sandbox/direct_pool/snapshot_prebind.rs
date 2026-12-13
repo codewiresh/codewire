@@ -19,7 +19,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures::StreamExt;
-use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Toleration};
+use k8s_openapi::api::core::v1::{
+    Affinity, Node, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+    PersistentVolume, PersistentVolumeClaim, Pod, Toleration,
+};
 use k8s_openapi::api::node::v1::RuntimeClass;
 use kube::api::{Api, ListParams, WatchEvent, WatchParams};
 
@@ -47,6 +50,135 @@ pub fn annotate_pvc_selected_node(pvc: &mut PersistentVolumeClaim, node_name: &s
     annotations
         .entry(SELECTED_NODE_ANNOTATION.to_owned())
         .or_insert_with(|| node_name.to_owned());
+}
+
+/// Pin `pod` to `node_name` via `spec.affinity.nodeAffinity`
+/// (`kubernetes.io/hostname In [node_name]`), which is admitted by the direct
+/// warm-pool VAP (unlike `spec.nodeName`) and lets a snapshot-backed Pod
+/// pipeline concurrently with PVC binding without scheduler node-affinity
+/// mismatches (#7140).
+pub fn set_pod_storage_node_affinity(pod: &mut Pod, node_name: &str) {
+    let node_name = node_name.trim();
+    if node_name.is_empty() {
+        return;
+    }
+    let requirement = NodeSelectorRequirement {
+        key: "kubernetes.io/hostname".to_owned(),
+        operator: "In".to_owned(),
+        values: Some(vec![node_name.to_owned()]),
+    };
+    let spec = pod.spec.get_or_insert_with(Default::default);
+    let affinity = spec.affinity.get_or_insert_with(Affinity::default);
+    let node_affinity = affinity
+        .node_affinity
+        .get_or_insert_with(NodeAffinity::default);
+    let required = node_affinity
+        .required_during_scheduling_ignored_during_execution
+        .get_or_insert_with(|| NodeSelector {
+            node_selector_terms: Vec::new(),
+        });
+    if required.node_selector_terms.is_empty() {
+        required.node_selector_terms.push(NodeSelectorTerm {
+            match_expressions: Some(vec![requirement]),
+            match_fields: None,
+        });
+    } else {
+        for term in &mut required.node_selector_terms {
+            let exprs = term.match_expressions.get_or_insert_with(Vec::new);
+            if !exprs.iter().any(|existing| {
+                existing.key == requirement.key
+                    && existing.operator == requirement.operator
+                    && existing.values == requirement.values
+            }) {
+                exprs.push(requirement.clone());
+            }
+        }
+    }
+}
+
+/// Extract a single pinned storage node from a `PersistentVolume`'s
+/// `spec.nodeAffinity.required`, checking LINSTOR and standard Kubernetes
+/// hostname topology keys.
+pub fn extract_pv_storage_node(pv: &PersistentVolume) -> Option<String> {
+    const TOPOLOGY_KEYS: [&str; 3] = [
+        "topology.linstor.csi.linbit.com/node",
+        "kubernetes.io/hostname",
+        "topology.kubernetes.io/hostname",
+    ];
+    let terms = pv
+        .spec
+        .as_ref()?
+        .node_affinity
+        .as_ref()?
+        .required
+        .as_ref()?
+        .node_selector_terms
+        .as_slice();
+    for key in TOPOLOGY_KEYS {
+        for term in terms {
+            let Some(exprs) = term.match_expressions.as_ref() else {
+                continue;
+            };
+            for expr in exprs {
+                if expr.key == key
+                    && expr.operator == "In"
+                    && let Some(values) = expr.values.as_ref()
+                    && values.len() == 1
+                {
+                    let candidate = values[0].trim();
+                    if !candidate.is_empty() {
+                        return Some(candidate.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the Kubernetes storage node hosting `pvc_name` in `namespace` by
+/// inspecting its bound `PersistentVolume`'s `nodeAffinity` first and falling
+/// back to the PVC's `volume.kubernetes.io/selected-node` annotation (#7140).
+pub async fn resolve_pvc_storage_node(
+    kube: &kube::Client,
+    namespace: &str,
+    pvc_name: &str,
+) -> Option<String> {
+    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), namespace);
+    let pvc = match pvcs_api.get_opt(pvc_name).await {
+        Ok(Some(pvc)) => pvc,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::debug!(pvc = pvc_name, error = %err, "resolve_pvc_storage_node: failed to get PVC");
+            return None;
+        }
+    };
+    if let Some(pv_name) = pvc
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let pvs_api: Api<PersistentVolume> = Api::all(kube.clone());
+        match pvs_api.get_opt(pv_name).await {
+            Ok(Some(pv)) => {
+                if let Some(node) = extract_pv_storage_node(&pv) {
+                    return Some(node);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(pv = pv_name, error = %err, "resolve_pvc_storage_node: failed to get PV");
+            }
+        }
+    }
+    pvc.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(SELECTED_NODE_ANNOTATION))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Choose a deterministic eligible storage node from `nodes`, or `None` when no
@@ -356,6 +488,117 @@ mod tests {
         assert_eq!(
             check_snapshot_pvc_bind(&pvc, "uid-1"),
             SnapshotPvcBindCheck::ReplacedOrTerminating
+        );
+    }
+
+    #[test]
+    fn set_pod_storage_node_affinity_pins_hostname_and_preserves_existing_terms() {
+        let mut pod = Pod::default();
+        set_pod_storage_node_affinity(&mut pod, "node-a");
+        // Calling twice is idempotent.
+        set_pod_storage_node_affinity(&mut pod, "node-a");
+        let terms = &pod
+            .spec
+            .as_ref()
+            .unwrap()
+            .affinity
+            .as_ref()
+            .unwrap()
+            .node_affinity
+            .as_ref()
+            .unwrap()
+            .required_during_scheduling_ignored_during_execution
+            .as_ref()
+            .unwrap()
+            .node_selector_terms;
+        assert_eq!(terms.len(), 1);
+        let exprs = terms[0].match_expressions.as_ref().unwrap();
+        assert_eq!(exprs.len(), 1);
+        assert_eq!(exprs[0].key, "kubernetes.io/hostname");
+        assert_eq!(exprs[0].operator, "In");
+        assert_eq!(exprs[0].values.as_deref(), Some(&["node-a".to_owned()][..]));
+
+        // Preserves pre-existing match expressions when adding hostname pin.
+        let mut pod_existing = Pod {
+            spec: Some(k8s_openapi::api::core::v1::PodSpec {
+                affinity: Some(Affinity {
+                    node_affinity: Some(NodeAffinity {
+                        required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                            node_selector_terms: vec![NodeSelectorTerm {
+                                match_expressions: Some(vec![NodeSelectorRequirement {
+                                    key: "codewire.sh/runtime".to_owned(),
+                                    operator: "In".to_owned(),
+                                    values: Some(vec!["kvm".to_owned()]),
+                                }]),
+                                match_fields: None,
+                            }],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        set_pod_storage_node_affinity(&mut pod_existing, "node-b");
+        let exprs = pod_existing
+            .spec
+            .as_ref()
+            .unwrap()
+            .affinity
+            .as_ref()
+            .unwrap()
+            .node_affinity
+            .as_ref()
+            .unwrap()
+            .required_during_scheduling_ignored_during_execution
+            .as_ref()
+            .unwrap()
+            .node_selector_terms[0]
+            .match_expressions
+            .as_ref()
+            .unwrap();
+        assert_eq!(exprs.len(), 2);
+        assert_eq!(exprs[0].key, "codewire.sh/runtime");
+        assert_eq!(exprs[1].key, "kubernetes.io/hostname");
+        assert_eq!(exprs[1].values.as_deref(), Some(&["node-b".to_owned()][..]));
+    }
+
+    #[test]
+    fn extract_pv_storage_node_reads_linstor_and_hostname_and_ignores_multi_node() {
+        use k8s_openapi::api::core::v1::{PersistentVolumeSpec, VolumeNodeAffinity};
+
+        let make_pv = |key: &str, values: Vec<&str>| PersistentVolume {
+            spec: Some(PersistentVolumeSpec {
+                node_affinity: Some(VolumeNodeAffinity {
+                    required: Some(NodeSelector {
+                        node_selector_terms: vec![NodeSelectorTerm {
+                            match_expressions: Some(vec![NodeSelectorRequirement {
+                                key: key.to_owned(),
+                                operator: "In".to_owned(),
+                                values: Some(values.into_iter().map(str::to_owned).collect()),
+                            }]),
+                            match_fields: None,
+                        }],
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            extract_pv_storage_node(&make_pv("topology.linstor.csi.linbit.com/node", vec!["w1"])),
+            Some("w1".to_owned())
+        );
+        assert_eq!(
+            extract_pv_storage_node(&make_pv("kubernetes.io/hostname", vec!["w2"])),
+            Some("w2".to_owned())
+        );
+        assert_eq!(
+            extract_pv_storage_node(&make_pv("kubernetes.io/hostname", vec!["w1", "w2"])),
+            None
         );
     }
 }

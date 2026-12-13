@@ -36,18 +36,27 @@ use quiesce::{
 
 use super::WorkerContext;
 use super::activity_authority::EXTERNAL_MUTATION_TIMEOUT;
-use super::env_data::{load_backend_row, workspace_pvc_anchor};
+use super::create::load_environment_template_config_for_runtime;
+use super::create::snapshot_restore::plan_snapshot_live_restore;
+use super::env_data::{load_backend_row, load_environment, workspace_pvc_anchor};
 use crate::daemon_rpc::DaemonSuspend;
 use crate::runtime::{
     CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, Placement, RuntimeDriver,
     SnapshotCreateOutcome, VolumeMode,
+};
+use crate::sandbox::direct_pool::snapshot_prebind::resolve_pvc_storage_node;
+use crate::sandbox::direct_pool::snapshot_standby::{
+    StageSnapshotStandbyInput, drain_and_delete_standby_pvcs_for_snapshot,
+    stage_standby_pvcs_for_snapshot,
 };
 use crate::sandbox::snapshots::quantity_bytes;
 use crate::sandbox::template::{
     RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD,
     runtime_profile_spec, standard_vcpus_for_millicores,
 };
+use crate::sandbox::warm_pool::WorkspaceShape;
 use crate::snapshot_records::{CapturedRecord, LiveCheckpointMetadata};
+use crate::worker_config::SandboxWorkerCfg;
 
 /// The source environment wasn't stopped when the raw snapshot was to be taken.
 pub const FAILURE_NOT_STOPPED: &str = "environment_not_stopped";
@@ -258,7 +267,11 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
         runtime.clone(),
         ctx.sandbox_cfg.session_secret.clone(),
     ));
-    capture_raw_with(
+    let standby_ctx = ctx
+        .kube
+        .as_ref()
+        .map(|kube| (kube.clone(), ctx.sandbox_cfg.clone()));
+    capture_raw_inner(
         &ctx.pool,
         runtime.as_ref(),
         quiescer,
@@ -269,6 +282,7 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
             capture_timeout: LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
             quiesce_cfg: QuiesceConfig::default(),
         },
+        standby_ctx,
     )
     .await
 }
@@ -519,12 +533,14 @@ pub(super) fn raw_snapshot_wait_timeout(capture_timeout: Duration, elapsed: Dura
     capture_timeout.saturating_sub(elapsed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_raw_locked(
     pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     quiescer: &dyn LiveQuiescer,
     environment_id: &str,
     opts: RawCaptureOpts<'_>,
+    standby_ctx: Option<(kube::Client, SandboxWorkerCfg)>,
     resume_guard: &mut ResumeGuard,
     relay_notified: &mut bool,
 ) -> anyhow::Result<Option<String>> {
@@ -634,6 +650,12 @@ async fn capture_raw_locked(
                 None
             }
         };
+        let storage_node = match standby_ctx.as_ref() {
+            Some((kube, _)) => {
+                resolve_pvc_storage_node(kube, &pod_namespace, &source.pvc_name).await
+            }
+            None => None,
+        };
         let sizing = SourceDiskSizingRow {
             runtime_profile: row.runtime_profile.clone(),
             disk_gb: row.disk_gb,
@@ -641,20 +663,47 @@ async fn capture_raw_locked(
         let size_bytes = snapshot_recorded_size_bytes(Some(&sizing), quantity_bytes(&restore_size));
         sqlx::query(
             "UPDATE hosted_snapshots
-                SET state = 'ready', size_bytes = $2, live_checkpoint_record = $3, updated_at = now()
+                SET state = 'ready',
+                    size_bytes = $2,
+                    live_checkpoint_record = $3,
+                    storage_node = COALESCE($4, storage_node),
+                    updated_at = now()
               WHERE id = $1 AND state = 'capturing'",
         )
         .bind(opts.snapshot_id)
         .bind(size_bytes)
-        .bind(live_json)
+        .bind(&live_json)
+        .bind(storage_node.as_deref())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         tracing::info!(
             snapshot_id = opts.snapshot_id,
             environment_id,
+            storage_node = ?storage_node,
             "hosted snapshot: direct-kept host-verified live checkpoint without clearing Pod"
         );
+        if let (Some((kube, worker_cfg)), Some(storage_node)) = (standby_ctx, storage_node) {
+            let pool = pool.clone();
+            let namespace = opts.placement.namespace.clone();
+            let snapshot_id = opts.snapshot_id.to_owned();
+            let environment_id = environment_id.to_owned();
+            let restore_bytes = quantity_bytes(&restore_size);
+            tokio::spawn(async move {
+                stage_standby_pvcs_after_direct_keep(
+                    kube,
+                    pool,
+                    worker_cfg,
+                    namespace,
+                    snapshot_id,
+                    environment_id,
+                    storage_node,
+                    restore_bytes,
+                    live_json,
+                )
+                .await;
+            });
+        }
         return Ok(None);
     }
     // A confidential source never reaches here (`classify_capture_source`),
@@ -715,13 +764,109 @@ async fn capture_raw_locked(
     Ok(None)
 }
 
+/// Best-effort background staging of zero-RAM CoW standby PVCs right after a
+/// direct-kept live `standard` snapshot commits `'ready'` (#7140).
+#[allow(clippy::too_many_arguments)]
+async fn stage_standby_pvcs_after_direct_keep(
+    kube: kube::Client,
+    pool: PgPool,
+    worker_cfg: SandboxWorkerCfg,
+    namespace: String,
+    snapshot_id: String,
+    environment_id: String,
+    storage_node: String,
+    restore_bytes: Option<i64>,
+    live_checkpoint_record: Option<serde_json::Value>,
+) {
+    let env = match load_environment(&pool, &environment_id).await {
+        Ok(env) => env,
+        Err(err) => {
+            tracing::warn!(
+                snapshot_id = %snapshot_id,
+                environment_id = %environment_id,
+                error = %err,
+                "snapshot standby PVC: failed to load source environment for staging"
+            );
+            return;
+        }
+    };
+    if env.runtime_profile != RUNTIME_PROFILE_STANDARD || env.isolation_tier != "standard" {
+        return;
+    }
+    let (image_ref, _) = match load_environment_template_config_for_runtime(
+        &pool,
+        worker_cfg.standard_runtime.as_ref(),
+        &env,
+    )
+    .await
+    {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(
+                snapshot_id = %snapshot_id,
+                environment_id = %environment_id,
+                error = %err,
+                "snapshot standby PVC: failed to resolve source image for staging"
+            );
+            return;
+        }
+    };
+    let shape = WorkspaceShape {
+        cpu_millicores: i64::from(env.cpu_millicores),
+        memory_mib: i64::from(env.memory_mb),
+        disk_gib: i64::from(env.disk_gb),
+    };
+    let restore_size_gib = restore_bytes
+        .and_then(|b| u64::try_from(b).ok())
+        .map(|b| i64::try_from(b.div_ceil(1 << 30)).unwrap_or(shape.disk_gib))
+        .unwrap_or(shape.disk_gib);
+    let vm_restore_generation = plan_snapshot_live_restore(
+        &env.runtime_profile,
+        &env.isolation_tier,
+        worker_cfg.standard_runtime.as_ref(),
+        &image_ref,
+        shape,
+        live_checkpoint_record.as_ref(),
+    );
+    let input = StageSnapshotStandbyInput {
+        namespace,
+        org_id: env.org_id,
+        snapshot_id: snapshot_id.clone(),
+        storage_node,
+        shape,
+        image: image_ref,
+        systemd_workspace: env.systemd_workspace,
+        dedicated_cpu: env.dedicated_cpu,
+        restore_size_gib,
+        vm_restore_generation,
+    };
+    if let Err(err) = stage_standby_pvcs_for_snapshot(&kube, &pool, &worker_cfg, &input).await {
+        tracing::warn!(
+            snapshot_id = %snapshot_id,
+            error = %format!("{err:#}"),
+            "snapshot standby PVC: background staging failed"
+        );
+    }
+}
+
 /// [`capture_raw`] over its parts, so tests can drive every quiesce, error,
 /// timeout, and lock path with fakes against a disposable Postgres database.
+#[cfg(test)]
 async fn capture_raw_with(
     pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     quiescer: Arc<dyn LiveQuiescer>,
     opts: RawCaptureOpts<'_>,
+) -> anyhow::Result<Option<String>> {
+    capture_raw_inner(pool, runtime, quiescer, opts, None).await
+}
+
+async fn capture_raw_inner(
+    pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    quiescer: Arc<dyn LiveQuiescer>,
+    opts: RawCaptureOpts<'_>,
+    standby_ctx: Option<(kube::Client, SandboxWorkerCfg)>,
 ) -> anyhow::Result<Option<String>> {
     let snapshot_id = opts.snapshot_id;
     let capture_timeout = opts.capture_timeout;
@@ -751,6 +896,7 @@ async fn capture_raw_with(
             &*quiescer,
             &environment_id,
             opts,
+            standby_ctx,
             &mut resume_guard,
             &mut relay_notified,
         ),
@@ -1173,6 +1319,21 @@ async fn mark_failed(pool: &PgPool, snapshot_id: &str, failure_code: &str) -> an
 )]
 pub async fn delete_snapshot(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Result<()> {
     let (runtime, placement) = require_runtime(ctx)?;
+    if let Some(kube) = ctx.kube.as_ref()
+        && let Err(err) = drain_and_delete_standby_pvcs_for_snapshot(
+            kube,
+            &ctx.pool,
+            &placement.namespace,
+            snapshot_id,
+        )
+        .await
+    {
+        tracing::warn!(
+            snapshot_id,
+            error = %format!("{err:#}"),
+            "hosted snapshot: failed to drain standby PVCs before snapshot delete"
+        );
+    }
     runtime
         .delete_capture(
             &placement,

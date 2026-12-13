@@ -426,6 +426,22 @@ pub async fn reconcile_once(
         }
     }
 
+    // 8. Reconcile zero-RAM standby CoW PVCs staged for live hosted snapshots (#7140).
+    match super::snapshot_standby::reconcile_snapshot_standby_pvcs(
+        client,
+        pool,
+        namespace,
+        wanted.draining,
+    )
+    .await
+    {
+        Ok(true) => wrote = true,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(namespace, error = %error, "snapshot standby PVC reconcile failed");
+        }
+    }
+
     Ok(if wrote {
         PoolPass::Wrote
     } else {
@@ -837,7 +853,9 @@ async fn sweep_unrecorded_orphans(
         r#"SELECT workspace_pvc_uid FROM sandbox_environment_backend
             WHERE namespace = $1 AND workspace_pvc_uid IS NOT NULL
            UNION
-           SELECT workspace_pvc_uid FROM warm_pool_slots WHERE namespace = $1"#,
+           SELECT workspace_pvc_uid FROM warm_pool_slots WHERE namespace = $1
+           UNION
+           SELECT pvc_uid FROM snapshot_standby_pvcs WHERE namespace = $1"#,
     )
     .bind(namespace)
     .fetch_all(pool)

@@ -316,6 +316,54 @@ impl KubernetesRenderConfig {
         Ok(opts)
     }
 
+    /// Identity-free [`TemplateOpts`] matching [`Self::environment`] for a
+    /// `standard` snapshot restore from `snapshot_id`, used by Option A
+    /// zero-RAM standby PVC staging so its `(pool_name, pool_revision)` equals
+    /// a restoring environment's rendering bit-for-bit (#7140).
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_standby_pvc_opts(
+        &self,
+        image: &str,
+        shape: WorkspaceShape,
+        snapshot_id: &str,
+        restore_size_gib: i64,
+        vm_restore_generation: Option<u64>,
+        systemd_workspace: bool,
+        dedicated_cpu: bool,
+    ) -> anyhow::Result<TemplateOpts> {
+        let configured = runtime_profile_spec(
+            RUNTIME_PROFILE_STANDARD,
+            &self.docker_mode,
+            self.dind_enabled,
+        );
+        let runtime_spec = self.pool_image_runtime_spec(&configured, image);
+        anyhow::ensure!(
+            runtime_spec.profile == RUNTIME_PROFILE_STANDARD,
+            "standby snapshot PVCs require standard runtime profile"
+        );
+        let opts = TemplateOpts {
+            codex_login_check_period_seconds: self.codex_login_check_period_seconds,
+            workspace_source_snapshot: Some(crate::sandbox::snapshots::kept_capture_name(
+                crate::runtime::CaptureKind::Snapshot,
+                snapshot_id,
+            )),
+            workspace_source_snapshot_min_gib: Some(restore_size_gib),
+            vm_restore_generation,
+            systemd_workspace,
+            ..self.shape(image, &runtime_spec, shape)
+        };
+        let opts = if dedicated_cpu {
+            TemplateOpts {
+                cpu_sharing: CpuSharingRatio::NONE,
+                ..opts
+            }
+        } else {
+            opts
+        };
+        opts.validate_standard_runtime()?;
+        Ok(opts)
+    }
+
     /// [`Self::environment`] for a write to an environment whose Sandbox is
     /// `sandbox`: its hosted egress follows that Sandbox's own mode, never the
     /// switch (#6070). A broker Sandbox renders broker mode from the broker

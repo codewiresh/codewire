@@ -3715,3 +3715,188 @@ async fn db_verified_clean_live_snapshot_and_fork_direct_keep_skip_clearing_pod(
         .unwrap();
     cleanup_source(&pool, &seeded).await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_snapshot_standby_pvc_store_enforces_scoping_order_and_trigger() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use codewire_orchestration_core::sandbox::direct_pool::snapshot_standby_store::{
+        NewSnapshotStandbyPvc, delete_standby_pvc_row, insert_warming_standby_pvc,
+        lease_standby_pvc, list_reconciler_standby_pvcs, load_snapshot_storage_node,
+        promote_standby_pvc_ready,
+    };
+
+    use crate::test_database_support::TestDatabase;
+
+    let db = TestDatabase::create().await?;
+    let res = async {
+        db.user("u-snap-1").await?;
+        db.organization("org-snap-1").await?;
+        db.organization("org-snap-2").await?;
+        let pool = &db.pool;
+
+        sqlx::query(
+            "INSERT INTO hosted_snapshots
+                (id, org_id, created_by, source_environment_id, name, state, storage_node)
+             VALUES ('snap-1', 'org-snap-1', 'u-snap-1', 'env-src-1', 's1', 'ready', 'node-alpha')",
+        )
+        .execute(pool)
+        .await?;
+
+        // Storage node lookup is strictly org-scoped.
+        ensure!(
+            load_snapshot_storage_node(pool, "org-snap-1", "snap-1").await?
+                == Some("node-alpha".to_owned())
+        );
+        ensure!(
+            load_snapshot_storage_node(pool, "org-snap-2", "snap-1")
+                .await?
+                .is_none()
+        );
+
+        let rev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pool_name = "cw-pool-2000m-4096mi-20gi-01234567";
+        let slot_warming = "cw-dpool-2000m-4096mi-20gi-01234567-aaaa1111";
+        let pvc_warming = "cw-dpool-2000m-4096mi-20gi-01234567-aaaa1111-workspace";
+        let slot_ready = "cw-dpool-2000m-4096mi-20gi-01234567-bbbb2222";
+        let pvc_ready = "cw-dpool-2000m-4096mi-20gi-01234567-bbbb2222-workspace";
+
+        // Insert two standby PVCs: first warming, second promoted to ready.
+        insert_warming_standby_pvc(
+            pool,
+            &NewSnapshotStandbyPvc {
+                pvc_uid: "uid-warming",
+                namespace: "sandboxes",
+                org_id: "org-snap-1",
+                snapshot_id: "snap-1",
+                pvc_name: pvc_warming,
+                slot_name: slot_warming,
+                pool_name,
+                pool_revision: rev,
+                storage_node: "node-alpha",
+                size_gib: 29,
+                ttl_seconds: 600,
+            },
+        )
+        .await?;
+        insert_warming_standby_pvc(
+            pool,
+            &NewSnapshotStandbyPvc {
+                pvc_uid: "uid-ready",
+                namespace: "sandboxes",
+                org_id: "org-snap-1",
+                snapshot_id: "snap-1",
+                pvc_name: pvc_ready,
+                slot_name: slot_ready,
+                pool_name,
+                pool_revision: rev,
+                storage_node: "node-alpha",
+                size_gib: 29,
+                ttl_seconds: 600,
+            },
+        )
+        .await?;
+        ensure!(promote_standby_pvc_ready(pool, "uid-ready").await?);
+
+        // Wrong org or wrong pool_revision cannot lease.
+        ensure!(
+            lease_standby_pvc(
+                pool,
+                "sandboxes",
+                "org-snap-2",
+                "snap-1",
+                pool_name,
+                rev,
+                "env-wrong-org",
+            )
+            .await?
+            .is_none()
+        );
+        ensure!(
+            lease_standby_pvc(
+                pool,
+                "sandboxes",
+                "org-snap-1",
+                "snap-1",
+                pool_name,
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                "env-wrong-rev",
+            )
+            .await?
+            .is_none()
+        );
+
+        // First lease prefers 'ready' over older 'warming'.
+        let first = lease_standby_pvc(
+            pool,
+            "sandboxes",
+            "org-snap-1",
+            "snap-1",
+            pool_name,
+            rev,
+            "env-1",
+        )
+        .await?
+        .expect("should lease ready PVC first");
+        ensure!(first.pvc_uid == "uid-ready" && first.was_ready);
+
+        // Second lease adopts in-flight 'warming' PVC.
+        let second = lease_standby_pvc(
+            pool,
+            "sandboxes",
+            "org-snap-1",
+            "snap-1",
+            pool_name,
+            rev,
+            "env-2",
+        )
+        .await?
+        .expect("should adopt warming PVC");
+        ensure!(second.pvc_uid == "uid-warming" && !second.was_ready);
+
+        // Trigger blocks illegal mutation of org_id and state regression from leased -> warming.
+        let mutate_org = sqlx::query(
+            "UPDATE snapshot_standby_pvcs SET org_id = 'org-snap-2' WHERE pvc_uid = 'uid-ready'",
+        )
+        .execute(pool)
+        .await;
+        ensure!(mutate_org.is_err(), "org_id mutation must be rejected");
+        let regress = sqlx::query(
+            "UPDATE snapshot_standby_pvcs SET state = 'warming', leased_environment_id = NULL WHERE pvc_uid = 'uid-ready'",
+        )
+        .execute(pool)
+        .await;
+        ensure!(
+            regress.is_err(),
+            "leased -> warming regression must be rejected"
+        );
+
+        // Reconciler hides freshly leased rows, but surfaces stale (>60s) unreferenced leased rows
+        // and marks snapshot_ready = false when hosted_snapshots transitions to deleting.
+        ensure!(
+            list_reconciler_standby_pvcs(pool, "sandboxes")
+                .await?
+                .is_empty()
+        );
+        sqlx::query(
+            "UPDATE snapshot_standby_pvcs
+                SET updated_at = now() - interval '120 seconds'
+              WHERE pvc_uid = 'uid-ready'",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE hosted_snapshots SET state = 'deleting' WHERE id = 'snap-1'")
+            .execute(pool)
+            .await?;
+        let reconciler_rows = list_reconciler_standby_pvcs(pool, "sandboxes").await?;
+        ensure!(reconciler_rows.len() == 1);
+        ensure!(reconciler_rows[0].pvc_uid == "uid-ready");
+        ensure!(!reconciler_rows[0].snapshot_ready);
+
+        delete_standby_pvc_row(pool, "uid-ready").await?;
+        delete_standby_pvc_row(pool, "uid-warming").await?;
+        Ok(())
+    }
+    .await;
+    db.finish(res).await
+}

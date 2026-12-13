@@ -30,7 +30,7 @@ use crate::snapshot_records::{
 /// - the target image disk (`image_disk_id` + `build_id`) matches (or both use
 ///   `oci-pull`, where `pod-runtime` still verifies exact `image_disk_id`,
 ///   `workspace_image`, and `vmm_sha256` at boot and falls back cleanly).
-pub(super) fn plan_snapshot_live_restore(
+pub(in crate::worker) fn plan_snapshot_live_restore(
     runtime_profile: &str,
     isolation_tier: &str,
     standard_runtime: Option<&StandardRuntime>,

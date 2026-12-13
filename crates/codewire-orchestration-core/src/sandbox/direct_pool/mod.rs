@@ -11,6 +11,8 @@ pub mod oci_cache;
 pub mod oci_cache_store;
 pub mod reconciler;
 pub mod snapshot_prebind;
+pub mod snapshot_standby;
+pub mod snapshot_standby_store;
 pub mod store;
 #[cfg(test)]
 mod tests;
