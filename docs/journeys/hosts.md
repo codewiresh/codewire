@@ -12,7 +12,7 @@ in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-12-10. Slice 1's CLI and agent are observed on Dev: enroll with
+Updated 2026-12-13. Slice 1's CLI and agent are observed on Dev: enroll with
 either key store, the agent's connection directly and through a proxy, the
 user service across logout and reboot, and leave. The Hosts page waits for
 the owner's browser walk. Slice 2's lifecycle is observed on Dev on a Linux
@@ -20,14 +20,29 @@ host: create (empty workspace and public HTTPS `--repo` without `--image`),
 `cw run` and `cw attach` over the API tunnel, stop, start and delete, each
 returning with exit 0 (#6397, #7464, #7473, #7498), a stop across an agent
 restart and a delete on a revoked host. The host's generation, the platform's
-own refusals (offline, not granted, out of capacity, a request the host can't
-take) and the 25-minute bound are not yet observed. Slice 3 (direct tailnet
-access) is shipped and partially observed on Dev on a Linux x86_64 KVM host
-on `bf19e89140`: `cw shell` via DERP, `cw exec`, `cw setup ssh` + `ssh
-cw-host-…`, `cw --cloud ssh known-hosts` across generation 1 and 2 (stop +
-start), and peer/VM cleanup on `cw rm`; same-LAN `via direct UDP`, forged-key
-refusal, VS Code Remote-SSH peak-stream measurement, and mid-shell disconnect
-on revoke/agent-stop are not yet observed. Nothing is observed on Production.
+own refusals (offline, not granted, out of capacity) and the 25-minute bound
+are not yet observed. Slice 3 (direct tailnet access) is shipped and partially
+observed on Dev on a Linux x86_64 KVM host on `bf19e89140`: `cw shell` via
+DERP, `cw exec`, `cw setup ssh` + `ssh cw-host-…`, `cw --cloud ssh
+known-hosts` across generation 1 and 2 (stop + start), and peer/VM cleanup on
+`cw rm`; same-LAN `via direct UDP`, forged-key refusal, VS Code Remote-SSH
+peak-stream measurement, and mid-shell disconnect on revoke/agent-stop are not
+yet observed. Slice 3b (capability-4 host credential bridge) is shipped and
+observed on Dev on `1256c07497` (#7708, #7724, #7730, #7734, #7752): local
+profile and local secret create refusals, early-boot startup projection of
+plain platform secrets and per-environment placeholders, local TLS front-door
+placeholder swapping for Anthropic and OpenAI profile credentials (while
+host-bound application secrets project placeholders only and fail closed with
+`403 selected_credential_only` until server-side host first-bind records land),
+bridged platform SSH agent key listing and `ssh-keygen -Y sign` verification
+plus `--no-profile` SSH and unauthenticated HTTPS `--repo` refusals (real
+external private GitHub HTTPS/SSH cloning awaits a GitHub-authorized account),
+detached `claude` session execution + tailnet `cw attach` replay (`cw run
+--agent` durable conversations still require Pod-backed
+`sandbox_workspace_bindings`), live `cw update --clear-profile` / `--profile`
+restarts, mid-epoch `403 credential_revoked`, `cw stop` / `cw start`
+epoch rotation, and `cw host revoke` fail-closing the guest daemon and
+stopping `cw host run`. Nothing is observed on Production.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -49,10 +64,10 @@ on revoke/agent-stop are not yet observed. Nothing is observed on Production.
 | `host-ssh` | observed 2026-12-10 on bf19e89140 (`cw setup ssh` + `ssh cw-host-…`, #7455); VS Code Remote-SSH stream measurement not yet observed (#3609) | not yet observed |
 | `host-peer-end` | observed 2026-12-10 on bf19e89140 for `cw stop` and `cw rm`; mid-shell disconnect on revoke and agent stop not yet observed (#3609) | not yet observed |
 | `host-key` | observed 2026-12-10 on bf19e89140 across gen 1 and gen 2 (stop + start); forged-key refusal not yet observed (#3609) | not yet observed |
-| `host-credentials` | not yet observed | not yet observed |
-| `host-repo-private` | not yet observed | not yet observed |
-| `host-agent-run` | not yet observed | not yet observed |
-| `host-credentials-revoke` | not yet observed | not yet observed |
+| `host-credentials` | observed 2026-12-13 on 1256c07497 (profile placeholders + TLS front-door swap, plain secrets, local-source refusals; host-bound application secrets fail closed `403 selected_credential_only` without server first-bind record, #3609, #7734, #7752) | not yet observed |
+| `host-repo-private` | partially observed 2026-12-13 on 1256c07497 (`--no-profile` SSH and private HTTPS refusals, bridged platform SSH agent attempt + in-guest `ssh-keygen -Y sign` with 0 keys on disk, HTTPS fallback clone; external private GitHub grant not yet observed, #3609) | not yet observed |
+| `host-agent-run` | partially observed 2026-12-13 on 1256c07497 (`cw run` detached `claude` session + tailnet `cw attach` replay and no-profile clean failure; `cw run --agent` durable RPCs not yet wired for host VMs, #3609) | not yet observed |
+| `host-credentials-revoke` | observed 2026-12-13 on 1256c07497 (live `cw update` profile clear/rebind, `403 credential_revoked` within 1 s, `cw stop`/`cw start` fresh generation, `cw host revoke` immediate guest fail-close + 15 s agent exit, #3609, #7752) | not yet observed |
 
 ## Before the walk
 
@@ -479,7 +494,52 @@ a `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel on the host session
   host-bound secret values); plain application secrets are projected to child
   processes under their original names; selecting a local credential profile
   is refused before any create runs on the host.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-13 16:15–16:27Z, on `1256c07497` (`promote-dev` #112030,
+    delivering #7708, #7724, #7730, #7734 and #7752) with `cw` built from
+    `1256c07497`, as the Dev personal-walk identity
+    (`scripts/runtime/dev/with-dev-personal-walk.sh`) on Linux x86_64 KVM host
+    `cw-s3b-20261213-161511z-dca71a` (`e62f650d-c026-479a-a0e6-d9ba3bab629e`,
+    `capability_version=4`, `--key-store file`, isolated scratch state roots):
+    - Before #7734 (`32906712d1`), `cw --cloud create` with platform sources
+      failed at `StartVm` (`guest_start_failed`) because early-boot startup
+      projection required `state = 'running'` and a `sandbox_environment_backend`
+      row while `Supervisor::create` validated local source authority. Before
+      #7752 (`0af547796c`), `cw --cloud create` completed and projected
+      placeholders and plain secrets, but `public_source_selection` hid the VM's
+      SSH host key from tailnet peer startup and `front_door_bridge` matched
+      cloud coordinates instead of VM wire coordinates (`503
+      credential_unavailable`). Both symptoms were absent on `1256c07497`.
+    - Refusals before any host VM spawned (`cw --local ls` stayed at `0` VMs):
+      `--profile local:work` exited 1 (`credentials.profile is local-only and
+      is not supported by platform placement`), and `--user-secrets local`
+      exited 1 (`A cloud environment can't read personal secrets stored on this
+      computer; keep them on the platform and pass --user-secrets platform`).
+    - `cw --cloud create --on host:cw-s3b-20261213-161511z-dca71a --profile
+      id:264dcaa6-90d5-440d-9823-dfa7cba8e3bf --user-secrets platform --repo
+      https://github.com/octocat/Hello-World.git` booted environment
+      `f741c528-da35-459d-a2dc-577430382aac` (local VM
+      `648c1e4b-a79e-472d-b51b-c0a070472085`) with the confined local TLS front
+      door active (`egress_intercept generation=1`,
+      `/run/codewire-host/ca-certificates.crt` holding 113 certificates; on
+      2-replica Dev, cold attempt 1 hit in-memory `OpenHostTunnel` replica
+      routing, #4511, and warm attempt 2 completed in 121 s).
+    - Inside the guest via tailnet `cw --cloud exec`, `ANTHROPIC_AUTH_TOKEN`,
+      `OPENAI_API_KEY` and host-bound user secret `S3B_BOUND_NPM_DCA71A` held
+      only `cwp1_` placeholders (`0` raw secret bytes in guest `env` or host
+      `native-state`), while plain user secret `S3B_PLAIN_VAR_DCA71A` projected
+      its exact value under its original name. Requests carrying the
+      placeholders reached the local TLS front door, swapped over
+      `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE`, and reached upstream
+      (`https://api.anthropic.com/v1/messages` -> `401 authentication_error`,
+      `codewire-request-id: 96c8f768-e9ad-438e-a17d-d76506ad67be`;
+      `https://api.openai.com/v1/models` -> `401`, `codewire-request-id:
+      4ed10f14-6fab-4202-ad0d-e2c15d7c0d78`, no `codewire-refusal`). The
+      host-bound application secret failed closed at the front door with `403`
+      and `codewire-refusal: selected_credential_only` (`codewire-request-id:
+      25abba8d-8cc1-4dca-8a4b-f07960cf53dc`) because host-placed environments
+      do not yet store a server-side `FirstBindSecret` record; upstream
+      swapping of host-bound application secrets is not yet observed (#3609).
 
 ### `host-repo-private`: private HTTPS and SSH `--repo` cloning on a host VM
 
@@ -491,7 +551,28 @@ a `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel on the host session
 - **Proof:** the repository is cloned into `/workspace/…` through the
   platform credential bridge without writing any provider token or SSH
   private key to the host or guest disk.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-13 16:15–16:22Z, on `1256c07497` (walk above):
+    - `--no-profile --repo git@github.com:octocat/Hello-World.git` was refused
+      at create admission (`exit 1`, `SSH repository checkout requires an
+      explicitly selected credential profile`, `0` local VMs spawned).
+    - `--no-profile --repo
+      https://github.com/octocat/s3b-private-nonexistent-dca71a.git`
+      (`81dc2734-41f2-4371-a207-825215b6f920`) failed cleanly during post-boot
+      in-guest setup (`exit 1`, `state: error`) without falling back to host
+      git credentials, and was deleted immediately via `cw --cloud rm --yes`.
+    - With `--profile` carrying a platform-generated `ssh-ed25519` credential
+      (`7e69179e-2df1-4878-b9e9-efbf49fada42`), post-boot `host_setup`
+      attempted SSH checkout first through the bridged SSH agent and fell back
+      to HTTPS for the public repository (`! Cloning repositories: SSH key not
+      accepted by GitHub; cloned over HTTPS 3s`, `/workspace/Hello-World`
+      cloned with `.git` and `README`). Inside the guest, `ssh-add -L` over
+      `SSH_AUTH_SOCK=/run/codewire-host/ssh-agent.sock` matched the exact
+      platform `ssh-ed25519` public key, `ssh-keygen -Y sign` +
+      `check-novalidate` succeeded over the credential bridge, and `0` private
+      key files existed on guest or host disk. End-to-end cloning of an
+      external private GitHub HTTPS or `git@github.com:…` repository with a
+      GitHub-authorized account is not yet observed (#3609).
 
 ### `host-agent-run`: managed agents run on a host VM over the tailnet
 
@@ -503,7 +584,28 @@ a `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel on the host session
 - **Proof:** the managed agent authenticates through its placeholder login
   and the host's local TLS front door relayed over the credential bridge,
   completes its turn, and `cw attach` replays the session over the tailnet.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-13 16:22–16:25Z, on `1256c07497` (walk above):
+    - `cw --cloud run --in f741c528-da35-459d-a2dc-577430382aac --name
+      s3b-turn-dca71a --detach -- sh -c 'echo S3B_SESSION_REPLAY_OK; claude -p
+      …'` launched `session-4c2b668e-0d28-473a-95f3-854113fa8034` (after
+      2-replica `OpenHostTunnel` retries, #4511), and `cw --cloud attach
+      f741c528-da35-459d-a2dc-577430382aac --session
+      session-4c2b668e-0d28-473a-95f3-854113fa8034` attached over the tailnet
+      (`via DERP`), replayed `S3B_SESSION_REPLAY_OK` and the `claude` output,
+      and exited 0.
+    - After `cw --cloud update f741c528-da35-459d-a2dc-577430382aac
+      --clear-profile --yes` restarted the VM without a profile (`generation=2`,
+      `Workspace daemon ready 42s`), `ANTHROPIC_AUTH_TOKEN` and
+      `ANTHROPIC_API_KEY` were empty while `S3B_PLAIN_VAR_DCA71A` remained
+      projected, and `claude -p` failed cleanly with zero credential material
+      leaked.
+    - `cw --cloud run --in f741c528-da35-459d-a2dc-577430382aac --agent claude`
+      (`LaunchEnvironmentAgent`) exited 1 with `Original platform agent
+      operation is unavailable` because `platform_agents` currently requires a
+      Pod-backed `sandbox_workspace_bindings` row; `--agent` durable
+      conversations and a live real-provider turn completion are not yet
+      observed on host-placed VMs (#3609).
 
 ### `host-credentials-revoke`: revocation ends the host credential bridge promptly
 
@@ -514,4 +616,34 @@ a `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel on the host session
 - **Proof:** the credential-bridge tunnel closes promptly and the next
   provider request or epoch refresh is refused; no cached provider material
   remains usable after revocation.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-13 16:24–16:29Z, on `1256c07497` (walk above, plus revocation
+    timing check `cw-s3b-rev-20261213-162845z-e713e6`):
+    - Live profile clear and rebind via `cw --cloud update --clear-profile
+      --yes` (`generation=2`) and `cw --cloud update --profile
+      id:264dcaa6-90d5-440d-9823-dfa7cba8e3bf --yes` (`generation=3`,
+      `Workspace daemon ready 55s`) rotated the VM's boot generation and
+      restored tailnet `cw --cloud exec` within 0–1 s.
+    - Revoking the profile's Anthropic credential mid-epoch via
+      `cw credentials --cloud revoke` (`e96672a7-55fe`) took effect immediately;
+      1 s later inside the guest,
+      the very first request to `https://api.anthropic.com/v1/messages`
+      returned `403` with `codewire-refusal: credential_revoked` (`attempt=1`),
+      never reaching Anthropic.
+    - `cw --cloud stop f741c528-da35-459d-a2dc-577430382aac` stopped the VM in
+      5 s (`stop_vm 3342ms`, `state: stopped`), ending generation 3's epoch;
+      `cw --cloud start` booted `generation=4` (`start_vm 19520ms`, `state:
+      running`) and paired a fresh front-door session (`OPENAI_API_KEY` swapped
+      to `https://api.openai.com/v1/models` -> `401`, `codewire-request-id:
+      449ec2b6-1b54-49f0-81d8-d3e46e5e7390`).
+    - `cw host revoke cw-s3b-20261213-161511z-dca71a --yes` immediately
+      fail-closed the still-running local VM's guest daemon (`cw --local exec
+      cw-c85a98f9d2af-f741c528-da35-459d-a2dc-577430382aac` refused within the
+      same second with `The VM didn't start the command because its credentials
+      and secrets didn't arrive`), and across Dev's 2-replica 15 s `AttachHost`
+      ping cycle (`cw-s3b-rev-20261213-162845z-e713e6`,
+      `5b258534-8f58-4a48-9284-84e232c29866`) `cw host run` printed `this host
+      was revoked; the agent stops` and exited in 15 s. All scratch cloud
+      environments, user secrets, profiles, credentials and local VMs from the
+      walks were deleted by exact name/ID and verified absent (`remaining
+      envs=0 profiles=0 creds=0 user_secrets=0`, #3609, #7752).
