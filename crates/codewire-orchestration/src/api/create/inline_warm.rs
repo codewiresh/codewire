@@ -31,8 +31,8 @@ use crate::worker::activity_authority::{
 use crate::worker::create::direct_warm::{
     DirectWarmInsertLease, DirectWarmPoolTarget, DirectWarmPreleasePlan, InlineCreatedAudit,
     PreLeasedDirectSlot, has_ready_direct_slot, match_direct_warm_pool,
-    prepare_direct_warm_prelease_plan, record_preleased_direct_slot_committed,
-    try_claim_and_lease_direct_slot_in_tx, try_direct_warm_create,
+    prepare_direct_warm_prelease_plan_with_preload, record_preleased_direct_slot_committed,
+    try_claim_and_lease_direct_slot_in_tx_with_preload, try_direct_warm_create,
     try_direct_warm_create_preleased,
 };
 use crate::worker::create::inline_warm::InlineWarmSeed;
@@ -81,6 +81,7 @@ pub(crate) enum InlineWarmOutcome {
 pub(crate) struct DirectWarmInsertPlan<'a> {
     pub(crate) wctx: &'a WorkerContext,
     pub(crate) preset_template_config: Option<&'a (String, String)>,
+    pub(crate) prewarm_browser: bool,
 }
 
 /// Verifies plain direct-warm eligibility and ensures sandbox namespace
@@ -116,6 +117,7 @@ pub(crate) async fn prepare_direct_warm_insert<'a>(
     Some(DirectWarmInsertPlan {
         wctx,
         preset_template_config,
+        prewarm_browser: body.prewarm_browser,
     })
 }
 
@@ -129,12 +131,13 @@ pub(crate) async fn try_prelease_in_insert_tx(
     plan: Option<&DirectWarmInsertPlan<'_>>,
 ) -> AppResult<Option<Box<InlineWarmPrefetch>>> {
     if let (Some(plan), Some(row)) = (plan, inline_row.as_deref()) {
-        return match try_claim_and_lease_direct_slot_in_tx(
+        return match try_claim_and_lease_direct_slot_in_tx_with_preload(
             tx,
             &plan.wctx.pool,
             &plan.wctx.sandbox_cfg,
             row,
             plan.preset_template_config,
+            plan.prewarm_browser,
         )
         .await
         .map_err(AppError::Internal)?
@@ -259,7 +262,12 @@ pub(super) fn prepare_prelease_plan_for_insert(
     plan: Option<&DirectWarmInsertPlan<'_>>,
 ) -> Option<DirectWarmPreleasePlan> {
     let (plan, row) = (plan?, inline_row?);
-    prepare_direct_warm_prelease_plan(&plan.wctx.sandbox_cfg, *row, plan.preset_template_config)
+    prepare_direct_warm_prelease_plan_with_preload(
+        &plan.wctx.sandbox_cfg,
+        *row,
+        plan.preset_template_config,
+        plan.prewarm_browser,
+    )
 }
 
 /// Builds a candidate generation-1 [`EnvironmentRow`] in memory from the exact

@@ -18,7 +18,7 @@ use codewire_daemon_proto::{
     POD_RUNTIME_UDP_PEERS_ENV, POD_RUNTIME_VCPUS_ENV, POD_RUNTIME_VM_STATE_ENV,
     POD_RUNTIME_VM_STATE_EXISTING, POD_RUNTIME_VM_STATE_NEW, POD_RUNTIME_WORKSPACE_IMAGE_ENV,
     POD_RUNTIME_WORKSPACE_INIT_AUTO, POD_RUNTIME_WORKSPACE_INIT_ENV,
-    POD_RUNTIME_WORKSPACE_INIT_IMAGE, POD_RUNTIME_WORKSPACE_INIT_SYSTEMD,
+    POD_RUNTIME_WORKSPACE_INIT_IMAGE, POD_RUNTIME_WORKSPACE_INIT_SYSTEMD, PREWARM_BROWSER_ENV,
 };
 
 use crate::sandbox::runtime_config::{SANDBOX_RUNTIME_CONFIG_JSON_ENV, WorkspaceDiskConfig};
@@ -1258,6 +1258,9 @@ fn settings(
     }
     if let Some(generation) = opts.vm_restore_generation.filter(|&g| g > 0) {
         entries.push((POD_RUNTIME_RESTORE_GENERATION_ENV, generation.to_string()));
+    }
+    if opts.prewarm_browser {
+        entries.push((PREWARM_BROWSER_ENV, "true".to_owned()));
     }
     entries
         .into_iter()

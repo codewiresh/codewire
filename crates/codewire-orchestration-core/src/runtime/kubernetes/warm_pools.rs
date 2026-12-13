@@ -107,7 +107,11 @@ pub fn render_pool(
 ) -> anyhow::Result<DesiredPool> {
     render_pool_from(
         namespace,
-        &config.pool_for_profile(wanted.configured.shape, wanted.profile.as_deref())?,
+        &config.pool_for_profile_and_preload(
+            wanted.configured.shape,
+            wanted.profile.as_deref(),
+            wanted.prewarm_browser,
+        )?,
         wanted,
     )
 }

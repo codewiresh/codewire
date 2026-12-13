@@ -408,6 +408,9 @@ spec:
         variables.isOciCacheBuild && variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_OCI_PULL_ONLY' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value == 'true' ||
+        variables.standardPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_PREWARM_BROWSER' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value == 'true' ||
         variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_VM_RESTORE_GENERATION' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value.matches('^[1-9][0-9]*$'))))

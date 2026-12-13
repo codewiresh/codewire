@@ -2866,6 +2866,7 @@ fn wanted_pool() -> crate::runtime::WantedPool {
     crate::runtime::WantedPool {
         configured: crate::sandbox::warm_pool::ConfiguredShape { shape, members: 0 },
         profile: None,
+        prewarm_browser: false,
         allow_unpinned_images: false,
     }
 }
@@ -2879,6 +2880,7 @@ fn pool_intent() -> crate::runtime::RenderingIntent {
         dedicated_cpu: false,
         systemd_workspace: false,
         systemd_opted_in: false,
+        prewarm_browser: false,
         runtime_profile: "commodity".into(),
         shape: wanted_pool().configured.shape,
         identity: crate::runtime::RenderingIdentity {

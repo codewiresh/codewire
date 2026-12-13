@@ -79,5 +79,6 @@ pub(super) fn create_body(
             request.spawn_max_children,
         )?,
         inline_created_audit: None,
+        prewarm_browser: false,
     })
 }

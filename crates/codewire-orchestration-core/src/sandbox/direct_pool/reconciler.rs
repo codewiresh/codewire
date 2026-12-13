@@ -519,6 +519,7 @@ async fn append_seeded_oci_warm_pools(
                 members: cache_cfg.warm_members,
             },
             profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+            prewarm_browser: false,
             allow_unpinned_images: cfg.allow_diagnostic_runtime,
         };
         let desired = match warm_pools::render_pool_from(namespace, &opts, &synthetic_wanted) {

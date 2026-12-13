@@ -137,6 +137,17 @@ pub fn prepare_direct_warm_prelease_plan(
     row: EnvironmentRow,
     preset_template_config: Option<&(String, String)>,
 ) -> Option<DirectWarmPreleasePlan> {
+    prepare_direct_warm_prelease_plan_with_preload(sandbox_cfg, row, preset_template_config, false)
+}
+
+/// [`prepare_direct_warm_prelease_plan`] with optional `prewarm_browser`
+/// (`preload: "browser"`, #7566).
+pub fn prepare_direct_warm_prelease_plan_with_preload(
+    sandbox_cfg: &SandboxWorkerCfg,
+    row: EnvironmentRow,
+    preset_template_config: Option<&(String, String)>,
+    prewarm_browser: bool,
+) -> Option<DirectWarmPreleasePlan> {
     if row.env_type != "sandbox" || !sandbox_cfg.has_warm_pools_configured() {
         return None;
     }
@@ -145,9 +156,10 @@ pub fn prepare_direct_warm_prelease_plan(
         &row,
         preset_template_config,
     )?;
-    let intent =
+    let mut intent =
         environment_rendering_intent(&image_ref, &template_base, &row, row.operation_generation)
             .ok()?;
+    intent.prewarm_browser = prewarm_browser;
     if validate_template_metadata(&row, &intent).is_err() {
         return None;
     }
@@ -182,6 +194,27 @@ pub async fn try_claim_and_lease_direct_slot_in_tx(
     row: &EnvironmentRow,
     preset_template_config: Option<&(String, String)>,
 ) -> anyhow::Result<DirectWarmInsertLease> {
+    try_claim_and_lease_direct_slot_in_tx_with_preload(
+        tx,
+        pool,
+        sandbox_cfg,
+        row,
+        preset_template_config,
+        false,
+    )
+    .await
+}
+
+/// [`try_claim_and_lease_direct_slot_in_tx`] with optional `prewarm_browser`
+/// (`preload: "browser"`, #7566).
+pub async fn try_claim_and_lease_direct_slot_in_tx_with_preload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pool: &sqlx::PgPool,
+    sandbox_cfg: &SandboxWorkerCfg,
+    row: &EnvironmentRow,
+    preset_template_config: Option<&(String, String)>,
+    prewarm_browser: bool,
+) -> anyhow::Result<DirectWarmInsertLease> {
     if row.env_type != "sandbox" || !sandbox_cfg.has_warm_pools_configured() {
         return Ok(DirectWarmInsertLease::NotLeased);
     }
@@ -192,11 +225,12 @@ pub async fn try_claim_and_lease_direct_slot_in_tx(
     ) else {
         return Ok(DirectWarmInsertLease::NotLeased);
     };
-    let Ok(intent) =
+    let Ok(mut intent) =
         environment_rendering_intent(&image_ref, &template_base, row, row.operation_generation)
     else {
         return Ok(DirectWarmInsertLease::NotLeased);
     };
+    intent.prewarm_browser = prewarm_browser;
     if validate_template_metadata(row, &intent).is_err() {
         return Ok(DirectWarmInsertLease::NotLeased);
     }

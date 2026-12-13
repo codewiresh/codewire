@@ -130,15 +130,17 @@ impl WarmPoolConfig {
             .map(|entry| {
                 // Rendered once here only to refuse a configuration that
                 // cannot render; the driver renders what it keeps.
-                render_configured_warm_pool_for_profile(
+                render_configured_warm_pool_for_profile_and_preload(
                     cfg,
                     entry.configured.shape,
                     entry.configured.members,
                     entry.profile.as_deref(),
+                    entry.prewarm_browser,
                 )?;
                 Ok(WantedPool {
                     configured: entry.configured,
                     profile: entry.profile,
+                    prewarm_browser: entry.prewarm_browser,
                     allow_unpinned_images: cfg.allow_diagnostic_runtime,
                 })
             })
@@ -614,6 +616,7 @@ impl SandboxWorkerCfg {
                 |configured| crate::sandbox::runtime_config::ResolvedWarmPool {
                     configured,
                     profile: legacy_profile.clone(),
+                    prewarm_browser: false,
                 },
             )
             .collect();
@@ -681,7 +684,27 @@ pub fn render_configured_warm_pool_for_profile(
     replicas: i32,
     profile_override: Option<&str>,
 ) -> anyhow::Result<WarmPoolObjects> {
-    let opts = KubernetesRenderConfig::from(cfg).pool_for_profile(shape, profile_override)?;
+    render_configured_warm_pool_for_profile_and_preload(
+        cfg,
+        shape,
+        replicas,
+        profile_override,
+        false,
+    )
+}
+
+pub fn render_configured_warm_pool_for_profile_and_preload(
+    cfg: &SandboxWorkerCfg,
+    shape: WorkspaceShape,
+    replicas: i32,
+    profile_override: Option<&str>,
+    prewarm_browser: bool,
+) -> anyhow::Result<WarmPoolObjects> {
+    let opts = KubernetesRenderConfig::from(cfg).pool_for_profile_and_preload(
+        shape,
+        profile_override,
+        prewarm_browser,
+    )?;
     render_warm_pool(
         &cfg.sandbox_namespace,
         &opts,

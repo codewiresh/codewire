@@ -185,6 +185,7 @@ fn before_shape_template_opts(
         image_command,
         // A pool renders the canonical workspace, never a systemd one.
         systemd_workspace: false,
+        prewarm_browser: false,
         support_image: cfg.daemon_image.clone(),
         dind_image: cfg.dind_image.clone(),
         // Hosted egress (#4000): rendered once the setting and the two

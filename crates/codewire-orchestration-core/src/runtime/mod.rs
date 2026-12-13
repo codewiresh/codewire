@@ -222,6 +222,9 @@ pub struct WantedPool {
     /// Optional per-pool runtime profile override (`None` inherits the
     /// deployment's default warm-pool runtime profile).
     pub profile: Option<String>,
+    /// Whether members of this pool pre-warm headless Chromium before pausing
+    /// (`preload: "browser"`, #7566).
+    pub prewarm_browser: bool,
     /// Diagnostic runtimes only: members' images need not be digest-pinned.
     pub allow_unpinned_images: bool,
 }
@@ -237,6 +240,7 @@ impl std::fmt::Debug for WantedPool {
         f.debug_struct("WantedPool")
             .field("configured", &self.configured)
             .field("profile", &self.profile)
+            .field("prewarm_browser", &self.prewarm_browser)
             .field("allow_unpinned_images", &self.allow_unpinned_images)
             .finish_non_exhaustive()
     }

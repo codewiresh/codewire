@@ -63,8 +63,9 @@ mod tx3;
 pub(super) use atomic_lease::claim_and_lease_direct_slot_for_target_in_tx;
 pub use atomic_lease::{
     DirectWarmInsertLease, DirectWarmPreleasePlan, InlineCreatedAudit, PreLeasedDirectSlot,
-    prepare_direct_warm_prelease_plan, record_preleased_direct_slot_committed,
-    try_claim_and_lease_direct_slot_in_tx,
+    prepare_direct_warm_prelease_plan, prepare_direct_warm_prelease_plan_with_preload,
+    record_preleased_direct_slot_committed, try_claim_and_lease_direct_slot_in_tx,
+    try_claim_and_lease_direct_slot_in_tx_with_preload,
 };
 #[cfg(test)]
 use tx3::{DirectCreateCommitEntries, can_fast_path_noop_setup};
@@ -182,6 +183,7 @@ fn match_seeded_oci_direct_warm_pool(
             members: cache_cfg.warm_members,
         },
         profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+        prewarm_browser: false,
         allow_unpinned_images: cfg.allow_diagnostic_runtime,
     };
     let desired = warm_pools::render_pool_from(namespace, &pool_opts, &synthetic_wanted).ok()?;
@@ -208,6 +210,43 @@ pub async fn has_ready_direct_slot(pool: &sqlx::PgPool, target: &DirectWarmPoolT
     )
     .await
     .unwrap_or(false)
+}
+
+/// Returns the first configured active `preload: "browser"` direct warm pool's
+/// shape and rendered target (#7566), or `None` when none is configured.
+pub fn configured_browser_prewarm_pool(
+    cfg: &SandboxWorkerCfg,
+) -> Option<(
+    crate::sandbox::warm_pool::WorkspaceShape,
+    DirectWarmPoolTarget,
+)> {
+    if !direct_warm_pool_enabled() {
+        return None;
+    }
+    let namespace = cfg.sandbox_namespace.trim();
+    if namespace.is_empty() {
+        return None;
+    }
+    let resolved = cfg.configured_warm_pools().ok()??;
+    let entry = resolved
+        .pools
+        .into_iter()
+        .find(|entry| entry.prewarm_browser && entry.configured.members > 0)?;
+    let wanted = crate::runtime::WantedPool {
+        configured: entry.configured,
+        profile: entry.profile,
+        prewarm_browser: true,
+        allow_unpinned_images: cfg.allow_diagnostic_runtime,
+    };
+    let render_cfg = KubernetesRenderConfig::from(cfg);
+    let desired = warm_pools::render_pool(&render_cfg, namespace, &wanted).ok()?;
+    let target = DirectWarmPoolTarget {
+        shape: shape_label(wanted.configured.shape),
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.to_owned(),
+        pool_name: desired.objects.name,
+        pool_revision: desired.objects.revision,
+    };
+    Some((wanted.configured.shape, target))
 }
 
 /// Attempt to satisfy a create from a direct warm-Pod pool (or idempotently
@@ -1215,6 +1254,7 @@ mod tests {
             systemd_workspace: false,
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
             systemd_opted_in: false,
+            prewarm_browser: false,
             shape: WorkspaceShape {
                 cpu_millicores: 2000,
                 memory_mib: 4096,
@@ -1263,6 +1303,7 @@ mod tests {
             systemd_workspace: false,
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
             systemd_opted_in: false,
+            prewarm_browser: false,
             shape: WorkspaceShape {
                 cpu_millicores: 1000,
                 memory_mib: 1024,

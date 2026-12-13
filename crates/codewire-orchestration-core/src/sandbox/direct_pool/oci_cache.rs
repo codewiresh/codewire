@@ -919,6 +919,7 @@ mod tests {
         let wanted = crate::runtime::WantedPool {
             configured: crate::sandbox::warm_pool::ConfiguredShape { shape, members: 2 },
             profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+            prewarm_browser: false,
             allow_unpinned_images: false,
         };
         let desired =

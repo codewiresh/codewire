@@ -522,6 +522,7 @@ pub(crate) async fn admit_fork_environment(
         labels: input.labels.clone(),
         visibility: input.visibility,
         inline_created_audit: None,
+        prewarm_browser: false,
     };
     timeouts::validate(&synthetic_create_body, RUNTIME_PROFILE_STANDARD)?;
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) = timeouts::resolve(

@@ -428,6 +428,7 @@ mod tests {
             systemd_workspace: false,
             runtime_profile: "standard".into(),
             systemd_opted_in: false,
+            prewarm_browser: false,
             shape: WorkspaceShape {
                 cpu_millicores: 2000,
                 memory_mib: 8192,

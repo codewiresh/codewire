@@ -155,14 +155,16 @@ pub fn pool_candidate(
             let profile = effective_profile(entry.profile.as_deref(), default_profile);
             entry.configured.shape == shape
                 && entry.configured.members > 0
+                && entry.prewarm_browser == intent.prewarm_browser
                 && profile == env_profile
                 && trimmed_image == pooled_image_for(profile)
         })
         .or_else(|| {
-            resolved
-                .pools
-                .iter()
-                .find(|entry| entry.configured.shape == shape && entry.configured.members > 0)
+            resolved.pools.iter().find(|entry| {
+                entry.configured.shape == shape
+                    && entry.configured.members > 0
+                    && entry.prewarm_browser == intent.prewarm_browser
+            })
         })
         .ok_or(ColdReason::Shape)?;
     // The driver renders the pool, and answers whether it renders at all
@@ -171,6 +173,7 @@ pub fn pool_candidate(
     Ok(WantedPool {
         configured: entry.configured,
         profile: entry.profile.clone(),
+        prewarm_browser: entry.prewarm_browser,
         allow_unpinned_images: cfg.allow_diagnostic_runtime,
     })
 }

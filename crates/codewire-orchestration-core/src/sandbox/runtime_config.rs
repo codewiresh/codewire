@@ -129,8 +129,12 @@ pub struct WarmPoolJsonConfig {
     pub pools: Vec<WarmPoolEntryConfig>,
 }
 
-/// One warm pool's exact workspace shape, member count, and optional runtime
-/// profile override.
+/// Supported `warm_pool.pools[].preload` value for pre-warming headless
+/// Chromium before a `standard` warm-pool VM pauses (#7566).
+pub const WARM_POOL_PRELOAD_BROWSER: &str = "browser";
+
+/// One warm pool's exact workspace shape, member count, optional runtime
+/// profile override, and optional workload preload mode.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WarmPoolEntryConfig {
@@ -142,6 +146,10 @@ pub struct WarmPoolEntryConfig {
     /// [`SandboxRuntimeConfig::default_profile`].
     #[serde(default)]
     pub profile: Option<String>,
+    /// Optional workload preload mode (`"browser"` on `standard` direct warm
+    /// pools; omitted for normal shared Sandbox pools).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload: Option<String>,
 }
 
 impl WarmPoolEntryConfig {
@@ -163,6 +171,9 @@ pub struct ResolvedWarmPool {
     /// Optional runtime profile override; `None` inherits the deployment's
     /// default runtime profile.
     pub profile: Option<String>,
+    /// Whether members of this pool pre-warm headless Chromium before pausing
+    /// (`preload: "browser"`, #7566).
+    pub prewarm_browser: bool,
 }
 
 /// Resolved warm-pool configuration consumed by the warm-pool reconciler and
@@ -287,6 +298,7 @@ impl SandboxRuntimeConfig {
                     members: entry.members,
                 },
                 profile: entry.profile.clone(),
+                prewarm_browser: entry.preload.as_deref() == Some(WARM_POOL_PRELOAD_BROWSER),
             })
             .collect();
         Some(ResolvedWarmPools {
@@ -358,7 +370,7 @@ impl SandboxRuntimeConfig {
                 MAX_POOL_MEMBERS
             };
             let mut seen_shapes: BTreeSet<WorkspaceShape> = BTreeSet::new();
-            let mut seen_pools: BTreeSet<(WorkspaceShape, &str)> = BTreeSet::new();
+            let mut seen_pools: BTreeSet<(WorkspaceShape, &str, Option<&str>)> = BTreeSet::new();
             for (index, pool) in warm_pool.pools.iter().enumerate() {
                 let entry_num = index + 1;
                 for (name, value) in [
@@ -406,10 +418,31 @@ impl SandboxRuntimeConfig {
                         "warm_pool.pools[{entry_num}] uses profile \"standard\" but \"standard\" configuration is missing"
                     )));
                 }
-                if direct_warm_pool {
-                    if !seen_pools.insert((pool.shape(), effective_profile)) {
+                let preload = match pool.preload.as_deref() {
+                    None => None,
+                    Some(WARM_POOL_PRELOAD_BROWSER) => {
+                        if !direct_warm_pool {
+                            return Err(RuntimeConfigError::Validation(format!(
+                                "warm_pool.pools[{entry_num}].preload \"browser\" requires CODEWIRE_DIRECT_WARM_POOL=true"
+                            )));
+                        }
+                        if effective_profile != RUNTIME_PROFILE_STANDARD {
+                            return Err(RuntimeConfigError::Validation(format!(
+                                "warm_pool.pools[{entry_num}].preload \"browser\" is only supported on profile \"standard\", got {effective_profile:?}"
+                            )));
+                        }
+                        Some(WARM_POOL_PRELOAD_BROWSER)
+                    }
+                    Some(other) => {
                         return Err(RuntimeConfigError::Validation(format!(
-                            "warm_pool.pools[{entry_num}] duplicates an earlier (shape, profile)"
+                            "warm_pool.pools[{entry_num}].preload {other:?} is not supported (expected {WARM_POOL_PRELOAD_BROWSER:?})"
+                        )));
+                    }
+                };
+                if direct_warm_pool {
+                    if !seen_pools.insert((pool.shape(), effective_profile, preload)) {
+                        return Err(RuntimeConfigError::Validation(format!(
+                            "warm_pool.pools[{entry_num}] duplicates an earlier (shape, profile, preload)"
                         )));
                     }
                 } else if !seen_shapes.insert(pool.shape()) {

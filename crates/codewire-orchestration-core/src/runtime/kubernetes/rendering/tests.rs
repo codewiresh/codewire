@@ -36,6 +36,7 @@ fn intent(isolation: Isolation) -> RenderingIntent {
         dedicated_cpu: true,
         systemd_workspace: false,
         systemd_opted_in: false,
+        prewarm_browser: false,
         runtime_profile: "gvisor".into(),
         shape: WorkspaceShape {
             cpu_millicores: 2000,

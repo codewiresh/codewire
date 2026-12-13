@@ -55,6 +55,7 @@ pub fn environment_rendering_intent(
         runtime_profile: env.runtime_profile.clone(),
         // The driver checks it with the profile it renders on.
         systemd_opted_in: env.systemd_environments_enabled,
+        prewarm_browser: false,
         shape: WorkspaceShape {
             cpu_millicores: i64::from(env.cpu_millicores),
             memory_mib: i64::from(env.memory_mb),

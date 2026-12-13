@@ -112,6 +112,9 @@ pub struct CreateEnvironmentBody {
     /// Phase 2 opt-in `sandbox:spawn` ancestry and bounds (#7192).
     pub spawn: super::spawn::SpawnConfig,
     pub inline_created_audit: Option<inline_warm::PendingCreatedAudit>,
+    /// Internal-only: when true, inline direct warm create targets a
+    /// `preload: "browser"` warm pool (`BrowserSessionService` only, #7566).
+    pub prewarm_browser: bool,
 }
 
 /// Mirrors `api.Preset` (the slice the create flow consumes).

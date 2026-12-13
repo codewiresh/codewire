@@ -3368,6 +3368,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_opted_in: false,
+            prewarm_browser: false,
             runtime_profile: "runc".into(),
             shape: crate::runtime::WorkspaceShape {
                 cpu_millicores: 1000,

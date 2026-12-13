@@ -77,6 +77,8 @@ pub struct RenderingIntent {
     /// Its organization's systemd opt-in, which a systemd workspace needs
     /// on `commodity` only.
     pub systemd_opted_in: bool,
+    /// Whether this create targets a `preload: "browser"` warm pool (#7566).
+    pub prewarm_browser: bool,
     pub shape: WorkspaceShape,
     pub identity: RenderingIdentity,
 }

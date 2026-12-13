@@ -13,6 +13,7 @@ fn target(environment_id: &str) -> (Placement, RenderingIntent) {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_opted_in: false,
+            prewarm_browser: false,
             runtime_profile: "commodity".into(),
             shape: crate::runtime::WorkspaceShape {
                 cpu_millicores: 1000,

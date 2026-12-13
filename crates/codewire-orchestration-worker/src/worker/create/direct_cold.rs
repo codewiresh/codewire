@@ -1392,6 +1392,7 @@ mod tests {
             systemd_workspace: false,
             runtime_profile: runtime_profile.to_owned(),
             systemd_opted_in: false,
+            prewarm_browser: false,
             shape: WorkspaceShape {
                 cpu_millicores: 2000,
                 memory_mib: 4096,

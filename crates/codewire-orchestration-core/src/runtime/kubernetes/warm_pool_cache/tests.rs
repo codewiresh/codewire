@@ -348,6 +348,7 @@ async fn ensure_daemon_service_for_create_defers_when_claimed_policy_exact_and_f
         systemd_workspace: false,
         runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_COMMODITY.into(),
         systemd_opted_in: false,
+        prewarm_browser: false,
         shape: WorkspaceShape {
             cpu_millicores: 1000,
             memory_mib: 1024,
@@ -604,6 +605,7 @@ async fn ensure_pre_bind_access_for_create_defers_direct_udp_in_broker_standard_
         systemd_workspace: false,
         runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
         systemd_opted_in: false,
+        prewarm_browser: false,
         shape: WorkspaceShape {
             cpu_millicores: 1000,
             memory_mib: 1024,

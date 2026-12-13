@@ -164,9 +164,16 @@ Single-call ephemeral browser facade backed by the `browser_sessions` table
   `60..=86400`), explicitly disables idle-stop (`idle_stop_seconds = 0`),
   omits application previews, attaches no user secrets, starts desktop (if
   headed) and Chromium, and returns `{ session, connect_url,
-  connect_url_expires_at }`. On any partial failure after environment creation,
-  orchestration clears `create_request_id` (preserving retry-safe idempotency),
-  marks `end_reason = 'failed'`, and destroys the environment before returning.
+  connect_url_expires_at }`. When a `standard` direct warm pool is configured
+  with `"preload": "browser"` and has a ready slot, headless direct-egress
+  creates claim from that pool (`prewarmed_browser_hit`), falling back
+  transparently to the shared warm pool (`shared_warm_fallback`) or cold create
+  (`cold_create`) under burst or for headed/proxy sessions (recorded in
+  `codewire_browser_session_claims_total{claim_path=...}`). Regular Sandbox
+  creates never claim from a `preload: "browser"` pool. On any partial failure
+  after environment creation, orchestration clears `create_request_id`
+  (preserving retry-safe idempotency), marks `end_reason = 'failed'`, and
+  destroys the environment before returning.
 - `GetBrowserSession` (`EveryKey`; handler enforces `WriteEnvironments` and
   operator access when `include_connect_url = true`): returns `NOT_FOUND` for
   non-browser environments.

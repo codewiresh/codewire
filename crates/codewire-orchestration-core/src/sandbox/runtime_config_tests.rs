@@ -106,6 +106,7 @@ fn parses_full_production_config_and_resolves_standard_and_warm_pools() {
                 members: 2,
             },
             profile: None,
+            prewarm_browser: false,
         }
     );
     assert_eq!(pools.pools[1].configured.members, 3);
@@ -931,6 +932,99 @@ fn confidential_pod_runtime_and_dm_verity_config_validate_cleanly() {
         assert!(
             SandboxRuntimeConfig::parse_json(&value.to_string()).is_err(),
             "{label}: expected error"
+        );
+    }
+}
+
+#[test]
+fn validates_browser_preload_warm_pool_rules() {
+    let valid = json!({
+        "default_profile": "standard",
+        "standard": {
+            "runtime_image": RUNTIME_IMAGE,
+            "workspace_disks": [{
+                "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                "disk_image": SYSTEMD_DISK_IMAGE,
+                "verity_root_hash": ROOT_HASH_A,
+                "verity_salt": SALT_A
+            }]
+        },
+        "warm_pool": {
+            "max_node_percent": 30,
+            "pools": [
+                { "cpu_millicores": 4000, "memory_mib": 4096, "disk_gib": 120, "members": 2 },
+                { "cpu_millicores": 4000, "memory_mib": 4096, "disk_gib": 120, "members": 10, "preload": "browser" }
+            ]
+        }
+    });
+    let parsed = SandboxRuntimeConfig::parse_json_with_direct_pool(&valid.to_string(), true)
+        .expect("standard direct warm pool with preload=browser should parse");
+    let resolved = parsed.resolved_warm_pools().unwrap();
+    assert_eq!(resolved.pools.len(), 2);
+    assert!(!resolved.pools[0].prewarm_browser);
+    assert!(resolved.pools[1].prewarm_browser);
+
+    // Rejected when direct warm pools are disabled.
+    assert!(SandboxRuntimeConfig::parse_json_with_direct_pool(&valid.to_string(), false).is_err());
+
+    // Rejected on gvisor profile, unknown preload value, or duplicate (shape, profile, preload).
+    let invalid_cases = [
+        json!({
+            "default_profile": "standard",
+            "standard": {
+                "runtime_image": RUNTIME_IMAGE,
+                "workspace_disks": [{
+                    "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                    "disk_image": SYSTEMD_DISK_IMAGE,
+                    "verity_root_hash": ROOT_HASH_A,
+                    "verity_salt": SALT_A
+                }]
+            },
+            "warm_pool": {
+                "pools": [
+                    { "cpu_millicores": 4000, "memory_mib": 4096, "disk_gib": 120, "members": 2, "profile": "gvisor", "preload": "browser" }
+                ]
+            }
+        }),
+        json!({
+            "default_profile": "standard",
+            "standard": {
+                "runtime_image": RUNTIME_IMAGE,
+                "workspace_disks": [{
+                    "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                    "disk_image": SYSTEMD_DISK_IMAGE,
+                    "verity_root_hash": ROOT_HASH_A,
+                    "verity_salt": SALT_A
+                }]
+            },
+            "warm_pool": {
+                "pools": [
+                    { "cpu_millicores": 4000, "memory_mib": 4096, "disk_gib": 120, "members": 2, "preload": "desktop" }
+                ]
+            }
+        }),
+        json!({
+            "default_profile": "standard",
+            "standard": {
+                "runtime_image": RUNTIME_IMAGE,
+                "workspace_disks": [{
+                    "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                    "disk_image": SYSTEMD_DISK_IMAGE,
+                    "verity_root_hash": ROOT_HASH_A,
+                    "verity_salt": SALT_A
+                }]
+            },
+            "warm_pool": {
+                "pools": [
+                    { "cpu_millicores": 4000, "memory_mib": 4096, "disk_gib": 120, "members": 2, "preload": "browser" },
+                    { "cpu_millicores": 4000, "memory_mib": 4096, "disk_gib": 120, "members": 4, "preload": "browser" }
+                ]
+            }
+        }),
+    ];
+    for case in invalid_cases {
+        assert!(
+            SandboxRuntimeConfig::parse_json_with_direct_pool(&case.to_string(), true).is_err()
         );
     }
 }

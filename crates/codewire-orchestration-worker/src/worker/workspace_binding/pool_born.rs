@@ -53,7 +53,9 @@ pub(super) fn pool_born_rendering(
                     .map(str::trim)
                     .filter(|profile| !profile.is_empty())
                     .unwrap_or_else(|| cfg.runtime_profile.trim());
-                (entry.configured.shape == shape && effective == env_profile)
+                (entry.configured.shape == shape
+                    && effective == env_profile
+                    && !entry.prewarm_browser)
                     .then_some(entry.profile)
             })
         })
@@ -72,6 +74,7 @@ pub(super) fn pool_born_rendering(
         WantedPool {
             configured: crate::sandbox::warm_pool::ConfiguredShape { shape, members: 0 },
             profile: profile_override,
+            prewarm_browser: false,
             allow_unpinned_images: cfg.allow_diagnostic_runtime,
         },
         rendering,

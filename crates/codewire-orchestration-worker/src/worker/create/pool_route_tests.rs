@@ -1000,6 +1000,7 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
                     disk_gib: 10,
                     members: 2,
                     profile: None,
+                    preload: None,
                 },
                 WarmPoolEntryConfig {
                     cpu_millicores: 1000,
@@ -1007,6 +1008,7 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
                     disk_gib: 10,
                     members: 2,
                     profile: Some(RUNTIME_PROFILE_GVISOR.into()),
+                    preload: None,
                 },
             ],
         }),
@@ -1146,5 +1148,130 @@ async fn route_decisions_map_to_closed_cold_start_reason_tokens() {
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &pool_route, false).map(ColdStartReason::as_str),
         Some("no_ready_sandbox")
+    );
+}
+
+#[test]
+fn pool_candidate_isolates_browser_preload_pools_from_regular_sandboxes() {
+    crate::egress::gateway_check::assume_verified();
+    use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
+    use crate::runtime::kubernetes::warm_pools;
+    use crate::sandbox::runtime_config::{
+        SandboxRuntimeConfig, WARM_POOL_PRELOAD_BROWSER, WarmPoolEntryConfig, WarmPoolJsonConfig,
+    };
+    use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+
+    let mut cfg = dev_cfg("");
+    cfg.runtime_profile = RUNTIME_PROFILE_STANDARD.into();
+    let canonical = canonical_workspace_runtime_image();
+    let (_, digest) = canonical.rsplit_once('@').unwrap();
+    cfg.standard_runtime = crate::sandbox::template::StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        &format!(
+            "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+             3333333333333333333333333333333333333333333333333333333333333333 \
+             44444444444444444444444444444444 \
+             registry.example.invalid/codewire/workspace@{digest}"
+        ),
+    )
+    .unwrap();
+    cfg.hosted_egress =
+        crate::egress::own_mode::HostedEgress::on(crate::sandbox::template::HostedEgressTemplate {
+            stream_addr: "10.44.0.89:8089".into(),
+            binding_addr: "10.44.0.87:8087".into(),
+            fence_revision: "2".into(),
+            gateway: crate::sandbox::template::GatewayPeer {
+                namespace: "gateway-proxies".into(),
+                gateway_name: "public".into(),
+                gateway_namespace: "gateway".into(),
+                port: 10443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.44.0.43:443".into(),
+            derp_addr: "derp.example.test=10.44.0.84:8443".into(),
+            cluster_dns_ip: "10.44.0.10".into(),
+            udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
+        });
+    cfg.runtime_config = Some(SandboxRuntimeConfig {
+        default_profile: RUNTIME_PROFILE_STANDARD.into(),
+        standard: None,
+        confidential: None,
+        warm_pool: Some(WarmPoolJsonConfig {
+            max_node_percent: Some(50),
+            pools: vec![
+                WarmPoolEntryConfig {
+                    cpu_millicores: 2000,
+                    memory_mib: 8192,
+                    disk_gib: 120,
+                    members: 2,
+                    profile: None,
+                    preload: None,
+                },
+                WarmPoolEntryConfig {
+                    cpu_millicores: 4000,
+                    memory_mib: 4096,
+                    disk_gib: 120,
+                    members: 4,
+                    profile: None,
+                    preload: Some(WARM_POOL_PRELOAD_BROWSER.into()),
+                },
+            ],
+        }),
+    });
+
+    let pooled_image = cfg
+        .standard_runtime
+        .as_ref()
+        .unwrap()
+        .workspace_image()
+        .to_owned();
+    let mut regular_4vcpu = environment(4000, 4096, 120);
+    regular_4vcpu.runtime_profile = RUNTIME_PROFILE_STANDARD.into();
+
+    // A regular Sandbox asking for 4000m/4096Mi MUST NOT match the browser-preload pool.
+    let regular_intent = opts(&cfg, &regular_4vcpu, &pooled_image);
+    assert!(!regular_intent.prewarm_browser);
+    assert_eq!(
+        pool_candidate(&cfg, &regular_4vcpu, &pooled_image, &regular_intent).unwrap_err(),
+        ColdReason::Shape
+    );
+
+    // A prewarmed browser create asking for 4000m/4096Mi matches ONLY the browser-preload pool.
+    let mut browser_intent = regular_intent.clone();
+    browser_intent.prewarm_browser = true;
+    let wanted = pool_candidate(&cfg, &regular_4vcpu, &pooled_image, &browser_intent).unwrap();
+    assert!(wanted.prewarm_browser);
+    assert_eq!(wanted.configured.shape.cpu_millicores, 4000);
+    assert_eq!(wanted.configured.shape.memory_mib, 4096);
+
+    // Rendered browser-preload pool carries CODEWIRE_PREWARM_BROWSER=true and a
+    // distinct revision from a non-prewarm pool of the same 4000m/4096Mi shape.
+    let render_cfg = KubernetesRenderConfig::from(&cfg);
+    let browser_pool = warm_pools::render_pool(&render_cfg, NAMESPACE, &wanted).unwrap();
+    let mut non_browser_wanted = wanted.clone();
+    non_browser_wanted.prewarm_browser = false;
+    let regular_pool =
+        warm_pools::render_pool(&render_cfg, NAMESPACE, &non_browser_wanted).unwrap();
+    assert_ne!(browser_pool.objects.revision, regular_pool.objects.revision);
+    assert_ne!(browser_pool.objects.name, regular_pool.objects.name);
+    let env_list =
+        browser_pool.objects.template["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+    assert!(
+        env_list.iter().any(|entry| {
+            entry["name"] == "CODEWIRE_PREWARM_BROWSER" && entry["value"] == "true"
+        })
+    );
+
+    // A prewarmed browser create asking for 2000m/8192Mi MUST NOT match the regular pool.
+    let mut regular_2vcpu = environment(2000, 8192, 120);
+    regular_2vcpu.runtime_profile = RUNTIME_PROFILE_STANDARD.into();
+    let mut wrong_browser_intent = opts(&cfg, &regular_2vcpu, &pooled_image);
+    wrong_browser_intent.prewarm_browser = true;
+    assert_eq!(
+        pool_candidate(&cfg, &regular_2vcpu, &pooled_image, &wrong_browser_intent).unwrap_err(),
+        ColdReason::Shape
     );
 }

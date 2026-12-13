@@ -6,19 +6,23 @@
 //! `environments.labels` to identify or govern browser sessions.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_daemon_bridge::desktop::DesktopCall;
 use codewire_daemon_proto::DAEMON_CAPABILITY_DESKTOP_VNC;
 use codewire_daemon_proto::daemon::v1 as daemon;
+use codewire_orchestration_worker::worker::create::direct_warm::{
+    configured_browser_prewarm_pool, has_ready_direct_slot,
+};
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::auth::{ApiKeyPermission, AuthUser, CredentialContext};
 use codewire_server_core::connect::{auth_context, auth_user, oauth_bearer_authority, wire_error};
 use codewire_server_core::org::user_org_role;
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
 use sqlx::PgPool;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -40,6 +44,35 @@ use crate::connect::rendered_workspace_error;
 const BROWSER_SESSION_DEFAULT_TIMEOUT_SECONDS: i32 = 900;
 const BROWSER_SESSION_MIN_TIMEOUT_SECONDS: i32 = 60;
 const BROWSER_SESSION_MAX_TIMEOUT_SECONDS: i32 = 86_400;
+
+fn browser_session_claims_counter() -> &'static IntCounterVec {
+    static COUNTER: OnceLock<IntCounterVec> = OnceLock::new();
+    COUNTER.get_or_init(|| {
+        register_int_counter_vec!(
+            Opts::new(
+                "codewire_browser_session_claims_total",
+                "Browser session provisioning outcomes by claim path (prewarmed_browser_hit, shared_warm_fallback, cold_create)."
+            ),
+            &["claim_path"]
+        )
+        .expect("register codewire_browser_session_claims_total")
+    })
+}
+
+async fn select_ready_browser_prewarm_shape(
+    state: &ApiState,
+    headless: bool,
+    proxy_server: &str,
+) -> Option<crate::sandbox::warm_pool::WorkspaceShape> {
+    if !headless || !proxy_server.is_empty() {
+        return None;
+    }
+    let wctx = state.inline_worker.as_ref()?;
+    let (shape, target) = configured_browser_prewarm_pool(&wctx.sandbox_cfg)?;
+    has_ready_direct_slot(&state.pool, &target)
+        .await
+        .then_some(shape)
+}
 const CREATE_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DESKTOP_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -341,12 +374,39 @@ async fn create_browser_session_core(
         is_idempotent_replay = true;
     }
 
+    let headless = launch.headless.unwrap_or(true);
+    let prewarm_shape = if is_idempotent_replay {
+        None
+    } else {
+        select_ready_browser_prewarm_shape(state, headless, &launch.proxy_server).await
+    };
     let (pending_audit, audit_done) = super::audit::pending_created_audit(Some(credential)).unzip();
-    let mut body = build_browser_session_environment_body(timeout_seconds, idempotency_key, labels);
+    let mut body = build_browser_session_environment_body(
+        timeout_seconds,
+        idempotency_key,
+        labels,
+        prewarm_shape,
+    );
     body.confirmed_with = confirmed_with(credential);
     body.inline_created_audit = pending_audit;
 
     let environment = Box::pin(create_environment_core(state, user, &request.org_id, body)).await?;
+    if !is_idempotent_replay {
+        let claim_path = match (prewarm_shape.is_some(), environment.state == "running") {
+            (true, true) => "prewarmed_browser_hit",
+            (false, true) => "shared_warm_fallback",
+            (_, false) => "cold_create",
+        };
+        browser_session_claims_counter()
+            .with_label_values(&[claim_path])
+            .inc();
+        tracing::info!(
+            environment_id = %environment.id,
+            claim_path,
+            prewarm_requested = prewarm_shape.is_some(),
+            "browser session sandbox provisioned"
+        );
+    }
     super::audit::record_created_if_needed(
         &state.pool,
         Some(credential),
@@ -357,7 +417,6 @@ async fn create_browser_session_core(
     )
     .await;
 
-    let headless = launch.headless.unwrap_or(true);
     insert_browser_session_row(
         &state.pool,
         &environment.id,
@@ -781,11 +840,24 @@ fn build_browser_session_environment_body(
     timeout_seconds: i32,
     idempotency_key: Option<String>,
     labels: Labels,
+    prewarm_shape: Option<crate::sandbox::warm_pool::WorkspaceShape>,
 ) -> CreateEnvironmentBody {
+    let (resources, prewarm_browser) = match prewarm_shape {
+        Some(shape) => (
+            codewire_project::ResourceSpec {
+                cpu_millicores: u32::try_from(shape.cpu_millicores).ok(),
+                memory_mib: u64::try_from(shape.memory_mib).ok(),
+                disk_gib: u64::try_from(shape.disk_gib).ok(),
+            },
+            true,
+        ),
+        None => (codewire_project::ResourceSpec::default(), false),
+    };
     CreateEnvironmentBody {
         isolation_tier: "standard".to_owned(),
         project_spec: codewire_project::ProjectSpec {
             image: crate::sandbox::canonical_workspace_runtime_image().to_owned(),
+            resources,
             ..Default::default()
         },
         ttl_seconds: Some(timeout_seconds),
@@ -794,6 +866,7 @@ fn build_browser_session_environment_body(
         request_id: idempotency_key,
         labels,
         visibility: EnvironmentVisibility::default(),
+        prewarm_browser,
         ..Default::default()
     }
 }
@@ -817,7 +890,12 @@ mod tests {
     fn browser_session_environment_body_selects_canonical_workspace_image() {
         let mut labels = BTreeMap::new();
         labels.insert("run".to_owned(), "bench-1".to_owned());
-        let body = build_browser_session_environment_body(300, Some("idem-1".to_owned()), labels);
+        let body = build_browser_session_environment_body(
+            300,
+            Some("idem-1".to_owned()),
+            labels.clone(),
+            None,
+        );
         assert_eq!(body.isolation_tier, "standard");
         assert!(crate::sandbox::is_canonical_workspace_runtime_image(
             &body.project_spec.image
@@ -827,6 +905,23 @@ mod tests {
         assert_eq!(body.idle_stop_seconds, Some(0));
         assert!(body.omit_application_previews);
         assert_eq!(body.request_id.as_deref(), Some("idem-1"));
+        assert!(!body.prewarm_browser);
+
+        let prewarm = build_browser_session_environment_body(
+            300,
+            None,
+            labels,
+            Some(crate::sandbox::warm_pool::WorkspaceShape {
+                cpu_millicores: 4000,
+                memory_mib: 4096,
+                disk_gib: 120,
+            }),
+        );
+        assert!(prewarm.prewarm_browser);
+        assert!(prewarm.project_spec.validate().is_ok());
+        assert_eq!(prewarm.project_spec.resources.cpu_millicores, Some(4000));
+        assert_eq!(prewarm.project_spec.resources.memory_mib, Some(4096));
+        assert_eq!(prewarm.project_spec.resources.disk_gib, Some(120));
     }
 
     #[test]

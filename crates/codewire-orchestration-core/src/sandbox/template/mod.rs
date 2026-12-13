@@ -303,6 +303,9 @@ pub struct TemplateOpts {
     /// of its units (docs/dev/SYSTEMD-WORKSPACE.md). Only an image from the
     /// deployment's configured systemd workspace repository sets it.
     pub systemd_workspace: bool,
+    /// Emit `CODEWIRE_PREWARM_BROWSER=true` on `standard` warm-pool Pods to
+    /// pre-warm headless Chromium before `WARM_IDLE_PAUSE_GRACE` pauses (#7566).
+    pub prewarm_browser: bool,
     pub support_image: String,
     pub dind_image: String,
     pub runtime_profile: String,

@@ -57,6 +57,7 @@ fn intent(isolation: Isolation) -> RenderingIntent {
         dedicated_cpu: false,
         systemd_workspace: false,
         systemd_opted_in: false,
+        prewarm_browser: false,
         runtime_profile: "commodity".into(),
         shape: WorkspaceShape {
             cpu_millicores: 2000,

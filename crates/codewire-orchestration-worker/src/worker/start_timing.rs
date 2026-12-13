@@ -977,6 +977,7 @@ mod tests {
                     disk_gib: 120,
                     members: 0,
                     profile: Some("standard".into()),
+                    preload: None,
                 }],
             }),
         });
@@ -998,6 +999,7 @@ mod tests {
                     disk_gib: 120,
                     members: 2,
                     profile: Some("standard".into()),
+                    preload: None,
                 }],
             }),
         });

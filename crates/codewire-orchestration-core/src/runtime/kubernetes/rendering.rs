@@ -292,6 +292,8 @@ impl KubernetesRenderConfig {
             }),
             vm_restore_generation: identity.vm_restore_generation,
             systemd_workspace: intent.systemd_workspace,
+            prewarm_browser: intent.prewarm_browser
+                && runtime_spec.profile == RUNTIME_PROFILE_STANDARD,
             ..self.shape(&intent.image, &runtime_spec, intent.shape)
         };
         let opts = if intent.dedicated_cpu {
@@ -560,6 +562,17 @@ impl KubernetesRenderConfig {
         shape: WorkspaceShape,
         profile_override: Option<&str>,
     ) -> anyhow::Result<TemplateOpts> {
+        self.pool_for_profile_and_preload(shape, profile_override, false)
+    }
+
+    /// [`Self::pool_for_profile`] with optional `prewarm_browser` (`preload:
+    /// "browser"`, #7566) for paused pre-warmed Chromium `standard` pools.
+    pub fn pool_for_profile_and_preload(
+        &self,
+        shape: WorkspaceShape,
+        profile_override: Option<&str>,
+        prewarm_browser: bool,
+    ) -> anyhow::Result<TemplateOpts> {
         let effective_override = profile_override
             .map(str::trim)
             .filter(|profile| !profile.is_empty())
@@ -574,6 +587,10 @@ impl KubernetesRenderConfig {
         anyhow::ensure!(
             configured.profile != RUNTIME_PROFILE_CONFIDENTIAL,
             "confidential workspaces are never pooled"
+        );
+        anyhow::ensure!(
+            !prewarm_browser || configured.profile == RUNTIME_PROFILE_STANDARD,
+            "browser prewarm pools are only supported on profile \"standard\""
         );
         // A pool member must render exactly as the environment that adopts
         // it: the default workspace image's own runtime, as `environment`
@@ -592,7 +609,8 @@ impl KubernetesRenderConfig {
         );
         validate_managed_runtime_profile(&runtime_spec, self.allow_diagnostic_runtime)
             .map_err(|error| anyhow::anyhow!("warm pool runtime profile: {error}"))?;
-        let opts = self.shape(image, &runtime_spec, shape);
+        let mut opts = self.shape(image, &runtime_spec, shape);
+        opts.prewarm_browser = prewarm_browser;
         anyhow::ensure!(
             !opts.workspace_binding_url.is_empty(),
             "warm pools require identity-free workspaces (POD_NAMESPACE and a coordinator)"
@@ -639,6 +657,7 @@ impl KubernetesRenderConfig {
             },
             image: image_ref.to_string(),
             image_command,
+            prewarm_browser: false,
             // Only an environment's own rendering is one, from its record.
             systemd_workspace: false,
             support_image: self.daemon_image.clone(),
