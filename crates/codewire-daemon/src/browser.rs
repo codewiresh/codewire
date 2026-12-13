@@ -32,6 +32,7 @@ use crate::forward::WorkloadSockets;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const START_POLL: Duration = Duration::from_millis(25);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const RESIZE_TIMEOUT: Duration = Duration::from_secs(2);
 const LAUNCHED_LINE: &[u8] = b"codewire-browser: launched";
 const OUTPUT_READ_LIMIT: u64 = 64 * 1024;
 const MAX_VERSION_BODY_BYTES: usize = 16 * 1024;
@@ -185,13 +186,115 @@ struct Running {
     viewport_height: u32,
 }
 
+/// An unbound headless Chromium pre-warmed before a `preload: "browser"`
+/// warm-pool VM pauses under `WARM_IDLE_PAUSE_GRACE` (#7566).
+///
+/// Owns its own credential-free `SessionEngine` so no pre-bind session state
+/// leaks into the bound daemon's `SessionEngine`. Dropping it cancels its
+/// private engine and tears down Chromium automatically.
+pub struct PrewarmedBrowser {
+    engine: SessionEngine,
+    session_id: String,
+    port: u16,
+    viewport_width: u32,
+    viewport_height: u32,
+    _cancel_on_drop: tokio_util::sync::DropGuard,
+}
+
+impl PrewarmedBrowser {
+    /// Launches headless Chromium (`1280x720`, `about:blank`) using the default
+    /// workload layout and waits until `/json/version` and `/json/list` confirm
+    /// a live page target.
+    pub async fn start(config: &Config) -> Result<Self, Status> {
+        Self::start_with_layout(config, Layout::default()).await
+    }
+
+    pub(crate) async fn start_with_layout(config: &Config, layout: Layout) -> Result<Self, Status> {
+        let port = layout.port;
+        let engine = SessionEngine::new(
+            config,
+            crate::credential_bridge::CredentialBridge::new(None),
+        );
+        let cancel_on_drop = engine.cancel_on_drop();
+        let launcher = Browser::new(config, engine.clone(), WorkloadSockets::default(), layout);
+        match launcher.start(v1::StartBrowserRequest::default()).await {
+            Ok(started) => {
+                let session_id = {
+                    let slot = launcher.inner.slot.lock().await;
+                    slot.current
+                        .as_ref()
+                        .map(|running| running.session_id.clone())
+                        .ok_or_else(|| Status::internal("pre-warmed browser missing session id"))?
+                };
+                let running = started.running.unwrap_or_default();
+                Ok(Self {
+                    engine,
+                    session_id,
+                    port,
+                    viewport_width: running.viewport_width,
+                    viewport_height: running.viewport_height,
+                    _cancel_on_drop: cancel_on_drop,
+                })
+            }
+            Err(error) => {
+                let _ = engine.shutdown().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn observe_running(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> Option<v1::Browser> {
+        let session = self.engine.get(&self.session_id).await.ok()?;
+        if !is_live(&session) {
+            return None;
+        }
+        Some(v1::Browser {
+            state: v1::BrowserState::Running as i32,
+            unavailable_reason: String::new(),
+            running: Some(v1::BrowserRunning {
+                port: u32::from(self.port),
+                headless: true,
+                viewport_width,
+                viewport_height,
+                started_at: session.started_at,
+            }),
+        })
+    }
+
+    /// Stops Chromium cleanly and shuts down the private prewarm engine.
+    pub async fn shutdown(self) {
+        let _ = self.engine.stop(&self.session_id).await;
+        let _ = self.engine.shutdown().await;
+    }
+}
+
+struct AdoptedPrewarm {
+    prewarm: PrewarmedBrowser,
+    /// True until the first `StartBrowser` after bind claims/configures this
+    /// pre-warmed instance. Once false, subsequent `StartBrowser` calls remain
+    /// strictly idempotent.
+    untouched: bool,
+    viewport_width: u32,
+    viewport_height: u32,
+}
+
+#[derive(Default)]
+struct BrowserSlot {
+    current: Option<Running>,
+    prewarmed: Option<AdoptedPrewarm>,
+}
+
 struct Inner {
     config: Config,
     engine: SessionEngine,
     sockets: WorkloadSockets,
     layout: Layout,
     /// Held across a start and a stop, so one runs at a time.
-    current: Mutex<Option<Running>>,
+    slot: Mutex<BrowserSlot>,
     /// A start is in flight: a reader answers `starting` instead of waiting.
     starting: AtomicBool,
 }
@@ -214,9 +317,41 @@ impl Browser {
                 engine,
                 sockets,
                 layout,
-                current: Mutex::new(None),
+                slot: Mutex::new(BrowserSlot::default()),
                 starting: AtomicBool::new(false),
             }),
+        }
+    }
+
+    /// Adopts a browser pre-warmed prior to binding so `GetBrowser`,
+    /// `StartBrowser`, and `StopBrowser` reuse it seamlessly without restarting
+    /// Chromium.
+    pub(crate) fn adopt_prewarmed(&self, prewarm: PrewarmedBrowser) {
+        let viewport_width = prewarm.viewport_width;
+        let viewport_height = prewarm.viewport_height;
+        let adopted = AdoptedPrewarm {
+            prewarm,
+            untouched: true,
+            viewport_width,
+            viewport_height,
+        };
+        // Called once during service construction before requests arrive.
+        let mut slot = self
+            .inner
+            .slot
+            .try_lock()
+            .expect("browser slot is uncontended during service construction");
+        slot.prewarmed = Some(adopted);
+    }
+
+    /// Stops and shuts down any adopted pre-warmed browser on daemon shutdown.
+    pub(crate) async fn shutdown_prewarmed(&self) {
+        let prewarm = {
+            let mut slot = self.inner.slot.lock().await;
+            slot.prewarmed.take().map(|adopted| adopted.prewarm)
+        };
+        if let Some(prewarm) = prewarm {
+            prewarm.shutdown().await;
         }
     }
 
@@ -233,8 +368,8 @@ impl Browser {
         if self.inner.starting.load(Ordering::Acquire) {
             return Ok(in_state(v1::BrowserState::Starting));
         }
-        let mut current = self.inner.current.lock().await;
-        Ok(self.observe(&mut current).await)
+        let mut slot = self.inner.slot.lock().await;
+        Ok(self.observe(&mut slot).await)
     }
 
     /// Starts the managed browser, or returns the one already running. Runs to
@@ -257,10 +392,52 @@ impl Browser {
     }
 
     async fn start_recorded(&self, options: LaunchOptions) -> Result<v1::Browser, Status> {
-        let mut current = self.inner.current.lock().await;
-        let existing = self.observe(&mut current).await;
+        let mut slot = self.inner.slot.lock().await;
+        let existing = self.observe(&mut slot).await;
         if existing.state == v1::BrowserState::Running as i32 {
-            return Ok(existing);
+            if let Some(adopted) = slot.prewarmed.as_mut()
+                && adopted.untouched
+            {
+                if options.headless && options.proxy_server.is_none() {
+                    if options.viewport_width == adopted.viewport_width
+                        && options.viewport_height == adopted.viewport_height
+                    {
+                        adopted.untouched = false;
+                        return Ok(existing);
+                    }
+                    match self
+                        .resize_window_loopback(options.viewport_width, options.viewport_height)
+                        .await
+                    {
+                        Ok(()) => {
+                            adopted.viewport_width = options.viewport_width;
+                            adopted.viewport_height = options.viewport_height;
+                            adopted.untouched = false;
+                            return Ok(self.observe(&mut slot).await);
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                reason,
+                                width = options.viewport_width,
+                                height = options.viewport_height,
+                                "pre-warmed browser viewport resize failed; falling back to fresh launch"
+                            );
+                        }
+                    }
+                } else if !options.headless && !self.inner.engine.display().is_running() {
+                    return Err(Status::failed_precondition(
+                        "start the desktop before starting a headed browser",
+                    ));
+                }
+                // Either headed/proxy was requested on an untouched prewarmed
+                // browser, or loopback resize failed: tear down the prewarmed
+                // browser cleanly and launch fresh with the requested options.
+                if let Some(old) = slot.prewarmed.take() {
+                    old.prewarm.shutdown().await;
+                }
+            } else {
+                return Ok(existing);
+            }
         }
         if !options.headless && !self.inner.engine.display().is_running() {
             return Err(Status::failed_precondition(
@@ -271,7 +448,7 @@ impl Browser {
         let started = self.launch(&options).await;
         self.inner.starting.store(false, Ordering::Release);
         let (running, browser) = started?;
-        *current = Some(running);
+        slot.current = Some(running);
         Ok(browser)
     }
 
@@ -282,11 +459,14 @@ impl Browser {
         }
         let browser = self.clone();
         tokio::spawn(async move {
-            let mut current = browser.inner.current.lock().await;
-            if let Some(running) = current.as_ref() {
+            let mut slot = browser.inner.slot.lock().await;
+            if let Some(adopted) = slot.prewarmed.take() {
+                adopted.prewarm.shutdown().await;
+            }
+            if let Some(running) = slot.current.as_ref() {
                 browser.end(&running.session_id).await?;
             }
-            *current = None;
+            slot.current = None;
             Ok(in_state(v1::BrowserState::Stopped))
         })
         .await
@@ -317,14 +497,26 @@ impl Browser {
         Ok(())
     }
 
-    async fn observe(&self, current: &mut Option<Running>) -> v1::Browser {
-        if let Some(running) = current.as_ref() {
+    async fn observe(&self, slot: &mut BrowserSlot) -> v1::Browser {
+        if let Some(adopted) = slot.prewarmed.as_ref() {
+            if let Some(view) = adopted
+                .prewarm
+                .observe_running(adopted.viewport_width, adopted.viewport_height)
+                .await
+            {
+                return view;
+            }
+            if let Some(dead) = slot.prewarmed.take() {
+                dead.prewarm.shutdown().await;
+            }
+        }
+        if let Some(running) = slot.current.as_ref() {
             if let Ok(session) = self.inner.engine.get(&running.session_id).await
                 && is_live(&session)
             {
                 return self.running_view(&session, running);
             }
-            *current = None;
+            slot.current = None;
         }
         in_state(v1::BrowserState::Stopped)
     }
@@ -461,41 +653,66 @@ impl Browser {
     }
 
     /// Probes `127.0.0.1:{port}` for both a valid `/json/version` browser WS
-    /// path and at least one `"type": "page"` target in `/json/list`.
-    async fn cdp_ready(&self) -> bool {
+    /// path and at least one `"type": "page"` target in `/json/list`, returning
+    /// `(ws_path, page_target_id)`.
+    async fn cdp_targets(&self) -> Option<(String, String)> {
         let port = self.inner.layout.port;
-        let Ok(version_body) = self
+        let version_body = self
             .http_get_loopback("/json/version", MAX_VERSION_BODY_BYTES)
             .await
-        else {
-            return false;
-        };
-        let Ok(version_json) = serde_json::from_slice::<Value>(&version_body) else {
-            return false;
-        };
-        let Some(ws_url) = version_json
+            .ok()?;
+        let version_json = serde_json::from_slice::<Value>(&version_body).ok()?;
+        let ws_url = version_json
             .get("webSocketDebuggerUrl")
-            .and_then(Value::as_str)
-        else {
-            return false;
-        };
-        if extract_cdp_browser_ws_path(ws_url, port).is_none() {
-            return false;
-        }
-        let Ok(list_body) = self
+            .and_then(Value::as_str)?;
+        let ws_path = extract_cdp_browser_ws_path(ws_url, port)?.to_owned();
+        let list_body = self
             .http_get_loopback("/json/list", MAX_LIST_BODY_BYTES)
             .await
-        else {
-            return false;
-        };
-        let Ok(targets) = serde_json::from_slice::<Value>(&list_body) else {
-            return false;
-        };
-        targets.as_array().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.get("type").and_then(Value::as_str) == Some("page"))
+            .ok()?;
+        let targets = serde_json::from_slice::<Value>(&list_body).ok()?;
+        let target_id = targets.as_array()?.iter().find_map(|entry| {
+            (entry.get("type").and_then(Value::as_str) == Some("page"))
+                .then(|| entry.get("id").and_then(Value::as_str))
+                .flatten()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })?;
+        Some((ws_path, target_id))
+    }
+
+    async fn cdp_ready(&self) -> bool {
+        self.cdp_targets().await.is_some()
+    }
+
+    /// Resizes the pre-warmed browser's window persistently via loopback CDP
+    /// `Browser.getWindowForTarget` + `Browser.setWindowBounds`.
+    async fn resize_window_loopback(&self, width: u32, height: u32) -> Result<(), &'static str> {
+        let port = self.inner.layout.port;
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        tokio::time::timeout(RESIZE_TIMEOUT, async {
+            let (ws_path, target_id) = self
+                .cdp_targets()
+                .await
+                .ok_or("CDP /json/version or /json/list unavailable")?;
+            let mut stream = self
+                .inner
+                .sockets
+                .connect(&self.inner.config, target)
+                .await
+                .map_err(|_| "failed connecting to workload loopback CDP port")?;
+            cdp_resize::resize_browser_window(
+                &mut stream,
+                port,
+                &ws_path,
+                &target_id,
+                width,
+                height,
+            )
+            .await
         })
+        .await
+        .map_err(|_| "loopback CDP window resize timed out")?
     }
 
     async fn http_get_loopback(&self, path: &str, max_body: usize) -> Result<Vec<u8>, ()> {
@@ -703,6 +920,7 @@ fn unfinished(error: tokio::task::JoinError) -> Status {
     Status::internal(format!("the browser's task did not finish: {error}"))
 }
 
+mod cdp_resize;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]

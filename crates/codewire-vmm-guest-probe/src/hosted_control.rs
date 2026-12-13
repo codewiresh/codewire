@@ -507,7 +507,7 @@ const TAG_LEN: usize = 32;
 /// compatibility, while guest `container_plan` derives the daemon's `HOME`,
 /// `USER`, `LOGNAME`, and `CODEWIRE_HOME_ROOT` from the validated
 /// `WorkspacePlan` identity so arbitrary OCI images keep their uid-1000 home.
-pub const HOSTED_ENVIRONMENT_NAMES: [&str; 13] = [
+pub const HOSTED_ENVIRONMENT_NAMES: [&str; 14] = [
     "CODEWIRE_API_ADDR",
     "CODEWIRE_CLUSTER_DNS_IP",
     "CODEWIRE_CODEX_LOGIN_CHECK_PERIOD_SECONDS",
@@ -515,6 +515,7 @@ pub const HOSTED_ENVIRONMENT_NAMES: [&str; 13] = [
     "CODEWIRE_EGRESS_STREAM_ADDR",
     "CODEWIRE_MESH_ADDR",
     "CODEWIRE_POD_UID",
+    "CODEWIRE_PREWARM_BROWSER",
     "CODEWIRE_TAILNET_HOST_TERMINATED",
     "CODEWIRE_WORKSPACE_BINDING_ADDR",
     "CODEWIRE_WORKSPACE_BINDING_URL",

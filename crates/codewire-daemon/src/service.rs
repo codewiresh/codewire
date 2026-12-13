@@ -214,6 +214,17 @@ impl DaemonServiceImpl {
         self
     }
 
+    /// Adopts a browser pre-warmed prior to binding (#7566).
+    pub fn with_prewarmed_browser(self, browser: crate::browser::PrewarmedBrowser) -> Self {
+        self.browser.adopt_prewarmed(browser);
+        self
+    }
+
+    /// Handle to the managed browser for graceful shutdown cleanup.
+    pub(crate) fn browser_handle(&self) -> crate::browser::Browser {
+        self.browser.clone()
+    }
+
     /// The same service looking for the desktop at `layout`, where a test
     /// puts a launcher of its own.
     #[cfg(test)]

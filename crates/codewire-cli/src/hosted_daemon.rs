@@ -133,24 +133,39 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     let (check, pause_unbound) = {
         let client = client.clone();
         let health = refusal.as_ref().map(|refusal| refusal.egress());
+        let prewarm_config =
+            (standard_guest && prewarm_browser_enabled()).then(|| config.prewarm_config());
         let check = async move {
-            if carried {
-                let dns = std::env::var(codewire_daemon_proto::CLUSTER_DNS_IP_ENV).ok();
-                let passed = hosted_egress::guest_carried_self_check(
-                    dns.and_then(|dns| dns.trim().parse().ok()),
-                )
-                .await?;
-                // Its host key carries the result, which orchestration checks.
-                client.set_guest_carried_self_check(passed);
-                Ok(None)
-            } else if sidecar_egress {
-                Ok(None)
-            } else if let Some(egress) = egress {
-                let (trust, handle) =
-                    hosted_egress::start(egress, health.unwrap_or_default()).await?;
-                Ok(Some((trust, handle)))
-            } else {
-                Ok(None)
+            let egress_check = async {
+                if carried {
+                    let dns = std::env::var(codewire_daemon_proto::CLUSTER_DNS_IP_ENV).ok();
+                    let passed = hosted_egress::guest_carried_self_check(
+                        dns.and_then(|dns| dns.trim().parse().ok()),
+                    )
+                    .await?;
+                    // Its host key carries the result, which orchestration checks.
+                    client.set_guest_carried_self_check(passed);
+                    Ok(None)
+                } else if sidecar_egress {
+                    Ok(None)
+                } else if let Some(egress) = egress {
+                    let (trust, handle) =
+                        hosted_egress::start(egress, health.unwrap_or_default()).await?;
+                    Ok(Some((trust, handle)))
+                } else {
+                    Ok(None)
+                }
+            };
+            let (egress_result, prewarmed_browser) =
+                tokio::join!(egress_check, prewarm_browser_if_configured(prewarm_config),);
+            match egress_result {
+                Ok(egress_started) => Ok((egress_started, prewarmed_browser)),
+                Err(error) => {
+                    if let Some(browser) = prewarmed_browser {
+                        browser.shutdown().await;
+                    }
+                    Err(error)
+                }
             }
         };
         let pause_unbound: Option<UnboundPauseFn> =
@@ -158,7 +173,10 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         (check, pause_unbound)
     };
     #[cfg(not(target_os = "linux"))]
-    let (check, pause_unbound) = (std::future::ready(anyhow::Ok(())), None::<UnboundPauseFn>);
+    let (check, pause_unbound) = (
+        std::future::ready(anyhow::Ok(((), None::<codewire_daemon::PrewarmedBrowser>))),
+        None::<UnboundPauseFn>,
+    );
     let (bound, check) = bind_with_check_and_pause(
         || hosted_binding::bind_until_accepted(&client, &config),
         check,
@@ -192,7 +210,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     // Nothing serves until the egress self-check has passed (cw-security,
     // #4000, #5602): `serve_after` never creates or polls the serving future
     // after a failed check, so nothing listens and no host key is recorded.
-    serve_after(check.finish(), |egress_started| {
+    serve_after(check.finish(), |(egress_started, prewarmed_browser)| {
         #[cfg(target_os = "linux")]
         let (trust, egress_handle) = match egress_started {
             Some((trust, handle)) => (Some(trust), Some(handle)),
@@ -231,9 +249,36 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             client,
             pod_uid,
             defaults,
+            prewarmed_browser,
         })
     })
     .await
+}
+
+#[allow(dead_code)]
+fn prewarm_browser_enabled() -> bool {
+    std::env::var(codewire_daemon_proto::PREWARM_BROWSER_ENV)
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
+}
+
+#[allow(dead_code)]
+async fn prewarm_browser_if_configured(
+    prewarm_config: Option<codewire_daemon::Config>,
+) -> Option<codewire_daemon::PrewarmedBrowser> {
+    let prewarm_config = prewarm_config?;
+    match codewire_daemon::PrewarmedBrowser::start(&prewarm_config).await {
+        Ok(browser) => {
+            tracing::info!("pre-warmed headless Chromium before warm-pool pause");
+            Some(browser)
+        }
+        Err(error) => {
+            tracing::warn!(
+                code = ?error.code(),
+                "headless Chromium pre-warm failed; falling back to on-demand start"
+            );
+            None
+        }
+    }
 }
 
 /// A host key for the bind to record in its own round trip (#6790), sent
@@ -459,6 +504,7 @@ struct BoundServe {
     client: std::sync::Arc<hosted_binding::BindingClient>,
     pod_uid: String,
     defaults: Option<codewire_daemon::workspace_defaults::DefaultsOutcome>,
+    prewarmed_browser: Option<codewire_daemon::PrewarmedBrowser>,
 }
 
 /// Installs the egress trust, starts workspace access and serves the bound
@@ -495,6 +541,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         client,
         pod_uid,
         defaults,
+        prewarmed_browser,
     } = serve;
     #[cfg(target_os = "linux")]
     let mut daemon_config = daemon_config;
@@ -618,6 +665,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         refusal,
         #[cfg(not(target_os = "linux"))]
         None,
+        prewarmed_browser,
     )
     .await
 }

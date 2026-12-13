@@ -187,6 +187,7 @@ where
         None,
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -251,6 +252,7 @@ where
         None,
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -295,6 +297,7 @@ where
         None,
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -323,6 +326,7 @@ where
         None,
         None,
         Some(rotations),
+        None,
         None,
         None,
         incoming,
@@ -355,6 +359,7 @@ where
         None,
         None,
         Some(local_identity),
+        None,
         incoming,
         shutdown,
     )
@@ -390,6 +395,7 @@ where
         None,
         None,
         None,
+        None,
         incoming,
         shutdown,
     )
@@ -403,12 +409,14 @@ where
 /// request book under it. `runtime_state` is the bound daemon's: ready, with
 /// what it wrote before serving and, in broker mode, its platform refusal.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_bound_hosted_grpc_with_incoming<I, IO, IE, F>(
     config: Config,
     pod_uid: &str,
     codex_home: crate::codex_home::CodexHome,
     app_ports: crate::app_ports::AppPortsSender,
     runtime_state: DaemonRuntimeState,
+    prewarmed_browser: Option<crate::browser::PrewarmedBrowser>,
     incoming: I,
     shutdown: F,
 ) -> Result<()>
@@ -428,6 +436,7 @@ where
         None,
         None,
         None,
+        prewarmed_browser,
         incoming,
         shutdown,
     )
@@ -480,6 +489,7 @@ where
         rotations,
         Some(recent_log),
         local_identity,
+        None,
         incoming,
         shutdown,
     )
@@ -540,6 +550,8 @@ async fn serve<I, IO, IE, F>(
     recent_log: Option<crate::recent_log::RecentLog>,
     // A local guest daemon's OIDC sandbox identity socket and token files (#6755).
     local_identity: Option<LocalIdentity>,
+    // Headless Chromium pre-warmed prior to binding on `preload: "browser"` warm Pods (#7566).
+    prewarmed_browser: Option<crate::browser::PrewarmedBrowser>,
     incoming: I,
     shutdown: F,
 ) -> Result<()>
@@ -583,6 +595,10 @@ where
     if let Some(recent_log) = recent_log {
         implementation = implementation.with_recent_log(recent_log);
     }
+    if let Some(prewarmed_browser) = prewarmed_browser {
+        implementation = implementation.with_prewarmed_browser(prewarmed_browser);
+    }
+    let browser_owner = implementation.browser_handle();
     #[cfg(unix)]
     let identity_bridge = local_identity
         .as_ref()
@@ -892,6 +908,7 @@ where
     };
     #[cfg(not(target_os = "linux"))]
     let control_cleanup = Ok::<(), anyhow::Error>(());
+    browser_owner.shutdown_prewarmed().await;
     let session_cleanup = session_owner.shutdown().await;
     bridge_owner.shutdown().await;
     shutdown_observer.abort();

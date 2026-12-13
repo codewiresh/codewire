@@ -121,6 +121,15 @@ browser belongs to an environment.
      port `9222` when `codewire-browser` has exited never reads as running.
 - `StartBrowser` and `StopBrowser` run to completion even if the caller
   disconnects, serialized behind one mutex and guarded by a `starting` flag.
+- On `preload: "browser"` warm-pool `standard` Pods (`CODEWIRE_PREWARM_BROWSER=true`),
+  the unbound guest daemon pre-starts headless Chromium (`1280x720`,
+  `about:blank`) in parallel with the egress self-check before
+  `WARM_IDLE_PAUSE_GRACE` pauses the VM, and adopts it on bind. On the first
+  `StartBrowser` after bind, a matching headless direct-egress request reuses
+  the running Chromium without restarting; if a different viewport is requested,
+  the daemon resizes the window persistently via loopback CDP
+  `Browser.getWindowForTarget` + `Browser.setWindowBounds` (falling back to a
+  clean relaunch on resize failure, headed mode, or custom `proxy_server`).
 
 ### Untrusted daemon vetting
 

@@ -80,6 +80,7 @@ pub mod unix_forward;
 #[cfg(unix)]
 pub mod workspace_defaults;
 
+pub use browser::PrewarmedBrowser;
 pub use codewire_daemon_proto::{DaemonAuthToken, HOSTED_EXEC_AMBIGUOUS_EXIT_CODE};
 pub use config::{
     BindResponseFields, BrokerPlatform, CODEX_LOGIN_CHECK_PERIOD, CODEX_LOGIN_CHECK_PERIOD_ENV,

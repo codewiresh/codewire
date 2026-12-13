@@ -1174,7 +1174,7 @@ async fn run_hosted_daemon() -> anyhow::Result<()> {
         .try_init();
     match codewire_daemon::HostedDaemonMode::from_env()? {
         codewire_daemon::HostedDaemonMode::EnvironmentToken(config) => {
-            serve_hosted_daemon(*config, false, None, None, None, None, None).await
+            serve_hosted_daemon(*config, false, None, None, None, None, None, None).await
         }
         codewire_daemon::HostedDaemonMode::Binding(config) => run_bound_hosted_daemon(config).await,
     }
@@ -1192,6 +1192,7 @@ use hosted_daemon::run_bound_hosted_daemon;
 type HostedDefaultsOutcome = codewire_daemon::workspace_defaults::DefaultsOutcome;
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn serve_hosted_daemon(
     config: codewire_daemon::Config,
     bound: bool,
@@ -1200,6 +1201,7 @@ async fn serve_hosted_daemon(
     pod_uid: Option<String>,
     defaults: Option<HostedDefaultsOutcome>,
     platform: Option<codewire_daemon::platform_refusal::PlatformRefusal>,
+    prewarmed_browser: Option<codewire_daemon::PrewarmedBrowser>,
 ) -> anyhow::Result<()> {
     config
         .prepare_native_launch_directory()
@@ -1289,6 +1291,7 @@ async fn serve_hosted_daemon(
                 app_ports,
                 codewire_daemon::service::DaemonRuntimeState::ready_with_defaults(defaults)
                     .with_platform_refusal(platform.unwrap_or_default()),
+                prewarmed_browser,
                 incoming,
                 hosted_daemon_shutdown_signal(),
             )
@@ -1305,7 +1308,7 @@ async fn serve_hosted_daemon(
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let _ = (app_ports, pod_uid, defaults, platform);
+    let _ = (app_ports, pod_uid, defaults, platform, prewarmed_browser);
     #[cfg(not(target_os = "linux"))]
     codewire_daemon::serve_grpc_with_incoming(config, incoming, hosted_daemon_shutdown_signal())
         .await

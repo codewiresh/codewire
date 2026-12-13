@@ -78,6 +78,10 @@ pub const DERP_ADDR_ENV: &str = "CODEWIRE_DERP_ADDR";
 /// to skip starting its own tailnet peer while continuing to serve SSH, Mesh,
 /// identity files, and hosted egress.
 pub const TAILNET_HOST_TERMINATED_ENV: &str = "CODEWIRE_TAILNET_HOST_TERMINATED";
+/// Set to `true` on `preload: "browser"` warm-pool `standard` Pods (#7566) to
+/// start headless Chromium (`1280x720`, `about:blank`) before the unbound VM
+/// pauses under `WARM_IDLE_PAUSE_GRACE`.
+pub const PREWARM_BROWSER_ENV: &str = "CODEWIRE_PREWARM_BROWSER";
 /// Where a hosted egress daemon installs the egress trust before it serves:
 /// the interception CA, or a comment-only file for none (#4001). The
 /// daemon's launches name it as `NODE_EXTRA_CA_CERTS` while there is a CA.

@@ -770,6 +770,16 @@ impl WorkspaceBindingConfig {
         })
     }
 
+    /// Minimal unbound daemon [`Config`] derived from placement alone, with no
+    /// tenant credentials, interception, or projection. Used only to pre-warm
+    /// headless Chromium (`about:blank`) inside an isolated `preload: "browser"`
+    /// warm-pool VM before it pauses (#7566).
+    pub fn prewarm_config(&self) -> Config {
+        let ephemeral_token = DaemonAuthToken::new(format!("prewarm-{}", uuid::Uuid::new_v4()))
+            .expect("uuid token is always valid");
+        self.placement.clone().into_config(ephemeral_token)
+    }
+
     /// The served configuration, built exactly as the rendered-environment
     /// path builds it, from the accepted binding alone.
     pub fn into_config(self, binding: &WorkspaceBinding) -> Config {
