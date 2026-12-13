@@ -11,6 +11,7 @@
 //! here.
 
 pub mod audiences;
+pub mod audit_logs;
 pub mod groups;
 pub mod stops;
 

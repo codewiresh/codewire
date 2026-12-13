@@ -39,6 +39,15 @@ const (
 	// SandboxIdentityServiceSetEnvironmentIdentityGroupsProcedure is the fully-qualified name of the
 	// SandboxIdentityService's SetEnvironmentIdentityGroups RPC.
 	SandboxIdentityServiceSetEnvironmentIdentityGroupsProcedure = "/codewire.v1.SandboxIdentityService/SetEnvironmentIdentityGroups"
+	// SandboxIdentityServiceGrantEnvironmentIdentityGroupProcedure is the fully-qualified name of the
+	// SandboxIdentityService's GrantEnvironmentIdentityGroup RPC.
+	SandboxIdentityServiceGrantEnvironmentIdentityGroupProcedure = "/codewire.v1.SandboxIdentityService/GrantEnvironmentIdentityGroup"
+	// SandboxIdentityServiceRevokeEnvironmentIdentityGroupProcedure is the fully-qualified name of the
+	// SandboxIdentityService's RevokeEnvironmentIdentityGroup RPC.
+	SandboxIdentityServiceRevokeEnvironmentIdentityGroupProcedure = "/codewire.v1.SandboxIdentityService/RevokeEnvironmentIdentityGroup"
+	// SandboxIdentityServiceListIdentityAuditLogsProcedure is the fully-qualified name of the
+	// SandboxIdentityService's ListIdentityAuditLogs RPC.
+	SandboxIdentityServiceListIdentityAuditLogsProcedure = "/codewire.v1.SandboxIdentityService/ListIdentityAuditLogs"
 	// SandboxIdentityServiceRegisterIdentityAudienceProcedure is the fully-qualified name of the
 	// SandboxIdentityService's RegisterIdentityAudience RPC.
 	SandboxIdentityServiceRegisterIdentityAudienceProcedure = "/codewire.v1.SandboxIdentityService/RegisterIdentityAudience"
@@ -69,6 +78,18 @@ type SandboxIdentityServiceClient interface {
 	// names who can run code in the Sandbox, because each of them, and every
 	// process in it, can use the groups.
 	SetEnvironmentIdentityGroups(context.Context, *connect.Request[v1.SetEnvironmentIdentityGroupsRequest]) (*connect.Response[v1.SetEnvironmentIdentityGroupsResponse], error)
+	// GrantEnvironmentIdentityGroup grants one identity group to a Sandbox,
+	// permanently when `ttl` is unset or time-bounded (JIT) when `ttl` is set.
+	// Only organization owners and admins (`can_admin`) may call this.
+	GrantEnvironmentIdentityGroup(context.Context, *connect.Request[v1.GrantEnvironmentIdentityGroupRequest]) (*connect.Response[v1.GrantEnvironmentIdentityGroupResponse], error)
+	// RevokeEnvironmentIdentityGroup removes one identity group (permanent or
+	// time-bounded) from a Sandbox before expiry and bumps its groups version.
+	// Only organization owners and admins (`can_admin`) may call this.
+	RevokeEnvironmentIdentityGroup(context.Context, *connect.Request[v1.RevokeEnvironmentIdentityGroupRequest]) (*connect.Response[v1.RevokeEnvironmentIdentityGroupResponse], error)
+	// ListIdentityAuditLogs returns newest-first sandbox identity audit entries
+	// for an organization, including group grants, revocations, expiries, and
+	// actors. Only organization owners and admins (`can_admin`) may call this.
+	ListIdentityAuditLogs(context.Context, *connect.Request[v1.ListIdentityAuditLogsRequest]) (*connect.Response[v1.ListIdentityAuditLogsResponse], error)
 	// RegisterIdentityAudience registers a verifier. The audience is stored in
 	// its canonical form, and a form or denylist refusal is INVALID_ARGUMENT
 	// naming the rule. An audience, or a file name, the organization already
@@ -121,6 +142,25 @@ func NewSandboxIdentityServiceClient(httpClient connect.HTTPClient, baseURL stri
 			connect.WithSchema(sandboxIdentityServiceMethods.ByName("SetEnvironmentIdentityGroups")),
 			connect.WithClientOptions(opts...),
 		),
+		grantEnvironmentIdentityGroup: connect.NewClient[v1.GrantEnvironmentIdentityGroupRequest, v1.GrantEnvironmentIdentityGroupResponse](
+			httpClient,
+			baseURL+SandboxIdentityServiceGrantEnvironmentIdentityGroupProcedure,
+			connect.WithSchema(sandboxIdentityServiceMethods.ByName("GrantEnvironmentIdentityGroup")),
+			connect.WithClientOptions(opts...),
+		),
+		revokeEnvironmentIdentityGroup: connect.NewClient[v1.RevokeEnvironmentIdentityGroupRequest, v1.RevokeEnvironmentIdentityGroupResponse](
+			httpClient,
+			baseURL+SandboxIdentityServiceRevokeEnvironmentIdentityGroupProcedure,
+			connect.WithSchema(sandboxIdentityServiceMethods.ByName("RevokeEnvironmentIdentityGroup")),
+			connect.WithClientOptions(opts...),
+		),
+		listIdentityAuditLogs: connect.NewClient[v1.ListIdentityAuditLogsRequest, v1.ListIdentityAuditLogsResponse](
+			httpClient,
+			baseURL+SandboxIdentityServiceListIdentityAuditLogsProcedure,
+			connect.WithSchema(sandboxIdentityServiceMethods.ByName("ListIdentityAuditLogs")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
 		registerIdentityAudience: connect.NewClient[v1.RegisterIdentityAudienceRequest, v1.RegisterIdentityAudienceResponse](
 			httpClient,
 			baseURL+SandboxIdentityServiceRegisterIdentityAudienceProcedure,
@@ -163,14 +203,17 @@ func NewSandboxIdentityServiceClient(httpClient connect.HTTPClient, baseURL stri
 
 // sandboxIdentityServiceClient implements SandboxIdentityServiceClient.
 type sandboxIdentityServiceClient struct {
-	getEnvironmentIdentityGroups *connect.Client[v1.GetEnvironmentIdentityGroupsRequest, v1.GetEnvironmentIdentityGroupsResponse]
-	setEnvironmentIdentityGroups *connect.Client[v1.SetEnvironmentIdentityGroupsRequest, v1.SetEnvironmentIdentityGroupsResponse]
-	registerIdentityAudience     *connect.Client[v1.RegisterIdentityAudienceRequest, v1.RegisterIdentityAudienceResponse]
-	listIdentityAudiences        *connect.Client[v1.ListIdentityAudiencesRequest, v1.ListIdentityAudiencesResponse]
-	removeIdentityAudience       *connect.Client[v1.RemoveIdentityAudienceRequest, v1.RemoveIdentityAudienceResponse]
-	stopIdentityMinting          *connect.Client[v1.StopIdentityMintingRequest, v1.StopIdentityMintingResponse]
-	resumeIdentityMinting        *connect.Client[v1.ResumeIdentityMintingRequest, v1.ResumeIdentityMintingResponse]
-	mintLocalIdentityToken       *connect.Client[v1.MintLocalIdentityTokenRequest, v1.MintLocalIdentityTokenResponse]
+	getEnvironmentIdentityGroups   *connect.Client[v1.GetEnvironmentIdentityGroupsRequest, v1.GetEnvironmentIdentityGroupsResponse]
+	setEnvironmentIdentityGroups   *connect.Client[v1.SetEnvironmentIdentityGroupsRequest, v1.SetEnvironmentIdentityGroupsResponse]
+	grantEnvironmentIdentityGroup  *connect.Client[v1.GrantEnvironmentIdentityGroupRequest, v1.GrantEnvironmentIdentityGroupResponse]
+	revokeEnvironmentIdentityGroup *connect.Client[v1.RevokeEnvironmentIdentityGroupRequest, v1.RevokeEnvironmentIdentityGroupResponse]
+	listIdentityAuditLogs          *connect.Client[v1.ListIdentityAuditLogsRequest, v1.ListIdentityAuditLogsResponse]
+	registerIdentityAudience       *connect.Client[v1.RegisterIdentityAudienceRequest, v1.RegisterIdentityAudienceResponse]
+	listIdentityAudiences          *connect.Client[v1.ListIdentityAudiencesRequest, v1.ListIdentityAudiencesResponse]
+	removeIdentityAudience         *connect.Client[v1.RemoveIdentityAudienceRequest, v1.RemoveIdentityAudienceResponse]
+	stopIdentityMinting            *connect.Client[v1.StopIdentityMintingRequest, v1.StopIdentityMintingResponse]
+	resumeIdentityMinting          *connect.Client[v1.ResumeIdentityMintingRequest, v1.ResumeIdentityMintingResponse]
+	mintLocalIdentityToken         *connect.Client[v1.MintLocalIdentityTokenRequest, v1.MintLocalIdentityTokenResponse]
 }
 
 // GetEnvironmentIdentityGroups calls
@@ -183,6 +226,23 @@ func (c *sandboxIdentityServiceClient) GetEnvironmentIdentityGroups(ctx context.
 // codewire.v1.SandboxIdentityService.SetEnvironmentIdentityGroups.
 func (c *sandboxIdentityServiceClient) SetEnvironmentIdentityGroups(ctx context.Context, req *connect.Request[v1.SetEnvironmentIdentityGroupsRequest]) (*connect.Response[v1.SetEnvironmentIdentityGroupsResponse], error) {
 	return c.setEnvironmentIdentityGroups.CallUnary(ctx, req)
+}
+
+// GrantEnvironmentIdentityGroup calls
+// codewire.v1.SandboxIdentityService.GrantEnvironmentIdentityGroup.
+func (c *sandboxIdentityServiceClient) GrantEnvironmentIdentityGroup(ctx context.Context, req *connect.Request[v1.GrantEnvironmentIdentityGroupRequest]) (*connect.Response[v1.GrantEnvironmentIdentityGroupResponse], error) {
+	return c.grantEnvironmentIdentityGroup.CallUnary(ctx, req)
+}
+
+// RevokeEnvironmentIdentityGroup calls
+// codewire.v1.SandboxIdentityService.RevokeEnvironmentIdentityGroup.
+func (c *sandboxIdentityServiceClient) RevokeEnvironmentIdentityGroup(ctx context.Context, req *connect.Request[v1.RevokeEnvironmentIdentityGroupRequest]) (*connect.Response[v1.RevokeEnvironmentIdentityGroupResponse], error) {
+	return c.revokeEnvironmentIdentityGroup.CallUnary(ctx, req)
+}
+
+// ListIdentityAuditLogs calls codewire.v1.SandboxIdentityService.ListIdentityAuditLogs.
+func (c *sandboxIdentityServiceClient) ListIdentityAuditLogs(ctx context.Context, req *connect.Request[v1.ListIdentityAuditLogsRequest]) (*connect.Response[v1.ListIdentityAuditLogsResponse], error) {
+	return c.listIdentityAuditLogs.CallUnary(ctx, req)
 }
 
 // RegisterIdentityAudience calls codewire.v1.SandboxIdentityService.RegisterIdentityAudience.
@@ -226,6 +286,18 @@ type SandboxIdentityServiceHandler interface {
 	// names who can run code in the Sandbox, because each of them, and every
 	// process in it, can use the groups.
 	SetEnvironmentIdentityGroups(context.Context, *connect.Request[v1.SetEnvironmentIdentityGroupsRequest]) (*connect.Response[v1.SetEnvironmentIdentityGroupsResponse], error)
+	// GrantEnvironmentIdentityGroup grants one identity group to a Sandbox,
+	// permanently when `ttl` is unset or time-bounded (JIT) when `ttl` is set.
+	// Only organization owners and admins (`can_admin`) may call this.
+	GrantEnvironmentIdentityGroup(context.Context, *connect.Request[v1.GrantEnvironmentIdentityGroupRequest]) (*connect.Response[v1.GrantEnvironmentIdentityGroupResponse], error)
+	// RevokeEnvironmentIdentityGroup removes one identity group (permanent or
+	// time-bounded) from a Sandbox before expiry and bumps its groups version.
+	// Only organization owners and admins (`can_admin`) may call this.
+	RevokeEnvironmentIdentityGroup(context.Context, *connect.Request[v1.RevokeEnvironmentIdentityGroupRequest]) (*connect.Response[v1.RevokeEnvironmentIdentityGroupResponse], error)
+	// ListIdentityAuditLogs returns newest-first sandbox identity audit entries
+	// for an organization, including group grants, revocations, expiries, and
+	// actors. Only organization owners and admins (`can_admin`) may call this.
+	ListIdentityAuditLogs(context.Context, *connect.Request[v1.ListIdentityAuditLogsRequest]) (*connect.Response[v1.ListIdentityAuditLogsResponse], error)
 	// RegisterIdentityAudience registers a verifier. The audience is stored in
 	// its canonical form, and a form or denylist refusal is INVALID_ARGUMENT
 	// naming the rule. An audience, or a file name, the organization already
@@ -274,6 +346,25 @@ func NewSandboxIdentityServiceHandler(svc SandboxIdentityServiceHandler, opts ..
 		connect.WithSchema(sandboxIdentityServiceMethods.ByName("SetEnvironmentIdentityGroups")),
 		connect.WithHandlerOptions(opts...),
 	)
+	sandboxIdentityServiceGrantEnvironmentIdentityGroupHandler := connect.NewUnaryHandler(
+		SandboxIdentityServiceGrantEnvironmentIdentityGroupProcedure,
+		svc.GrantEnvironmentIdentityGroup,
+		connect.WithSchema(sandboxIdentityServiceMethods.ByName("GrantEnvironmentIdentityGroup")),
+		connect.WithHandlerOptions(opts...),
+	)
+	sandboxIdentityServiceRevokeEnvironmentIdentityGroupHandler := connect.NewUnaryHandler(
+		SandboxIdentityServiceRevokeEnvironmentIdentityGroupProcedure,
+		svc.RevokeEnvironmentIdentityGroup,
+		connect.WithSchema(sandboxIdentityServiceMethods.ByName("RevokeEnvironmentIdentityGroup")),
+		connect.WithHandlerOptions(opts...),
+	)
+	sandboxIdentityServiceListIdentityAuditLogsHandler := connect.NewUnaryHandler(
+		SandboxIdentityServiceListIdentityAuditLogsProcedure,
+		svc.ListIdentityAuditLogs,
+		connect.WithSchema(sandboxIdentityServiceMethods.ByName("ListIdentityAuditLogs")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
 	sandboxIdentityServiceRegisterIdentityAudienceHandler := connect.NewUnaryHandler(
 		SandboxIdentityServiceRegisterIdentityAudienceProcedure,
 		svc.RegisterIdentityAudience,
@@ -317,6 +408,12 @@ func NewSandboxIdentityServiceHandler(svc SandboxIdentityServiceHandler, opts ..
 			sandboxIdentityServiceGetEnvironmentIdentityGroupsHandler.ServeHTTP(w, r)
 		case SandboxIdentityServiceSetEnvironmentIdentityGroupsProcedure:
 			sandboxIdentityServiceSetEnvironmentIdentityGroupsHandler.ServeHTTP(w, r)
+		case SandboxIdentityServiceGrantEnvironmentIdentityGroupProcedure:
+			sandboxIdentityServiceGrantEnvironmentIdentityGroupHandler.ServeHTTP(w, r)
+		case SandboxIdentityServiceRevokeEnvironmentIdentityGroupProcedure:
+			sandboxIdentityServiceRevokeEnvironmentIdentityGroupHandler.ServeHTTP(w, r)
+		case SandboxIdentityServiceListIdentityAuditLogsProcedure:
+			sandboxIdentityServiceListIdentityAuditLogsHandler.ServeHTTP(w, r)
 		case SandboxIdentityServiceRegisterIdentityAudienceProcedure:
 			sandboxIdentityServiceRegisterIdentityAudienceHandler.ServeHTTP(w, r)
 		case SandboxIdentityServiceListIdentityAudiencesProcedure:
@@ -344,6 +441,18 @@ func (UnimplementedSandboxIdentityServiceHandler) GetEnvironmentIdentityGroups(c
 
 func (UnimplementedSandboxIdentityServiceHandler) SetEnvironmentIdentityGroups(context.Context, *connect.Request[v1.SetEnvironmentIdentityGroupsRequest]) (*connect.Response[v1.SetEnvironmentIdentityGroupsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SandboxIdentityService.SetEnvironmentIdentityGroups is not implemented"))
+}
+
+func (UnimplementedSandboxIdentityServiceHandler) GrantEnvironmentIdentityGroup(context.Context, *connect.Request[v1.GrantEnvironmentIdentityGroupRequest]) (*connect.Response[v1.GrantEnvironmentIdentityGroupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SandboxIdentityService.GrantEnvironmentIdentityGroup is not implemented"))
+}
+
+func (UnimplementedSandboxIdentityServiceHandler) RevokeEnvironmentIdentityGroup(context.Context, *connect.Request[v1.RevokeEnvironmentIdentityGroupRequest]) (*connect.Response[v1.RevokeEnvironmentIdentityGroupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SandboxIdentityService.RevokeEnvironmentIdentityGroup is not implemented"))
+}
+
+func (UnimplementedSandboxIdentityServiceHandler) ListIdentityAuditLogs(context.Context, *connect.Request[v1.ListIdentityAuditLogsRequest]) (*connect.Response[v1.ListIdentityAuditLogsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SandboxIdentityService.ListIdentityAuditLogs is not implemented"))
 }
 
 func (UnimplementedSandboxIdentityServiceHandler) RegisterIdentityAudience(context.Context, *connect.Request[v1.RegisterIdentityAudienceRequest]) (*connect.Response[v1.RegisterIdentityAudienceResponse], error) {

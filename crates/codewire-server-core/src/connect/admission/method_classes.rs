@@ -318,6 +318,9 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     // stopping and resuming minting, is managing credentials.
     ("/codewire.v1.SandboxIdentityService/GetEnvironmentIdentityGroups", EveryKey),
     ("/codewire.v1.SandboxIdentityService/SetEnvironmentIdentityGroups", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SandboxIdentityService/GrantEnvironmentIdentityGroup", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SandboxIdentityService/RevokeEnvironmentIdentityGroup", Needs(P::ManageSecrets)),
+    ("/codewire.v1.SandboxIdentityService/ListIdentityAuditLogs", EveryKey),
     ("/codewire.v1.SandboxIdentityService/RegisterIdentityAudience", Needs(P::ManageSecrets)),
     ("/codewire.v1.SandboxIdentityService/ListIdentityAudiences", EveryKey),
     ("/codewire.v1.SandboxIdentityService/RemoveIdentityAudience", Needs(P::ManageSecrets)),

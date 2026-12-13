@@ -37,6 +37,55 @@ export async function runSandboxIdentityTests(): Promise<void> {
               { userId: "user-two", email: "two@example.com", reason: 99 },
             ],
           });
+        case "GrantEnvironmentIdentityGroup":
+          return response({
+            groups: {
+              environmentId: body.environmentId,
+              groups: [body.group],
+              grants: [
+                {
+                  group: body.group,
+                  expiresAt: body.ttl ? "2026-11-21T20:00:00Z" : undefined,
+                  grantedBy: "user-admin",
+                  grantedAt: "2026-11-21T18:00:00Z",
+                },
+              ],
+              version: "4",
+              updatedAt: "2026-11-21T18:00:00Z",
+            },
+            grant: {
+              group: body.group,
+              expiresAt: body.ttl ? "2026-11-21T20:00:00Z" : undefined,
+              grantedBy: "user-admin",
+              grantedAt: "2026-11-21T18:00:00Z",
+            },
+            changed: true,
+            canRunCode: [
+              { userId: "user-one", email: "one@example.com", reason: "IDENTITY_GROUP_USER_REASON_CREATOR" },
+            ],
+          });
+        case "RevokeEnvironmentIdentityGroup":
+          return response({
+            groups: { environmentId: body.environmentId, groups: [], version: "5" },
+            changed: true,
+          });
+        case "ListIdentityAuditLogs":
+          return response({
+            entries: [
+              {
+                id: "audit-1",
+                timestamp: "2026-11-21T18:00:00Z",
+                action: "identity.groups.changed",
+                actorUserId: "user-admin",
+                actorEmail: "admin@example.com",
+                environmentId: "env-one",
+                group: "k8s-dev-admin",
+                operation: "grant",
+                expiresAt: "2026-11-21T20:00:00Z",
+                metadataJson: '{"group":"k8s-dev-admin","ttl_seconds":7200}',
+              },
+            ],
+          });
         case "RegisterIdentityAudience":
           return response({ audience });
         case "ListIdentityAudiences":
@@ -52,7 +101,13 @@ export async function runSandboxIdentityTests(): Promise<void> {
   });
 
   const read = await cw.sandboxIdentity.getGroups("env-one");
-  assert.deepEqual(read, { environment_id: "env-one", groups: ["builders"], version: 2, updated_at: new Date("2026-11-21T18:00:00Z") });
+  assert.deepEqual(read, {
+    environment_id: "env-one",
+    groups: ["builders"],
+    grants: [],
+    version: 2,
+    updated_at: new Date("2026-11-21T18:00:00Z"),
+  });
   assert.equal(calls.at(-1)!.body.orgId, "org-one");
 
   const set = await cw.sandboxIdentity.setGroups("env-one", ["data-readers"]);
@@ -94,4 +149,25 @@ export async function runSandboxIdentityTests(): Promise<void> {
   assert.equal(calls.at(-1)!.body.environmentId, undefined, "no Sandbox stops the organization");
   assert.equal(await cw.sandboxIdentity.resumeMinting("env-one"), false);
   assert.equal(calls.at(-1)!.method, "ResumeIdentityMinting");
+
+  const granted = await cw.sandboxIdentity.grantGroup("env-one", "k8s-dev-admin", 7200);
+  assert.equal(calls.at(-1)!.body.ttl, "7200s");
+  assert.equal(granted.changed, true);
+  assert.deepEqual(granted.grant, {
+    group: "k8s-dev-admin",
+    expires_at: new Date("2026-11-21T20:00:00Z"),
+    granted_by: "user-admin",
+    granted_at: new Date("2026-11-21T18:00:00Z"),
+  });
+  assert.equal(granted.groups.grants.length, 1);
+
+  const revoked = await cw.sandboxIdentity.revokeGroup("env-one", "k8s-dev-admin");
+  assert.equal(revoked.changed, true);
+  assert.equal(revoked.groups.version, 5);
+
+  const auditEntries = await cw.sandboxIdentity.listAuditLogs({ environmentId: "env-one" });
+  assert.equal(auditEntries.length, 1);
+  assert.equal(auditEntries[0].actor_email, "admin@example.com");
+  assert.equal(auditEntries[0].group, "k8s-dev-admin");
+  assert.deepEqual(auditEntries[0].expires_at, new Date("2026-11-21T20:00:00Z"));
 }

@@ -47,6 +47,7 @@ mod public_rates;
 mod raw_auth;
 mod response;
 mod routes;
+mod sandbox_identity_connect;
 mod secret_binding;
 mod secrets_presets_connect;
 mod security;

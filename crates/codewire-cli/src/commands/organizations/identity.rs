@@ -5,10 +5,13 @@
 
 use codewire_client::ClientError;
 use codewire_client::sandbox_identity::{
-    EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest, IdentityAudience,
-    IdentityAudienceGroups, IdentityGroupUser, IdentityGroupUserReason,
-    ListIdentityAudiencesRequest, RegisterIdentityAudienceRequest, RemoveIdentityAudienceRequest,
-    ResumeIdentityMintingRequest, SetEnvironmentIdentityGroupsRequest, StopIdentityMintingRequest,
+    EnvironmentIdentityGroupGrant, EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
+    GrantEnvironmentIdentityGroupRequest, IdentityAudience, IdentityAudienceGroups,
+    IdentityAuditLogEntry, IdentityGroupUser, IdentityGroupUserReason,
+    ListIdentityAudiencesRequest, ListIdentityAuditLogsRequest, RegisterIdentityAudienceRequest,
+    RemoveIdentityAudienceRequest, ResumeIdentityMintingRequest,
+    RevokeEnvironmentIdentityGroupRequest, SetEnvironmentIdentityGroupsRequest,
+    StopIdentityMintingRequest,
 };
 use serde_json::json;
 
@@ -16,7 +19,7 @@ use super::*;
 use crate::commands::progress::terminal_text;
 use crate::output::{Capabilities, OutputMode, Status, Style, render_next};
 
-pub(crate) const IDENTITY_LONG_ABOUT: &str = "Sandbox identity: short-lived tokens a cloud Sandbox gets to prove which organization's Sandbox it is, for one verifier the organization registered.\n\nAn organization's owners and admins set each Sandbox's identity groups, register audiences, and stop or resume minting. Inside a cloud Sandbox, `cw identity token --resource URI` prints a token.\n\n  cw identity groups app\n  cw identity groups set app data-readers\n  cw identity audience add https://k8s.example.com --lifetime 5m\n  cw identity audience list\n  cw identity stop app\n  cw identity resume app\n  cw identity token --resource https://k8s.example.com";
+pub(crate) const IDENTITY_LONG_ABOUT: &str = "Sandbox identity: short-lived tokens a cloud Sandbox gets to prove which organization's Sandbox it is, for one verifier the organization registered.\n\nAn organization's owners and admins set each Sandbox's identity groups, grant time-bounded groups with --ttl, register audiences, inspect the identity audit log, and stop or resume minting. Inside a cloud Sandbox, `cw identity token --resource URI` prints a token.\n\n  cw identity groups app\n  cw identity groups set app data-readers\n  cw identity grant app --group k8s-dev-admin --ttl 2h\n  cw identity revoke app --group k8s-dev-admin\n  cw identity audit\n  cw identity audience add https://k8s.example.com --lifetime 5m\n  cw identity audience list\n  cw identity stop app\n  cw identity resume app\n  cw identity token --resource https://k8s.example.com";
 
 #[derive(Debug, Args)]
 pub(crate) struct IdentityArgs {
@@ -28,6 +31,15 @@ pub(crate) struct IdentityArgs {
 pub(crate) enum IdentityCommand {
     #[command(about = "Show a Sandbox's identity groups; `set` replaces them")]
     Groups(IdentityGroupsArgs),
+    #[command(
+        about = "Grant an identity group to a Sandbox, optionally time-bounded with --ttl",
+        after_help = "Examples:\n  cw identity grant app --group k8s-dev-admin --ttl 2h\n  cw identity grant app --group data-readers\n\nEveryone who can run code in the Sandbox can use its groups. Time-bounded grants (--ttl, 1m to 24h) expire automatically and clamp minted token lifetimes so tokens never outlive the grant."
+    )]
+    Grant(IdentityGrantArgs),
+    #[command(about = "Revoke an identity group from a Sandbox before expiry")]
+    Revoke(IdentityRevokeArgs),
+    #[command(about = "Show the organization's sandbox identity audit log")]
+    Audit(IdentityAuditArgs),
     #[command(
         subcommand,
         about = "Register, list and remove the verifiers tokens are for"
@@ -80,6 +92,58 @@ pub(crate) struct IdentityGroupsSetArgs {
     pub(crate) groups: Vec<String>,
     #[arg(long, conflicts_with = "groups", help = "Remove every group")]
     pub(crate) clear: bool,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct IdentityGrantArgs {
+    #[arg(value_name = "ENV", help = "The Sandbox, by name or ID")]
+    pub(crate) environment: String,
+    #[arg(long, value_name = "GROUP", help = "The identity group to grant")]
+    pub(crate) group: String,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = parse_grant_ttl,
+        help = "How long the grant lasts, 1m to 24h (e.g. 30m, 2h, 1h30m); omit for permanent"
+    )]
+    pub(crate) ttl: Option<u32>,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct IdentityRevokeArgs {
+    #[arg(value_name = "ENV", help = "The Sandbox, by name or ID")]
+    pub(crate) environment: String,
+    #[arg(long, value_name = "GROUP", help = "The identity group to revoke")]
+    pub(crate) group: String,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct IdentityAuditArgs {
+    #[arg(
+        long = "env",
+        value_name = "ENV",
+        help = "Filter to one Sandbox, by name or ID"
+    )]
+    pub(crate) environment: Option<String>,
+    #[arg(
+        long,
+        value_name = "ACTION",
+        help = "Filter to one audit action (e.g. identity.groups.changed)"
+    )]
+    pub(crate) action: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 50,
+        help = "Maximum entries to show (1 to 200)"
+    )]
+    pub(crate) limit: i32,
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
@@ -191,6 +255,49 @@ fn parse_lifetime(raw: &str) -> Result<u32, String> {
         .ok_or_else(invalid)
 }
 
+/// `--ttl`: whole hours, minutes, and/or seconds between 1m and 24h, such as
+/// `90s`, `30m`, `2h`, or `1h30m`.
+fn parse_grant_ttl(raw: &str) -> Result<u32, String> {
+    const MIN_SECONDS: u32 = 60;
+    const MAX_SECONDS: u32 = 24 * 60 * 60;
+    let invalid = || {
+        format!(
+            "{raw:?} is not a valid TTL: use 1m to 24h with h, m, or s units (such as 30m, 2h, or 1h30m)"
+        )
+    };
+    if raw.is_empty() || !raw.is_ascii() {
+        return Err(invalid());
+    }
+    let mut rest = raw;
+    let mut total: u32 = 0;
+    let mut last_rank: u8 = 0;
+    while !rest.is_empty() {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 || digits_len == rest.len() {
+            return Err(invalid());
+        }
+        let amount = rest[..digits_len].parse::<u32>().map_err(|_| invalid())?;
+        let unit = rest.as_bytes()[digits_len];
+        let (rank, multiplier) = match unit {
+            b'h' => (1_u8, 3_600_u32),
+            b'm' => (2_u8, 60_u32),
+            b's' => (3_u8, 1_u32),
+            _ => return Err(invalid()),
+        };
+        if rank <= last_rank {
+            return Err(invalid());
+        }
+        last_rank = rank;
+        let part = amount.checked_mul(multiplier).ok_or_else(invalid)?;
+        total = total.checked_add(part).ok_or_else(invalid)?;
+        rest = &rest[digits_len + 1..];
+    }
+    if !(MIN_SECONDS..=MAX_SECONDS).contains(&total) {
+        return Err("TTL must be between 1 minute and 24 hours".to_owned());
+    }
+    Ok(total)
+}
+
 pub(crate) async fn handle_identity_command(
     globals: &Globals,
     args: IdentityArgs,
@@ -203,6 +310,9 @@ pub(crate) async fn handle_identity_command(
                 show_groups(globals, &environment, args.output).await
             }
         },
+        IdentityCommand::Grant(args) => grant_group(globals, args).await,
+        IdentityCommand::Revoke(args) => revoke_group(globals, args).await,
+        IdentityCommand::Audit(args) => list_audit(globals, args).await,
         IdentityCommand::Audience(command) => audience(globals, command).await,
         IdentityCommand::Stop(args) => minting(globals, args, Switch::Stop).await,
         IdentityCommand::Resume(args) => minting(globals, args, Switch::Resume).await,
@@ -255,25 +365,83 @@ async fn show_groups(
         OutputFormat::Text => {
             print!(
                 "{}",
-                groups_text(environment, &groups.groups, stdout_style())
+                groups_text_with_grants(
+                    environment,
+                    &groups.groups,
+                    &groups.grants,
+                    chrono::Utc::now().timestamp(),
+                    stdout_style()
+                )
             );
             Ok(())
         }
     }
 }
 
-fn groups_json(groups: &EnvironmentIdentityGroups) -> serde_json::Value {
+fn timestamp_rfc3339(ts: &codewire_client::Timestamp) -> Option<String> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(
+        ts.seconds,
+        u32::try_from(ts.nanos).unwrap_or_default(),
+    )
+    .map(|dt| dt.to_rfc3339())
+}
+
+fn grant_json(grant: &EnvironmentIdentityGroupGrant) -> serde_json::Value {
     json!({
-        "environment_id": groups.environment_id,
-        "groups": groups.groups,
-        "version": groups.version,
+        "group": grant.group,
+        "expires_at": grant.expires_at.as_option().and_then(timestamp_rfc3339),
+        "granted_by": grant.granted_by,
+        "granted_at": grant.granted_at.as_option().and_then(timestamp_rfc3339),
     })
 }
 
+fn groups_json(groups: &EnvironmentIdentityGroups) -> serde_json::Value {
+    let mut value = json!({
+        "environment_id": groups.environment_id,
+        "groups": groups.groups,
+        "version": groups.version,
+    });
+    if !groups.grants.is_empty() {
+        value["grants"] = groups.grants.iter().map(grant_json).collect();
+    }
+    value
+}
+
+fn format_remaining(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let hours = seconds / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let rem = seconds % 60;
+    match (hours, minutes, rem) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, 0, _) => format!("{h}h"),
+        (h, m, _) => format!("{h}h {m}m"),
+    }
+}
+
+fn format_local_or_utc(ts_seconds: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(ts_seconds, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| "unknown time".to_owned())
+}
+
 /// One group a line, or the empty state and the command that fills it.
+#[cfg(test)]
 fn groups_text(environment: &str, groups: &[String], style: Style) -> String {
+    groups_text_with_grants(environment, groups, &[], 0, style)
+}
+
+fn groups_text_with_grants(
+    environment: &str,
+    groups: &[String],
+    grants: &[EnvironmentIdentityGroupGrant],
+    now_seconds: i64,
+    style: Style,
+) -> String {
     let environment = terminal_text(environment);
-    if groups.is_empty() {
+    if groups.is_empty() && grants.is_empty() {
         return format!(
             "{environment} has no identity groups.\n{}",
             render_next(
@@ -282,7 +450,307 @@ fn groups_text(environment: &str, groups: &[String], style: Style) -> String {
             )
         );
     }
-    groups.iter().map(|group| format!("{group}\n")).collect()
+    let has_expiring = grants.iter().any(|grant| grant.expires_at.is_set());
+    if !has_expiring {
+        return groups.iter().map(|group| format!("{group}\n")).collect();
+    }
+    let width = grants
+        .iter()
+        .map(|grant| grant.group.chars().count())
+        .max()
+        .unwrap_or_default();
+    grants
+        .iter()
+        .map(|grant| match grant.expires_at.as_option() {
+            Some(expires_at) => {
+                let remaining = format_remaining(expires_at.seconds.saturating_sub(now_seconds));
+                format!(
+                    "{:<width$}  expires in {remaining} ({})\n",
+                    terminal_text(&grant.group),
+                    format_local_or_utc(expires_at.seconds),
+                )
+            }
+            None => format!("{:<width$}  permanent\n", terminal_text(&grant.group)),
+        })
+        .collect()
+}
+
+async fn grant_group(globals: &Globals, args: IdentityGrantArgs) -> anyhow::Result<()> {
+    let (org_id, environment_id) = sandbox(globals, &args.environment).await?;
+    let client = super::super::guided_credentials::platform_client(globals)?;
+    let response = client
+        .grant_environment_identity_group(GrantEnvironmentIdentityGroupRequest {
+            org_id,
+            environment_id,
+            group: args.group.clone(),
+            ttl: args
+                .ttl
+                .map(|seconds| codewire_client::ProtoDuration::from_secs(i64::from(seconds)))
+                .into(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| failed("grant the identity group", error))?;
+    let stored = response.groups.into_option().unwrap_or_default();
+    let grant = response.grant.into_option().unwrap_or_default();
+    match args.output {
+        OutputFormat::Json => {
+            let mut value = groups_json(&stored);
+            value["grant"] = grant_json(&grant);
+            value["changed"] = json!(response.changed);
+            value["can_run_code"] = response
+                .can_run_code
+                .iter()
+                .map(|user| {
+                    json!({
+                        "user_id": user.user_id,
+                        "email": user.email,
+                        "reason": reason_name(user),
+                    })
+                })
+                .collect();
+            print_json(&value)
+        }
+        OutputFormat::Text => {
+            print!(
+                "{}",
+                grant_group_text(
+                    &args.environment,
+                    &grant,
+                    args.ttl,
+                    response.changed,
+                    &response.can_run_code,
+                    stdout_style(),
+                )
+            );
+            Ok(())
+        }
+    }
+}
+
+fn grant_group_text(
+    environment: &str,
+    grant: &EnvironmentIdentityGroupGrant,
+    ttl_seconds: Option<u32>,
+    changed: bool,
+    can_run_code: &[IdentityGroupUser],
+    style: Style,
+) -> String {
+    let environment = terminal_text(environment);
+    let group = terminal_text(&grant.group);
+    let done = style.status(Status::Done);
+    let mut text = match (grant.expires_at.as_option(), changed) {
+        (Some(expires_at), _) => {
+            let duration = ttl_seconds
+                .map(|seconds| format_remaining(i64::from(seconds)))
+                .unwrap_or_else(|| "the requested TTL".to_owned());
+            format!(
+                "{done} Granted {group} to {environment} for {duration} (expires {}).\n",
+                format_local_or_utc(expires_at.seconds),
+            )
+        }
+        (None, true) => format!("{done} Granted {group} to {environment} (permanent).\n"),
+        (None, false) => format!("{environment} already has permanent identity group {group}.\n"),
+    };
+    text.push_str(&format!(
+        "\nWho can run code in {environment}, and so use this group:\n"
+    ));
+    for user in can_run_code {
+        text.push_str(&format!(
+            "  {}{}{}\n",
+            terminal_text(&user.email),
+            style.separator(),
+            reason_text(user)
+        ));
+    }
+    text.push_str(&format!("  and every process running in {environment}.\n"));
+    if grant.expires_at.is_set() {
+        text.push_str(
+            "\nMinted tokens carrying this group expire no later than the grant. Revoke early with `cw identity revoke`.\n",
+        );
+    } else if changed {
+        text.push_str(
+            "\nThe Sandbox gets the change within 5 minutes, when it renews its token.\n",
+        );
+    }
+    text
+}
+
+async fn revoke_group(globals: &Globals, args: IdentityRevokeArgs) -> anyhow::Result<()> {
+    let (org_id, environment_id) = sandbox(globals, &args.environment).await?;
+    let client = super::super::guided_credentials::platform_client(globals)?;
+    let response = client
+        .revoke_environment_identity_group(RevokeEnvironmentIdentityGroupRequest {
+            org_id,
+            environment_id,
+            group: args.group.clone(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| failed("revoke the identity group", error))?;
+    let stored = response.groups.into_option().unwrap_or_default();
+    match args.output {
+        OutputFormat::Json => {
+            let mut value = groups_json(&stored);
+            value["group"] = json!(args.group);
+            value["changed"] = json!(response.changed);
+            print_json(&value)
+        }
+        OutputFormat::Text => {
+            print!(
+                "{}",
+                revoke_group_text(
+                    &args.environment,
+                    &args.group,
+                    response.changed,
+                    stdout_style()
+                )
+            );
+            Ok(())
+        }
+    }
+}
+
+fn revoke_group_text(environment: &str, group: &str, changed: bool, style: Style) -> String {
+    let environment = terminal_text(environment);
+    let group = terminal_text(group);
+    if !changed {
+        return format!("{environment} does not have identity group {group}.\n");
+    }
+    format!(
+        "{} Revoked {group} from {environment}.\nThe Sandbox stops receiving this group on its next token renewal (within 5 minutes). Tokens already issued keep their groups until they expire.\n",
+        style.status(Status::Done),
+    )
+}
+
+async fn list_audit(globals: &Globals, args: IdentityAuditArgs) -> anyhow::Result<()> {
+    let (org_id, environment_id) = match &args.environment {
+        Some(environment) => sandbox(globals, environment).await?,
+        None => (resolve_platform_context(globals).await?.0, String::new()),
+    };
+    let client = super::super::guided_credentials::platform_client(globals)?;
+    let entries = client
+        .list_identity_audit_logs(ListIdentityAuditLogsRequest {
+            org_id,
+            environment_id,
+            action: args.action.unwrap_or_default(),
+            limit: args.limit,
+            offset: 0,
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| failed("read the identity audit log", error))?
+        .entries;
+    match args.output {
+        OutputFormat::Json => print_json(&entries.iter().map(audit_entry_json).collect()),
+        OutputFormat::Text => {
+            print!("{}", audit_entries_text(&entries, stdout_style()));
+            Ok(())
+        }
+    }
+}
+
+fn audit_entry_json(entry: &IdentityAuditLogEntry) -> serde_json::Value {
+    let metadata = if entry.metadata_json.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&entry.metadata_json).unwrap_or(serde_json::Value::Null)
+    };
+    json!({
+        "id": entry.id,
+        "timestamp": entry.timestamp.as_option().and_then(timestamp_rfc3339),
+        "action": entry.action,
+        "actor_user_id": entry.actor_user_id,
+        "actor_email": entry.actor_email,
+        "environment_id": entry.environment_id,
+        "group": entry.group,
+        "operation": entry.operation,
+        "expires_at": entry.expires_at.as_option().and_then(timestamp_rfc3339),
+        "metadata": metadata,
+    })
+}
+
+fn short_id(id: &str) -> String {
+    if id.is_empty() {
+        "-".to_owned()
+    } else {
+        id.chars().take(12).collect()
+    }
+}
+
+fn audit_entries_text(entries: &[IdentityAuditLogEntry], style: Style) -> String {
+    if entries.is_empty() {
+        return format!(
+            "No identity audit events recorded yet.\n{}",
+            render_next("cw identity grant ENV --group GROUP --ttl 1h", style)
+        );
+    }
+    let rows: Vec<[String; 6]> = entries
+        .iter()
+        .map(|entry| {
+            let when = entry
+                .timestamp
+                .as_option()
+                .map_or_else(|| "-".to_owned(), |ts| format_local_or_utc(ts.seconds));
+            let actor = if entry.actor_email.is_empty() {
+                "-".to_owned()
+            } else {
+                terminal_text(&entry.actor_email)
+            };
+            let group = if entry.group.is_empty() {
+                "-".to_owned()
+            } else if entry.operation.is_empty() {
+                terminal_text(&entry.group)
+            } else {
+                format!(
+                    "{} ({})",
+                    terminal_text(&entry.group),
+                    terminal_text(&entry.operation)
+                )
+            };
+            let expiry = entry
+                .expires_at
+                .as_option()
+                .map_or_else(|| "-".to_owned(), |ts| format_local_or_utc(ts.seconds));
+            [
+                when,
+                terminal_text(&entry.action),
+                actor,
+                short_id(&entry.environment_id),
+                group,
+                expiry,
+            ]
+        })
+        .collect();
+    let headings = ["TIME", "ACTION", "ACTOR", "SANDBOX", "GROUP", "EXPIRES"];
+    let widths: Vec<usize> = (0..5)
+        .map(|column| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .chain([headings[column].len()])
+                .max()
+                .unwrap_or_default()
+        })
+        .collect();
+    std::iter::once(headings.map(str::to_owned))
+        .chain(rows)
+        .map(|row| {
+            format!(
+                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {}\n",
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+                w3 = widths[3],
+                w4 = widths[4],
+            )
+        })
+        .collect()
 }
 
 async fn set_groups(globals: &Globals, args: IdentityGroupsSetArgs) -> anyhow::Result<()> {

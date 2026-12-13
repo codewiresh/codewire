@@ -65,7 +65,7 @@ pub(super) async fn fragment(
     let can_edit_visibility = environment.can_destroy
         && (environment.created_by == dashboard.account_id
             || (organization.can_admin && environment.is_organization_visible()));
-    let (policy_list, tailscale_list, editor) = tokio::join!(
+    let (policy_list, tailscale_list, identity_groups, editor) = tokio::join!(
         network_policies_connect::list(&state, cookie.clone(), &organization.id),
         async {
             if organization.tailscale {
@@ -75,6 +75,16 @@ pub(super) async fn fragment(
             } else {
                 None
             }
+        },
+        async {
+            crate::sandbox_identity_connect::get_groups(
+                &state,
+                cookie.clone(),
+                &organization.id,
+                &environment_id,
+            )
+            .await
+            .ok()
         },
         async {
             if !environment.can_destroy {
@@ -110,6 +120,7 @@ pub(super) async fn fragment(
             network_policies: policy_list.ok(),
             tailscale: environment.tailscale.as_ref(),
             tailscale_connections: tailscale_list,
+            identity_groups,
             csrf_token: csrf_cookie_value(&headers).unwrap_or_default(),
         },
     )
@@ -322,6 +333,119 @@ pub(super) async fn update_visibility(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct IdentityGroupGrantSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    group: String,
+    #[serde(default)]
+    ttl_seconds: String,
+}
+
+pub(super) async fn grant_identity_group(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): Form<IdentityGroupGrantSubmission>,
+) -> Response {
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) =
+        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    if !organization.can_admin {
+        return mutation_redirect(path, "", "identity-groups-not-authorized", &headers);
+    }
+    let group = form.group.trim();
+    if group.is_empty() || group.len() > 63 {
+        return mutation_redirect(path, "", "identity-group-invalid", &headers);
+    }
+    let ttl_raw = form.ttl_seconds.trim();
+    let ttl_seconds = if ttl_raw.is_empty() {
+        None
+    } else {
+        match ttl_raw.parse::<u32>() {
+            Ok(seconds) if (60..=86_400).contains(&seconds) => Some(seconds),
+            _ => return mutation_redirect(path, "", "identity-group-invalid", &headers),
+        }
+    };
+    match crate::sandbox_identity_connect::grant_group(
+        &state,
+        cookie,
+        &organization.id,
+        &environment_id,
+        group,
+        ttl_seconds,
+    )
+    .await
+    {
+        Ok(()) => mutation_redirect(path, "identity-group-granted", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            mutation_redirect(path, "", "identity-groups-not-authorized", &headers)
+        }
+        Err(error) if error.code == ErrorCode::InvalidArgument => {
+            mutation_redirect(path, "", "identity-group-invalid", &headers)
+        }
+        Err(_) => mutation_redirect(path, "", "identity-group-change-failed", &headers),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct IdentityGroupRevokeSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    group: String,
+}
+
+pub(super) async fn revoke_identity_group(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): Form<IdentityGroupRevokeSubmission>,
+) -> Response {
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) =
+        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    if !organization.can_admin {
+        return mutation_redirect(path, "", "identity-groups-not-authorized", &headers);
+    }
+    let group = form.group.trim();
+    if group.is_empty() || group.len() > 63 {
+        return mutation_redirect(path, "", "identity-group-invalid", &headers);
+    }
+    match crate::sandbox_identity_connect::revoke_group(
+        &state,
+        cookie,
+        &organization.id,
+        &environment_id,
+        group,
+    )
+    .await
+    {
+        Ok(()) => mutation_redirect(path, "identity-group-revoked", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            mutation_redirect(path, "", "identity-groups-not-authorized", &headers)
+        }
+        Err(_) => mutation_redirect(path, "", "identity-group-change-failed", &headers),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use askama::Template as _;
@@ -424,6 +548,7 @@ mod tests {
                 network_policies: None,
                 tailscale: None,
                 tailscale_connections: None,
+                identity_groups: None,
                 csrf_token: CSRF,
             }
             .render()
@@ -474,6 +599,7 @@ mod tests {
             network_policies: None,
             tailscale: None,
             tailscale_connections: None,
+            identity_groups: None,
             csrf_token: CSRF,
         }
         .render()
@@ -612,6 +738,7 @@ mod tests {
             network_policies: None,
             tailscale: None,
             tailscale_connections: None,
+            identity_groups: None,
             csrf_token: CSRF,
         }
         .render()
@@ -632,6 +759,7 @@ mod tests {
             network_policies: None,
             tailscale: None,
             tailscale_connections: None,
+            identity_groups: None,
             csrf_token: CSRF,
         }
         .render()
@@ -747,6 +875,261 @@ mod tests {
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
             Some(format!("/synthetic/{ENV_ID}/?error=visibility-change-failed").as_str())
+        );
+    }
+
+    #[test]
+    fn sandbox_settings_renders_identity_groups_with_expiry_and_admin_controls() {
+        let mut organization = OrganizationContext {
+            id: ORG.into(),
+            name: "Synthetic".into(),
+            slug: "synthetic".into(),
+            can_admin: true,
+            agent_chat: false,
+            automations: false,
+            gvisor_environments: false,
+            cloud_activation_pending: false,
+            assistant_channels: false,
+            tailscale: false,
+            environments_url: "/synthetic/".into(),
+            presets_url: "/synthetic/presets/".into(),
+            secrets_url: "/synthetic/secrets/".into(),
+            api_keys_url: "/synthetic/api-keys/".into(),
+            members_url: "/synthetic/members/".into(),
+            billing_url: "/synthetic/billing/".into(),
+            i18n: Default::default(),
+        };
+        let groups = crate::sandbox_identity_connect::EnvironmentIdentityGroupsView {
+            grants: vec![crate::sandbox_identity_connect::IdentityGroupGrantRow {
+                group: "k8s-dev-admin".into(),
+                is_expiring: true,
+                expires_at_display: "2026-12-13 14:00 UTC".into(),
+                granted_by: "user-admin".into(),
+            }],
+            version: 2,
+        };
+        let admin_html = SandboxSettingsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            environment_resources: "2 vCPU · 4 GiB · 20 GiB",
+            editor: None,
+            visibility: "private",
+            can_edit_visibility: true,
+            has_personal_sources: false,
+            network_selection: "hosted-default",
+            network_policies: None,
+            tailscale: None,
+            tailscale_connections: None,
+            identity_groups: Some(groups.clone()),
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("admin identity groups template");
+        assert!(admin_html.contains("data-workspace-detail-open=\"identity-groups\""));
+        assert!(admin_html.contains("k8s-dev-admin"));
+        assert!(admin_html.contains("Expires 2026-12-13 14:00 UTC"));
+        assert!(admin_html.contains("_actions/identity-groups/grant"));
+        assert!(admin_html.contains("_actions/identity-groups/revoke"));
+        assert!(admin_html.contains("/synthetic/identity-audit/?environment_id="));
+
+        organization.can_admin = false;
+        let member_html = SandboxSettingsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            environment_resources: "2 vCPU · 4 GiB · 20 GiB",
+            editor: None,
+            visibility: "private",
+            can_edit_visibility: false,
+            has_personal_sources: false,
+            network_selection: "hosted-default",
+            network_policies: None,
+            tailscale: None,
+            tailscale_connections: None,
+            identity_groups: Some(groups),
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("member identity groups template");
+        assert!(member_html.contains("k8s-dev-admin"));
+        assert!(!member_html.contains("_actions/identity-groups/grant"));
+        assert!(!member_html.contains("_actions/identity-groups/revoke"));
+    }
+
+    #[tokio::test]
+    async fn grant_and_revoke_identity_group_enforce_admin_and_ttl() {
+        let is_admin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_admin_router = is_admin.clone();
+        let upstream = serve(Router::new().fallback(any(
+            move |request: axum::extract::Request| {
+                let is_admin = is_admin_router.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    if path == "/api/auth/get-session" {
+                        return Json(serde_json::json!({
+                            "user": {
+                                "id": "synthetic-account",
+                                "email": "synthetic@example.test",
+                                "two_factor_enabled": true
+                            }
+                        }))
+                        .into_response();
+                    }
+                    let bytes = if path.ends_with("/ListOrganizations") {
+                        let role = if is_admin.load(std::sync::atomic::Ordering::SeqCst) {
+                            OrgRole::Admin
+                        } else {
+                            OrgRole::Member
+                        };
+                        ListOrganizationsResponse {
+                            organizations: vec![OrganizationMembership {
+                                organization: Some(Organization {
+                                    id: ORG.into(),
+                                    name: "Synthetic".into(),
+                                    slug: "synthetic".into(),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                role: role.into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }
+                        .encode_to_vec()
+                    } else if path.ends_with("/GrantEnvironmentIdentityGroup") {
+                        codewire_proto::codewire::v1::GrantEnvironmentIdentityGroupResponse {
+                            changed: true,
+                            ..Default::default()
+                        }
+                        .encode_to_vec()
+                    } else if path.ends_with("/RevokeEnvironmentIdentityGroup") {
+                        codewire_proto::codewire::v1::RevokeEnvironmentIdentityGroupResponse {
+                            changed: true,
+                            ..Default::default()
+                        }
+                        .encode_to_vec()
+                    } else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/proto")],
+                        bytes,
+                    )
+                        .into_response()
+                }
+            },
+        )))
+        .await;
+
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+
+        // Non-admin member is refused before hitting orchestration.
+        let denied = client
+            .post(format!(
+                "{}/synthetic/{ENV_ID}/_actions/identity-groups/grant",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[
+                ("_csrf", CSRF),
+                ("group", "k8s-dev-admin"),
+                ("ttl_seconds", "7200"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            denied
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/synthetic/{ENV_ID}/?error=identity-groups-not-authorized").as_str())
+        );
+
+        // Org admin with valid TTL succeeds, and out-of-range TTL is refused.
+        is_admin.store(true, std::sync::atomic::Ordering::SeqCst);
+        let bad_ttl = client
+            .post(format!(
+                "{}/synthetic/{ENV_ID}/_actions/identity-groups/grant",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[
+                ("_csrf", CSRF),
+                ("group", "k8s-dev-admin"),
+                ("ttl_seconds", "999999"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_ttl
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/synthetic/{ENV_ID}/?error=identity-group-invalid").as_str())
+        );
+
+        let granted = client
+            .post(format!(
+                "{}/synthetic/{ENV_ID}/_actions/identity-groups/grant",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[
+                ("_csrf", CSRF),
+                ("group", "k8s-dev-admin"),
+                ("ttl_seconds", "7200"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            granted
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/synthetic/{ENV_ID}/?message=identity-group-granted").as_str())
+        );
+
+        let revoked = client
+            .post(format!(
+                "{}/synthetic/{ENV_ID}/_actions/identity-groups/revoke",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[("_csrf", CSRF), ("group", "k8s-dev-admin")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            revoked
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/synthetic/{ENV_ID}/?message=identity-group-revoked").as_str())
         );
     }
 }

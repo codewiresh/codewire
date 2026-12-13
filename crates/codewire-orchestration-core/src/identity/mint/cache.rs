@@ -57,16 +57,20 @@ impl TokenCache {
     }
 
     /// The token cached for `key` and `subject`, if it is before its half
-    /// lifetime at `now` (Unix seconds).
+    /// lifetime at `now` (Unix seconds) and never outlives `max_expires_at`.
     pub(crate) fn get(
         &self,
         key: &CacheKey,
         subject: &TokenSubject,
         now: i64,
+        max_expires_at: Option<i64>,
     ) -> Option<CachedToken> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = entries.get(key)?;
-        (entry.subject == *subject && now < entry.stale_at).then(|| CachedToken {
+        (entry.subject == *subject
+            && now < entry.stale_at
+            && max_expires_at.is_none_or(|cap| entry.expires_at <= cap))
+        .then(|| CachedToken {
             token: entry.token.clone(),
             expires_at: entry.expires_at,
         })

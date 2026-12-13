@@ -4,13 +4,16 @@
 //! Nothing here issues a token.
 
 pub use codewire_proto::codewire::v1::{
-    EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
-    GetEnvironmentIdentityGroupsResponse, IdentityAudience, IdentityAudienceGroups,
-    IdentityGroupUser, IdentityGroupUserReason, ListIdentityAudiencesRequest,
-    ListIdentityAudiencesResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse,
+    EnvironmentIdentityGroupGrant, EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
+    GetEnvironmentIdentityGroupsResponse, GrantEnvironmentIdentityGroupRequest,
+    GrantEnvironmentIdentityGroupResponse, IdentityAudience, IdentityAudienceGroups,
+    IdentityAuditLogEntry, IdentityGroupUser, IdentityGroupUserReason,
+    ListIdentityAudiencesRequest, ListIdentityAudiencesResponse, ListIdentityAuditLogsRequest,
+    ListIdentityAuditLogsResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse,
     RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse,
     RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest,
-    ResumeIdentityMintingResponse, SetEnvironmentIdentityGroupsRequest,
+    ResumeIdentityMintingResponse, RevokeEnvironmentIdentityGroupRequest,
+    RevokeEnvironmentIdentityGroupResponse, SetEnvironmentIdentityGroupsRequest,
     SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse,
 };
 
@@ -34,6 +37,39 @@ impl CodewireClient {
     ) -> Result<SetEnvironmentIdentityGroupsResponse, ClientError> {
         self.sandbox_identity
             .set_environment_identity_groups_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn grant_environment_identity_group(
+        &self,
+        request: GrantEnvironmentIdentityGroupRequest,
+    ) -> Result<GrantEnvironmentIdentityGroupResponse, ClientError> {
+        self.sandbox_identity
+            .grant_environment_identity_group_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn revoke_environment_identity_group(
+        &self,
+        request: RevokeEnvironmentIdentityGroupRequest,
+    ) -> Result<RevokeEnvironmentIdentityGroupResponse, ClientError> {
+        self.sandbox_identity
+            .revoke_environment_identity_group_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn list_identity_audit_logs(
+        &self,
+        request: ListIdentityAuditLogsRequest,
+    ) -> Result<ListIdentityAuditLogsResponse, ClientError> {
+        self.sandbox_identity
+            .list_identity_audit_logs_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

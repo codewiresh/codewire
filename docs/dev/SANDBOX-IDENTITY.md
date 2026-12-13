@@ -30,8 +30,11 @@ A compact JWS, ES256, signed by the environment's OpenBao transit key:
 - **`iat`, `nbf`, `exp`:** `exp` is at most the registration's lifetime, and
   never more than 10 minutes, after `iat`.
 - **`jti`:** 128 random bits, base64url.
-- **`groups`:** `<org id>:all`, then `<org id>:<group>` for each of the
-  Sandbox's groups the registration may see, sorted.
+- **Groups:** `<org id>:all`, then `<org id>:<group>` for each of the
+  Sandbox's active (permanent or unexpired time-bounded) groups the registration
+  may see, sorted. When a token carries any time-bounded group grant, `exp` is
+  clamped so it never exceeds the soonest `expires_at` among the grants included
+  in the token.
 - **`codewire.sh`:** `org_id`, `sandbox_id`, and `placement` (`"cloud"` for
   hosted Sandboxes, `"local"` for local VMs). Local VM tokens also carry
   `owner_user_id` (the authenticated host owner's stable user ID) and format
@@ -64,11 +67,26 @@ workload identity tokens, not RFC 9068 access tokens.
     today; a fork is a create from a snapshot. Each of those, when it is built,
     keeps groups only under the rule above, and is not built yet.
   - Granting `operator` or `owner` on a Sandbox that has groups needs an admin.
-- **Effect:** a change applies to the next mint. Tokens already issued expire
-  within their lifetime, at most 10 minutes.
-- **CLI:** `cw identity groups NAME` lists a Sandbox's groups.
-  `cw identity groups set NAME GROUP...` replaces them, and `--clear` removes
-  them all.
+- **Time-bounded (JIT) grants:** an organization admin (`can_admin`) may grant
+  a single group to a Sandbox with an optional TTL (`--ttl`, whole seconds from
+  1 minute to 24 hours; omitting `--ttl` creates a permanent grant). Active
+  time-bounded grants count toward the 32-group limit and toward the admin gate
+  on `operator`/`owner` access grants and organization visibility. Forks do not
+  inherit time-bounded grants.
+- **Effect and expiry:** a change bumps the Sandbox's groups version and applies
+  to the next mint. On every mint, `IssueIdentityToken` excludes any grant with
+  `expires_at <= now` and clamps `exp` so a minted token never outlives an
+  included time-bounded grant. Revoking a grant early (or clearing groups) bumps
+  the version immediately; tokens already issued expire within their lifetime,
+  at most 10 minutes.
+- **CLI:** `cw identity groups NAME` lists a Sandbox's active groups and any
+  expiry times. `cw identity groups set NAME GROUP...` replaces them, and
+  `--clear` removes every permanent and time-bounded group.
+  `cw identity grant NAME --group GROUP [--ttl DURATION]` grants one group
+  (time-bounded when `--ttl` is set, permanent otherwise).
+  `cw identity revoke NAME --group GROUP` revokes one group early.
+  `cw identity audit [--env NAME]` lists the organization's sandbox identity
+  audit records (org owners and admins only).
 
 ## Audiences
 
@@ -266,11 +284,15 @@ When a local VM (`cw --local`) runs on Linux or macOS (#6755):
 Each of these writes an `audit_logs` row in the same transaction as the
 change, with the organization's ID in its metadata:
 
-- `identity.groups.changed`: the actor, the Sandbox, and the groups before and
-  after;
+- `identity.groups.changed`: the actor, the Sandbox, the groups before and
+  after, and — for per-group grants and early revocations — the operation,
+  `group`, `granted_by`, and `expires_at` (with `ttl_seconds` when granted with
+  a TTL);
 - `identity.audience.registered` and `identity.audience.removed`;
 - `identity.stopped` and `identity.resumed`;
 - `environment.access.granted` on a Sandbox that has groups.
 
-Mints are in `identity_mints`, not `audit_logs`. An organization's own view of
-these records is not built yet (#4663).
+Mints are in `identity_mints`, not `audit_logs`. Organization owners and admins
+can inspect their organization's identity audit records via
+`SandboxIdentityService.ListIdentityAuditLogs`, `cw identity audit`, and the
+dashboard's `/{slug}/identity-audit/` view.

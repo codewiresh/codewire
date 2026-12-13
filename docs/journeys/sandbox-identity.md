@@ -32,6 +32,7 @@ nothing yet (#4667), and no release has these. The contract is
 | `identity-audit` | #4663, #4664 | observed (2026-11-24) | not yet observed |
 | `identity-files` | #4664 | observed, except the dashboard's files view (2026-11-25) | not yet observed |
 | `identity-local-vm` | #6755 | partly observed on Linux local VM against Dev (`e48b1efaf2` / Dev `d7c330824f`, 2026-11-29: offline exit 2, signed-in ES256 mint, `--file` projection, unregistered audience refusal, org kill switch/resume; macOS, half-life file deletion on stop, OpenBao role, and DB row not walked) | not yet observed |
+| `identity-jit-groups` | #7467 | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -483,6 +484,42 @@ nothing yet (#4667), and no release has these. The contract is
     file deletion on `cw identity stop --org`, OpenBao JWT verifier role
     accepting/refusing on `codewire.sh.placement`, and direct inspection of
     `identity_mints` rows.
+
+## 14. `identity-jit-groups`: time-bounded group grants expire automatically and clamp token lifetime
+
+- **Entry points:** `cw identity grant ENV --group GROUP --ttl DURATION`,
+  `cw identity revoke ENV --group GROUP`, `cw identity groups ENV`,
+  `cw identity audit`, the dashboard Sandbox settings Identity groups panel and
+  `/{slug}/identity-audit/`, and `cw identity token --resource URI` inside a
+  cloud Sandbox.
+- **States to exercise:**
+  - an org admin granting a time-bounded group (e.g. `--ttl 2m`);
+  - a non-admin member attempting to grant or revoke a group;
+  - minting before expiry (group included, token `exp <= grant.expires_at`);
+  - minting after expiry (group excluded automatically with no manual removal);
+  - early revocation before expiry (group excluded on next mint);
+  - organization audit view displaying actor, group, and `expires_at`.
+- **Driving it:**
+  1. As `MEMBER`: `cw identity grant A --group k8s-dev-admin --ttl 2m` is
+     refused with `not_identity_admin`.
+  2. As the admin: `cw identity grant A --group k8s-dev-admin --ttl 2m`
+     succeeds, lists who can run code in `A`, and `cw identity groups A` shows
+     `k8s-dev-admin` with its expiry.
+  3. Inside `A` before expiry: `cw identity token --resource
+     https://k8s.walk.example` includes `$ORG:k8s-dev-admin` and its decoded
+     `exp` is at or before the grant's `expires_at`.
+  4. After the 2-minute TTL elapses: a fresh mint in `A` carries only
+     `$ORG:all` (and any permanent groups), with `$ORG:k8s-dev-admin` excluded
+     automatically.
+  5. Grant `k8s-dev-admin` again with `--ttl 1h`, confirm it appears in a fresh
+     mint, then run `cw identity revoke A --group k8s-dev-admin`: the next mint
+     excludes it immediately.
+  6. Open `cw identity audit` and `/{slug}/identity-audit/` in the dashboard:
+     each grant and revocation appears with the granting actor, group name, and
+     `expires_at`.
+- **Proof:** non-admin refusal, decoded JWT `groups` and `exp` before and after
+  expiry and after early revocation, and the org audit entries.
+- **Observed:** not yet observed.
 
 ## The other steps
 

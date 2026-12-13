@@ -2902,6 +2902,8 @@ pub(super) fn page_message(value: &str) -> &'static str {
         "network-policy-updated" => "Network policy saved.",
         "tailscale-updated" => "Tailscale settings updated.",
         "visibility-updated" => "Sandbox privacy saved.",
+        "identity-group-granted" => "Identity group granted.",
+        "identity-group-revoked" => "Identity group revoked.",
         _ => "",
     }
 }
@@ -3040,6 +3042,13 @@ pub(super) fn page_error(value: &str) -> &'static str {
             "Sandbox privacy could not be saved. Open Edit again to review the current setting."
         }
         "visibility-not-authorized" => "Only the Sandbox owner can change its privacy.",
+        "identity-groups-not-authorized" => {
+            "Only an organization owner or admin can change identity groups."
+        }
+        "identity-group-invalid" => {
+            "Enter a valid group name (lowercase letters, digits, hyphens) and TTL between 1 minute and 24 hours."
+        }
+        "identity-group-change-failed" => "Identity groups could not be updated. Try again.",
         "suspend-unsupported" => "Only standard Sandboxes can be suspended or resumed.",
         "suspend-refused" => "The Sandbox could not suspend right now. Try again in a moment.",
         "hibernate-unsupported" => "Only standard Sandboxes can be hibernated.",

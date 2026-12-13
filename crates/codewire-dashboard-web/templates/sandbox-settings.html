@@ -43,6 +43,13 @@
     <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
   </button>
   {% endif %}
+  {% if identity_groups.is_some() %}
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="identity-groups">
+    <span class="cw-sandbox-section-name">Identity groups</span>
+    <span class="cw-sandbox-section-value" data-workspace-identity-groups-summary>{{ self.identity_groups_summary() }}</span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
+  {% endif %}
 </div>
 {% if let Some(editor) = editor %}
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-sources" data-workspace-detail="sources" hidden>
@@ -208,5 +215,72 @@
   <div class="cw-sandbox-inline" id="sandbox-inbound-channels-content" hx-get="/{{ organization.slug }}/{{ environment_id }}/_fragments/inbound-channels" hx-trigger="load" hx-target="this">
     <p role="status">Loading inbound channels…</p>
   </div>
+</section>
+{% endif %}
+{% if let Some(identity) = identity_groups %}
+<section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-identity-groups" data-workspace-detail="identity-groups" hidden>
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
+    <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-identity-groups" tabindex="-1">Identity groups</h3>
+  </header>
+  <p class="cw-panel-help">Everyone who can run code in this Sandbox can use its OIDC identity groups. Time-bounded grants expire automatically and clamp minted token lifetimes.</p>
+  {% if identity.grants.is_empty() %}
+  <p class="cw-muted">This Sandbox has no active identity groups.</p>
+  {% else %}
+  <div class="cw-table-shell cw-table-shell--plain">
+    <table class="cw-table">
+      <thead>
+        <tr>
+          <th scope="col">Group</th>
+          <th scope="col">Expiry</th>
+          {% if organization.can_admin %}<th scope="col">Action</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for grant in identity.grants %}
+        <tr>
+          <td><code>{{ grant.group }}</code></td>
+          <td>{% if grant.is_expiring %}<span class="cw-badge" data-tone="warning">Expires {{ grant.expires_at_display }}</span>{% else %}<span class="cw-badge">Permanent</span>{% endif %}</td>
+          {% if organization.can_admin %}
+          <td>
+            <form method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/identity-groups/revoke">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <input type="hidden" name="group" value="{{ grant.group }}">
+              <button class="cw-button cw-button--outline cw-button--small" type="submit">Revoke</button>
+            </form>
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if organization.can_admin %}
+  <form class="cw-form" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/identity-groups/grant">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <div class="cw-field">
+      <label class="cw-label" for="sandbox-identity-group-name">Grant group</label>
+      <input class="cw-input cw-input--mono" id="sandbox-identity-group-name" name="group" maxlength="63" pattern="[a-z0-9-]{1,63}" placeholder="e.g. k8s-dev-admin" required autocomplete="off" spellcheck="false">
+    </div>
+    <div class="cw-field">
+      <label class="cw-label" for="sandbox-identity-group-ttl">Duration (TTL)</label>
+      <select class="cw-select" id="sandbox-identity-group-ttl" name="ttl_seconds">
+        <option value="900">15 minutes</option>
+        <option value="1800">30 minutes</option>
+        <option value="3600" selected>1 hour</option>
+        <option value="7200">2 hours</option>
+        <option value="14400">4 hours</option>
+        <option value="28800">8 hours</option>
+        <option value="86400">24 hours (maximum)</option>
+        <option value="">Permanent (no expiry)</option>
+      </select>
+    </div>
+    <div class="cw-sandbox-inline-actions">
+      <button class="cw-button cw-button--outline cw-button--small" type="submit">Grant group</button>
+      <a class="cw-text-action" href="/{{ organization.slug }}/identity-audit/?environment_id={{ environment_id }}">Identity audit log</a>
+    </div>
+  </form>
+  {% endif %}
 </section>
 {% endif %}

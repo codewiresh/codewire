@@ -15,11 +15,21 @@ from codewire.v1 import sandbox_identity_pb2 as pb
 from codewire.v1.sandbox_identity_connect import SandboxIdentityServiceClientSync
 
 
+class EnvironmentIdentityGroupGrant(TypedDict):
+    """One active identity group grant on a Sandbox."""
+
+    group: str
+    expires_at: str | None
+    granted_by: str
+    granted_at: str | None
+
+
 class EnvironmentIdentityGroups(TypedDict):
     """A Sandbox's groups, sorted; a token names each as ``<org id>:<group>``."""
 
     environment_id: str
     groups: list[str]
+    grants: list[EnvironmentIdentityGroupGrant]
     # Bumped on every change; 0 for a Sandbox whose groups were never set.
     version: int
     # RFC 3339, or None for a Sandbox whose groups were never set.
@@ -55,6 +65,31 @@ class SetEnvironmentIdentityGroupsResult(TypedDict):
     can_run_code: list[IdentityGroupUser]
 
 
+class GrantEnvironmentIdentityGroupResult(TypedDict):
+    groups: EnvironmentIdentityGroups
+    grant: EnvironmentIdentityGroupGrant
+    changed: bool
+    can_run_code: list[IdentityGroupUser]
+
+
+class RevokeEnvironmentIdentityGroupResult(TypedDict):
+    groups: EnvironmentIdentityGroups
+    changed: bool
+
+
+class IdentityAuditLogEntry(TypedDict):
+    id: str
+    timestamp: str | None
+    action: str
+    actor_user_id: str
+    actor_email: str
+    environment_id: str
+    group: str
+    operation: str
+    expires_at: str | None
+    metadata_json: str
+
+
 class IdentityAudience(TypedDict):
     """A verifier the organization registered, in its canonical form."""
 
@@ -80,6 +115,15 @@ _REASONS: dict[int, GroupUserReason] = {
 }
 
 
+def _grant(value: pb.EnvironmentIdentityGroupGrant) -> EnvironmentIdentityGroupGrant:
+    return {
+        "group": value.group,
+        "expires_at": value.expires_at.ToJsonString() if value.HasField("expires_at") else None,
+        "granted_by": value.granted_by,
+        "granted_at": value.granted_at.ToJsonString() if value.HasField("granted_at") else None,
+    }
+
+
 def _groups(response) -> EnvironmentIdentityGroups:
     if not response.HasField("groups"):
         raise RuntimeError("sandbox identity response omitted groups")
@@ -87,8 +131,24 @@ def _groups(response) -> EnvironmentIdentityGroups:
     return {
         "environment_id": value.environment_id,
         "groups": list(value.groups),
+        "grants": [_grant(grant) for grant in value.grants],
         "version": value.version,
         "updated_at": value.updated_at.ToJsonString() if value.HasField("updated_at") else None,
+    }
+
+
+def _audit_entry(value: pb.IdentityAuditLogEntry) -> IdentityAuditLogEntry:
+    return {
+        "id": value.id,
+        "timestamp": value.timestamp.ToJsonString() if value.HasField("timestamp") else None,
+        "action": value.action,
+        "actor_user_id": value.actor_user_id,
+        "actor_email": value.actor_email,
+        "environment_id": value.environment_id,
+        "group": value.group,
+        "operation": value.operation,
+        "expires_at": value.expires_at.ToJsonString() if value.HasField("expires_at") else None,
+        "metadata_json": value.metadata_json,
     }
 
 
@@ -140,6 +200,66 @@ class SandboxIdentity:
             "changed": response.changed,
             "can_run_code": [_user(user) for user in response.can_run_code],
         }
+
+    def grant_group(
+        self,
+        environment_id: str,
+        group: str,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> GrantEnvironmentIdentityGroupResult:
+        """Grants one identity group, permanently when ``ttl_seconds`` is None or time-bounded (1m–24h) when set."""
+        request = pb.GrantEnvironmentIdentityGroupRequest(
+            org_id=self._context.resolve_org_id(),
+            environment_id=environment_id,
+            group=group,
+        )
+        if ttl_seconds is not None:
+            request.ttl.seconds = ttl_seconds
+            request.ttl.SetInParent()
+        response = self._context.unary(self._client.grant_environment_identity_group, request)
+        return {
+            "groups": _groups(response),
+            "grant": _grant(response.grant),
+            "changed": response.changed,
+            "can_run_code": [_user(user) for user in response.can_run_code],
+        }
+
+    def revoke_group(self, environment_id: str, group: str) -> RevokeEnvironmentIdentityGroupResult:
+        """Revokes one identity group (permanent or time-bounded) from a Sandbox."""
+        response = self._context.unary(
+            self._client.revoke_environment_identity_group,
+            pb.RevokeEnvironmentIdentityGroupRequest(
+                org_id=self._context.resolve_org_id(),
+                environment_id=environment_id,
+                group=group,
+            ),
+        )
+        return {
+            "groups": _groups(response),
+            "changed": response.changed,
+        }
+
+    def list_audit_logs(
+        self,
+        *,
+        environment_id: str = "",
+        action: str = "",
+        limit: int = 0,
+        offset: int = 0,
+    ) -> list[IdentityAuditLogEntry]:
+        """Returns newest-first sandbox identity audit entries for the organization."""
+        response = self._context.unary(
+            self._client.list_identity_audit_logs,
+            pb.ListIdentityAuditLogsRequest(
+                org_id=self._context.resolve_org_id(),
+                environment_id=environment_id,
+                action=action,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+        return [_audit_entry(entry) for entry in response.entries]
 
     def register_audience(self, audience: str, *, visible_groups: Sequence[str] | None = None,
                           lifetime_seconds: int | None = None, claim_created_by: bool = False,

@@ -26,6 +26,13 @@ pub(crate) enum OrgStanding {
     Deleting,
 }
 
+/// One time-bounded (JIT) identity group grant read for a mint.
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct ExpiringGroupGrant {
+    pub(crate) group_name: String,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
 /// The Sandbox as one mint reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MintSubject {
@@ -40,6 +47,8 @@ pub(crate) struct MintSubject {
     pub(crate) created_by: String,
     pub(crate) name: Option<String>,
     pub(crate) groups: Vec<String>,
+    /// Active time-bounded group grants read alongside permanent `groups`.
+    pub(crate) expiring_grants: Vec<ExpiringGroupGrant>,
     /// 0 while the Sandbox has never had groups; a stored version is never 0.
     pub(crate) groups_version: i64,
 }
@@ -82,6 +91,7 @@ pub(crate) trait MintStore: Send + Sync {
     async fn subject(
         &self,
         environment_id: &str,
+        now: DateTime<Utc>,
     ) -> Result<Option<MintSubject>, MintStoreUnavailable>;
 
     async fn local_subject(
@@ -155,6 +165,7 @@ impl MintStore for PgMintStore {
     async fn subject(
         &self,
         environment_id: &str,
+        now: DateTime<Utc>,
     ) -> Result<Option<MintSubject>, MintStoreUnavailable> {
         let row: Option<SubjectRow> = sqlx::query_as(
             r#"SELECT e.org_id,
@@ -180,7 +191,21 @@ impl MintStore for PgMintStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(unavailable("subject lookup"))?;
-        Ok(row.map(|row| MintSubject {
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let expiring_grants: Vec<ExpiringGroupGrant> = sqlx::query_as(
+            "SELECT group_name, expires_at \
+               FROM environment_identity_group_grants \
+              WHERE environment_id = $1 AND expires_at > $2 \
+              ORDER BY group_name",
+        )
+        .bind(environment_id)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable("expiring group grants lookup"))?;
+        Ok(Some(MintSubject {
             org_id: row.org_id,
             org: match (row.org_active, row.org_suspended) {
                 (false, _) => OrgStanding::Deleting,
@@ -193,6 +218,7 @@ impl MintStore for PgMintStore {
             created_by: row.created_by,
             name: row.name,
             groups: row.groups.unwrap_or_default(),
+            expiring_grants,
             groups_version: row.groups_version.unwrap_or(0),
         }))
     }

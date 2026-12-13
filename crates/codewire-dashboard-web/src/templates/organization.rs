@@ -93,6 +93,21 @@ pub(crate) struct OrganizationBillingTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "organization-identity-audit.html")]
+pub(crate) struct OrganizationIdentityAuditTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) logs: &'a [crate::sandbox_identity_connect::IdentityAuditRow],
+    pub(crate) environment_id: &'a str,
+    pub(crate) action: &'a str,
+    pub(crate) has_previous: bool,
+    pub(crate) has_next: bool,
+    pub(crate) previous_url: &'a str,
+    pub(crate) next_url: &'a str,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
 #[template(path = "organization-api-keys-content.html")]
 pub(crate) struct OrganizationApiKeysContentTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,

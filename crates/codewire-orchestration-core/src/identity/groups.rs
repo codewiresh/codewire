@@ -17,6 +17,10 @@ pub const RESERVED_GROUP: &str = "all";
 pub const MAX_LIFETIME: Duration = Duration::from_secs(600);
 /// The shortest lifetime a registration may name.
 pub const MIN_LIFETIME: Duration = Duration::from_secs(60);
+/// The shortest TTL for a time-bounded (JIT) group grant.
+pub const MIN_GRANT_TTL: Duration = Duration::from_secs(60);
+/// The longest TTL for a time-bounded (JIT) group grant (24 hours).
+pub const MAX_GRANT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GroupError {
@@ -26,6 +30,8 @@ pub enum GroupError {
     Reserved,
     #[error("a Sandbox has at most {MAX_GROUPS} groups")]
     TooMany,
+    #[error("a group grant TTL is whole seconds from 1 minute to 24 hours")]
+    InvalidTtl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -88,6 +94,25 @@ impl GroupSet {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+/// A time-bounded (JIT) group grant TTL: whole seconds from 1 minute to 24 hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupGrantTtl(u32);
+
+impl GroupGrantTtl {
+    pub fn parse(ttl: Duration) -> Result<Self, GroupError> {
+        if ttl.subsec_nanos() != 0 || !(MIN_GRANT_TTL..=MAX_GRANT_TTL).contains(&ttl) {
+            return Err(GroupError::InvalidTtl);
+        }
+        u32::try_from(ttl.as_secs())
+            .map(Self)
+            .map_err(|_| GroupError::InvalidTtl)
+    }
+
+    pub fn seconds(self) -> u32 {
+        self.0
     }
 }
 
@@ -162,6 +187,31 @@ mod tests {
             );
         }
         assert_eq!(GroupName::parse("all"), Err(GroupError::Reserved));
+    }
+
+    #[test]
+    fn a_group_grant_ttl_is_whole_seconds_from_one_minute_to_twenty_four_hours() {
+        for seconds in [60, 120, 3_600, 7_200, 86_400] {
+            assert_eq!(
+                GroupGrantTtl::parse(Duration::from_secs(seconds))
+                    .unwrap()
+                    .seconds(),
+                u32::try_from(seconds).unwrap()
+            );
+        }
+        for ttl in [
+            Duration::ZERO,
+            Duration::from_secs(59),
+            Duration::from_secs(86_401),
+            Duration::from_secs(7 * 86_400),
+            Duration::from_millis(60_500),
+        ] {
+            assert_eq!(
+                GroupGrantTtl::parse(ttl),
+                Err(GroupError::InvalidTtl),
+                "{ttl:?}"
+            );
+        }
     }
 
     #[test]

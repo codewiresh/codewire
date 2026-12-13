@@ -12,7 +12,50 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/sandbox_identity.proto.
  */
 export const file_codewire_v1_sandbox_identity: GenFile = /*@__PURE__*/
-  fileDesc("CiJjb2Rld2lyZS92MS9zYW5kYm94X2lkZW50aXR5LnByb3RvEgtjb2Rld2lyZS52MSKEAQoZRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwcxIWCg5lbnZpcm9ubWVudF9pZBgBIAEoCRIOCgZncm91cHMYAiADKAkSDwoHdmVyc2lvbhgDIAEoAxIuCgp1cGRhdGVkX2F0GAQgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCJNCiNHZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkiXgokR2V0RW52aXJvbm1lbnRJZGVudGl0eUdyb3Vwc1Jlc3BvbnNlEjYKBmdyb3VwcxgBIAEoCzImLmNvZGV3aXJlLnYxLkVudmlyb25tZW50SWRlbnRpdHlHcm91cHMiXQojU2V0RW52aXJvbm1lbnRJZGVudGl0eUdyb3Vwc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEg4KBmdyb3VwcxgDIAMoCSJpChFJZGVudGl0eUdyb3VwVXNlchIPCgd1c2VyX2lkGAEgASgJEg0KBWVtYWlsGAIgASgJEjQKBnJlYXNvbhgDIAEoDjIkLmNvZGV3aXJlLnYxLklkZW50aXR5R3JvdXBVc2VyUmVhc29uIr4BCiRTZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzUmVzcG9uc2USNgoGZ3JvdXBzGAEgASgLMiYuY29kZXdpcmUudjEuRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwcxIXCg9wcmV2aW91c19ncm91cHMYAiADKAkSDwoHY2hhbmdlZBgDIAEoCBI0CgxjYW5fcnVuX2NvZGUYBCADKAsyHi5jb2Rld2lyZS52MS5JZGVudGl0eUdyb3VwVXNlciInChZJZGVudGl0eUF1ZGllbmNlR3JvdXBzEg0KBW5hbWVzGAEgAygJItMCChBJZGVudGl0eUF1ZGllbmNlEg4KBm9yZ19pZBgBIAEoCRIQCghhdWRpZW5jZRgCIAEoCRI7Cg52aXNpYmxlX2dyb3VwcxgDIAEoCzIjLmNvZGV3aXJlLnYxLklkZW50aXR5QXVkaWVuY2VHcm91cHMSKwoIbGlmZXRpbWUYBCABKAsyGS5nb29nbGUucHJvdG9idWYuRHVyYXRpb24SGAoQY2xhaW1fY3JlYXRlZF9ieRgFIAEoCBIeChZjbGFpbV9lbnZpcm9ubWVudF9uYW1lGAYgASgIEhYKCWZpbGVfbmFtZRgHIAEoCUgAiAEBEg8KB3ZlcnNpb24YCCABKAMSEgoKY3JlYXRlZF9ieRgJIAEoCRIuCgpjcmVhdGVkX2F0GAogASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEIMCgpfZmlsZV9uYW1lIo0CCh9SZWdpc3RlcklkZW50aXR5QXVkaWVuY2VSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIQCghhdWRpZW5jZRgCIAEoCRI7Cg52aXNpYmxlX2dyb3VwcxgDIAEoCzIjLmNvZGV3aXJlLnYxLklkZW50aXR5QXVkaWVuY2VHcm91cHMSKwoIbGlmZXRpbWUYBCABKAsyGS5nb29nbGUucHJvdG9idWYuRHVyYXRpb24SGAoQY2xhaW1fY3JlYXRlZF9ieRgFIAEoCBIeChZjbGFpbV9lbnZpcm9ubWVudF9uYW1lGAYgASgIEhYKCWZpbGVfbmFtZRgHIAEoCUgAiAEBQgwKCl9maWxlX25hbWUiUwogUmVnaXN0ZXJJZGVudGl0eUF1ZGllbmNlUmVzcG9uc2USLwoIYXVkaWVuY2UYASABKAsyHS5jb2Rld2lyZS52MS5JZGVudGl0eUF1ZGllbmNlIlUKHExpc3RJZGVudGl0eUF1ZGllbmNlc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJImoKHUxpc3RJZGVudGl0eUF1ZGllbmNlc1Jlc3BvbnNlEjAKCWF1ZGllbmNlcxgBIAMoCzIdLmNvZGV3aXJlLnYxLklkZW50aXR5QXVkaWVuY2USFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJIkEKHVJlbW92ZUlkZW50aXR5QXVkaWVuY2VSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIQCghhdWRpZW5jZRgCIAEoCSIyCh5SZW1vdmVJZGVudGl0eUF1ZGllbmNlUmVzcG9uc2USEAoIYXVkaWVuY2UYASABKAkiRAoaU3RvcElkZW50aXR5TWludGluZ1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJIi4KG1N0b3BJZGVudGl0eU1pbnRpbmdSZXNwb25zZRIPCgdjaGFuZ2VkGAEgASgIIkYKHFJlc3VtZUlkZW50aXR5TWludGluZ1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJIjAKHVJlc3VtZUlkZW50aXR5TWludGluZ1Jlc3BvbnNlEg8KB2NoYW5nZWQYASABKAgihAEKHU1pbnRMb2NhbElkZW50aXR5VG9rZW5SZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRINCgV2bV9pZBgCIAEoCRIQCghyZXNvdXJjZRgDIAEoCRIdChBlbnZpcm9ubWVudF9uYW1lGAQgASgJSACIAQFCEwoRX2Vudmlyb25tZW50X25hbWUiSAoeTWludExvY2FsSWRlbnRpdHlUb2tlblJlc3BvbnNlEhIKBXRva2VuGAEgASgJQgOAAQESEgoKZXhwaXJlc19hdBgCIAEoAyqvAgoXSWRlbnRpdHlHcm91cFVzZXJSZWFzb24SKgomSURFTlRJVFlfR1JPVVBfVVNFUl9SRUFTT05fVU5TUEVDSUZJRUQQABImCiJJREVOVElUWV9HUk9VUF9VU0VSX1JFQVNPTl9DUkVBVE9SEAESKgomSURFTlRJVFlfR1JPVVBfVVNFUl9SRUFTT05fT1dORVJfR1JBTlQQAhItCilJREVOVElUWV9HUk9VUF9VU0VSX1JFQVNPTl9PUEVSQVRPUl9HUkFOVBADEjEKLUlERU5USVRZX0dST1VQX1VTRVJfUkVBU09OX09SR0FOSVpBVElPTl9BRE1JThAEEjIKLklERU5USVRZX0dST1VQX1VTRVJfUkVBU09OX09SR0FOSVpBVElPTl9NRU1CRVIQBTLXBwoWU2FuZGJveElkZW50aXR5U2VydmljZRKIAQocR2V0RW52aXJvbm1lbnRJZGVudGl0eUdyb3VwcxIwLmNvZGV3aXJlLnYxLkdldEVudmlyb25tZW50SWRlbnRpdHlHcm91cHNSZXF1ZXN0GjEuY29kZXdpcmUudjEuR2V0RW52aXJvbm1lbnRJZGVudGl0eUdyb3Vwc1Jlc3BvbnNlIgOQAgESgwEKHFNldEVudmlyb25tZW50SWRlbnRpdHlHcm91cHMSMC5jb2Rld2lyZS52MS5TZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzUmVxdWVzdBoxLmNvZGV3aXJlLnYxLlNldEVudmlyb25tZW50SWRlbnRpdHlHcm91cHNSZXNwb25zZRJ3ChhSZWdpc3RlcklkZW50aXR5QXVkaWVuY2USLC5jb2Rld2lyZS52MS5SZWdpc3RlcklkZW50aXR5QXVkaWVuY2VSZXF1ZXN0Gi0uY29kZXdpcmUudjEuUmVnaXN0ZXJJZGVudGl0eUF1ZGllbmNlUmVzcG9uc2UScwoVTGlzdElkZW50aXR5QXVkaWVuY2VzEikuY29kZXdpcmUudjEuTGlzdElkZW50aXR5QXVkaWVuY2VzUmVxdWVzdBoqLmNvZGV3aXJlLnYxLkxpc3RJZGVudGl0eUF1ZGllbmNlc1Jlc3BvbnNlIgOQAgEScQoWUmVtb3ZlSWRlbnRpdHlBdWRpZW5jZRIqLmNvZGV3aXJlLnYxLlJlbW92ZUlkZW50aXR5QXVkaWVuY2VSZXF1ZXN0GisuY29kZXdpcmUudjEuUmVtb3ZlSWRlbnRpdHlBdWRpZW5jZVJlc3BvbnNlEmgKE1N0b3BJZGVudGl0eU1pbnRpbmcSJy5jb2Rld2lyZS52MS5TdG9wSWRlbnRpdHlNaW50aW5nUmVxdWVzdBooLmNvZGV3aXJlLnYxLlN0b3BJZGVudGl0eU1pbnRpbmdSZXNwb25zZRJuChVSZXN1bWVJZGVudGl0eU1pbnRpbmcSKS5jb2Rld2lyZS52MS5SZXN1bWVJZGVudGl0eU1pbnRpbmdSZXF1ZXN0GiouY29kZXdpcmUudjEuUmVzdW1lSWRlbnRpdHlNaW50aW5nUmVzcG9uc2UScQoWTWludExvY2FsSWRlbnRpdHlUb2tlbhIqLmNvZGV3aXJlLnYxLk1pbnRMb2NhbElkZW50aXR5VG9rZW5SZXF1ZXN0GisuY29kZXdpcmUudjEuTWludExvY2FsSWRlbnRpdHlUb2tlblJlc3BvbnNlQrcBCg9jb20uY29kZXdpcmUudjFCFFNhbmRib3hJZGVudGl0eVByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_duration, file_google_protobuf_timestamp]);
+  fileDesc("CiJjb2Rld2lyZS92MS9zYW5kYm94X2lkZW50aXR5LnByb3RvEgtjb2Rld2lyZS52MSKiAQodRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwR3JhbnQSDQoFZ3JvdXAYASABKAkSLgoKZXhwaXJlc19hdBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASEgoKZ3JhbnRlZF9ieRgDIAEoCRIuCgpncmFudGVkX2F0GAQgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCLAAQoZRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwcxIWCg5lbnZpcm9ubWVudF9pZBgBIAEoCRIOCgZncm91cHMYAiADKAkSDwoHdmVyc2lvbhgDIAEoAxIuCgp1cGRhdGVkX2F0GAQgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBI6CgZncmFudHMYBSADKAsyKi5jb2Rld2lyZS52MS5FbnZpcm9ubWVudElkZW50aXR5R3JvdXBHcmFudCJNCiNHZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkiXgokR2V0RW52aXJvbm1lbnRJZGVudGl0eUdyb3Vwc1Jlc3BvbnNlEjYKBmdyb3VwcxgBIAEoCzImLmNvZGV3aXJlLnYxLkVudmlyb25tZW50SWRlbnRpdHlHcm91cHMiXQojU2V0RW52aXJvbm1lbnRJZGVudGl0eUdyb3Vwc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEg4KBmdyb3VwcxgDIAMoCSJpChFJZGVudGl0eUdyb3VwVXNlchIPCgd1c2VyX2lkGAEgASgJEg0KBWVtYWlsGAIgASgJEjQKBnJlYXNvbhgDIAEoDjIkLmNvZGV3aXJlLnYxLklkZW50aXR5R3JvdXBVc2VyUmVhc29uIr4BCiRTZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzUmVzcG9uc2USNgoGZ3JvdXBzGAEgASgLMiYuY29kZXdpcmUudjEuRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwcxIXCg9wcmV2aW91c19ncm91cHMYAiADKAkSDwoHY2hhbmdlZBgDIAEoCBI0CgxjYW5fcnVuX2NvZGUYBCADKAsyHi5jb2Rld2lyZS52MS5JZGVudGl0eUdyb3VwVXNlciKFAQokR3JhbnRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRINCgVncm91cBgDIAEoCRImCgN0dGwYBCABKAsyGS5nb29nbGUucHJvdG9idWYuRHVyYXRpb24i4QEKJUdyYW50RW52aXJvbm1lbnRJZGVudGl0eUdyb3VwUmVzcG9uc2USNgoGZ3JvdXBzGAEgASgLMiYuY29kZXdpcmUudjEuRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwcxI5CgVncmFudBgCIAEoCzIqLmNvZGV3aXJlLnYxLkVudmlyb25tZW50SWRlbnRpdHlHcm91cEdyYW50Eg8KB2NoYW5nZWQYAyABKAgSNAoMY2FuX3J1bl9jb2RlGAQgAygLMh4uY29kZXdpcmUudjEuSWRlbnRpdHlHcm91cFVzZXIiXgolUmV2b2tlRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDQoFZ3JvdXAYAyABKAkicQomUmV2b2tlRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwUmVzcG9uc2USNgoGZ3JvdXBzGAEgASgLMiYuY29kZXdpcmUudjEuRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwcxIPCgdjaGFuZ2VkGAIgASgIInUKHExpc3RJZGVudGl0eUF1ZGl0TG9nc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEg4KBmFjdGlvbhgDIAEoCRINCgVsaW1pdBgEIAEoBRIOCgZvZmZzZXQYBSABKAUijwIKFUlkZW50aXR5QXVkaXRMb2dFbnRyeRIKCgJpZBgBIAEoCRItCgl0aW1lc3RhbXAYAiABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEg4KBmFjdGlvbhgDIAEoCRIVCg1hY3Rvcl91c2VyX2lkGAQgASgJEhMKC2FjdG9yX2VtYWlsGAUgASgJEhYKDmVudmlyb25tZW50X2lkGAYgASgJEg0KBWdyb3VwGAcgASgJEhEKCW9wZXJhdGlvbhgIIAEoCRIuCgpleHBpcmVzX2F0GAkgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIVCg1tZXRhZGF0YV9qc29uGAogASgJIlQKHUxpc3RJZGVudGl0eUF1ZGl0TG9nc1Jlc3BvbnNlEjMKB2VudHJpZXMYASADKAsyIi5jb2Rld2lyZS52MS5JZGVudGl0eUF1ZGl0TG9nRW50cnkiJwoWSWRlbnRpdHlBdWRpZW5jZUdyb3VwcxINCgVuYW1lcxgBIAMoCSLTAgoQSWRlbnRpdHlBdWRpZW5jZRIOCgZvcmdfaWQYASABKAkSEAoIYXVkaWVuY2UYAiABKAkSOwoOdmlzaWJsZV9ncm91cHMYAyABKAsyIy5jb2Rld2lyZS52MS5JZGVudGl0eUF1ZGllbmNlR3JvdXBzEisKCGxpZmV0aW1lGAQgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uEhgKEGNsYWltX2NyZWF0ZWRfYnkYBSABKAgSHgoWY2xhaW1fZW52aXJvbm1lbnRfbmFtZRgGIAEoCBIWCglmaWxlX25hbWUYByABKAlIAIgBARIPCgd2ZXJzaW9uGAggASgDEhIKCmNyZWF0ZWRfYnkYCSABKAkSLgoKY3JlYXRlZF9hdBgKIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCDAoKX2ZpbGVfbmFtZSKNAgofUmVnaXN0ZXJJZGVudGl0eUF1ZGllbmNlUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSEAoIYXVkaWVuY2UYAiABKAkSOwoOdmlzaWJsZV9ncm91cHMYAyABKAsyIy5jb2Rld2lyZS52MS5JZGVudGl0eUF1ZGllbmNlR3JvdXBzEisKCGxpZmV0aW1lGAQgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uEhgKEGNsYWltX2NyZWF0ZWRfYnkYBSABKAgSHgoWY2xhaW1fZW52aXJvbm1lbnRfbmFtZRgGIAEoCBIWCglmaWxlX25hbWUYByABKAlIAIgBAUIMCgpfZmlsZV9uYW1lIlMKIFJlZ2lzdGVySWRlbnRpdHlBdWRpZW5jZVJlc3BvbnNlEi8KCGF1ZGllbmNlGAEgASgLMh0uY29kZXdpcmUudjEuSWRlbnRpdHlBdWRpZW5jZSJVChxMaXN0SWRlbnRpdHlBdWRpZW5jZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIRCglwYWdlX3NpemUYAiABKAUSEgoKcGFnZV90b2tlbhgDIAEoCSJqCh1MaXN0SWRlbnRpdHlBdWRpZW5jZXNSZXNwb25zZRIwCglhdWRpZW5jZXMYASADKAsyHS5jb2Rld2lyZS52MS5JZGVudGl0eUF1ZGllbmNlEhcKD25leHRfcGFnZV90b2tlbhgCIAEoCSJBCh1SZW1vdmVJZGVudGl0eUF1ZGllbmNlUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSEAoIYXVkaWVuY2UYAiABKAkiMgoeUmVtb3ZlSWRlbnRpdHlBdWRpZW5jZVJlc3BvbnNlEhAKCGF1ZGllbmNlGAEgASgJIkQKGlN0b3BJZGVudGl0eU1pbnRpbmdSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSIuChtTdG9wSWRlbnRpdHlNaW50aW5nUmVzcG9uc2USDwoHY2hhbmdlZBgBIAEoCCJGChxSZXN1bWVJZGVudGl0eU1pbnRpbmdSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSIwCh1SZXN1bWVJZGVudGl0eU1pbnRpbmdSZXNwb25zZRIPCgdjaGFuZ2VkGAEgASgIIoQBCh1NaW50TG9jYWxJZGVudGl0eVRva2VuUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDQoFdm1faWQYAiABKAkSEAoIcmVzb3VyY2UYAyABKAkSHQoQZW52aXJvbm1lbnRfbmFtZRgEIAEoCUgAiAEBQhMKEV9lbnZpcm9ubWVudF9uYW1lIkgKHk1pbnRMb2NhbElkZW50aXR5VG9rZW5SZXNwb25zZRISCgV0b2tlbhgBIAEoCUIDgAEBEhIKCmV4cGlyZXNfYXQYAiABKAMqrwIKF0lkZW50aXR5R3JvdXBVc2VyUmVhc29uEioKJklERU5USVRZX0dST1VQX1VTRVJfUkVBU09OX1VOU1BFQ0lGSUVEEAASJgoiSURFTlRJVFlfR1JPVVBfVVNFUl9SRUFTT05fQ1JFQVRPUhABEioKJklERU5USVRZX0dST1VQX1VTRVJfUkVBU09OX09XTkVSX0dSQU5UEAISLQopSURFTlRJVFlfR1JPVVBfVVNFUl9SRUFTT05fT1BFUkFUT1JfR1JBTlQQAxIxCi1JREVOVElUWV9HUk9VUF9VU0VSX1JFQVNPTl9PUkdBTklaQVRJT05fQURNSU4QBBIyCi5JREVOVElUWV9HUk9VUF9VU0VSX1JFQVNPTl9PUkdBTklaQVRJT05fTUVNQkVSEAUy4QoKFlNhbmRib3hJZGVudGl0eVNlcnZpY2USiAEKHEdldEVudmlyb25tZW50SWRlbnRpdHlHcm91cHMSMC5jb2Rld2lyZS52MS5HZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzUmVxdWVzdBoxLmNvZGV3aXJlLnYxLkdldEVudmlyb25tZW50SWRlbnRpdHlHcm91cHNSZXNwb25zZSIDkAIBEoMBChxTZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzEjAuY29kZXdpcmUudjEuU2V0RW52aXJvbm1lbnRJZGVudGl0eUdyb3Vwc1JlcXVlc3QaMS5jb2Rld2lyZS52MS5TZXRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBzUmVzcG9uc2UShgEKHUdyYW50RW52aXJvbm1lbnRJZGVudGl0eUdyb3VwEjEuY29kZXdpcmUudjEuR3JhbnRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBSZXF1ZXN0GjIuY29kZXdpcmUudjEuR3JhbnRFbnZpcm9ubWVudElkZW50aXR5R3JvdXBSZXNwb25zZRKJAQoeUmV2b2tlRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwEjIuY29kZXdpcmUudjEuUmV2b2tlRW52aXJvbm1lbnRJZGVudGl0eUdyb3VwUmVxdWVzdBozLmNvZGV3aXJlLnYxLlJldm9rZUVudmlyb25tZW50SWRlbnRpdHlHcm91cFJlc3BvbnNlEnMKFUxpc3RJZGVudGl0eUF1ZGl0TG9ncxIpLmNvZGV3aXJlLnYxLkxpc3RJZGVudGl0eUF1ZGl0TG9nc1JlcXVlc3QaKi5jb2Rld2lyZS52MS5MaXN0SWRlbnRpdHlBdWRpdExvZ3NSZXNwb25zZSIDkAIBEncKGFJlZ2lzdGVySWRlbnRpdHlBdWRpZW5jZRIsLmNvZGV3aXJlLnYxLlJlZ2lzdGVySWRlbnRpdHlBdWRpZW5jZVJlcXVlc3QaLS5jb2Rld2lyZS52MS5SZWdpc3RlcklkZW50aXR5QXVkaWVuY2VSZXNwb25zZRJzChVMaXN0SWRlbnRpdHlBdWRpZW5jZXMSKS5jb2Rld2lyZS52MS5MaXN0SWRlbnRpdHlBdWRpZW5jZXNSZXF1ZXN0GiouY29kZXdpcmUudjEuTGlzdElkZW50aXR5QXVkaWVuY2VzUmVzcG9uc2UiA5ACARJxChZSZW1vdmVJZGVudGl0eUF1ZGllbmNlEiouY29kZXdpcmUudjEuUmVtb3ZlSWRlbnRpdHlBdWRpZW5jZVJlcXVlc3QaKy5jb2Rld2lyZS52MS5SZW1vdmVJZGVudGl0eUF1ZGllbmNlUmVzcG9uc2USaAoTU3RvcElkZW50aXR5TWludGluZxInLmNvZGV3aXJlLnYxLlN0b3BJZGVudGl0eU1pbnRpbmdSZXF1ZXN0GiguY29kZXdpcmUudjEuU3RvcElkZW50aXR5TWludGluZ1Jlc3BvbnNlEm4KFVJlc3VtZUlkZW50aXR5TWludGluZxIpLmNvZGV3aXJlLnYxLlJlc3VtZUlkZW50aXR5TWludGluZ1JlcXVlc3QaKi5jb2Rld2lyZS52MS5SZXN1bWVJZGVudGl0eU1pbnRpbmdSZXNwb25zZRJxChZNaW50TG9jYWxJZGVudGl0eVRva2VuEiouY29kZXdpcmUudjEuTWludExvY2FsSWRlbnRpdHlUb2tlblJlcXVlc3QaKy5jb2Rld2lyZS52MS5NaW50TG9jYWxJZGVudGl0eVRva2VuUmVzcG9uc2VCtwEKD2NvbS5jb2Rld2lyZS52MUIUU2FuZGJveElkZW50aXR5UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_duration, file_google_protobuf_timestamp]);
+
+/**
+ * One active identity group grant on a Sandbox. Permanent grants leave
+ * `expires_at` unset; time-bounded (JIT) grants set `expires_at`.
+ *
+ * @generated from message codewire.v1.EnvironmentIdentityGroupGrant
+ */
+export type EnvironmentIdentityGroupGrant = Message<"codewire.v1.EnvironmentIdentityGroupGrant"> & {
+  /**
+   * Bare group name (`[a-z0-9-]`, 1 to 63 characters; never `all`).
+   *
+   * @generated from field: string group = 1;
+   */
+  group: string;
+
+  /**
+   * Unset for a permanent grant; set for a time-bounded (JIT) grant.
+   *
+   * @generated from field: google.protobuf.Timestamp expires_at = 2;
+   */
+  expiresAt?: Timestamp | undefined;
+
+  /**
+   * The user ID of the organization admin who recorded the grant.
+   *
+   * @generated from field: string granted_by = 3;
+   */
+  grantedBy: string;
+
+  /**
+   * When this grant was recorded.
+   *
+   * @generated from field: google.protobuf.Timestamp granted_at = 4;
+   */
+  grantedAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.EnvironmentIdentityGroupGrant.
+ * Use `create(EnvironmentIdentityGroupGrantSchema)` to create a new message.
+ */
+export const EnvironmentIdentityGroupGrantSchema: GenMessage<EnvironmentIdentityGroupGrant> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 0);
 
 /**
  * A Sandbox's groups, stored bare: a token names each as `<org id>:<group>`.
@@ -26,7 +69,8 @@ export type EnvironmentIdentityGroups = Message<"codewire.v1.EnvironmentIdentity
   environmentId: string;
 
   /**
-   * Sorted. Each is lowercase `[a-z0-9-]`, 1 to 63 characters; at most 32.
+   * Sorted active groups (permanent and unexpired time-bounded). Each is
+   * lowercase `[a-z0-9-]`, 1 to 63 characters; at most 32.
    *
    * @generated from field: repeated string groups = 2;
    */
@@ -45,6 +89,14 @@ export type EnvironmentIdentityGroups = Message<"codewire.v1.EnvironmentIdentity
    * @generated from field: google.protobuf.Timestamp updated_at = 4;
    */
   updatedAt?: Timestamp | undefined;
+
+  /**
+   * Active group grants with optional per-group expiry and actor metadata,
+   * sorted by group name.
+   *
+   * @generated from field: repeated codewire.v1.EnvironmentIdentityGroupGrant grants = 5;
+   */
+  grants: EnvironmentIdentityGroupGrant[];
 };
 
 /**
@@ -52,7 +104,7 @@ export type EnvironmentIdentityGroups = Message<"codewire.v1.EnvironmentIdentity
  * Use `create(EnvironmentIdentityGroupsSchema)` to create a new message.
  */
 export const EnvironmentIdentityGroupsSchema: GenMessage<EnvironmentIdentityGroups> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 0);
+  messageDesc(file_codewire_v1_sandbox_identity, 1);
 
 /**
  * @generated from message codewire.v1.GetEnvironmentIdentityGroupsRequest
@@ -74,7 +126,7 @@ export type GetEnvironmentIdentityGroupsRequest = Message<"codewire.v1.GetEnviro
  * Use `create(GetEnvironmentIdentityGroupsRequestSchema)` to create a new message.
  */
 export const GetEnvironmentIdentityGroupsRequestSchema: GenMessage<GetEnvironmentIdentityGroupsRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 1);
+  messageDesc(file_codewire_v1_sandbox_identity, 2);
 
 /**
  * @generated from message codewire.v1.GetEnvironmentIdentityGroupsResponse
@@ -91,7 +143,7 @@ export type GetEnvironmentIdentityGroupsResponse = Message<"codewire.v1.GetEnvir
  * Use `create(GetEnvironmentIdentityGroupsResponseSchema)` to create a new message.
  */
 export const GetEnvironmentIdentityGroupsResponseSchema: GenMessage<GetEnvironmentIdentityGroupsResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 2);
+  messageDesc(file_codewire_v1_sandbox_identity, 3);
 
 /**
  * @generated from message codewire.v1.SetEnvironmentIdentityGroupsRequest
@@ -120,7 +172,7 @@ export type SetEnvironmentIdentityGroupsRequest = Message<"codewire.v1.SetEnviro
  * Use `create(SetEnvironmentIdentityGroupsRequestSchema)` to create a new message.
  */
 export const SetEnvironmentIdentityGroupsRequestSchema: GenMessage<SetEnvironmentIdentityGroupsRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 3);
+  messageDesc(file_codewire_v1_sandbox_identity, 4);
 
 /**
  * A member who can run code in a Sandbox, and so use its groups.
@@ -149,7 +201,7 @@ export type IdentityGroupUser = Message<"codewire.v1.IdentityGroupUser"> & {
  * Use `create(IdentityGroupUserSchema)` to create a new message.
  */
 export const IdentityGroupUserSchema: GenMessage<IdentityGroupUser> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 4);
+  messageDesc(file_codewire_v1_sandbox_identity, 5);
 
 /**
  * @generated from message codewire.v1.SetEnvironmentIdentityGroupsResponse
@@ -188,7 +240,263 @@ export type SetEnvironmentIdentityGroupsResponse = Message<"codewire.v1.SetEnvir
  * Use `create(SetEnvironmentIdentityGroupsResponseSchema)` to create a new message.
  */
 export const SetEnvironmentIdentityGroupsResponseSchema: GenMessage<SetEnvironmentIdentityGroupsResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 5);
+  messageDesc(file_codewire_v1_sandbox_identity, 6);
+
+/**
+ * @generated from message codewire.v1.GrantEnvironmentIdentityGroupRequest
+ */
+export type GrantEnvironmentIdentityGroupRequest = Message<"codewire.v1.GrantEnvironmentIdentityGroupRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string environment_id = 2;
+   */
+  environmentId: string;
+
+  /**
+   * Bare group name (`[a-z0-9-]`, 1 to 63 characters; never `all`).
+   *
+   * @generated from field: string group = 3;
+   */
+  group: string;
+
+  /**
+   * Optional time-to-live for a time-bounded (JIT) grant: whole seconds from
+   * 1 minute to 24 hours. Unset creates a permanent grant.
+   *
+   * @generated from field: google.protobuf.Duration ttl = 4;
+   */
+  ttl?: Duration | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.GrantEnvironmentIdentityGroupRequest.
+ * Use `create(GrantEnvironmentIdentityGroupRequestSchema)` to create a new message.
+ */
+export const GrantEnvironmentIdentityGroupRequestSchema: GenMessage<GrantEnvironmentIdentityGroupRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 7);
+
+/**
+ * @generated from message codewire.v1.GrantEnvironmentIdentityGroupResponse
+ */
+export type GrantEnvironmentIdentityGroupResponse = Message<"codewire.v1.GrantEnvironmentIdentityGroupResponse"> & {
+  /**
+   * @generated from field: codewire.v1.EnvironmentIdentityGroups groups = 1;
+   */
+  groups?: EnvironmentIdentityGroups | undefined;
+
+  /**
+   * The active grant created or updated.
+   *
+   * @generated from field: codewire.v1.EnvironmentIdentityGroupGrant grant = 2;
+   */
+  grant?: EnvironmentIdentityGroupGrant | undefined;
+
+  /**
+   * False when the group was already permanently granted with no change.
+   *
+   * @generated from field: bool changed = 3;
+   */
+  changed: boolean;
+
+  /**
+   * Everyone who can run code in the Sandbox, by email.
+   *
+   * @generated from field: repeated codewire.v1.IdentityGroupUser can_run_code = 4;
+   */
+  canRunCode: IdentityGroupUser[];
+};
+
+/**
+ * Describes the message codewire.v1.GrantEnvironmentIdentityGroupResponse.
+ * Use `create(GrantEnvironmentIdentityGroupResponseSchema)` to create a new message.
+ */
+export const GrantEnvironmentIdentityGroupResponseSchema: GenMessage<GrantEnvironmentIdentityGroupResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 8);
+
+/**
+ * @generated from message codewire.v1.RevokeEnvironmentIdentityGroupRequest
+ */
+export type RevokeEnvironmentIdentityGroupRequest = Message<"codewire.v1.RevokeEnvironmentIdentityGroupRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string environment_id = 2;
+   */
+  environmentId: string;
+
+  /**
+   * Bare group name to revoke (permanent or time-bounded).
+   *
+   * @generated from field: string group = 3;
+   */
+  group: string;
+};
+
+/**
+ * Describes the message codewire.v1.RevokeEnvironmentIdentityGroupRequest.
+ * Use `create(RevokeEnvironmentIdentityGroupRequestSchema)` to create a new message.
+ */
+export const RevokeEnvironmentIdentityGroupRequestSchema: GenMessage<RevokeEnvironmentIdentityGroupRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 9);
+
+/**
+ * @generated from message codewire.v1.RevokeEnvironmentIdentityGroupResponse
+ */
+export type RevokeEnvironmentIdentityGroupResponse = Message<"codewire.v1.RevokeEnvironmentIdentityGroupResponse"> & {
+  /**
+   * @generated from field: codewire.v1.EnvironmentIdentityGroups groups = 1;
+   */
+  groups?: EnvironmentIdentityGroups | undefined;
+
+  /**
+   * False when the Sandbox did not hold this active group.
+   *
+   * @generated from field: bool changed = 2;
+   */
+  changed: boolean;
+};
+
+/**
+ * Describes the message codewire.v1.RevokeEnvironmentIdentityGroupResponse.
+ * Use `create(RevokeEnvironmentIdentityGroupResponseSchema)` to create a new message.
+ */
+export const RevokeEnvironmentIdentityGroupResponseSchema: GenMessage<RevokeEnvironmentIdentityGroupResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 10);
+
+/**
+ * @generated from message codewire.v1.ListIdentityAuditLogsRequest
+ */
+export type ListIdentityAuditLogsRequest = Message<"codewire.v1.ListIdentityAuditLogsRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * Optional environment ID filter.
+   *
+   * @generated from field: string environment_id = 2;
+   */
+  environmentId: string;
+
+  /**
+   * Optional exact audit action filter (e.g. `identity.groups.changed`).
+   *
+   * @generated from field: string action = 3;
+   */
+  action: string;
+
+  /**
+   * Maximum number of entries to return (1 to 200; 0 defaults to 50).
+   *
+   * @generated from field: int32 limit = 4;
+   */
+  limit: number;
+
+  /**
+   * Pagination offset (non-negative).
+   *
+   * @generated from field: int32 offset = 5;
+   */
+  offset: number;
+};
+
+/**
+ * Describes the message codewire.v1.ListIdentityAuditLogsRequest.
+ * Use `create(ListIdentityAuditLogsRequestSchema)` to create a new message.
+ */
+export const ListIdentityAuditLogsRequestSchema: GenMessage<ListIdentityAuditLogsRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 11);
+
+/**
+ * @generated from message codewire.v1.IdentityAuditLogEntry
+ */
+export type IdentityAuditLogEntry = Message<"codewire.v1.IdentityAuditLogEntry"> & {
+  /**
+   * @generated from field: string id = 1;
+   */
+  id: string;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp timestamp = 2;
+   */
+  timestamp?: Timestamp | undefined;
+
+  /**
+   * @generated from field: string action = 3;
+   */
+  action: string;
+
+  /**
+   * @generated from field: string actor_user_id = 4;
+   */
+  actorUserId: string;
+
+  /**
+   * @generated from field: string actor_email = 5;
+   */
+  actorEmail: string;
+
+  /**
+   * @generated from field: string environment_id = 6;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string group = 7;
+   */
+  group: string;
+
+  /**
+   * @generated from field: string operation = 8;
+   */
+  operation: string;
+
+  /**
+   * Present for time-bounded group grant/revocation events.
+   *
+   * @generated from field: google.protobuf.Timestamp expires_at = 9;
+   */
+  expiresAt?: Timestamp | undefined;
+
+  /**
+   * Serialized JSON metadata recorded with the audit event.
+   *
+   * @generated from field: string metadata_json = 10;
+   */
+  metadataJson: string;
+};
+
+/**
+ * Describes the message codewire.v1.IdentityAuditLogEntry.
+ * Use `create(IdentityAuditLogEntrySchema)` to create a new message.
+ */
+export const IdentityAuditLogEntrySchema: GenMessage<IdentityAuditLogEntry> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 12);
+
+/**
+ * @generated from message codewire.v1.ListIdentityAuditLogsResponse
+ */
+export type ListIdentityAuditLogsResponse = Message<"codewire.v1.ListIdentityAuditLogsResponse"> & {
+  /**
+   * @generated from field: repeated codewire.v1.IdentityAuditLogEntry entries = 1;
+   */
+  entries: IdentityAuditLogEntry[];
+};
+
+/**
+ * Describes the message codewire.v1.ListIdentityAuditLogsResponse.
+ * Use `create(ListIdentityAuditLogsResponseSchema)` to create a new message.
+ */
+export const ListIdentityAuditLogsResponseSchema: GenMessage<ListIdentityAuditLogsResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_sandbox_identity, 13);
 
 /**
  * The groups an audience may see.
@@ -209,7 +517,7 @@ export type IdentityAudienceGroups = Message<"codewire.v1.IdentityAudienceGroups
  * Use `create(IdentityAudienceGroupsSchema)` to create a new message.
  */
 export const IdentityAudienceGroupsSchema: GenMessage<IdentityAudienceGroups> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 6);
+  messageDesc(file_codewire_v1_sandbox_identity, 14);
 
 /**
  * @generated from message codewire.v1.IdentityAudience
@@ -286,7 +594,7 @@ export type IdentityAudience = Message<"codewire.v1.IdentityAudience"> & {
  * Use `create(IdentityAudienceSchema)` to create a new message.
  */
 export const IdentityAudienceSchema: GenMessage<IdentityAudience> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 7);
+  messageDesc(file_codewire_v1_sandbox_identity, 15);
 
 /**
  * @generated from message codewire.v1.RegisterIdentityAudienceRequest
@@ -341,7 +649,7 @@ export type RegisterIdentityAudienceRequest = Message<"codewire.v1.RegisterIdent
  * Use `create(RegisterIdentityAudienceRequestSchema)` to create a new message.
  */
 export const RegisterIdentityAudienceRequestSchema: GenMessage<RegisterIdentityAudienceRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 8);
+  messageDesc(file_codewire_v1_sandbox_identity, 16);
 
 /**
  * @generated from message codewire.v1.RegisterIdentityAudienceResponse
@@ -358,7 +666,7 @@ export type RegisterIdentityAudienceResponse = Message<"codewire.v1.RegisterIden
  * Use `create(RegisterIdentityAudienceResponseSchema)` to create a new message.
  */
 export const RegisterIdentityAudienceResponseSchema: GenMessage<RegisterIdentityAudienceResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 9);
+  messageDesc(file_codewire_v1_sandbox_identity, 17);
 
 /**
  * @generated from message codewire.v1.ListIdentityAudiencesRequest
@@ -385,7 +693,7 @@ export type ListIdentityAudiencesRequest = Message<"codewire.v1.ListIdentityAudi
  * Use `create(ListIdentityAudiencesRequestSchema)` to create a new message.
  */
 export const ListIdentityAudiencesRequestSchema: GenMessage<ListIdentityAudiencesRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 10);
+  messageDesc(file_codewire_v1_sandbox_identity, 18);
 
 /**
  * @generated from message codewire.v1.ListIdentityAudiencesResponse
@@ -407,7 +715,7 @@ export type ListIdentityAudiencesResponse = Message<"codewire.v1.ListIdentityAud
  * Use `create(ListIdentityAudiencesResponseSchema)` to create a new message.
  */
 export const ListIdentityAudiencesResponseSchema: GenMessage<ListIdentityAudiencesResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 11);
+  messageDesc(file_codewire_v1_sandbox_identity, 19);
 
 /**
  * @generated from message codewire.v1.RemoveIdentityAudienceRequest
@@ -429,7 +737,7 @@ export type RemoveIdentityAudienceRequest = Message<"codewire.v1.RemoveIdentityA
  * Use `create(RemoveIdentityAudienceRequestSchema)` to create a new message.
  */
 export const RemoveIdentityAudienceRequestSchema: GenMessage<RemoveIdentityAudienceRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 12);
+  messageDesc(file_codewire_v1_sandbox_identity, 20);
 
 /**
  * @generated from message codewire.v1.RemoveIdentityAudienceResponse
@@ -448,7 +756,7 @@ export type RemoveIdentityAudienceResponse = Message<"codewire.v1.RemoveIdentity
  * Use `create(RemoveIdentityAudienceResponseSchema)` to create a new message.
  */
 export const RemoveIdentityAudienceResponseSchema: GenMessage<RemoveIdentityAudienceResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 13);
+  messageDesc(file_codewire_v1_sandbox_identity, 21);
 
 /**
  * @generated from message codewire.v1.StopIdentityMintingRequest
@@ -472,7 +780,7 @@ export type StopIdentityMintingRequest = Message<"codewire.v1.StopIdentityMintin
  * Use `create(StopIdentityMintingRequestSchema)` to create a new message.
  */
 export const StopIdentityMintingRequestSchema: GenMessage<StopIdentityMintingRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 14);
+  messageDesc(file_codewire_v1_sandbox_identity, 22);
 
 /**
  * @generated from message codewire.v1.StopIdentityMintingResponse
@@ -492,7 +800,7 @@ export type StopIdentityMintingResponse = Message<"codewire.v1.StopIdentityMinti
  * Use `create(StopIdentityMintingResponseSchema)` to create a new message.
  */
 export const StopIdentityMintingResponseSchema: GenMessage<StopIdentityMintingResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 15);
+  messageDesc(file_codewire_v1_sandbox_identity, 23);
 
 /**
  * @generated from message codewire.v1.ResumeIdentityMintingRequest
@@ -516,7 +824,7 @@ export type ResumeIdentityMintingRequest = Message<"codewire.v1.ResumeIdentityMi
  * Use `create(ResumeIdentityMintingRequestSchema)` to create a new message.
  */
 export const ResumeIdentityMintingRequestSchema: GenMessage<ResumeIdentityMintingRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 16);
+  messageDesc(file_codewire_v1_sandbox_identity, 24);
 
 /**
  * @generated from message codewire.v1.ResumeIdentityMintingResponse
@@ -535,7 +843,7 @@ export type ResumeIdentityMintingResponse = Message<"codewire.v1.ResumeIdentityM
  * Use `create(ResumeIdentityMintingResponseSchema)` to create a new message.
  */
 export const ResumeIdentityMintingResponseSchema: GenMessage<ResumeIdentityMintingResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 17);
+  messageDesc(file_codewire_v1_sandbox_identity, 25);
 
 /**
  * @generated from message codewire.v1.MintLocalIdentityTokenRequest
@@ -578,7 +886,7 @@ export type MintLocalIdentityTokenRequest = Message<"codewire.v1.MintLocalIdenti
  * Use `create(MintLocalIdentityTokenRequestSchema)` to create a new message.
  */
 export const MintLocalIdentityTokenRequestSchema: GenMessage<MintLocalIdentityTokenRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 18);
+  messageDesc(file_codewire_v1_sandbox_identity, 26);
 
 /**
  * @generated from message codewire.v1.MintLocalIdentityTokenResponse
@@ -604,7 +912,7 @@ export type MintLocalIdentityTokenResponse = Message<"codewire.v1.MintLocalIdent
  * Use `create(MintLocalIdentityTokenResponseSchema)` to create a new message.
  */
 export const MintLocalIdentityTokenResponseSchema: GenMessage<MintLocalIdentityTokenResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_sandbox_identity, 19);
+  messageDesc(file_codewire_v1_sandbox_identity, 27);
 
 /**
  * Why someone can run code in a Sandbox.
@@ -700,6 +1008,42 @@ export const SandboxIdentityService: GenService<{
     methodKind: "unary";
     input: typeof SetEnvironmentIdentityGroupsRequestSchema;
     output: typeof SetEnvironmentIdentityGroupsResponseSchema;
+  },
+  /**
+   * GrantEnvironmentIdentityGroup grants one identity group to a Sandbox,
+   * permanently when `ttl` is unset or time-bounded (JIT) when `ttl` is set.
+   * Only organization owners and admins (`can_admin`) may call this.
+   *
+   * @generated from rpc codewire.v1.SandboxIdentityService.GrantEnvironmentIdentityGroup
+   */
+  grantEnvironmentIdentityGroup: {
+    methodKind: "unary";
+    input: typeof GrantEnvironmentIdentityGroupRequestSchema;
+    output: typeof GrantEnvironmentIdentityGroupResponseSchema;
+  },
+  /**
+   * RevokeEnvironmentIdentityGroup removes one identity group (permanent or
+   * time-bounded) from a Sandbox before expiry and bumps its groups version.
+   * Only organization owners and admins (`can_admin`) may call this.
+   *
+   * @generated from rpc codewire.v1.SandboxIdentityService.RevokeEnvironmentIdentityGroup
+   */
+  revokeEnvironmentIdentityGroup: {
+    methodKind: "unary";
+    input: typeof RevokeEnvironmentIdentityGroupRequestSchema;
+    output: typeof RevokeEnvironmentIdentityGroupResponseSchema;
+  },
+  /**
+   * ListIdentityAuditLogs returns newest-first sandbox identity audit entries
+   * for an organization, including group grants, revocations, expiries, and
+   * actors. Only organization owners and admins (`can_admin`) may call this.
+   *
+   * @generated from rpc codewire.v1.SandboxIdentityService.ListIdentityAuditLogs
+   */
+  listIdentityAuditLogs: {
+    methodKind: "unary";
+    input: typeof ListIdentityAuditLogsRequestSchema;
+    output: typeof ListIdentityAuditLogsResponseSchema;
   },
   /**
    * RegisterIdentityAudience registers a verifier. The audience is stored in

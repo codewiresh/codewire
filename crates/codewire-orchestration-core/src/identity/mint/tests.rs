@@ -10,7 +10,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 use super::cache::{CacheKey, TokenCache};
-use super::store::{LocalSubject, MintStoreUnavailable, MintSubject, Registration};
+use super::store::{
+    ExpiringGroupGrant, LocalSubject, MintStoreUnavailable, MintSubject, Registration,
+};
 use super::*;
 use crate::identity::keys::tests::{at, key_read, key_set};
 use crate::identity::transit::TransitStage;
@@ -31,6 +33,7 @@ fn running_subject() -> MintSubject {
         created_by: "user_2b8f".into(),
         name: Some("app".into()),
         groups: vec!["data-readers".into()],
+        expiring_grants: Vec::new(),
         groups_version: 3,
     }
 }
@@ -104,6 +107,7 @@ impl MintStore for FakeStore {
     async fn subject(
         &self,
         environment_id: &str,
+        _now: DateTime<Utc>,
     ) -> Result<Option<MintSubject>, MintStoreUnavailable> {
         assert_eq!(environment_id, self.environment_id);
         self.subject_reads.fetch_add(1, Ordering::SeqCst);
@@ -608,17 +612,17 @@ fn the_cache_holds_a_bounded_number_of_tokens() {
     // The one that went stale soonest went first.
     assert!(
         cache
-            .get(&key("https://a.example"), &subject, 1_002)
+            .get(&key("https://a.example"), &subject, 1_002, None)
             .is_none()
     );
     assert!(
         cache
-            .get(&key("https://c.example"), &subject, 1_002)
+            .get(&key("https://c.example"), &subject, 1_002, None)
             .is_some()
     );
     assert!(
         cache
-            .get(&key("https://c.example"), &subject, 1_302)
+            .get(&key("https://c.example"), &subject, 1_302, None)
             .is_none(),
         "half its lifetime"
     );
@@ -834,4 +838,114 @@ async fn local_vm_mint_refuses_bad_vm_id_unregistered_audience_and_stopped_state
             .err(),
         Some(MintRefusal::IdentityStopped)
     );
+}
+
+#[tokio::test]
+async fn expiring_group_grant_is_included_before_expiry_clamps_exp_and_is_excluded_after_expiry() {
+    let (signer, store) = (FakeSigner::new(), FakeStore::new());
+    let grant_expiry = later(180);
+    store.change(|sandbox| {
+        sandbox.expiring_grants = vec![ExpiringGroupGrant {
+            group_name: "k8s-dev-admin".into(),
+            expires_at: grant_expiry,
+        }];
+    });
+    let minting = minting(signer.clone(), store.clone(), MintingSwitch::On);
+
+    // Minting before expiry includes the expiring group and clamps `exp` so
+    // the token never outlives the grant.
+    let before = minting.mint(SANDBOX, AUDIENCE, at(NOW)).await.unwrap();
+    let before_claims = claims(&before.token);
+    assert_eq!(
+        before_claims["groups"],
+        json!([
+            format!("{ORG}:all"),
+            format!("{ORG}:data-readers"),
+            format!("{ORG}:k8s-dev-admin")
+        ])
+    );
+    assert_eq!(before.expires_at, grant_expiry.timestamp());
+    assert_eq!(before_claims["exp"], json!(grant_expiry.timestamp()));
+
+    // Minting 1 second before expiry still includes it and clamps `exp` to the
+    // grant's exact expiry timestamp.
+    let near = minting.mint(SANDBOX, AUDIENCE, later(179)).await.unwrap();
+    let near_claims = claims(&near.token);
+    assert_eq!(
+        near_claims["groups"],
+        json!([
+            format!("{ORG}:all"),
+            format!("{ORG}:data-readers"),
+            format!("{ORG}:k8s-dev-admin")
+        ])
+    );
+    assert_eq!(near.expires_at, grant_expiry.timestamp());
+
+    // At/after expiry, even without a groups_version bump, the expired grant
+    // is excluded automatically and the token reverts to full 600s lifetime.
+    let after = minting.mint(SANDBOX, AUDIENCE, later(180)).await.unwrap();
+    let after_claims = claims(&after.token);
+    assert_eq!(
+        after_claims["groups"],
+        json!([format!("{ORG}:all"), format!("{ORG}:data-readers")])
+    );
+    assert_eq!(after.expires_at, later(180).timestamp() + 600);
+}
+
+#[tokio::test]
+async fn expiring_grant_hidden_from_audience_does_not_clamp_token_exp() {
+    let (signer, store) = (FakeSigner::new(), FakeStore::new());
+    store.change(|sandbox| {
+        sandbox.expiring_grants = vec![ExpiringGroupGrant {
+            group_name: "k8s-dev-admin".into(),
+            expires_at: later(90),
+        }];
+    });
+    store.register(|registration| {
+        registration.visible_groups = Some(vec!["data-readers".into()]);
+    });
+    let minting = minting(signer, store, MintingSwitch::On);
+
+    let issued = minting.mint(SANDBOX, AUDIENCE, at(NOW)).await.unwrap();
+    let decoded = claims(&issued.token);
+    assert_eq!(
+        decoded["groups"],
+        json!([format!("{ORG}:all"), format!("{ORG}:data-readers")])
+    );
+    assert_eq!(issued.expires_at, at(NOW).timestamp() + 600);
+}
+
+#[tokio::test]
+async fn early_revocation_of_expiring_grant_excludes_group_immediately() {
+    let (signer, store) = (FakeSigner::new(), FakeStore::new());
+    store.change(|sandbox| {
+        sandbox.expiring_grants = vec![ExpiringGroupGrant {
+            group_name: "k8s-dev-admin".into(),
+            expires_at: later(3_600),
+        }];
+    });
+    let minting = minting(signer.clone(), store.clone(), MintingSwitch::On);
+
+    let active = minting.mint(SANDBOX, AUDIENCE, at(NOW)).await.unwrap();
+    assert_eq!(
+        claims(&active.token)["groups"],
+        json!([
+            format!("{ORG}:all"),
+            format!("{ORG}:data-readers"),
+            format!("{ORG}:k8s-dev-admin")
+        ])
+    );
+    assert_eq!(active.expires_at, at(NOW).timestamp() + 600);
+
+    // Revoking early clears the expiring grant and bumps groups_version.
+    store.change(|sandbox| {
+        sandbox.expiring_grants.clear();
+        sandbox.groups_version = 4;
+    });
+    let revoked = minting.mint(SANDBOX, AUDIENCE, later(10)).await.unwrap();
+    assert_eq!(
+        claims(&revoked.token)["groups"],
+        json!([format!("{ORG}:all"), format!("{ORG}:data-readers")])
+    );
+    assert_eq!(signer.signs(), 2);
 }

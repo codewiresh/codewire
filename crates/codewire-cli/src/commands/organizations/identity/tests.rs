@@ -307,3 +307,107 @@ fn stopping_says_issued_tokens_run_out() {
         "Minting was not stopped for app.\n"
     );
 }
+
+#[test]
+fn grant_and_revoke_parse_flags_and_ttl_ceiling() {
+    let IdentityCommand::Grant(grant) =
+        parse(&["grant", "app", "--group", "k8s-dev-admin", "--ttl", "2h"]).unwrap()
+    else {
+        panic!("identity grant");
+    };
+    assert_eq!(grant.environment, "app");
+    assert_eq!(grant.group, "k8s-dev-admin");
+    assert_eq!(grant.ttl, Some(7_200));
+
+    let IdentityCommand::Grant(permanent) =
+        parse(&["grant", "app", "--group", "data-readers"]).unwrap()
+    else {
+        panic!("identity grant permanent");
+    };
+    assert_eq!(permanent.ttl, None);
+
+    let IdentityCommand::Revoke(revoke) =
+        parse(&["revoke", "app", "--group", "k8s-dev-admin"]).unwrap()
+    else {
+        panic!("identity revoke");
+    };
+    assert_eq!(revoke.environment, "app");
+    assert_eq!(revoke.group, "k8s-dev-admin");
+
+    assert!(parse(&["grant", "app"]).is_err(), "--group is required");
+    assert!(parse(&["revoke", "app"]).is_err(), "--group is required");
+    assert!(parse(&["grant", "app", "--group", "x", "--ttl", "30s"]).is_err());
+    assert!(parse(&["grant", "app", "--group", "x", "--ttl", "25h"]).is_err());
+
+    assert_eq!(parse_grant_ttl("1m"), Ok(60));
+    assert_eq!(parse_grant_ttl("90s"), Ok(90));
+    assert_eq!(parse_grant_ttl("1h30m"), Ok(5_400));
+    assert_eq!(parse_grant_ttl("24h"), Ok(86_400));
+    for bad in [
+        "", "0s", "59s", "24h1s", "25h", "1h1h", "30m1h", "-1h", "1.5h",
+    ] {
+        assert!(parse_grant_ttl(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn grant_revoke_and_audit_text_are_plain_and_human_readable() {
+    let grant = EnvironmentIdentityGroupGrant {
+        group: "k8s-dev-admin".to_owned(),
+        expires_at: Some(codewire_client::Timestamp::from_unix(1_797_165_600, 0)).into(),
+        granted_by: "user_secret_id".to_owned(),
+        granted_at: Some(codewire_client::Timestamp::from_unix(1_797_158_400, 0)).into(),
+        ..Default::default()
+    };
+    let users = [user(
+        "alice@example.com",
+        IdentityGroupUserReason::IDENTITY_GROUP_USER_REASON_CREATOR,
+    )];
+    let granted = grant_group_text("app", &grant, Some(7_200), true, &users, PLAIN);
+    assert!(granted.contains("✓ Granted k8s-dev-admin to app for 2h"));
+    assert!(granted.contains("alice@example.com · created it"));
+    assert!(granted.contains("Minted tokens carrying this group expire no later than the grant."));
+    assert!(!granted.contains("user_secret_id"), "never prints user IDs");
+    assert!(!granted.contains('\u{1b}'));
+
+    let listed = groups_text_with_grants(
+        "app",
+        &["k8s-dev-admin".to_owned()],
+        &[grant],
+        1_797_158_400,
+        PLAIN,
+    );
+    assert!(listed.contains("k8s-dev-admin  expires in 2h"));
+    assert!(!listed.contains('\u{1b}'));
+
+    let revoked = revoke_group_text("app", "k8s-dev-admin", true, PLAIN);
+    assert!(revoked.starts_with("✓ Revoked k8s-dev-admin from app.\n"));
+    let missing = revoke_group_text("app", "k8s-dev-admin", false, PLAIN);
+    assert_eq!(missing, "app does not have identity group k8s-dev-admin.\n");
+
+    let empty_audit = audit_entries_text(&[], PLAIN);
+    assert_eq!(
+        empty_audit,
+        "No identity audit events recorded yet.\n\n→ cw identity grant ENV --group GROUP --ttl 1h\n"
+    );
+    let entry = IdentityAuditLogEntry {
+        id: "audit-1".to_owned(),
+        timestamp: Some(codewire_client::Timestamp::from_unix(1_797_158_400, 0)).into(),
+        action: "identity.groups.changed".to_owned(),
+        actor_user_id: "user_secret_id".to_owned(),
+        actor_email: "admin@example.com".to_owned(),
+        environment_id: "7b1f2e3d-4c5b-4a69-8877-665544332211".to_owned(),
+        group: "k8s-dev-admin".to_owned(),
+        operation: "grant".to_owned(),
+        expires_at: Some(codewire_client::Timestamp::from_unix(1_797_165_600, 0)).into(),
+        metadata_json: "{}".to_owned(),
+        ..Default::default()
+    };
+    let table = audit_entries_text(&[entry], PLAIN);
+    assert!(table.contains("identity.groups.changed"));
+    assert!(table.contains("admin@example.com"));
+    assert!(table.contains("k8s-dev-admin (grant)"));
+    assert!(table.contains("7b1f2e3d-4c5"));
+    assert!(!table.contains("user_secret_id"));
+    assert!(!table.contains('\u{1b}'));
+}

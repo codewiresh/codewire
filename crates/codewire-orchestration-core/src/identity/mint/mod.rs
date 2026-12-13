@@ -189,7 +189,7 @@ impl IdentityMinting {
         }
         let sandbox = self
             .store
-            .subject(environment_id)
+            .subject(environment_id, now)
             .await
             .map_err(|_| MintRefusal::IdentityUnavailable)?
             .ok_or(MintRefusal::NotRunning)?;
@@ -211,6 +211,30 @@ impl IdentityMinting {
             .await
             .map_err(|_| MintRefusal::IdentityUnavailable)?
             .ok_or(MintRefusal::InvalidTarget)?;
+        let issued_at = now.timestamp();
+        let mut active_groups = sandbox.groups.clone();
+        let mut max_expires_at: Option<i64> = None;
+        for grant in &sandbox.expiring_grants {
+            let grant_exp = grant.expires_at.timestamp();
+            if grant_exp <= issued_at {
+                continue;
+            }
+            let is_permanent = sandbox.groups.iter().any(|name| name == &grant.group_name);
+            if !is_permanent {
+                active_groups.push(grant.group_name.clone());
+                let visible = grant.group_name != "all"
+                    && registration
+                        .visible_groups
+                        .as_deref()
+                        .is_none_or(|visible| visible.contains(&grant.group_name));
+                if visible {
+                    max_expires_at = Some(match max_expires_at {
+                        Some(current) => current.min(grant_exp),
+                        None => grant_exp,
+                    });
+                }
+            }
+        }
         let subject = TokenSubject::new(&SubjectFacts {
             issuer_base: &self.issuer_base,
             trust_domain: &self.trust_domain,
@@ -220,7 +244,7 @@ impl IdentityMinting {
             owner_user_id: None,
             created_by: &sandbox.created_by,
             environment_name: sandbox.name.as_deref(),
-            groups: &sandbox.groups,
+            groups: &active_groups,
             audience,
             visible_groups: registration.visible_groups.as_deref(),
             lifetime_seconds: i64::from(registration.lifetime_seconds),
@@ -233,8 +257,7 @@ impl IdentityMinting {
             groups_version: sandbox.groups_version,
             audience_version: registration.version,
         };
-        let issued_at = now.timestamp();
-        if let Some(cached) = self.cache.get(&key, &subject, issued_at) {
+        if let Some(cached) = self.cache.get(&key, &subject, issued_at, max_expires_at) {
             return Ok(IssuedToken {
                 token: cached.token,
                 expires_at: cached.expires_at,
@@ -243,7 +266,13 @@ impl IdentityMinting {
 
         let signing_key = self.signing_key(now).await?;
         let jti = new_jti().map_err(|_| MintRefusal::IdentityUnavailable)?;
-        let unsigned = UnsignedToken::new(&subject, signing_key, issued_at, &jti);
+        let unsigned = UnsignedToken::new_with_expiry_cap(
+            &subject,
+            signing_key,
+            issued_at,
+            &jti,
+            max_expires_at,
+        );
         let signature = match self
             .signer
             .sign(signing_key, unsigned.signing_input())
@@ -361,7 +390,7 @@ impl IdentityMinting {
             audience_version: registration.version,
         };
         let issued_at = now.timestamp();
-        if let Some(cached) = self.cache.get(&key, &subject, issued_at) {
+        if let Some(cached) = self.cache.get(&key, &subject, issued_at, None) {
             return Ok(IssuedToken {
                 token: cached.token,
                 expires_at: cached.expires_at,

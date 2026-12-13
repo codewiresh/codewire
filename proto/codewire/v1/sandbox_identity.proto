@@ -31,6 +31,23 @@ service SandboxIdentityService {
   // process in it, can use the groups.
   rpc SetEnvironmentIdentityGroups(SetEnvironmentIdentityGroupsRequest) returns (SetEnvironmentIdentityGroupsResponse);
 
+  // GrantEnvironmentIdentityGroup grants one identity group to a Sandbox,
+  // permanently when `ttl` is unset or time-bounded (JIT) when `ttl` is set.
+  // Only organization owners and admins (`can_admin`) may call this.
+  rpc GrantEnvironmentIdentityGroup(GrantEnvironmentIdentityGroupRequest) returns (GrantEnvironmentIdentityGroupResponse);
+
+  // RevokeEnvironmentIdentityGroup removes one identity group (permanent or
+  // time-bounded) from a Sandbox before expiry and bumps its groups version.
+  // Only organization owners and admins (`can_admin`) may call this.
+  rpc RevokeEnvironmentIdentityGroup(RevokeEnvironmentIdentityGroupRequest) returns (RevokeEnvironmentIdentityGroupResponse);
+
+  // ListIdentityAuditLogs returns newest-first sandbox identity audit entries
+  // for an organization, including group grants, revocations, expiries, and
+  // actors. Only organization owners and admins (`can_admin`) may call this.
+  rpc ListIdentityAuditLogs(ListIdentityAuditLogsRequest) returns (ListIdentityAuditLogsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
   // RegisterIdentityAudience registers a verifier. The audience is stored in
   // its canonical form, and a form or denylist refusal is INVALID_ARGUMENT
   // naming the rule. An audience, or a file name, the organization already
@@ -66,15 +83,32 @@ service SandboxIdentityService {
   rpc MintLocalIdentityToken(MintLocalIdentityTokenRequest) returns (MintLocalIdentityTokenResponse);
 }
 
+// One active identity group grant on a Sandbox. Permanent grants leave
+// `expires_at` unset; time-bounded (JIT) grants set `expires_at`.
+message EnvironmentIdentityGroupGrant {
+  // Bare group name (`[a-z0-9-]`, 1 to 63 characters; never `all`).
+  string group = 1;
+  // Unset for a permanent grant; set for a time-bounded (JIT) grant.
+  google.protobuf.Timestamp expires_at = 2;
+  // The user ID of the organization admin who recorded the grant.
+  string granted_by = 3;
+  // When this grant was recorded.
+  google.protobuf.Timestamp granted_at = 4;
+}
+
 // A Sandbox's groups, stored bare: a token names each as `<org id>:<group>`.
 message EnvironmentIdentityGroups {
   string environment_id = 1;
-  // Sorted. Each is lowercase `[a-z0-9-]`, 1 to 63 characters; at most 32.
+  // Sorted active groups (permanent and unexpired time-bounded). Each is
+  // lowercase `[a-z0-9-]`, 1 to 63 characters; at most 32.
   repeated string groups = 2;
   // Bumped on every change; 0 for a Sandbox whose groups were never set.
   int64 version = 3;
   // Unset for a Sandbox whose groups were never set.
   google.protobuf.Timestamp updated_at = 4;
+  // Active group grants with optional per-group expiry and actor metadata,
+  // sorted by group name.
+  repeated EnvironmentIdentityGroupGrant grants = 5;
 }
 
 message GetEnvironmentIdentityGroupsRequest {
@@ -124,6 +158,70 @@ message SetEnvironmentIdentityGroupsResponse {
   // Everyone who can run code in the Sandbox, by email. Every process in it
   // can use its groups as well.
   repeated IdentityGroupUser can_run_code = 4;
+}
+
+message GrantEnvironmentIdentityGroupRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  // Bare group name (`[a-z0-9-]`, 1 to 63 characters; never `all`).
+  string group = 3;
+  // Optional time-to-live for a time-bounded (JIT) grant: whole seconds from
+  // 1 minute to 24 hours. Unset creates a permanent grant.
+  google.protobuf.Duration ttl = 4;
+}
+
+message GrantEnvironmentIdentityGroupResponse {
+  EnvironmentIdentityGroups groups = 1;
+  // The active grant created or updated.
+  EnvironmentIdentityGroupGrant grant = 2;
+  // False when the group was already permanently granted with no change.
+  bool changed = 3;
+  // Everyone who can run code in the Sandbox, by email.
+  repeated IdentityGroupUser can_run_code = 4;
+}
+
+message RevokeEnvironmentIdentityGroupRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  // Bare group name to revoke (permanent or time-bounded).
+  string group = 3;
+}
+
+message RevokeEnvironmentIdentityGroupResponse {
+  EnvironmentIdentityGroups groups = 1;
+  // False when the Sandbox did not hold this active group.
+  bool changed = 2;
+}
+
+message ListIdentityAuditLogsRequest {
+  string org_id = 1;
+  // Optional environment ID filter.
+  string environment_id = 2;
+  // Optional exact audit action filter (e.g. `identity.groups.changed`).
+  string action = 3;
+  // Maximum number of entries to return (1 to 200; 0 defaults to 50).
+  int32 limit = 4;
+  // Pagination offset (non-negative).
+  int32 offset = 5;
+}
+
+message IdentityAuditLogEntry {
+  string id = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  string action = 3;
+  string actor_user_id = 4;
+  string actor_email = 5;
+  string environment_id = 6;
+  string group = 7;
+  string operation = 8;
+  // Present for time-bounded group grant/revocation events.
+  google.protobuf.Timestamp expires_at = 9;
+  // Serialized JSON metadata recorded with the audit event.
+  string metadata_json = 10;
+}
+
+message ListIdentityAuditLogsResponse {
+  repeated IdentityAuditLogEntry entries = 1;
 }
 
 // The groups an audience may see.

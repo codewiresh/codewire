@@ -24,6 +24,7 @@ mod environments;
 mod github_notice;
 mod github_repositories;
 mod hosts;
+mod identity_audit;
 mod invitations;
 mod live_events;
 mod mesh_networks;
@@ -675,6 +676,8 @@ fn organization_governance_routes() -> Router<AppState> {
             "/{slug}/members/",
             get(organization_governance::members_page),
         )
+        .route("/{slug}/identity-audit", get(slash_redirect))
+        .route("/{slug}/identity-audit/", get(identity_audit::page))
         .route(
             "/{slug}/members/_actions/invite",
             post(organization_governance::invite_member),
@@ -1193,6 +1196,14 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_actions/visibility",
             post(sandbox_settings::update_visibility).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{slug}/{environment_id}/_actions/identity-groups/grant",
+            post(sandbox_settings::grant_identity_group).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{slug}/{environment_id}/_actions/identity-groups/revoke",
+            post(sandbox_settings::revoke_identity_group).layer(DefaultBodyLimit::max(2048)),
         )
 }
 

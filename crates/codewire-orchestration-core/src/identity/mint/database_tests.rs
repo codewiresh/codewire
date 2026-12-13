@@ -70,9 +70,10 @@ async fn db_the_subject_reads_the_sandboxs_standing_groups_and_kill_switches() -
     let result = async {
         seed(&db).await?;
         let store = PgMintStore::from_pool(db.pool.clone());
-        let subject = || store.subject(ENV);
+        let now = Utc::now();
+        let subject = || store.subject(ENV, now);
 
-        ensure!(store.subject("no-such-environment").await?.is_none());
+        ensure!(store.subject("no-such-environment", now).await?.is_none());
         let fresh = subject().await?.ok_or_else(|| anyhow::anyhow!("no subject"))?;
         ensure!(
             fresh
@@ -85,6 +86,7 @@ async fn db_the_subject_reads_the_sandboxs_standing_groups_and_kill_switches() -
                     created_by: CREATOR.into(),
                     name: Some("app".into()),
                     groups: Vec::new(),
+                    expiring_grants: Vec::new(),
                     groups_version: 0,
                 },
             "{fresh:?}"
@@ -112,7 +114,7 @@ async fn db_the_subject_reads_the_sandboxs_standing_groups_and_kill_switches() -
         )
         .await?;
         ensure!(!subject().await?.is_some_and(|s| s.stopped));
-        ensure!(store.subject(OTHER_ENV).await?.is_some_and(|s| s.stopped));
+        ensure!(store.subject(OTHER_ENV, now).await?.is_some_and(|s| s.stopped));
         execute(
             &db,
             &format!(
@@ -250,6 +252,67 @@ async fn db_a_registration_is_its_organizations_and_a_mint_row_holds_no_token() 
                     "minted_at"
                 ],
             "{columns:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_expiring_group_grants_are_included_before_expiry_and_excluded_after() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        let store = PgMintStore::from_pool(db.pool.clone());
+        let granted_at = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")?.to_utc();
+        let expires_at = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:02:00Z")?.to_utc();
+
+        execute(
+            &db,
+            &format!(
+                "INSERT INTO environment_identity_groups (environment_id,groups,version,updated_by) \
+                 VALUES ('{ENV}', ARRAY['data-readers'], 2, '{CREATOR}')"
+            ),
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_identity_group_grants \
+             (environment_id, group_name, granted_by, granted_at, expires_at) \
+             VALUES ($1, 'k8s-dev-admin', $2, $3, $4)",
+        )
+        .bind(ENV)
+        .bind(CREATOR)
+        .bind(granted_at)
+        .bind(expires_at)
+        .execute(&db.pool)
+        .await?;
+
+        let before = store
+            .subject(ENV, granted_at + chrono::Duration::seconds(30))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no subject before expiry"))?;
+        ensure!(before.groups == ["data-readers"]);
+        ensure!(
+            before.expiring_grants
+                == [ExpiringGroupGrant {
+                    group_name: "k8s-dev-admin".into(),
+                    expires_at,
+                }],
+            "expected active expiring grant before expiry: {:?}",
+            before.expiring_grants
+        );
+
+        let after = store
+            .subject(ENV, expires_at)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no subject after expiry"))?;
+        ensure!(after.groups == ["data-readers"]);
+        ensure!(
+            after.expiring_grants.is_empty(),
+            "expired grant must be excluded automatically: {:?}",
+            after.expiring_grants
         );
         Ok(())
     }

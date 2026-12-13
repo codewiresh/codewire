@@ -587,6 +587,7 @@ mod tests {
             network_policies: None,
             tailscale: Some(&connected),
             tailscale_connections: None,
+            identity_groups: None,
             csrf_token: "synthetic-csrf",
         }
         .render()

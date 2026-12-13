@@ -1,20 +1,33 @@
 import {
+  EnvironmentIdentityGroupGrantSchema,
   EnvironmentIdentityGroupsSchema,
   IdentityAudienceGroupsSchema,
   IdentityAudienceSchema,
+  IdentityAuditLogEntrySchema,
   IdentityGroupUserReason,
   IdentityGroupUserSchema,
+  type EnvironmentIdentityGroupGrant as ProtoEnvironmentIdentityGroupGrant,
   type EnvironmentIdentityGroups as ProtoEnvironmentIdentityGroups,
   type IdentityAudience as ProtoIdentityAudience,
+  type IdentityAuditLogEntry as ProtoIdentityAuditLogEntry,
   type IdentityGroupUser as ProtoIdentityGroupUser,
 } from "@codewire/proto-ts/gen/codewire/v1/sandbox_identity_pb";
 import type { SandboxIdentityClient } from "./transport.js";
 import { mapConnectError } from "./types.js";
 
+/** One active identity group grant on a Sandbox. */
+export interface EnvironmentIdentityGroupGrant {
+  group: string;
+  expires_at?: Date;
+  granted_by: string;
+  granted_at?: Date;
+}
+
 /** A Sandbox's identity groups, sorted; a token names each as `<org id>:<group>`. */
 export interface EnvironmentIdentityGroups {
   environment_id: string;
   groups: string[];
+  grants: EnvironmentIdentityGroupGrant[];
   /** Bumped on every change; 0 for a Sandbox whose groups were never set. */
   version: number;
   updated_at?: Date;
@@ -43,6 +56,38 @@ export interface SetEnvironmentIdentityGroupsResult {
   changed: boolean;
   /** Everyone who can run code in the Sandbox; every process in it can use its groups too. */
   can_run_code: IdentityGroupUser[];
+}
+
+export interface GrantEnvironmentIdentityGroupResult {
+  groups: EnvironmentIdentityGroups;
+  grant: EnvironmentIdentityGroupGrant;
+  changed: boolean;
+  can_run_code: IdentityGroupUser[];
+}
+
+export interface RevokeEnvironmentIdentityGroupResult {
+  groups: EnvironmentIdentityGroups;
+  changed: boolean;
+}
+
+export interface ListIdentityAuditLogsOptions {
+  environmentId?: string;
+  action?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface IdentityAuditLogEntry {
+  id: string;
+  timestamp?: Date;
+  action: string;
+  actor_user_id: string;
+  actor_email: string;
+  environment_id: string;
+  group: string;
+  operation: string;
+  expires_at?: Date;
+  metadata_json: string;
 }
 
 /** A verifier the organization registered. */
@@ -82,13 +127,43 @@ function date(timestamp: { seconds: bigint; nanos: number } | undefined): Date |
   return timestamp ? new Date(Number(timestamp.seconds) * 1000 + Math.floor(timestamp.nanos / 1_000_000)) : undefined;
 }
 
+export function fromIdentityGroupGrant(
+  grant: ProtoEnvironmentIdentityGroupGrant | undefined,
+): EnvironmentIdentityGroupGrant {
+  if (!grant) {
+    return { group: "", granted_by: "" };
+  }
+  return {
+    group: grant.group,
+    expires_at: date(grant.expiresAt),
+    granted_by: grant.grantedBy,
+    granted_at: date(grant.grantedAt),
+  };
+}
+
 export function fromIdentityGroups(groups: ProtoEnvironmentIdentityGroups | undefined): EnvironmentIdentityGroups {
   if (!groups) throw new Error("sandbox identity response omitted groups");
   return {
     environment_id: groups.environmentId,
     groups: [...groups.groups],
+    grants: groups.grants.map(fromIdentityGroupGrant),
     version: Number(groups.version),
     updated_at: date(groups.updatedAt),
+  };
+}
+
+export function fromIdentityAuditLogEntry(entry: ProtoIdentityAuditLogEntry): IdentityAuditLogEntry {
+  return {
+    id: entry.id,
+    timestamp: date(entry.timestamp),
+    action: entry.action,
+    actor_user_id: entry.actorUserId,
+    actor_email: entry.actorEmail,
+    environment_id: entry.environmentId,
+    group: entry.group,
+    operation: entry.operation,
+    expires_at: date(entry.expiresAt),
+    metadata_json: entry.metadataJson,
   };
 }
 
@@ -132,14 +207,21 @@ function assertDescriptorCoverage(
 
 /** Throws when a future sandbox identity proto field lacks an SDK mapping. */
 export function assertSandboxIdentityConverterCoverage(): void {
+  assertDescriptorCoverage("group grant", EnvironmentIdentityGroupGrantSchema.fields, [
+    "group", "expires_at", "granted_by", "granted_at",
+  ]);
   assertDescriptorCoverage("groups", EnvironmentIdentityGroupsSchema.fields, [
-    "environment_id", "groups", "version", "updated_at",
+    "environment_id", "groups", "version", "updated_at", "grants",
   ]);
   assertDescriptorCoverage("group user", IdentityGroupUserSchema.fields, ["user_id", "email", "reason"]);
   assertDescriptorCoverage("audience groups", IdentityAudienceGroupsSchema.fields, ["names"]);
   assertDescriptorCoverage("audience", IdentityAudienceSchema.fields, [
     "org_id", "audience", "visible_groups", "lifetime", "claim_created_by", "claim_environment_name",
     "file_name", "version", "created_by", "created_at",
+  ]);
+  assertDescriptorCoverage("audit entry", IdentityAuditLogEntrySchema.fields, [
+    "id", "timestamp", "action", "actor_user_id", "actor_email", "environment_id",
+    "group", "operation", "expires_at", "metadata_json",
   ]);
 }
 
@@ -178,6 +260,63 @@ export class SandboxIdentity {
         changed: response.changed,
         can_run_code: response.canRunCode.map(fromIdentityGroupUser),
       };
+    } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
+  /** Grants one identity group to a Sandbox, permanently when `ttlSeconds` is omitted or time-bounded (1m–24h) when set. */
+  async grantGroup(
+    environmentId: string,
+    group: string,
+    ttlSeconds?: number,
+  ): Promise<GrantEnvironmentIdentityGroupResult> {
+    try {
+      const response = await this.client.grantEnvironmentIdentityGroup({
+        orgId: resolveOrgId(this.orgId),
+        environmentId,
+        group,
+        ttl: ttlSeconds === undefined ? undefined : { seconds: BigInt(ttlSeconds), nanos: 0 },
+      });
+      return {
+        groups: fromIdentityGroups(response.groups),
+        grant: fromIdentityGroupGrant(response.grant),
+        changed: response.changed,
+        can_run_code: response.canRunCode.map(fromIdentityGroupUser),
+      };
+    } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
+  /** Revokes one identity group (permanent or time-bounded) from a Sandbox. */
+  async revokeGroup(environmentId: string, group: string): Promise<RevokeEnvironmentIdentityGroupResult> {
+    try {
+      const response = await this.client.revokeEnvironmentIdentityGroup({
+        orgId: resolveOrgId(this.orgId),
+        environmentId,
+        group,
+      });
+      return {
+        groups: fromIdentityGroups(response.groups),
+        changed: response.changed,
+      };
+    } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
+  /** Lists organization-scoped sandbox identity audit entries. */
+  async listAuditLogs(options: ListIdentityAuditLogsOptions = {}): Promise<IdentityAuditLogEntry[]> {
+    try {
+      const response = await this.client.listIdentityAuditLogs({
+        orgId: resolveOrgId(this.orgId),
+        environmentId: options.environmentId ?? "",
+        action: options.action ?? "",
+        limit: options.limit ?? 0,
+        offset: options.offset ?? 0,
+      });
+      return response.entries.map(fromIdentityAuditLogEntry);
     } catch (error) {
       throw mapConnectError(error);
     }

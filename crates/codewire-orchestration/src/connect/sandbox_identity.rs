@@ -6,14 +6,18 @@ use std::sync::Arc;
 use buffa_types::{Duration, Timestamp};
 use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
-    EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
-    GetEnvironmentIdentityGroupsResponse, IdentityAudience, IdentityAudienceGroups,
-    IdentityGroupUser, IdentityGroupUserReason, ListIdentityAudiencesRequest,
-    ListIdentityAudiencesResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse,
+    EnvironmentIdentityGroupGrant, EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
+    GetEnvironmentIdentityGroupsResponse, GrantEnvironmentIdentityGroupRequest,
+    GrantEnvironmentIdentityGroupResponse, IdentityAudience, IdentityAudienceGroups,
+    IdentityAuditLogEntry, IdentityGroupUser, IdentityGroupUserReason,
+    ListIdentityAudiencesRequest, ListIdentityAudiencesResponse, ListIdentityAuditLogsRequest,
+    ListIdentityAuditLogsResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse,
     RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse,
     RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest,
-    ResumeIdentityMintingResponse, SandboxIdentityService, SetEnvironmentIdentityGroupsRequest,
-    SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse,
+    ResumeIdentityMintingResponse, RevokeEnvironmentIdentityGroupRequest,
+    RevokeEnvironmentIdentityGroupResponse, SandboxIdentityService,
+    SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse,
+    StopIdentityMintingRequest, StopIdentityMintingResponse,
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult};
@@ -23,8 +27,12 @@ use sqlx::PgPool;
 use crate::api::identity::audiences::{
     AudienceRequest, AudienceView, list_audiences, register_audience, remove_audience,
 };
+use crate::api::identity::audit_logs::{
+    IdentityAuditEntry, ListIdentityAuditParams, list_identity_audit_logs,
+};
 use crate::api::identity::groups::{
-    CodeRunner, CodeRunnerReason, GroupsView, get_groups, set_groups,
+    CodeRunner, CodeRunnerReason, GroupGrantView, GroupsView, get_groups, grant_group,
+    revoke_group, set_groups,
 };
 use crate::api::identity::stops::{StopTarget, resume_minting, stop_minting};
 use crate::identity::audience::AudienceDenylist;
@@ -87,6 +95,88 @@ impl SandboxIdentityService for SandboxIdentityConnectService {
             previous_groups: outcome.previous,
             changed: outcome.changed,
             can_run_code: outcome.can_run_code.into_iter().map(proto_runner).collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn grant_environment_identity_group(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GrantEnvironmentIdentityGroupRequest>,
+    ) -> ServiceResult<GrantEnvironmentIdentityGroupResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.to_owned_message();
+        let ttl = request
+            .ttl
+            .as_option()
+            .map(grant_ttl)
+            .transpose()
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let outcome = grant_group(
+            &self.pool,
+            &user,
+            &request.org_id,
+            &request.environment_id,
+            &request.group,
+            ttl,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(GrantEnvironmentIdentityGroupResponse {
+            groups: Some(proto_groups(outcome.groups)).into(),
+            grant: Some(proto_grant(outcome.grant)).into(),
+            changed: outcome.changed,
+            can_run_code: outcome.can_run_code.into_iter().map(proto_runner).collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn revoke_environment_identity_group(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, RevokeEnvironmentIdentityGroupRequest>,
+    ) -> ServiceResult<RevokeEnvironmentIdentityGroupResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let outcome = revoke_group(
+            &self.pool,
+            &user,
+            request.org_id,
+            request.environment_id,
+            request.group,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(RevokeEnvironmentIdentityGroupResponse {
+            groups: Some(proto_groups(outcome.groups)).into(),
+            changed: outcome.changed,
+            ..Default::default()
+        })
+    }
+
+    async fn list_identity_audit_logs(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ListIdentityAuditLogsRequest>,
+    ) -> ServiceResult<ListIdentityAuditLogsResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let entries = list_identity_audit_logs(
+            &self.pool,
+            &user,
+            request.org_id,
+            ListIdentityAuditParams {
+                environment_id: (!request.environment_id.is_empty())
+                    .then_some(request.environment_id),
+                action: (!request.action.is_empty()).then_some(request.action),
+                limit: request.limit,
+                offset: request.offset,
+            },
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ListIdentityAuditLogsResponse {
+            entries: entries.into_iter().map(proto_audit_entry).collect(),
             ..Default::default()
         })
     }
@@ -289,11 +379,37 @@ fn lifetime(value: &Duration) -> AppResult<std::time::Duration> {
         .map_err(|_| invalid())
 }
 
+/// A requested JIT group grant TTL, in whole seconds; its range is checked
+/// with the rest of the grant.
+fn grant_ttl(value: &Duration) -> AppResult<std::time::Duration> {
+    let invalid = || AppError::Coded {
+        status: axum::http::StatusCode::BAD_REQUEST,
+        code: "invalid_identity_group_ttl",
+        detail: "a group grant TTL is whole seconds from 1 minute to 24 hours".into(),
+    };
+    if value.nanos != 0 {
+        return Err(invalid());
+    }
+    u64::try_from(value.seconds)
+        .map(std::time::Duration::from_secs)
+        .map_err(|_| invalid())
+}
+
 fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
     Timestamp::from_unix(
         value.timestamp(),
         i32::try_from(value.timestamp_subsec_nanos()).unwrap_or_default(),
     )
+}
+
+fn proto_grant(grant: GroupGrantView) -> EnvironmentIdentityGroupGrant {
+    EnvironmentIdentityGroupGrant {
+        group: grant.group,
+        expires_at: grant.expires_at.map(proto_timestamp).into(),
+        granted_by: grant.granted_by,
+        granted_at: grant.granted_at.map(proto_timestamp).into(),
+        ..Default::default()
+    }
 }
 
 fn proto_groups(view: GroupsView) -> EnvironmentIdentityGroups {
@@ -302,6 +418,23 @@ fn proto_groups(view: GroupsView) -> EnvironmentIdentityGroups {
         groups: view.groups,
         version: view.version,
         updated_at: view.updated_at.map(proto_timestamp).into(),
+        grants: view.grants.into_iter().map(proto_grant).collect(),
+        ..Default::default()
+    }
+}
+
+fn proto_audit_entry(entry: IdentityAuditEntry) -> IdentityAuditLogEntry {
+    IdentityAuditLogEntry {
+        id: entry.id,
+        timestamp: Some(proto_timestamp(entry.timestamp)).into(),
+        action: entry.action,
+        actor_user_id: entry.actor_user_id,
+        actor_email: entry.actor_email,
+        environment_id: entry.environment_id,
+        group: entry.group,
+        operation: entry.operation,
+        expires_at: entry.expires_at.map(proto_timestamp).into(),
+        metadata_json: entry.metadata_json,
         ..Default::default()
     }
 }

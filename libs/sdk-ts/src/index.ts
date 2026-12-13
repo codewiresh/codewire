@@ -172,11 +172,16 @@ export type {
 } from "./network-policies.js";
 export { SandboxIdentity } from "./sandbox-identity.js";
 export type {
+  EnvironmentIdentityGroupGrant,
   EnvironmentIdentityGroups,
+  GrantEnvironmentIdentityGroupResult,
   IdentityAudience,
+  IdentityAuditLogEntry,
   IdentityGroupUser,
   IdentityGroupUserReasonName,
+  ListIdentityAuditLogsOptions,
   RegisterIdentityAudienceOptions,
+  RevokeEnvironmentIdentityGroupResult,
   SetEnvironmentIdentityGroupsResult,
 } from "./sandbox-identity.js";
 export { Audit } from "./audit.js";

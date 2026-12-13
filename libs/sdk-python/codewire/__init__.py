@@ -65,9 +65,13 @@ from codewire.network_policies import (
     NetworkPolicyRule,
 )
 from codewire.sandbox_identity import (
+    EnvironmentIdentityGroupGrant,
     EnvironmentIdentityGroups,
+    GrantEnvironmentIdentityGroupResult,
     IdentityAudience,
+    IdentityAuditLogEntry,
     IdentityGroupUser,
+    RevokeEnvironmentIdentityGroupResult,
     SandboxIdentity,
     SetEnvironmentIdentityGroupsResult,
 )
@@ -167,9 +171,13 @@ __all__ = [
     "NetworkPolicy",
     "NetworkPolicyRule",
     "SandboxIdentity",
+    "EnvironmentIdentityGroupGrant",
     "EnvironmentIdentityGroups",
+    "GrantEnvironmentIdentityGroupResult",
     "IdentityAudience",
+    "IdentityAuditLogEntry",
     "IdentityGroupUser",
+    "RevokeEnvironmentIdentityGroupResult",
     "SetEnvironmentIdentityGroupsResult",
     "Audit",
     "AuditAccess",

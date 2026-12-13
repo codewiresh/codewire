@@ -2161,8 +2161,9 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // before their Sandbox row is removed (0099, #6819).
             "environment_checkpoints:no_action",
             "environment_egress_records:cascade",
-            // A Sandbox's identity groups and its stop go with it (0050,
-            // #4663).
+            // A Sandbox's identity groups, JIT group grants and its stop go
+            // with it (0050 #4663, 0121 #7467).
+            "environment_identity_group_grants:cascade",
             "environment_identity_groups:cascade",
             "environment_inbound_channels:cascade",
             "environment_lifecycle_journal:cascade",

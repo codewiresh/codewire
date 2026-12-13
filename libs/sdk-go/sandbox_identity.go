@@ -11,11 +11,23 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// EnvironmentIdentityGroupGrant is one active identity group grant on a
+// Sandbox. Permanent grants leave ExpiresAt nil; time-bounded (JIT) grants set
+// ExpiresAt to an RFC 3339 timestamp.
+type EnvironmentIdentityGroupGrant struct {
+	Group     string  `json:"group"`
+	ExpiresAt *string `json:"expires_at,omitempty"`
+	GrantedBy string  `json:"granted_by"`
+	GrantedAt *string `json:"granted_at,omitempty"`
+}
+
 // EnvironmentIdentityGroups is a Sandbox's identity groups, sorted; a token
 // names each as "<org id>:<group>" (#4663).
 type EnvironmentIdentityGroups struct {
 	EnvironmentID string   `json:"environment_id"`
 	Groups        []string `json:"groups"`
+	// Grants holds each active group grant with optional expiry and actor metadata.
+	Grants []EnvironmentIdentityGroupGrant `json:"grants"`
 	// Version is bumped on every change; 0 for a Sandbox whose groups were
 	// never set.
 	Version int64 `json:"version"`
@@ -41,6 +53,45 @@ type SetEnvironmentIdentityGroupsResult struct {
 	// Changed is false when the new set equals the old one.
 	Changed    bool                `json:"changed"`
 	CanRunCode []IdentityGroupUser `json:"can_run_code"`
+}
+
+// GrantEnvironmentIdentityGroupResult is the result of granting one identity
+// group (permanent or time-bounded) to a Sandbox.
+type GrantEnvironmentIdentityGroupResult struct {
+	Groups     EnvironmentIdentityGroups     `json:"groups"`
+	Grant      EnvironmentIdentityGroupGrant `json:"grant"`
+	Changed    bool                          `json:"changed"`
+	CanRunCode []IdentityGroupUser           `json:"can_run_code"`
+}
+
+// RevokeEnvironmentIdentityGroupResult is the result of revoking one identity
+// group from a Sandbox.
+type RevokeEnvironmentIdentityGroupResult struct {
+	Groups  EnvironmentIdentityGroups `json:"groups"`
+	Changed bool                      `json:"changed"`
+}
+
+// ListIdentityAuditLogsOptions filters organization-scoped sandbox identity
+// audit entries.
+type ListIdentityAuditLogsOptions struct {
+	EnvironmentID string
+	Action        string
+	Limit         int32
+	Offset        int32
+}
+
+// IdentityAuditLogEntry is one organization-scoped sandbox identity audit row.
+type IdentityAuditLogEntry struct {
+	ID            string  `json:"id"`
+	Timestamp     *string `json:"timestamp,omitempty"`
+	Action        string  `json:"action"`
+	ActorUserID   string  `json:"actor_user_id"`
+	ActorEmail    string  `json:"actor_email"`
+	EnvironmentID string  `json:"environment_id"`
+	Group         string  `json:"group"`
+	Operation     string  `json:"operation"`
+	ExpiresAt     *string `json:"expires_at,omitempty"`
+	MetadataJSON  string  `json:"metadata_json"`
 }
 
 // IdentityAudience is a verifier the organization registered, in its
@@ -83,13 +134,44 @@ func rfc3339(value *timestamppb.Timestamp) *string {
 	return &formatted
 }
 
+func fromProtoIdentityGroupGrant(grant *codewirev1.EnvironmentIdentityGroupGrant) EnvironmentIdentityGroupGrant {
+	if grant == nil {
+		return EnvironmentIdentityGroupGrant{}
+	}
+	return EnvironmentIdentityGroupGrant{
+		Group:     grant.GetGroup(),
+		ExpiresAt: rfc3339(grant.GetExpiresAt()),
+		GrantedBy: grant.GetGrantedBy(),
+		GrantedAt: rfc3339(grant.GetGrantedAt()),
+	}
+}
+
 func fromProtoIdentityGroups(groups *codewirev1.EnvironmentIdentityGroups) (*EnvironmentIdentityGroups, error) {
 	if groups == nil {
 		return nil, fmt.Errorf("codewire: sandbox identity response omitted groups")
 	}
+	grants := make([]EnvironmentIdentityGroupGrant, 0, len(groups.GetGrants()))
+	for _, grant := range groups.GetGrants() {
+		grants = append(grants, fromProtoIdentityGroupGrant(grant))
+	}
 	return &EnvironmentIdentityGroups{EnvironmentID: groups.GetEnvironmentId(),
-		Groups: append([]string{}, groups.GetGroups()...), Version: groups.GetVersion(),
+		Groups: append([]string{}, groups.GetGroups()...), Grants: grants, Version: groups.GetVersion(),
 		UpdatedAt: rfc3339(groups.GetUpdatedAt())}, nil
+}
+
+func fromProtoIdentityAuditEntry(entry *codewirev1.IdentityAuditLogEntry) IdentityAuditLogEntry {
+	return IdentityAuditLogEntry{
+		ID:            entry.GetId(),
+		Timestamp:     rfc3339(entry.GetTimestamp()),
+		Action:        entry.GetAction(),
+		ActorUserID:   entry.GetActorUserId(),
+		ActorEmail:    entry.GetActorEmail(),
+		EnvironmentID: entry.GetEnvironmentId(),
+		Group:         entry.GetGroup(),
+		Operation:     entry.GetOperation(),
+		ExpiresAt:     rfc3339(entry.GetExpiresAt()),
+		MetadataJSON:  entry.GetMetadataJson(),
+	}
 }
 
 func fromProtoIdentityAudience(audience *codewirev1.IdentityAudience) (*IdentityAudience, error) {
@@ -111,9 +193,9 @@ func fromProtoIdentityAudience(audience *codewirev1.IdentityAudience) (*Identity
 }
 
 var identityGroupUserReasons = map[codewirev1.IdentityGroupUserReason]string{
-	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_CREATOR:            "creator",
-	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_OWNER_GRANT:        "owner_grant",
-	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_OPERATOR_GRANT:     "operator_grant",
+	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_CREATOR:             "creator",
+	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_OWNER_GRANT:         "owner_grant",
+	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_OPERATOR_GRANT:      "operator_grant",
 	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_ORGANIZATION_ADMIN:  "organization_admin",
 	codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_ORGANIZATION_MEMBER: "organization_member",
 }
@@ -158,6 +240,88 @@ func (s *SandboxIdentityService) SetGroups(ctx context.Context, environmentID st
 		result.CanRunCode = append(result.CanRunCode, IdentityGroupUser{UserID: user.GetUserId(), Email: user.GetEmail(), Reason: reason})
 	}
 	return result, nil
+}
+
+// GrantGroup grants one identity group to a Sandbox. A zero ttl creates a
+// permanent grant; a positive ttl (1m to 24h) creates a time-bounded (JIT) grant.
+func (s *SandboxIdentityService) GrantGroup(ctx context.Context, environmentID string, group string, ttl time.Duration) (*GrantEnvironmentIdentityGroupResult, error) {
+	orgID, err := s.client.resolveOrgID()
+	if err != nil {
+		return nil, err
+	}
+	request := &codewirev1.GrantEnvironmentIdentityGroupRequest{
+		OrgId: orgID, EnvironmentId: environmentID, Group: group,
+	}
+	if ttl != 0 {
+		request.Ttl = durationpb.New(ttl)
+	}
+	response, err := s.client.sandboxIdentity.GrantEnvironmentIdentityGroup(ctx, connect.NewRequest(request))
+	if err != nil {
+		return nil, connectSDKError(err)
+	}
+	stored, err := fromProtoIdentityGroups(response.Msg.GetGroups())
+	if err != nil {
+		return nil, err
+	}
+	result := &GrantEnvironmentIdentityGroupResult{
+		Groups:     *stored,
+		Grant:      fromProtoIdentityGroupGrant(response.Msg.GetGrant()),
+		Changed:    response.Msg.GetChanged(),
+		CanRunCode: []IdentityGroupUser{},
+	}
+	for _, user := range response.Msg.GetCanRunCode() {
+		reason, ok := identityGroupUserReasons[user.GetReason()]
+		if !ok {
+			reason = "unknown"
+		}
+		result.CanRunCode = append(result.CanRunCode, IdentityGroupUser{UserID: user.GetUserId(), Email: user.GetEmail(), Reason: reason})
+	}
+	return result, nil
+}
+
+// RevokeGroup removes one identity group (permanent or time-bounded) from a Sandbox.
+func (s *SandboxIdentityService) RevokeGroup(ctx context.Context, environmentID string, group string) (*RevokeEnvironmentIdentityGroupResult, error) {
+	orgID, err := s.client.resolveOrgID()
+	if err != nil {
+		return nil, err
+	}
+	response, err := s.client.sandboxIdentity.RevokeEnvironmentIdentityGroup(ctx, connect.NewRequest(&codewirev1.RevokeEnvironmentIdentityGroupRequest{
+		OrgId: orgID, EnvironmentId: environmentID, Group: group,
+	}))
+	if err != nil {
+		return nil, connectSDKError(err)
+	}
+	stored, err := fromProtoIdentityGroups(response.Msg.GetGroups())
+	if err != nil {
+		return nil, err
+	}
+	return &RevokeEnvironmentIdentityGroupResult{
+		Groups:  *stored,
+		Changed: response.Msg.GetChanged(),
+	}, nil
+}
+
+// ListAuditLogs returns newest-first sandbox identity audit entries for the organization.
+func (s *SandboxIdentityService) ListAuditLogs(ctx context.Context, options ListIdentityAuditLogsOptions) ([]IdentityAuditLogEntry, error) {
+	orgID, err := s.client.resolveOrgID()
+	if err != nil {
+		return nil, err
+	}
+	response, err := s.client.sandboxIdentity.ListIdentityAuditLogs(ctx, connect.NewRequest(&codewirev1.ListIdentityAuditLogsRequest{
+		OrgId:         orgID,
+		EnvironmentId: options.EnvironmentID,
+		Action:        options.Action,
+		Limit:         options.Limit,
+		Offset:        options.Offset,
+	}))
+	if err != nil {
+		return nil, connectSDKError(err)
+	}
+	entries := make([]IdentityAuditLogEntry, 0, len(response.Msg.GetEntries()))
+	for _, entry := range response.Msg.GetEntries() {
+		entries = append(entries, fromProtoIdentityAuditEntry(entry))
+	}
+	return entries, nil
 }
 
 // RegisterAudience registers a verifier. The server stores it in its

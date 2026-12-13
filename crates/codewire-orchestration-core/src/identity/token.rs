@@ -183,7 +183,23 @@ impl UnsignedToken {
     /// The token for `subject`, issued at `issued_at` (Unix seconds) with
     /// `jti`, to be signed by `key`.
     pub(crate) fn new(subject: &TokenSubject, key: SigningKey, issued_at: i64, jti: &str) -> Self {
-        let expires_at = issued_at.saturating_add(subject.lifetime_seconds);
+        Self::new_with_expiry_cap(subject, key, issued_at, jti, None)
+    }
+
+    /// Like [`Self::new`], clamping `exp` to `max_expires_at` when an included
+    /// time-bounded group grant expires sooner than the registration lifetime.
+    pub(crate) fn new_with_expiry_cap(
+        subject: &TokenSubject,
+        key: SigningKey,
+        issued_at: i64,
+        jti: &str,
+        max_expires_at: Option<i64>,
+    ) -> Self {
+        let unclamped = issued_at.saturating_add(subject.lifetime_seconds);
+        let expires_at = match max_expires_at {
+            Some(cap) => unclamped.min(cap).max(issued_at.saturating_add(1)),
+            None => unclamped,
+        };
         let header = Header {
             alg: "ES256",
             kid: key.kid(),

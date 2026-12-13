@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .sandbox_identity_pb2 import GetEnvironmentIdentityGroupsRequest, GetEnvironmentIdentityGroupsResponse, ListIdentityAudiencesRequest, ListIdentityAudiencesResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse, RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse, RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest, ResumeIdentityMintingResponse, SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse
+from .sandbox_identity_pb2 import GetEnvironmentIdentityGroupsRequest, GetEnvironmentIdentityGroupsResponse, GrantEnvironmentIdentityGroupRequest, GrantEnvironmentIdentityGroupResponse, ListIdentityAudiencesRequest, ListIdentityAudiencesResponse, ListIdentityAuditLogsRequest, ListIdentityAuditLogsResponse, MintLocalIdentityTokenRequest, MintLocalIdentityTokenResponse, RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse, RemoveIdentityAudienceRequest, RemoveIdentityAudienceResponse, ResumeIdentityMintingRequest, ResumeIdentityMintingResponse, RevokeEnvironmentIdentityGroupRequest, RevokeEnvironmentIdentityGroupResponse, SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse, StopIdentityMintingRequest, StopIdentityMintingResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -39,6 +39,15 @@ class SandboxIdentityService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def set_environment_identity_groups(self, request: SetEnvironmentIdentityGroupsRequest, ctx: RequestContext[SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse]) -> SetEnvironmentIdentityGroupsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def grant_environment_identity_group(self, request: GrantEnvironmentIdentityGroupRequest, ctx: RequestContext[GrantEnvironmentIdentityGroupRequest, GrantEnvironmentIdentityGroupResponse]) -> GrantEnvironmentIdentityGroupResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def revoke_environment_identity_group(self, request: RevokeEnvironmentIdentityGroupRequest, ctx: RequestContext[RevokeEnvironmentIdentityGroupRequest, RevokeEnvironmentIdentityGroupResponse]) -> RevokeEnvironmentIdentityGroupResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def list_identity_audit_logs(self, request: ListIdentityAuditLogsRequest, ctx: RequestContext[ListIdentityAuditLogsRequest, ListIdentityAuditLogsResponse]) -> ListIdentityAuditLogsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def register_identity_audience(self, request: RegisterIdentityAudienceRequest, ctx: RequestContext[RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse]) -> RegisterIdentityAudienceResponse:
@@ -92,6 +101,36 @@ class SandboxIdentityServiceASGIApplication(ConnectASGIApplication[SandboxIdenti
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.set_environment_identity_groups,
+                ),
+                "/codewire.v1.SandboxIdentityService/GrantEnvironmentIdentityGroup": Endpoint.unary(
+                    method=MethodInfo(
+                        name="GrantEnvironmentIdentityGroup",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=GrantEnvironmentIdentityGroupRequest,
+                        output=GrantEnvironmentIdentityGroupResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.grant_environment_identity_group,
+                ),
+                "/codewire.v1.SandboxIdentityService/RevokeEnvironmentIdentityGroup": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RevokeEnvironmentIdentityGroup",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=RevokeEnvironmentIdentityGroupRequest,
+                        output=RevokeEnvironmentIdentityGroupResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.revoke_environment_identity_group,
+                ),
+                "/codewire.v1.SandboxIdentityService/ListIdentityAuditLogs": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ListIdentityAuditLogs",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=ListIdentityAuditLogsRequest,
+                        output=ListIdentityAuditLogsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.list_identity_audit_logs,
                 ),
                 "/codewire.v1.SandboxIdentityService/RegisterIdentityAudience": Endpoint.unary(
                     method=MethodInfo(
@@ -233,6 +272,68 @@ class SandboxIdentityServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def grant_environment_identity_group(
+        self,
+        request: GrantEnvironmentIdentityGroupRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> GrantEnvironmentIdentityGroupResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GrantEnvironmentIdentityGroup",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=GrantEnvironmentIdentityGroupRequest,
+                output=GrantEnvironmentIdentityGroupResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def revoke_environment_identity_group(
+        self,
+        request: RevokeEnvironmentIdentityGroupRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RevokeEnvironmentIdentityGroupResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RevokeEnvironmentIdentityGroup",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=RevokeEnvironmentIdentityGroupRequest,
+                output=RevokeEnvironmentIdentityGroupResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def list_identity_audit_logs(
+        self,
+        request: ListIdentityAuditLogsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListIdentityAuditLogsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListIdentityAuditLogs",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=ListIdentityAuditLogsRequest,
+                output=ListIdentityAuditLogsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
     async def register_identity_audience(
         self,
         request: RegisterIdentityAudienceRequest,
@@ -362,6 +463,15 @@ class SandboxIdentityServiceSync(Protocol):
     def set_environment_identity_groups(self, request: SetEnvironmentIdentityGroupsRequest, ctx: RequestContext[SetEnvironmentIdentityGroupsRequest, SetEnvironmentIdentityGroupsResponse]) -> SetEnvironmentIdentityGroupsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def grant_environment_identity_group(self, request: GrantEnvironmentIdentityGroupRequest, ctx: RequestContext[GrantEnvironmentIdentityGroupRequest, GrantEnvironmentIdentityGroupResponse]) -> GrantEnvironmentIdentityGroupResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def revoke_environment_identity_group(self, request: RevokeEnvironmentIdentityGroupRequest, ctx: RequestContext[RevokeEnvironmentIdentityGroupRequest, RevokeEnvironmentIdentityGroupResponse]) -> RevokeEnvironmentIdentityGroupResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def list_identity_audit_logs(self, request: ListIdentityAuditLogsRequest, ctx: RequestContext[ListIdentityAuditLogsRequest, ListIdentityAuditLogsResponse]) -> ListIdentityAuditLogsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def register_identity_audience(self, request: RegisterIdentityAudienceRequest, ctx: RequestContext[RegisterIdentityAudienceRequest, RegisterIdentityAudienceResponse]) -> RegisterIdentityAudienceResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -411,6 +521,36 @@ class SandboxIdentityServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.set_environment_identity_groups,
+                ),
+                "/codewire.v1.SandboxIdentityService/GrantEnvironmentIdentityGroup": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="GrantEnvironmentIdentityGroup",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=GrantEnvironmentIdentityGroupRequest,
+                        output=GrantEnvironmentIdentityGroupResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.grant_environment_identity_group,
+                ),
+                "/codewire.v1.SandboxIdentityService/RevokeEnvironmentIdentityGroup": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RevokeEnvironmentIdentityGroup",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=RevokeEnvironmentIdentityGroupRequest,
+                        output=RevokeEnvironmentIdentityGroupResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.revoke_environment_identity_group,
+                ),
+                "/codewire.v1.SandboxIdentityService/ListIdentityAuditLogs": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ListIdentityAuditLogs",
+                        service_name="codewire.v1.SandboxIdentityService",
+                        input=ListIdentityAuditLogsRequest,
+                        output=ListIdentityAuditLogsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.list_identity_audit_logs,
                 ),
                 "/codewire.v1.SandboxIdentityService/RegisterIdentityAudience": EndpointSync.unary(
                     method=MethodInfo(
@@ -549,6 +689,65 @@ class SandboxIdentityServiceClientSync(ConnectClientSync):
             ),
             headers=headers,
             timeout_ms=timeout_ms,
+        )
+    def grant_environment_identity_group(
+        self,
+        request: GrantEnvironmentIdentityGroupRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> GrantEnvironmentIdentityGroupResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GrantEnvironmentIdentityGroup",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=GrantEnvironmentIdentityGroupRequest,
+                output=GrantEnvironmentIdentityGroupResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def revoke_environment_identity_group(
+        self,
+        request: RevokeEnvironmentIdentityGroupRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RevokeEnvironmentIdentityGroupResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RevokeEnvironmentIdentityGroup",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=RevokeEnvironmentIdentityGroupRequest,
+                output=RevokeEnvironmentIdentityGroupResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def list_identity_audit_logs(
+        self,
+        request: ListIdentityAuditLogsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListIdentityAuditLogsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListIdentityAuditLogs",
+                service_name="codewire.v1.SandboxIdentityService",
+                input=ListIdentityAuditLogsRequest,
+                output=ListIdentityAuditLogsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
         )
     def register_identity_audience(
         self,

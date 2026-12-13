@@ -4,8 +4,9 @@
 //! code in the Sandbox, and a grant of `operator` or `owner` on a Sandbox
 //! with groups needs an admin.
 
+use super::audit_logs::{ListIdentityAuditParams, list_identity_audit_logs};
 use super::database_test_support::*;
-use super::groups::{CodeRunnerReason, get_groups, set_groups};
+use super::groups::{CodeRunnerReason, get_groups, grant_group, revoke_group, set_groups};
 use crate::api::env_access::{GrantAccessBody, grant_environment_access_core};
 
 fn names(list: &[&str]) -> Vec<String> {
@@ -475,6 +476,198 @@ async fn db_granting_operator_or_owner_on_a_grouped_sandbox_needs_an_admin() -> 
             )
         });
         anyhow::ensure!(grants == expected, "one row per grant: {grants:?}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_jit_group_grant_expiry_revocation_non_admin_refusal_and_org_audit() -> anyhow::Result<()>
+{
+    let db = TestDatabase::create().await?;
+    let result = async {
+        organization(&db, "jit-org").await?;
+        organization(&db, "jit-other").await?;
+        environment(&db, "jit-env", "jit-org", "jit-org-alice").await?;
+        let state = crate::api::test_state::offline(db.pool.clone()).await;
+        let admin = session("jit-org-admin");
+        let alice = session("jit-org-alice");
+
+        // 1. Non-admin (including creator) cannot grant, revoke, or view org identity audit.
+        let refused_grant = bounded(grant_group(
+            &db.pool,
+            &alice,
+            "jit-org",
+            "jit-env",
+            "k8s-dev-admin",
+            Some(std::time::Duration::from_secs(3600)),
+        ))
+        .await?;
+        anyhow::ensure!(code(refused_grant.unwrap_err()) == "not_identity_admin");
+
+        let refused_revoke = bounded(revoke_group(
+            &db.pool,
+            &alice,
+            "jit-org",
+            "jit-env",
+            "k8s-dev-admin",
+        ))
+        .await?;
+        anyhow::ensure!(code(refused_revoke.unwrap_err()) == "not_identity_admin");
+
+        let refused_audit = bounded(list_identity_audit_logs(
+            &db.pool,
+            &alice,
+            "jit-org",
+            ListIdentityAuditParams::default(),
+        ))
+        .await?;
+        anyhow::ensure!(code(refused_audit.unwrap_err()) == "not_identity_admin");
+
+        // 2. TTL bounds are enforced (1m..=24h).
+        for bad_secs in [0_u64, 59, 86_401] {
+            let refused_ttl = bounded(grant_group(
+                &db.pool,
+                &admin,
+                "jit-org",
+                "jit-env",
+                "k8s-dev-admin",
+                Some(std::time::Duration::from_secs(bad_secs)),
+            ))
+            .await?;
+            anyhow::ensure!(
+                code(refused_ttl.unwrap_err()) == "invalid_identity_group_ttl",
+                "ttl={bad_secs}s"
+            );
+        }
+
+        // 3. Admin grants a time-bounded group (2h).
+        let granted = bounded(grant_group(
+            &db.pool,
+            &admin,
+            "jit-org",
+            "jit-env",
+            "k8s-dev-admin",
+            Some(std::time::Duration::from_secs(7200)),
+        ))
+        .await??;
+        anyhow::ensure!(granted.changed);
+        anyhow::ensure!(granted.groups.groups == names(&["k8s-dev-admin"]));
+        anyhow::ensure!(granted.groups.version == 1);
+        let grant_expiry = granted
+            .grant
+            .expires_at
+            .ok_or_else(|| anyhow::anyhow!("expected expires_at on JIT grant"))?;
+        anyhow::ensure!(granted.grant.granted_by == "jit-org-admin");
+
+        // get_groups returns the active JIT grant with expires_at and granted_by.
+        let read = bounded(get_groups(&db.pool, &alice, "jit-org", "jit-env")).await??;
+        anyhow::ensure!(read.groups == names(&["k8s-dev-admin"]));
+        anyhow::ensure!(read.grants.len() == 1);
+        anyhow::ensure!(read.grants[0].group == "k8s-dev-admin");
+        anyhow::ensure!(read.grants[0].expires_at == Some(grant_expiry));
+        anyhow::ensure!(read.grants[0].granted_by == "jit-org-admin");
+
+        // Active JIT group activates the admin gate on operator/owner access grants.
+        let refused_operator = bounded(grant_environment_access_core(
+            &state,
+            &alice,
+            "jit-org",
+            "jit-env",
+            grant_body("jit-org-bob", "operator"),
+        ))
+        .await?;
+        anyhow::ensure!(code(refused_operator.unwrap_err()) == "identity_groups_need_admin");
+
+        // 4. Audit row and org audit view record actor, group, and expires_at.
+        let rows = audits(&db, "identity.groups.changed").await?;
+        anyhow::ensure!(rows.len() == 1);
+        anyhow::ensure!(rows[0].user_id.as_deref() == Some("jit-org-admin"));
+        let meta = rows[0]
+            .metadata
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing audit metadata"))?;
+        anyhow::ensure!(meta["group"] == "k8s-dev-admin");
+        anyhow::ensure!(meta["operation"] == "grant");
+        anyhow::ensure!(meta["granted_by"] == "jit-org-admin");
+        anyhow::ensure!(meta["ttl_seconds"] == 7200);
+        anyhow::ensure!(meta["expires_at"].as_str().is_some());
+
+        let org_audit = bounded(list_identity_audit_logs(
+            &db.pool,
+            &admin,
+            "jit-org",
+            ListIdentityAuditParams {
+                environment_id: Some("jit-env"),
+                ..Default::default()
+            },
+        ))
+        .await??;
+        anyhow::ensure!(org_audit.len() == 1, "{org_audit:?}");
+        anyhow::ensure!(org_audit[0].action == "identity.groups.changed");
+        anyhow::ensure!(org_audit[0].actor_user_id == "jit-org-admin");
+        anyhow::ensure!(org_audit[0].actor_email == "jit-org-admin@example.test");
+        anyhow::ensure!(org_audit[0].group == "k8s-dev-admin");
+        anyhow::ensure!(org_audit[0].operation == "grant");
+        anyhow::ensure!(org_audit[0].expires_at.is_some());
+
+        // 5. Early revocation removes the JIT grant immediately and bumps version.
+        let revoked = bounded(revoke_group(
+            &db.pool,
+            &admin,
+            "jit-org",
+            "jit-env",
+            "k8s-dev-admin",
+        ))
+        .await??;
+        anyhow::ensure!(revoked.changed);
+        anyhow::ensure!(revoked.groups.groups.is_empty());
+        anyhow::ensure!(revoked.groups.grants.is_empty());
+        anyhow::ensure!(revoked.groups.version == 2);
+
+        // Revoking again is a no-op.
+        let repeat_revoke = bounded(revoke_group(
+            &db.pool,
+            &admin,
+            "jit-org",
+            "jit-env",
+            "k8s-dev-admin",
+        ))
+        .await??;
+        anyhow::ensure!(!repeat_revoke.changed && repeat_revoke.groups.version == 2);
+
+        // 6. An expired grant is automatically excluded from get_groups and admit_grant.
+        bounded(grant_group(
+            &db.pool,
+            &admin,
+            "jit-org",
+            "jit-env",
+            "k8s-dev-admin",
+            Some(std::time::Duration::from_secs(120)),
+        ))
+        .await??;
+        sqlx::query(
+            "UPDATE environment_identity_group_grants \
+                SET granted_at = now() - interval '10 minutes', \
+                    expires_at = now() - interval '1 minute' \
+              WHERE environment_id = 'jit-env' AND group_name = 'k8s-dev-admin'",
+        )
+        .execute(&db.pool)
+        .await?;
+        let after_expiry = bounded(get_groups(&db.pool, &admin, "jit-org", "jit-env")).await??;
+        anyhow::ensure!(after_expiry.groups.is_empty() && after_expiry.grants.is_empty());
+        // With only an expired grant left, creator can grant operator again.
+        bounded(grant_environment_access_core(
+            &state,
+            &alice,
+            "jit-org",
+            "jit-env",
+            grant_body("jit-org-bob", "operator"),
+        ))
+        .await??;
+
         Ok(())
     }
     .await;

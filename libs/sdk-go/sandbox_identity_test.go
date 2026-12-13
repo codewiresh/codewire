@@ -72,6 +72,65 @@ func (f *sandboxIdentityFixture) SetEnvironmentIdentityGroups(_ context.Context,
 		}}), nil
 }
 
+func (f *sandboxIdentityFixture) GrantEnvironmentIdentityGroup(_ context.Context, request *connect.Request[codewirev1.GrantEnvironmentIdentityGroupRequest]) (*connect.Response[codewirev1.GrantEnvironmentIdentityGroupResponse], error) {
+	f.record(request.Msg)
+	grant := &codewirev1.EnvironmentIdentityGroupGrant{
+		Group:     request.Msg.GetGroup(),
+		GrantedBy: "user-admin",
+		GrantedAt: timestamppb.New(identityTime),
+	}
+	if request.Msg.GetTtl() != nil {
+		grant.ExpiresAt = timestamppb.New(identityTime.Add(request.Msg.GetTtl().AsDuration()))
+	}
+	return connect.NewResponse(&codewirev1.GrantEnvironmentIdentityGroupResponse{
+		Groups: &codewirev1.EnvironmentIdentityGroups{
+			EnvironmentId: request.Msg.GetEnvironmentId(),
+			Groups:        []string{request.Msg.GetGroup()},
+			Grants:        []*codewirev1.EnvironmentIdentityGroupGrant{grant},
+			Version:       4,
+			UpdatedAt:     timestamppb.New(identityTime),
+		},
+		Grant:   grant,
+		Changed: true,
+		CanRunCode: []*codewirev1.IdentityGroupUser{
+			{UserId: "user-one", Email: "one@example.com", Reason: codewirev1.IdentityGroupUserReason_IDENTITY_GROUP_USER_REASON_CREATOR},
+		},
+	}), nil
+}
+
+func (f *sandboxIdentityFixture) RevokeEnvironmentIdentityGroup(_ context.Context, request *connect.Request[codewirev1.RevokeEnvironmentIdentityGroupRequest]) (*connect.Response[codewirev1.RevokeEnvironmentIdentityGroupResponse], error) {
+	f.record(request.Msg)
+	return connect.NewResponse(&codewirev1.RevokeEnvironmentIdentityGroupResponse{
+		Groups: &codewirev1.EnvironmentIdentityGroups{
+			EnvironmentId: request.Msg.GetEnvironmentId(),
+			Groups:        []string{},
+			Version:       5,
+			UpdatedAt:     timestamppb.New(identityTime),
+		},
+		Changed: true,
+	}), nil
+}
+
+func (f *sandboxIdentityFixture) ListIdentityAuditLogs(_ context.Context, request *connect.Request[codewirev1.ListIdentityAuditLogsRequest]) (*connect.Response[codewirev1.ListIdentityAuditLogsResponse], error) {
+	f.record(request.Msg)
+	return connect.NewResponse(&codewirev1.ListIdentityAuditLogsResponse{
+		Entries: []*codewirev1.IdentityAuditLogEntry{
+			{
+				Id:            "audit-1",
+				Timestamp:     timestamppb.New(identityTime),
+				Action:        "identity.groups.changed",
+				ActorUserId:   "user-admin",
+				ActorEmail:    "admin@example.com",
+				EnvironmentId: "env-one",
+				Group:         "k8s-dev-admin",
+				Operation:     "grant",
+				ExpiresAt:     timestamppb.New(identityTime.Add(2 * time.Hour)),
+				MetadataJson:  `{"group":"k8s-dev-admin","ttl_seconds":7200}`,
+			},
+		},
+	}), nil
+}
+
 func (f *sandboxIdentityFixture) RegisterIdentityAudience(_ context.Context, request *connect.Request[codewirev1.RegisterIdentityAudienceRequest]) (*connect.Response[codewirev1.RegisterIdentityAudienceResponse], error) {
 	f.record(request.Msg)
 	return connect.NewResponse(&codewirev1.RegisterIdentityAudienceResponse{Audience: identityAudienceProto()}), nil
@@ -203,5 +262,31 @@ func TestSandboxIdentityMintingStopsForASandboxOrTheOrganization(t *testing.T) {
 	}
 	if changed, err := client.SandboxIdentity.ResumeMinting(ctx, "env-one"); err != nil || changed {
 		t.Fatalf("resume: %v %v", changed, err)
+	}
+}
+
+func TestSandboxIdentityJitGroupGrantRevokeAndAudit(t *testing.T) {
+	client, fixture := sandboxIdentityClient(t)
+	ctx := context.Background()
+
+	granted, err := client.SandboxIdentity.GrantGroup(ctx, "env-one", "k8s-dev-admin", 2*time.Hour)
+	if err != nil || !granted.Changed || granted.Grant.Group != "k8s-dev-admin" ||
+		granted.Grant.ExpiresAt == nil || *granted.Grant.ExpiresAt != "2026-11-21T20:00:00Z" ||
+		len(granted.Groups.Grants) != 1 {
+		t.Fatalf("grant: %+v %v", granted, err)
+	}
+	if req := fixture.last().(*codewirev1.GrantEnvironmentIdentityGroupRequest); req.GetOrgId() != "org-one" || req.GetTtl().GetSeconds() != 7200 {
+		t.Fatalf("grant request: %v", req)
+	}
+
+	revoked, err := client.SandboxIdentity.RevokeGroup(ctx, "env-one", "k8s-dev-admin")
+	if err != nil || !revoked.Changed || revoked.Groups.Version != 5 {
+		t.Fatalf("revoke: %+v %v", revoked, err)
+	}
+
+	entries, err := client.SandboxIdentity.ListAuditLogs(ctx, codewire.ListIdentityAuditLogsOptions{EnvironmentID: "env-one"})
+	if err != nil || len(entries) != 1 || entries[0].ActorEmail != "admin@example.com" ||
+		entries[0].Group != "k8s-dev-admin" || entries[0].ExpiresAt == nil || *entries[0].ExpiresAt != "2026-11-21T20:00:00Z" {
+		t.Fatalf("audit: %+v %v", entries, err)
 	}
 }

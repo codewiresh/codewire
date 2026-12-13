@@ -53,6 +53,58 @@ class SandboxIdentityFixture:
                 pb.IdentityGroupUser(user_id="user-two", email="two@example.com", reason=99),
             ])
 
+    def grant_environment_identity_group(self, request, ctx):
+        self.record("GrantEnvironmentIdentityGroup", request)
+        grant = pb.EnvironmentIdentityGroupGrant(
+            group=request.group, granted_by="user-admin")
+        grant.granted_at.FromJsonString("2026-11-21T18:00:00Z")
+        if request.HasField("ttl"):
+            grant.expires_at.FromJsonString("2026-11-21T20:00:00Z")
+        groups = pb.EnvironmentIdentityGroups(
+            environment_id=request.environment_id,
+            groups=[request.group],
+            grants=[grant],
+            version=4,
+        )
+        groups.updated_at.FromJsonString("2026-11-21T18:00:00Z")
+        return pb.GrantEnvironmentIdentityGroupResponse(
+            groups=groups,
+            grant=grant,
+            changed=True,
+            can_run_code=[
+                pb.IdentityGroupUser(
+                    user_id="user-one",
+                    email="one@example.com",
+                    reason=pb.IDENTITY_GROUP_USER_REASON_CREATOR,
+                )
+            ],
+        )
+
+    def revoke_environment_identity_group(self, request, ctx):
+        self.record("RevokeEnvironmentIdentityGroup", request)
+        return pb.RevokeEnvironmentIdentityGroupResponse(
+            groups=pb.EnvironmentIdentityGroups(
+                environment_id=request.environment_id, groups=[], version=5
+            ),
+            changed=True,
+        )
+
+    def list_identity_audit_logs(self, request, ctx):
+        self.record("ListIdentityAuditLogs", request)
+        entry = pb.IdentityAuditLogEntry(
+            id="audit-1",
+            action="identity.groups.changed",
+            actor_user_id="user-admin",
+            actor_email="admin@example.com",
+            environment_id="env-one",
+            group="k8s-dev-admin",
+            operation="grant",
+            metadata_json='{"group":"k8s-dev-admin","ttl_seconds":7200}',
+        )
+        entry.timestamp.FromJsonString("2026-11-21T18:00:00Z")
+        entry.expires_at.FromJsonString("2026-11-21T20:00:00Z")
+        return pb.ListIdentityAuditLogsResponse(entries=[entry])
+
     def register_identity_audience(self, request, ctx):
         self.record("RegisterIdentityAudience", request)
         return pb.RegisterIdentityAudienceResponse(audience=self.audience())
@@ -96,7 +148,7 @@ class SandboxIdentityTestCase(unittest.TestCase):
 
     def test_groups_are_read_and_replaced_with_who_can_use_them(self):
         read = self.cw.sandbox_identity.get_groups("env-one")
-        self.assertEqual(read, {"environment_id": "env-one", "groups": ["builders"], "version": 2,
+        self.assertEqual(read, {"environment_id": "env-one", "groups": ["builders"], "grants": [], "version": 2,
                                 "updated_at": "2026-11-21T18:00:00Z"})
         never = self.cw.sandbox_identity.get_groups("never")
         self.assertEqual((never["groups"], never["version"], never["updated_at"]), ([], 0, None))
@@ -149,6 +201,24 @@ class SandboxIdentityTestCase(unittest.TestCase):
         self.assertEqual(self.last().environment_id, "", "no Sandbox stops the organization")
         self.assertFalse(self.cw.sandbox_identity.resume_minting("env-one"))
         self.assertEqual(self.fixture.calls[-1][0], "ResumeIdentityMinting")
+
+    def test_jit_group_grant_revoke_and_audit(self):
+        granted = self.cw.sandbox_identity.grant_group("env-one", "k8s-dev-admin", ttl_seconds=7200)
+        self.assertEqual(self.last().ttl.seconds, 7200)
+        self.assertTrue(granted["changed"])
+        self.assertEqual(granted["grant"]["group"], "k8s-dev-admin")
+        self.assertEqual(granted["grant"]["expires_at"], "2026-11-21T20:00:00Z")
+        self.assertEqual(len(granted["groups"]["grants"]), 1)
+
+        revoked = self.cw.sandbox_identity.revoke_group("env-one", "k8s-dev-admin")
+        self.assertTrue(revoked["changed"])
+        self.assertEqual(revoked["groups"]["version"], 5)
+
+        entries = self.cw.sandbox_identity.list_audit_logs(environment_id="env-one")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["actor_email"], "admin@example.com")
+        self.assertEqual(entries[0]["group"], "k8s-dev-admin")
+        self.assertEqual(entries[0]["expires_at"], "2026-11-21T20:00:00Z")
 
 
 if __name__ == "__main__":

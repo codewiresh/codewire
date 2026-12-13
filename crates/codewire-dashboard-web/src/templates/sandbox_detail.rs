@@ -135,6 +135,8 @@ pub(crate) struct SandboxSettingsTemplate<'a> {
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
     pub(crate) tailscale: Option<&'a crate::tailscale_connect::EnvironmentTailscaleView>,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
+    pub(crate) identity_groups:
+        Option<crate::sandbox_identity_connect::EnvironmentIdentityGroupsView>,
     pub(crate) csrf_token: &'a str,
 }
 
@@ -169,6 +171,17 @@ impl SandboxSettingsTemplate<'_> {
 
     pub(crate) fn show_tailscale(&self) -> bool {
         self.organization.tailscale || self.tailscale.is_some_and(|ts| ts.is_active())
+    }
+
+    pub(crate) fn identity_groups_summary(&self) -> String {
+        let Some(groups) = self.identity_groups.as_ref() else {
+            return "None".to_owned();
+        };
+        match groups.grants.len() {
+            0 => "None".to_owned(),
+            1 => groups.grants[0].group.clone(),
+            n => format!("{n} groups"),
+        }
     }
 
     pub(crate) fn tailscale_summary_label(&self) -> String {

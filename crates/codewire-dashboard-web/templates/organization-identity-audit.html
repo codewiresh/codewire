@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="{{ view.i18n.lang() }}">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Identity audit · {{ organization.name }} · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/organizations-v1.css">
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="organization">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "identity-audit" %}{% include "console-header.html" %}<div class="cw-page cw-org-management-page">
+        <div class="cw-org-management-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main">
+          <header class="cw-page-header">
+            <div>
+              <h1 class="cw-page-title">Sandbox identity audit</h1>
+              <p class="cw-page-description">Every identity group grant, expiry, early revocation, audience change, and kill-switch action recorded for {{ organization.name }}.</p>
+            </div>
+          </header>
+          <form class="cw-form" method="get" action="/{{ organization.slug }}/identity-audit/">
+            <div class="cw-field">
+              <label class="cw-label" for="identity-audit-env">Sandbox ID</label>
+              <input class="cw-input cw-input--mono" id="identity-audit-env" type="search" name="environment_id" value="{{ environment_id }}" maxlength="128" placeholder="Optional Sandbox ID">
+            </div>
+            <div class="cw-field">
+              <label class="cw-label" for="identity-audit-action">Action</label>
+              <input class="cw-input" id="identity-audit-action" type="search" name="action" value="{{ action }}" maxlength="128" placeholder="e.g. identity.groups.changed">
+            </div>
+            <button class="cw-button cw-button--outline" type="submit">Filter</button>
+          </form>
+          <section class="cw-section" aria-labelledby="identity-audit-list-title">
+            <h2 id="identity-audit-list-title" class="cw-section-title">Events</h2>
+            {% if logs.is_empty() %}
+            <p class="cw-muted">No sandbox identity audit events match these filters.</p>
+            {% else %}
+            <div class="cw-table-shell cw-table-shell--plain">
+              <table class="cw-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Timestamp</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">Sandbox</th>
+                    <th scope="col">Group</th>
+                    <th scope="col">Expires</th>
+                    <th scope="col">Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for row in logs %}
+                  <tr>
+                    <td>{{ row.occurred }}</td>
+                    <td><code>{{ row.action }}</code></td>
+                    <td>{{ row.actor }}</td>
+                    <td>{% if !row.environment_id.is_empty() %}<code>{{ row.environment_id }}</code>{% else %}—{% endif %}</td>
+                    <td>{% if !row.group.is_empty() %}<code>{{ row.group }}</code>{% if !row.operation.is_empty() %} <span class="cw-badge">{{ row.operation }}</span>{% endif %}{% else %}—{% endif %}</td>
+                    <td>{% if !row.expires_at.is_empty() %}{{ row.expires_at }}{% else %}—{% endif %}</td>
+                    <td>{% if row.has_metadata %}<details class="cw-disclosure"><summary>View</summary><pre>{{ row.metadata }}</pre></details>{% else %}—{% endif %}</td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+            {% endif %}
+          </section>
+          {% if has_previous || has_next %}
+          <nav aria-label="Identity audit log pages">
+            {% if has_previous %}<a class="cw-text-action" href="{{ previous_url }}">Previous</a>{% endif %}
+            {% if has_next %}<a class="cw-text-action" href="{{ next_url }}">Next</a>{% endif %}
+          </nav>
+          {% endif %}
+        </div></div>
+      </div></main>
+    </div>
+  </body>
+</html>
