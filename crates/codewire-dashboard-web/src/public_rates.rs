@@ -658,4 +658,80 @@ mod tests {
             assert!(!html.contains(price), "{price}");
         }
     }
+
+    #[tokio::test]
+    async fn every_plan_level_on_pricing_lists_zero_data_retention() {
+        use askama::Template as _;
+
+        let html = pricing_page(Some(GetPublicRatesResponse {
+            cpu_nano_eur_per_vcpu_hour: 43_800_000,
+            memory_nano_eur_per_gib_hour: 14_100_000,
+            disk_nano_eur_per_gib_hour: 87_000,
+            gvisor_compute_multiplier_bps: 5_000,
+            ..Default::default()
+        }))
+        .await;
+
+        let plan_markers = [
+            "plan-local-title",
+            "plan-payg-title",
+            "plan-pro-title",
+            "plan-max-title",
+            "plan-ultra-title",
+            "plan-custom-title",
+        ];
+        for (idx, marker) in plan_markers.iter().enumerate() {
+            let start = html
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing plan marker {marker}"));
+            let end = plan_markers
+                .get(idx + 1)
+                .and_then(|next| html[start..].find(next).map(|off| start + off))
+                .or_else(|| html[start..].find(r#"id="compare""#).map(|off| start + off))
+                .unwrap_or(html.len());
+            let card = &html[start..end];
+            assert!(
+                card.contains("<li>Zero data retention</li>"),
+                "plan card {marker} must list Zero data retention"
+            );
+        }
+
+        let compare_start = html
+            .find(r#"id="compare""#)
+            .expect("missing compare section");
+        let compare_html = &html[compare_start..];
+        let zdr_row_start = compare_html
+            .find("<th scope=\"row\">Zero data retention")
+            .expect("compare table must include Zero data retention row");
+        let zdr_row_end = compare_html[zdr_row_start..]
+            .find("</tr>")
+            .expect("unclosed Zero data retention row");
+        let zdr_row = &compare_html[zdr_row_start..zdr_row_start + zdr_row_end];
+        assert_eq!(
+            zdr_row.matches(">Included<").count(),
+            6,
+            "Zero data retention must be included on all 6 plan columns"
+        );
+
+        for (lang, expected) in [
+            (crate::i18n::Locale::En, "Zero data retention"),
+            (crate::i18n::Locale::Ja, "ゼロデータ保持"),
+            (crate::i18n::Locale::ZhCn, "零数据留存"),
+        ] {
+            let rendered = crate::templates::PricingTemplate {
+                public_origin: "https://codewire.sh".into(),
+                signup_credit: None,
+                rates: Some(fixture_rates()),
+                i18n: crate::i18n::I18n::new(lang),
+                csrf_token: Default::default(),
+            }
+            .render()
+            .unwrap();
+            assert_eq!(
+                rendered.matches(&format!("<li>{expected}</li>")).count(),
+                6,
+                "locale {lang:?} must render {expected} on all 6 plan cards"
+            );
+        }
+    }
 }

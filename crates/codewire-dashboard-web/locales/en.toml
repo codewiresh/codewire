@@ -265,6 +265,7 @@
 "pricing.ultra.allowance" = "$1,250/mo included compute allowance"
 "pricing.shared.cred_proxy" = "Credentials + Secrets Proxy included"
 "pricing.shared.egress" = "Network Egress Controls included"
+"pricing.shared.zero_data_retention" = "Zero data retention"
 "pricing.shared.previews" = "Instant HTTPS preview URLs"
 "pricing.custom.title" = "Custom"
 "pricing.custom.price" = "Talk to us"

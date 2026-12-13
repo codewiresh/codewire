@@ -265,6 +265,7 @@
 "pricing.ultra.allowance" = "每月含 $1,250 算力额度"
 "pricing.shared.cred_proxy" = "包含凭据与密钥代理"
 "pricing.shared.egress" = "包含网络出口控制"
+"pricing.shared.zero_data_retention" = "零数据留存"
 "pricing.shared.previews" = "即时 HTTPS 预览链接"
 "pricing.custom.title" = "企业定制"
 "pricing.custom.price" = "联系我们"

@@ -266,6 +266,7 @@
 "pricing.ultra.allowance" = "毎月$1,250分の計算枠付き"
 "pricing.shared.cred_proxy" = "認証情報＋シークレットプロキシ込み"
 "pricing.shared.egress" = "ネットワークエグレス制御込み"
+"pricing.shared.zero_data_retention" = "ゼロデータ保持"
 "pricing.shared.previews" = "即時HTTPSプレビューURL"
 "pricing.custom.title" = "カスタム"
 "pricing.custom.price" = "お問い合わせ"
