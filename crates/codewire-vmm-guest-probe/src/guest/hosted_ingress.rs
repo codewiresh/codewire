@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
 mod workload_log;
+pub use workload_log::{report_boot_failure, send_boot_failure_to};
 
 use crate::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_INGRESS_CONNECT,

@@ -17,7 +17,10 @@ fn main() {
             eprintln!("{failed}");
             std::process::exit(failed.exit_code());
         }
-        eprintln!("codewire guest probe failed: {error:#}");
+        let failure_line = format!("codewire guest probe failed: {error:#}");
+        eprintln!("{failure_line}");
+        #[cfg(target_os = "linux")]
+        codewire_vmm_guest_probe::guest::report_hosted_boot_failure(&failure_line);
         #[cfg(target_os = "linux")]
         if fatal_vm_init_failure {
             codewire_vmm_guest_probe::guest::halt_after_init_failure();

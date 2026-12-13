@@ -59,6 +59,32 @@ pub enum GuestBootStage {
     ConfidentialStorageMounted = 25,
     /// Confidential SEV-SNP guest is activating dm-verity over CWIMAGE1.
     ConfidentialImageVerifying = 26,
+    WorkspaceNetSeedFailed = 27,
+    WorkspaceNetTunOpenFailed = 28,
+    WorkspaceNetTunAttachFailed = 29,
+    WorkspaceNetLoopbackFailed = 30,
+    WorkspaceNetLinkFailed = 31,
+    WorkspaceNetAddressFailed = 32,
+    WorkspaceNetRouteFailed = 33,
+    WorkspaceNetIpvSixFailed = 34,
+    WorkspaceNetTopologyFailed = 35,
+    WorkspaceNetAsyncFailed = 36,
+    WorkspaceNetVsockFailed = 37,
+    WorkspaceNetCapsFailed = 38,
+    WorkspaceNetReadyFailed = 39,
+    WorkspaceNetPublishFailed = 40,
+    WorkspaceNetPeerFailed = 41,
+    WorkspaceNetHandshakeTimeout = 42,
+    WorkspaceNetHelloReadFailed = 43,
+    WorkspaceNetHelloAuthFailed = 44,
+    WorkspaceNetAckWriteFailed = 45,
+    WorkspaceNetReadyReadFailed = 46,
+    WorkspaceNetReadyAuthFailed = 47,
+    WorkspaceNetSessionFailed = 48,
+    WorkspaceNetTrustReadFailed = 49,
+    WorkspaceNetTrustAuthFailed = 50,
+    WorkspaceNetStartFailed = 51,
+    WorkspaceNetHostFailed = 52,
 }
 
 impl GuestBootStage {
@@ -88,6 +114,32 @@ impl GuestBootStage {
             "confidential-storage-formatting" => Some(Self::ConfidentialStorageFormatting),
             "confidential-storage-mounted" => Some(Self::ConfidentialStorageMounted),
             "confidential-image-verifying" => Some(Self::ConfidentialImageVerifying),
+            "workspace-net-seed-failed" => Some(Self::WorkspaceNetSeedFailed),
+            "workspace-net-tun-open-failed" => Some(Self::WorkspaceNetTunOpenFailed),
+            "workspace-net-tun-attach-failed" => Some(Self::WorkspaceNetTunAttachFailed),
+            "workspace-net-loopback-failed" => Some(Self::WorkspaceNetLoopbackFailed),
+            "workspace-net-link-failed" => Some(Self::WorkspaceNetLinkFailed),
+            "workspace-net-address-failed" => Some(Self::WorkspaceNetAddressFailed),
+            "workspace-net-route-failed" => Some(Self::WorkspaceNetRouteFailed),
+            "workspace-net-ipv-six-failed" => Some(Self::WorkspaceNetIpvSixFailed),
+            "workspace-net-topology-failed" => Some(Self::WorkspaceNetTopologyFailed),
+            "workspace-net-async-failed" => Some(Self::WorkspaceNetAsyncFailed),
+            "workspace-net-vsock-failed" => Some(Self::WorkspaceNetVsockFailed),
+            "workspace-net-caps-failed" => Some(Self::WorkspaceNetCapsFailed),
+            "workspace-net-ready-failed" => Some(Self::WorkspaceNetReadyFailed),
+            "workspace-net-publish-failed" => Some(Self::WorkspaceNetPublishFailed),
+            "workspace-net-peer-failed" => Some(Self::WorkspaceNetPeerFailed),
+            "workspace-net-handshake-timeout" => Some(Self::WorkspaceNetHandshakeTimeout),
+            "workspace-net-hello-read-failed" => Some(Self::WorkspaceNetHelloReadFailed),
+            "workspace-net-hello-auth-failed" => Some(Self::WorkspaceNetHelloAuthFailed),
+            "workspace-net-ack-write-failed" => Some(Self::WorkspaceNetAckWriteFailed),
+            "workspace-net-ready-read-failed" => Some(Self::WorkspaceNetReadyReadFailed),
+            "workspace-net-ready-auth-failed" => Some(Self::WorkspaceNetReadyAuthFailed),
+            "workspace-net-session-failed" => Some(Self::WorkspaceNetSessionFailed),
+            "workspace-net-trust-read-failed" => Some(Self::WorkspaceNetTrustReadFailed),
+            "workspace-net-trust-auth-failed" => Some(Self::WorkspaceNetTrustAuthFailed),
+            "workspace-net-start-failed" => Some(Self::WorkspaceNetStartFailed),
+            "workspace-net-host-failed" => Some(Self::WorkspaceNetHostFailed),
             value if value.starts_with("setup-") => Some(Self::SetupFailed),
             value if value.starts_with("workspace-") || value == "workspace-container-exited" => {
                 Some(Self::WorkspaceFailed)
@@ -96,25 +148,53 @@ impl GuestBootStage {
         }
     }
 
+    /// The closed recorded stage name when the guest failed inside the network
+    /// agent or its startup handshake; safe to print as runtime text (#6501).
+    pub const fn network_failure_stage(self) -> Option<&'static str> {
+        match self {
+            Self::WorkspaceNetSeedFailed => Some("workspace-net-seed-failed"),
+            Self::WorkspaceNetTunOpenFailed => Some("workspace-net-tun-open-failed"),
+            Self::WorkspaceNetTunAttachFailed => Some("workspace-net-tun-attach-failed"),
+            Self::WorkspaceNetLoopbackFailed => Some("workspace-net-loopback-failed"),
+            Self::WorkspaceNetLinkFailed => Some("workspace-net-link-failed"),
+            Self::WorkspaceNetAddressFailed => Some("workspace-net-address-failed"),
+            Self::WorkspaceNetRouteFailed => Some("workspace-net-route-failed"),
+            Self::WorkspaceNetIpvSixFailed => Some("workspace-net-ipv-six-failed"),
+            Self::WorkspaceNetTopologyFailed => Some("workspace-net-topology-failed"),
+            Self::WorkspaceNetAsyncFailed => Some("workspace-net-async-failed"),
+            Self::WorkspaceNetVsockFailed => Some("workspace-net-vsock-failed"),
+            Self::WorkspaceNetCapsFailed => Some("workspace-net-caps-failed"),
+            Self::WorkspaceNetReadyFailed => Some("workspace-net-ready-failed"),
+            Self::WorkspaceNetPublishFailed => Some("workspace-net-publish-failed"),
+            Self::WorkspaceNetPeerFailed => Some("workspace-net-peer-failed"),
+            Self::WorkspaceNetHandshakeTimeout => Some("workspace-net-handshake-timeout"),
+            Self::WorkspaceNetHelloReadFailed => Some("workspace-net-hello-read-failed"),
+            Self::WorkspaceNetHelloAuthFailed => Some("workspace-net-hello-auth-failed"),
+            Self::WorkspaceNetAckWriteFailed => Some("workspace-net-ack-write-failed"),
+            Self::WorkspaceNetReadyReadFailed => Some("workspace-net-ready-read-failed"),
+            Self::WorkspaceNetReadyAuthFailed => Some("workspace-net-ready-auth-failed"),
+            Self::WorkspaceNetSessionFailed => Some("workspace-net-session-failed"),
+            Self::WorkspaceNetTrustReadFailed => Some("workspace-net-trust-read-failed"),
+            Self::WorkspaceNetTrustAuthFailed => Some("workspace-net-trust-auth-failed"),
+            Self::WorkspaceNetStartFailed => Some("workspace-net-start-failed"),
+            Self::WorkspaceNetHostFailed => Some("workspace-net-host-failed"),
+            _ => None,
+        }
+    }
+
     pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::DaemonStarted
-                | Self::SetupFailed
-                | Self::WorkspaceFailed
-                | Self::DockerToolingMissing
-                | Self::WorkspaceLaunchRefused
-        )
+        self.is_failure() || matches!(self, Self::DaemonStarted)
     }
 
     pub fn is_failure(self) -> bool {
-        matches!(
-            self,
-            Self::SetupFailed
-                | Self::WorkspaceFailed
-                | Self::DockerToolingMissing
-                | Self::WorkspaceLaunchRefused
-        )
+        self.network_failure_stage().is_some()
+            || matches!(
+                self,
+                Self::SetupFailed
+                    | Self::WorkspaceFailed
+                    | Self::DockerToolingMissing
+                    | Self::WorkspaceLaunchRefused
+            )
     }
 
     fn flags(self) -> u16 {
@@ -153,6 +233,14 @@ impl GuestBootStage {
             Self::WorkspaceFailed => 180,
             Self::DockerToolingMissing => 190,
             Self::WorkspaceLaunchRefused => 200,
+            other if other.network_failure_stage().is_some() => 180,
+            other => {
+                debug_assert!(
+                    other.network_failure_stage().is_some(),
+                    "unhandled stage {other:?}"
+                );
+                180
+            }
         }
     }
 
@@ -213,6 +301,32 @@ impl TryFrom<u16> for GuestBootStage {
             24 => Ok(Self::ConfidentialStorageFormatting),
             25 => Ok(Self::ConfidentialStorageMounted),
             26 => Ok(Self::ConfidentialImageVerifying),
+            27 => Ok(Self::WorkspaceNetSeedFailed),
+            28 => Ok(Self::WorkspaceNetTunOpenFailed),
+            29 => Ok(Self::WorkspaceNetTunAttachFailed),
+            30 => Ok(Self::WorkspaceNetLoopbackFailed),
+            31 => Ok(Self::WorkspaceNetLinkFailed),
+            32 => Ok(Self::WorkspaceNetAddressFailed),
+            33 => Ok(Self::WorkspaceNetRouteFailed),
+            34 => Ok(Self::WorkspaceNetIpvSixFailed),
+            35 => Ok(Self::WorkspaceNetTopologyFailed),
+            36 => Ok(Self::WorkspaceNetAsyncFailed),
+            37 => Ok(Self::WorkspaceNetVsockFailed),
+            38 => Ok(Self::WorkspaceNetCapsFailed),
+            39 => Ok(Self::WorkspaceNetReadyFailed),
+            40 => Ok(Self::WorkspaceNetPublishFailed),
+            41 => Ok(Self::WorkspaceNetPeerFailed),
+            42 => Ok(Self::WorkspaceNetHandshakeTimeout),
+            43 => Ok(Self::WorkspaceNetHelloReadFailed),
+            44 => Ok(Self::WorkspaceNetHelloAuthFailed),
+            45 => Ok(Self::WorkspaceNetAckWriteFailed),
+            46 => Ok(Self::WorkspaceNetReadyReadFailed),
+            47 => Ok(Self::WorkspaceNetReadyAuthFailed),
+            48 => Ok(Self::WorkspaceNetSessionFailed),
+            49 => Ok(Self::WorkspaceNetTrustReadFailed),
+            50 => Ok(Self::WorkspaceNetTrustAuthFailed),
+            51 => Ok(Self::WorkspaceNetStartFailed),
+            52 => Ok(Self::WorkspaceNetHostFailed),
             _ => Err(ProgressError::InvalidStage),
         }
     }
@@ -516,7 +630,7 @@ mod tests {
             GuestBootStage::try_from(21).unwrap(),
             GuestBootStage::ConfidentialInitVerified
         );
-        assert!(GuestBootStage::try_from(27).is_err());
+        assert!(GuestBootStage::try_from(53).is_err());
         assert!(
             GuestBootStage::ConfidentialInitVerified.monotonic_rank()
                 < GuestBootStage::ConfidentialKbsAttesting.monotonic_rank()
@@ -525,9 +639,41 @@ mod tests {
             GuestBootStage::ConfidentialImageVerifying.monotonic_rank()
                 < GuestBootStage::RootMounted.monotonic_rank()
         );
+        assert!(
+            GuestBootStage::WorkspaceNetTopologyFailed.monotonic_rank()
+                > GuestBootStage::DaemonStarted.monotonic_rank()
+        );
         assert_eq!(
             GuestBootStage::from_persisted("workspace-install-failed"),
             Some(GuestBootStage::WorkspaceFailed)
+        );
+    }
+
+    #[test]
+    fn network_agent_failure_stage_does_not_collapse_to_generic_workspace_failed() {
+        let stage = GuestBootStage::from_persisted("workspace-net-topology-failed")
+            .expect("known network agent failure stage");
+        assert!(stage.is_failure() && stage.is_terminal());
+        assert_ne!(stage, GuestBootStage::WorkspaceFailed);
+        assert_eq!(
+            stage.network_failure_stage(),
+            Some("workspace-net-topology-failed")
+        );
+        let vm_id = Uuid::new_v4();
+        let challenge = [0x42_u8; PROGRESS_CHALLENGE_LEN];
+        let encoded = ProgressFrame {
+            vm_id,
+            generation: 5,
+            sequence: 2,
+            stage,
+        }
+        .encode(&challenge, TOKEN)
+        .unwrap();
+        let decoded = ProgressFrame::decode(&encoded, &challenge, TOKEN, vm_id, 5).unwrap();
+        assert_eq!(decoded.stage, stage);
+        assert_eq!(
+            decoded.stage.network_failure_stage(),
+            Some("workspace-net-topology-failed")
         );
     }
 }

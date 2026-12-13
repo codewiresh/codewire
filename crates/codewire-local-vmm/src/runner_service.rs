@@ -1146,10 +1146,12 @@ impl EnvironmentRunnerService for RunnerRpc {
                 Some(&failure),
                 started,
             );
-            if matches!(
-                failure.guest_stage,
-                Some(GuestBootStage::WorkspaceFailed | GuestBootStage::SetupFailed)
-            ) {
+            if failure.guest_stage.is_some_and(|stage| {
+                matches!(
+                    stage,
+                    GuestBootStage::WorkspaceFailed | GuestBootStage::SetupFailed
+                ) || stage.network_failure_stage().is_some()
+            }) {
                 persist_guest_setup_log(
                     &state.engine_state_root,
                     environment_id,

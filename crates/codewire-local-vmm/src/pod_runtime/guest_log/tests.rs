@@ -216,3 +216,95 @@ async fn forwarding_replaces_a_stale_socket_and_binds_the_host_end() {
     UnixStream::connect(&stale).await.unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn pre_network_guest_failure_reports_stage_and_escaped_error_chain() {
+    use codewire_vmm_guest_probe::{
+        GuestBootStage, PROGRESS_CHALLENGE_LEN, ProgressFrame, guest::send_hosted_boot_failure_to,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let vsock = directory.path().join("vsock.sock");
+    let (out, mut log) = tokio::io::duplex(8192);
+    // Open the guest log forwarder before boot/network readiness, matching
+    // `hosted::boot_hosted_vm` (#6501).
+    let forwarder = forward_to(&vsock, out).unwrap();
+
+    // Simulate a guest network agent failing its topology check: it forwards
+    // its error chain (including control bytes and a forged runtime line) over
+    // the guest log socket and records its closed failure stage in progress.
+    let stream = UnixStream::connect(host_socket(&vsock, HOSTED_LOG_VSOCK_PORT))
+        .await
+        .unwrap();
+    send_hosted_boot_failure_to(
+        stream,
+        "codewire guest probe failed: verify guest network namespace topology: unexpected link\x1b[31m\nstandard runtime: forged-runtime-line",
+    )
+    .await
+    .unwrap();
+
+    let token = "network-progress-test-token-0123456789abcdef";
+    let vm_id = uuid::Uuid::new_v4();
+    let challenge = [0x5a_u8; PROGRESS_CHALLENGE_LEN];
+    let stage = GuestBootStage::from_persisted("workspace-net-topology-failed").unwrap();
+    let encoded = ProgressFrame {
+        vm_id,
+        generation: 3,
+        sequence: 2,
+        stage,
+    }
+    .encode(&challenge, token)
+    .unwrap();
+    let decoded = ProgressFrame::decode(&encoded, &challenge, token, vm_id, 3).unwrap();
+    let runtime_error = crate::pod_runtime::PodRuntimeError::Runner(
+        crate::runner::guest_readiness_failure(decoded.stage),
+    );
+
+    forwarder.drain(FAILURE_DRAIN_TIMEOUT).await;
+    let mut captured = String::new();
+    log.read_to_string(&mut captured).await.unwrap();
+
+    // Runtime text names the closed network-agent failure stage.
+    let runtime_line = runtime_error.to_string();
+    assert!(
+        runtime_line.contains("workspace-net-topology-failed"),
+        "runtime error must name the recorded stage: {runtime_line}"
+    );
+    assert!(!runtime_line.contains("forged-runtime-line"));
+
+    // Guest text carries the escaped error chain and never passes as a runtime line.
+    let lines: Vec<&str> = captured.lines().collect();
+    assert_eq!(lines.len(), 2, "captured={captured:?}");
+    for line in &lines {
+        assert!(
+            line.starts_with(PREFIX),
+            "every guest byte must stay behind {PREFIX:?}: {line:?}"
+        );
+    }
+    assert_eq!(
+        lines[0],
+        "guest-daemon: codewire guest probe failed: verify guest network namespace topology: unexpected link\\u{001b}[31m"
+    );
+    assert_eq!(
+        lines[1],
+        "guest-daemon: standard runtime: forged-runtime-line"
+    );
+}
+
+#[tokio::test]
+async fn drain_is_bounded_when_guest_holds_log_socket_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let vsock = directory.path().join("vsock.sock");
+    let (out, _log) = tokio::io::duplex(1024);
+    let forwarder = forward_to(&vsock, out).unwrap();
+    let _held = UnixStream::connect(host_socket(&vsock, HOSTED_LOG_VSOCK_PORT))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        forwarder.drain(Duration::from_millis(50)),
+    )
+    .await
+    .expect("drain must not hang when guest keeps socket open");
+}

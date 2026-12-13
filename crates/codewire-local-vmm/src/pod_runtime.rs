@@ -1425,69 +1425,58 @@ async fn boot_and_wait(
         )
         .await?;
     let prepare_ms = phase.elapsed().as_millis();
-    let phase = std::time::Instant::now();
-    let mut running = runner.start(prepared).await?;
-    let start_ms = phase.elapsed().as_millis();
-    // The guest waits for these before it starts the workspace, network
-    // readiness included, so they go before the network worker's wait.
-    let phase = std::time::Instant::now();
-    hosted::hand_over(&running, hosted_settings, tokens.clone()).await?;
-    let handover_ms = phase.elapsed().as_millis();
-    // Suspend (#5529) & hibernate (#6647): pauses/wakes, hibernate arming, and
-    // from here on every token delivery, which it holds while the VM is paused.
     let vmm_sha = runner.vmm_identity().1;
-    let suspender = Arc::new(
-        suspend::Suspender::new(
-            running.suspend_control(vmm_sha.clone()),
-            running.generation(),
-            tokens,
-            {
-                let hosted = paths.hosted.clone();
-                let mode = settings.egress_mode;
-                Box::new(move || hosted::read_tokens(&hosted, mode))
-            },
-            Box::new(|record| eprintln!("{}", record.line())),
-        )
-        .with_snapshot_capture(snapshot_capture_context(
-            engine_root,
-            settings,
-            image,
-            vmm_sha,
-        )),
-    );
     let hibernate_control = Arc::new(hibernate::HibernateControl::normal());
-    let executable = fs::canonicalize(std::env::current_exe()?)?;
-    let phase = std::time::Instant::now();
-    running
-        .start_network_worker(&executable, BOOT_TIMEOUT)
-        .await?;
     let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
-    let control_tasks = hosted::open_control_channels(
-        &running.paths().vsock_socket,
-        Arc::clone(&suspender),
-        Arc::clone(&hibernate_control),
-        bound_notify.clone(),
-    )?;
-    let published_tasks = hosted::open_published_ports(
-        &running.paths().vsock_socket,
-        Arc::clone(&suspender),
-        bound_notify.clone(),
+    let (
+        hosted::ReadyColdBoot {
+            running,
+            control_tasks,
+            published_tasks,
+            timings:
+                hosted::ColdBootPhaseTimings {
+                    start_ms,
+                    handover_ms,
+                    network_ms,
+                    guest_ms,
+                },
+        },
+        suspender,
+    ) = hosted::boot_hosted_vm(
+        runner,
+        hosted::ColdBootInputs {
+            prepared,
+            hosted_settings,
+            tokens,
+            hibernate_control: Arc::clone(&hibernate_control),
+            bound_notify: bound_notify.clone(),
+            boot_timeout: BOOT_TIMEOUT,
+        },
+        |running, tokens| {
+            // Suspend (#5529) & hibernate (#6647): pauses/wakes, hibernate arming,
+            // and from here on every token delivery, held while the VM is paused.
+            Arc::new(
+                suspend::Suspender::new(
+                    running.suspend_control(vmm_sha.clone()),
+                    running.generation(),
+                    tokens,
+                    {
+                        let hosted = paths.hosted.clone();
+                        let mode = settings.egress_mode;
+                        Box::new(move || hosted::read_tokens(&hosted, mode))
+                    },
+                    Box::new(|record| eprintln!("{}", record.line())),
+                )
+                .with_snapshot_capture(snapshot_capture_context(
+                    engine_root,
+                    settings,
+                    image,
+                    vmm_sha,
+                )),
+            )
+        },
     )
     .await?;
-    let network_ms = phase.elapsed().as_millis();
-    let phase = std::time::Instant::now();
-    let stage = running
-        .authenticated_guest_terminal_stage(BOOT_TIMEOUT)
-        .await?;
-    let guest_ms = phase.elapsed().as_millis();
-    if stage.is_failure() {
-        // The boot already failed; that error is the one to report.
-        for task in control_tasks.into_iter().chain(published_tasks) {
-            task.abort();
-        }
-        let _ = running.stop().await;
-        return Err(PodRuntimeError::GuestFailed(format!("{stage:?}")));
-    }
     running.confirm_cw_runtime_moved()?;
     mark_ready(&paths.run_directory)?;
     let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {

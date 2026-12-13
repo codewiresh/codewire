@@ -284,10 +284,192 @@ pub(super) fn open_control_channels<V: PausableVm>(
     hibernate: Arc<HibernateControl>,
     bound_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
-    Ok(vec![
-        super::suspend::listen(vsock_socket, suspender, hibernate, bound_notify)?,
-        super::guest_log::forward(vsock_socket)?,
-    ])
+    let guest_log = super::guest_log::forward(vsock_socket)?;
+    open_control_channels_with_log(vsock_socket, suspender, hibernate, bound_notify, guest_log)
+}
+
+/// Opens the suspend control channel and pairs it with a guest-log forwarder
+/// that was already bound before VM start (#6501).
+pub(super) fn open_control_channels_with_log<V: PausableVm>(
+    vsock_socket: &Path,
+    suspender: Arc<Suspender<V>>,
+    hibernate: Arc<HibernateControl>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
+    guest_log: super::guest_log::GuestLogForwarder,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
+    let suspend = match super::suspend::listen(vsock_socket, suspender, hibernate, bound_notify) {
+        Ok(task) => task,
+        Err(error) => {
+            guest_log.abort();
+            return Err(error.into());
+        }
+    };
+    Ok(vec![suspend, guest_log.into_task()])
+}
+
+/// Stops a failed cold-boot VM, aborts any auxiliary tasks, and drains
+/// already-forwarded guest boot-failure log lines to stdout before returning
+/// the boot error (#6501).
+pub(super) async fn finish_failed_boot(
+    mut running: RunningVm,
+    guest_log: super::guest_log::GuestLogForwarder,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    error: PodRuntimeError,
+) -> PodRuntimeError {
+    for task in tasks {
+        task.abort();
+    }
+    // The boot already failed; stopping the VM closes the guest vsock end so
+    // the log drain finishes promptly, and the original boot error wins.
+    let _ = running.stop().await;
+    guest_log
+        .drain(super::guest_log::FAILURE_DRAIN_TIMEOUT)
+        .await;
+    error
+}
+
+/// Formats a terminal guest boot failure stage for [`PodRuntimeError::GuestFailed`],
+/// naming the closed network-agent failure stage when one was recorded (#6501).
+pub(super) fn guest_failure_stage_text(stage: codewire_vmm_guest_probe::GuestBootStage) -> String {
+    stage
+        .network_failure_stage()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{stage:?}"))
+}
+
+/// Timings from [`boot_hosted_vm`] once the guest has reached terminal readiness.
+pub(super) struct ColdBootPhaseTimings {
+    pub(super) start_ms: u128,
+    pub(super) handover_ms: u128,
+    pub(super) network_ms: u128,
+    pub(super) guest_ms: u128,
+}
+
+/// Result of starting a cold-boot hosted VM and waiting for terminal guest
+/// readiness with the guest-log channel open from before VM start (#6501).
+pub(super) struct ReadyColdBoot {
+    pub(super) running: RunningVm,
+    pub(super) control_tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub(super) published_tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub(super) timings: ColdBootPhaseTimings,
+}
+
+/// Inputs to [`boot_hosted_vm`] for a cold-boot standard Pod VM.
+pub(super) struct ColdBootInputs {
+    pub(super) prepared: crate::PreparedVm,
+    pub(super) hosted_settings: HostedSettings,
+    pub(super) tokens: HostedTokens,
+    pub(super) hibernate_control: Arc<HibernateControl>,
+    pub(super) bound_notify: Option<Arc<tokio::sync::Notify>>,
+    pub(super) boot_timeout: Duration,
+}
+
+/// Opens the guest-log forwarder before VM start, boots `inputs.prepared`, runs
+/// handover + network startup + terminal readiness, and drains guest-log lines
+/// on any failure before returning the runtime error (#6501).
+pub(super) async fn boot_hosted_vm<F>(
+    runner: &crate::CloudHypervisorRunner,
+    inputs: ColdBootInputs,
+    make_suspender: F,
+) -> Result<(ReadyColdBoot, Arc<Suspender<crate::runner::SuspendControl>>), PodRuntimeError>
+where
+    F: FnOnce(&RunningVm, HostedTokens) -> Arc<Suspender<crate::runner::SuspendControl>>,
+{
+    let ColdBootInputs {
+        prepared,
+        hosted_settings,
+        tokens,
+        hibernate_control,
+        bound_notify,
+        boot_timeout,
+    } = inputs;
+    let phase = std::time::Instant::now();
+    let guest_log = super::guest_log::forward(&prepared.paths().vsock_socket)?;
+    let mut running = match runner.start(prepared).await {
+        Ok(running) => running,
+        Err(error) => {
+            guest_log.abort();
+            return Err(error.into());
+        }
+    };
+    let start_ms = phase.elapsed().as_millis();
+    let phase = std::time::Instant::now();
+    if let Err(error) = hand_over(&running, hosted_settings, tokens.clone()).await {
+        return Err(finish_failed_boot(running, guest_log, Vec::new(), error).await);
+    }
+    let handover_ms = phase.elapsed().as_millis();
+    let suspender = make_suspender(&running, tokens);
+    let executable = match std::env::current_exe().and_then(std::fs::canonicalize) {
+        Ok(path) => path,
+        Err(error) => {
+            return Err(finish_failed_boot(running, guest_log, Vec::new(), error.into()).await);
+        }
+    };
+    let phase = std::time::Instant::now();
+    if let Err(error) = running
+        .start_network_worker(&executable, boot_timeout)
+        .await
+    {
+        return Err(finish_failed_boot(running, guest_log, Vec::new(), error.into()).await);
+    }
+    let suspend_task = match super::suspend::listen(
+        &running.paths().vsock_socket,
+        Arc::clone(&suspender),
+        Arc::clone(&hibernate_control),
+        bound_notify.clone(),
+    ) {
+        Ok(task) => task,
+        Err(error) => {
+            return Err(finish_failed_boot(running, guest_log, Vec::new(), error.into()).await);
+        }
+    };
+    let published_tasks = match open_published_ports(
+        &running.paths().vsock_socket,
+        Arc::clone(&suspender),
+        bound_notify,
+    )
+    .await
+    {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            return Err(finish_failed_boot(running, guest_log, vec![suspend_task], error).await);
+        }
+    };
+    let network_ms = phase.elapsed().as_millis();
+    let phase = std::time::Instant::now();
+    let stage = match running
+        .authenticated_guest_terminal_stage(boot_timeout)
+        .await
+    {
+        Ok(stage) => stage,
+        Err(error) => {
+            let mut tasks = published_tasks;
+            tasks.push(suspend_task);
+            return Err(finish_failed_boot(running, guest_log, tasks, error.into()).await);
+        }
+    };
+    let guest_ms = phase.elapsed().as_millis();
+    if stage.is_failure() {
+        let mut tasks = published_tasks;
+        tasks.push(suspend_task);
+        let error = PodRuntimeError::GuestFailed(guest_failure_stage_text(stage));
+        return Err(finish_failed_boot(running, guest_log, tasks, error).await);
+    }
+    let control_tasks = vec![suspend_task, guest_log.into_task()];
+    Ok((
+        ReadyColdBoot {
+            running,
+            control_tasks,
+            published_tasks,
+            timings: ColdBootPhaseTimings {
+                start_ms,
+                handover_ms,
+                network_ms,
+                guest_ms,
+            },
+        },
+        suspender,
+    ))
 }
 
 /// Returns `bound_notify` only for the SSH ingress port (`2222`).

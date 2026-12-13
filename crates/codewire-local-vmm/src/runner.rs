@@ -151,6 +151,8 @@ mod worker_frames;
 use cw_runtime_disk::validate_live_cw_runtime_disk;
 use network_worker_spawn::spawn_network_worker_process;
 mod progress;
+mod readiness_failure;
+pub(crate) use readiness_failure::guest_readiness_failure;
 #[cfg(target_os = "macos")]
 mod vz_launch;
 
@@ -2033,17 +2035,6 @@ impl RunningVm {
 
     async fn wait_reaped(&mut self) -> Result<ExitClass, RunnerError> {
         wait_reaped_child(&mut self.child).await
-    }
-}
-
-/// The error for a terminal guest failure reported before network readiness
-/// (#3322). Each names the guest's own failure, never the network worker,
-/// which has not started yet.
-fn guest_readiness_failure(stage: GuestBootStage) -> RunnerError {
-    match stage {
-        GuestBootStage::DockerToolingMissing => RunnerError::GuestDockerToolingMissing,
-        GuestBootStage::SetupFailed => RunnerError::GuestSetupFailed,
-        _ => RunnerError::GuestWorkspaceFailed,
     }
 }
 
@@ -4459,6 +4450,8 @@ pub enum RunnerError {
     GuestSetupFailed,
     #[error("the workspace could not start inside the VM (guest workspace startup failed)")]
     GuestWorkspaceFailed,
+    #[error("the workspace could not start inside the VM (guest workspace startup failed: {0})")]
+    GuestWorkspaceStageFailed(&'static str),
     #[cfg(target_os = "macos")]
     #[error(
         "a previous VM helper (pid {0}) is still running after its runner exited; it is never adopted, so stop that process and start again"
@@ -4695,7 +4688,9 @@ impl RunnerError {
         match self {
             Self::GuestDockerToolingMissing => "guest_docker_tooling_missing",
             Self::GuestSetupFailed => "guest_setup_failed",
-            Self::GuestWorkspaceFailed => "guest_workspace_failed",
+            Self::GuestWorkspaceFailed | Self::GuestWorkspaceStageFailed(_) => {
+                "guest_workspace_failed"
+            }
             #[cfg(target_os = "macos")]
             Self::OrphanedVmm(_) => "orphaned_vmm",
             #[cfg(target_os = "macos")]

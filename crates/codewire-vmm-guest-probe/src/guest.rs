@@ -102,7 +102,11 @@ use docker_root::{DOCKER_ROOT_PATH, docker_tooling_present, prepare_docker_root}
 use gh_projection::prepare_gh_projection;
 #[cfg(test)]
 use gh_projection::prepare_gh_projection_at;
-pub use hosted_ingress::run_listener_check as run_hosted_listener_check;
+pub use hosted_ingress::{
+    report_boot_failure as report_hosted_boot_failure,
+    run_listener_check as run_hosted_listener_check,
+    send_boot_failure_to as send_hosted_boot_failure_to,
+};
 pub use network_check::run_network_check;
 use network_status::{
     NETWORK_AGENT_FAILURE_STAGES, NETWORK_AGENT_GENERIC_FAILURE_STAGE,
@@ -7878,10 +7882,10 @@ mod tests {
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
             );
-            assert_eq!(
-                GuestBootStage::from_persisted(stage),
-                Some(GuestBootStage::WorkspaceFailed)
-            );
+            let parsed = GuestBootStage::from_persisted(stage)
+                .expect("network agent failure stage must parse");
+            assert!(parsed.is_failure() && parsed.is_terminal());
+            assert_eq!(parsed.network_failure_stage(), Some(stage));
         }
     }
 

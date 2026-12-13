@@ -18,13 +18,20 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
 use crate::hosted_control::{HOSTED_LOG_MAX_LINE, HOSTED_LOG_VSOCK_PORT, hosted_guest};
 
 /// Lines held while the host is not reading; more are dropped.
 const BUFFERED_LINES: usize = 256;
+/// Maximum lines sent for a single guest boot failure report (#6501).
+const BOOT_FAILURE_MAX_LINES: usize = 16;
+/// Bounded wait to connect and flush a guest boot failure to the host log
+/// channel before exiting or halting.
+const BOOT_FAILURE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum `/proc/cmdline` bytes read to check whether this is a hosted guest.
+const CMDLINE_MAX_BYTES: usize = 8 * 1024;
 /// How long to wait before connecting again after a failure.
 const RECONNECT: Duration = Duration::from_millis(500);
 /// How long to wait before reading again after a read error.
@@ -167,6 +174,73 @@ fn send_lines(pending: Receiver<Vec<u8>>) {
     });
 }
 
+/// Formats a guest boot failure message into bounded newline-terminated lines,
+/// each keeping at most one byte over [`HOSTED_LOG_MAX_LINE`] so the host log
+/// forwarder still detects truncation and escapes every byte uniformly (#6501).
+fn format_boot_failure_lines(message: &str) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    for raw in message.as_bytes().split(|byte| *byte == b'\n') {
+        if lines.len() >= BOOT_FAILURE_MAX_LINES {
+            break;
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        let kept = &raw[..raw.len().min(HOSTED_LOG_MAX_LINE + 1)];
+        let mut line = Vec::with_capacity(kept.len() + 1);
+        line.extend_from_slice(kept);
+        line.push(b'\n');
+        lines.push(line);
+    }
+    lines
+}
+
+/// Writes a bounded guest boot failure message to an already-open log stream,
+/// flushes it, and shuts down the write half.
+pub async fn send_boot_failure_to<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    message: &str,
+) -> std::io::Result<()> {
+    for line in format_boot_failure_lines(message) {
+        writer.write_all(&line).await?;
+    }
+    writer.flush().await?;
+    writer.shutdown().await
+}
+
+/// Best-effort delivery of a guest boot failure's error chain to the host log
+/// channel ([`HOSTED_LOG_VSOCK_PORT`]) when running inside a hosted standard
+/// guest. Bounded by [`BOOT_FAILURE_SEND_TIMEOUT`] and ignored if unavailable
+/// so it never blocks exit or halt (#6501).
+pub fn report_boot_failure(message: &str) {
+    let Ok(cmdline) = std::fs::read("/proc/cmdline") else {
+        return;
+    };
+    let bounded = &cmdline[..cmdline.len().min(CMDLINE_MAX_BYTES)];
+    let Ok(command_line) = std::str::from_utf8(bounded) else {
+        return;
+    };
+    if !hosted_guest(command_line) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    runtime.block_on(async {
+        // Best-effort diagnostic forwarding on fatal boot error; exit/halt proceeds either way.
+        let _ = tokio::time::timeout(BOOT_FAILURE_SEND_TIMEOUT, async {
+            let stream =
+                VsockStream::connect(VsockAddr::new(VMADDR_CID_HOST, HOSTED_LOG_VSOCK_PORT))
+                    .await?;
+            send_boot_failure_to(stream, message).await
+        })
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +315,23 @@ mod tests {
     fn a_local_vms_boot_makes_no_pipe() {
         hold("console=ttyS0 rdinit=/init panic=-1").unwrap();
         assert_eq!(writer_fd(), None);
+    }
+
+    #[tokio::test]
+    async fn boot_failure_lines_are_bounded_and_written_to_log_stream() {
+        let long = "x".repeat(HOSTED_LOG_MAX_LINE + 200);
+        let mut message = format!("codewire guest probe failed: topology check\n{long}");
+        for index in 0..(BOOT_FAILURE_MAX_LINES + 5) {
+            message.push_str(&format!("\nline-{index}"));
+        }
+        let mut output = Vec::new();
+        send_boot_failure_to(&mut output, &message).await.unwrap();
+        let written: Vec<&[u8]> = output
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(written.len(), BOOT_FAILURE_MAX_LINES);
+        assert_eq!(written[0], b"codewire guest probe failed: topology check");
+        assert_eq!(written[1].len(), HOSTED_LOG_MAX_LINE + 1);
     }
 }

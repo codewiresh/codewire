@@ -131,6 +131,14 @@ fn guest_stage_ms_field(stage: GuestBootStage) -> &'static str {
         GuestBootStage::ConfidentialStorageFormatting => "confidential_storage_formatting_ms",
         GuestBootStage::ConfidentialStorageMounted => "confidential_storage_mounted_ms",
         GuestBootStage::ConfidentialImageVerifying => "confidential_image_verifying_ms",
+        other if other.network_failure_stage().is_some() => "workspace_failed_ms",
+        other => {
+            debug_assert!(
+                other.network_failure_stage().is_some(),
+                "unhandled stage {other:?}"
+            );
+            "workspace_failed_ms"
+        }
     }
 }
 
@@ -163,6 +171,7 @@ pub(super) fn guest_stage_name(stage: GuestBootStage) -> &'static str {
         GuestBootStage::ConfidentialStorageFormatting => "confidential_storage_formatting",
         GuestBootStage::ConfidentialStorageMounted => "confidential_storage_mounted",
         GuestBootStage::ConfidentialImageVerifying => "confidential_image_verifying",
+        other => other.network_failure_stage().unwrap_or("workspace_failed"),
     }
 }
 

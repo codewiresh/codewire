@@ -21,7 +21,9 @@ pub(super) fn network_start_error_code(error: &RunnerError) -> &'static str {
         RunnerError::VmStartRefused(_) => VM_START_REFUSED,
         RunnerError::GuestDockerToolingMissing => GUEST_DOCKER_TOOLING_MISSING,
         RunnerError::GuestSetupFailed => GUEST_SETUP_FAILED,
-        RunnerError::GuestWorkspaceFailed => GUEST_WORKSPACE_FAILED,
+        RunnerError::GuestWorkspaceFailed | RunnerError::GuestWorkspaceStageFailed(_) => {
+            GUEST_WORKSPACE_FAILED
+        }
         RunnerError::NetworkWorkerStartup(failure) => failure.runner_error_code(),
         RunnerError::NetworkWorkerWait => "network_worker_wait",
         RunnerError::NetworkWorkerKillTimeout => "network_worker_kill_timeout",

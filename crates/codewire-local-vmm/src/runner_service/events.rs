@@ -169,6 +169,14 @@ fn guest_boot_stage_proto(stage: GuestBootStage) -> v1::GuestBootStage {
         GuestBootStage::WorkspaceFailed
         | GuestBootStage::DockerToolingMissing
         | GuestBootStage::WorkspaceLaunchRefused => v1::GuestBootStage::WorkspaceFailed,
+        other if other.network_failure_stage().is_some() => v1::GuestBootStage::WorkspaceFailed,
+        other => {
+            debug_assert!(
+                other.network_failure_stage().is_some(),
+                "unhandled stage {other:?}"
+            );
+            v1::GuestBootStage::WorkspaceFailed
+        }
     }
 }
 

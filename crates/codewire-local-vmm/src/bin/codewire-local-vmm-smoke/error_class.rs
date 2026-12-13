@@ -48,7 +48,9 @@ pub(crate) fn runner_error_class(error: &RunnerError) -> &'static str {
         RunnerError::NetworkWorkerBootstrap => "network-worker-bootstrap",
         RunnerError::GuestDockerToolingMissing => "guest-docker-tooling-missing",
         RunnerError::GuestSetupFailed => "guest-setup-failed",
-        RunnerError::GuestWorkspaceFailed => "guest-workspace-failed",
+        RunnerError::GuestWorkspaceFailed | RunnerError::GuestWorkspaceStageFailed(_) => {
+            "guest-workspace-failed"
+        }
         RunnerError::NetworkWorkerStartup(failure) => failure.code(),
         RunnerError::NetworkWorkerWait => "network-worker-wait",
         RunnerError::NetworkWorkerKillTimeout => "network-worker-kill-timeout",
