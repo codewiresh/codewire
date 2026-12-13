@@ -22,9 +22,9 @@ use super::start_timing::{
     start_profile, with_since_accepted,
 };
 use super::workspace_binding::{
-    EarlyBind, FastBindContext, bind_before_ready_with, bind_workspace_runtime, claim_of,
-    definitive_refusal, live_environment_binding, sandbox_bound_by_any,
-    workspace_bootstrap_current,
+    EarlyBind, FastBindContext, WriteOutcome, bind_before_ready_with, bind_workspace_runtime,
+    claim_of, definitive_refusal, live_environment_binding, sandbox_bound_by_any,
+    wake_bound_standard_pod, workspace_bootstrap_current,
 };
 use super::{JobPayload, WorkerContext};
 use crate::lifecycle::{PgLifecycleStore, Service};
@@ -2729,18 +2729,26 @@ async fn resume_suspended_workspace(
     }
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env_id))]
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env.id))]
 async fn ensure_access_stack_for_environment(
     ctx: &WorkerContext,
     env: &EnvironmentRow,
-    env_id: &str,
+    current: &EnvironmentRow,
+    member_ip: &str,
     namespace: &str,
     authority: &ActivityAuthority,
     states: &[&str],
 ) -> anyhow::Result<()> {
     warm_bridge::ensure_access_objects_for_environment(ctx, env, namespace, authority, states)
         .await?;
-    warm_bridge::wait_access_ready_for_environment(ctx, env, env_id, namespace, authority, states)
+    // Match the legacy reconcile path (#6718, #6925): ensure access objects
+    // exist before waking a direct warm-pool `standard` Pod that may have
+    // re-paused before its guest daemon finished `BindWorkspace` (e.g. after
+    // an inline warm timeout fell back to Temporal). `WriteOutcome::Unchanged`
+    // wakes only in non-running startup/recovery states, never suspended
+    // `running` Pods.
+    wake_bound_standard_pod(WriteOutcome::Unchanged, current, states, member_ip);
+    warm_bridge::wait_access_ready_for_environment(ctx, env, &env.id, namespace, authority, states)
         .await
 }
 
@@ -3080,7 +3088,7 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
         uid: claim_uid,
     };
     if crate::sandbox::direct_pool::is_direct_claim_name(&claim.name) {
-        await_external_mutation(async {
+        let (current, member_ip) = await_external_mutation(async {
             let current = load_environment_in(guard.transaction(), &env.id).await?;
             validate_template_metadata(&current, &intent)?;
             anyhow::ensure!(
@@ -3127,14 +3135,15 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
             {
                 return Err(WorkspaceBootstrapMismatch.into());
             }
-            Ok(())
+            Ok((current, member.ip))
         })
         .await?;
         guard.commit().await?;
         ensure_access_stack_for_environment(
             ctx,
             env,
-            &env.id,
+            &current,
+            &member_ip,
             &claim.placement.namespace,
             authority,
             states,

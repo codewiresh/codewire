@@ -163,6 +163,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         || hosted_binding::bind_until_accepted(&client, &config),
         check,
         WARM_IDLE_PAUSE_GRACE,
+        WARM_RESUME_BIND_GRACE,
         pause_unbound,
     )
     .await?;
@@ -314,6 +315,12 @@ fn flatten_check<T>(
 /// (#5602). Cold creates bind well inside this window and never pause.
 const WARM_IDLE_PAUSE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a resumed unbound `standard` warm-pool guest keeps polling
+/// `BindWorkspace` before pausing again on a spurious wake. Longer than
+/// [`WARM_IDLE_PAUSE_GRACE`] so a claim-time bind under heavy concurrent
+/// bursts is not dropped mid-flight and re-paused before the binding arrives.
+const WARM_RESUME_BIND_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Result of asking `pod-runtime` to pause an unbound warm-pool guest.
 /// Only constructed on Linux hosted guests and in tests.
 #[allow(dead_code)]
@@ -333,13 +340,14 @@ type UnboundPauseFn =
 /// instead of staying ready in a warm pool. If `check` passes first and
 /// `pause` is provided, waits up to `pause_grace` for `bind`; if still
 /// unbound, drops the idle bind long-poll, pauses the VM until claimed, and
-/// polls for `bind` again upon wake. If `bind` wins, returns the still-running
-/// check so post-bind setup overlaps with it while [`serve_after`] still gates
-/// serving on it.
+/// polls for `bind` up to `resume_grace` upon each wake before pausing again.
+/// If `bind` wins, returns the still-running check so post-bind setup overlaps
+/// with it while [`serve_after`] still gates serving on it.
 async fn bind_with_check_and_pause<B, BFut, T, P, PFut>(
     mut make_bind: B,
     check: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     pause_grace: std::time::Duration,
+    resume_grace: std::time::Duration,
     pause: Option<P>,
 ) -> anyhow::Result<(BFut::Output, PendingCheck<T>)>
 where
@@ -377,7 +385,7 @@ where
         }
         let outcome = {
             let mut bind = std::pin::pin!(make_bind());
-            tokio::time::timeout(pause_grace, &mut bind).await
+            tokio::time::timeout(resume_grace, &mut bind).await
         };
         if let Ok(bound) = outcome {
             return Ok((bound, PendingCheck::Ready(Some(value))));
@@ -671,6 +679,7 @@ mod tests {
                 Ok("trust")
             },
             Duration::from_secs(5),
+            Duration::from_secs(30),
             no_pause(),
         )
         .await
@@ -695,6 +704,7 @@ mod tests {
                 Err::<(), _>(anyhow::anyhow!("a probe was answered"))
             },
             Duration::from_secs(5),
+            Duration::from_secs(30),
             Some(move || {
                 let paused = Arc::clone(&paused_in_cb);
                 async move {
@@ -727,6 +737,7 @@ mod tests {
                 Ok("trust")
             },
             Duration::from_secs(5),
+            Duration::from_secs(30),
             Some(move || {
                 let paused = Arc::clone(&paused_in_cb);
                 async move {
@@ -763,6 +774,7 @@ mod tests {
                 anyhow::bail!("probe reached")
             },
             Duration::from_secs(5),
+            Duration::from_secs(30),
             no_pause(),
         )
         .await
@@ -822,6 +834,7 @@ mod tests {
                 Ok("trust")
             },
             Duration::from_secs(5),
+            Duration::from_secs(30),
             Some(move || {
                 let pauses = Arc::clone(&pauses_cb);
                 let active = Arc::clone(&active_cb);
@@ -868,6 +881,7 @@ mod tests {
             },
             async { Ok("trust") },
             Duration::from_secs(5),
+            Duration::from_secs(30),
             Some(move || {
                 let pauses = Arc::clone(&pauses_cb);
                 async move {
@@ -883,5 +897,84 @@ mod tests {
         assert_eq!(pending.finish().await.unwrap(), "trust");
         assert_eq!(pauses.load(Ordering::SeqCst), 1);
         assert_eq!(bind_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_warm_guest_uses_resume_grace_so_slow_claim_bind_does_not_repause() {
+        let bind_attempts = Arc::new(AtomicUsize::new(0));
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::clone(&bind_attempts);
+        let pauses_cb = Arc::clone(&pauses);
+
+        // Initial idle pause still happens at pause_grace (5 s), while the
+        // post-resume bind is allowed up to resume_grace (30 s): a 12 s claim
+        // bind completes without re-pausing.
+        let (bound, pending) = bind_with_check_and_pause(
+            move || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if attempt == 1 {
+                        std::future::pending::<&'static str>().await
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(12)).await;
+                        "claimed-under-burst"
+                    }
+                }
+            },
+            async { Ok("trust") },
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Some(move || {
+                let pauses = Arc::clone(&pauses_cb);
+                async move {
+                    pauses.fetch_add(1, Ordering::SeqCst);
+                    WarmPauseOutcome::Paused
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(bound, "claimed-under-burst");
+        assert_eq!(pending.finish().await.unwrap(), "trust");
+        assert_eq!(pauses.load(Ordering::SeqCst), 1);
+        assert_eq!(bind_attempts.load(Ordering::SeqCst), 2);
+
+        // A spurious wake that stays unbound past resume_grace still re-pauses
+        // and succeeds on the next wake.
+        let bind_attempts = Arc::new(AtomicUsize::new(0));
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::clone(&bind_attempts);
+        let pauses_cb = Arc::clone(&pauses);
+
+        let (bound, pending) = bind_with_check_and_pause(
+            move || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if attempt <= 2 {
+                        std::future::pending::<&'static str>().await
+                    } else {
+                        "claimed-after-spurious-wake"
+                    }
+                }
+            },
+            async { Ok("trust") },
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Some(move || {
+                let pauses = Arc::clone(&pauses_cb);
+                async move {
+                    pauses.fetch_add(1, Ordering::SeqCst);
+                    WarmPauseOutcome::Paused
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(bound, "claimed-after-spurious-wake");
+        assert_eq!(pending.finish().await.unwrap(), "trust");
+        assert_eq!(pauses.load(Ordering::SeqCst), 2);
+        assert_eq!(bind_attempts.load(Ordering::SeqCst), 3);
     }
 }
