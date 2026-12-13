@@ -304,6 +304,30 @@ fn daemon_session_error_preserves_runtime_failed_precondition_without_upgrade_hi
             "the browser's session takes no input",
         ),
         (
+            "the desktop's session is restarted by starting the desktop",
+            "the desktop's session is restarted by starting the desktop",
+        ),
+        (
+            "the browser's session is restarted by starting the browser",
+            "the browser's session is restarted by starting the browser",
+        ),
+        (
+            "the launch environment projection is no longer available after daemon recovery; launch a new session with the required environment overrides",
+            "the launch environment projection is no longer available after daemon recovery; launch a new session with the required environment overrides",
+        ),
+        (
+            "session launch cleanup is unconfirmed; restart is unavailable",
+            "session launch cleanup is unconfirmed; restart is unavailable",
+        ),
+        (
+            "session process cleanup is unconfirmed; restart is unavailable",
+            "session process cleanup is unconfirmed; restart is unavailable",
+        ),
+        (
+            "session launch cancelled before completion",
+            "session launch cancelled before completion",
+        ),
+        (
             "session session-1 is not accepting resize requests",
             "environment session is not accepting resize requests",
         ),
@@ -318,6 +342,10 @@ fn daemon_session_error_preserves_runtime_failed_precondition_without_upgrade_hi
         (
             "platform managed control requires its original incarnation and guardian",
             "environment session is platform-managed and cannot take this request",
+        ),
+        (
+            "member managed restart requires its exact guardian and target-owned generation transaction",
+            "environment session is member-managed and cannot take this request",
         ),
     ];
 
@@ -374,6 +402,36 @@ fn daemon_session_error_redacts_unrecognized_failed_precondition_and_keeps_unimp
         AppError::Precondition(message) if message.as_ref() == SESSION_STORE_REFUSED
     ));
     assert!(!format!("{refused_store:?}").contains("private-store-path"));
+}
+
+#[test]
+fn daemon_run_error_only_maps_unimplemented_to_daemon_upgrade_and_redacts_failed_precondition() {
+    let private_host_reason = "/private/host/root/workspace is a symlink";
+    let precondition = daemon_run_error(tonic::Status::failed_precondition(private_host_reason));
+    match &precondition {
+        AppError::Precondition(message) => {
+            assert_eq!(
+                message.as_ref(),
+                "environment daemon is not ready; run `cw daemon status`"
+            );
+            assert!(
+                !message.contains("cw daemon repair") && !message.contains("upgrade"),
+                "runtime FailedPrecondition must not report upgrade required: {message}"
+            );
+        }
+        other => panic!("expected Precondition for FailedPrecondition, got {other:?}"),
+    }
+    assert!(
+        !format!("{precondition:?}").contains(private_host_reason),
+        "raw daemon text leaked: {precondition:?}"
+    );
+
+    let unimplemented = daemon_run_error(tonic::Status::unimplemented("private-method-name"));
+    assert!(matches!(
+        &unimplemented,
+        AppError::Precondition(message) if message.as_ref() == DAEMON_UPGRADE_REQUIRED
+    ));
+    assert!(!format!("{unimplemented:?}").contains("private-method-name"));
 }
 
 const TEST_DAEMON_TOKEN: &str = "synthetic-daemon-precondition-token";

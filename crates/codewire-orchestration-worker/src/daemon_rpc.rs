@@ -683,9 +683,9 @@ pub async fn require_ready_daemon(
         v1::DaemonState::Unsupported | v1::DaemonState::UpgradeRequired => {
             Err(AppError::Precondition(DAEMON_UPGRADE_REQUIRED.into()))
         }
-        v1::DaemonState::Unhealthy | v1::DaemonState::Unspecified => Err(AppError::Precondition(
-            "environment daemon is not ready; run `cw daemon status`".into(),
-        )),
+        v1::DaemonState::Unhealthy | v1::DaemonState::Unspecified => {
+            Err(AppError::Precondition(DAEMON_NOT_READY.into()))
+        }
     }
 }
 
@@ -781,9 +781,8 @@ pub fn daemon_status_error(error: tonic::Status) -> AppError {
 pub fn daemon_run_error(error: tonic::Status) -> AppError {
     tracing::warn!(code = ?error.code(), message = %error.message(), "environment daemon command RPC failed");
     match error.code() {
-        tonic::Code::Unimplemented | tonic::Code::FailedPrecondition => AppError::Precondition(
-            "environment daemon upgrade is required; run `cw daemon repair`".into(),
-        ),
+        tonic::Code::Unimplemented => AppError::Precondition(DAEMON_UPGRADE_REQUIRED.into()),
+        tonic::Code::FailedPrecondition => AppError::Precondition(DAEMON_NOT_READY.into()),
         tonic::Code::InvalidArgument => {
             AppError::InternalMsg("environment daemon rejected the command stream".into())
         }
@@ -796,6 +795,8 @@ pub fn daemon_run_error(error: tonic::Status) -> AppError {
 
 const DAEMON_UPGRADE_REQUIRED: &str =
     "environment daemon upgrade is required; run `cw daemon repair`";
+
+const DAEMON_NOT_READY: &str = "environment daemon is not ready; run `cw daemon status`";
 
 /// The daemon's session store did not open, so the request ran nothing. Its
 /// reason (paths, modes, record checks) stays in `cw daemon status`.
@@ -853,11 +854,38 @@ fn session_precondition_message(message: &str) -> Cow<'static, str> {
     if is_session_prefixed(message, " stopped while accepting input") {
         return Cow::Borrowed("environment session stopped while accepting input");
     }
-    if message == "the desktop's session takes no input" {
-        return Cow::Borrowed("the desktop's session takes no input");
-    }
-    if message == "the browser's session takes no input" {
-        return Cow::Borrowed("the browser's session takes no input");
+    if let Some(exact) = match message {
+        "the desktop's session takes no input" => Some("the desktop's session takes no input"),
+        "the browser's session takes no input" => Some("the browser's session takes no input"),
+        "the desktop's session is restarted by starting the desktop" => {
+            Some("the desktop's session is restarted by starting the desktop")
+        }
+        "the browser's session is restarted by starting the browser" => {
+            Some("the browser's session is restarted by starting the browser")
+        }
+        "the launch environment projection is no longer available after daemon recovery; launch a new session with the required environment overrides" => {
+            Some(
+                "the launch environment projection is no longer available after daemon recovery; launch a new session with the required environment overrides",
+            )
+        }
+        "session launch cleanup is unconfirmed; restart is unavailable" => {
+            Some("session launch cleanup is unconfirmed; restart is unavailable")
+        }
+        "session process cleanup is unconfirmed; restart is unavailable" => {
+            Some("session process cleanup is unconfirmed; restart is unavailable")
+        }
+        "session launch cancelled before completion" => {
+            Some("session launch cancelled before completion")
+        }
+        "platform managed control requires its original incarnation and guardian" => {
+            Some("environment session is platform-managed and cannot take this request")
+        }
+        "member managed restart requires its exact guardian and target-owned generation transaction" => {
+            Some("environment session is member-managed and cannot take this request")
+        }
+        _ => None,
+    } {
+        return Cow::Borrowed(exact);
     }
     if is_session_prefixed(message, " is not accepting resize requests") {
         return Cow::Borrowed("environment session is not accepting resize requests");
@@ -867,11 +895,6 @@ fn session_precondition_message(message: &str) -> Cow<'static, str> {
     }
     if is_session_prefixed(message, " has no controllable process") {
         return Cow::Borrowed("environment session has no controllable process");
-    }
-    if message == "platform managed control requires its original incarnation and guardian" {
-        return Cow::Borrowed(
-            "environment session is platform-managed and cannot take this request",
-        );
     }
     Cow::Borrowed(SESSION_PRECONDITION_FAILED)
 }
