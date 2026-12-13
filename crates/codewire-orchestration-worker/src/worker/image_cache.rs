@@ -79,22 +79,21 @@ impl ImageCacheConfig {
             render: RenderConfig {
                 namespace: namespace.to_owned(),
             },
-            desired: DesiredSet::from_rendered(
+            desired: DesiredSet::from_rendered_for_profiles(
                 &sandbox.daemon_image,
                 &sandbox.dind_image,
                 sandbox.standard_runtime.as_ref(),
-                includes_commodity_images(sandbox),
+                uses_runtime_profile(sandbox, crate::sandbox::template::RUNTIME_PROFILE_COMMODITY),
+                uses_runtime_profile(sandbox, crate::sandbox::template::RUNTIME_PROFILE_GVISOR),
             ),
         }))
     }
 }
 
-/// Whether the image cache should also warm the `commodity` workspace and DinD
-/// images beside `standard` images: true whenever the deployment default or any
-/// configured warm pool runs `commodity`.
-fn includes_commodity_images(sandbox: &SandboxWorkerCfg) -> bool {
+/// Whether the deployment default or any configured warm pool runs `target_profile`.
+fn uses_runtime_profile(sandbox: &SandboxWorkerCfg, target_profile: &str) -> bool {
     let default_profile = sandbox.runtime_profile.trim();
-    if default_profile == crate::sandbox::template::RUNTIME_PROFILE_COMMODITY {
+    if default_profile == target_profile {
         return true;
     }
     if let Ok(Some(resolved)) = sandbox.configured_warm_pools() {
@@ -105,7 +104,7 @@ fn includes_commodity_images(sandbox: &SandboxWorkerCfg) -> bool {
                 .map(str::trim)
                 .filter(|profile| !profile.is_empty())
                 .unwrap_or(default_profile);
-            effective == crate::sandbox::template::RUNTIME_PROFILE_COMMODITY
+            effective == target_profile
         });
     }
     false

@@ -213,6 +213,26 @@ impl DesiredSet {
         standard: Option<&StandardRuntime>,
         include_commodity: bool,
     ) -> Self {
+        Self::from_rendered_for_profiles(
+            daemon_image,
+            dind_image,
+            standard,
+            include_commodity,
+            false,
+        )
+    }
+
+    /// Like [`Self::from_rendered`], also including the canonical workspace
+    /// image (without DinD) when `include_gvisor` is true so `gvisor` warm
+    /// pools alongside `standard` pre-cache `codewire/workspace` and satisfy
+    /// the warm-pool `image_cache_gate` (#6935).
+    pub fn from_rendered_for_profiles(
+        daemon_image: &str,
+        dind_image: &str,
+        standard: Option<&StandardRuntime>,
+        include_commodity: bool,
+        include_gvisor: bool,
+    ) -> Self {
         let dind = match dind_image.trim() {
             "" => DEFAULT_DIND_IMAGE,
             image => image,
@@ -225,8 +245,10 @@ impl DesiredSet {
                     rendered.push(disk.disk_image());
                 }
                 rendered.push(daemon_image.trim());
-                if include_commodity {
+                if include_commodity || include_gvisor {
                     rendered.push(canonical_workspace_runtime_image());
+                }
+                if include_commodity {
                     rendered.push(dind);
                 }
             }
@@ -867,6 +889,19 @@ mod tests {
             ]
         );
         assert!(mixed.images.len() <= MAX_SET_IMAGES);
+        let with_gvisor =
+            DesiredSet::from_rendered_for_profiles(daemon, "", Some(&runtime), false, true);
+        assert_eq!(
+            with_gvisor.images,
+            [
+                rt_img,
+                disk_a,
+                disk_b,
+                daemon,
+                canonical_workspace_runtime_image(),
+            ]
+        );
+        assert!(with_gvisor.images.len() <= MAX_SET_IMAGES);
     }
 
     #[test]

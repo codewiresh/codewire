@@ -21,7 +21,7 @@ Updated 2026-12-12 on Dev (`021cd4ff9d`, `cw v0.4.80`, SELinux-enforcing Talos
 | `gvisor-exec` | not yet observed | partial (exit-code propagation passed; interactive PTY/SSH pending) | not yet observed |
 | `gvisor-no-docker` | not yet observed | passed (2026-12-12, `021cd4ff9d`) | not yet observed |
 | `gvisor-network` | not yet observed | passed (2026-12-12, `021cd4ff9d`) | not yet observed |
-| `gvisor-lifecycle` | not yet observed | partial (stop + snapshot + fork passed; start-from-stopped fixed in this PR) | not yet observed |
+| `gvisor-lifecycle` | not yet observed | passed (2026-12-13, `55b7583a56`: stop/start + snapshot/fork) | not yet observed |
 | `gvisor-admission` | not yet observed | partial (baseline direct-cold `--dry-run=server` accepted; negative matrix pending) | not yet observed |
 | `gvisor-billing` | not yet observed | not yet observed | not yet observed |
 
@@ -182,7 +182,7 @@ Updated 2026-12-12 on Dev (`021cd4ff9d`, `cw v0.4.80`, SELinux-enforcing Talos
   `idle_stop` transition in `cw info`.
 - **Gotchas:** `gvisor` PVCs carry no hibernate memory headroom; confirm PVC
   size equals requested `disk_gib`.
-- **Observed:** Dev `021cd4ff9d` (2026-12-12, `cw v0.4.80`): wrote `/workspace/cw-6935-sentinel.txt` (`sha256 47022e764fe967bc458fa327cddaa736ddd2ab958f0bed01c87fc7ebbe6abd4d`), `cw stop cw-6935-walk-a` succeeded, `cw snapshot --cloud create cw-6935-walk-a --name cw-6935-walk-snap` succeeded, and `cw create --cloud --isolation gvisor --snapshot cw-6935-walk-snap --name cw-6935-walk-fork` booted `4.19.0-gvisor` in `9.6s` with exact matching sentinel sha256; all removed by exact name. `cw start` from stopped hit `admit_start` rejecting `isolation_tier == "gvisor"` (fixed in `crates/codewire-orchestration-worker/src/lifecycle/mod.rs`; re-verify on Dev after promotion).
+- **Observed:** Dev `021cd4ff9d` (2026-12-12, `cw v0.4.80`): wrote `/workspace/cw-6935-sentinel.txt` (`sha256 47022e764fe967bc458fa327cddaa736ddd2ab958f0bed01c87fc7ebbe6abd4d`), `cw stop cw-6935-walk-a` succeeded, `cw snapshot --cloud create cw-6935-walk-a --name cw-6935-walk-snap` succeeded, and `cw create --cloud --isolation gvisor --snapshot cw-6935-walk-snap --name cw-6935-walk-fork` booted `4.19.0-gvisor` in `9.6s` with exact matching sentinel sha256; all removed by exact name. Dev `55b7583a56` (2026-12-13, `cw v0.4.80`): `cw stop cw-6935-start-check` -> `cw start cw-6935-start-check` succeeded in `7.2s`, booted `4.19.0-gvisor`, preserved `/workspace/cw-7712.txt` (`sha256 aa1689d5...`), and served `https://example.com` (`HTTP 200`, `53.9ms`); removed by exact name.
 
 ## `gvisor-admission`: admission and Kyverno refuse unsafe `gvisor` Pod mutations
 
