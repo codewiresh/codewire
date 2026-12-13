@@ -1840,6 +1840,49 @@ pub(super) async fn port_fragment(
     .await
 }
 
+pub(super) async fn trust_report_fragment(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !super::terminal::canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let continuation = super::terminal::terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    let environment_name = environment_connect::environment_data(
+        &state,
+        cookie.clone(),
+        &organization.id,
+        &environment_id,
+    )
+    .await
+    .map(|env| env.name)
+    .unwrap_or_default();
+    let trust = match environment_connect::environment_trust_summary(
+        &state,
+        cookie,
+        &organization.id,
+        &environment_id,
+        environment_name,
+    )
+    .await
+    {
+        Ok(trust) => trust,
+        Err(error) => return connect_page_error(error, &continuation, &headers),
+    };
+    render_template(
+        StatusCode::OK,
+        &crate::templates::SandboxTrustReportTemplate { trust: &trust },
+    )
+}
+
 struct PortActionView<'a> {
     environment_id: &'a str,
     modal: bool,
@@ -6966,6 +7009,81 @@ mod tests {
                 .is_none()
         );
         assert!(!conflict_form.placement_error.is_empty());
+    }
+
+    #[test]
+    fn confidential_trust_report_template_renders_verified_and_unverified_states() {
+        let verified = crate::view::EnvironmentTrustSummaryView {
+            environment_id: "11111111-1111-4111-8111-111111111111".into(),
+            environment_name: "keen-knoll".into(),
+            trust_level: "dev_proof".into(),
+            production_verified: false,
+            attestation_status: "verified".into(),
+            tee: "sev-snp".into(),
+            report_source: "trustee-ear-verified".into(),
+            attested_at: "2026-12-13T12:00:00Z".into(),
+            verified_at: "2026-12-13T12:00:01Z".into(),
+            report_version: "5".into(),
+            vmpl: "0".into(),
+            firmware_current: "1.58.1".into(),
+            firmware_committed: "1.58.1".into(),
+            reported_tcb_summary: "bootloader=7 · tee=0 · snp=24 · microcode=115".into(),
+            guest_policy_summary: "Debug disabled · Migration disabled · SMT allowed · ABI 1.52"
+                .into(),
+            trustee_status: "affirming".into(),
+            trustee_policy: "codewire-cpv-v2".into(),
+            trustee_reference_values: "rvps_verified".into(),
+            trustee_resource_uri: "kbs:///default/codewire-storage-manifests/env-1".into(),
+            ear_trustworthiness_summary: "executables=3 · hardware=2 · configuration=2".into(),
+            provenance_status: "verified".into(),
+            provenance_source: "registry.example.test/codewire/pod-runtime@sha256:aaaa".into(),
+            provenance_guest_image: "registry.example.test/codewire/workspace-disk@sha256:bbbb"
+                .into(),
+            provenance_notes: vec!["cw_runtime_catalog_sha256: cccc".into()],
+            warnings: vec!["Dev trust roots active.".into()],
+        };
+        let html = crate::templates::SandboxTrustReportTemplate { trust: &verified }
+            .render()
+            .unwrap();
+        assert!(html.contains("Attestation verified"));
+        assert!(html.contains("data-tone=\"success\""));
+        assert!(html.contains("AMD SEV-SNP"));
+        assert!(html.contains("VMPL 0 (report v5)"));
+        assert!(html.contains("codewire-cpv-v2"));
+        assert!(html.contains("cw report keen-knoll"));
+
+        let unverified = crate::view::EnvironmentTrustSummaryView {
+            environment_id: "11111111-1111-4111-8111-111111111111".into(),
+            environment_name: "keen-knoll".into(),
+            trust_level: "unverified".into(),
+            production_verified: false,
+            attestation_status: "unverified".into(),
+            tee: "sev-snp".into(),
+            report_source: String::new(),
+            attested_at: String::new(),
+            verified_at: String::new(),
+            report_version: String::new(),
+            vmpl: String::new(),
+            firmware_current: String::new(),
+            firmware_committed: String::new(),
+            reported_tcb_summary: String::new(),
+            guest_policy_summary: String::new(),
+            trustee_status: "unverified".into(),
+            trustee_policy: String::new(),
+            trustee_reference_values: String::new(),
+            trustee_resource_uri: String::new(),
+            ear_trustworthiness_summary: String::new(),
+            provenance_status: "not_available".into(),
+            provenance_source: String::new(),
+            provenance_guest_image: String::new(),
+            provenance_notes: Vec::new(),
+            warnings: vec!["No verified attestation receipt yet.".into()],
+        };
+        let unverified_html = crate::templates::SandboxTrustReportTemplate { trust: &unverified }
+            .render()
+            .unwrap();
+        assert!(unverified_html.contains("data-tone=\"warning\""));
+        assert!(unverified_html.contains("Unverified"));
     }
 }
 

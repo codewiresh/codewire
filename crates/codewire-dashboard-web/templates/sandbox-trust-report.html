@@ -1,0 +1,50 @@
+<div class="cw-trust-report" data-trust-report data-trust-status="{{ trust.attestation_status }}">
+  <div class="cw-trust-report-head">
+    <span class="cw-status cw-status--pill" data-tone="{{ trust.status_tone() }}">{{ trust.status_label() }}</span>
+    <span class="cw-field-help">{{ trust.trust_level_label() }}{% if !trust.tee.is_empty() && trust.tee != "none" %} · {{ trust.tee_label() }}{% endif %}</span>
+  </div>
+  {% if !trust.warnings.is_empty() %}
+  <div class="cw-alert cw-alert--warning" role="status">
+    {% for warning in trust.warnings %}<p>{{ warning }}</p>{% endfor %}
+  </div>
+  {% endif %}
+  <section aria-label="Hardware attestation">
+    <h3>Hardware attestation</h3>
+    <dl class="cw-source-summary">
+      <dt>Attestation status</dt><dd>{{ trust.attestation_status }}</dd>
+      <dt>TEE</dt><dd>{{ trust.tee_label() }}</dd>
+      <dt>Production trust roots</dt><dd>{% if trust.production_verified %}Yes{% else %}No{% endif %}</dd>
+      {% if !trust.report_source.is_empty() %}<dt>Verification source</dt><dd><code>{{ trust.report_source }}</code></dd>{% endif %}
+      {% if !trust.attested_at.is_empty() %}<dt>Attested at</dt><dd><time datetime="{{ trust.attested_at }}">{{ trust.attested_at }}</time></dd>{% endif %}
+      {% if !trust.verified_at.is_empty() %}<dt>Verified at</dt><dd><time datetime="{{ trust.verified_at }}">{{ trust.verified_at }}</time></dd>{% endif %}
+      {% if !trust.vmpl.is_empty() %}<dt>Privilege level</dt><dd>VMPL {{ trust.vmpl }}{% if !trust.report_version.is_empty() %} (report v{{ trust.report_version }}){% endif %}</dd>{% endif %}
+      {% if !trust.firmware_current.is_empty() %}<dt>AMD SP firmware</dt><dd><code>{{ trust.firmware_current }}</code>{% if !trust.firmware_committed.is_empty() && trust.firmware_committed != trust.firmware_current %} (committed <code>{{ trust.firmware_committed }}</code>){% endif %}</dd>{% endif %}
+      {% if !trust.reported_tcb_summary.is_empty() %}<dt>Reported TCB</dt><dd><code>{{ trust.reported_tcb_summary }}</code></dd>{% endif %}
+      {% if !trust.guest_policy_summary.is_empty() %}<dt>Guest policy</dt><dd>{{ trust.guest_policy_summary }}</dd>{% endif %}
+    </dl>
+  </section>
+  {% if !trust.trustee_status.is_empty() && trust.trustee_status != "not_applicable" %}
+  <section aria-label="Trustee appraisal">
+    <h3>Trustee appraisal</h3>
+    <dl class="cw-source-summary">
+      <dt>Appraisal</dt><dd>{{ trust.trustee_status }}</dd>
+      {% if !trust.trustee_policy.is_empty() %}<dt>Policy</dt><dd><code>{{ trust.trustee_policy }}</code></dd>{% endif %}
+      {% if !trust.ear_trustworthiness_summary.is_empty() %}<dt>Trustworthiness</dt><dd><code>{{ trust.ear_trustworthiness_summary }}</code></dd>{% endif %}
+      {% if !trust.trustee_reference_values.is_empty() %}<dt>Reference values</dt><dd><code>{{ trust.trustee_reference_values }}</code></dd>{% endif %}
+      {% if !trust.trustee_resource_uri.is_empty() %}<dt>KBS storage manifest</dt><dd><code>{{ trust.trustee_resource_uri }}</code></dd>{% endif %}
+    </dl>
+  </section>
+  {% endif %}
+  {% if !trust.provenance_status.is_empty() || !trust.provenance_source.is_empty() || !trust.provenance_notes.is_empty() %}
+  <section aria-label="Runtime provenance">
+    <h3>Runtime provenance</h3>
+    <dl class="cw-source-summary">
+      {% if !trust.provenance_status.is_empty() %}<dt>Status</dt><dd>{{ trust.provenance_status }}</dd>{% endif %}
+      {% if !trust.provenance_source.is_empty() %}<dt>Pod runtime image</dt><dd><code>{{ trust.provenance_source }}</code></dd>{% endif %}
+      {% if !trust.provenance_guest_image.is_empty() %}<dt>Workspace disk image</dt><dd><code>{{ trust.provenance_guest_image }}</code></dd>{% endif %}
+      {% for note in trust.provenance_notes %}<dt>Digest</dt><dd><code>{{ note }}</code></dd>{% endfor %}
+    </dl>
+  </section>
+  {% endif %}
+  <p class="cw-field-help">Verify from the CLI: <code>cw report {% if !trust.environment_name.is_empty() %}{{ trust.environment_name }}{% else %}{{ trust.environment_id }}{% endif %}</code></p>
+</div>

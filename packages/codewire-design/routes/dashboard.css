@@ -314,3 +314,44 @@
   .cw-rail-session-close,
   .cw-rail-working-dots > span { transition: none; animation: none; }
 }
+
+.cw-trust-dialog {
+  width: min(var(--drawer-width), calc(100vw - var(--space-8)));
+}
+.cw-trust-report {
+  display: grid;
+  gap: var(--space-4);
+}
+.cw-trust-report-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.cw-trust-report section {
+  display: grid;
+  gap: var(--space-2);
+}
+.cw-trust-report h3 {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-small);
+  font-weight: var(--weight-semibold);
+}
+.cw-trust-report dl {
+  margin: 0;
+}
+.cw-trust-report dt {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+}
+.cw-trust-report dd {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+.cw-trust-report .cw-alert p {
+  margin: 0;
+}
+.cw-trust-report .cw-alert p + p {
+  margin-top: var(--space-1);
+}

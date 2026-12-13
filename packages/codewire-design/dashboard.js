@@ -601,6 +601,7 @@ function cwT(key) {
   document.addEventListener("codewire:open-dialog", (event) => {
     const dialog = event.detail?.dialog;
     if (dialog instanceof HTMLDialogElement && dialog.matches("dialog[data-dialog]")) {
+      initializeDialogs(dialog);
       openDialog(dialog, event.detail?.opener || document.activeElement);
     }
   });
@@ -2817,6 +2818,7 @@ if (app) {
       name: data.railSandboxName || item.querySelector(".cw-rail-name")?.textContent?.trim() || "Sandbox",
       state: data.railSandboxState || "",
       stateLabel: data.railSandboxStateLabel || data.railSandboxState || "",
+      confidential: data.railSandboxConfidential === "true",
       hibernated: data.railSandboxHibernated === "true",
       suspended: data.railSandboxSuspended === "true",
       canStart: data.railSandboxCanStart === "true",
@@ -2854,7 +2856,11 @@ if (app) {
       groups.push([{ action: "", label, disabled: true }]);
     }
 
-    groups.push([{ action: "edit", label: "Edit", shortcut: "E", confirm: true }]);
+    const tools = [{ action: "edit", label: "Edit", shortcut: "E", confirm: true }];
+    if (ctx.confidential) {
+      tools.push({ action: "trust", label: "Attestation & trust", confirm: true });
+    }
+    groups.push(tools);
 
     if (ctx.canDestroy) {
       groups.push([{ action: "delete", label: "Delete", shortcut: "D", danger: true, confirm: true }]);
@@ -3132,6 +3138,90 @@ if (app) {
         document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog, opener: ctx.trigger } }));
       } else if (ctx.org && ctx.id) {
         window.location.assign(`/${encodeURIComponent(ctx.org)}/${encodeURIComponent(ctx.id)}/?edit=1`);
+      }
+      return;
+    }
+    if (action === "trust") {
+      closeMenu();
+      const custom = new CustomEvent("codewire:rail-action", {
+        bubbles: true,
+        cancelable: true,
+        detail: { ...ctx, action: "trust" },
+      });
+      if (!ctx.item.dispatchEvent(custom)) return;
+      const onDetailPage = Boolean(ctx.org && ctx.id) && window.location.pathname === `/${ctx.org}/${ctx.id}/`;
+      const detailDialog = onDetailPage ? document.getElementById("sandbox-trust") : null;
+      const rowDialog = ctx.id ? document.getElementById(`sandbox-${ctx.id}-trust`) : null;
+      if (detailDialog instanceof HTMLDialogElement) {
+        document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog: detailDialog, opener: ctx.trigger } }));
+        return;
+      }
+      if (rowDialog instanceof HTMLDialogElement) {
+        document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog: rowDialog, opener: ctx.trigger } }));
+        return;
+      }
+      if (ctx.org && ctx.id && window.htmx) {
+        let dialog = document.getElementById("rail-trust-dialog");
+        if (!(dialog instanceof HTMLDialogElement)) {
+          dialog = document.createElement("dialog");
+          dialog.id = "rail-trust-dialog";
+          dialog.className = "cw-dialog cw-trust-dialog";
+          dialog.setAttribute("data-dialog", "");
+          dialog.setAttribute("aria-labelledby", "rail-trust-title");
+          dialog.setAttribute("hx-trigger", "codewire:dialog-open");
+          dialog.setAttribute("hx-request", '{"timeout":30000}');
+          dialog.setAttribute("hx-target", "#rail-trust-content");
+          const header = document.createElement("header");
+          header.className = "cw-dialog-header";
+          const h2 = document.createElement("h2");
+          h2.id = "rail-trust-title";
+          const headerCloseBtn = document.createElement("button");
+          headerCloseBtn.type = "button";
+          headerCloseBtn.className = "cw-icon-button cw-dialog-close";
+          headerCloseBtn.setAttribute("data-dialog-close", "");
+          headerCloseBtn.setAttribute("aria-label", "Close");
+          const closeIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          closeIcon.setAttribute("class", "cw-icon");
+          closeIcon.setAttribute("aria-hidden", "true");
+          const closeUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+          closeUse.setAttribute("href", "/assets/codewire/icons-v2.svg#icon-close");
+          closeIcon.append(closeUse);
+          headerCloseBtn.append(closeIcon);
+          header.append(h2, headerCloseBtn);
+          const err = document.createElement("p");
+          err.className = "cw-dialog-body cw-alert cw-alert--error";
+          err.setAttribute("data-dialog-load-error", "");
+          err.setAttribute("role", "alert");
+          err.hidden = true;
+          err.textContent = "Attestation report could not be loaded. Reopen this dialog to try again.";
+          const body = document.createElement("div");
+          body.className = "cw-dialog-body";
+          body.id = "rail-trust-content";
+          const footer = document.createElement("footer");
+          footer.className = "cw-dialog-actions";
+          const closeBtn = document.createElement("button");
+          closeBtn.type = "button";
+          closeBtn.className = "cw-button cw-button--outline";
+          closeBtn.setAttribute("data-dialog-close", "");
+          closeBtn.textContent = "Close";
+          footer.append(closeBtn);
+          dialog.append(header, err, body, footer);
+          document.body.append(dialog);
+        }
+        const title = dialog.querySelector("#rail-trust-title");
+        if (title) title.textContent = ctx.name ? `Attestation & trust · ${ctx.name}` : "Attestation & trust";
+        const content = dialog.querySelector("#rail-trust-content");
+        if (content) {
+          const loading = document.createElement("p");
+          loading.setAttribute("role", "status");
+          loading.textContent = "Loading attestation report…";
+          content.replaceChildren(loading);
+        }
+        dialog.setAttribute("hx-get", `/${encodeURIComponent(ctx.org)}/${encodeURIComponent(ctx.id)}/_fragments/trust-report`);
+        window.htmx.process(dialog);
+        document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog, opener: ctx.trigger } }));
+      } else if (ctx.org && ctx.id) {
+        window.location.assign(`/${encodeURIComponent(ctx.org)}/?trust=${encodeURIComponent(ctx.id)}`);
       }
       return;
     }

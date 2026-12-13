@@ -2843,12 +2843,67 @@ pub(crate) struct EnvironmentPortPanelView {
 
 #[derive(Clone, Debug)]
 pub(crate) struct EnvironmentTrustSummaryView {
+    pub(crate) environment_id: String,
     pub(crate) environment_name: String,
     pub(crate) trust_level: String,
     pub(crate) production_verified: bool,
     pub(crate) attestation_status: String,
     pub(crate) tee: String,
+    pub(crate) report_source: String,
+    pub(crate) attested_at: String,
+    pub(crate) verified_at: String,
+    pub(crate) report_version: String,
+    pub(crate) vmpl: String,
+    pub(crate) firmware_current: String,
+    pub(crate) firmware_committed: String,
+    pub(crate) reported_tcb_summary: String,
+    pub(crate) guest_policy_summary: String,
+    pub(crate) trustee_status: String,
+    pub(crate) trustee_policy: String,
+    pub(crate) trustee_reference_values: String,
+    pub(crate) trustee_resource_uri: String,
+    pub(crate) ear_trustworthiness_summary: String,
+    pub(crate) provenance_status: String,
+    pub(crate) provenance_source: String,
+    pub(crate) provenance_guest_image: String,
+    pub(crate) provenance_notes: Vec<String>,
     pub(crate) warnings: Vec<String>,
+}
+
+impl EnvironmentTrustSummaryView {
+    pub(crate) fn status_tone(&self) -> &'static str {
+        match self.attestation_status.as_str() {
+            "verified" => "success",
+            "unverified" => "warning",
+            _ => "neutral",
+        }
+    }
+
+    pub(crate) fn status_label(&self) -> &'static str {
+        match self.attestation_status.as_str() {
+            "verified" => "Attestation verified",
+            "unverified" => "Unverified",
+            _ => "Not confidential",
+        }
+    }
+
+    pub(crate) fn tee_label(&self) -> &str {
+        match self.tee.as_str() {
+            "sev-snp" => "AMD SEV-SNP",
+            "none" | "" => "None",
+            other => other,
+        }
+    }
+
+    pub(crate) fn trust_level_label(&self) -> &str {
+        match self.trust_level.as_str() {
+            "verified" => "Verified (Production trust roots)",
+            "dev_proof" => "Verified (Dev trust roots)",
+            "unverified" => "Unverified",
+            "not_confidential" => "Not confidential",
+            other => other,
+        }
+    }
 }
 
 impl EnvironmentPortPanelView {

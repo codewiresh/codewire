@@ -327,13 +327,82 @@ pub(crate) async fn environment_trust_summary(
         .into_option()
         .ok_or_else(|| ConnectError::not_found("environment trust report not found"))?;
     let attestation = report.attestation.into_option().unwrap_or_default();
+    let trustee = report.trustee.into_option().unwrap_or_default();
+    let provenance = report.provenance.into_option().unwrap_or_default();
     let summary = report.summary.into_option().unwrap_or_default();
+    let meta = &attestation.metadata;
+    let mut tcb_parts = Vec::new();
+    for (label, key) in [
+        ("fmc", "reported_tcb_fmc"),
+        ("bootloader", "reported_tcb_bootloader"),
+        ("tee", "reported_tcb_tee"),
+        ("snp", "reported_tcb_snp"),
+        ("microcode", "reported_tcb_microcode"),
+    ] {
+        if let Some(val) = meta.get(key).filter(|v| !v.is_empty()) {
+            tcb_parts.push(format!("{label}={val}"));
+        }
+    }
+    let mut policy_parts = Vec::new();
+    if let Some(v) = meta.get("policy_debug_allowed") {
+        policy_parts.push(if v == "false" {
+            "Debug disabled".to_owned()
+        } else {
+            "Debug enabled".to_owned()
+        });
+    }
+    if let Some(v) = meta.get("policy_migrate_ma") {
+        policy_parts.push(if v == "false" {
+            "Migration disabled".to_owned()
+        } else {
+            "Migration allowed".to_owned()
+        });
+    }
+    if let Some(v) = meta.get("policy_smt_allowed") {
+        policy_parts.push(if v == "true" {
+            "SMT allowed".to_owned()
+        } else {
+            "SMT disabled".to_owned()
+        });
+    }
+    if let (Some(maj), Some(min)) = (meta.get("policy_abi_major"), meta.get("policy_abi_minor")) {
+        policy_parts.push(format!("ABI {maj}.{min}"));
+    }
+    let mut ear_parts = Vec::new();
+    for (label, key) in [
+        ("executables", "ear_executables"),
+        ("hardware", "ear_hardware"),
+        ("configuration", "ear_configuration"),
+    ] {
+        if let Some(val) = meta.get(key).filter(|v| !v.is_empty()) {
+            ear_parts.push(format!("{label}={val}"));
+        }
+    }
     Ok(EnvironmentTrustSummaryView {
+        environment_id: environment_id.to_owned(),
         environment_name,
         trust_level: summary.trust_level,
         production_verified: summary.production_verified,
         attestation_status: attestation.status,
         tee: attestation.tee,
+        report_source: attestation.report_source,
+        attested_at: meta.get("attested_at").cloned().unwrap_or_default(),
+        verified_at: meta.get("verified_at").cloned().unwrap_or_default(),
+        report_version: meta.get("report_version").cloned().unwrap_or_default(),
+        vmpl: meta.get("vmpl").cloned().unwrap_or_default(),
+        firmware_current: meta.get("firmware_current").cloned().unwrap_or_default(),
+        firmware_committed: meta.get("firmware_committed").cloned().unwrap_or_default(),
+        reported_tcb_summary: tcb_parts.join(" · "),
+        guest_policy_summary: policy_parts.join(" · "),
+        trustee_status: trustee.status,
+        trustee_policy: trustee.policy,
+        trustee_reference_values: trustee.reference_values,
+        trustee_resource_uri: trustee.resource_uri,
+        ear_trustworthiness_summary: ear_parts.join(" · "),
+        provenance_status: provenance.status,
+        provenance_source: provenance.source,
+        provenance_guest_image: provenance.guest_image,
+        provenance_notes: provenance.notes,
         warnings: summary.warnings,
     })
 }

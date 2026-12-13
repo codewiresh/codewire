@@ -1136,6 +1136,10 @@ fn sandbox_routes() -> Router<AppState> {
             get(environments::port_fragment),
         )
         .route(
+            "/{slug}/{environment_id}/_fragments/trust-report",
+            get(environments::trust_report_fragment),
+        )
+        .route(
             "/{slug}/{environment_id}/_fragments/sandbox-settings",
             get(sandbox_settings::fragment),
         )

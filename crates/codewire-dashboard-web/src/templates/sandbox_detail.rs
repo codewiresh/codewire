@@ -116,6 +116,12 @@ pub(crate) struct EnvironmentPortsTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "sandbox-trust-report.html")]
+pub(crate) struct SandboxTrustReportTemplate<'a> {
+    pub(crate) trust: &'a crate::view::EnvironmentTrustSummaryView,
+}
+
+#[derive(Template)]
 #[template(path = "sandbox-settings.html")]
 pub(crate) struct SandboxSettingsTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,

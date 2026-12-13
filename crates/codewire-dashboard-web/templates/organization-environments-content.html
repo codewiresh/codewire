@@ -71,6 +71,10 @@
   {% when None %}{% endmatch %}
 
   {% match page.trust_summary %}{% when Some with (trust) %}
-  <section class="cw-section"><div class="cw-section-header"><div><h2 class="cw-section-title">Trust · {{ trust.environment_name }}</h2><p class="cw-section-description">Product-level attestation summary.</p></div><a class="cw-text-action" href="{{ organization.environments_url }}">Close</a></div><p><strong>Trust level:</strong> {{ trust.trust_level }}</p><p><strong>Production verified:</strong> {% if trust.production_verified %}yes{% else %}no{% endif %}</p><p><strong>Attestation:</strong> {{ trust.attestation_status }}{% if !trust.tee.is_empty() %} ({{ trust.tee }}){% endif %}</p>{% if !trust.warnings.is_empty() %}<div class="cw-alert cw-alert--warning" role="status">{% for warning in trust.warnings %}{{ warning }}{% if !loop.last %}; {% endif %}{% endfor %}</div>{% endif %}</section>
+  <dialog class="cw-dialog cw-trust-dialog" data-dialog id="sandbox-trust-summary" aria-labelledby="sandbox-trust-summary-title" data-dialog-auto-open>
+    <header class="cw-dialog-header"><h2 id="sandbox-trust-summary-title">Attestation &amp; trust · {{ trust.environment_name }}</h2><a class="cw-icon-button cw-dialog-close" href="{{ organization.environments_url }}" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></a></header>
+    <div class="cw-dialog-body">{% include "sandbox-trust-report.html" %}</div>
+    <footer class="cw-dialog-actions"><a class="cw-button cw-button--outline" href="{{ organization.environments_url }}" data-dialog-close autofocus>Close</a></footer>
+  </dialog>
   {% when None %}{% endmatch %}
 </section>
