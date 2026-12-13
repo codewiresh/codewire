@@ -724,11 +724,20 @@ document.addEventListener("htmx:afterSwap", (event) => {
   };
   const saveRailToCache = (rail) => {
     const slug = railSlug(rail);
-    if (!slug || !rail.querySelector(".cw-rail-list")) return;
+    if (!slug || rail.dataset.railLoading === "true") return;
+    const key = `${SWR_PREFIX}${slug}`;
+    if (!rail.querySelector(".cw-rail-list")) {
+      // Empty rail ("No Sandboxes yet") has no role="status"; loading and
+      // unavailable states carry role="status" and must not evict valid cache.
+      if (rail.querySelector('.cw-rail-status:not([role="status"])')) {
+        try { window.sessionStorage.removeItem(key); } catch { /* Storage denial is non-fatal. */ }
+      }
+      return;
+    }
     try {
       const html = rail.innerHTML;
       if (html.length <= SWR_MAX_BYTES) {
-        window.sessionStorage.setItem(`${SWR_PREFIX}${slug}`, JSON.stringify({ html, at: Date.now() }));
+        window.sessionStorage.setItem(key, JSON.stringify({ html, at: Date.now() }));
       }
     } catch { /* Storage quota or denial is non-fatal. */ }
   };
@@ -737,6 +746,200 @@ document.addEventListener("htmx:afterSwap", (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (target?.matches("[data-sandbox-rail]")) saveRailToCache(target);
   });
+  document.addEventListener("codewire:rail-cache-sync", () => {
+    for (const rail of rails()) {
+      if (rail.querySelector(".cw-rail-list")) saveRailToCache(rail);
+    }
+  });
+
+  // First-party zero-dependency keyed DOM morphing HTMX extension (#7515).
+  // Preserves scroll position, DOM node identity, focus, and client-rendered
+  // sidebar session rows across live updates and SWR background revalidation.
+  const morphRailItemInPlace = (existing, nextItem) => {
+    const preservedAttrs = new Set(["data-rail-expanded", "data-menu-open"]);
+    for (const attr of Array.from(existing.attributes)) {
+      if (attr.name.startsWith("data-rail-") && !preservedAttrs.has(attr.name) && !nextItem.hasAttribute(attr.name)) {
+        existing.removeAttribute(attr.name);
+      }
+    }
+    for (const attr of Array.from(nextItem.attributes)) {
+      if (attr.name.startsWith("data-rail-") && !preservedAttrs.has(attr.name) && existing.getAttribute(attr.name) !== attr.value) {
+        existing.setAttribute(attr.name, attr.value);
+      }
+    }
+    const existingRow = existing.querySelector(".cw-rail-row");
+    const nextRow = nextItem.querySelector(".cw-rail-row");
+    if (existingRow && nextRow) {
+      const nextHref = nextRow.getAttribute("href");
+      if (nextHref !== null && existingRow.getAttribute("href") !== nextHref) existingRow.setAttribute("href", nextHref);
+      const nextSearch = nextRow.getAttribute("data-search-text");
+      if (nextSearch !== null && existingRow.getAttribute("data-search-text") !== nextSearch) {
+        existingRow.setAttribute("data-search-text", nextSearch);
+      }
+      const existingName = existingRow.querySelector(".cw-rail-name");
+      const nextName = nextRow.querySelector(".cw-rail-name");
+      if (existingName && nextName && existingName.textContent !== nextName.textContent) {
+        existingName.textContent = nextName.textContent;
+      }
+      const existingVis = existingRow.querySelector(".cw-rail-visibility");
+      const nextVis = nextRow.querySelector(".cw-rail-visibility");
+      if (existingVis && nextVis) {
+        const nextTitle = nextVis.getAttribute("title") || "";
+        if (existingVis.getAttribute("title") !== nextTitle) existingVis.setAttribute("title", nextTitle);
+        const existingUse = existingVis.querySelector("use");
+        const nextUse = nextVis.querySelector("use");
+        if (existingUse && nextUse && existingUse.getAttribute("href") !== nextUse.getAttribute("href")) {
+          existingUse.setAttribute("href", nextUse.getAttribute("href") || "");
+        }
+        const existingSr = existingVis.querySelector(".cw-sr-only");
+        const nextSr = nextVis.querySelector(".cw-sr-only");
+        if (existingSr && nextSr && existingSr.textContent !== nextSr.textContent) {
+          existingSr.textContent = nextSr.textContent;
+        }
+      }
+      const existingDot = existingRow.querySelector(".cw-rail-dot");
+      const nextDot = nextRow.querySelector(".cw-rail-dot");
+      if (existingDot instanceof HTMLElement && nextDot instanceof HTMLElement) {
+        if (nextDot.dataset.tone) existingDot.dataset.tone = nextDot.dataset.tone;
+        else delete existingDot.dataset.tone;
+      }
+      const existingMeta = existingRow.querySelector(".cw-rail-meta");
+      const existingDeleting = existingMeta?.querySelector(".cw-rail-deleting-label") || null;
+      const nextDeleting = nextRow.querySelector(".cw-rail-deleting-label");
+      if (nextDeleting && existingMeta) {
+        if (existingDeleting) {
+          if (existingDeleting.textContent !== nextDeleting.textContent) existingDeleting.textContent = nextDeleting.textContent;
+        } else {
+          existingMeta.insertBefore(nextDeleting.cloneNode(true), existingDot || null);
+        }
+      } else if (existingDeleting) {
+        existingDeleting.remove();
+      }
+    }
+    const existingActions = existing.querySelector(".cw-rail-actions");
+    const nextActions = nextItem.querySelector(".cw-rail-actions");
+    if (existingActions && nextActions) {
+      const existingNew = existingActions.querySelector("[data-rail-new-session]");
+      const nextNew = nextActions.querySelector("[data-rail-new-session]");
+      const existingMore = existingActions.querySelector("[data-rail-more]");
+      if (nextNew && !existingNew) {
+        existingActions.insertBefore(nextNew.cloneNode(true), existingMore || null);
+      } else if (!nextNew && existingNew) {
+        existingNew.remove();
+      }
+    }
+  };
+  const morphKeyedChildren = (container, nextItems, getKey, shouldKeep) => {
+    const existingById = new Map();
+    for (const child of Array.from(container.children)) {
+      const key = getKey(child);
+      if (key) existingById.set(key, child);
+    }
+    const kept = new Set();
+    const changed = [];
+    let cursor = container.firstElementChild;
+    for (const nextNode of nextItems) {
+      const key = getKey(nextNode);
+      const existing = key ? existingById.get(key) : null;
+      if (existing) {
+        if (shouldKeep(existing, nextNode)) {
+          kept.add(existing);
+          if (existing === cursor) cursor = cursor.nextElementSibling;
+          else container.insertBefore(existing, cursor);
+        } else {
+          if (existing === cursor) cursor = cursor.nextElementSibling;
+          container.insertBefore(nextNode, cursor);
+          existing.remove();
+          kept.add(nextNode);
+          changed.push(nextNode);
+        }
+      } else {
+        container.insertBefore(nextNode, cursor);
+        kept.add(nextNode);
+        changed.push(nextNode);
+      }
+    }
+    for (const existing of existingById.values()) {
+      if (!kept.has(existing) && existing.parentNode === container) existing.remove();
+    }
+    return changed;
+  };
+  if (window.htmx?.defineExtension) {
+    window.htmx.defineExtension("morph", {
+      isInlineSwap(swapStyle) {
+        return swapStyle === "morph:innerHTML";
+      },
+      handleSwap(swapStyle, target, fragment) {
+        if (swapStyle !== "morph:innerHTML" || !(target instanceof Element) || !fragment) return false;
+        if (fragment.querySelector?.("script, iframe, object, embed")) return false;
+        if (target.matches("[data-sandbox-rail]")) {
+          const currentList = target.querySelector(":scope > .cw-rail-list");
+          const nextList = fragment.querySelector?.(".cw-rail-list");
+          if (!currentList || !nextList) return false;
+          const prevScroll = target.scrollTop;
+          const nextItems = Array.from(nextList.querySelectorAll(":scope > .cw-rail-item[data-rail-sandbox-id]"));
+          if (!nextItems.length) return false;
+          const changed = morphKeyedChildren(
+            currentList,
+            nextItems,
+            (el) => (el instanceof HTMLElement ? el.dataset.railSandboxId || "" : ""),
+            (existing, nextItem) => {
+              morphRailItemInPlace(existing, nextItem);
+              return true;
+            },
+          );
+          target.scrollTop = prevScroll;
+          return changed;
+        }
+        if (target.id === "environment-list") {
+          const currentShell = target.querySelector(":scope > .cw-sandbox-table-shell");
+          const nextShell = fragment.querySelector?.(".cw-sandbox-table-shell");
+          const currentBody = currentShell?.querySelector("tbody");
+          const nextBody = nextShell?.querySelector("tbody");
+          if (!currentShell || !nextShell || !currentBody || !nextBody) return false;
+          const currentRows = currentBody.querySelectorAll(":scope > tr[data-environment-id]");
+          const nextRows = Array.from(nextBody.querySelectorAll(":scope > tr[data-environment-id]"));
+          if (!currentRows.length || !nextRows.length) return false;
+          if (nextShell.dataset.listSearch !== undefined) currentShell.dataset.listSearch = nextShell.dataset.listSearch;
+          if (nextShell.dataset.listState !== undefined) currentShell.dataset.listState = nextShell.dataset.listState;
+          return morphKeyedChildren(
+            currentBody,
+            nextRows,
+            (el) => (el instanceof HTMLElement ? el.dataset.environmentId || "" : ""),
+            (existing, nextRow) => existing.isEqualNode(nextRow) || Boolean(existing.querySelector("details[open], dialog[open]")),
+          );
+        }
+        if (target.id === "snapshots-list") {
+          const currentBody = target.querySelector(".cw-snapshots-table tbody");
+          const nextBody = fragment.querySelector?.(".cw-snapshots-table tbody");
+          if (!currentBody || !nextBody) return false;
+          const currentRows = currentBody.querySelectorAll(":scope > tr[data-snapshot-id]");
+          const nextRows = Array.from(nextBody.querySelectorAll(":scope > tr[data-snapshot-id]"));
+          if (!currentRows.length || !nextRows.length) return false;
+          return morphKeyedChildren(
+            currentBody,
+            nextRows,
+            (el) => (el instanceof HTMLElement ? el.dataset.snapshotId || "" : ""),
+            (existing, nextRow) => existing.isEqualNode(nextRow) || Boolean(existing.querySelector("details[open], dialog[open]")),
+          );
+        }
+        return false;
+      },
+    });
+    const existingExt = (document.body.getAttribute("hx-ext") || "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (!existingExt.includes("morph")) {
+      existingExt.push("morph");
+      document.body.setAttribute("hx-ext", existingExt.join(","));
+    }
+    document.addEventListener("htmx:beforeSwap", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || !event.detail?.shouldSwap || event.detail?.isError) return;
+      if (target.matches("[data-sandbox-rail], #environment-list, #snapshots-list")) {
+        const currentSwap = event.detail.swapOverride || target.getAttribute("hx-swap") || "innerHTML";
+        if (currentSwap === "innerHTML") event.detail.swapOverride = "morph:innerHTML";
+      }
+    });
+  }
   let lastRefresh = -Infinity;
   let trailing = 0;
   const held = (rail) => rail.dataset.railHold === "true";
@@ -2472,33 +2675,73 @@ if (app) {
         opener.focus({ preventScroll: true });
       }
     });
-    const markOptimisticDeleting = (envId) => {
-      if (!envId) return;
+    const OPTIMISTIC_LIFECYCLE = {
+      delete: { state: "destroying", label: "deleting…", text: () => cwT("deleting"), deleting: true },
+      stop: { state: "stopping", label: "stopping", text: () => "Stopping…", deleting: false },
+      start: { state: "starting", label: "starting", text: () => "Starting…", deleting: false },
+      suspend: { state: "suspending", label: "suspending…", text: () => "Suspending…", deleting: false },
+      resume: { state: "resuming", label: "resuming…", text: () => "Resuming…", deleting: false },
+      hibernate: { state: "hibernating", label: "hibernating", text: () => "Hibernating…", deleting: false },
+    };
+    const markOptimisticLifecycle = (envId, action) => {
+      const spec = OPTIMISTIC_LIFECYCLE[action];
+      if (!envId || !spec) return;
+      const text = spec.text();
       document.querySelectorAll(`.cw-rail-item[data-rail-sandbox-id="${CSS.escape(envId)}"]`).forEach((item) => {
         if (!(item instanceof HTMLElement)) return;
-        item.dataset.railSandboxDeleting = "true";
-        item.dataset.railSandboxState = "destroying";
-        item.dataset.railSandboxStateLabel = "deleting…";
+        if (spec.deleting) item.dataset.railSandboxDeleting = "true";
+        item.dataset.railSandboxState = spec.state;
+        item.dataset.railSandboxStateLabel = spec.label;
         const dot = item.querySelector(".cw-rail-dot");
         if (dot instanceof HTMLElement) dot.dataset.tone = "warning";
         const meta = item.querySelector(".cw-rail-meta");
-        if (meta && !meta.querySelector(".cw-rail-deleting-label")) {
-          const label = document.createElement("span");
-          label.className = "cw-rail-deleting-label";
-          label.textContent = cwT("deleting");
-          meta.insertBefore(label, dot || null);
+        if (meta) {
+          let label = meta.querySelector(".cw-rail-deleting-label");
+          if (!label) {
+            label = document.createElement("span");
+            label.className = "cw-rail-deleting-label";
+            meta.insertBefore(label, dot || null);
+          }
+          label.textContent = text;
         }
       });
       const row = document.querySelector(`#environment-list tr[data-environment-id="${CSS.escape(envId)}"]`);
       if (row instanceof HTMLElement) {
-        row.dataset.environmentState = "destroying";
-        row.dataset.environmentStateLabel = "deleting…";
+        row.dataset.environmentState = spec.state;
+        row.dataset.environmentStateLabel = spec.label;
         const badge = row.querySelector(".cw-status");
         if (badge instanceof HTMLElement) {
           badge.dataset.tone = "warning";
-          badge.textContent = cwT("deleting");
+          badge.textContent = text;
         }
       }
+      document.dispatchEvent(new CustomEvent("codewire:rail-cache-sync"));
+    };
+    const postRailLifecycle = (ctx, action, actionUrl, body) => {
+      markOptimisticLifecycle(ctx.id, action);
+      const onDeletedDetail = action === "delete" && window.location.pathname === `/${ctx.org}/${ctx.id}/`;
+      void (async () => {
+        try {
+          const response = await fetch(actionUrl, {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+            redirect: "error",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: body.toString(),
+          });
+          if (response.ok && onDeletedDetail) {
+            window.location.assign(`/${encodeURIComponent(ctx.org)}/`);
+            return;
+          }
+        } catch { /* Refresh reconciles server state below. */ }
+        document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: ctx.id } }));
+        const list = document.getElementById("environment-list");
+        if (list) list.dispatchEvent(new CustomEvent("codewire:sandbox-list-refresh"));
+      })();
     };
 
     form.addEventListener("submit", (event) => {
@@ -2514,7 +2757,7 @@ if (app) {
         dialog.close();
         return;
       }
-      if (ctx.action === "delete" && ctx.org && ctx.id) {
+      if (OPTIMISTIC_LIFECYCLE[ctx.action] && ctx.org && ctx.id) {
         event.preventDefault();
         const actionUrl = form.action;
         const body = new URLSearchParams();
@@ -2522,30 +2765,7 @@ if (app) {
           if (typeof val === "string") body.append(key, val);
         }
         dialog.close();
-        markOptimisticDeleting(ctx.id);
-        const onDeletedDetail = window.location.pathname === `/${ctx.org}/${ctx.id}/`;
-        void (async () => {
-          try {
-            const response = await fetch(actionUrl, {
-              method: "POST",
-              credentials: "same-origin",
-              cache: "no-store",
-              redirect: "error",
-              headers: {
-                Accept: "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-              },
-              body: body.toString(),
-            });
-            if (response.ok && onDeletedDetail) {
-              window.location.assign(`/${encodeURIComponent(ctx.org)}/`);
-              return;
-            }
-          } catch { /* Refresh reconciles server state below. */ }
-          document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
-          const list = document.getElementById("environment-list");
-          if (list) list.dispatchEvent(new CustomEvent("codewire:sandbox-list-refresh"));
-        })();
+        postRailLifecycle(ctx, ctx.action, actionUrl, body);
       }
     });
 
@@ -2766,17 +2986,74 @@ if (app) {
     });
     if (!ctx.item.dispatchEvent(custom)) return;
     if (!ctx.org || !ctx.id) return;
+    const actionUrl = `/${encodeURIComponent(ctx.org)}/_actions/sandboxes/${encodeURIComponent(action)}`;
+    const body = new URLSearchParams();
+    body.append("_csrf", ctx.csrf);
+    body.append("environment_id", ctx.id);
+    const ret = returnToDetail(ctx, action);
+    if (ret) body.append("return_to", ret);
+    const optimisticMap = {
+      start: { state: "starting", label: "starting", text: "Starting…" },
+      stop: { state: "stopping", label: "stopping", text: "Stopping…" },
+      suspend: { state: "suspending", label: "suspending…", text: "Suspending…" },
+      resume: { state: "resuming", label: "resuming…", text: "Resuming…" },
+      hibernate: { state: "hibernating", label: "hibernating", text: "Hibernating…" },
+    };
+    const spec = optimisticMap[action];
+    if (spec) {
+      document.querySelectorAll(`.cw-rail-item[data-rail-sandbox-id="${CSS.escape(ctx.id)}"]`).forEach((item) => {
+        if (!(item instanceof HTMLElement)) return;
+        item.dataset.railSandboxState = spec.state;
+        item.dataset.railSandboxStateLabel = spec.label;
+        const dot = item.querySelector(".cw-rail-dot");
+        if (dot instanceof HTMLElement) dot.dataset.tone = "warning";
+        const meta = item.querySelector(".cw-rail-meta");
+        if (meta) {
+          let label = meta.querySelector(".cw-rail-deleting-label");
+          if (!label) {
+            label = document.createElement("span");
+            label.className = "cw-rail-deleting-label";
+            meta.insertBefore(label, dot || null);
+          }
+          label.textContent = spec.text;
+        }
+      });
+      const row = document.querySelector(`#environment-list tr[data-environment-id="${CSS.escape(ctx.id)}"]`);
+      if (row instanceof HTMLElement) {
+        row.dataset.environmentState = spec.state;
+        row.dataset.environmentStateLabel = spec.label;
+        const badge = row.querySelector(".cw-status");
+        if (badge instanceof HTMLElement) {
+          badge.dataset.tone = "warning";
+          badge.textContent = spec.text;
+        }
+      }
+      document.dispatchEvent(new CustomEvent("codewire:rail-cache-sync"));
+      void (async () => {
+        try {
+          await fetch(actionUrl, {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+            redirect: "error",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: body.toString(),
+          });
+        } catch { /* Refresh reconciles server state below. */ }
+        document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: ctx.id } }));
+        const list = document.getElementById("environment-list");
+        if (list) list.dispatchEvent(new CustomEvent("codewire:sandbox-list-refresh"));
+      })();
+      return;
+    }
     const form = document.createElement("form");
     form.method = "post";
-    form.action = `/${encodeURIComponent(ctx.org)}/_actions/sandboxes/${encodeURIComponent(action)}`;
+    form.action = actionUrl;
     form.hidden = true;
-    const fields = [
-      ["_csrf", ctx.csrf],
-      ["environment_id", ctx.id],
-    ];
-    const ret = returnToDetail(ctx, action);
-    if (ret) fields.push(["return_to", ret]);
-    for (const [name, value] of fields) {
+    for (const [name, value] of body.entries()) {
       const input = document.createElement("input");
       input.type = "hidden";
       input.name = name;
@@ -3303,13 +3580,28 @@ if (app) {
       else delete unreadEl.dataset.tone;
     }
 
-    listEl.replaceChildren();
     if (expanded && filtered.length > 0) {
-      for (const session of filtered) {
-        listEl.append(buildSessionElement(slug, envId, session));
+      const existingById = new Map();
+      for (const child of listEl.querySelectorAll(":scope > .cw-rail-session[data-session-id]")) {
+        existingById.set(child.dataset.sessionId, child);
+      }
+      const nextNodes = filtered.map((session) => {
+        const built = buildSessionElement(slug, envId, session);
+        const current = existingById.get(session.id);
+        return current && current.isEqualNode(built) ? current : built;
+      });
+      const keep = new Set(nextNodes);
+      let cursor = listEl.firstElementChild;
+      for (const node of nextNodes) {
+        if (node === cursor) cursor = cursor.nextElementSibling;
+        else listEl.insertBefore(node, cursor);
+      }
+      for (const existing of existingById.values()) {
+        if (!keep.has(existing)) existing.remove();
       }
       listEl.hidden = false;
     } else {
+      if (listEl.childNodes.length) listEl.replaceChildren();
       listEl.hidden = true;
     }
 

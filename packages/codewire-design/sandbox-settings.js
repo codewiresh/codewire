@@ -565,6 +565,7 @@
     };
 
     const applyPending = () => {
+      if (!overview.isConnected) return;
       const pendingDetail = content.dataset.workspaceInitialDetail || dialog?.dataset.pendingWorkspaceDetail || "";
       if (content.dataset.workspaceInitialDetail) content.dataset.workspaceInitialDetail = "";
       if (dialog?.dataset.pendingWorkspaceDetail) delete dialog.dataset.pendingWorkspaceDetail;
@@ -577,9 +578,9 @@
     };
 
     if (dialogState) {
-      dialogState.onBack = goBack;
+      dialogState.onBack = () => { if (overview.isConnected) goBack(); };
       dialogState.onOpen = applyPending;
-      dialogState.onClose = () => show("");
+      dialogState.onClose = () => { if (overview.isConnected) show(""); };
       dialogState.onBeforeSwap = (event) => {
         if (event.target === content) detachResize();
       };

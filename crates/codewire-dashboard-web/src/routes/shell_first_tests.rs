@@ -178,6 +178,17 @@ async fn the_organization_page_renders_its_shell_before_any_inventory() {
             "{path} loads the rail"
         );
         assert!(
+            html.contains(
+                r##"id="environment-filters" class="cw-environment-filters" method="get" action="/synthetic/" hx-get="/synthetic/_fragments/sandboxes" hx-target="#environment-list""##
+            ),
+            "{path} wires HTMX live filtering on #environment-filters"
+        );
+        assert!(
+            html.contains(r##"id="environment-search" name="search""##)
+                && html.contains(r#"hx-trigger="input changed delay:250ms, search""#),
+            "{path} wires debounced HTMX search on #environment-search"
+        );
+        assert!(
             html.contains(r#"data-create-options-loading="true""#),
             "{path}"
         );

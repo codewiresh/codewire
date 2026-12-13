@@ -715,9 +715,14 @@
   };
   const saveListToCache = (list) => {
     if (!list || list.dataset.environmentsLoading === "true") return;
-    if (!list.querySelector(".cw-sandbox-table-shell")) return;
     const key = swrKey(list);
     if (!key) return;
+    if (!list.querySelector(".cw-sandbox-table-shell")) {
+      if (list.querySelector("[data-sandbox-start-state]")) {
+        try { window.sessionStorage.removeItem(key); } catch { /* Storage denial is non-fatal. */ }
+      }
+      return;
+    }
     try {
       const html = list.innerHTML;
       if (html.length <= swrMaxBytes) {
@@ -731,52 +736,93 @@
     inventory = inventorySnapshot(initialList);
     if (initialList.dataset.environmentsLoading !== "true") saveListToCache(initialList);
   }
+  const syncFilterUrl = () => {
+    const filters = document.getElementById("environment-filters");
+    if (!(filters instanceof HTMLFormElement)) return;
+    const search = String(filters.elements.namedItem("search")?.value || "").trim();
+    const state = String(filters.elements.namedItem("state")?.value || "all");
+    const next = new URL(window.location.href);
+    if (search) next.searchParams.set("search", search);
+    else next.searchParams.delete("search");
+    if (state && state !== "all") next.searchParams.set("state", state);
+    else next.searchParams.delete("state");
+    const nextUrl = `${next.pathname}${next.search}${next.hash}`;
+    if (nextUrl !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+      window.history.replaceState(window.history.state, "", nextUrl);
+    }
+  };
+  document.addEventListener("htmx:beforeRequest", (event) => {
+    const elt = event.detail?.elt instanceof Element ? event.detail.elt : null;
+    if (!elt?.closest("#environment-filters")) return;
+    const openMenu = elt.closest("#environment-filters")?.querySelector("details[open]");
+    if (openMenu instanceof HTMLDetailsElement) openMenu.open = false;
+    syncFilterUrl();
+  });
   // The server names what became of a just-deleted Sandbox. Setting it again
   // once the page has loaded announces it, and starts its timer.
   const initialStatus = document.querySelector("[data-inventory-status]");
   if (initialStatus?.textContent) showInventoryStatus(initialStatus, initialStatus.textContent);
-  const applyOptimisticDeleting = (list, envId) => {
+  const optimisticLifecycle = {
+    delete: { state: "destroying", label: "deleting…", badge: "Deleting…", railLabel: "Deleting…", toast: (name) => `Deleting ${name}…`, deleting: true },
+    stop: { state: "stopping", label: "stopping", badge: "Stopping…", railLabel: "Stopping…", toast: (name) => `Stopping ${name}…`, deleting: false },
+    start: { state: "starting", label: "starting", badge: "Starting…", railLabel: "Starting…", toast: (name) => `Starting ${name}…`, deleting: false },
+    suspend: { state: "suspending", label: "suspending…", badge: "Suspending…", railLabel: "Suspending…", toast: (name) => `Suspending ${name}…`, deleting: false },
+    resume: { state: "resuming", label: "resuming…", badge: "Resuming…", railLabel: "Resuming…", toast: (name) => `Resuming ${name}…`, deleting: false },
+    hibernate: { state: "hibernating", label: "hibernating", badge: "Hibernating…", railLabel: "Hibernating…", toast: (name) => `Hibernating ${name}…`, deleting: false },
+  };
+  const applyOptimisticLifecycle = (list, envId, action) => {
+    const spec = optimisticLifecycle[action];
+    if (!spec) return null;
     const row = liveRow(list, envId);
     const name = row?.dataset.environmentName || "";
+    const previousEntry = inventory?.rows.has(envId) ? { ...inventory.rows.get(envId) } : null;
     if (row) {
-      row.dataset.environmentState = "destroying";
-      row.dataset.environmentStateLabel = "deleting…";
+      row.dataset.environmentState = spec.state;
+      row.dataset.environmentStateLabel = spec.label;
       const badge = row.querySelector(".cw-status");
       if (badge instanceof HTMLElement) {
         badge.dataset.tone = "warning";
-        badge.textContent = "Deleting…";
+        badge.textContent = spec.badge;
       }
-      const menuPanel = row.querySelector(".cw-row-menu > .cw-menu-panel");
-      if (menuPanel) {
-        menuPanel.querySelectorAll("button, form, section, a:not(:first-child)").forEach((el) => el.remove());
-        if (!menuPanel.querySelector(".cw-row-menu-note")) {
-          const note = document.createElement("p");
-          note.className = "cw-row-menu-note";
-          note.textContent = "Deletion in progress. No other actions are available.";
-          menuPanel.append(note);
+      if (spec.deleting) {
+        const menuPanel = row.querySelector(".cw-row-menu > .cw-menu-panel");
+        if (menuPanel) {
+          menuPanel.querySelectorAll("button, form, section, a:not(:first-child)").forEach((el) => el.remove());
+          if (!menuPanel.querySelector(".cw-row-menu-note")) {
+            const note = document.createElement("p");
+            note.className = "cw-row-menu-note";
+            note.textContent = "Deletion in progress. No other actions are available.";
+            menuPanel.append(note);
+          }
         }
       }
       if (inventory?.rows.has(envId)) {
-        inventory.rows.set(envId, { name: name || inventory.rows.get(envId).name, state: "deleting…" });
+        inventory.rows.set(envId, { name: name || inventory.rows.get(envId).name, state: spec.label });
       }
     }
     document.querySelectorAll(`.cw-rail-item[data-rail-sandbox-id="${CSS.escape(envId)}"]`).forEach((item) => {
       if (!(item instanceof HTMLElement)) return;
-      item.dataset.railSandboxDeleting = "true";
-      item.dataset.railSandboxState = "destroying";
-      item.dataset.railSandboxStateLabel = "deleting…";
+      if (spec.deleting) item.dataset.railSandboxDeleting = "true";
+      item.dataset.railSandboxState = spec.state;
+      item.dataset.railSandboxStateLabel = spec.label;
       const dot = item.querySelector(".cw-rail-dot");
       if (dot instanceof HTMLElement) dot.dataset.tone = "warning";
       const meta = item.querySelector(".cw-rail-meta");
-      if (meta && !meta.querySelector(".cw-rail-deleting-label")) {
-        const label = document.createElement("span");
-        label.className = "cw-rail-deleting-label";
-        label.textContent = "Deleting…";
-        meta.insertBefore(label, dot || null);
+      if (meta) {
+        let label = meta.querySelector(".cw-rail-deleting-label");
+        if (!label) {
+          label = document.createElement("span");
+          label.className = "cw-rail-deleting-label";
+          meta.insertBefore(label, dot || null);
+        }
+        label.textContent = spec.railLabel;
       }
     });
     const status = document.querySelector("[data-inventory-status]");
-    if (status && name) showInventoryStatus(status, `Deleting ${name}…`);
+    if (status && name) showInventoryStatus(status, spec.toast(name));
+    saveListToCache(list);
+    document.dispatchEvent(new CustomEvent("codewire:rail-cache-sync"));
+    return previousEntry;
   };
   // Submit list-page lifecycle actions in-place via JSON so rows update live
   // and toasts come solely from observed row transitions without a redirect (#7010).
@@ -802,7 +848,7 @@
     liveRow(list, envId)?.querySelectorAll("details[open]").forEach((details) => {
       if (details instanceof HTMLDetailsElement) details.open = false;
     });
-    if (action === "delete") applyOptimisticDeleting(list, envId);
+    const previousEntry = applyOptimisticLifecycle(list, envId, action);
     const body = new URLSearchParams();
     for (const [key, val] of new FormData(form).entries()) {
       if (typeof val === "string") body.append(key, val);
@@ -827,23 +873,19 @@
             showInventoryStatus(status, typeof payload.message === "string" && payload.message
               ? payload.message : "Could not complete Sandbox action. Try again.");
           }
-          if (action === "delete") {
-            await refreshRow(list, envId);
-            document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
-          }
+          if (previousEntry && inventory?.rows) inventory.rows.set(envId, previousEntry);
+          await refreshRow(list, envId);
+          document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: envId } }));
           return;
         }
         await refreshRow(list, envId);
-        if (action === "delete") {
-          document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
-        }
+        document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: envId } }));
       } catch {
         const status = document.querySelector("[data-inventory-status]");
         if (status) showInventoryStatus(status, "Could not reach the Sandbox service. Try again.");
-        if (action === "delete") {
-          await refreshRow(list, envId);
-          document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
-        }
+        if (previousEntry && inventory?.rows) inventory.rows.set(envId, previousEntry);
+        await refreshRow(list, envId);
+        document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: envId } }));
       }
     })();
   }, true);

@@ -1,4 +1,10 @@
+import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "./helpers/fixture-test";
+
+const HTMX_SCRIPT = readFileSync(
+  new URL("../../../crates/codewire-dashboard-web/assets/htmx-2.0.10.min.js", import.meta.url),
+  "utf8",
+);
 
 // Inventory controller proof on the checked-in design server. Synthetic list
 // refreshes stand in for the Sandboxes fragment; nothing is deleted.
@@ -988,4 +994,261 @@ test("submitting shared inventory stop dialog closes the row menu so refreshRow 
   await expect.poll(() => asked).toEqual([quietMesa]);
   await expect(page.locator(`tr[data-environment-id="${quietMesa}"]`)).toHaveAttribute("data-environment-state", "stopping");
   await expect(page.locator("[data-inventory-status]")).toHaveText("Stopping quiet-mesa…");
+});
+
+test("repeat-opening Ports from row menu across sandboxes via HTMX lands on Ports every time (#7515)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixtureUrl = `${origin}/reference/fixtures/sandboxes.html`;
+  await page.route("**/__test-htmx.js", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/javascript", body: HTMX_SCRIPT });
+  });
+  await page.route(fixtureUrl, async (route) => {
+    const response = await route.fetch();
+    let html = await response.text();
+    html = html.replace(
+      '<script src="../../dashboard.js" defer></script>',
+      '<script src="/__test-htmx.js" defer></script>\n  <script src="../../dashboard.js" defer></script>',
+    );
+    html = html.replace(
+      'id="sandbox-ports" aria-labelledby="sandbox-ports-title">',
+      'id="sandbox-ports" aria-labelledby="sandbox-ports-title" hx-trigger="codewire:dialog-open" hx-target="#sandbox-settings-content">',
+    );
+    html = html.replace(
+      `data-inventory-ports data-environment-id="${quietMesa}" data-environment-name="quiet-mesa"`,
+      `data-inventory-ports data-environment-id="${quietMesa}" data-environment-name="quiet-mesa" data-settings-url="/example-org/${quietMesa}/_fragments/sandbox-settings"`,
+    );
+    html = html.replace(
+      `data-inventory-ports data-environment-id="${dryHarbor}" data-environment-name="dry-harbor"`,
+      `data-inventory-ports data-environment-id="${dryHarbor}" data-environment-name="dry-harbor" data-settings-url="/example-org/${dryHarbor}/_fragments/sandbox-settings"`,
+    );
+    await route.fulfill({ status: 200, contentType: "text/html", body: html });
+  });
+
+  let releaseSecond!: () => void;
+  const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  let secondRequested!: () => void;
+  const secondArrived = new Promise<void>((resolve) => { secondRequested = resolve; });
+  await page.route("**/example-org/*/_fragments/sandbox-settings", async (route) => {
+    const url = route.request().url();
+    const isSecond = url.includes(dryHarbor);
+    if (isSecond) {
+      secondRequested();
+      await secondGate;
+    }
+    const label = isSecond ? "dry-harbor" : "quiet-mesa";
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<div class="cw-sandbox-overview" data-workspace-settings-overview>
+        <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="ports"><span class="cw-sandbox-section-name">Ports</span><span class="cw-sandbox-section-value" data-workspace-ports-summary>No preview ports</span></button>
+      </div>
+      <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-ports" data-workspace-detail="ports" hidden>
+        <header class="cw-create-section-label cw-sandbox-subpage-header"><button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"></button><h3 id="sandbox-edit-ports" tabindex="-1">Ports</h3></header>
+        <div class="cw-sandbox-inline" id="sandbox-ports-content"><p class="cw-empty-inline">${label} ports</p><ul class="cw-port-list"></ul></div>
+      </section>`,
+    });
+  });
+
+  await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+  const dialog = page.locator("#sandbox-ports");
+
+  // First open: quiet-mesa Ports
+  const firstRow = page.locator(`tr[data-environment-id="${quietMesa}"]`);
+  await firstRow.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  await firstRow.getByRole("button", { name: "Ports", exact: true }).click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
+  await expect(dialog.locator("#sandbox-ports-content")).toContainText("quiet-mesa ports");
+  await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  // Second open: dry-harbor Ports (held briefly to prove detached first fragment does not consume pendingWorkspaceDetail)
+  const secondRow = page.locator(`tr[data-environment-id="${dryHarbor}"]`);
+  await secondRow.getByLabel("Actions for dry-harbor", { exact: true }).click();
+  await secondRow.getByRole("button", { name: "Ports", exact: true }).click();
+  await secondArrived;
+  await expect(dialog.locator("[data-workspace-back]")).toBeHidden();
+  releaseSecond();
+  await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
+  await expect(dialog.locator("[data-workspace-settings-overview]")).toBeHidden();
+  await expect(dialog.locator("#sandbox-ports-content")).toContainText("dry-harbor ports");
+});
+
+test("SWR list cache persists optimistic deleting state and evicts stale cache on start card (#7515)", async ({ page }) => {
+  await openInventory(page);
+  const cachedKey = "codewire.swr.v1:list:org_fixture:\nall";
+  await page.route("**/example-org/_actions/sandboxes/delete", async (route) => {
+    await new Promise(() => {});
+  });
+
+  const row = page.locator(`tr[data-environment-id="${quietMesa}"]`);
+  await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  await row.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.locator(`#sandbox-${quietMesa}-delete`).getByRole("button", { name: "Delete permanently", exact: true }).click();
+
+  // Cache immediately reflects Deleting… so navigating away never reverts to Running.
+  const duringDelete = await page.evaluate((key) => window.sessionStorage.getItem(key), cachedKey);
+  expect(duringDelete).not.toBeNull();
+  expect(JSON.parse(duringDelete!).html).toContain('data-environment-state="destroying"');
+
+  // Transitioning to the first-run start card evicts the stale table entry.
+  await page.locator("#environment-list").evaluate((list) => {
+    const start = document.createElement("section");
+    start.dataset.sandboxStartState = "true";
+    start.textContent = "Create your first Sandbox";
+    list.replaceChildren(start);
+    list.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
+  });
+  expect(await page.evaluate((key) => window.sessionStorage.getItem(key), cachedKey)).toBeNull();
+});
+
+test("cw-morph preserves unchanged rows and focus across HTMX Sandboxes list revalidation (#7515)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixtureUrl = `${origin}/reference/fixtures/sandboxes.html`;
+  await page.route("**/__test-htmx.js", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/javascript", body: HTMX_SCRIPT });
+  });
+  let fragmentHtml = "";
+  await page.route(fixtureUrl, async (route) => {
+    const response = await route.fetch();
+    let html = await response.text();
+    html = html.replace(
+      '<script src="../../dashboard.js" defer></script>',
+      '<script src="/__test-htmx.js" defer></script>\n  <script src="../../dashboard.js" defer></script>',
+    );
+    html = html.replace(
+      'id="environment-list" aria-live="off" data-organization-id="org_fixture" data-row-url="sandbox-row/"',
+      'id="environment-list" aria-live="off" data-organization-id="org_fixture" data-row-url="sandbox-row/" hx-get="/example-org/_fragments/sandboxes" hx-trigger="codewire:sandbox-list-refresh" hx-swap="innerHTML"',
+    );
+    await route.fulfill({ status: 200, contentType: "text/html", body: html });
+  });
+  await page.route("**/example-org/_fragments/sandboxes*", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: fragmentHtml });
+  });
+
+  await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+  fragmentHtml = await page.locator("#environment-list").evaluate((list) =>
+    list.innerHTML.replace(
+      'data-environment-name="dry-harbor" data-environment-state="stopped"',
+      'data-environment-name="dry-harbor" data-environment-state="starting"',
+    ),
+  );
+  await page.locator(`tr[data-environment-id="${quietMesa}"]`).evaluate((row) => {
+    (row as HTMLElement & { __cwPreserved?: boolean }).__cwPreserved = true;
+    row.querySelector<HTMLAnchorElement>("a.cw-environment-name")?.focus();
+  });
+
+  await page.locator("#environment-list").evaluate((list) => {
+    list.dispatchEvent(new CustomEvent("codewire:sandbox-list-refresh"));
+  });
+
+  await expect(page.locator(`tr[data-environment-id="${dryHarbor}"]`)).toHaveAttribute("data-environment-state", "starting");
+  const preserved = await page.locator(`tr[data-environment-id="${quietMesa}"]`).evaluate((row) => ({
+    sameNode: (row as HTMLElement & { __cwPreserved?: boolean }).__cwPreserved === true,
+    stillFocused: document.activeElement === row.querySelector("a.cw-environment-name"),
+  }));
+  expect(preserved.sameNode).toBe(true);
+  expect(preserved.stillFocused).toBe(true);
+});
+
+test("stop action shows optimistic Stopping state immediately and rolls back on failure (#7515)", async ({ page }) => {
+  const { rows } = await openLiveInventory(page);
+  const originalRow = await page.locator(`tr[data-environment-id="${quietMesa}"]`).evaluate((row) => row.outerHTML);
+  rows.set(quietMesa, { status: 200, body: originalRow });
+
+  let releaseStop!: () => void;
+  const stopHeld = new Promise<void>((resolve) => { releaseStop = resolve; });
+  await page.route("**/example-org/_actions/sandboxes/stop", async (route) => {
+    await stopHeld;
+    await route.fulfill({
+      status: 500,
+      contentType: "application/json",
+      body: JSON.stringify({ message: "Stop failed" }),
+    });
+  });
+
+  const row = page.locator(`tr[data-environment-id="${quietMesa}"]`);
+  await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  await row.getByRole("button", { name: "Stop", exact: true }).click();
+  await page.locator("dialog[data-inventory-stop-dialog]").getByRole("button", { name: "Stop Sandbox", exact: true }).click();
+
+  // Optimistic feedback appears BEFORE the network response arrives.
+  await expect(row).toHaveAttribute("data-environment-state", "stopping");
+  await expect(row.locator(".cw-status")).toHaveText("Stopping…");
+  await expect(page.locator("[data-inventory-status]")).toHaveText("Stopping quiet-mesa…");
+  await expect(page.locator(`.cw-rail-item[data-rail-sandbox-id="${quietMesa}"]`).first().locator(".cw-rail-dot")).toHaveAttribute("data-tone", "warning");
+
+  // On failure, row rolls back to true server state and announces the error.
+  releaseStop();
+  await expect(page.locator("[data-inventory-status]")).toHaveText("Stop failed");
+  await expect(page.locator(`tr[data-environment-id="${quietMesa}"]`)).toHaveAttribute("data-environment-state", "running");
+});
+
+test("sidebar rail lifecycle actions run via async JSON with optimistic feedback and no page reload (#7515)", async ({ page }) => {
+  await openInventory(page);
+  await page.evaluate(() => { (window as unknown as { __noReload?: boolean }).__noReload = true; });
+  let releaseSuspend!: () => void;
+  const suspendHeld = new Promise<void>((resolve) => { releaseSuspend = resolve; });
+  let acceptHeader = "";
+  await page.route("**/example-org/_actions/sandboxes/suspend", async (route) => {
+    acceptHeader = route.request().headers()["accept"] || "";
+    await suspendHeld;
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "ok" }) });
+  });
+
+  const railItem = page.locator(`.cw-sidebar-slot .cw-rail-item[data-rail-sandbox-id="${quietMesa}"]`);
+  await railItem.hover();
+  await railItem.locator(".cw-rail-more").click();
+  const popover = page.locator("#rail-menu-popover");
+  await expect(popover).toBeVisible();
+  await popover.getByRole("menuitem", { name: /Suspend/ }).click();
+
+  // Optimistic rail + inventory feedback immediately, zero page reload.
+  await expect(railItem).toHaveAttribute("data-rail-sandbox-state", "suspending");
+  await expect(railItem.locator(".cw-rail-dot")).toHaveAttribute("data-tone", "warning");
+  await expect(page.locator(`tr[data-environment-id="${quietMesa}"]`)).toHaveAttribute("data-environment-state", "suspending");
+  await expect.poll(() => acceptHeader).toContain("application/json");
+  expect(await page.evaluate(() => (window as unknown as { __noReload?: boolean }).__noReload)).toBe(true);
+  releaseSuspend();
+});
+
+test("Sandboxes search and state filter update via HTMX without full-page reload (#7515)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixtureUrl = `${origin}/reference/fixtures/sandboxes.html`;
+  await page.route("**/__test-htmx.js", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/javascript", body: HTMX_SCRIPT });
+  });
+  await page.route(fixtureUrl, async (route) => {
+    const response = await route.fetch();
+    let html = await response.text();
+    html = html.replace(
+      '<script src="../../dashboard.js" defer></script>',
+      '<script src="/__test-htmx.js" defer></script>\n  <script src="../../dashboard.js" defer></script>',
+    );
+    await route.fulfill({ status: 200, contentType: "text/html", body: html });
+  });
+
+  const requestedQueries: string[] = [];
+  await page.route("**/example-org/_fragments/sandboxes*", async (route) => {
+    const url = new URL(route.request().url());
+    requestedQueries.push(url.searchParams.toString());
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<div class="cw-table-shell cw-sandbox-table-shell cw-table-shell--plain" data-list-search="${url.searchParams.get("search") || ""}" data-list-state="${url.searchParams.get("state") || "all"}"><table class="cw-table cw-sandbox-table"><tbody><tr data-environment-id="${dryHarbor}" data-environment-name="dry-harbor" data-environment-state="stopped"><td><strong class="cw-environment-name">dry-harbor</strong></td></tr></tbody></table></div>`,
+    });
+  });
+
+  await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+  await page.evaluate(() => { (window as unknown as { __noReload?: boolean }).__noReload = true; });
+  const searchInput = page.locator("#environment-search");
+  await searchInput.fill("dry");
+  await expect.poll(() => requestedQueries.some((q) => q.includes("search=dry"))).toBe(true);
+  await expect(page.locator("#environment-list")).toContainText("dry-harbor");
+  await expect(page.locator("#environment-list")).not.toContainText("quiet-mesa");
+  expect(await page.evaluate(() => (window as unknown as { __noReload?: boolean }).__noReload)).toBe(true);
+  expect(new URL(page.url()).searchParams.get("search")).toBe("dry");
 });

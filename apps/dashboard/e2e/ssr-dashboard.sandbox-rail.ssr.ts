@@ -2,6 +2,11 @@ import { readFileSync } from "node:fs";
 import { expectCreateDraftSaved } from "./helpers/create-draft";
 import { artifactScreenshot, expect, pauseClock, test, type Page } from "./helpers/fixture-test";
 
+const HTMX_SCRIPT = readFileSync(
+  new URL("../../../crates/codewire-dashboard-web/assets/htmx-2.0.10.min.js", import.meta.url),
+  "utf8",
+);
+
 // The Sandbox rail is rendered in the desktop sidebar and again in the mobile
 // drawer. Only the copy on screen refreshes (#3395), and only when the live
 // stream says a Sandbox changed or asks for a resync, coalesced over a second
@@ -1365,4 +1370,92 @@ test("sidebar VM metadata keeps equal spacing and ellipsis indicators render uns
   expect(terminalMore).not.toBeNull();
   expect(terminalMore!.width).toBeCloseTo(16, 0);
   expect(terminalMore!.height).toBeCloseTo(16, 0);
+});
+
+test("cw-morph preserves rail scrollTop, item identity, and client sessions across HTMX rail swaps (#7515)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixtureUrl = `${origin}/reference/fixtures/sidebar-sessions.html`;
+  await page.route("**/__test-htmx.js", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/javascript", body: HTMX_SCRIPT });
+  });
+  let railFragment = "";
+  await page.route(fixtureUrl, async (route) => {
+    const response = await route.fetch();
+    let html = await response.text();
+    html = html.replace(
+      '<script src="../../dashboard.js" defer></script>',
+      '<script src="/__test-htmx.js" defer></script>\n  <script src="../../dashboard.js" defer></script>',
+    );
+    html = html.replace(
+      'class="cw-console-rail" data-sandbox-rail',
+      'class="cw-console-rail" hx-get="/example-org/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail',
+    );
+    await route.fulfill({ status: 200, contentType: "text/html", body: html });
+  });
+  await page.route("**/example-org/_fragments/sandbox-rail", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: railFragment });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 420 });
+  await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const rail = sidebar.locator("[data-sandbox-rail]");
+  const coreItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="codewire-core"]');
+  await expect(coreItem.locator(".cw-rail-session")).toHaveCount(4);
+
+  // Build server fragment with empty <ul data-rail-sessions> (as server renders it) and one updated sibling tone.
+  railFragment = await rail.evaluate((node) => {
+    const clone = node.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll("[data-rail-sessions]").forEach((ul) => ul.replaceChildren());
+    const amber = clone.querySelector('.cw-rail-item[data-rail-sandbox-name="amber-loop"] .cw-rail-dot') as HTMLElement | null;
+    if (amber) amber.dataset.tone = "warning";
+    return clone.innerHTML;
+  });
+
+  await rail.evaluate((node) => {
+    node.scrollTop = 40;
+    const core = node.querySelector('.cw-rail-item[data-rail-sandbox-name="codewire-core"]') as HTMLElement & { __cwPreserved?: boolean };
+    core.__cwPreserved = true;
+    const firstSession = core.querySelector(".cw-rail-session") as HTMLElement & { __cwSessionPreserved?: boolean };
+    firstSession.__cwSessionPreserved = true;
+  });
+
+  await rail.evaluate((node) => node.dispatchEvent(new CustomEvent("sandbox-rail-refresh")));
+  await expect(sidebar.locator('.cw-rail-item[data-rail-sandbox-name="amber-loop"] .cw-rail-dot')).toHaveAttribute("data-tone", "warning");
+
+  const result = await rail.evaluate((node) => {
+    const core = node.querySelector('.cw-rail-item[data-rail-sandbox-name="codewire-core"]') as HTMLElement & { __cwPreserved?: boolean };
+    const firstSession = core?.querySelector(".cw-rail-session") as (HTMLElement & { __cwSessionPreserved?: boolean }) | null;
+    return {
+      itemPreserved: core?.__cwPreserved === true,
+      sessionPreserved: firstSession?.__cwSessionPreserved === true,
+      scrollTop: node.scrollTop,
+    };
+  });
+  expect(result.itemPreserved).toBe(true);
+  expect(result.sessionPreserved).toBe(true);
+  expect(result.scrollTop).toBeGreaterThan(0);
+});
+
+test("sidebar rail SWR cache evicts stale entry when rail transitions to empty state (#7515)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`, { waitUntil: "domcontentloaded" });
+  const slug = await page.locator(".cw-sidebar-slot .cw-console-sandboxes").getAttribute("data-rail-slug");
+  expect(slug).toBeTruthy();
+  const key = `codewire.swr.v1:rail:${slug}`;
+  await page.evaluate((k) => {
+    window.sessionStorage.setItem(k, JSON.stringify({ html: '<ul class="cw-rail-list"><li>stale</li></ul>', at: Date.now() }));
+  }, key);
+
+  await page.locator(".cw-sidebar-slot [data-sandbox-rail]").evaluate((rail) => {
+    const empty = document.createElement("p");
+    empty.className = "cw-rail-status";
+    empty.textContent = "No Sandboxes yet";
+    rail.replaceChildren(empty);
+    rail.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
+  });
+
+  expect(await page.evaluate((k) => window.sessionStorage.getItem(k), key)).toBeNull();
 });
