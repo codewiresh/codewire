@@ -93,6 +93,14 @@ spec:
                   name: {{ include "codewire.dashboardPublicConfigName" $ }}
                   key: CODEWIRE_ANALYTICS_WEBSITE_ID
                   optional: true
+            # Mirror the deployment's confidential-storage switch so the
+            # dashboard exposes the Confidential isolation tier when enabled.
+            - name: SANDBOX_CONFIDENTIAL_STORAGE_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "codewire.configName" $ }}
+                  key: SANDBOX_CONFIDENTIAL_STORAGE_ENABLED
+                  optional: true
           ports:
             - containerPort: 5173
               {{- with .portName }}

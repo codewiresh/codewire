@@ -81,6 +81,12 @@ spec:
                   name: codewire-dashboard-public-config
                   key: CODEWIRE_ANALYTICS_WEBSITE_ID
                   optional: true
+            - name: SANDBOX_CONFIDENTIAL_STORAGE_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: codewire-config
+                  key: SANDBOX_CONFIDENTIAL_STORAGE_ENABLED
+                  optional: true
           ports:
             - containerPort: 5173
           securityContext:
