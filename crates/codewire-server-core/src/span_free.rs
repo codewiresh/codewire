@@ -68,6 +68,8 @@ struct KubeTransportKeepAlive {
     tcp_idle: std::time::Duration,
     tcp_interval: std::time::Duration,
     tcp_retries: u32,
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    tcp_user_timeout: std::time::Duration,
 }
 
 #[cfg(feature = "kubernetes-identity")]
@@ -75,10 +77,10 @@ impl Default for KubeTransportKeepAlive {
     fn default() -> Self {
         use std::time::Duration;
         Self {
-            // Bound single-Service dials below readiness and TokenRequest
-            // deadlines when a dead control-plane node is still listed in
-            // `default/endpoints/kubernetes` (#7481).
-            connect_timeout: Duration::from_secs(5),
+            // Bound each individual TCP connect attempt so a powered-off
+            // control-plane node still listed in `default/endpoints/kubernetes`
+            // fails over within `TokenRequest` and readiness budgets (#7481).
+            connect_timeout: Duration::from_secs(2),
             pool_idle_timeout: Duration::from_secs(30),
             // Detect a blackholed HTTP/2 peer within 15 s (interval + timeout),
             // under the 20 s readiness deadline (#7481).
@@ -87,6 +89,12 @@ impl Default for KubeTransportKeepAlive {
             tcp_idle: Duration::from_secs(15),
             tcp_interval: Duration::from_secs(5),
             tcp_retries: 3,
+            // kube-client negotiates HTTP/1.1 (`enable_http1`) with no read
+            // timeout so `exec` and `portforward` upgrades stay open while idle;
+            // `TCP_USER_TIMEOUT` aborts sockets whose transmitted bytes or
+            // keepalive probes go unacknowledged by a blackholed peer (#7481).
+            #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+            tcp_user_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -132,29 +140,26 @@ fn kube_client_dialing_with(
     let default_ns = config.default_namespace.clone();
     let auth_layer = config.auth_layer()?;
 
+    let per_dial_timeout = config
+        .connect_timeout
+        .map_or(keep_alive.connect_timeout, |timeout| {
+            timeout.min(keep_alive.connect_timeout)
+        });
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
+    http.set_connect_timeout(Some(per_dial_timeout));
     http.set_keepalive(Some(keep_alive.tcp_idle));
     http.set_keepalive_interval(Some(keep_alive.tcp_interval));
     http.set_keepalive_retries(Some(keep_alive.tcp_retries));
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    http.set_tcp_user_timeout(Some(keep_alive.tcp_user_timeout));
     let https = config.rustls_https_connector_with_connector(http)?;
     let mut connector = hyper_timeout::TimeoutConnector::new(dialer.wrap(https));
-    // PreferredDialer bounds each preferred server itself; without preferred
-    // servers, cap kube's 30 s default so a blackholed Service endpoint fails
-    // fast rather than exceeding readiness deadlines (#7481).
-    let connect_timeout = if dialer.is_empty() {
-        Some(
-            config
-                .connect_timeout
-                .map_or(keep_alive.connect_timeout, |timeout| {
-                    timeout.min(keep_alive.connect_timeout)
-                }),
-        )
-    } else {
-        config.connect_timeout
-    };
-    connector.set_connect_timeout(connect_timeout);
+    // `PreferredDialer` bounds every individual TCP+TLS dial (preferred and
+    // Service retries); honor an explicit caller `config.connect_timeout` only
+    // when one was configured on `kube::Config`.
+    connector.set_connect_timeout(config.connect_timeout);
     connector.set_read_timeout(config.read_timeout);
     connector.set_write_timeout(config.write_timeout);
     let mut builder = hyper_util::client::legacy::Builder::new(DetachedExecutor);

@@ -32,6 +32,11 @@ pub const PREFERRED_ADDRS_ENV: &str = "CODEWIRE_KUBE_API_PREFERRED_ADDRS";
 
 /// A powered-off server does not refuse; its dial waits this long.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded TCP+TLS connect attempts against the Kubernetes Service before
+/// failing: when one of three control-plane endpoints in
+/// `default/endpoints/kubernetes` silently blackholes, a fresh socket selects
+/// another Service backend before any HTTP byte is sent (#7481).
+const SERVICE_DIAL_ATTEMPTS: usize = 3;
 /// After a failed dial, new connections skip that server this long.
 const DOWN_FOR: Duration = Duration::from_secs(10);
 /// How often the ready set is re-read, and at once after a failed dial. A get
@@ -40,6 +45,10 @@ const DOWN_FOR: Duration = Duration::from_secs(10);
 /// seconds later, so a watch would add little; a failed connect is the faster
 /// signal.
 const REFRESH_EVERY: Duration = Duration::from_secs(10);
+/// Upper bound on one `EndpointSlice` read so a pooled HTTP/1.1 connection that
+/// blackholes after opening is cancelled and evicted instead of wedging
+/// `keep_ready` (#7481).
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// The API servers' own address list, which only `default` holds.
 const ENDPOINTS_NAMESPACE: &str = "default";
 const ENDPOINTS_NAME: &str = "kubernetes";
@@ -244,9 +253,43 @@ where
         tracing::warn!(%addr, %error, "Kubernetes API server connect failed; trying the next");
         state.mark_down(addr, Instant::now());
     }
-    let stream = connector.call(service).await.map_err(Into::into)?;
-    connected("service");
-    Ok(stream)
+    let mut last_error: Option<BoxError> = None;
+    for attempt in 1..=SERVICE_DIAL_ATTEMPTS {
+        match tokio::time::timeout(state.connect_timeout, connector.call(service.clone())).await {
+            Ok(Ok(stream)) => {
+                connected("service");
+                return Ok(stream);
+            }
+            Ok(Err(error)) => {
+                let error = error.into();
+                if attempt < SERVICE_DIAL_ATTEMPTS {
+                    tracing::warn!(
+                        attempt,
+                        %error,
+                        "Kubernetes API Service connect failed; retrying"
+                    );
+                }
+                last_error = Some(error);
+            }
+            Err(_) => {
+                let message = format!(
+                    "Kubernetes API Service not connected in {:?}",
+                    state.connect_timeout
+                );
+                if attempt < SERVICE_DIAL_ATTEMPTS {
+                    tracing::warn!(
+                        attempt,
+                        timeout_ms =
+                            u64::try_from(state.connect_timeout.as_millis()).unwrap_or(u64::MAX),
+                        "Kubernetes API Service connect timed out; retrying"
+                    );
+                }
+                last_error =
+                    Some(std::io::Error::new(std::io::ErrorKind::TimedOut, message).into());
+            }
+        }
+    }
+    Err(last_error.expect("SERVICE_DIAL_ATTEMPTS is non-zero"))
 }
 
 /// `service` with its authority replaced by `addr`: only where to connect
@@ -286,10 +329,15 @@ async fn keep_ready(state: Weak<DialState>, client: kube::Client) {
         let Some(state) = state.upgrade() else {
             return;
         };
-        match slices.get(ENDPOINTS_NAME).await {
-            Ok(slice) => state.set_ready(ready_addresses(&slice)),
-            // The last ready set and the dial backoff still apply.
-            Err(error) => tracing::warn!(%error, "Kubernetes API server list unavailable"),
+        match tokio::time::timeout(REFRESH_TIMEOUT, slices.get(ENDPOINTS_NAME)).await {
+            Ok(Ok(slice)) => state.set_ready(ready_addresses(&slice)),
+            // The last ready set and the dial backoff still apply. Cancelling a
+            // timed-out HTTP/1.1 request evicts a blackholed pooled connection.
+            Ok(Err(error)) => tracing::warn!(%error, "Kubernetes API server list unavailable"),
+            Err(_) => tracing::warn!(
+                timeout_ms = u64::try_from(REFRESH_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                "Kubernetes API server list refresh timed out"
+            ),
         }
         tokio::select! {
             () = state.refresh.notified() => {}

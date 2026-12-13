@@ -140,6 +140,227 @@ async fn without_a_preference_every_connection_dials_the_service() {
     assert_eq!(connects_to(&dialer, service).await, service);
 }
 
+#[derive(Clone)]
+struct BlackholedThenHealthyConnector {
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+    blackholed_attempts: usize,
+    healthy: HttpConnector,
+}
+
+impl Service<Uri> for BlackholedThenHealthyConnector {
+    type Response = <HttpConnector as Service<Uri>>::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.healthy.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let attempt = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt < self.blackholed_attempts {
+            return Box::pin(std::future::pending());
+        }
+        let mut healthy = self.healthy.clone();
+        Box::pin(async move { healthy.call(dst).await.map_err(Into::into) })
+    }
+}
+
+#[tokio::test]
+async fn service_dial_fails_over_past_blackholed_service_endpoints() {
+    let (_service, service) = listener(Ipv4Addr::LOCALHOST).await;
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    let connector = BlackholedThenHealthyConnector {
+        attempts: attempts.clone(),
+        blackholed_attempts: 2,
+        healthy: http,
+    };
+    let dialer = PreferredDialer::with_connect_timeout(
+        PreferredApiServers::default(),
+        Duration::from_millis(50),
+    );
+
+    let stream = tokio::time::timeout(
+        Duration::from_secs(30),
+        dialer
+            .wrap(connector)
+            .call(format!("http://{service}/").parse().unwrap()),
+    )
+    .await
+    .expect("Service dial must not hang on a blackholed Service endpoint")
+    .expect("third Service dial attempt must reach the healthy endpoint");
+
+    assert_eq!(stream.inner().peer_addr().unwrap(), service);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn keep_ready_recovers_when_pooled_http1_connection_blackholes() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct BlackholeableIo {
+        inner: hyper_util::rt::TokioIo<tokio::net::TcpStream>,
+        blackholed: Arc<AtomicBool>,
+    }
+
+    impl hyper::rt::Read for BlackholeableIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.blackholed.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl hyper::rt::Write for BlackholeableIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.blackholed.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.blackholed.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.blackholed.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let first_addr: SocketAddr = "192.0.2.1:6443".parse().unwrap();
+    let second_addr: SocketAddr = "192.0.2.2:6443".parse().unwrap();
+    let api_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let blackhole_conn1 = Arc::new(AtomicBool::new(false));
+
+    let server_task = tokio::spawn({
+        let accepted = accepted.clone();
+        let blackhole_conn1 = blackhole_conn1.clone();
+        async move {
+            let mut conns = Vec::new();
+            while let Ok((stream, _)) = api_listener.accept().await {
+                let conn_id = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                let blackholed = if conn_id == 1 {
+                    blackhole_conn1.clone()
+                } else {
+                    Arc::new(AtomicBool::new(false))
+                };
+                conns.push(tokio::spawn(async move {
+                    let io = BlackholeableIo {
+                        inner: hyper_util::rt::TokioIo::new(stream),
+                        blackholed,
+                    };
+                    let service = hyper::service::service_fn(move |_| async move {
+                        let slice = if conn_id == 1 {
+                            serde_json::json!({
+                                "apiVersion": "discovery.k8s.io/v1",
+                                "kind": "EndpointSlice",
+                                "metadata": { "name": "kubernetes", "namespace": "default" },
+                                "addressType": "IPv4",
+                                "endpoints": [
+                                    { "addresses": ["192.0.2.1"], "conditions": { "ready": true } },
+                                    { "addresses": ["192.0.2.2"], "conditions": { "ready": true } }
+                                ]
+                            })
+                        } else {
+                            serde_json::json!({
+                                "apiVersion": "discovery.k8s.io/v1",
+                                "kind": "EndpointSlice",
+                                "metadata": { "name": "kubernetes", "namespace": "default" },
+                                "addressType": "IPv4",
+                                "endpoints": [
+                                    { "addresses": ["192.0.2.2"], "conditions": { "ready": true } }
+                                ]
+                            })
+                        };
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(http_body_util::Full::new(hyper::body::Bytes::from(
+                                slice.to_string(),
+                            )))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    });
+                    // Connection teardown on test abort is expected.
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, service)
+                        .await;
+                }));
+            }
+        }
+    });
+
+    let dialer = PreferredDialer::with_connect_timeout(
+        PreferredApiServers(vec![first_addr, second_addr]),
+        Duration::from_secs(30),
+    );
+    // Route connections through the mock API Service address by initially marking
+    // neither preferred address ready once conn 1 is blackholed, or start with
+    // an empty-preference client sharing `dialer`? Wait: `kube_client_dialing`
+    // dials preferred candidates first! Let's pre-seed `ready` as empty so the
+    // client dials `api_addr` (the Service) over HTTP/1.1 keep-alive!
+    dialer.state.set_ready(HashSet::new());
+    let config = kube::Config::new(format!("http://{api_addr}").parse().unwrap());
+    let client = crate::span_free::kube_client_dialing(config, dialer.clone()).unwrap();
+    let keep_ready_task = tokio::spawn(dialer.keep_ready(client));
+
+    // Wait for Connection 1 to populate both [first_addr, second_addr].
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while dialer.state.candidates(Instant::now()) != [first_addr, second_addr] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial EndpointSlice refresh over HTTP/1.1");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    // Clear ready so any fresh connection dials `api_addr` rather than the
+    // unroutable TEST-NET-1 `192.0.2.*` addresses, then silently blackhole
+    // pooled HTTP/1.1 Connection 1 and wake `keep_ready`.
+    dialer.state.set_ready(HashSet::new());
+    blackhole_conn1.store(true, Ordering::Release);
+    dialer.state.refresh.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while dialer.state.candidates(Instant::now()) != [second_addr] {
+            dialer.state.refresh.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("keep_ready must evict blackholed HTTP/1.1 connection and refresh on connection 2");
+    assert!(accepted.load(Ordering::SeqCst) >= 2);
+
+    keep_ready_task.abort();
+    server_task.abort();
+}
+
 /// TLS through the dialer verifies the Service's name, never the address it
 /// dialed (#2238): the server is reachable only at the preferred address, and
 /// the request URI names the Service, as in-cluster.
