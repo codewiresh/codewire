@@ -23,6 +23,9 @@ use crate::host_operations::{
 };
 use crate::lifecycle::{PgLifecycleStore, Service};
 
+#[path = "host_lifecycle/credential_bridge.rs"]
+pub mod credential_bridge;
+
 /// How long one wait for the host's answer lasts before the activity checks
 /// its authority again; the activity's heartbeat keeps it alive meanwhile.
 const ANSWER_SLICE: Duration = Duration::from_secs(20);
@@ -87,6 +90,7 @@ pub(crate) struct CreateRequest<'a> {
     pub cpu_millicores: i32,
     pub memory_mib: i32,
     pub disk_gib: i32,
+    pub credential_bridge: Option<proto::HostCredentialBridgeBoot>,
 }
 
 /// The encoded `HostOperation` for a create.
@@ -115,6 +119,11 @@ pub(crate) fn create_operation(request: &CreateRequest<'_>) -> anyhow::Result<Ve
         docker_disk_bytes: DOCKER_DISK_BYTES,
         project_spec_json,
         project_spec_sha256,
+        credential_bridge: request
+            .credential_bridge
+            .clone()
+            .map(buffa::MessageField::some)
+            .unwrap_or_default(),
         ..Default::default()
     };
     let operation = proto::HostOperation {
@@ -211,6 +220,16 @@ async fn create_until(
     }
     let operation_id = operation_id(env_id, scope, HostOperationKind::Create);
     if env.state == "running" {
+        if credential_bridge::latest_pending_create_operation(
+            pool,
+            env_id,
+            env.operation_generation,
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(());
+        }
         return announce_running(authority, &operation_id).await;
     }
     let host_id: String = sqlx::query_scalar(
@@ -221,12 +240,31 @@ async fn create_until(
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| anyhow::anyhow!("environment {env_id} is not placed on a host"))?;
+    let host_meta: Option<(String, i32)> =
+        sqlx::query_as("SELECT name, capability_version FROM hosts WHERE id = $1")
+            .bind(&host_id)
+            .fetch_optional(pool)
+            .await?;
+    let (host_name, host_capability) = host_meta.unwrap_or_else(|| (host_id.clone(), 2));
     if env.state == "pending" {
         svc.transition(env_id, "pending", "creating").await?;
     }
     if !settle_open(pool, authority, env_id, &operation_id, deadline).await? {
         return svc.mark_error(env_id, UNANSWERED).await;
     }
+    let credential_bridge =
+        match credential_bridge::derive_boot(pool, &env, &host_name, host_capability).await? {
+            Ok(bridge) => bridge,
+            Err(credential_bridge::BootRefusal::BoundSecrets { end, reason }) => {
+                svc.fail_create_for_bound_secrets(env_id, end, &reason, &["pending", "creating"])
+                    .await?;
+                return Ok(());
+            }
+            Err(credential_bridge::BootRefusal::Error(reason)) => {
+                return svc.mark_error(env_id, &reason).await;
+            }
+        };
+    let has_bridge = credential_bridge.is_some();
     let payload = create_operation(&CreateRequest {
         environment_id: env_id,
         operation_id: &operation_id,
@@ -234,6 +272,7 @@ async fn create_until(
         cpu_millicores: env.cpu_millicores,
         memory_mib: env.memory_mb,
         disk_gib: env.disk_gb,
+        credential_bridge,
     })?;
     if let Some(reason) = enqueue(
         pool,
@@ -255,7 +294,17 @@ async fn create_until(
             if state == proto::HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING {
                 svc.transition(env_id, "creating", "running").await?;
                 svc.mark_started(env_id).await?;
-                announce_running(authority, &operation_id).await?;
+                if credential_bridge::needs_post_boot_create_setup(&env, has_bridge) {
+                    credential_bridge::request_post_boot_setup(
+                        authority,
+                        &operation_id,
+                        env.operation_generation,
+                        "create",
+                    )
+                    .await?;
+                } else {
+                    announce_running(authority, &operation_id).await?;
+                }
             } else {
                 // A create satisfied by a VM made earlier may find it
                 // stopped; it is never reported as running (#4640).
@@ -274,6 +323,81 @@ async fn create_until(
         Finish::Unanswered => unanswered(pool, &svc, env_id, &operation_id).await?,
     }
     Ok(())
+}
+
+/// Waits for post-boot in-guest setup on a capability-4 host environment, if
+/// `create` requested one, then writes the `complete` row (or marks the
+/// environment in error if repository clone or install failed).
+pub(crate) async fn setup(pool: &PgPool, authority: &ActivityAuthority) -> anyhow::Result<()> {
+    setup_until(pool, authority, Instant::now() + ANSWER_DEADLINE).await
+}
+
+pub(crate) async fn setup_until(
+    pool: &PgPool,
+    authority: &ActivityAuthority,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    let env_id = authority.environment_id();
+    let svc = Service::<PgLifecycleStore>::for_activity(pool.clone(), authority.clone());
+    authority.ensure().await?;
+    let env = super::env_data::load_environment(pool, env_id).await?;
+    if env.desired_state != "started"
+        || matches!(env.state.as_str(), "destroying" | "destroyed" | "error")
+    {
+        return Ok(());
+    }
+    let Some(operation_id) =
+        credential_bridge::latest_pending_create_operation(pool, env_id, env.operation_generation)
+            .await?
+    else {
+        return Ok(());
+    };
+    match credential_bridge::wait_for_post_boot_setup(pool, authority, &operation_id, deadline)
+        .await?
+    {
+        credential_bridge::SetupOutcome::Completed => {
+            announce_running(authority, &operation_id).await
+        }
+        credential_bridge::SetupOutcome::Failed(reason) => {
+            let reason = host_words(&reason);
+            let reason = if reason.is_empty() {
+                "workspace setup failed on its host"
+            } else {
+                &reason
+            };
+            svc.mark_error(env_id, reason).await
+        }
+        credential_bridge::SetupOutcome::TimedOut => svc.mark_error(env_id, UNANSWERED).await,
+    }
+}
+
+/// Restarts a running host environment after `cw env sources --allow-restart`
+/// fenced it in `(stopping, started)`: stops the VM, then starts it with the
+/// updated `HostCredentialBridgeBoot`.
+pub(crate) async fn restart_sources(
+    pool: &PgPool,
+    authority: &ActivityAuthority,
+    scope: &OperationScope,
+) -> anyhow::Result<()> {
+    authority.ensure().await?;
+    let env_id = authority.environment_id();
+    let env = super::env_data::load_environment(pool, env_id).await?;
+    if env.desired_state != "started"
+        || !matches!(
+            env.state.as_str(),
+            "stopping" | "stopped" | "starting" | "running"
+        )
+    {
+        return Ok(());
+    }
+    if env.state == "stopping" {
+        change(pool, authority, scope, Change::Stop).await?;
+        let after_stop = super::env_data::load_environment(pool, env_id).await?;
+        if after_stop.state != "stopped" {
+            return Ok(());
+        }
+    }
+    change(pool, authority, scope, Change::Start).await
 }
 
 /// Writes the `complete` row that `cw create` and `cw start` wait for, as the
@@ -328,9 +452,18 @@ impl Change {
         }
     }
 
-    fn proto(self) -> proto::__buffa::oneof::host_operation::Kind {
+    fn proto(
+        self,
+        start_bridge: Option<proto::HostCredentialBridgeBoot>,
+    ) -> proto::__buffa::oneof::host_operation::Kind {
         match self {
-            Self::Start => proto::HostStart::default().into(),
+            Self::Start => proto::HostStart {
+                credential_bridge: start_bridge
+                    .map(buffa::MessageField::some)
+                    .unwrap_or_default(),
+                ..Default::default()
+            }
+            .into(),
             Self::Stop => proto::HostStop::default().into(),
             Self::Destroy => proto::HostDestroy::default().into(),
         }
@@ -392,6 +525,20 @@ async fn change_until(
     let operation_id = operation_id(env_id, scope, change.kind());
     if !proceed {
         if change == Change::Start && env.state == "running" {
+            let pending_start_setup: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM environment_logs \
+                 WHERE environment_id = $1 AND phase = $2 AND status = 'pending' \
+                   AND metadata->>'host_operation_id' = $3)",
+            )
+            .bind(env_id)
+            .bind(credential_bridge::HOST_SETUP_PHASE)
+            .bind(&operation_id)
+            .fetch_one(pool)
+            .await?;
+            if pending_start_setup {
+                return finish_start_setup(pool, authority, &svc, env_id, &operation_id, deadline)
+                    .await;
+            }
             return announce_running(authority, &operation_id).await;
         }
         return Ok(());
@@ -435,12 +582,32 @@ async fn change_until(
             }
         };
     };
+    let start_bridge = if change == Change::Start {
+        let host_meta: Option<(String, i32)> =
+            sqlx::query_as("SELECT name, capability_version FROM hosts WHERE id = $1")
+                .bind(&host_id)
+                .fetch_optional(pool)
+                .await?;
+        let (host_name, host_capability) = host_meta.unwrap_or_else(|| (host_id.clone(), 2));
+        match credential_bridge::derive_boot(pool, &env, &host_name, host_capability).await? {
+            Ok(bridge) => bridge,
+            Err(
+                credential_bridge::BootRefusal::BoundSecrets { reason, .. }
+                | credential_bridge::BootRefusal::Error(reason),
+            ) => {
+                return svc.mark_error(env_id, &reason).await;
+            }
+        }
+    } else {
+        None
+    };
+    let start_has_bridge = start_bridge.is_some();
     let operation = proto::HostOperation {
         operation_id: operation_id.clone(),
         environment_id: env_id.to_owned(),
         local_environment_id: observed.local_environment_id.to_string(),
         expected_generation: u64::try_from(observed.generation)?,
-        kind: Some(change.proto()),
+        kind: Some(change.proto(start_bridge)),
         ..Default::default()
     };
     if let Some(reason) = enqueue(
@@ -490,7 +657,18 @@ async fn change_until(
         (Change::Start, Vm::HOST_ENVIRONMENT_STATE_RUNNING) => {
             svc.complete_start(env_id).await?;
             svc.mark_started(env_id).await?;
-            announce_running(authority, &operation_id).await
+            if credential_bridge::needs_post_boot_start_setup(&env, start_has_bridge) {
+                credential_bridge::request_post_boot_setup(
+                    authority,
+                    &operation_id,
+                    env.operation_generation,
+                    "start",
+                )
+                .await?;
+                finish_start_setup(pool, authority, &svc, env_id, &operation_id, deadline).await
+            } else {
+                announce_running(authority, &operation_id).await
+            }
         }
         (Change::Stop, Vm::HOST_ENVIRONMENT_STATE_STOPPED) => {
             svc.complete_stop(env_id).await?;
@@ -502,6 +680,33 @@ async fn change_until(
                 .await
         }
         _ => svc.mark_error(env_id, &failure_text(&answer)).await,
+    }
+}
+
+async fn finish_start_setup(
+    pool: &PgPool,
+    authority: &ActivityAuthority,
+    svc: &Service<PgLifecycleStore>,
+    env_id: &str,
+    operation_id: &str,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    match credential_bridge::wait_for_post_boot_setup(pool, authority, operation_id, deadline)
+        .await?
+    {
+        credential_bridge::SetupOutcome::Completed => {
+            announce_running(authority, operation_id).await
+        }
+        credential_bridge::SetupOutcome::Failed(reason) => {
+            let reason = host_words(&reason);
+            let reason = if reason.is_empty() {
+                "workspace setup failed on its host"
+            } else {
+                &reason
+            };
+            svc.mark_error(env_id, reason).await
+        }
+        credential_bridge::SetupOutcome::TimedOut => svc.mark_error(env_id, UNANSWERED).await,
     }
 }
 

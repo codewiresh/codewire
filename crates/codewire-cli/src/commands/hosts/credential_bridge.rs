@@ -390,10 +390,12 @@ async fn run_daemon_leg(
     if !valid_daemon_open(&open, &ready, intercepted) {
         return;
     }
-    // Local VMs carry slot placeholders in SeedPlaceholders with the local VM
-    // CA bundle path (/run/codewire-host/ca-certificates.crt) and hot-sync slot
-    // selections via managed_credential_clients (#6736).
-    open.placeholders.clear();
+    // Forward active slot placeholders (`anthropic`, `openai`, `gemini`, etc.)
+    // derived dynamically by `codewire-credential-service`. Omit any `"github"`
+    // entry until local VM `apply_epoch_interception` maps GitHub's `sslCAInfo`
+    // to `/run/codewire-host/ca-certificates.crt` across all pinned guest VMs.
+    open.placeholders
+        .retain(|entry| entry.capability_slot != "github");
 
     let (daemon_tx, daemon_rx) = mpsc::channel(STREAM_BUFFER);
     if daemon_tx

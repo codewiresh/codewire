@@ -824,3 +824,330 @@ async fn db_a_delete_does_not_wait_for_what_a_revoked_host_took() -> Result<()> 
     .await;
     db.finish(result).await
 }
+
+async fn finish_pending_host_setup(
+    db: &TestDatabase,
+    status: &str,
+    message: &str,
+) -> Result<String> {
+    let give_up = Instant::now() + HANG_GUARD;
+    let (op_id, op_gen, mode): (String, i64, String) = loop {
+        let found: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT metadata->>'host_operation_id', \
+                    (metadata->>'operation_generation')::bigint, \
+                    COALESCE(metadata->>'mode', 'create') \
+               FROM environment_logs l \
+              WHERE l.environment_id = $1 AND l.phase = 'host_setup' AND l.status = 'pending' \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM environment_logs done \
+                     WHERE done.environment_id = $1 AND done.phase = 'host_setup' \
+                       AND done.metadata->>'host_operation_id' = l.metadata->>'host_operation_id' \
+                       AND done.status IN ('completed', 'failed') \
+                ) \
+              ORDER BY l.created_at DESC, l.id DESC LIMIT 1",
+        )
+        .bind(ENVIRONMENT)
+        .fetch_optional(&db.pool)
+        .await?;
+        if let Some(found) = found {
+            break found;
+        }
+        ensure!(Instant::now() < give_up, "no pending host_setup row");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    crate::worker::env_log::emit_environment_log(
+        &db.pool,
+        ENVIRONMENT,
+        "host_setup",
+        status,
+        message,
+        Some(serde_json::json!({
+            "host_operation_id": op_id,
+            "operation_generation": op_gen,
+            "mode": mode,
+        })),
+    )
+    .await;
+    Ok(op_id)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_capability_4_lifecycle_derives_credential_bridge_waits_for_host_setup_and_restarts_sources()
+-> Result<()> {
+    use std::sync::Arc;
+
+    use codewire_access::{ReservedHosts, StoredBinding, StoredPresentation};
+    use codewire_protected_store::secret_envelope::TestKekProvider;
+
+    use crate::worker::postgres_secrets::{BindingWrite, PostgresSecretStore};
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let host_id = seed(&db).await?;
+        sqlx::query("UPDATE hosts SET capability_version = 4 WHERE id = $1")
+            .bind(&host_id)
+            .execute(&db.pool)
+            .await?;
+
+        let secret_store = PostgresSecretStore::new(db.pool.clone(), Arc::new(TestKekProvider));
+        secret_store
+            .write_secret_at_path(
+                &format!("/org-secrets/{ORGANIZATION}"),
+                "BOUND_API_TOKEN",
+                Some("synthetic-secret"),
+                BindingWrite::Bind(StoredBinding {
+                    hosts: vec!["api.fancy.example".into()],
+                    presentation: StoredPresentation::Header {
+                        headers: vec!["Authorization".into()],
+                        scheme: Some("Bearer".into()),
+                    },
+                    prefix: None,
+                    preset: None,
+                }),
+                &ReservedHosts::default(),
+            )
+            .await?;
+
+        let spec = codewire_project::ProjectSpec {
+            working_directory: "/workspace/app".into(),
+            repositories: vec![codewire_project::RepositorySpec {
+                source: "git@github.com:example/private.git".into(),
+                destination: "/workspace/app".into(),
+                known_hosts: codewire_project::GITHUB_SSH_KNOWN_HOSTS
+                    .map(str::to_owned)
+                    .to_vec(),
+                ..Default::default()
+            }],
+            install_command: "npm ci".into(),
+            startup_script: "npm start".into(),
+            secrets: codewire_project::SecretBindings {
+                organization: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        sqlx::query("UPDATE environments SET project_spec = $2 WHERE id = $1")
+            .bind(ENVIRONMENT)
+            .bind(to_value(&spec)?)
+            .execute(&db.pool)
+            .await?;
+
+        let sent = create_answered(
+            &db,
+            &host_id,
+            done(
+                proto::HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING,
+                1,
+            ),
+        )
+        .await?;
+        let Some(proto::__buffa::oneof::host_operation::Kind::Create(create_msg)) = sent.kind else {
+            anyhow::bail!("expected HostCreate, got {:?}", sent.kind);
+        };
+        let bridge = create_msg
+            .credential_bridge
+            .as_option()
+            .ok_or_else(|| anyhow::anyhow!("missing HostCredentialBridgeBoot on create"))?;
+        ensure!(bridge.intercept);
+        ensure!(bridge.projection_selection_sha256.len() == 64);
+        ensure!(bridge.bound_secrets.len() == 1);
+        ensure!(bridge.bound_secrets[0].key == "BOUND_API_TOKEN");
+        ensure!(bridge.bound_secrets[0].hosts == ["api.fancy.example"]);
+
+        // Create transitioned to running and queued host_setup, deferring `complete`
+        // until EnvironmentSetupActivity observes `host_setup` completed.
+        ensure!(state(&db).await?.0 == "running");
+        ensure!(completions(&db).await? == 0);
+
+        let authority = ActivityAuthority::capture(&db.pool, ENVIRONMENT, 1).await?;
+        let (setup_res, completed_op) = tokio::join!(
+            setup(&db.pool, &authority),
+            finish_pending_host_setup(&db, "completed", "Workspace setup completed")
+        );
+        setup_res?;
+        completed_op?;
+        ensure!(completions(&db).await? == 1);
+
+        // Source restart (`state = 'stopping', desired_state = 'started'`): stops
+        // the VM, starts it with updated boot metadata, waits for post-start
+        // startup_script setup, and writes a second `complete` row.
+        let mut updated_spec = spec.clone();
+        updated_spec.secrets.organization = false;
+        sqlx::query(
+            "UPDATE environments SET project_spec = $2, state = 'stopping', desired_state = 'started' \
+             WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .bind(to_value(&updated_spec)?)
+        .execute(&db.pool)
+        .await?;
+
+        let restart_authority = ActivityAuthority::capture(&db.pool, ENVIRONMENT, 1).await?;
+        let restart_scope = scope(30);
+        let driver = async {
+            let stop_op = answer_next(
+                &db,
+                &host_id,
+                done(
+                    proto::HostEnvironmentState::HOST_ENVIRONMENT_STATE_STOPPED,
+                    2,
+                ),
+            )
+            .await?;
+            ensure!(matches!(
+                stop_op.kind,
+                Some(proto::__buffa::oneof::host_operation::Kind::Stop(_))
+            ));
+            let start_op = answer_next(
+                &db,
+                &host_id,
+                done(
+                    proto::HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING,
+                    3,
+                ),
+            )
+            .await?;
+            let Some(proto::__buffa::oneof::host_operation::Kind::Start(start_msg)) = start_op.kind
+            else {
+                anyhow::bail!("expected HostStart, got {:?}", start_op.kind);
+            };
+            let start_bridge = start_msg
+                .credential_bridge
+                .as_option()
+                .ok_or_else(|| anyhow::anyhow!("missing HostCredentialBridgeBoot on start"))?;
+            ensure!(!start_bridge.intercept);
+            ensure!(start_bridge.projection_selection_sha256.is_empty());
+            ensure!(start_bridge.bound_secrets.is_empty());
+            finish_pending_host_setup(&db, "completed", "Startup script completed").await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (restarted, driven) = tokio::join!(
+            restart_sources(&db.pool, &restart_authority, &restart_scope),
+            driver
+        );
+        restarted?;
+        driven?;
+        ensure!(state(&db).await?.0 == "running");
+        ensure!(completions(&db).await? == 2);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_capability_4_refuses_conflicting_bound_secrets_and_marks_error_on_failed_host_setup()
+-> Result<()> {
+    use std::sync::Arc;
+
+    use codewire_access::{ReservedHosts, StoredBinding, StoredPresentation};
+    use codewire_protected_store::secret_envelope::TestKekProvider;
+
+    use crate::worker::postgres_secrets::{BindingWrite, PostgresSecretStore};
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let host_id = seed(&db).await?;
+        sqlx::query("UPDATE hosts SET capability_version = 4 WHERE id = $1")
+            .bind(&host_id)
+            .execute(&db.pool)
+            .await?;
+
+        let secret_store = PostgresSecretStore::new(db.pool.clone(), Arc::new(TestKekProvider));
+        for key in ["FIRST_TOKEN", "SECOND_TOKEN"] {
+            secret_store
+                .write_secret_at_path(
+                    &format!("/org-secrets/{ORGANIZATION}"),
+                    key,
+                    Some("synthetic-secret"),
+                    BindingWrite::Bind(StoredBinding {
+                        hosts: vec!["shared.fancy.example".into()],
+                        presentation: StoredPresentation::Header {
+                            headers: vec!["Authorization".into()],
+                            scheme: Some("Bearer".into()),
+                        },
+                        prefix: None,
+                        preset: None,
+                    }),
+                    &ReservedHosts::default(),
+                )
+                .await?;
+        }
+
+        let spec = codewire_project::ProjectSpec {
+            install_command: "exit 9".into(),
+            secrets: codewire_project::SecretBindings {
+                organization: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        sqlx::query("UPDATE environments SET project_spec = $2 WHERE id = $1")
+            .bind(ENVIRONMENT)
+            .bind(to_value(&spec)?)
+            .execute(&db.pool)
+            .await?;
+
+        let authority = ActivityAuthority::capture(&db.pool, ENVIRONMENT, 1).await?;
+        create(&db.pool, &authority, &scope(10)).await?;
+        let (err_state, err_code): (String, Option<String>) =
+            sqlx::query_as("SELECT state, error_code FROM environments WHERE id = $1")
+                .bind(ENVIRONMENT)
+                .fetch_one(&db.pool)
+                .await?;
+        ensure!(err_state == "error");
+        ensure!(err_code.as_deref() == Some("bound_host_conflict"));
+        ensure!(
+            operations(&db).await? == 0,
+            "conflicting secrets enqueued a VM"
+        );
+
+        // Resolve conflict and verify a failed post-boot `host_setup` marks error.
+        secret_store
+            .write_secret_at_path(
+                &format!("/org-secrets/{ORGANIZATION}"),
+                "SECOND_TOKEN",
+                Some("synthetic-token-2"),
+                BindingWrite::Plain,
+                &ReservedHosts::default(),
+            )
+            .await?;
+        sqlx::query(
+            "UPDATE environments SET state = 'pending', desired_state = 'started', \
+             error_code = NULL, error_reason = NULL, environment_operation_generation = 2 \
+             WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .execute(&db.pool)
+        .await?;
+        let authority = ActivityAuthority::capture(&db.pool, ENVIRONMENT, 2).await?;
+        let create_scope = scope(40);
+        let (created, answered) = tokio::join!(
+            create(&db.pool, &authority, &create_scope),
+            answer_next(
+                &db,
+                &host_id,
+                done(
+                    proto::HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING,
+                    1,
+                )
+            )
+        );
+        created?;
+        answered?;
+        let (setup_res, finished_setup) = tokio::join!(
+            setup(&db.pool, &authority),
+            finish_pending_host_setup(&db, "failed", "install command exited 9")
+        );
+        setup_res?;
+        finished_setup?;
+        let (final_state, final_reason) = state(&db).await?;
+        ensure!(final_state == "error");
+        ensure!(final_reason.as_deref() == Some("install command exited 9"));
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

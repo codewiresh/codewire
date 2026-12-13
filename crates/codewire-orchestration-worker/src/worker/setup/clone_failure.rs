@@ -2,7 +2,7 @@
 
 /// How one repository was cloned, for a failure that names the credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CloneTransport {
+pub enum CloneTransport {
     /// The selected SSH key. `refused`: the server did not accept it.
     Ssh { refused: bool },
     /// The selected GitHub connection, through the managed bridge.
@@ -13,7 +13,7 @@ pub(super) enum CloneTransport {
     Anonymous { github: bool },
 }
 
-pub(super) fn clone_failure_context(url: &str, transport: CloneTransport) -> String {
+pub fn clone_failure_context(url: &str, transport: CloneTransport) -> String {
     let detail = match transport {
         CloneTransport::Ssh { refused: false } => " over SSH",
         CloneTransport::Ssh { refused: true } => {
@@ -38,7 +38,7 @@ pub(super) fn clone_failure_context(url: &str, transport: CloneTransport) -> Str
 /// class leaves the classifier, never git's bytes, so nothing a remote server
 /// writes reaches an error, a log row, the dashboard or `cw`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CloneFailure {
+pub enum CloneFailure {
     /// The host refused, or asked for, a credential.
     NeedsCredentials,
     /// The host has no repository at that address, or hides it.
@@ -96,12 +96,12 @@ const UNREACHABLE: &[&str] = &[
 
 /// Keeps the tail of one clone's stderr, zeroed when dropped.
 #[derive(Default)]
-pub(super) struct CloneFailureClassifier {
+pub struct CloneFailureClassifier {
     tail: zeroize::Zeroizing<Vec<u8>>,
 }
 
 impl CloneFailureClassifier {
-    pub(super) fn feed(&mut self, chunk: &[u8]) {
+    pub fn feed(&mut self, chunk: &[u8]) {
         self.tail.extend_from_slice(chunk);
         if self.tail.len() > CLASSIFIER_TAIL_BYTES {
             let excess = self.tail.len() - CLASSIFIER_TAIL_BYTES;
@@ -109,7 +109,7 @@ impl CloneFailureClassifier {
         }
     }
 
-    pub(super) fn classify(&self) -> CloneFailure {
+    pub fn classify(&self) -> CloneFailure {
         let text = String::from_utf8_lossy(&self.tail);
         let any = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
         if any(NEEDS_CREDENTIALS) {
@@ -140,7 +140,7 @@ fn source_host(url: &str) -> Option<&str> {
 
 /// The failure of one repository's clone: today's context, then a fixed
 /// sentence for the class where git said what went wrong.
-pub(super) fn clone_failure_message(
+pub fn clone_failure_message(
     url: &str,
     transport: CloneTransport,
     failure: CloneFailure,

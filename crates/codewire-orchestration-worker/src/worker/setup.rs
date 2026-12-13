@@ -64,29 +64,24 @@ const SETUP_REPOSITORY_CONCURRENCY: usize = 4;
 /// buffer drops chunks, which only coarsens the reported progress.
 const CLONE_PROGRESS_CHUNKS: usize = 64;
 
-/// A clone without managed credentials. `--progress` makes Git write its
-/// meters to stderr even though the exec has no terminal.
-fn plain_clone_command(url: &str, destination: &str) -> Vec<String> {
-    vec![
-        "git".into(),
-        "clone".into(),
-        "--progress".into(),
-        url.into(),
-        destination.into(),
-    ]
-}
-
 mod clone_failure;
 mod clone_progress;
 mod direct_recovery;
 mod git_identity;
 mod github_checkout;
+pub mod host_checkout;
 mod post_start;
 mod ssh_checkout;
 
 use clone_failure::{
     CloneFailure, CloneFailureClassifier, CloneTransport, clone_failure_context,
     clone_failure_message,
+};
+#[cfg(test)]
+use host_checkout::{CHECKOUT_PREPARATION, ClonePlan, NESTED_CHECKOUT_GUARD};
+use host_checkout::{
+    NESTED_CHECKOUT_TRACKED_EXIT, SSH_FALLBACK_WARNING, WORKSPACE_ROOT_NOT_EMPTY_EXIT,
+    checkout_preparation, clone_plan, nested_checkout_guard, plain_clone_command,
 };
 pub use post_start::handle_post_start_configuration;
 
@@ -116,70 +111,6 @@ where
         }
     }
     results
-}
-
-/// Exit status of [`NESTED_CHECKOUT_GUARD`] when the parent tracks the path.
-const NESTED_CHECKOUT_TRACKED_EXIT: i32 = 3;
-
-/// Before a nested repository's checkout is removed and cloned: the parent's
-/// commit must track neither the path nor a file on the way to it, so the
-/// removal can never delete the parent's files. The path then goes into the
-/// parent's `.git/info/exclude`, which a clone with an empty template lacks.
-const NESTED_CHECKOUT_GUARD: &str = r#"set -eu
-parent=$1 relative=$2
-git -C "$parent" rev-parse --verify --quiet HEAD >/dev/null
-if [ -n "$(git -C "$parent" ls-tree -r --name-only HEAD -- "$relative")" ]; then exit 3; fi
-prefix=
-saved_ifs=$IFS
-IFS=/
-for part in $relative; do
-  prefix=${prefix:+$prefix/}$part
-  kind=$(git -C "$parent" cat-file -t "HEAD:$prefix" 2>/dev/null || :)
-  if [ -n "$kind" ] && [ "$kind" != tree ]; then exit 3; fi
-done
-IFS=$saved_ifs
-mkdir -p "$parent/.git/info"
-printf '/%s/
-' "$relative" >> "$parent/.git/info/exclude"
-"#;
-
-/// Exit status of [`CHECKOUT_PREPARATION`] when the workspace root, a
-/// repository's destination, is not empty.
-const WORKSPACE_ROOT_NOT_EMPTY_EXIT: i32 = 4;
-
-/// Before a repository is cloned, its destination is made empty: an earlier
-/// attempt's checkout is removed. The workspace root (`$2`) is never removed
-/// or emptied: it is a mount point and may hold the user's files, so a
-/// repository there needs it empty already and is refused otherwise (#4027).
-const CHECKOUT_PREPARATION: &str = r#"set -eu
-dir=$1 root=$2
-if [ "$dir" = "$root" ]; then
-  if [ -n "$(ls -A -- "$dir")" ]; then exit 4; fi
-  exit 0
-fi
-rm -rf -- "$dir"
-"#;
-
-fn checkout_preparation(dir: &str) -> Vec<String> {
-    vec![
-        "sh".into(),
-        "-c".into(),
-        CHECKOUT_PREPARATION.into(),
-        "sh".into(),
-        dir.into(),
-        codewire_project::WORKSPACE_ROOT.into(),
-    ]
-}
-
-fn nested_checkout_guard(parent: &str, relative: &str) -> Vec<String> {
-    vec![
-        "sh".into(),
-        "-c".into(),
-        NESTED_CHECKOUT_GUARD.into(),
-        "sh".into(),
-        parent.into(),
-        relative.into(),
-    ]
 }
 
 async fn observe_repository_chains<F: std::future::Future>(
@@ -810,58 +741,6 @@ fn exited_with(error: &anyhow::Error, code: i32) -> bool {
     error
         .downcast_ref::<WorkspaceExecExited>()
         .is_some_and(|exited| exited.0 == code)
-}
-
-/// The visible note when a GitHub repository was cloned over HTTPS because
-/// GitHub refused the selected SSH key or the repository over SSH.
-const SSH_FALLBACK_WARNING: &str = "SSH key not accepted by GitHub; cloned over HTTPS";
-
-/// One repository's first clone and, for a GitHub HTTPS source cloned with the
-/// selected SSH key, the HTTPS clone to run if GitHub refuses that key.
-#[derive(Debug, PartialEq, Eq)]
-struct ClonePlan {
-    clone: Vec<String>,
-    transport: CloneTransport,
-    https_fallback: Option<(Vec<String>, CloneTransport)>,
-}
-
-/// SSH first when its command exists, then the GitHub connection, then an
-/// anonymous clone. Only a GitHub HTTPS source cloned over SSH has a fallback:
-/// the user's own HTTPS URL, through the bridge when GitHub is selected.
-fn clone_plan(
-    ssh: Option<&ssh_checkout::Command>,
-    github: Option<&github_checkout::Commands>,
-    plain: Vec<String>,
-    github_source: bool,
-) -> ClonePlan {
-    let (https, https_transport) = match github {
-        Some(commands) => (commands.clone.clone(), CloneTransport::GitHub),
-        None => (
-            plain,
-            CloneTransport::Anonymous {
-                github: github_source,
-            },
-        ),
-    };
-    match ssh {
-        Some(ssh) => ClonePlan {
-            clone: ssh.argv.clone(),
-            transport: CloneTransport::Ssh { refused: false },
-            https_fallback: ssh.https_fallback.then(|| {
-                (
-                    https,
-                    CloneTransport::HttpsAfterSshRefused {
-                        github: github.is_some(),
-                    },
-                )
-            }),
-        },
-        None => ClonePlan {
-            clone: https,
-            transport: https_transport,
-            https_fallback: None,
-        },
-    }
 }
 
 fn replacement_runtime_is_current(

@@ -20,6 +20,7 @@ use codewire_daemon_proto::{
     CREDENTIAL_BRIDGE_CAPABILITY_FRONT_DOOR, CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER,
     CREDENTIAL_BRIDGE_EXPIRES_AT_HEADER, CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER,
     CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER, CREDENTIAL_BRIDGE_HOST_ID_HEADER,
+    CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER, CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER,
     CREDENTIAL_BRIDGE_INTERCEPTED_HEADER, CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER,
     CREDENTIAL_BRIDGE_PLACEHOLDERS_HEADER, CREDENTIAL_BRIDGE_PROTOCOL_VERSION,
     CREDENTIAL_BRIDGE_REFUSAL_HEADER, CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER,
@@ -66,7 +67,9 @@ fn target(env: Uuid, boot_gen: u64, op_gen: u64, sha: &str) -> HostRelayTarget {
 fn host_broker_and_front_door_metadata_carry_sensitive_headers_and_reject_invalid_coordinates() {
     let env = Uuid::parse_str(ENV_ID).unwrap();
     let host = Uuid::parse_str(HOST_ID).unwrap();
-    let meta = host_broker_metadata(RELAY_JWT, env, host, 3, true).expect("valid metadata");
+    let local = Uuid::parse_str(LOCAL_ID).unwrap();
+    let meta =
+        host_broker_metadata(RELAY_JWT, env, host, 3, local, 5, true).expect("valid metadata");
     let auth = meta.get("authorization").expect("authorization");
     assert!(auth.is_sensitive());
     assert_eq!(auth.to_str().unwrap(), format!("Bearer {RELAY_JWT}"));
@@ -92,6 +95,20 @@ fn host_broker_and_front_door_metadata_carry_sensitive_headers_and_reject_invali
         "3"
     );
     assert_eq!(
+        meta.get(CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        LOCAL_ID
+    );
+    assert_eq!(
+        meta.get(CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "5"
+    );
+    assert_eq!(
         meta.get(CREDENTIAL_BRIDGE_INTERCEPTED_HEADER)
             .unwrap()
             .to_str()
@@ -104,19 +121,22 @@ fn host_broker_and_front_door_metadata_carry_sensitive_headers_and_reject_invali
     );
 
     let handle = BinaryMetadataValue::from_bytes(&[7_u8; 32]);
-    let fd_meta =
-        host_front_door_metadata(RELAY_JWT, env, host, 3, handle).expect("valid front-door meta");
+    let fd_meta = host_front_door_metadata(RELAY_JWT, env, host, 3, local, 5, handle)
+        .expect("valid front-door meta");
     let stored_handle = fd_meta
         .get_bin(CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER)
         .expect("epoch handle");
     assert!(stored_handle.is_sensitive());
     assert_eq!(stored_handle.to_bytes().unwrap().as_ref(), &[7_u8; 32]);
 
-    assert!(host_broker_metadata("", env, host, 3, false).is_none());
-    assert!(host_broker_metadata(RELAY_JWT, Uuid::nil(), host, 3, false).is_none());
-    assert!(host_broker_metadata(RELAY_JWT, env, Uuid::nil(), 3, false).is_none());
-    assert!(host_broker_metadata(RELAY_JWT, env, host, 0, false).is_none());
-    assert!(host_broker_metadata(RELAY_JWT, env, host, u64::MAX, false).is_none());
+    assert!(host_broker_metadata("", env, host, 3, local, 5, false).is_none());
+    assert!(host_broker_metadata(RELAY_JWT, Uuid::nil(), host, 3, local, 5, false).is_none());
+    assert!(host_broker_metadata(RELAY_JWT, env, Uuid::nil(), 3, local, 5, false).is_none());
+    assert!(host_broker_metadata(RELAY_JWT, env, host, 0, local, 5, false).is_none());
+    assert!(host_broker_metadata(RELAY_JWT, env, host, u64::MAX, local, 5, false).is_none());
+    assert!(host_broker_metadata(RELAY_JWT, env, host, 3, Uuid::nil(), 5, false).is_none());
+    assert!(host_broker_metadata(RELAY_JWT, env, host, 3, local, 0, false).is_none());
+    assert!(host_broker_metadata(RELAY_JWT, env, host, 3, local, u64::MAX, false).is_none());
 }
 
 #[test]
@@ -594,8 +614,8 @@ async fn intercepted_epoch_relays_daemon_and_front_door_bridges_end_to_end() {
     let registration = tunnels.register(HOST_ID, 1);
     let host_svc = SyntheticHostTunnel {
         interception_header: Some("true"),
-        ready_env: ENV_ID.into(),
-        ready_gen: 2,
+        ready_env: LOCAL_ID.into(),
+        ready_gen: 5,
         daemon_opened: Arc::new(Mutex::new(None)),
         daemon_refused: Arc::new(Mutex::new(None)),
         front_door_opened: Arc::new(Mutex::new(None)),
@@ -619,6 +639,7 @@ async fn intercepted_epoch_relays_daemon_and_front_door_bridges_end_to_end() {
         relay_token: token_path,
         broker: BrokerEndpoint::Preconfigured(broker_channel),
         budget: EnvironmentBudget::new(Limits::DEFAULT),
+        admitted_epochs: None,
     };
 
     let cancel = CancellationToken::new();
@@ -661,8 +682,8 @@ async fn intercepted_epoch_relays_daemon_and_front_door_bridges_end_to_end() {
         .unwrap()
         .clone()
         .expect("daemon Open");
-    assert_eq!(daemon_open.environment_id, ENV_ID);
-    assert_eq!(daemon_open.environment_generation, 2);
+    assert_eq!(daemon_open.environment_id, LOCAL_ID);
+    assert_eq!(daemon_open.environment_generation, 5);
     assert_eq!(daemon_open.placeholders.len(), 1);
     assert_eq!(daemon_open.placeholders[0].capability_slot, "anthropic");
     assert_eq!(daemon_open.placeholders[0].placeholder, placeholder);
@@ -707,6 +728,20 @@ async fn intercepted_epoch_relays_daemon_and_front_door_bridges_end_to_end() {
             .unwrap(),
         "2"
     );
+    assert_eq!(
+        meta.get(CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        LOCAL_ID
+    );
+    assert_eq!(
+        meta.get(CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "5"
+    );
 
     cancel.cancel();
     epoch_task.await.unwrap().unwrap();
@@ -727,7 +762,7 @@ async fn broker_named_refusal_forwards_epoch_refused_to_host_tunnel() {
     let registration = tunnels.register(HOST_ID, 1);
     let host_svc = SyntheticHostTunnel {
         interception_header: Some("false"),
-        ready_env: ENV_ID.into(),
+        ready_env: LOCAL_ID.into(),
         ready_gen: 1,
         daemon_opened: Arc::new(Mutex::new(None)),
         daemon_refused: Arc::new(Mutex::new(None)),
@@ -752,6 +787,7 @@ async fn broker_named_refusal_forwards_epoch_refused_to_host_tunnel() {
         relay_token: token_path,
         broker: BrokerEndpoint::Preconfigured(broker_channel),
         budget: EnvironmentBudget::new(Limits::DEFAULT),
+        admitted_epochs: None,
     };
 
     let (admitted_tx, _admitted_rx) = oneshot::channel();
@@ -776,7 +812,7 @@ async fn broker_named_refusal_forwards_epoch_refused_to_host_tunnel() {
     .expect("EpochRefused forwarded to host");
 
     let refused = host_svc.daemon_refused.lock().unwrap().clone().unwrap();
-    assert_eq!(refused.environment_id, ENV_ID);
+    assert_eq!(refused.environment_id, LOCAL_ID);
     assert_eq!(refused.environment_generation, 1);
     assert_eq!(
         refused.refusal,
@@ -802,7 +838,7 @@ async fn wrong_ready_coordinates_or_missing_interception_header_fail_closed_befo
         let registration = tunnels.register(HOST_ID, 1);
         let host_svc = SyntheticHostTunnel {
             interception_header,
-            ready_env: ENV_ID.into(),
+            ready_env: LOCAL_ID.into(),
             ready_gen,
             daemon_opened: Arc::new(Mutex::new(None)),
             daemon_refused: Arc::new(Mutex::new(None)),
@@ -826,6 +862,7 @@ async fn wrong_ready_coordinates_or_missing_interception_header_fail_closed_befo
             relay_token: token_path,
             broker: BrokerEndpoint::Preconfigured(broker_channel),
             budget: EnvironmentBudget::new(Limits::DEFAULT),
+            admitted_epochs: None,
         };
 
         let (admitted_tx, mut admitted_rx) = oneshot::channel();

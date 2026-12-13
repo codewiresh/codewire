@@ -85,7 +85,11 @@ fn an_operation_names_valid_ids_and_a_kind() {
     assert_eq!(parsed.expected_generation, 3);
     assert!(matches!(
         parsed.kind,
-        Kind::Lifecycle(Lifecycle::Stop, id) if id.to_string() == LOCAL
+        Kind::Lifecycle {
+            lifecycle: Lifecycle::Stop,
+            local_id,
+            credential_bridge: None,
+        } if local_id.to_string() == LOCAL
     ));
 
     let mut nil = operation(stop(), LOCAL, 3);
@@ -318,6 +322,7 @@ struct FakeSupervisor {
     changes: usize,
     empty_workspace_calls: usize,
     last_create: Option<local::CreateEnvironmentRequest>,
+    last_selector: Option<local::EnvironmentSelector>,
 }
 
 impl FakeSupervisor {
@@ -384,6 +389,7 @@ impl Supervisor for FakeSupervisor {
         selector: local::EnvironmentSelector,
     ) -> Result<(), tonic::Status> {
         self.changes += 1;
+        self.last_selector = Some(selector.clone());
         let kind = match lifecycle {
             Lifecycle::Start => local::OperationKind::Start,
             Lifecycle::Stop => local::OperationKind::Stop,
@@ -554,4 +560,209 @@ async fn a_create_whose_vm_already_exists_is_answered_with_that_vm() {
     }
     assert!(matches!(first, Outcome::Done(_)));
     assert_eq!(supervisor.creates, 1, "no second VM");
+}
+
+#[tokio::test]
+async fn capability_4_create_and_start_deliver_credential_bridge_boot_and_strip_boot_blocking_setup()
+ {
+    use codewire_client::hosts::{HostBoundSecret, HostCredentialBridgeBoot, HostStart};
+
+    let mut supervisor = FakeSupervisor::default();
+    let spec = codewire_project::ProjectSpec {
+        working_directory: "/workspace/app".into(),
+        repositories: vec![codewire_project::RepositorySpec {
+            source: "git@github.com:example/private.git".into(),
+            destination: "/workspace/app".into(),
+            known_hosts: codewire_project::GITHUB_SSH_KNOWN_HOSTS
+                .map(str::to_owned)
+                .to_vec(),
+            ..Default::default()
+        }],
+        install_command: "npm ci".into(),
+        startup_script: "npm start".into(),
+        credentials: Some(codewire_project::CredentialBinding {
+            profile: "platform:id:11111111-1111-4111-8111-111111111111".into(),
+        }),
+        secrets: codewire_project::SecretBindings {
+            organization: true,
+            user: Some(codewire_project::StoragePlacement::Platform),
+            project: "platform:id:22222222-2222-4222-8222-222222222222".into(),
+            environment: "platform:id:33333333-3333-4333-8333-333333333333".into(),
+        },
+        ..Default::default()
+    };
+    let mut create_msg = host_create(&spec);
+    let selection_sha = "a".repeat(64);
+    let clients_encoded = codewire_access::ManagedCredentialClients::from_profile_slots([
+        "anthropic",
+        "github",
+        "ssh",
+    ])
+    .unwrap()
+    .encode();
+    create_msg.credential_bridge = buffa::MessageField::some(HostCredentialBridgeBoot {
+        managed_credential_clients: clients_encoded.clone(),
+        projection_selection_sha256: selection_sha.clone(),
+        intercept: true,
+        bound_credential_hosts: vec!["registry.example.com".into()],
+        bound_secrets: vec![HostBoundSecret {
+            path: "orgs/org-1/secrets".into(),
+            key: "UPSTREAM_TOKEN".into(),
+            binding_id: "44444444-4444-4444-8444-444444444444".into(),
+            binding_generation: 3,
+            prefix: Some("Bearer ".into()),
+            hosts: vec!["api.example.com".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let op = parsed(host_operation::Kind::Create(Box::new(create_msg)), "", 0);
+    let outcome = finished(attempt_with(&mut supervisor, &op).await);
+    assert!(matches!(outcome, Outcome::Done(_)));
+    assert_eq!(supervisor.creates, 1);
+    assert_eq!(supervisor.empty_workspace_calls, 1);
+
+    let recorded = supervisor.last_create.clone().expect("recorded create");
+    assert_eq!(recorded.source_path, "/empty");
+    assert_eq!(recorded.implicit_path_mode, "copy");
+    let boot_spec: codewire_project::ProjectSpec =
+        serde_json::from_slice(&recorded.project_spec_json).unwrap();
+    assert!(boot_spec.repositories.is_empty());
+    assert!(boot_spec.install_command.is_empty());
+    assert!(boot_spec.startup_script.is_empty());
+    assert_eq!(boot_spec.working_directory, "/workspace/app");
+    assert_eq!(boot_spec.credentials, spec.credentials);
+    assert_eq!(boot_spec.secrets, spec.secrets);
+
+    let bridge = recorded.host_credential_bridge.expect("host bridge boot");
+    assert_eq!(bridge.managed_credential_clients, clients_encoded);
+    assert_eq!(bridge.projection_selection_sha256, selection_sha);
+    assert!(bridge.intercept);
+    assert_eq!(bridge.bound_credential_hosts, ["registry.example.com"]);
+    let secrets = bridge.platform_bound_secrets.expect("bound secrets");
+    assert_eq!(secrets.secrets.len(), 1);
+    assert_eq!(secrets.secrets[0].key, "UPSTREAM_TOKEN");
+    assert_eq!(
+        secrets.secrets[0].bound.as_ref().unwrap().hosts,
+        ["api.example.com"]
+    );
+
+    // Start delivers updated HostCredentialBridgeBoot on EnvironmentSelector.
+    let stop_op = Operation {
+        id: Uuid::new_v4(),
+        ..parsed(stop(), LOCAL, 1)
+    };
+    assert!(matches!(
+        finished(attempt_with(&mut supervisor, &stop_op).await),
+        Outcome::Done(_)
+    ));
+
+    let start_kind = host_operation::Kind::Start(Box::new(HostStart {
+        credential_bridge: buffa::MessageField::some(HostCredentialBridgeBoot {
+            managed_credential_clients: "v1:codex".into(),
+            projection_selection_sha256: String::new(),
+            intercept: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    let start_op = Operation {
+        id: Uuid::new_v4(),
+        ..parsed(start_kind, LOCAL, 2)
+    };
+    assert!(matches!(
+        finished(attempt_with(&mut supervisor, &start_op).await),
+        Outcome::Done(_)
+    ));
+    let selector = supervisor.last_selector.expect("recorded start selector");
+    let start_bridge = selector
+        .host_credential_bridge
+        .expect("start credential bridge");
+    assert_eq!(start_bridge.managed_credential_clients, "v1:codex");
+    assert!(start_bridge.intercept);
+}
+
+#[test]
+fn capability_4_refuses_local_sources_unsafe_urls_and_unintercepted_bound_hosts() {
+    use codewire_client::hosts::HostCredentialBridgeBoot;
+
+    let empty_clients = codewire_access::ManagedCredentialClients::default().encode();
+    let with_bridge = |spec: &codewire_project::ProjectSpec| {
+        let mut msg = host_create(spec);
+        msg.credential_bridge = buffa::MessageField::some(HostCredentialBridgeBoot {
+            managed_credential_clients: empty_clients.clone(),
+            intercept: true,
+            ..Default::default()
+        });
+        msg
+    };
+
+    for invalid_spec in [
+        codewire_project::ProjectSpec {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: "local:work".into(),
+            }),
+            ..Default::default()
+        },
+        codewire_project::ProjectSpec {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: "work".into(),
+            }),
+            ..Default::default()
+        },
+        codewire_project::ProjectSpec {
+            secrets: codewire_project::SecretBindings {
+                user: Some(codewire_project::StoragePlacement::Local),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        codewire_project::ProjectSpec {
+            secrets: codewire_project::SecretBindings {
+                project: "local:proj".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        codewire_project::ProjectSpec {
+            repositories: vec![codewire_project::RepositorySpec {
+                source: "http://github.com/example/app.git".into(),
+                destination: "/workspace/app".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        codewire_project::ProjectSpec {
+            repositories: vec![codewire_project::RepositorySpec {
+                source: "https://token@github.com/example/app.git".into(),
+                destination: "/workspace/app".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            refused(&with_bridge(&invalid_spec)).code,
+            "unsupported_project",
+            "{invalid_spec:?}"
+        );
+    }
+
+    // Bound hosts without interception fail operation parse immediately.
+    let mut bad_boot = host_create(&codewire_project::ProjectSpec::default());
+    bad_boot.credential_bridge = buffa::MessageField::some(HostCredentialBridgeBoot {
+        managed_credential_clients: empty_clients,
+        intercept: false,
+        bound_credential_hosts: vec!["api.example.com".into()],
+        ..Default::default()
+    });
+    assert_eq!(
+        invalid(operation(
+            host_operation::Kind::Create(Box::new(bad_boot)),
+            "",
+            0
+        )),
+        "bound hosts require credential-bridge interception"
+    );
 }

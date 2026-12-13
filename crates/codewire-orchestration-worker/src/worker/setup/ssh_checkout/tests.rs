@@ -252,6 +252,27 @@ fn selected_socket_and_stock_ssh_fences_are_fixed() {
     assert!(!SCRIPT.contains("exec /usr/bin/git"));
 }
 
+#[test]
+fn local_vm_ssh_commands_use_native_agent_socket_and_tmp_scratch() {
+    let repo = repository("git@example.com:org/app.git");
+    let command = commands_for_local_vm(std::slice::from_ref(&repo), selected())
+        .unwrap()
+        .remove(0)
+        .expect("local VM SSH command");
+    let script = &command.argv[2];
+    assert!(script.contains(&format!(
+        "test \"${{SSH_AUTH_SOCK-}}\" = {}",
+        codewire_access::SSH_NATIVE_AUTH_SOCK
+    )));
+    assert!(script.contains(&format!(
+        "IdentityAgent={}",
+        codewire_access::SSH_NATIVE_AUTH_SOCK
+    )));
+    assert!(script.contains("/tmp/.ssh-known-hosts.XXXXXXXX"));
+    assert!(script.contains("/tmp/.ssh-errors.XXXXXXXX"));
+    assert!(!script.contains("/codewire/run"));
+}
+
 #[cfg(target_os = "linux")]
 mod shell {
     use std::fs;

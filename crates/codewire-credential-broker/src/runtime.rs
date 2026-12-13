@@ -13,10 +13,9 @@ use codewire_access::{
     antigravity_login_permission, claude_login_permission, codex_login_permission,
 };
 use codewire_daemon_proto::codewire::bridge::v1;
-use codewire_workload_secrets::{
-    ClaudeLogin, CodexLoginBinding, CodexLoginContext, MAX_CODEX_LOGIN_LIFETIME_MS,
-    seal_claude_login, validate_projection_recipient,
-};
+#[cfg(test)]
+use codewire_workload_secrets::MAX_CODEX_LOGIN_LIFETIME_MS;
+use codewire_workload_secrets::{ClaudeLogin, seal_claude_login};
 #[cfg(feature = "local-broker-synthetic-smoke")]
 use futures::stream;
 use futures::{Stream, StreamExt as _};
@@ -90,6 +89,8 @@ pub use lease_error::BrokerLeaseError;
 mod lease_provider;
 mod login_delivery;
 pub(crate) use login_delivery::LoginDelivery;
+mod login_request;
+use login_request::LoginRequest;
 mod refresh_outcome;
 mod registry;
 mod token_exchange;
@@ -910,77 +911,6 @@ struct GitHubRefreshPreparation<'a> {
     provider_request: crate::github::ValidatedGitHubRequest,
     force_refresh_of: Option<&'a RefreshCredentialGeneration>,
     admitted_grant: &'a DerivedGrant,
-}
-
-/// One sealed login request's canonical identity, recipient and deadline.
-struct LoginRequest {
-    request_id: Uuid,
-    recipient: [u8; 32],
-    deadline_unix_ms: u64,
-}
-
-impl LoginRequest {
-    /// A canonical, non-nil request ID, a valid recipient key and a deadline
-    /// inside this broker's window. A deadline outside it is a clock or
-    /// timing fault, not a decision about the login: answer UNAVAILABLE, and
-    /// name the cause through `refused`, a secret-free line, so daemon clock
-    /// skew is diagnosable.
-    fn parse(
-        request_id: &str,
-        recipient_public_key: &[u8],
-        deadline_unix_ms: u64,
-        refused: fn(&'static str),
-    ) -> Result<Self, BrokerRequestError> {
-        let parsed = Uuid::parse_str(request_id)
-            .ok()
-            .filter(|id| !id.is_nil() && id.to_string() == request_id)
-            .ok_or(BrokerRequestError::InvalidRequest)?;
-        let recipient: [u8; 32] = recipient_public_key
-            .try_into()
-            .map_err(|_| BrokerRequestError::InvalidRequest)?;
-        validate_projection_recipient(recipient).map_err(|_| BrokerRequestError::InvalidRequest)?;
-        let now_ms = current_unix_time_ms()?;
-        if !deadline_unix_ms
-            .checked_sub(now_ms)
-            .is_some_and(|remaining| (1..=MAX_CODEX_LOGIN_LIFETIME_MS).contains(&remaining))
-        {
-            refused(if deadline_unix_ms <= now_ms {
-                "deadline_passed"
-            } else {
-                "deadline_too_far"
-            });
-            return Err(BrokerRequestError::AuthorityUnavailable);
-        }
-        Ok(Self {
-            request_id: parsed,
-            recipient,
-            deadline_unix_ms,
-        })
-    }
-
-    /// The exact credential version and the request context the login is
-    /// sealed to.
-    fn bind(
-        &self,
-        grant: &DerivedGrant,
-        generation: &RefreshCredentialGeneration,
-    ) -> Result<(CodexLoginBinding, CodexLoginContext), BrokerRequestError> {
-        let environment_id = Uuid::parse_str(grant.environment_id.as_str())
-            .map_err(|_| BrokerRequestError::Denied)?;
-        Ok((
-            CodexLoginBinding {
-                credential_id: generation.credential_id.as_str().to_owned(),
-                revocation_generation: generation.revocation_generation,
-                material_generation: generation.material_generation,
-            },
-            CodexLoginContext {
-                environment_id: *environment_id.as_bytes(),
-                environment_generation: grant.environment_generation,
-                request_id: *self.request_id.as_bytes(),
-                deadline_unix_ms: self.deadline_unix_ms,
-            },
-        ))
-    }
 }
 
 /// Which admission an OAuth lease answers. A proxied request's lease and a

@@ -8,7 +8,8 @@ use codewire_access::{
 
 use super::Repo;
 
-pub(super) struct Commands {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commands {
     pub clone: Vec<String>,
     pub checkout: Option<Vec<String>>,
 }
@@ -21,7 +22,7 @@ pub(super) struct Commands {
 /// `ssh://git@github.com/`) has a managed command while GitHub is selected.
 /// Setup runs it unless the SSH key, which goes first, takes the source
 /// ([`super::ssh_checkout`]).
-pub(super) fn commands(
+pub fn commands(
     repositories: &[Repo],
     clients: Option<ManagedCredentialClients>,
 ) -> anyhow::Result<Vec<Option<Commands>>> {
@@ -94,6 +95,50 @@ pub(super) fn commands(
             Ok(Some(Commands { clone, checkout }))
         })
         .collect()
+}
+
+pub fn isolated_https_clone_command(url: &str, destination: &str) -> Vec<String> {
+    let mut clone = [
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/bin:/bin",
+        "LC_ALL=C",
+        "HOME=/dev/null",
+        "XDG_CONFIG_HOME=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_SYSTEM=/dev/null",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_ATTR_NOSYSTEM=1",
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_ALLOW_PROTOCOL=https",
+        "/usr/bin/git",
+        "-C",
+        "/",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "credential.interactive=false",
+        "-c",
+        "http.extraHeader=",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "clone",
+        "--progress",
+        "--template=",
+        "--",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    clone.push(url.to_owned());
+    clone.push(destination.to_owned());
+    clone
 }
 
 fn isolated_git() -> Vec<String> {

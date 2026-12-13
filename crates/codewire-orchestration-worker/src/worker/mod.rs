@@ -28,7 +28,7 @@ pub use crate::environment_auth;
 #[cfg(feature = "kind-e2e")]
 pub mod fencing_evidence;
 pub mod forks;
-pub(crate) mod host_lifecycle;
+pub mod host_lifecycle;
 pub mod identity_mints;
 pub(crate) mod idle_hibernate;
 pub mod idle_stop;

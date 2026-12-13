@@ -60,6 +60,7 @@ pub(super) struct HostEpochConfig {
     pub(super) relay_token: PathBuf,
     pub(super) broker: BrokerEndpoint,
     pub(super) budget: EnvironmentBudget,
+    pub(super) admitted_epochs: Option<Arc<super::AdmittedHostEpochs>>,
 }
 
 impl HostEpochConfig {
@@ -70,6 +71,12 @@ impl HostEpochConfig {
             local_environment_id: self.local_environment_id.clone(),
             generation: self.host_boot_generation,
         }
+    }
+
+    fn vm_environment_id(&self) -> Option<Uuid> {
+        Uuid::parse_str(&self.local_environment_id)
+            .ok()
+            .filter(|id| !id.is_nil())
     }
 }
 
@@ -165,7 +172,8 @@ async fn prepare_host_tunnel(
         .message()
         .await
         .map_err(|_| ("tunnel", "tunnel_ready_read"))?;
-    let ready = validate_ready(first, config.environment_id, config.operation_generation)
+    let vm_environment_id = config.vm_environment_id().ok_or(("relay", "vm_identity"))?;
+    let ready = validate_ready(first, vm_environment_id, config.host_boot_generation)
         .ok_or(("tunnel", "ready_mismatch"))?;
     let relay_token = read_relay_token(&config.relay_token)
         .await
@@ -175,6 +183,8 @@ async fn prepare_host_tunnel(
         config.environment_id,
         config.host_id,
         config.operation_generation,
+        vm_environment_id,
+        config.host_boot_generation,
         interception,
     )
     .ok_or(("relay", "relay_metadata"))?;
@@ -356,6 +366,9 @@ async fn admit_and_pump(
         .send(open)
         .await
         .map_err(|_| ("tunnel", "tunnel_activation"))?;
+    if let Some(epochs) = &config.admitted_epochs {
+        epochs.mark_admitted(config.environment_id, config.operation_generation);
+    }
     // The renewal state machine drops the receiver only on shutdown.
     let _ = admitted.send(Admitted {
         expiry,
@@ -601,13 +614,16 @@ async fn admit_front_door_session(
             _ => return Err(true),
         },
     };
+    let vm_environment_id = config.vm_environment_id().ok_or(false)?;
     let ready =
-        validate_ready(first, config.environment_id, config.operation_generation).ok_or(false)?;
+        validate_ready(first, vm_environment_id, config.host_boot_generation).ok_or(false)?;
     let metadata = host_front_door_metadata(
         relay_token,
         config.environment_id,
         config.host_id,
         config.operation_generation,
+        vm_environment_id,
+        config.host_boot_generation,
         handle,
     )
     .ok_or(false)?;

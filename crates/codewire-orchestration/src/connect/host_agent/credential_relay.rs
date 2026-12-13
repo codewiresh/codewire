@@ -7,16 +7,16 @@
 //! guard drops and cancels every open credential-bridge relay and tunnel for
 //! that host at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use codewire_daemon_proto::CREDENTIAL_RELAY_TOKEN_PATH;
 use codewire_tls::ClientTlsEndpoint;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -42,6 +42,59 @@ const RESTART_DELAY: Duration = Duration::from_secs(1);
 const LISTENER_RETRY: Duration = Duration::from_secs(1);
 const NOTIFICATION_CAPACITY: usize = 256;
 const MAX_HOST_RELAYS: i64 = 256;
+
+/// Tracks `(environment_id, operation_generation)` epochs whose
+/// `CredentialBridgeOpen` frame has been delivered to the attached host so
+/// post-boot in-guest setup waits for live credentials before cloning or
+/// running user commands.
+#[derive(Default)]
+pub(super) struct AdmittedHostEpochs {
+    active: Mutex<HashSet<(Uuid, u64)>>,
+    changed: Notify,
+}
+
+impl AdmittedHostEpochs {
+    pub(super) fn mark_admitted(&self, environment_id: Uuid, operation_generation: u64) {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((environment_id, operation_generation));
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn mark_closed(&self, environment_id: Uuid, operation_generation: u64) {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(environment_id, operation_generation));
+    }
+
+    pub(super) fn is_admitted(&self, environment_id: Uuid, operation_generation: u64) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&(environment_id, operation_generation))
+    }
+
+    pub(super) async fn wait_admitted(
+        &self,
+        environment_id: Uuid,
+        operation_generation: u64,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        loop {
+            let notified = self.changed.notified();
+            if self.is_admitted(environment_id, operation_generation) {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return false,
+                () = notified => {}
+            }
+        }
+    }
+}
 
 /// Process-wide settings shared across all attached host sessions on this
 /// replica. Owns a single Postgres `LISTEN` connection for environment state
@@ -89,6 +142,8 @@ impl HostCredentialRelaySettings {
         let parsed_host_id = Uuid::parse_str(host_id).ok().filter(|id| !id.is_nil())?;
         let cancellation = CancellationToken::new();
         let (poke, pokes) = mpsc::channel(1);
+        let admitted_epochs = Arc::new(AdmittedHostEpochs::default());
+        let loop_admitted = Arc::clone(&admitted_epochs);
         let notifications = self.notifications.subscribe();
         let settings = Arc::clone(self);
         let session_cancel = cancellation.clone();
@@ -97,6 +152,7 @@ impl HostCredentialRelaySettings {
                 settings,
                 pool,
                 tunnels,
+                loop_admitted,
                 parsed_host_id,
                 session_generation,
                 pokes,
@@ -105,7 +161,11 @@ impl HostCredentialRelaySettings {
             )
             .await;
         });
-        Some(HostCredentialSessionGuard { cancellation, poke })
+        Some(HostCredentialSessionGuard {
+            cancellation,
+            poke,
+            admitted_epochs,
+        })
     }
 }
 
@@ -114,12 +174,17 @@ impl HostCredentialRelaySettings {
 pub(super) struct HostCredentialSessionGuard {
     cancellation: CancellationToken,
     poke: mpsc::Sender<()>,
+    admitted_epochs: Arc<AdmittedHostEpochs>,
 }
 
 impl HostCredentialSessionGuard {
     pub(super) fn poke(&self) {
         // Coalesces into the already-queued reconcile pass when full.
         let _ = self.poke.try_send(());
+    }
+
+    pub(super) fn admitted_epochs(&self) -> Arc<AdmittedHostEpochs> {
+        Arc::clone(&self.admitted_epochs)
     }
 }
 
@@ -192,6 +257,7 @@ impl HostRelays {
         &mut self,
         settings: &Arc<HostCredentialRelaySettings>,
         tunnels: &Arc<HostTunnels>,
+        admitted_epochs: &Arc<AdmittedHostEpochs>,
         desired: &[HostRelayTarget],
     ) {
         self.stopping.retain(|_, task| !task.is_finished());
@@ -206,6 +272,7 @@ impl HostRelays {
             let task = tokio::spawn(relay_host_environment(
                 Arc::clone(settings),
                 Arc::clone(tunnels),
+                Arc::clone(admitted_epochs),
                 target.clone(),
                 previous,
                 cancellation.clone(),
@@ -245,6 +312,7 @@ async fn run_session_loop(
     settings: Arc<HostCredentialRelaySettings>,
     pool: PgPool,
     tunnels: Arc<HostTunnels>,
+    admitted_epochs: Arc<AdmittedHostEpochs>,
     host_id: Uuid,
     session_generation: i64,
     mut pokes: mpsc::Receiver<()>,
@@ -271,7 +339,7 @@ async fn run_session_loop(
             break;
         }
         match live_host_targets(&pool, host_id, session_generation).await {
-            Ok(desired) => relays.reconcile(&settings, &tunnels, &desired),
+            Ok(desired) => relays.reconcile(&settings, &tunnels, &admitted_epochs, &desired),
             Err(error) => {
                 tracing::warn!(
                     %host_id,
@@ -288,6 +356,7 @@ async fn run_session_loop(
 async fn relay_host_environment(
     settings: Arc<HostCredentialRelaySettings>,
     tunnels: Arc<HostTunnels>,
+    admitted_epochs: Arc<AdmittedHostEpochs>,
     target: HostRelayTarget,
     previous: Option<JoinHandle<()>>,
     cancellation: CancellationToken,
@@ -310,6 +379,7 @@ async fn relay_host_environment(
         relay_token: settings.relay_token.clone(),
         broker: settings.broker.clone(),
         budget: EnvironmentBudget::new(settings.limits),
+        admitted_epochs: Some(Arc::clone(&admitted_epochs)),
     };
     let (_admissible_tx, admissible_rx) = watch::channel(true);
     tracing::info!(
@@ -341,6 +411,7 @@ async fn relay_host_environment(
         environment_id = %target.environment_id,
         "host credential relay stopped"
     );
+    admitted_epochs.mark_closed(target.environment_id, target.operation_generation);
 }
 
 #[derive(Debug, sqlx::FromRow)]

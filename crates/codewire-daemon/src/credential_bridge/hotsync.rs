@@ -318,10 +318,12 @@ pub(crate) fn apply_epoch_interception(
         interception = interception.with_hosted_ca_installed();
     }
     if let Some(github) = placeholders.github() {
-        interception = interception.with_github(
-            github.clone(),
-            codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
-        );
+        let trust_bundle = if local {
+            codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH
+        } else {
+            codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH
+        };
+        interception = interception.with_github(github.clone(), trust_bundle);
     } else if local
         && clients.contains(ManagedCredentialClient::GitHub)
         && let (Some(github), Some(trust_bundle)) = (base.github(), base.github_trust_bundle())

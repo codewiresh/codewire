@@ -841,10 +841,9 @@ where
             ..provider
         };
         let session = &provider.session;
-        let environment_id =
-            Uuid::parse_str(session.context.environment_id.as_str()).map_err(|_| denied())?;
-        tracing::Span::current().record("environment_id", tracing::field::display(environment_id));
-        let generation = session.context.environment_generation;
+        let (environment_id, generation) = session.wire_coordinates().map_err(|_| denied())?;
+        let env_field = tracing::field::display(&session.context.environment_id);
+        tracing::Span::current().record("environment_id", env_field);
         let expiry = session.identity_expires_at_unix;
         let epoch = Epoch {
             shutdown: self.state.shutdown.clone(),

@@ -91,14 +91,14 @@ service HostCredentialTunnelService {
   // Opens one epoch's guest-daemon credential bridge. Response metadata must
   // carry `x-codewire-credential-bridge-intercepted` ("true" when the VM
   // booted with its local TLS front door active, "false" otherwise), and the
-  // first guest frame must be Ready for the platform environment and operation
-  // generation.
+  // first guest frame must be Ready for the host's local VM environment ID and
+  // boot generation.
   rpc CredentialBridge(stream codewire.bridge.v1.CredentialBridgeHostMessage) returns (stream codewire.bridge.v1.CredentialBridgeGuestMessage);
 
   // Pairs one front-door session with the running VM generation's local TLS
   // front door once the epoch's CredentialBridge has been admitted with
   // `intercepted = true`. The first guest frame must be Ready for the same
-  // platform environment and operation generation; orchestration sends one
+  // local VM environment ID and boot generation; orchestration sends one
   // Open carrying the front-door capabilities before forwarding responses.
   rpc FrontDoorBridge(stream codewire.bridge.v1.CredentialBridgeHostMessage) returns (stream codewire.bridge.v1.CredentialBridgeGuestMessage);
 }

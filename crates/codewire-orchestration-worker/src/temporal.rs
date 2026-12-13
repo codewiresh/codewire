@@ -422,7 +422,7 @@ impl EnvironmentActivities {
             let Some(authority) = self.required_authority(&ctx, &cmd, "started").await? else {
                 return Ok(());
             };
-            if host::ran(&self.wctx, &ctx, &authority, host::Step::Nothing).await? {
+            if host::ran(&self.wctx, &ctx, &authority, host::Step::Setup).await? {
                 return Ok(());
             }
             run_cleanup_aware_environment_activity(
@@ -541,7 +541,7 @@ impl EnvironmentActivities {
             let Some(authority) = self.required_authority(&ctx, &cmd, "started").await? else {
                 return Ok(());
             };
-            if host::ran(&self.wctx, &ctx, &authority, host::Step::Nothing).await? {
+            if host::ran(&self.wctx, &ctx, &authority, host::Step::RestartSources).await? {
                 return Ok(());
             }
             run_cleanup_aware_environment_activity(

@@ -1595,7 +1595,7 @@ commands are in `reference/cli/hosts.md` beside it.
   serves no application ports and has no relay: direct UDP found with STUN,
   otherwise DERP. A server without access calls ends a session that sends
   one, and the agent then runs no peers until it restarts.
-- **Credentials, secrets and private repositories (next slice, not yet shipped).**
+- **Credentials, secrets and private repositories.**
   From capability 4, a host-placed environment may select a platform
   credential profile, platform application secrets, and authenticated HTTPS
   or SSH `--repo` repositories, enabling managed agents (`cw run --agent …`)

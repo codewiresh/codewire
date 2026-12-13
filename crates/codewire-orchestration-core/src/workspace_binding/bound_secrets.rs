@@ -64,7 +64,7 @@ pub enum BoundSecretsRefusal {
 
 impl BoundSecretsRefusal {
     /// The stable code: the environment's `error_code` when its create ends.
-    pub(crate) fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::HostReserved { .. } => BOUND_HOST_RESERVED_ERROR_CODE,
             Self::HostConflict { .. } => BOUND_HOST_CONFLICT_ERROR_CODE,
@@ -90,7 +90,7 @@ fn covers(credential: &Intercept, host: &str) -> bool {
 /// the selected credentials bind, holds: none of the deployment's own names
 /// (`reserved`, which may have grown since a secret was bound), no host named
 /// twice, and at most [`MAX_BOUND_HOSTS_PER_ENVIRONMENT`] of them.
-pub(crate) fn bound_hosts(
+pub fn bound_hosts(
     secrets: &[FirstBindSecret],
     credentials: &[Intercept],
     reserved: &ReservedHosts,
@@ -136,7 +136,7 @@ const SELECTED_BOUND_CREDENTIAL: &str = "a selected host-bound credential";
 /// environment's first-bind bound-host set, rechecking deployment-reserved
 /// hosts, conflicts with selected credentials or host-bound application
 /// secrets, and the environment-wide bound-host limit (#5967).
-pub(crate) fn merge_registry_hosts(
+pub fn merge_registry_hosts(
     bound_hosts: &mut BTreeSet<String>,
     registry_hosts: &[String],
     credentials: &[Intercept],
@@ -157,7 +157,7 @@ pub(crate) fn merge_registry_hosts(
 /// hosts, conflicts with selected provider credentials, host-bound application
 /// secrets, or container registry credentials, and the environment-wide
 /// bound-host limit (#5043).
-pub(crate) fn merge_bound_credential_hosts(
+pub fn merge_bound_credential_hosts(
     bound_hosts: &mut BTreeSet<String>,
     bound_cred_hosts: &[String],
     credentials: &[Intercept],

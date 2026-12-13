@@ -915,21 +915,60 @@ fn host_session_validates_relay_and_host_id_and_follows_authorized_credentials()
         authorized_credentials: [CredentialId::parse(Uuid::new_v4().to_string()).unwrap()].into(),
     };
     let owner = Owner::User(user);
+    let vm_id = Uuid::new_v4();
+    let vm_gen = 5_u64;
+    let host_identity = PlatformHostIdentity {
+        host_id,
+        vm_environment_id: vm_id,
+        vm_generation: vm_gen,
+    };
     let session = PlatformRuntimeSession::host(
         relay.clone(),
-        host_id,
+        host_identity,
         context.clone(),
         owner.clone(),
         true,
         expiry,
     )
     .expect("valid host session");
+    assert_eq!(session.wire_coordinates(), Ok((vm_id, vm_gen)));
 
-    // Nil host_id or non-Platform placement is refused.
+    // Nil host_id, nil vm_id, zero vm_gen, or non-Platform placement is refused.
     assert_eq!(
         PlatformRuntimeSession::host(
             relay.clone(),
-            Uuid::nil(),
+            PlatformHostIdentity {
+                host_id: Uuid::nil(),
+                ..host_identity
+            },
+            context.clone(),
+            owner.clone(),
+            true,
+            expiry,
+        ),
+        Err(PlatformRuntimeError::Denied)
+    );
+    assert_eq!(
+        PlatformRuntimeSession::host(
+            relay.clone(),
+            PlatformHostIdentity {
+                vm_environment_id: Uuid::nil(),
+                ..host_identity
+            },
+            context.clone(),
+            owner.clone(),
+            true,
+            expiry,
+        ),
+        Err(PlatformRuntimeError::Denied)
+    );
+    assert_eq!(
+        PlatformRuntimeSession::host(
+            relay.clone(),
+            PlatformHostIdentity {
+                vm_generation: 0,
+                ..host_identity
+            },
             context.clone(),
             owner.clone(),
             true,
@@ -942,7 +981,7 @@ fn host_session_validates_relay_and_host_id_and_follows_authorized_credentials()
     assert_eq!(
         PlatformRuntimeSession::host(
             relay.clone(),
-            host_id,
+            host_identity,
             local_placement,
             owner.clone(),
             true,
@@ -951,10 +990,13 @@ fn host_session_validates_relay_and_host_id_and_follows_authorized_credentials()
         Err(PlatformRuntimeError::Denied)
     );
 
-    // Changing host_id breaks authority; updating authorized_credentials stays within the binding.
+    // Changing host_id or VM identity breaks authority; updating authorized_credentials stays within the binding.
     let other_host = PlatformRuntimeSession::host(
         relay.clone(),
-        Uuid::new_v4(),
+        PlatformHostIdentity {
+            host_id: Uuid::new_v4(),
+            ..host_identity
+        },
         context.clone(),
         owner.clone(),
         true,
@@ -963,11 +1005,26 @@ fn host_session_validates_relay_and_host_id_and_follows_authorized_credentials()
     .unwrap();
     assert!(!session.same_authority(&other_host));
 
+    let other_vm = PlatformRuntimeSession::host(
+        relay.clone(),
+        PlatformHostIdentity {
+            vm_environment_id: Uuid::new_v4(),
+            ..host_identity
+        },
+        context.clone(),
+        owner.clone(),
+        true,
+        expiry,
+    )
+    .unwrap();
+    assert!(!session.same_authority(&other_vm));
+
     let mut updated_creds = context;
     updated_creds.authorized_credentials =
         [CredentialId::parse(Uuid::new_v4().to_string()).unwrap()].into();
     let reauthorized =
-        PlatformRuntimeSession::host(relay, host_id, updated_creds, owner, true, expiry).unwrap();
+        PlatformRuntimeSession::host(relay, host_identity, updated_creds, owner, true, expiry)
+            .unwrap();
     assert!(session.same_authority(&reauthorized));
     assert!(!session.same_except_expiry(&reauthorized));
 }

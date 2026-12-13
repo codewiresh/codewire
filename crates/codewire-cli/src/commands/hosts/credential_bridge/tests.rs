@@ -392,10 +392,16 @@ async fn intercepted_tunnel_relays_daemon_and_multiple_front_door_sessions_witho
                             codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM
                                 .to_owned(),
                         ],
-                        placeholders: vec![bridge_v1::CredentialBridgePlaceholder {
-                            capability_slot: "github".to_owned(),
-                            placeholder: "cwp1_slot_placeholder".to_owned(),
-                        }],
+                        placeholders: vec![
+                            bridge_v1::CredentialBridgePlaceholder {
+                                capability_slot: "github".to_owned(),
+                                placeholder: "cwp1_github_placeholder".to_owned(),
+                            },
+                            bridge_v1::CredentialBridgePlaceholder {
+                                capability_slot: "anthropic".to_owned(),
+                                placeholder: "cwp1_anthropic_placeholder".to_owned(),
+                            },
+                        ],
                         managed_credential_clients: managed_clients.clone(),
                         bound_credentials: vec![bridge_v1::CredentialBridgeBoundCredential {
                             hosts: vec!["api.example.com".to_owned()],
@@ -412,10 +418,16 @@ async fn intercepted_tunnel_relays_daemon_and_multiple_front_door_sessions_witho
             .unwrap();
 
         let mut call = calls_rx.recv().await.unwrap();
-        // `placeholders` must be cleared so the local VM daemon preserves
-        // `/run/codewire-host/ca-certificates.crt` while hot-syncing slot and
-        // bound-credential selections.
-        assert!(call.open.placeholders.is_empty());
+        // Non-GitHub slot placeholders (`anthropic`, `openai`, `gemini`, etc.)
+        // are forwarded so the local VM daemon projects them dynamically, while
+        // `"github"` is omitted so `/run/codewire-host/ca-certificates.crt` is
+        // never replaced with the hosted Pod CA path.
+        assert_eq!(call.open.placeholders.len(), 1);
+        assert_eq!(call.open.placeholders[0].capability_slot, "anthropic");
+        assert_eq!(
+            call.open.placeholders[0].placeholder,
+            "cwp1_anthropic_placeholder"
+        );
         assert_eq!(call.open.managed_credential_clients, managed_clients);
         assert_eq!(call.open.bound_credentials.len(), 1);
 

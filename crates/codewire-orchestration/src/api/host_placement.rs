@@ -24,6 +24,9 @@ pub(crate) const HOST_LIFECYCLE_CAPABILITY: i32 = 2;
 /// The host capability a Mesh-attached create needs: per-VM peers and access
 /// calls (#3609 slice 3, #7478).
 pub(crate) const HOST_MESH_NETWORK_CAPABILITY: i32 = 3;
+/// The host capability platform credentials, application secrets and
+/// authenticated or SSH repository checkouts need (#3609 slice 3b).
+pub(crate) const HOST_CREDENTIAL_BRIDGE_CAPABILITY: i32 = 4;
 
 /// A create's request ID: 16 to 64 letters, digits, '-' or '_', the same
 /// rule as billing's Add credit request IDs.
@@ -40,8 +43,8 @@ pub(crate) struct HostRequest<'a> {
     /// The spec's image; a host runs only its own default, so only the
     /// canonical workspace image (which the host replaces) is accepted.
     pub image: &'a str,
-    /// Repositories to clone into the workspace. Hosts currently accept
-    /// anonymous HTTPS repositories only (matching `codewire-local-vmm`).
+    /// Repositories to clone into the workspace. Hosts accept HTTPS and
+    /// canonical SSH repositories without embedded credentials.
     pub repositories: &'a [codewire_project::RepositorySpec],
     /// Application secrets or a credential profile were selected.
     pub secrets: bool,
@@ -55,6 +58,17 @@ pub(crate) struct HostRequest<'a> {
     pub disk_gib: i32,
 }
 
+impl HostRequest<'_> {
+    fn needs_credential_bridge(&self) -> bool {
+        self.credentials
+            || self.secrets
+            || self
+                .repositories
+                .iter()
+                .any(|repo| !is_anonymous_https_repository(&repo.source))
+    }
+}
+
 /// Why an environment on a host can't select a platform network policy, at
 /// create or after.
 pub(crate) fn network_policy_unsupported() -> codewire_server_core::AppError {
@@ -63,7 +77,7 @@ pub(crate) fn network_policy_unsupported() -> codewire_server_core::AppError {
 
 /// Whether `source` is an anonymous HTTPS repository URL accepted by the local
 /// VM supervisor (`validate_anonymous_https_source` in `codewire-local-vmm`).
-fn is_anonymous_https_repository(source: &str) -> bool {
+pub(crate) fn is_anonymous_https_repository(source: &str) -> bool {
     if source.starts_with('-') {
         return false;
     }
@@ -76,6 +90,18 @@ fn is_anonymous_https_repository(source: &str) -> bool {
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
+}
+
+/// Whether `source` is a repository URL a host-placed environment supports:
+/// anonymous/GitHub HTTPS or canonical SSH (`git@host:...` / `ssh://...`),
+/// never plain HTTP or URLs with embedded credentials.
+pub(crate) fn is_supported_host_repository(source: &str) -> bool {
+    is_anonymous_https_repository(source)
+        || (!source.starts_with('-')
+            && codewire_project::parse_repository_ssh_host(source)
+                .ok()
+                .flatten()
+                .is_some())
 }
 
 /// What a host create can't have yet, named. Checked before any read.
@@ -103,20 +129,14 @@ pub(crate) fn refuse_unsupported(request: &HostRequest<'_>) -> AppResult<()> {
             "a host runs its own default image; leave the image unset",
         );
     }
-    if request.secrets || request.credentials {
-        return unsupported(
-            "host_credentials_unsupported",
-            "environments on a host can't use application secrets or a credential profile yet",
-        );
-    }
     if request
         .repositories
         .iter()
-        .any(|repo| !is_anonymous_https_repository(&repo.source))
+        .any(|repo| !is_supported_host_repository(&repo.source))
     {
         return unsupported(
             "host_repository_unsupported",
-            "environments on a host currently support public HTTPS repositories only; authenticated and SSH repositories come with host credentials",
+            "environments on a host support HTTPS and SSH repositories only, without embedded credentials",
         );
     }
     if request.network_policy {
@@ -228,6 +248,17 @@ fn admit_for_request(
             StatusCode::CONFLICT,
             "host_upgrade_required",
             format!("host {host:?} runs a `cw` too old to join a Mesh network; upgrade it there"),
+        ));
+    }
+    if request.needs_credential_bridge()
+        && candidate.capability_version < HOST_CREDENTIAL_BRIDGE_CAPABILITY
+    {
+        return Err(coded_owned(
+            StatusCode::CONFLICT,
+            "host_upgrade_required",
+            format!(
+                "host {host:?} runs a `cw` too old for credentials, secrets or SSH repositories; upgrade it there, or pass --no-profile"
+            ),
         ));
     }
     Ok(candidate)

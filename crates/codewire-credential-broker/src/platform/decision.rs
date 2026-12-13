@@ -332,6 +332,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
                 placeholder: None,
                 placeholder_failed: false,
                 uses: None,
+                wire_coordinates: None,
             });
         }
     }

@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/host_agent.proto.
  */
 export const file_codewire_v1_host_agent: GenFile = /*@__PURE__*/
-  fileDesc("Chxjb2Rld2lyZS92MS9ob3N0X2FnZW50LnByb3RvEgtjb2Rld2lyZS52MSKnBgoRQXR0YWNoSG9zdFJlcXVlc3QSKwoEb3BlbhgBIAEoCzIbLmNvZGV3aXJlLnYxLkhvc3RBdHRhY2hPcGVuSAASLQoFcHJvb2YYAiABKAsyHC5jb2Rld2lyZS52MS5Ib3N0QXR0YWNoUHJvb2ZIABInCgVoZWxsbxgDIAEoCzIWLmNvZGV3aXJlLnYxLkhvc3RIZWxsb0gAEiUKBHBpbmcYBCABKAsyFS5jb2Rld2lyZS52MS5Ib3N0UGluZ0gAEkAKEm9wZXJhdGlvbl9wcm9ncmVzcxgFIAEoCzIiLmNvZGV3aXJlLnYxLkhvc3RPcGVyYXRpb25Qcm9ncmVzc0gAEjwKEG9wZXJhdGlvbl9yZXN1bHQYBiABKAsyIC5jb2Rld2lyZS52MS5Ib3N0T3BlcmF0aW9uUmVzdWx0SAASRwoUZW52aXJvbm1lbnRfb2JzZXJ2ZWQYByABKAsyJy5jb2Rld2lyZS52MS5Ib3N0RW52aXJvbm1lbnRPYnNlcnZhdGlvbkgAEjgKDmFjY2Vzc19yZWZyZXNoGAggASgLMh4uY29kZXdpcmUudjEuSG9zdEFjY2Vzc1JlZnJlc2hIABI1Cg9ob3N0X2tleV9yZWNvcmQYCSABKAsyGi5jb2Rld2lyZS52MS5Ib3N0S2V5UmVjb3JkSAASQQoTcGVlcl9yZWxheV9hbGxvY2F0ZRgKIAEoCzIiLmNvZGV3aXJlLnYxLkhvc3RQZWVyUmVsYXlBbGxvY2F0ZUgAEkwKGXNhbmRib3hfYXBpX3Rva2VuX3JlcXVlc3QYCyABKAsyJy5jb2Rld2lyZS52MS5Ib3N0U2FuZGJveEFwaVRva2VuUmVxdWVzdEgAEkkKF21lc2hfZW5yb2xsbWVudF9yZXF1ZXN0GAwgASgLMiYuY29kZXdpcmUudjEuSG9zdE1lc2hFbnJvbGxtZW50UmVxdWVzdEgAEkcKFm1lc2hfYXR0YWNobWVudF9yZXBvcnQYDSABKAsyJS5jb2Rld2lyZS52MS5Ib3N0TWVzaEF0dGFjaG1lbnRSZXBvcnRIAEIHCgVpbnB1dCK6BgoSQXR0YWNoSG9zdFJlc3BvbnNlEi8KCWNoYWxsZW5nZRgBIAEoCzIaLmNvZGV3aXJlLnYxLkhvc3RDaGFsbGVuZ2VIABItCghhdHRhY2hlZBgCIAEoCzIZLmNvZGV3aXJlLnYxLkhvc3RBdHRhY2hlZEgAEiUKBHBvbmcYAyABKAsyFS5jb2Rld2lyZS52MS5Ib3N0UG9uZ0gAEisKB3Jldm9rZWQYBCABKAsyGC5jb2Rld2lyZS52MS5Ib3N0UmV2b2tlZEgAEi8KCW9wZXJhdGlvbhgFIAEoCzIaLmNvZGV3aXJlLnYxLkhvc3RPcGVyYXRpb25IABIxCgpzdXBlcnNlZGVkGAYgASgLMhsuY29kZXdpcmUudjEuSG9zdFN1cGVyc2VkZWRIABIyCgtvcGVuX3R1bm5lbBgHIAEoCzIbLmNvZGV3aXJlLnYxLkhvc3RPcGVuVHVubmVsSAASNAoMYWNjZXNzX2dyYW50GAggASgLMhwuY29kZXdpcmUudjEuSG9zdEFjY2Vzc0dyYW50SAASOQoRaG9zdF9rZXlfcmVjb3JkZWQYCSABKAsyHC5jb2Rld2lyZS52MS5Ib3N0S2V5UmVjb3JkZWRIABJFChVwZWVyX3JlbGF5X2FsbG9jYXRpb24YCiABKAsyJC5jb2Rld2lyZS52MS5Ib3N0UGVlclJlbGF5QWxsb2NhdGlvbkgAEjgKDmFjY2Vzc19yZWZ1c2VkGAsgASgLMh4uY29kZXdpcmUudjEuSG9zdEFjY2Vzc1JlZnVzYWxIABJIChdzYW5kYm94X2FwaV90b2tlbl9ncmFudBgMIAEoCzIlLmNvZGV3aXJlLnYxLkhvc3RTYW5kYm94QXBpVG9rZW5HcmFudEgAEkUKFW1lc2hfZW5yb2xsbWVudF9ncmFudBgNIAEoCzIkLmNvZGV3aXJlLnYxLkhvc3RNZXNoRW5yb2xsbWVudEdyYW50SAASSwoYbWVzaF9hdHRhY2htZW50X3JlY29yZGVkGA4gASgLMicuY29kZXdpcmUudjEuSG9zdE1lc2hBdHRhY2htZW50UmVjb3JkZWRIAEIICgZvdXRwdXQiIQoOSG9zdEF0dGFjaE9wZW4SDwoHaG9zdF9pZBgBIAEoCSIeCg1Ib3N0Q2hhbGxlbmdlEg0KBW5vbmNlGAEgASgMIiQKD0hvc3RBdHRhY2hQcm9vZhIRCglzaWduYXR1cmUYASABKAwirQEKDEhvc3RBdHRhY2hlZBIdChVwaW5nX2ludGVydmFsX3NlY29uZHMYASABKA0SHQoVb2ZmbGluZV9hZnRlcl9zZWNvbmRzGAIgASgNEiQKHHJlY2hhbGxlbmdlX2ludGVydmFsX3NlY29uZHMYAyABKA0SHQoVcHJvb2ZfdGltZW91dF9zZWNvbmRzGAQgASgNEhoKEnNlc3Npb25fZ2VuZXJhdGlvbhgFIAEoBCKQAQoJSG9zdEhlbGxvEhoKEmNhcGFiaWxpdHlfdmVyc2lvbhgBIAEoDRIrCghwbGF0Zm9ybRgCIAEoDjIZLmNvZGV3aXJlLnYxLkhvc3RQbGF0Zm9ybRI6CglpbnZlbnRvcnkYAyADKAsyJy5jb2Rld2lyZS52MS5Ib3N0RW52aXJvbm1lbnRPYnNlcnZhdGlvbiIKCghIb3N0UGluZyIKCghIb3N0UG9uZyINCgtIb3N0UmV2b2tlZCIQCg5Ib3N0U3VwZXJzZWRlZCKoAgoNSG9zdE9wZXJhdGlvbhIUCgxvcGVyYXRpb25faWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAyABKAkSGwoTZXhwZWN0ZWRfZ2VuZXJhdGlvbhgEIAEoBBIpCgZjcmVhdGUYBSABKAsyFy5jb2Rld2lyZS52MS5Ib3N0Q3JlYXRlSAASJwoFc3RhcnQYBiABKAsyFi5jb2Rld2lyZS52MS5Ib3N0U3RhcnRIABIlCgRzdG9wGAcgASgLMhUuY29kZXdpcmUudjEuSG9zdFN0b3BIABIrCgdkZXN0cm95GAggASgLMhguY29kZXdpcmUudjEuSG9zdERlc3Ryb3lIAEIGCgRraW5kIpYBCgpIb3N0Q3JlYXRlEg0KBXZjcHVzGAEgASgNEhIKCm1lbW9yeV9taWIYAiABKA0SEgoKZGlza19ieXRlcxgDIAEoBBIZChFkb2NrZXJfZGlza19ieXRlcxgEIAEoBBIZChFwcm9qZWN0X3NwZWNfanNvbhgFIAEoDBIbChNwcm9qZWN0X3NwZWNfc2hhMjU2GAYgASgJIgsKCUhvc3RTdGFydCIKCghIb3N0U3RvcCINCgtIb3N0RGVzdHJveSJOChVIb3N0T3BlcmF0aW9uUHJvZ3Jlc3MSFAoMb3BlcmF0aW9uX2lkGAEgASgJEg0KBXN0YWdlGAIgASgJEhAKCHNlcXVlbmNlGAMgASgEIuIBChNIb3N0T3BlcmF0aW9uUmVzdWx0EhQKDG9wZXJhdGlvbl9pZBgBIAEoCRI3CgRkb25lGAIgASgLMicuY29kZXdpcmUudjEuSG9zdEVudmlyb25tZW50T2JzZXJ2YXRpb25IABIzCgZmYWlsZWQYAyABKAsyIS5jb2Rld2lyZS52MS5Ib3N0T3BlcmF0aW9uRmFpbHVyZUgAEjwKEHN0YWxlX2dlbmVyYXRpb24YBCABKAsyIC5jb2Rld2lyZS52MS5Ib3N0U3RhbGVHZW5lcmF0aW9uSABCCQoHb3V0Y29tZSI1ChRIb3N0T3BlcmF0aW9uRmFpbHVyZRIMCgRjb2RlGAEgASgJEg8KB21lc3NhZ2UYAiABKAkiTgoTSG9zdFN0YWxlR2VuZXJhdGlvbhIbChNleHBlY3RlZF9nZW5lcmF0aW9uGAEgASgEEhoKEmN1cnJlbnRfZ2VuZXJhdGlvbhgCIAEoBCL5AQoaSG9zdEVudmlyb25tZW50T2JzZXJ2YXRpb24SFgoOZW52aXJvbm1lbnRfaWQYASABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAiABKAkSEgoKZ2VuZXJhdGlvbhgDIAEoBBIwCgVzdGF0ZRgEIAEoDjIhLmNvZGV3aXJlLnYxLkhvc3RFbnZpcm9ubWVudFN0YXRlEhIKCmVycm9yX2NvZGUYBSABKAkSDQoFdmNwdXMYBiABKA0SEgoKbWVtb3J5X21pYhgHIAEoDRISCgpkaXNrX2J5dGVzGAggASgEEhQKDHNzaF9ob3N0X2tleRgJIAEoCSKnAQoOSG9zdE9wZW5UdW5uZWwSEQoJdHVubmVsX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhwKFGxvY2FsX2Vudmlyb25tZW50X2lkGAMgASgJEhIKCmdlbmVyYXRpb24YBCABKAQSKQoEa2luZBgFIAEoDjIbLmNvZGV3aXJlLnYxLkhvc3RUdW5uZWxLaW5kEg0KBW5vbmNlGAYgASgMIsYBChVPcGVuSG9zdFR1bm5lbFJlcXVlc3QSKwoEb3BlbhgBIAEoCzIbLmNvZGV3aXJlLnYxLkhvc3RUdW5uZWxPcGVuSAASLQoFcmVhZHkYAiABKAsyHC5jb2Rld2lyZS52MS5Ib3N0VHVubmVsUmVhZHlIABIzCgZmYWlsZWQYAyABKAsyIS5jb2Rld2lyZS52MS5Ib3N0T3BlcmF0aW9uRmFpbHVyZUgAEhMKBGRhdGEYBCABKAxCA4ABAUgAQgcKBWlucHV0IjcKFk9wZW5Ib3N0VHVubmVsUmVzcG9uc2USEwoEZGF0YRgBIAEoDEIDgAEBSABCCAoGb3V0cHV0IkcKDkhvc3RUdW5uZWxPcGVuEg8KB2hvc3RfaWQYASABKAkSEQoJdHVubmVsX2lkGAIgASgJEhEKCXNpZ25hdHVyZRgDIAEoDCIxCg9Ib3N0VHVubmVsUmVhZHkSHgoRZGFlbW9uX2NhcGFiaWxpdHkYASABKAlCA4ABASJxChFIb3N0QWNjZXNzUmVmcmVzaBISCgpyZXF1ZXN0X2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhwKFGxvY2FsX2Vudmlyb25tZW50X2lkGAMgASgJEhIKCmdlbmVyYXRpb24YBCABKAQi1gEKD0hvc3RBY2Nlc3NHcmFudBISCgpyZXF1ZXN0X2lkGAEgASgJEhcKCnBlZXJfdG9rZW4YAiABKAlCA4ABARIdChVwZWVyX3Rva2VuX2V4cGlyZXNfYXQYAyABKAMSHAoUb3BlcmF0aW9uX2dlbmVyYXRpb24YBCABKAMSFwoPY29vcmRpbmF0b3JfdXJsGAUgASgJEhEKCWFwcF9wb3J0cxgGIAMoBRItCgRtZXNoGAcgASgLMh8uY29kZXdpcmUudjEuSG9zdE1lc2hBdHRhY2htZW50Il0KEkhvc3RNZXNoQXR0YWNobWVudBIQCghtZXNoX3VybBgBIAEoCRIOCgZvcmdfaWQYAiABKAkSEgoKbmV0d29ya19pZBgDIAEoCRIRCglub2RlX25hbWUYBCABKAkiiQEKDUhvc3RLZXlSZWNvcmQSEgoKcmVxdWVzdF9pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIcChRsb2NhbF9lbnZpcm9ubWVudF9pZBgDIAEoCRISCgpnZW5lcmF0aW9uGAQgASgEEhoKEnB1YmxpY19rZXlfb3BlbnNzaBgFIAEoCSIlCg9Ib3N0S2V5UmVjb3JkZWQSEgoKcmVxdWVzdF9pZBgBIAEoCSKjAQoVSG9zdFBlZXJSZWxheUFsbG9jYXRlEhIKCnJlcXVlc3RfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBISCgpkaXNjb19rZXlzGAUgAygJEhgKEHJlbGF5X2dlbmVyYXRpb24YBiABKA0i5gEKF0hvc3RQZWVyUmVsYXlBbGxvY2F0aW9uEhIKCnJlcXVlc3RfaWQYASABKAkSGAoQcmVsYXlfZ2VuZXJhdGlvbhgCIAEoDRIYChBzZXJ2ZXJfZGlzY29fa2V5GAMgASgJEhIKCmRpc2NvX2tleXMYBCADKAkSEgoKbGFtcG9ydF9pZBgFIAEoBBILCgN2bmkYBiABKA0SGAoQYmluZF9saWZldGltZV9ucxgHIAEoBBIgChhzdGVhZHlfc3RhdGVfbGlmZXRpbWVfbnMYCCABKAQSEgoKYWRkcl9wb3J0cxgJIAMoCSJIChFIb3N0QWNjZXNzUmVmdXNhbBISCgpyZXF1ZXN0X2lkGAEgASgJEgwKBGNvZGUYAiABKAkSEQoJcmV0cnlhYmxlGAMgASgIInoKGkhvc3RTYW5kYm94QXBpVG9rZW5SZXF1ZXN0EhIKCnJlcXVlc3RfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBCKjAQoYSG9zdFNhbmRib3hBcGlUb2tlbkdyYW50EhIKCnJlcXVlc3RfaWQYASABKAkSDQoFdG9rZW4YAiABKAkSEgoKZXhwaXJlc19hdBgDIAEoAxIWCg5lbnZpcm9ubWVudF9pZBgEIAEoCRIOCgZvcmdfaWQYBSABKAkSEgoKc2VydmVyX3VybBgGIAEoCRIUCgxjYXBhYmlsaXRpZXMYByADKAkieQoZSG9zdE1lc2hFbnJvbGxtZW50UmVxdWVzdBISCgpyZXF1ZXN0X2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhwKFGxvY2FsX2Vudmlyb25tZW50X2lkGAMgASgJEhIKCmdlbmVyYXRpb24YBCABKAQilAEKF0hvc3RNZXNoRW5yb2xsbWVudEdyYW50EhIKCnJlcXVlc3RfaWQYASABKAkSHAoPZW5yb2xsbWVudF9jb2RlGAIgASgJQgOAAQESEgoKZXhwaXJlc19hdBgDIAEoAxIzCgphdHRhY2htZW50GAQgASgLMh8uY29kZXdpcmUudjEuSG9zdE1lc2hBdHRhY2htZW50IqUBChhIb3N0TWVzaEF0dGFjaG1lbnRSZXBvcnQSEgoKcmVxdWVzdF9pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIcChRsb2NhbF9lbnZpcm9ubWVudF9pZBgDIAEoCRISCgpnZW5lcmF0aW9uGAQgASgEEisKBnJlcG9ydBgFIAEoDjIbLmNvZGV3aXJlLnYxLkhvc3RNZXNoUmVwb3J0IjAKGkhvc3RNZXNoQXR0YWNobWVudFJlY29yZGVkEhIKCnJlcXVlc3RfaWQYASABKAkq8AEKFEhvc3RFbnZpcm9ubWVudFN0YXRlEiYKIkhPU1RfRU5WSVJPTk1FTlRfU1RBVEVfVU5TUEVDSUZJRUQQABIiCh5IT1NUX0VOVklST05NRU5UX1NUQVRFX1NUT1BQRUQQARIjCh9IT1NUX0VOVklST05NRU5UX1NUQVRFX1NUQVJUSU5HEAISIgoeSE9TVF9FTlZJUk9OTUVOVF9TVEFURV9SVU5OSU5HEAMSIAocSE9TVF9FTlZJUk9OTUVOVF9TVEFURV9FUlJPUhAEEiEKHUhPU1RfRU5WSVJPTk1FTlRfU1RBVEVfQUJTRU5UEAUqfAoOSG9zdFR1bm5lbEtpbmQSIAocSE9TVF9UVU5ORUxfS0lORF9VTlNQRUNJRklFRBAAEiAKHEhPU1RfVFVOTkVMX0tJTkRfREFFTU9OX0dSUEMQARImCiJIT1NUX1RVTk5FTF9LSU5EX0NSRURFTlRJQUxfQlJJREdFEAIqpQIKDkhvc3RNZXNoUmVwb3J0EiAKHEhPU1RfTUVTSF9SRVBPUlRfVU5TUEVDSUZJRUQQABIdChlIT1NUX01FU0hfUkVQT1JUX0FUVEFDSEVEEAESJQohSE9TVF9NRVNIX1JFUE9SVF9NRVNIX1VOUkVBQ0hBQkxFEAISJgoiSE9TVF9NRVNIX1JFUE9SVF9ORVRXT1JLX05PVF9GT1VORBADEiEKHUhPU1RfTUVTSF9SRVBPUlRfTk9UX0FfTUVNQkVSEAQSJAogSE9TVF9NRVNIX1JFUE9SVF9OT0RFX05BTUVfVEFLRU4QBRIcChhIT1NUX01FU0hfUkVQT1JUX1JFVk9LRUQQBhIcChhIT1NUX01FU0hfUkVQT1JUX1JFRlVTRUQQBzLEAQoQSG9zdEFnZW50U2VydmljZRJRCgpBdHRhY2hIb3N0Eh4uY29kZXdpcmUudjEuQXR0YWNoSG9zdFJlcXVlc3QaHy5jb2Rld2lyZS52MS5BdHRhY2hIb3N0UmVzcG9uc2UoATABEl0KDk9wZW5Ib3N0VHVubmVsEiIuY29kZXdpcmUudjEuT3Blbkhvc3RUdW5uZWxSZXF1ZXN0GiMuY29kZXdpcmUudjEuT3Blbkhvc3RUdW5uZWxSZXNwb25zZSgBMAFCsQEKD2NvbS5jb2Rld2lyZS52MUIOSG9zdEFnZW50UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_codewire_v1_host]);
+  fileDesc("Chxjb2Rld2lyZS92MS9ob3N0X2FnZW50LnByb3RvEgtjb2Rld2lyZS52MSKnBgoRQXR0YWNoSG9zdFJlcXVlc3QSKwoEb3BlbhgBIAEoCzIbLmNvZGV3aXJlLnYxLkhvc3RBdHRhY2hPcGVuSAASLQoFcHJvb2YYAiABKAsyHC5jb2Rld2lyZS52MS5Ib3N0QXR0YWNoUHJvb2ZIABInCgVoZWxsbxgDIAEoCzIWLmNvZGV3aXJlLnYxLkhvc3RIZWxsb0gAEiUKBHBpbmcYBCABKAsyFS5jb2Rld2lyZS52MS5Ib3N0UGluZ0gAEkAKEm9wZXJhdGlvbl9wcm9ncmVzcxgFIAEoCzIiLmNvZGV3aXJlLnYxLkhvc3RPcGVyYXRpb25Qcm9ncmVzc0gAEjwKEG9wZXJhdGlvbl9yZXN1bHQYBiABKAsyIC5jb2Rld2lyZS52MS5Ib3N0T3BlcmF0aW9uUmVzdWx0SAASRwoUZW52aXJvbm1lbnRfb2JzZXJ2ZWQYByABKAsyJy5jb2Rld2lyZS52MS5Ib3N0RW52aXJvbm1lbnRPYnNlcnZhdGlvbkgAEjgKDmFjY2Vzc19yZWZyZXNoGAggASgLMh4uY29kZXdpcmUudjEuSG9zdEFjY2Vzc1JlZnJlc2hIABI1Cg9ob3N0X2tleV9yZWNvcmQYCSABKAsyGi5jb2Rld2lyZS52MS5Ib3N0S2V5UmVjb3JkSAASQQoTcGVlcl9yZWxheV9hbGxvY2F0ZRgKIAEoCzIiLmNvZGV3aXJlLnYxLkhvc3RQZWVyUmVsYXlBbGxvY2F0ZUgAEkwKGXNhbmRib3hfYXBpX3Rva2VuX3JlcXVlc3QYCyABKAsyJy5jb2Rld2lyZS52MS5Ib3N0U2FuZGJveEFwaVRva2VuUmVxdWVzdEgAEkkKF21lc2hfZW5yb2xsbWVudF9yZXF1ZXN0GAwgASgLMiYuY29kZXdpcmUudjEuSG9zdE1lc2hFbnJvbGxtZW50UmVxdWVzdEgAEkcKFm1lc2hfYXR0YWNobWVudF9yZXBvcnQYDSABKAsyJS5jb2Rld2lyZS52MS5Ib3N0TWVzaEF0dGFjaG1lbnRSZXBvcnRIAEIHCgVpbnB1dCK6BgoSQXR0YWNoSG9zdFJlc3BvbnNlEi8KCWNoYWxsZW5nZRgBIAEoCzIaLmNvZGV3aXJlLnYxLkhvc3RDaGFsbGVuZ2VIABItCghhdHRhY2hlZBgCIAEoCzIZLmNvZGV3aXJlLnYxLkhvc3RBdHRhY2hlZEgAEiUKBHBvbmcYAyABKAsyFS5jb2Rld2lyZS52MS5Ib3N0UG9uZ0gAEisKB3Jldm9rZWQYBCABKAsyGC5jb2Rld2lyZS52MS5Ib3N0UmV2b2tlZEgAEi8KCW9wZXJhdGlvbhgFIAEoCzIaLmNvZGV3aXJlLnYxLkhvc3RPcGVyYXRpb25IABIxCgpzdXBlcnNlZGVkGAYgASgLMhsuY29kZXdpcmUudjEuSG9zdFN1cGVyc2VkZWRIABIyCgtvcGVuX3R1bm5lbBgHIAEoCzIbLmNvZGV3aXJlLnYxLkhvc3RPcGVuVHVubmVsSAASNAoMYWNjZXNzX2dyYW50GAggASgLMhwuY29kZXdpcmUudjEuSG9zdEFjY2Vzc0dyYW50SAASOQoRaG9zdF9rZXlfcmVjb3JkZWQYCSABKAsyHC5jb2Rld2lyZS52MS5Ib3N0S2V5UmVjb3JkZWRIABJFChVwZWVyX3JlbGF5X2FsbG9jYXRpb24YCiABKAsyJC5jb2Rld2lyZS52MS5Ib3N0UGVlclJlbGF5QWxsb2NhdGlvbkgAEjgKDmFjY2Vzc19yZWZ1c2VkGAsgASgLMh4uY29kZXdpcmUudjEuSG9zdEFjY2Vzc1JlZnVzYWxIABJIChdzYW5kYm94X2FwaV90b2tlbl9ncmFudBgMIAEoCzIlLmNvZGV3aXJlLnYxLkhvc3RTYW5kYm94QXBpVG9rZW5HcmFudEgAEkUKFW1lc2hfZW5yb2xsbWVudF9ncmFudBgNIAEoCzIkLmNvZGV3aXJlLnYxLkhvc3RNZXNoRW5yb2xsbWVudEdyYW50SAASSwoYbWVzaF9hdHRhY2htZW50X3JlY29yZGVkGA4gASgLMicuY29kZXdpcmUudjEuSG9zdE1lc2hBdHRhY2htZW50UmVjb3JkZWRIAEIICgZvdXRwdXQiIQoOSG9zdEF0dGFjaE9wZW4SDwoHaG9zdF9pZBgBIAEoCSIeCg1Ib3N0Q2hhbGxlbmdlEg0KBW5vbmNlGAEgASgMIiQKD0hvc3RBdHRhY2hQcm9vZhIRCglzaWduYXR1cmUYASABKAwirQEKDEhvc3RBdHRhY2hlZBIdChVwaW5nX2ludGVydmFsX3NlY29uZHMYASABKA0SHQoVb2ZmbGluZV9hZnRlcl9zZWNvbmRzGAIgASgNEiQKHHJlY2hhbGxlbmdlX2ludGVydmFsX3NlY29uZHMYAyABKA0SHQoVcHJvb2ZfdGltZW91dF9zZWNvbmRzGAQgASgNEhoKEnNlc3Npb25fZ2VuZXJhdGlvbhgFIAEoBCKQAQoJSG9zdEhlbGxvEhoKEmNhcGFiaWxpdHlfdmVyc2lvbhgBIAEoDRIrCghwbGF0Zm9ybRgCIAEoDjIZLmNvZGV3aXJlLnYxLkhvc3RQbGF0Zm9ybRI6CglpbnZlbnRvcnkYAyADKAsyJy5jb2Rld2lyZS52MS5Ib3N0RW52aXJvbm1lbnRPYnNlcnZhdGlvbiIKCghIb3N0UGluZyIKCghIb3N0UG9uZyINCgtIb3N0UmV2b2tlZCIQCg5Ib3N0U3VwZXJzZWRlZCKoAgoNSG9zdE9wZXJhdGlvbhIUCgxvcGVyYXRpb25faWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAyABKAkSGwoTZXhwZWN0ZWRfZ2VuZXJhdGlvbhgEIAEoBBIpCgZjcmVhdGUYBSABKAsyFy5jb2Rld2lyZS52MS5Ib3N0Q3JlYXRlSAASJwoFc3RhcnQYBiABKAsyFi5jb2Rld2lyZS52MS5Ib3N0U3RhcnRIABIlCgRzdG9wGAcgASgLMhUuY29kZXdpcmUudjEuSG9zdFN0b3BIABIrCgdkZXN0cm95GAggASgLMhguY29kZXdpcmUudjEuSG9zdERlc3Ryb3lIAEIGCgRraW5kItgBCgpIb3N0Q3JlYXRlEg0KBXZjcHVzGAEgASgNEhIKCm1lbW9yeV9taWIYAiABKA0SEgoKZGlza19ieXRlcxgDIAEoBBIZChFkb2NrZXJfZGlza19ieXRlcxgEIAEoBBIZChFwcm9qZWN0X3NwZWNfanNvbhgFIAEoDBIbChNwcm9qZWN0X3NwZWNfc2hhMjU2GAYgASgJEkAKEWNyZWRlbnRpYWxfYnJpZGdlGAcgASgLMiUuY29kZXdpcmUudjEuSG9zdENyZWRlbnRpYWxCcmlkZ2VCb290Ik0KCUhvc3RTdGFydBJAChFjcmVkZW50aWFsX2JyaWRnZRgBIAEoCzIlLmNvZGV3aXJlLnYxLkhvc3RDcmVkZW50aWFsQnJpZGdlQm9vdCLLAQoYSG9zdENyZWRlbnRpYWxCcmlkZ2VCb290EiIKGm1hbmFnZWRfY3JlZGVudGlhbF9jbGllbnRzGAEgASgJEiMKG3Byb2plY3Rpb25fc2VsZWN0aW9uX3NoYTI1NhgCIAEoCRIRCglpbnRlcmNlcHQYAyABKAgSHgoWYm91bmRfY3JlZGVudGlhbF9ob3N0cxgEIAMoCRIzCg1ib3VuZF9zZWNyZXRzGAUgAygLMhwuY29kZXdpcmUudjEuSG9zdEJvdW5kU2VjcmV0IosBCg9Ib3N0Qm91bmRTZWNyZXQSDAoEcGF0aBgBIAEoCRILCgNrZXkYAiABKAkSEgoKYmluZGluZ19pZBgDIAEoCRIaChJiaW5kaW5nX2dlbmVyYXRpb24YBCABKAQSEwoGcHJlZml4GAUgASgJSACIAQESDQoFaG9zdHMYBiADKAlCCQoHX3ByZWZpeCIKCghIb3N0U3RvcCINCgtIb3N0RGVzdHJveSJOChVIb3N0T3BlcmF0aW9uUHJvZ3Jlc3MSFAoMb3BlcmF0aW9uX2lkGAEgASgJEg0KBXN0YWdlGAIgASgJEhAKCHNlcXVlbmNlGAMgASgEIuIBChNIb3N0T3BlcmF0aW9uUmVzdWx0EhQKDG9wZXJhdGlvbl9pZBgBIAEoCRI3CgRkb25lGAIgASgLMicuY29kZXdpcmUudjEuSG9zdEVudmlyb25tZW50T2JzZXJ2YXRpb25IABIzCgZmYWlsZWQYAyABKAsyIS5jb2Rld2lyZS52MS5Ib3N0T3BlcmF0aW9uRmFpbHVyZUgAEjwKEHN0YWxlX2dlbmVyYXRpb24YBCABKAsyIC5jb2Rld2lyZS52MS5Ib3N0U3RhbGVHZW5lcmF0aW9uSABCCQoHb3V0Y29tZSI1ChRIb3N0T3BlcmF0aW9uRmFpbHVyZRIMCgRjb2RlGAEgASgJEg8KB21lc3NhZ2UYAiABKAkiTgoTSG9zdFN0YWxlR2VuZXJhdGlvbhIbChNleHBlY3RlZF9nZW5lcmF0aW9uGAEgASgEEhoKEmN1cnJlbnRfZ2VuZXJhdGlvbhgCIAEoBCL5AQoaSG9zdEVudmlyb25tZW50T2JzZXJ2YXRpb24SFgoOZW52aXJvbm1lbnRfaWQYASABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAiABKAkSEgoKZ2VuZXJhdGlvbhgDIAEoBBIwCgVzdGF0ZRgEIAEoDjIhLmNvZGV3aXJlLnYxLkhvc3RFbnZpcm9ubWVudFN0YXRlEhIKCmVycm9yX2NvZGUYBSABKAkSDQoFdmNwdXMYBiABKA0SEgoKbWVtb3J5X21pYhgHIAEoDRISCgpkaXNrX2J5dGVzGAggASgEEhQKDHNzaF9ob3N0X2tleRgJIAEoCSKnAQoOSG9zdE9wZW5UdW5uZWwSEQoJdHVubmVsX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhwKFGxvY2FsX2Vudmlyb25tZW50X2lkGAMgASgJEhIKCmdlbmVyYXRpb24YBCABKAQSKQoEa2luZBgFIAEoDjIbLmNvZGV3aXJlLnYxLkhvc3RUdW5uZWxLaW5kEg0KBW5vbmNlGAYgASgMIsYBChVPcGVuSG9zdFR1bm5lbFJlcXVlc3QSKwoEb3BlbhgBIAEoCzIbLmNvZGV3aXJlLnYxLkhvc3RUdW5uZWxPcGVuSAASLQoFcmVhZHkYAiABKAsyHC5jb2Rld2lyZS52MS5Ib3N0VHVubmVsUmVhZHlIABIzCgZmYWlsZWQYAyABKAsyIS5jb2Rld2lyZS52MS5Ib3N0T3BlcmF0aW9uRmFpbHVyZUgAEhMKBGRhdGEYBCABKAxCA4ABAUgAQgcKBWlucHV0IjcKFk9wZW5Ib3N0VHVubmVsUmVzcG9uc2USEwoEZGF0YRgBIAEoDEIDgAEBSABCCAoGb3V0cHV0IkcKDkhvc3RUdW5uZWxPcGVuEg8KB2hvc3RfaWQYASABKAkSEQoJdHVubmVsX2lkGAIgASgJEhEKCXNpZ25hdHVyZRgDIAEoDCIxCg9Ib3N0VHVubmVsUmVhZHkSHgoRZGFlbW9uX2NhcGFiaWxpdHkYASABKAlCA4ABASJxChFIb3N0QWNjZXNzUmVmcmVzaBISCgpyZXF1ZXN0X2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhwKFGxvY2FsX2Vudmlyb25tZW50X2lkGAMgASgJEhIKCmdlbmVyYXRpb24YBCABKAQi1gEKD0hvc3RBY2Nlc3NHcmFudBISCgpyZXF1ZXN0X2lkGAEgASgJEhcKCnBlZXJfdG9rZW4YAiABKAlCA4ABARIdChVwZWVyX3Rva2VuX2V4cGlyZXNfYXQYAyABKAMSHAoUb3BlcmF0aW9uX2dlbmVyYXRpb24YBCABKAMSFwoPY29vcmRpbmF0b3JfdXJsGAUgASgJEhEKCWFwcF9wb3J0cxgGIAMoBRItCgRtZXNoGAcgASgLMh8uY29kZXdpcmUudjEuSG9zdE1lc2hBdHRhY2htZW50Il0KEkhvc3RNZXNoQXR0YWNobWVudBIQCghtZXNoX3VybBgBIAEoCRIOCgZvcmdfaWQYAiABKAkSEgoKbmV0d29ya19pZBgDIAEoCRIRCglub2RlX25hbWUYBCABKAkiiQEKDUhvc3RLZXlSZWNvcmQSEgoKcmVxdWVzdF9pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIcChRsb2NhbF9lbnZpcm9ubWVudF9pZBgDIAEoCRISCgpnZW5lcmF0aW9uGAQgASgEEhoKEnB1YmxpY19rZXlfb3BlbnNzaBgFIAEoCSIlCg9Ib3N0S2V5UmVjb3JkZWQSEgoKcmVxdWVzdF9pZBgBIAEoCSKjAQoVSG9zdFBlZXJSZWxheUFsbG9jYXRlEhIKCnJlcXVlc3RfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBISCgpkaXNjb19rZXlzGAUgAygJEhgKEHJlbGF5X2dlbmVyYXRpb24YBiABKA0i5gEKF0hvc3RQZWVyUmVsYXlBbGxvY2F0aW9uEhIKCnJlcXVlc3RfaWQYASABKAkSGAoQcmVsYXlfZ2VuZXJhdGlvbhgCIAEoDRIYChBzZXJ2ZXJfZGlzY29fa2V5GAMgASgJEhIKCmRpc2NvX2tleXMYBCADKAkSEgoKbGFtcG9ydF9pZBgFIAEoBBILCgN2bmkYBiABKA0SGAoQYmluZF9saWZldGltZV9ucxgHIAEoBBIgChhzdGVhZHlfc3RhdGVfbGlmZXRpbWVfbnMYCCABKAQSEgoKYWRkcl9wb3J0cxgJIAMoCSJIChFIb3N0QWNjZXNzUmVmdXNhbBISCgpyZXF1ZXN0X2lkGAEgASgJEgwKBGNvZGUYAiABKAkSEQoJcmV0cnlhYmxlGAMgASgIInoKGkhvc3RTYW5kYm94QXBpVG9rZW5SZXF1ZXN0EhIKCnJlcXVlc3RfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSHAoUbG9jYWxfZW52aXJvbm1lbnRfaWQYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBCKjAQoYSG9zdFNhbmRib3hBcGlUb2tlbkdyYW50EhIKCnJlcXVlc3RfaWQYASABKAkSDQoFdG9rZW4YAiABKAkSEgoKZXhwaXJlc19hdBgDIAEoAxIWCg5lbnZpcm9ubWVudF9pZBgEIAEoCRIOCgZvcmdfaWQYBSABKAkSEgoKc2VydmVyX3VybBgGIAEoCRIUCgxjYXBhYmlsaXRpZXMYByADKAkieQoZSG9zdE1lc2hFbnJvbGxtZW50UmVxdWVzdBISCgpyZXF1ZXN0X2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhwKFGxvY2FsX2Vudmlyb25tZW50X2lkGAMgASgJEhIKCmdlbmVyYXRpb24YBCABKAQilAEKF0hvc3RNZXNoRW5yb2xsbWVudEdyYW50EhIKCnJlcXVlc3RfaWQYASABKAkSHAoPZW5yb2xsbWVudF9jb2RlGAIgASgJQgOAAQESEgoKZXhwaXJlc19hdBgDIAEoAxIzCgphdHRhY2htZW50GAQgASgLMh8uY29kZXdpcmUudjEuSG9zdE1lc2hBdHRhY2htZW50IqUBChhIb3N0TWVzaEF0dGFjaG1lbnRSZXBvcnQSEgoKcmVxdWVzdF9pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIcChRsb2NhbF9lbnZpcm9ubWVudF9pZBgDIAEoCRISCgpnZW5lcmF0aW9uGAQgASgEEisKBnJlcG9ydBgFIAEoDjIbLmNvZGV3aXJlLnYxLkhvc3RNZXNoUmVwb3J0IjAKGkhvc3RNZXNoQXR0YWNobWVudFJlY29yZGVkEhIKCnJlcXVlc3RfaWQYASABKAkq8AEKFEhvc3RFbnZpcm9ubWVudFN0YXRlEiYKIkhPU1RfRU5WSVJPTk1FTlRfU1RBVEVfVU5TUEVDSUZJRUQQABIiCh5IT1NUX0VOVklST05NRU5UX1NUQVRFX1NUT1BQRUQQARIjCh9IT1NUX0VOVklST05NRU5UX1NUQVRFX1NUQVJUSU5HEAISIgoeSE9TVF9FTlZJUk9OTUVOVF9TVEFURV9SVU5OSU5HEAMSIAocSE9TVF9FTlZJUk9OTUVOVF9TVEFURV9FUlJPUhAEEiEKHUhPU1RfRU5WSVJPTk1FTlRfU1RBVEVfQUJTRU5UEAUqfAoOSG9zdFR1bm5lbEtpbmQSIAocSE9TVF9UVU5ORUxfS0lORF9VTlNQRUNJRklFRBAAEiAKHEhPU1RfVFVOTkVMX0tJTkRfREFFTU9OX0dSUEMQARImCiJIT1NUX1RVTk5FTF9LSU5EX0NSRURFTlRJQUxfQlJJREdFEAIqpQIKDkhvc3RNZXNoUmVwb3J0EiAKHEhPU1RfTUVTSF9SRVBPUlRfVU5TUEVDSUZJRUQQABIdChlIT1NUX01FU0hfUkVQT1JUX0FUVEFDSEVEEAESJQohSE9TVF9NRVNIX1JFUE9SVF9NRVNIX1VOUkVBQ0hBQkxFEAISJgoiSE9TVF9NRVNIX1JFUE9SVF9ORVRXT1JLX05PVF9GT1VORBADEiEKHUhPU1RfTUVTSF9SRVBPUlRfTk9UX0FfTUVNQkVSEAQSJAogSE9TVF9NRVNIX1JFUE9SVF9OT0RFX05BTUVfVEFLRU4QBRIcChhIT1NUX01FU0hfUkVQT1JUX1JFVk9LRUQQBhIcChhIT1NUX01FU0hfUkVQT1JUX1JFRlVTRUQQBzLEAQoQSG9zdEFnZW50U2VydmljZRJRCgpBdHRhY2hIb3N0Eh4uY29kZXdpcmUudjEuQXR0YWNoSG9zdFJlcXVlc3QaHy5jb2Rld2lyZS52MS5BdHRhY2hIb3N0UmVzcG9uc2UoATABEl0KDk9wZW5Ib3N0VHVubmVsEiIuY29kZXdpcmUudjEuT3Blbkhvc3RUdW5uZWxSZXF1ZXN0GiMuY29kZXdpcmUudjEuT3Blbkhvc3RUdW5uZWxSZXNwb25zZSgBMAFCsQEKD2NvbS5jb2Rld2lyZS52MUIOSG9zdEFnZW50UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_codewire_v1_host]);
 
 /**
  * @generated from message codewire.v1.AttachHostRequest
@@ -522,6 +522,15 @@ export type HostCreate = Message<"codewire.v1.HostCreate"> & {
    * @generated from field: string project_spec_sha256 = 6;
    */
   projectSpecSha256: string;
+
+  /**
+   * Material-free credential-bridge boot bindings (capability version 4,
+   * #3609 slice 3b). Present when the environment selects a platform
+   * credential profile or platform application secrets; absent otherwise.
+   *
+   * @generated from field: codewire.v1.HostCredentialBridgeBoot credential_bridge = 7;
+   */
+  credentialBridge?: HostCredentialBridgeBoot | undefined;
 };
 
 /**
@@ -535,6 +544,14 @@ export const HostCreateSchema: GenMessage<HostCreate> = /*@__PURE__*/
  * @generated from message codewire.v1.HostStart
  */
 export type HostStart = Message<"codewire.v1.HostStart"> & {
+  /**
+   * Refreshed material-free credential-bridge boot bindings for this start
+   * generation so profile or bound-secret updates made while stopped take
+   * effect on the new boot (capability version 4, #3609 slice 3b).
+   *
+   * @generated from field: codewire.v1.HostCredentialBridgeBoot credential_bridge = 1;
+   */
+  credentialBridge?: HostCredentialBridgeBoot | undefined;
 };
 
 /**
@@ -543,6 +560,101 @@ export type HostStart = Message<"codewire.v1.HostStart"> & {
  */
 export const HostStartSchema: GenMessage<HostStart> = /*@__PURE__*/
   messageDesc(file_codewire_v1_host_agent, 13);
+
+/**
+ * Material-free credential-bridge boot configuration for a host-placed VM
+ * (capability version 4, #3609 slice 3b). Carries only non-secret client
+ * selection, projection digest, and front-door hostname bindings; never
+ * provider material, user tokens, or local keyring references.
+ *
+ * @generated from message codewire.v1.HostCredentialBridgeBoot
+ */
+export type HostCredentialBridgeBoot = Message<"codewire.v1.HostCredentialBridgeBoot"> & {
+  /**
+   * Canonical ManagedCredentialClients::encode() string (e.g. "v1:anthropic,github").
+   *
+   * @generated from field: string managed_credential_clients = 1;
+   */
+  managedCredentialClients: string;
+
+  /**
+   * Lowercase 64-hex SHA-256 of the platform projection selection, or empty.
+   *
+   * @generated from field: string projection_selection_sha256 = 2;
+   */
+  projectionSelectionSha256: string;
+
+  /**
+   * Start the local VM supervisor's TLS front door (egress_intercept).
+   *
+   * @generated from field: bool intercept = 3;
+   */
+  intercept: boolean;
+
+  /**
+   * Canonical hosts of selected host-bound credentials and registries.
+   *
+   * @generated from field: repeated string bound_credential_hosts = 4;
+   */
+  boundCredentialHosts: string[];
+
+  /**
+   * Selected host-bound platform application secrets whose hosts the local
+   * TLS front door binds on port 443.
+   *
+   * @generated from field: repeated codewire.v1.HostBoundSecret bound_secrets = 5;
+   */
+  boundSecrets: HostBoundSecret[];
+};
+
+/**
+ * Describes the message codewire.v1.HostCredentialBridgeBoot.
+ * Use `create(HostCredentialBridgeBootSchema)` to create a new message.
+ */
+export const HostCredentialBridgeBootSchema: GenMessage<HostCredentialBridgeBoot> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_host_agent, 14);
+
+/**
+ * @generated from message codewire.v1.HostBoundSecret
+ */
+export type HostBoundSecret = Message<"codewire.v1.HostBoundSecret"> & {
+  /**
+   * @generated from field: string path = 1;
+   */
+  path: string;
+
+  /**
+   * @generated from field: string key = 2;
+   */
+  key: string;
+
+  /**
+   * @generated from field: string binding_id = 3;
+   */
+  bindingId: string;
+
+  /**
+   * @generated from field: uint64 binding_generation = 4;
+   */
+  bindingGeneration: bigint;
+
+  /**
+   * @generated from field: optional string prefix = 5;
+   */
+  prefix?: string | undefined;
+
+  /**
+   * @generated from field: repeated string hosts = 6;
+   */
+  hosts: string[];
+};
+
+/**
+ * Describes the message codewire.v1.HostBoundSecret.
+ * Use `create(HostBoundSecretSchema)` to create a new message.
+ */
+export const HostBoundSecretSchema: GenMessage<HostBoundSecret> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_host_agent, 15);
 
 /**
  * @generated from message codewire.v1.HostStop
@@ -555,7 +667,7 @@ export type HostStop = Message<"codewire.v1.HostStop"> & {
  * Use `create(HostStopSchema)` to create a new message.
  */
 export const HostStopSchema: GenMessage<HostStop> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 14);
+  messageDesc(file_codewire_v1_host_agent, 16);
 
 /**
  * Stops the VM and removes it and its disks. An environment the host no
@@ -571,7 +683,7 @@ export type HostDestroy = Message<"codewire.v1.HostDestroy"> & {
  * Use `create(HostDestroySchema)` to create a new message.
  */
 export const HostDestroySchema: GenMessage<HostDestroy> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 15);
+  messageDesc(file_codewire_v1_host_agent, 17);
 
 /**
  * A stage an operation reached, as it runs. Advisory: only the result
@@ -605,7 +717,7 @@ export type HostOperationProgress = Message<"codewire.v1.HostOperationProgress">
  * Use `create(HostOperationProgressSchema)` to create a new message.
  */
 export const HostOperationProgressSchema: GenMessage<HostOperationProgress> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 16);
+  messageDesc(file_codewire_v1_host_agent, 18);
 
 /**
  * How an operation ended. Sent once it has, and again whenever the same
@@ -650,7 +762,7 @@ export type HostOperationResult = Message<"codewire.v1.HostOperationResult"> & {
  * Use `create(HostOperationResultSchema)` to create a new message.
  */
 export const HostOperationResultSchema: GenMessage<HostOperationResult> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 17);
+  messageDesc(file_codewire_v1_host_agent, 19);
 
 /**
  * @generated from message codewire.v1.HostOperationFailure
@@ -678,7 +790,7 @@ export type HostOperationFailure = Message<"codewire.v1.HostOperationFailure"> &
  * Use `create(HostOperationFailureSchema)` to create a new message.
  */
 export const HostOperationFailureSchema: GenMessage<HostOperationFailure> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 18);
+  messageDesc(file_codewire_v1_host_agent, 20);
 
 /**
  * @generated from message codewire.v1.HostStaleGeneration
@@ -700,7 +812,7 @@ export type HostStaleGeneration = Message<"codewire.v1.HostStaleGeneration"> & {
  * Use `create(HostStaleGenerationSchema)` to create a new message.
  */
 export const HostStaleGenerationSchema: GenMessage<HostStaleGeneration> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 19);
+  messageDesc(file_codewire_v1_host_agent, 21);
 
 /**
  * One environment as the host sees it: in a result, in the hello's
@@ -766,7 +878,7 @@ export type HostEnvironmentObservation = Message<"codewire.v1.HostEnvironmentObs
  * Use `create(HostEnvironmentObservationSchema)` to create a new message.
  */
 export const HostEnvironmentObservationSchema: GenMessage<HostEnvironmentObservation> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 20);
+  messageDesc(file_codewire_v1_host_agent, 22);
 
 /**
  * Asks the host to open a tunnel with `OpenHostTunnel`.
@@ -816,7 +928,7 @@ export type HostOpenTunnel = Message<"codewire.v1.HostOpenTunnel"> & {
  * Use `create(HostOpenTunnelSchema)` to create a new message.
  */
 export const HostOpenTunnelSchema: GenMessage<HostOpenTunnel> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 21);
+  messageDesc(file_codewire_v1_host_agent, 23);
 
 /**
  * @generated from message codewire.v1.OpenHostTunnelRequest
@@ -857,7 +969,7 @@ export type OpenHostTunnelRequest = Message<"codewire.v1.OpenHostTunnelRequest">
  * Use `create(OpenHostTunnelRequestSchema)` to create a new message.
  */
 export const OpenHostTunnelRequestSchema: GenMessage<OpenHostTunnelRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 22);
+  messageDesc(file_codewire_v1_host_agent, 24);
 
 /**
  * @generated from message codewire.v1.OpenHostTunnelResponse
@@ -880,7 +992,7 @@ export type OpenHostTunnelResponse = Message<"codewire.v1.OpenHostTunnelResponse
  * Use `create(OpenHostTunnelResponseSchema)` to create a new message.
  */
 export const OpenHostTunnelResponseSchema: GenMessage<OpenHostTunnelResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 23);
+  messageDesc(file_codewire_v1_host_agent, 25);
 
 /**
  * @generated from message codewire.v1.HostTunnelOpen
@@ -909,7 +1021,7 @@ export type HostTunnelOpen = Message<"codewire.v1.HostTunnelOpen"> & {
  * Use `create(HostTunnelOpenSchema)` to create a new message.
  */
 export const HostTunnelOpenSchema: GenMessage<HostTunnelOpen> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 24);
+  messageDesc(file_codewire_v1_host_agent, 26);
 
 /**
  * The host reached the environment; bytes may flow.
@@ -933,7 +1045,7 @@ export type HostTunnelReady = Message<"codewire.v1.HostTunnelReady"> & {
  * Use `create(HostTunnelReadySchema)` to create a new message.
  */
 export const HostTunnelReadySchema: GenMessage<HostTunnelReady> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 25);
+  messageDesc(file_codewire_v1_host_agent, 27);
 
 /**
  * Asks for a fresh access grant for the tailnet peer of one running VM. The
@@ -973,7 +1085,7 @@ export type HostAccessRefresh = Message<"codewire.v1.HostAccessRefresh"> & {
  * Use `create(HostAccessRefreshSchema)` to create a new message.
  */
 export const HostAccessRefreshSchema: GenMessage<HostAccessRefresh> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 26);
+  messageDesc(file_codewire_v1_host_agent, 28);
 
 /**
  * What one VM's tailnet peer needs to serve its environment's tailnet: no
@@ -1043,7 +1155,7 @@ export type HostAccessGrant = Message<"codewire.v1.HostAccessGrant"> & {
  * Use `create(HostAccessGrantSchema)` to create a new message.
  */
 export const HostAccessGrantSchema: GenMessage<HostAccessGrant> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 27);
+  messageDesc(file_codewire_v1_host_agent, 29);
 
 /**
  * The hosted Codewire Mesh network an environment on a host joins (#7478).
@@ -1077,7 +1189,7 @@ export type HostMeshAttachment = Message<"codewire.v1.HostMeshAttachment"> & {
  * Use `create(HostMeshAttachmentSchema)` to create a new message.
  */
 export const HostMeshAttachmentSchema: GenMessage<HostMeshAttachment> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 28);
+  messageDesc(file_codewire_v1_host_agent, 30);
 
 /**
  * Records the SSH host key of one running VM, which its tailnet peer serves.
@@ -1120,7 +1232,7 @@ export type HostKeyRecord = Message<"codewire.v1.HostKeyRecord"> & {
  * Use `create(HostKeyRecordSchema)` to create a new message.
  */
 export const HostKeyRecordSchema: GenMessage<HostKeyRecord> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 29);
+  messageDesc(file_codewire_v1_host_agent, 31);
 
 /**
  * @generated from message codewire.v1.HostKeyRecorded
@@ -1137,7 +1249,7 @@ export type HostKeyRecorded = Message<"codewire.v1.HostKeyRecorded"> & {
  * Use `create(HostKeyRecordedSchema)` to create a new message.
  */
 export const HostKeyRecordedSchema: GenMessage<HostKeyRecorded> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 30);
+  messageDesc(file_codewire_v1_host_agent, 32);
 
 /**
  * Asks for a UDP peer-relay endpoint between one VM's tailnet node and one
@@ -1188,7 +1300,7 @@ export type HostPeerRelayAllocate = Message<"codewire.v1.HostPeerRelayAllocate">
  * Use `create(HostPeerRelayAllocateSchema)` to create a new message.
  */
 export const HostPeerRelayAllocateSchema: GenMessage<HostPeerRelayAllocate> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 31);
+  messageDesc(file_codewire_v1_host_agent, 33);
 
 /**
  * @generated from message codewire.v1.HostPeerRelayAllocation
@@ -1247,7 +1359,7 @@ export type HostPeerRelayAllocation = Message<"codewire.v1.HostPeerRelayAllocati
  * Use `create(HostPeerRelayAllocationSchema)` to create a new message.
  */
 export const HostPeerRelayAllocationSchema: GenMessage<HostPeerRelayAllocation> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 32);
+  messageDesc(file_codewire_v1_host_agent, 34);
 
 /**
  * Why an access call was not answered.
@@ -1283,7 +1395,7 @@ export type HostAccessRefusal = Message<"codewire.v1.HostAccessRefusal"> & {
  * Use `create(HostAccessRefusalSchema)` to create a new message.
  */
 export const HostAccessRefusalSchema: GenMessage<HostAccessRefusal> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 33);
+  messageDesc(file_codewire_v1_host_agent, 35);
 
 /**
  * Requests a short-lived `cwsb_` sandbox API token for one running BYOM Host
@@ -1319,7 +1431,7 @@ export type HostSandboxApiTokenRequest = Message<"codewire.v1.HostSandboxApiToke
  * Use `create(HostSandboxApiTokenRequestSchema)` to create a new message.
  */
 export const HostSandboxApiTokenRequestSchema: GenMessage<HostSandboxApiTokenRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 34);
+  messageDesc(file_codewire_v1_host_agent, 36);
 
 /**
  * @generated from message codewire.v1.HostSandboxApiTokenGrant
@@ -1366,7 +1478,7 @@ export type HostSandboxApiTokenGrant = Message<"codewire.v1.HostSandboxApiTokenG
  * Use `create(HostSandboxApiTokenGrantSchema)` to create a new message.
  */
 export const HostSandboxApiTokenGrantSchema: GenMessage<HostSandboxApiTokenGrant> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 35);
+  messageDesc(file_codewire_v1_host_agent, 37);
 
 /**
  * Requests a one-use 60-second Mesh enrollment code for one running BYOM Host
@@ -1401,7 +1513,7 @@ export type HostMeshEnrollmentRequest = Message<"codewire.v1.HostMeshEnrollmentR
  * Use `create(HostMeshEnrollmentRequestSchema)` to create a new message.
  */
 export const HostMeshEnrollmentRequestSchema: GenMessage<HostMeshEnrollmentRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 36);
+  messageDesc(file_codewire_v1_host_agent, 38);
 
 /**
  * @generated from message codewire.v1.HostMeshEnrollmentGrant
@@ -1433,7 +1545,7 @@ export type HostMeshEnrollmentGrant = Message<"codewire.v1.HostMeshEnrollmentGra
  * Use `create(HostMeshEnrollmentGrantSchema)` to create a new message.
  */
 export const HostMeshEnrollmentGrantSchema: GenMessage<HostMeshEnrollmentGrant> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 37);
+  messageDesc(file_codewire_v1_host_agent, 39);
 
 /**
  * Reports what the host's per-VM Mesh peer observed of its Mesh membership
@@ -1473,7 +1585,7 @@ export type HostMeshAttachmentReport = Message<"codewire.v1.HostMeshAttachmentRe
  * Use `create(HostMeshAttachmentReportSchema)` to create a new message.
  */
 export const HostMeshAttachmentReportSchema: GenMessage<HostMeshAttachmentReport> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 38);
+  messageDesc(file_codewire_v1_host_agent, 40);
 
 /**
  * @generated from message codewire.v1.HostMeshAttachmentRecorded
@@ -1490,7 +1602,7 @@ export type HostMeshAttachmentRecorded = Message<"codewire.v1.HostMeshAttachment
  * Use `create(HostMeshAttachmentRecordedSchema)` to create a new message.
  */
 export const HostMeshAttachmentRecordedSchema: GenMessage<HostMeshAttachmentRecorded> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_host_agent, 39);
+  messageDesc(file_codewire_v1_host_agent, 41);
 
 /**
  * What the host's VM for one environment is doing.

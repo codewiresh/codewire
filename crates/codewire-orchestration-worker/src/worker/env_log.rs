@@ -249,7 +249,7 @@ async fn emit_authoritative_environment_log_inner(
 
 /// Insert a log, matching lifecycle checkpoint, and notification inside a
 /// transaction whose caller already holds the required authority/lease locks.
-pub(crate) async fn emit_environment_log_in_transaction(
+pub async fn emit_environment_log_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     env_id: &str,
     phase: &str,

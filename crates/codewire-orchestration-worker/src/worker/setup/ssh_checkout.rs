@@ -20,11 +20,11 @@ const SCRIPT: &str = include_str!("ssh_checkout.sh");
 
 /// The checkout script's status when the SSH server refused the key or the
 /// repository. A network or host-key failure keeps Git's own status instead.
-pub(super) const SSH_REFUSED_EXIT: i32 = 77;
+pub const SSH_REFUSED_EXIT: i32 = 77;
 
 /// One repository's SSH clone command.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Command {
+pub struct Command {
     pub argv: Vec<String>,
     /// The repository source is the user's `https://github.com/` (or
     /// `git://github.com/`) URL, which remains its fallback when the key is
@@ -32,11 +32,38 @@ pub(super) struct Command {
     pub https_fallback: bool,
 }
 
+fn local_vm_script() -> String {
+    SCRIPT
+        .replace(
+            codewire_access::SSH_PLATFORM_AUTH_SOCK,
+            codewire_access::SSH_NATIVE_AUTH_SOCK,
+        )
+        .replace("/codewire/run/.ssh-", "/tmp/.ssh-")
+}
+
 /// Validate the complete set before setup can remove or launch any checkout.
 /// Unavailable selection metadata is not an empty or ambient credential source.
 pub(super) fn commands(
     repositories: &[Repo],
     clients: Option<ManagedCredentialClients>,
+) -> anyhow::Result<Vec<Option<Command>>> {
+    commands_with_script(repositories, clients, SCRIPT)
+}
+
+/// Like [`commands`], using a local VM's `/run/codewire-host/ssh-agent.sock`
+/// socket and `/tmp` scratch files (#3609, slice 3b).
+pub fn commands_for_local_vm(
+    repositories: &[Repo],
+    clients: Option<ManagedCredentialClients>,
+) -> anyhow::Result<Vec<Option<Command>>> {
+    let script = local_vm_script();
+    commands_with_script(repositories, clients, &script)
+}
+
+fn commands_with_script(
+    repositories: &[Repo],
+    clients: Option<ManagedCredentialClients>,
+    script: &str,
 ) -> anyhow::Result<Vec<Option<Command>>> {
     let ssh_selected =
         clients.is_some_and(|clients| clients.contains(ManagedCredentialClient::Ssh));
@@ -66,13 +93,23 @@ pub(super) fn commands(
                     "SSH repository checkout needs an SSH key in the Sandbox's credential profile"
                 );
                 return Ok(Some(Command {
-                    argv: argv(&repository.url, &repository.mount_path, canonical)?,
+                    argv: argv_with_script(
+                        script,
+                        &repository.url,
+                        &repository.mount_path,
+                        canonical,
+                    )?,
                     https_fallback: false,
                 }));
             }
             match github_ssh_source(&repository.url) {
                 Some(github) if ssh_selected => Ok(Some(Command {
-                    argv: argv(&github.source, &repository.mount_path, github.known_hosts)?,
+                    argv: argv_with_script(
+                        script,
+                        &github.source,
+                        &repository.mount_path,
+                        github.known_hosts,
+                    )?,
                     https_fallback: true,
                 })),
                 _ => Ok(None),
@@ -81,13 +118,18 @@ pub(super) fn commands(
         .collect()
 }
 
-fn argv(source: &str, destination: &str, known_hosts: Vec<String>) -> anyhow::Result<Vec<String>> {
+fn argv_with_script(
+    script: &str,
+    source: &str,
+    destination: &str,
+    known_hosts: Vec<String>,
+) -> anyhow::Result<Vec<String>> {
     let host = parse_repository_ssh_host(source)?
         .ok_or_else(|| anyhow::anyhow!("SSH checkout requires an SSH repository source"))?;
     let mut command = vec![
         "/bin/sh".into(),
         "-c".into(),
-        SCRIPT.into(),
+        script.into(),
         "codewire-ssh-checkout".into(),
         source.into(),
         destination.into(),

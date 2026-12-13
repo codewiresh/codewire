@@ -39,6 +39,7 @@ use crate::drain::Drain;
 
 mod access;
 pub(crate) mod credential_relay;
+mod host_setup;
 mod operations;
 mod tunnel_stream;
 
@@ -46,6 +47,7 @@ use access::ACCESS_CAPABILITY;
 pub use access::HostAccessSettings;
 use credential_relay::HostCredentialSessionGuard;
 pub use credential_relay::{CREDENTIALS_CAPABILITY, HostCredentialRelaySettings};
+use host_setup::HostSetupSessionGuard;
 use operations::{Heard, OPERATIONS_CAPABILITY, Relay};
 
 #[cfg(test)]
@@ -410,6 +412,22 @@ async fn attached_session(
     if let Some(session) = &credential_session {
         session.poke();
     }
+    let setup_session = if capability_version >= CREDENTIALS_CAPABILITY && tunnels.is_some() {
+        host_setup::start_session(
+            context.pool.clone(),
+            Arc::clone(&context.tunnels),
+            &host.id,
+            session_generation,
+            credential_session
+                .as_ref()
+                .map(HostCredentialSessionGuard::admitted_epochs),
+        )
+    } else {
+        None
+    };
+    if let Some(session) = &setup_session {
+        session.poke();
+    }
     Serving {
         context,
         host: &host,
@@ -420,6 +438,7 @@ async fn attached_session(
         signals,
         tunnels,
         credential_session,
+        setup_session,
     }
     .serve(requests, tx)
     .await
@@ -565,6 +584,8 @@ struct Serving<'a> {
     tunnels: Option<Registration>,
     /// Ends this session's credential-bridge relays when the session ends.
     credential_session: Option<HostCredentialSessionGuard>,
+    /// Ends this session's post-boot in-guest setup tasks when the session ends.
+    setup_session: Option<HostSetupSessionGuard>,
 }
 
 impl Serving<'_> {
@@ -625,10 +646,16 @@ impl Serving<'_> {
                         if let Some(session) = &self.credential_session {
                             session.poke();
                         }
+                        if let Some(session) = &self.setup_session {
+                            session.poke();
+                        }
                     }
                     attach_host_request::Input::EnvironmentObserved(observation) => {
                         self.operations()?.record_observed(&self.context.pool, *observation).await?;
                         if let Some(session) = &self.credential_session {
+                            session.poke();
+                        }
+                        if let Some(session) = &self.setup_session {
                             session.poke();
                         }
                     }

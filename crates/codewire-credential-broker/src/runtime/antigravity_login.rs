@@ -42,6 +42,7 @@ where
             BrokerRequestError::Denied
         })?;
         let admitted_grant = lease.grant().clone();
+        let wire_coordinates = lease.wire_coordinates();
         let generation = refresh_generation(&lease);
         let credential = self.antigravity_oauth_credential(lease, &purpose)?;
         let (credential, generation) = if credential.should_refresh(current_unix_time()?) {
@@ -73,7 +74,7 @@ where
         )
         .map_err(|_| BrokerRequestError::Denied)?;
         drop(credential);
-        let (binding, context) = login.bind(&admitted_grant, &generation)?;
+        let (binding, context) = login.bind(&admitted_grant, &generation, wire_coordinates)?;
         seal_antigravity_login(
             &antigravity,
             &binding,

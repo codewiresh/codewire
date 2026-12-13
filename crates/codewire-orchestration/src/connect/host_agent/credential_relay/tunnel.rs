@@ -93,17 +93,25 @@ pub(super) fn tunnel_interception(metadata: &MetadataMap) -> Option<bool> {
 }
 
 /// Builds the gRPC metadata for `CredentialBrokerService.CredentialBridge` for
-/// a host-placed environment: the sensitive `CredentialRelay` bearer, the
-/// three host target headers, and the interception state.
+/// a host-placed environment: the sensitive `CredentialRelay` bearer, the five
+/// host target + VM runtime headers, and the interception state.
 pub(super) fn host_broker_metadata(
     relay_token: &str,
     environment_id: Uuid,
     host_id: Uuid,
     operation_generation: u64,
+    local_environment_id: Uuid,
+    host_boot_generation: u64,
     interception: bool,
 ) -> Option<MetadataMap> {
-    let mut metadata =
-        base_host_metadata(relay_token, environment_id, host_id, operation_generation)?;
+    let mut metadata = base_host_metadata(
+        relay_token,
+        environment_id,
+        host_id,
+        operation_generation,
+        local_environment_id,
+        host_boot_generation,
+    )?;
     metadata.insert(
         codewire_daemon_proto::CREDENTIAL_BRIDGE_INTERCEPTED_HEADER,
         MetadataValue::from_static(if interception { "true" } else { "false" }),
@@ -118,10 +126,18 @@ pub(super) fn host_front_door_metadata(
     environment_id: Uuid,
     host_id: Uuid,
     operation_generation: u64,
+    local_environment_id: Uuid,
+    host_boot_generation: u64,
     mut epoch_handle: BinaryMetadataValue,
 ) -> Option<MetadataMap> {
-    let mut metadata =
-        base_host_metadata(relay_token, environment_id, host_id, operation_generation)?;
+    let mut metadata = base_host_metadata(
+        relay_token,
+        environment_id,
+        host_id,
+        operation_generation,
+        local_environment_id,
+        host_boot_generation,
+    )?;
     epoch_handle.set_sensitive(true);
     metadata.insert_bin(
         codewire_daemon_proto::CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER,
@@ -135,12 +151,17 @@ fn base_host_metadata(
     environment_id: Uuid,
     host_id: Uuid,
     operation_generation: u64,
+    local_environment_id: Uuid,
+    host_boot_generation: u64,
 ) -> Option<MetadataMap> {
     if relay_token.is_empty()
         || environment_id.is_nil()
         || host_id.is_nil()
         || operation_generation == 0
         || i64::try_from(operation_generation).is_err()
+        || local_environment_id.is_nil()
+        || host_boot_generation == 0
+        || i64::try_from(host_boot_generation).is_err()
     {
         return None;
     }
@@ -150,6 +171,8 @@ fn base_host_metadata(
     let env_value = MetadataValue::try_from(environment_id.to_string()).ok()?;
     let host_value = MetadataValue::try_from(host_id.to_string()).ok()?;
     let gen_value = MetadataValue::try_from(operation_generation.to_string()).ok()?;
+    let vm_env_value = MetadataValue::try_from(local_environment_id.to_string()).ok()?;
+    let vm_gen_value = MetadataValue::try_from(host_boot_generation.to_string()).ok()?;
 
     let mut metadata = MetadataMap::new();
     metadata.insert("authorization", relay_value);
@@ -164,6 +187,14 @@ fn base_host_metadata(
     metadata.insert(
         codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER,
         gen_value,
+    );
+    metadata.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER,
+        vm_env_value,
+    );
+    metadata.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER,
+        vm_gen_value,
     );
     Some(metadata)
 }

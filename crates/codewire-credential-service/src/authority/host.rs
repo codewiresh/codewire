@@ -23,10 +23,13 @@ use codewire_access::{
     AccessProfile, EnvironmentId, GrantContext, GrantPlacement, Owner, OwnerId, Placement,
 };
 use codewire_credential_broker::platform::bridge::PlatformBridgeAuthenticationError;
-use codewire_credential_broker::platform::{PlatformRuntimeError as Error, PlatformRuntimeSession};
+use codewire_credential_broker::platform::{
+    PlatformHostIdentity, PlatformRuntimeError as Error, PlatformRuntimeSession,
+};
 use codewire_daemon_proto::{
     CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER, CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER,
-    CREDENTIAL_BRIDGE_HOST_ID_HEADER,
+    CREDENTIAL_BRIDGE_HOST_ID_HEADER, CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER,
+    CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER,
 };
 use codewire_platform_credentials::{PersonalConfirmation, PlatformBindingMetadata};
 use codewire_project::PlatformProjectionSelection;
@@ -48,6 +51,8 @@ pub(crate) struct HostTarget {
     pub(crate) environment_id: Uuid,
     pub(crate) host_id: Uuid,
     pub(crate) generation: u64,
+    pub(crate) vm_environment_id: Uuid,
+    pub(crate) vm_generation: u64,
 }
 
 impl HostTarget {
@@ -129,14 +134,16 @@ impl HostIdentity {
     }
 }
 
-/// Whether `metadata` carries any of the three host-target headers.
+/// Whether `metadata` carries any of the host-target headers.
 pub(crate) fn has_any_host_header(metadata: &MetadataMap) -> bool {
     metadata.contains_key(CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER)
         || metadata.contains_key(CREDENTIAL_BRIDGE_HOST_ID_HEADER)
         || metadata.contains_key(CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER)
+        || metadata.contains_key(CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER)
+        || metadata.contains_key(CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER)
 }
 
-/// Extract and strictly validate the relay bearer and the three host-target
+/// Extract and strictly validate the relay bearer and the five host-target
 /// headers. Callers must already have refused workspace authorization headers.
 pub(crate) fn host_authentication_headers(
     metadata: &MetadataMap,
@@ -156,12 +163,22 @@ pub(crate) fn host_authentication_headers(
         metadata,
         CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER,
     )?)?;
+    let vm_environment_id = parse_canonical_uuid(single_ascii(
+        metadata,
+        CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER,
+    )?)?;
+    let vm_generation = parse_positive_generation(single_ascii(
+        metadata,
+        CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER,
+    )?)?;
     Ok((
         relay,
         HostTarget {
             environment_id,
             host_id,
             generation,
+            vm_environment_id,
+            vm_generation,
         },
     ))
 }
@@ -482,7 +499,11 @@ pub(crate) async fn resolve(
     identity.ensure_live()?;
     let session = PlatformRuntimeSession::host(
         platform_pod(&identity.relay)?,
-        identity.target.host_id,
+        PlatformHostIdentity {
+            host_id: identity.target.host_id,
+            vm_environment_id: identity.target.vm_environment_id,
+            vm_generation: identity.target.vm_generation,
+        },
         context,
         owner,
         scope.direct_delivery(),
@@ -507,6 +528,7 @@ mod tests {
     const RELAY: &str = "Bearer aaaa.bbbb.cccc";
     const ENV_ID: &str = "11111111-1111-4111-8111-111111111111";
     const HOST_ID: &str = "22222222-2222-4222-8222-222222222222";
+    const VM_ENV_ID: &str = "33333333-3333-4333-8333-333333333333";
 
     fn valid_host_metadata() -> MetadataMap {
         let mut metadata = MetadataMap::new();
@@ -523,6 +545,14 @@ mod tests {
             CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER,
             MetadataValue::from_static("3"),
         );
+        metadata.insert(
+            CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER,
+            MetadataValue::from_static(VM_ENV_ID),
+        );
+        metadata.insert(
+            CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER,
+            MetadataValue::from_static("2"),
+        );
         metadata
     }
 
@@ -532,6 +562,11 @@ mod tests {
         assert_eq!(target.environment_id, Uuid::parse_str(ENV_ID).unwrap());
         assert_eq!(target.host_id, Uuid::parse_str(HOST_ID).unwrap());
         assert_eq!(target.generation, 3);
+        assert_eq!(
+            target.vm_environment_id,
+            Uuid::parse_str(VM_ENV_ID).unwrap()
+        );
+        assert_eq!(target.vm_generation, 2);
         assert_eq!(target.admit_arg(), format!("{ENV_ID}|{HOST_ID}|3"));
     }
 
@@ -539,6 +574,12 @@ mod tests {
     fn malformed_or_partial_host_headers_are_refused() {
         let mut missing_gen = valid_host_metadata();
         missing_gen.remove(CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER);
+
+        let mut missing_vm_id = valid_host_metadata();
+        missing_vm_id.remove(CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER);
+
+        let mut missing_vm_gen = valid_host_metadata();
+        missing_vm_gen.remove(CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER);
 
         let mut zero_gen = valid_host_metadata();
         zero_gen.insert(
@@ -572,6 +613,8 @@ mod tests {
 
         for (case, metadata) in [
             ("missing generation", missing_gen),
+            ("missing vm environment id", missing_vm_id),
+            ("missing vm generation", missing_vm_gen),
             ("zero generation", zero_gen),
             ("leading zero generation", leading_zero),
             ("nil host id", nil_host),

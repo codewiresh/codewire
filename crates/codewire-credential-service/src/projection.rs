@@ -637,15 +637,11 @@ impl KubernetesPlatformRuntimeAuthority {
         if request.selection_sha256.as_slice() != selection_sha256 {
             return Err(Error::Denied);
         }
-        let environment = Uuid::parse_str(self.environment_id()).map_err(|_| Error::Denied)?;
         let environment_id =
             EnvironmentId::parse(self.environment_id().to_owned()).map_err(|_| Error::Denied)?;
-        let operation_generation = u64::try_from(self.generation())
-            .ok()
-            .filter(|generation| *generation > 0)
-            .ok_or(Error::Denied)?;
+        let (wire_environment, operation_generation) = self.wire_coordinates()?;
         let context = ProjectionContext {
-            environment_id: *environment.as_bytes(),
+            environment_id: *wire_environment.as_bytes(),
             operation_generation,
             selection_sha256,
             deadline_unix_ms: request.deadline_unix_ms,

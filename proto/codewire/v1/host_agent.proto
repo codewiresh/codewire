@@ -201,9 +201,45 @@ message HostCreate {
   // repositories or an empty workspace: never a path on the host.
   bytes project_spec_json = 5;
   string project_spec_sha256 = 6;
+  // Material-free credential-bridge boot bindings (capability version 4,
+  // #3609 slice 3b). Present when the environment selects a platform
+  // credential profile or platform application secrets; absent otherwise.
+  HostCredentialBridgeBoot credential_bridge = 7;
 }
 
-message HostStart {}
+message HostStart {
+  // Refreshed material-free credential-bridge boot bindings for this start
+  // generation so profile or bound-secret updates made while stopped take
+  // effect on the new boot (capability version 4, #3609 slice 3b).
+  HostCredentialBridgeBoot credential_bridge = 1;
+}
+
+// Material-free credential-bridge boot configuration for a host-placed VM
+// (capability version 4, #3609 slice 3b). Carries only non-secret client
+// selection, projection digest, and front-door hostname bindings; never
+// provider material, user tokens, or local keyring references.
+message HostCredentialBridgeBoot {
+  // Canonical ManagedCredentialClients::encode() string (e.g. "v1:anthropic,github").
+  string managed_credential_clients = 1;
+  // Lowercase 64-hex SHA-256 of the platform projection selection, or empty.
+  string projection_selection_sha256 = 2;
+  // Start the local VM supervisor's TLS front door (egress_intercept).
+  bool intercept = 3;
+  // Canonical hosts of selected host-bound credentials and registries.
+  repeated string bound_credential_hosts = 4;
+  // Selected host-bound platform application secrets whose hosts the local
+  // TLS front door binds on port 443.
+  repeated HostBoundSecret bound_secrets = 5;
+}
+
+message HostBoundSecret {
+  string path = 1;
+  string key = 2;
+  string binding_id = 3;
+  uint64 binding_generation = 4;
+  optional string prefix = 5;
+  repeated string hosts = 6;
+}
 
 message HostStop {}
 

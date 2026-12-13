@@ -58,6 +58,7 @@ where
             BrokerRequestError::Denied
         })?;
         let admitted_grant = lease.grant().clone();
+        let wire_coordinates = lease.wire_coordinates();
         let generation = refresh_generation(&lease);
         let credential = self.codex_oauth_credential(lease, &purpose)?;
         let (credential, generation) = if credential
@@ -89,7 +90,7 @@ where
         )
         .map_err(|_| BrokerRequestError::Denied)?;
         drop(credential);
-        let (binding, context) = login.bind(&admitted_grant, &generation)?;
+        let (binding, context) = login.bind(&admitted_grant, &generation, wire_coordinates)?;
         seal_codex_login(
             &codex,
             &binding,

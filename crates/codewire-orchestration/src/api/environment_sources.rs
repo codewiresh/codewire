@@ -362,13 +362,19 @@ pub async fn replace_environment_sources_in(
     // Source changes are creator-only, matching personal profile binding
     // authority; an organization API key cannot borrow another creator's data.
     let row = sqlx::query(
-        "SELECT environment_operation_generation,state,desired_state,project_spec FROM environments \
+        "SELECT environment_operation_generation,state,desired_state,project_spec, \
+                runtime_backend,host_id FROM environments \
          WHERE id=$1 AND created_by=$2 AND org_id=$3 AND type='sandbox' \
          AND deletion_requested_at IS NULL AND desired_state<>'destroyed' \
          AND state NOT IN ('destroyed','destroying') FOR UPDATE",
     )
-    .bind(environment).bind(&user.user_id).bind(organization)
-    .fetch_optional(&mut **tx).await.map_err(database_error)?.ok_or_else(not_found)?;
+    .bind(environment)
+    .bind(&user.user_id)
+    .bind(organization)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(database_error)?
+    .ok_or_else(not_found)?;
     lock_membership_in(tx, user, organization).await?;
     if row
         .try_get::<i64, _>("environment_operation_generation")
@@ -382,22 +388,33 @@ pub async fn replace_environment_sources_in(
             .map_err(|_| unavailable())?;
     let state: String = row.try_get("state").map_err(database_error)?;
     let desired: String = row.try_get("desired_state").map_err(database_error)?;
+    let runtime_backend: String = row.try_get("runtime_backend").map_err(database_error)?;
+    let host_id: Option<String> = row.try_get("host_id").map_err(database_error)?;
+    if runtime_backend == "host"
+        && (body.replacement.credentials.is_some() || !body.replacement.secrets.is_empty())
+    {
+        admit_host_source_replacement_in(tx, organization, host_id.as_deref()).await?;
+    }
     // Match setup ownership's explicit environment -> backend row lock order.
     // All owner fields must be absent; partial or reaping ownership is not an
     // expired lease that this operation may steal. The locks remain held until
     // the same transaction publishes state=stopping, excluding a new setup owner.
     let running_setup_ready = if state == "running" {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT setup_complete AND setup_owner_generation IS NULL \
-             AND setup_owner_activity_id IS NULL AND setup_owner_attempt IS NULL \
-             AND setup_owner_phase IS NULL AND setup_owner_status IS NULL \
-             AND setup_owner_pod_uid IS NULL FROM sandbox_environment_backend \
-             WHERE environment_id=$1 FOR UPDATE",
-        )
-        .bind(environment)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(database_error)?
+        if runtime_backend == "host" {
+            Some(host_running_setup_ready_in(tx, environment, generation, &spec).await?)
+        } else {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT setup_complete AND setup_owner_generation IS NULL \
+                 AND setup_owner_activity_id IS NULL AND setup_owner_attempt IS NULL \
+                 AND setup_owner_phase IS NULL AND setup_owner_status IS NULL \
+                 AND setup_owner_pod_uid IS NULL FROM sandbox_environment_backend \
+                 WHERE environment_id=$1 FOR UPDATE",
+            )
+            .bind(environment)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(database_error)?
+        }
     } else {
         None
     };
@@ -507,6 +524,95 @@ pub async fn replace_environment_sources_in(
     .bind(outcome == EnvironmentSourcesUpdateOutcome::RestartRequired)
     .execute(&mut **tx).await.map_err(database_error)?;
     Ok(result)
+}
+
+async fn admit_host_source_replacement_in(
+    tx: &mut Transaction<'_, Postgres>,
+    organization: &str,
+    host_id: Option<&str>,
+) -> AppResult<()> {
+    let Some(host_id) = host_id else {
+        return Err(AppError::Precondition(
+            "the environment's host was removed".into(),
+        ));
+    };
+    let host: Option<(String, i32, bool)> = sqlx::query_as(
+        "SELECT name, capability_version, revoked_at IS NOT NULL FROM hosts \
+         WHERE id = $1 AND org_id = $2 FOR SHARE",
+    )
+    .bind(host_id)
+    .bind(organization)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    let Some((name, capability_version, revoked)) = host else {
+        return Err(AppError::Precondition(
+            "the environment's host was removed".into(),
+        ));
+    };
+    if revoked {
+        return Err(super::environments::coded_owned(
+            axum::http::StatusCode::CONFLICT,
+            "host_revoked",
+            format!("host {name:?} was revoked"),
+        ));
+    }
+    if capability_version < super::host_placement::HOST_CREDENTIAL_BRIDGE_CAPABILITY {
+        return Err(super::environments::coded_owned(
+            axum::http::StatusCode::CONFLICT,
+            "host_upgrade_required",
+            format!(
+                "host {name:?} runs a `cw` too old for credentials or secrets; upgrade it there"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn host_running_setup_ready_in(
+    tx: &mut Transaction<'_, Postgres>,
+    environment: &str,
+    generation: i64,
+    spec: &ProjectSpec,
+) -> AppResult<bool> {
+    let has_post_boot_steps = !spec.repositories.is_empty()
+        || !spec.install_command.is_empty()
+        || !spec.startup_script.is_empty();
+    let uses_credential_bridge = spec.credentials.is_some()
+        || !spec.secrets.is_empty()
+        || spec
+            .repositories
+            .iter()
+            .any(|repo| !super::host_placement::is_anonymous_https_repository(&repo.source));
+    let active_setup: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM environment_logs l \
+         WHERE l.environment_id = $1 AND l.phase = 'host_setup' AND l.status = 'started' \
+           AND l.metadata->>'operation_generation' = $2 \
+           AND NOT EXISTS (SELECT 1 FROM environment_logs done \
+                           WHERE done.environment_id = $1 AND done.phase = 'host_setup' \
+                             AND done.status IN ('completed', 'failed') \
+                             AND done.metadata->>'operation_generation' = $2))",
+    )
+    .bind(environment)
+    .bind(generation.to_string())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    if active_setup {
+        return Ok(false);
+    }
+    if !(has_post_boot_steps && uses_credential_bridge) {
+        return Ok(true);
+    }
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM environment_logs \
+         WHERE environment_id = $1 AND (phase = 'complete' \
+            OR (phase = 'host_setup' AND status IN ('completed', 'failed'))))",
+    )
+    .bind(environment)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(database_error)
 }
 
 async fn resolve_selection_in(

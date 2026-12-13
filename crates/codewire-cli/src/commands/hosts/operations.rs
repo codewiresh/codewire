@@ -35,6 +35,9 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "operations/credential_bridge.rs"]
+mod credential_bridge;
+
 /// How many hex digits of the host ID's SHA-256 tag a VM name.
 const HOST_TAG_HEX: usize = 12;
 /// Bounds on a failure's code and message, as the contract states.
@@ -84,9 +87,13 @@ pub(super) struct Operation {
 
 /// What to do.
 enum Kind {
-    Create(Box<HostCreate>),
+    Create(Box<HostCreate>, local::HostCredentialBridgeBoot),
     /// On the environment with this host ID.
-    Lifecycle(Lifecycle, Uuid),
+    Lifecycle {
+        lifecycle: Lifecycle,
+        local_id: Uuid,
+        credential_bridge: Option<local::HostCredentialBridgeBoot>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,11 +195,30 @@ impl Operation {
                         "a create names no host environment and no generation",
                     ));
                 }
-                Kind::Create(create)
+                let bridge = credential_bridge::local_credential_bridge_boot(
+                    create.credential_bridge.as_option(),
+                )?;
+                Kind::Create(create, bridge)
             }
-            Some(host_operation::Kind::Start(_)) => Kind::Lifecycle(Lifecycle::Start, local()?),
-            Some(host_operation::Kind::Stop(_)) => Kind::Lifecycle(Lifecycle::Stop, local()?),
-            Some(host_operation::Kind::Destroy(_)) => Kind::Lifecycle(Lifecycle::Destroy, local()?),
+            Some(host_operation::Kind::Start(start)) => Kind::Lifecycle {
+                lifecycle: Lifecycle::Start,
+                local_id: local()?,
+                credential_bridge: start
+                    .credential_bridge
+                    .as_option()
+                    .map(|boot| credential_bridge::local_credential_bridge_boot(Some(boot)))
+                    .transpose()?,
+            },
+            Some(host_operation::Kind::Stop(_)) => Kind::Lifecycle {
+                lifecycle: Lifecycle::Stop,
+                local_id: local()?,
+                credential_bridge: None,
+            },
+            Some(host_operation::Kind::Destroy(_)) => Kind::Lifecycle {
+                lifecycle: Lifecycle::Destroy,
+                local_id: local()?,
+                credential_bridge: None,
+            },
             None => return Err(Failure::invalid("the operation has no kind")),
         };
         Ok(Self {
@@ -369,12 +395,15 @@ async fn supervisor(kind: &Kind) -> Result<NativeSupervisorClient, Attempt> {
     // A boot takes the state root over from an older idle supervisor first,
     // as `cw --local create` and `start` do.
     let client = match kind {
-        Kind::Create(_) | Kind::Lifecycle(Lifecycle::Start, _) => {
-            super::super::native::native_boot_client_here().await
-        }
-        Kind::Lifecycle(Lifecycle::Stop | Lifecycle::Destroy, _) => {
-            super::super::native::native_client().await
-        }
+        Kind::Create(..)
+        | Kind::Lifecycle {
+            lifecycle: Lifecycle::Start,
+            ..
+        } => super::super::native::native_boot_client_here().await,
+        Kind::Lifecycle {
+            lifecycle: Lifecycle::Stop | Lifecycle::Destroy,
+            ..
+        } => super::super::native::native_client().await,
     };
     client.map_err(|error| Attempt::Retry(format!("{error:#}")))
 }
@@ -409,22 +438,46 @@ async fn journal_then_observe(
             same_operation(&journaled, kind).map_err(failed)?;
             client.follow(journaled).await.map_err(ended)?;
         }
-        (None, Kind::Create(create)) => {
+        (None, Kind::Create(create, bridge)) => {
             let spec = accepted_project(create).map_err(failed)?;
-            let workspace = if spec.repositories.is_empty() {
+            let boot_spec =
+                credential_bridge::vmm_boot_project(spec, create.credential_bridge.is_set());
+            let workspace = if boot_spec.repositories.is_empty() {
                 client.empty_workspace().map_err(failed)?
             } else {
-                // When repositories are declared, the supervisor clones them
-                // directly into the workspace and does not read source_path.
+                // When repositories are declared on a plain create, the
+                // supervisor clones them directly into the workspace and does
+                // not read source_path.
                 (String::new(), String::new())
             };
-            let request = create_request(operation.id, &operation.vm, create, spec, workspace)
-                .map_err(failed)?;
+            let request = create_request(
+                operation.id,
+                &operation.vm,
+                create,
+                boot_spec,
+                workspace,
+                bridge.clone(),
+            )
+            .map_err(failed)?;
             client.ensure_runtime().await.map_err(failed)?;
             created(client.create(request).await)?;
         }
-        (None, Kind::Lifecycle(lifecycle, local_id)) => {
-            apply(client, operation, *lifecycle, *local_id).await?
+        (
+            None,
+            Kind::Lifecycle {
+                lifecycle,
+                local_id,
+                credential_bridge,
+            },
+        ) => {
+            apply(
+                client,
+                operation,
+                *lifecycle,
+                *local_id,
+                credential_bridge.as_ref(),
+            )
+            .await?
         }
     }
     observe(client, operation).await
@@ -447,14 +500,22 @@ fn created(result: Result<(), tonic::Status>) -> Result<(), Attempt> {
 /// and for a lifecycle operation its environment.
 fn same_operation(journaled: &local::Operation, kind: &Kind) -> Result<(), Failure> {
     let (expected, environment) = match kind {
-        Kind::Create(_) => (local::OperationKind::Create, None),
-        Kind::Lifecycle(Lifecycle::Start, local_id) => {
-            (local::OperationKind::Start, Some(local_id))
-        }
-        Kind::Lifecycle(Lifecycle::Stop, local_id) => (local::OperationKind::Stop, Some(local_id)),
-        Kind::Lifecycle(Lifecycle::Destroy, local_id) => {
-            (local::OperationKind::Delete, Some(local_id))
-        }
+        Kind::Create(..) => (local::OperationKind::Create, None),
+        Kind::Lifecycle {
+            lifecycle: Lifecycle::Start,
+            local_id,
+            ..
+        } => (local::OperationKind::Start, Some(local_id)),
+        Kind::Lifecycle {
+            lifecycle: Lifecycle::Stop,
+            local_id,
+            ..
+        } => (local::OperationKind::Stop, Some(local_id)),
+        Kind::Lifecycle {
+            lifecycle: Lifecycle::Destroy,
+            local_id,
+            ..
+        } => (local::OperationKind::Delete, Some(local_id)),
     };
     let same_kind = local::OperationKind::try_from(journaled.kind) == Ok(expected);
     let same_environment =
@@ -473,6 +534,7 @@ async fn apply(
     operation: &Operation,
     lifecycle: Lifecycle,
     local_id: Uuid,
+    credential_bridge: Option<&local::HostCredentialBridgeBoot>,
 ) -> Result<(), Attempt> {
     let environment = match client.get(&operation.vm).await {
         Ok(environment) => environment,
@@ -494,6 +556,7 @@ async fn apply(
         name: operation.vm.clone(),
         request_id: operation.id.to_string(),
         environment_id: environment.id.clone(),
+        host_credential_bridge: credential_bridge.cloned(),
         ..Default::default()
     };
     client.change(lifecycle, selector).await.map_err(ended)
@@ -523,7 +586,7 @@ fn check_fence(
 
 /// Whether `source` is an anonymous HTTPS repository URL accepted by the local
 /// VM supervisor (`validate_anonymous_https_source`).
-fn is_anonymous_https_repository(source: &str) -> bool {
+pub(super) fn is_anonymous_https_repository(source: &str) -> bool {
     if source.starts_with('-') {
         return false;
     }
@@ -539,9 +602,10 @@ fn is_anonymous_https_repository(source: &str) -> bool {
 }
 
 /// The project `create` carries, if this host can build it. It asks for
-/// nothing from this computer: no image, credentials, secrets or skills (a
-/// skill would copy the owner's own files into the VM), anonymous HTTPS
-/// repositories only, and nothing `cw --local create` refuses.
+/// nothing from this computer: no custom image, local credentials, local
+/// secrets or skills (a skill would copy the owner's own files into the VM),
+/// and nothing `cw --local create` refuses. Platform credentials, platform
+/// secrets and SSH repositories require `create.credential_bridge`.
 fn accepted_project(create: &HostCreate) -> Result<codewire_project::ProjectSpec, Failure> {
     let digest = format!("{:x}", Sha256::digest(&create.project_spec_json));
     if digest != create.project_spec_sha256 {
@@ -557,20 +621,33 @@ fn accepted_project(create: &HostCreate) -> Result<codewire_project::ProjectSpec
             "a host runs its own runtime's image; the project must name none",
         ));
     }
+    if !spec.skills.is_empty() {
+        return Err(Failure::new(
+            "unsupported_project",
+            "a host does not copy local skills from this computer",
+        ));
+    }
+    let has_bridge = create.credential_bridge.is_set();
     if spec
         .repositories
         .iter()
-        .any(|repo| !is_anonymous_https_repository(&repo.source))
+        .any(|repo| !credential_bridge::is_supported_host_repository(&repo.source, has_bridge))
     {
         return Err(Failure::new(
             "unsupported_project",
-            "this host currently supports public HTTPS repositories only; authenticated and SSH repositories come with host credentials",
+            if has_bridge {
+                "a host supports HTTPS and SSH repositories only, without embedded credentials"
+            } else {
+                "this host create supports public HTTPS repositories only without a credential bridge"
+            },
         ));
     }
-    if spec.credentials.is_some() || !spec.secrets.is_empty() || !spec.skills.is_empty() {
+    if has_bridge {
+        credential_bridge::validate_credential_bridge_sources(&spec)?;
+    } else if spec.credentials.is_some() || !spec.secrets.is_empty() {
         return Err(Failure::new(
             "unsupported_project",
-            "this host cannot yet set up credentials, secrets or skills",
+            "platform credentials and secrets on a host require a credential-bridge boot record",
         ));
     }
     let unsupported = super::super::native::host_create::unsupported_project_fields(&spec, false);
@@ -595,6 +672,7 @@ fn create_request(
     create: &HostCreate,
     spec: codewire_project::ProjectSpec,
     (source_path, implicit_path_mode): (String, String),
+    host_credential_bridge: local::HostCredentialBridgeBoot,
 ) -> Result<local::CreateEnvironmentRequest, Failure> {
     let (project_spec_json, project_spec_sha256) =
         super::super::native::canonical_native_project_intent(
@@ -621,6 +699,7 @@ fn create_request(
         project_spec_json,
         project_spec_sha256,
         implicit_path_mode,
+        host_credential_bridge: Some(host_credential_bridge),
         ..Default::default()
     })
 }
@@ -636,7 +715,7 @@ async fn observe(
     match client.get(&operation.vm).await {
         Ok(environment) => Ok(observation(operation.environment_id, &environment)),
         Err(status) if status.code() == Code::NotFound => match operation.kind {
-            Kind::Lifecycle(_, local_id) => Ok(HostEnvironmentObservation {
+            Kind::Lifecycle { local_id, .. } => Ok(HostEnvironmentObservation {
                 environment_id: operation.environment_id.to_string(),
                 local_environment_id: local_id.to_string(),
                 generation: operation.expected_generation,
@@ -644,7 +723,7 @@ async fn observe(
                 ..Default::default()
             }),
             // A create that finished leaves a VM; one already gone is lost.
-            Kind::Create(_) => Err(failed(Failure::new(
+            Kind::Create(..) => Err(failed(Failure::new(
                 "environment_absent",
                 "the environment was created, then removed from this host",
             ))),

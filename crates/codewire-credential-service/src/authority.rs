@@ -364,6 +364,26 @@ impl KubernetesPlatformRuntimeAuthority {
         }
     }
 
+    /// Runtime `(environment_id, generation)` coordinates spoken by the guest
+    /// daemon for AEAD `EnvironmentProjection` sealing.
+    pub(crate) fn wire_coordinates(&self) -> Result<(Uuid, u64), Error> {
+        match &self.mode {
+            RuntimeAuthorityMode::Pod { .. } => {
+                let environment =
+                    Uuid::parse_str(self.environment_id()).map_err(|_| Error::Denied)?;
+                let generation = u64::try_from(self.generation())
+                    .ok()
+                    .filter(|generation| *generation > 0)
+                    .ok_or(Error::Denied)?;
+                Ok((environment, generation))
+            }
+            RuntimeAuthorityMode::Host { identity, .. } => Ok((
+                identity.target.vm_environment_id,
+                identity.target.vm_generation,
+            )),
+        }
+    }
+
     pub(crate) fn selection(&self) -> &PlatformProjectionSelection {
         match &self.mode {
             RuntimeAuthorityMode::Pod { initial, .. } => &initial.selection,
@@ -1251,6 +1271,14 @@ mod relay_only_tests {
         );
         host_only.insert(
             codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER,
+            MetadataValue::from_static("1"),
+        );
+        host_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER,
+            MetadataValue::from_static("33333333-3333-4333-8333-333333333333"),
+        );
+        host_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER,
             MetadataValue::from_static("1"),
         );
         assert!(matches!(

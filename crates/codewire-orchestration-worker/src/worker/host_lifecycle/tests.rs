@@ -46,6 +46,7 @@ fn a_create_sends_the_shape_and_the_exact_bytes_the_host_hashes() {
         cpu_millicores: 1500,
         memory_mib: 4096,
         disk_gib: 40,
+        credential_bridge: None,
     })
     .unwrap();
     let operation: proto::HostOperation = buffa::Message::decode(&mut encoded.as_slice()).unwrap();
@@ -81,6 +82,7 @@ fn a_create_never_sends_another_image_or_an_empty_shape() {
         cpu_millicores: cpu,
         memory_mib: 2048,
         disk_gib: 10,
+        credential_bridge: None,
     };
     let custom = spec("example.test/custom:1");
     assert!(create_operation(&request(&custom, 1000)).is_err());

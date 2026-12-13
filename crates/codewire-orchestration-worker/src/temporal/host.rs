@@ -9,9 +9,11 @@ use crate::worker::host_lifecycle::{self, OperationScope};
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Step {
     Create,
+    Setup,
+    RestartSources,
     Change(Change),
-    /// Setup, sources and reconcile: a host environment starts with an empty
-    /// workspace, has no sources yet, and is driven by its host's own reports.
+    /// Reconcile and background checks: a host environment is driven by its
+    /// host's own reports.
     Nothing,
     /// Not available on a host yet: the environment ends in error saying so.
     Unsupported(&'static str),
@@ -35,6 +37,15 @@ pub(super) async fn ran(
             let scope = scope(ctx)?;
             let created = host_lifecycle::create(pool, authority, &scope);
             run_environment_activity(ctx.clone(), created).await?
+        }
+        Step::Setup => {
+            let setup = host_lifecycle::setup(pool, authority);
+            run_environment_activity(ctx.clone(), setup).await?
+        }
+        Step::RestartSources => {
+            let scope = scope(ctx)?;
+            let restarted = host_lifecycle::restart_sources(pool, authority, &scope);
+            run_environment_activity(ctx.clone(), restarted).await?
         }
         Step::Change(change) => {
             let scope = scope(ctx)?;

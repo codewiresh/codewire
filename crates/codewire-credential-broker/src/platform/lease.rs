@@ -20,6 +20,7 @@ pub struct PlatformCredentialLease {
     pub(super) placeholder_failed: bool,
     /// Where a hosted epoch's uses fold; `None` for any other lease.
     pub(super) uses: Option<EpochUses>,
+    pub(super) wire_coordinates: Option<(uuid::Uuid, u64)>,
 }
 
 impl BrokerCredentialLease for PlatformCredentialLease {
@@ -47,5 +48,8 @@ impl BrokerCredentialLease for PlatformCredentialLease {
     }
     fn placeholder_failed(&self) -> bool {
         self.placeholder_failed
+    }
+    fn wire_coordinates(&self) -> Option<(uuid::Uuid, u64)> {
+        self.wire_coordinates
     }
 }

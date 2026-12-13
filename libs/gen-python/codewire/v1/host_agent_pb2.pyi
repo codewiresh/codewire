@@ -192,24 +192,58 @@ class HostOperation(_message.Message):
     def __init__(self, operation_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., local_environment_id: _Optional[str] = ..., expected_generation: _Optional[int] = ..., create: _Optional[_Union[HostCreate, _Mapping]] = ..., start: _Optional[_Union[HostStart, _Mapping]] = ..., stop: _Optional[_Union[HostStop, _Mapping]] = ..., destroy: _Optional[_Union[HostDestroy, _Mapping]] = ...) -> None: ...
 
 class HostCreate(_message.Message):
-    __slots__ = ("vcpus", "memory_mib", "disk_bytes", "docker_disk_bytes", "project_spec_json", "project_spec_sha256")
+    __slots__ = ("vcpus", "memory_mib", "disk_bytes", "docker_disk_bytes", "project_spec_json", "project_spec_sha256", "credential_bridge")
     VCPUS_FIELD_NUMBER: _ClassVar[int]
     MEMORY_MIB_FIELD_NUMBER: _ClassVar[int]
     DISK_BYTES_FIELD_NUMBER: _ClassVar[int]
     DOCKER_DISK_BYTES_FIELD_NUMBER: _ClassVar[int]
     PROJECT_SPEC_JSON_FIELD_NUMBER: _ClassVar[int]
     PROJECT_SPEC_SHA256_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_BRIDGE_FIELD_NUMBER: _ClassVar[int]
     vcpus: int
     memory_mib: int
     disk_bytes: int
     docker_disk_bytes: int
     project_spec_json: bytes
     project_spec_sha256: str
-    def __init__(self, vcpus: _Optional[int] = ..., memory_mib: _Optional[int] = ..., disk_bytes: _Optional[int] = ..., docker_disk_bytes: _Optional[int] = ..., project_spec_json: _Optional[bytes] = ..., project_spec_sha256: _Optional[str] = ...) -> None: ...
+    credential_bridge: HostCredentialBridgeBoot
+    def __init__(self, vcpus: _Optional[int] = ..., memory_mib: _Optional[int] = ..., disk_bytes: _Optional[int] = ..., docker_disk_bytes: _Optional[int] = ..., project_spec_json: _Optional[bytes] = ..., project_spec_sha256: _Optional[str] = ..., credential_bridge: _Optional[_Union[HostCredentialBridgeBoot, _Mapping]] = ...) -> None: ...
 
 class HostStart(_message.Message):
-    __slots__ = ()
-    def __init__(self) -> None: ...
+    __slots__ = ("credential_bridge",)
+    CREDENTIAL_BRIDGE_FIELD_NUMBER: _ClassVar[int]
+    credential_bridge: HostCredentialBridgeBoot
+    def __init__(self, credential_bridge: _Optional[_Union[HostCredentialBridgeBoot, _Mapping]] = ...) -> None: ...
+
+class HostCredentialBridgeBoot(_message.Message):
+    __slots__ = ("managed_credential_clients", "projection_selection_sha256", "intercept", "bound_credential_hosts", "bound_secrets")
+    MANAGED_CREDENTIAL_CLIENTS_FIELD_NUMBER: _ClassVar[int]
+    PROJECTION_SELECTION_SHA256_FIELD_NUMBER: _ClassVar[int]
+    INTERCEPT_FIELD_NUMBER: _ClassVar[int]
+    BOUND_CREDENTIAL_HOSTS_FIELD_NUMBER: _ClassVar[int]
+    BOUND_SECRETS_FIELD_NUMBER: _ClassVar[int]
+    managed_credential_clients: str
+    projection_selection_sha256: str
+    intercept: bool
+    bound_credential_hosts: _containers.RepeatedScalarFieldContainer[str]
+    bound_secrets: _containers.RepeatedCompositeFieldContainer[HostBoundSecret]
+    def __init__(self, managed_credential_clients: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., intercept: _Optional[bool] = ..., bound_credential_hosts: _Optional[_Iterable[str]] = ..., bound_secrets: _Optional[_Iterable[_Union[HostBoundSecret, _Mapping]]] = ...) -> None: ...
+
+class HostBoundSecret(_message.Message):
+    __slots__ = ("path", "key", "binding_id", "binding_generation", "prefix", "hosts")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    BINDING_ID_FIELD_NUMBER: _ClassVar[int]
+    BINDING_GENERATION_FIELD_NUMBER: _ClassVar[int]
+    PREFIX_FIELD_NUMBER: _ClassVar[int]
+    HOSTS_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    key: str
+    binding_id: str
+    binding_generation: int
+    prefix: str
+    hosts: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, path: _Optional[str] = ..., key: _Optional[str] = ..., binding_id: _Optional[str] = ..., binding_generation: _Optional[int] = ..., prefix: _Optional[str] = ..., hosts: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class HostStop(_message.Message):
     __slots__ = ()

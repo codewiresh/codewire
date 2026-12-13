@@ -1330,8 +1330,12 @@ type HostCreate struct {
 	// repositories or an empty workspace: never a path on the host.
 	ProjectSpecJson   []byte `protobuf:"bytes,5,opt,name=project_spec_json,json=projectSpecJson,proto3" json:"project_spec_json,omitempty"`
 	ProjectSpecSha256 string `protobuf:"bytes,6,opt,name=project_spec_sha256,json=projectSpecSha256,proto3" json:"project_spec_sha256,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Material-free credential-bridge boot bindings (capability version 4,
+	// #3609 slice 3b). Present when the environment selects a platform
+	// credential profile or platform application secrets; absent otherwise.
+	CredentialBridge *HostCredentialBridgeBoot `protobuf:"bytes,7,opt,name=credential_bridge,json=credentialBridge,proto3" json:"credential_bridge,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *HostCreate) Reset() {
@@ -1406,10 +1410,21 @@ func (x *HostCreate) GetProjectSpecSha256() string {
 	return ""
 }
 
+func (x *HostCreate) GetCredentialBridge() *HostCredentialBridgeBoot {
+	if x != nil {
+		return x.CredentialBridge
+	}
+	return nil
+}
+
 type HostStart struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Refreshed material-free credential-bridge boot bindings for this start
+	// generation so profile or bound-secret updates made while stopped take
+	// effect on the new boot (capability version 4, #3609 slice 3b).
+	CredentialBridge *HostCredentialBridgeBoot `protobuf:"bytes,1,opt,name=credential_bridge,json=credentialBridge,proto3" json:"credential_bridge,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *HostStart) Reset() {
@@ -1442,6 +1457,183 @@ func (*HostStart) Descriptor() ([]byte, []int) {
 	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{13}
 }
 
+func (x *HostStart) GetCredentialBridge() *HostCredentialBridgeBoot {
+	if x != nil {
+		return x.CredentialBridge
+	}
+	return nil
+}
+
+// Material-free credential-bridge boot configuration for a host-placed VM
+// (capability version 4, #3609 slice 3b). Carries only non-secret client
+// selection, projection digest, and front-door hostname bindings; never
+// provider material, user tokens, or local keyring references.
+type HostCredentialBridgeBoot struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Canonical ManagedCredentialClients::encode() string (e.g. "v1:anthropic,github").
+	ManagedCredentialClients string `protobuf:"bytes,1,opt,name=managed_credential_clients,json=managedCredentialClients,proto3" json:"managed_credential_clients,omitempty"`
+	// Lowercase 64-hex SHA-256 of the platform projection selection, or empty.
+	ProjectionSelectionSha256 string `protobuf:"bytes,2,opt,name=projection_selection_sha256,json=projectionSelectionSha256,proto3" json:"projection_selection_sha256,omitempty"`
+	// Start the local VM supervisor's TLS front door (egress_intercept).
+	Intercept bool `protobuf:"varint,3,opt,name=intercept,proto3" json:"intercept,omitempty"`
+	// Canonical hosts of selected host-bound credentials and registries.
+	BoundCredentialHosts []string `protobuf:"bytes,4,rep,name=bound_credential_hosts,json=boundCredentialHosts,proto3" json:"bound_credential_hosts,omitempty"`
+	// Selected host-bound platform application secrets whose hosts the local
+	// TLS front door binds on port 443.
+	BoundSecrets  []*HostBoundSecret `protobuf:"bytes,5,rep,name=bound_secrets,json=boundSecrets,proto3" json:"bound_secrets,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HostCredentialBridgeBoot) Reset() {
+	*x = HostCredentialBridgeBoot{}
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostCredentialBridgeBoot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostCredentialBridgeBoot) ProtoMessage() {}
+
+func (x *HostCredentialBridgeBoot) ProtoReflect() protoreflect.Message {
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostCredentialBridgeBoot.ProtoReflect.Descriptor instead.
+func (*HostCredentialBridgeBoot) Descriptor() ([]byte, []int) {
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *HostCredentialBridgeBoot) GetManagedCredentialClients() string {
+	if x != nil {
+		return x.ManagedCredentialClients
+	}
+	return ""
+}
+
+func (x *HostCredentialBridgeBoot) GetProjectionSelectionSha256() string {
+	if x != nil {
+		return x.ProjectionSelectionSha256
+	}
+	return ""
+}
+
+func (x *HostCredentialBridgeBoot) GetIntercept() bool {
+	if x != nil {
+		return x.Intercept
+	}
+	return false
+}
+
+func (x *HostCredentialBridgeBoot) GetBoundCredentialHosts() []string {
+	if x != nil {
+		return x.BoundCredentialHosts
+	}
+	return nil
+}
+
+func (x *HostCredentialBridgeBoot) GetBoundSecrets() []*HostBoundSecret {
+	if x != nil {
+		return x.BoundSecrets
+	}
+	return nil
+}
+
+type HostBoundSecret struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Path              string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Key               string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	BindingId         string                 `protobuf:"bytes,3,opt,name=binding_id,json=bindingId,proto3" json:"binding_id,omitempty"`
+	BindingGeneration uint64                 `protobuf:"varint,4,opt,name=binding_generation,json=bindingGeneration,proto3" json:"binding_generation,omitempty"`
+	Prefix            *string                `protobuf:"bytes,5,opt,name=prefix,proto3,oneof" json:"prefix,omitempty"`
+	Hosts             []string               `protobuf:"bytes,6,rep,name=hosts,proto3" json:"hosts,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *HostBoundSecret) Reset() {
+	*x = HostBoundSecret{}
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostBoundSecret) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostBoundSecret) ProtoMessage() {}
+
+func (x *HostBoundSecret) ProtoReflect() protoreflect.Message {
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostBoundSecret.ProtoReflect.Descriptor instead.
+func (*HostBoundSecret) Descriptor() ([]byte, []int) {
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *HostBoundSecret) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *HostBoundSecret) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *HostBoundSecret) GetBindingId() string {
+	if x != nil {
+		return x.BindingId
+	}
+	return ""
+}
+
+func (x *HostBoundSecret) GetBindingGeneration() uint64 {
+	if x != nil {
+		return x.BindingGeneration
+	}
+	return 0
+}
+
+func (x *HostBoundSecret) GetPrefix() string {
+	if x != nil && x.Prefix != nil {
+		return *x.Prefix
+	}
+	return ""
+}
+
+func (x *HostBoundSecret) GetHosts() []string {
+	if x != nil {
+		return x.Hosts
+	}
+	return nil
+}
+
 type HostStop struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -1450,7 +1642,7 @@ type HostStop struct {
 
 func (x *HostStop) Reset() {
 	*x = HostStop{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[14]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1462,7 +1654,7 @@ func (x *HostStop) String() string {
 func (*HostStop) ProtoMessage() {}
 
 func (x *HostStop) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[14]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1475,7 +1667,7 @@ func (x *HostStop) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostStop.ProtoReflect.Descriptor instead.
 func (*HostStop) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{14}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{16}
 }
 
 // Stops the VM and removes it and its disks. An environment the host no
@@ -1488,7 +1680,7 @@ type HostDestroy struct {
 
 func (x *HostDestroy) Reset() {
 	*x = HostDestroy{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[15]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1500,7 +1692,7 @@ func (x *HostDestroy) String() string {
 func (*HostDestroy) ProtoMessage() {}
 
 func (x *HostDestroy) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[15]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1513,7 +1705,7 @@ func (x *HostDestroy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostDestroy.ProtoReflect.Descriptor instead.
 func (*HostDestroy) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{15}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{17}
 }
 
 // A stage an operation reached, as it runs. Advisory: only the result
@@ -1531,7 +1723,7 @@ type HostOperationProgress struct {
 
 func (x *HostOperationProgress) Reset() {
 	*x = HostOperationProgress{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[16]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1543,7 +1735,7 @@ func (x *HostOperationProgress) String() string {
 func (*HostOperationProgress) ProtoMessage() {}
 
 func (x *HostOperationProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[16]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1556,7 +1748,7 @@ func (x *HostOperationProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostOperationProgress.ProtoReflect.Descriptor instead.
 func (*HostOperationProgress) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{16}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *HostOperationProgress) GetOperationId() string {
@@ -1597,7 +1789,7 @@ type HostOperationResult struct {
 
 func (x *HostOperationResult) Reset() {
 	*x = HostOperationResult{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[17]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1609,7 +1801,7 @@ func (x *HostOperationResult) String() string {
 func (*HostOperationResult) ProtoMessage() {}
 
 func (x *HostOperationResult) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[17]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1622,7 +1814,7 @@ func (x *HostOperationResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostOperationResult.ProtoReflect.Descriptor instead.
 func (*HostOperationResult) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{17}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *HostOperationResult) GetOperationId() string {
@@ -1703,7 +1895,7 @@ type HostOperationFailure struct {
 
 func (x *HostOperationFailure) Reset() {
 	*x = HostOperationFailure{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[18]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1715,7 +1907,7 @@ func (x *HostOperationFailure) String() string {
 func (*HostOperationFailure) ProtoMessage() {}
 
 func (x *HostOperationFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[18]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1728,7 +1920,7 @@ func (x *HostOperationFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostOperationFailure.ProtoReflect.Descriptor instead.
 func (*HostOperationFailure) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{18}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *HostOperationFailure) GetCode() string {
@@ -1755,7 +1947,7 @@ type HostStaleGeneration struct {
 
 func (x *HostStaleGeneration) Reset() {
 	*x = HostStaleGeneration{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[19]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1767,7 +1959,7 @@ func (x *HostStaleGeneration) String() string {
 func (*HostStaleGeneration) ProtoMessage() {}
 
 func (x *HostStaleGeneration) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[19]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1780,7 +1972,7 @@ func (x *HostStaleGeneration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostStaleGeneration.ProtoReflect.Descriptor instead.
 func (*HostStaleGeneration) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{19}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *HostStaleGeneration) GetExpectedGeneration() uint64 {
@@ -1819,7 +2011,7 @@ type HostEnvironmentObservation struct {
 
 func (x *HostEnvironmentObservation) Reset() {
 	*x = HostEnvironmentObservation{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[20]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1831,7 +2023,7 @@ func (x *HostEnvironmentObservation) String() string {
 func (*HostEnvironmentObservation) ProtoMessage() {}
 
 func (x *HostEnvironmentObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[20]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1844,7 +2036,7 @@ func (x *HostEnvironmentObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostEnvironmentObservation.ProtoReflect.Descriptor instead.
 func (*HostEnvironmentObservation) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{20}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *HostEnvironmentObservation) GetEnvironmentId() string {
@@ -1928,7 +2120,7 @@ type HostOpenTunnel struct {
 
 func (x *HostOpenTunnel) Reset() {
 	*x = HostOpenTunnel{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[21]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1940,7 +2132,7 @@ func (x *HostOpenTunnel) String() string {
 func (*HostOpenTunnel) ProtoMessage() {}
 
 func (x *HostOpenTunnel) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[21]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1953,7 +2145,7 @@ func (x *HostOpenTunnel) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostOpenTunnel.ProtoReflect.Descriptor instead.
 func (*HostOpenTunnel) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{21}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *HostOpenTunnel) GetTunnelId() string {
@@ -2013,7 +2205,7 @@ type OpenHostTunnelRequest struct {
 
 func (x *OpenHostTunnelRequest) Reset() {
 	*x = OpenHostTunnelRequest{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[22]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2025,7 +2217,7 @@ func (x *OpenHostTunnelRequest) String() string {
 func (*OpenHostTunnelRequest) ProtoMessage() {}
 
 func (x *OpenHostTunnelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[22]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2038,7 +2230,7 @@ func (x *OpenHostTunnelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenHostTunnelRequest.ProtoReflect.Descriptor instead.
 func (*OpenHostTunnelRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{22}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *OpenHostTunnelRequest) GetInput() isOpenHostTunnelRequest_Input {
@@ -2124,7 +2316,7 @@ type OpenHostTunnelResponse struct {
 
 func (x *OpenHostTunnelResponse) Reset() {
 	*x = OpenHostTunnelResponse{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[23]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2136,7 +2328,7 @@ func (x *OpenHostTunnelResponse) String() string {
 func (*OpenHostTunnelResponse) ProtoMessage() {}
 
 func (x *OpenHostTunnelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[23]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2149,7 +2341,7 @@ func (x *OpenHostTunnelResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenHostTunnelResponse.ProtoReflect.Descriptor instead.
 func (*OpenHostTunnelResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{23}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *OpenHostTunnelResponse) GetOutput() isOpenHostTunnelResponse_Output {
@@ -2190,7 +2382,7 @@ type HostTunnelOpen struct {
 
 func (x *HostTunnelOpen) Reset() {
 	*x = HostTunnelOpen{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[24]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2202,7 +2394,7 @@ func (x *HostTunnelOpen) String() string {
 func (*HostTunnelOpen) ProtoMessage() {}
 
 func (x *HostTunnelOpen) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[24]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2215,7 +2407,7 @@ func (x *HostTunnelOpen) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostTunnelOpen.ProtoReflect.Descriptor instead.
 func (*HostTunnelOpen) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{24}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *HostTunnelOpen) GetHostId() string {
@@ -2253,7 +2445,7 @@ type HostTunnelReady struct {
 
 func (x *HostTunnelReady) Reset() {
 	*x = HostTunnelReady{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[25]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2265,7 +2457,7 @@ func (x *HostTunnelReady) String() string {
 func (*HostTunnelReady) ProtoMessage() {}
 
 func (x *HostTunnelReady) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[25]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2278,7 +2470,7 @@ func (x *HostTunnelReady) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostTunnelReady.ProtoReflect.Descriptor instead.
 func (*HostTunnelReady) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{25}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *HostTunnelReady) GetDaemonCapability() string {
@@ -2305,7 +2497,7 @@ type HostAccessRefresh struct {
 
 func (x *HostAccessRefresh) Reset() {
 	*x = HostAccessRefresh{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[26]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2317,7 +2509,7 @@ func (x *HostAccessRefresh) String() string {
 func (*HostAccessRefresh) ProtoMessage() {}
 
 func (x *HostAccessRefresh) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[26]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2330,7 +2522,7 @@ func (x *HostAccessRefresh) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostAccessRefresh.ProtoReflect.Descriptor instead.
 func (*HostAccessRefresh) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{26}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *HostAccessRefresh) GetRequestId() string {
@@ -2392,7 +2584,7 @@ type HostAccessGrant struct {
 
 func (x *HostAccessGrant) Reset() {
 	*x = HostAccessGrant{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[27]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2404,7 +2596,7 @@ func (x *HostAccessGrant) String() string {
 func (*HostAccessGrant) ProtoMessage() {}
 
 func (x *HostAccessGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[27]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2417,7 +2609,7 @@ func (x *HostAccessGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostAccessGrant.ProtoReflect.Descriptor instead.
 func (*HostAccessGrant) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{27}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *HostAccessGrant) GetRequestId() string {
@@ -2482,7 +2674,7 @@ type HostMeshAttachment struct {
 
 func (x *HostMeshAttachment) Reset() {
 	*x = HostMeshAttachment{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[28]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2494,7 +2686,7 @@ func (x *HostMeshAttachment) String() string {
 func (*HostMeshAttachment) ProtoMessage() {}
 
 func (x *HostMeshAttachment) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[28]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2507,7 +2699,7 @@ func (x *HostMeshAttachment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostMeshAttachment.ProtoReflect.Descriptor instead.
 func (*HostMeshAttachment) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{28}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *HostMeshAttachment) GetMeshUrl() string {
@@ -2555,7 +2747,7 @@ type HostKeyRecord struct {
 
 func (x *HostKeyRecord) Reset() {
 	*x = HostKeyRecord{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[29]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2567,7 +2759,7 @@ func (x *HostKeyRecord) String() string {
 func (*HostKeyRecord) ProtoMessage() {}
 
 func (x *HostKeyRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[29]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2580,7 +2772,7 @@ func (x *HostKeyRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostKeyRecord.ProtoReflect.Descriptor instead.
 func (*HostKeyRecord) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{29}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *HostKeyRecord) GetRequestId() string {
@@ -2627,7 +2819,7 @@ type HostKeyRecorded struct {
 
 func (x *HostKeyRecorded) Reset() {
 	*x = HostKeyRecorded{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[30]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2639,7 +2831,7 @@ func (x *HostKeyRecorded) String() string {
 func (*HostKeyRecorded) ProtoMessage() {}
 
 func (x *HostKeyRecorded) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[30]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2652,7 +2844,7 @@ func (x *HostKeyRecorded) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostKeyRecorded.ProtoReflect.Descriptor instead.
 func (*HostKeyRecorded) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{30}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *HostKeyRecorded) GetRequestId() string {
@@ -2682,7 +2874,7 @@ type HostPeerRelayAllocate struct {
 
 func (x *HostPeerRelayAllocate) Reset() {
 	*x = HostPeerRelayAllocate{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[31]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2694,7 +2886,7 @@ func (x *HostPeerRelayAllocate) String() string {
 func (*HostPeerRelayAllocate) ProtoMessage() {}
 
 func (x *HostPeerRelayAllocate) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[31]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2707,7 +2899,7 @@ func (x *HostPeerRelayAllocate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostPeerRelayAllocate.ProtoReflect.Descriptor instead.
 func (*HostPeerRelayAllocate) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{31}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *HostPeerRelayAllocate) GetRequestId() string {
@@ -2770,7 +2962,7 @@ type HostPeerRelayAllocation struct {
 
 func (x *HostPeerRelayAllocation) Reset() {
 	*x = HostPeerRelayAllocation{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[32]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2782,7 +2974,7 @@ func (x *HostPeerRelayAllocation) String() string {
 func (*HostPeerRelayAllocation) ProtoMessage() {}
 
 func (x *HostPeerRelayAllocation) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[32]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2795,7 +2987,7 @@ func (x *HostPeerRelayAllocation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostPeerRelayAllocation.ProtoReflect.Descriptor instead.
 func (*HostPeerRelayAllocation) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{32}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *HostPeerRelayAllocation) GetRequestId() string {
@@ -2878,7 +3070,7 @@ type HostAccessRefusal struct {
 
 func (x *HostAccessRefusal) Reset() {
 	*x = HostAccessRefusal{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[33]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2890,7 +3082,7 @@ func (x *HostAccessRefusal) String() string {
 func (*HostAccessRefusal) ProtoMessage() {}
 
 func (x *HostAccessRefusal) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[33]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2903,7 +3095,7 @@ func (x *HostAccessRefusal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostAccessRefusal.ProtoReflect.Descriptor instead.
 func (*HostAccessRefusal) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{33}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *HostAccessRefusal) GetRequestId() string {
@@ -2942,7 +3134,7 @@ type HostSandboxApiTokenRequest struct {
 
 func (x *HostSandboxApiTokenRequest) Reset() {
 	*x = HostSandboxApiTokenRequest{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[34]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2954,7 +3146,7 @@ func (x *HostSandboxApiTokenRequest) String() string {
 func (*HostSandboxApiTokenRequest) ProtoMessage() {}
 
 func (x *HostSandboxApiTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[34]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2967,7 +3159,7 @@ func (x *HostSandboxApiTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostSandboxApiTokenRequest.ProtoReflect.Descriptor instead.
 func (*HostSandboxApiTokenRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{34}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *HostSandboxApiTokenRequest) GetRequestId() string {
@@ -3013,7 +3205,7 @@ type HostSandboxApiTokenGrant struct {
 
 func (x *HostSandboxApiTokenGrant) Reset() {
 	*x = HostSandboxApiTokenGrant{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[35]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3025,7 +3217,7 @@ func (x *HostSandboxApiTokenGrant) String() string {
 func (*HostSandboxApiTokenGrant) ProtoMessage() {}
 
 func (x *HostSandboxApiTokenGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[35]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3038,7 +3230,7 @@ func (x *HostSandboxApiTokenGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostSandboxApiTokenGrant.ProtoReflect.Descriptor instead.
 func (*HostSandboxApiTokenGrant) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{35}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *HostSandboxApiTokenGrant) GetRequestId() string {
@@ -3104,7 +3296,7 @@ type HostMeshEnrollmentRequest struct {
 
 func (x *HostMeshEnrollmentRequest) Reset() {
 	*x = HostMeshEnrollmentRequest{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[36]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3116,7 +3308,7 @@ func (x *HostMeshEnrollmentRequest) String() string {
 func (*HostMeshEnrollmentRequest) ProtoMessage() {}
 
 func (x *HostMeshEnrollmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[36]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3129,7 +3321,7 @@ func (x *HostMeshEnrollmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostMeshEnrollmentRequest.ProtoReflect.Descriptor instead.
 func (*HostMeshEnrollmentRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{36}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *HostMeshEnrollmentRequest) GetRequestId() string {
@@ -3172,7 +3364,7 @@ type HostMeshEnrollmentGrant struct {
 
 func (x *HostMeshEnrollmentGrant) Reset() {
 	*x = HostMeshEnrollmentGrant{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[37]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3184,7 +3376,7 @@ func (x *HostMeshEnrollmentGrant) String() string {
 func (*HostMeshEnrollmentGrant) ProtoMessage() {}
 
 func (x *HostMeshEnrollmentGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[37]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3197,7 +3389,7 @@ func (x *HostMeshEnrollmentGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostMeshEnrollmentGrant.ProtoReflect.Descriptor instead.
 func (*HostMeshEnrollmentGrant) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{37}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *HostMeshEnrollmentGrant) GetRequestId() string {
@@ -3243,7 +3435,7 @@ type HostMeshAttachmentReport struct {
 
 func (x *HostMeshAttachmentReport) Reset() {
 	*x = HostMeshAttachmentReport{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[38]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3255,7 +3447,7 @@ func (x *HostMeshAttachmentReport) String() string {
 func (*HostMeshAttachmentReport) ProtoMessage() {}
 
 func (x *HostMeshAttachmentReport) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[38]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3268,7 +3460,7 @@ func (x *HostMeshAttachmentReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostMeshAttachmentReport.ProtoReflect.Descriptor instead.
 func (*HostMeshAttachmentReport) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{38}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *HostMeshAttachmentReport) GetRequestId() string {
@@ -3315,7 +3507,7 @@ type HostMeshAttachmentRecorded struct {
 
 func (x *HostMeshAttachmentRecorded) Reset() {
 	*x = HostMeshAttachmentRecorded{}
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[39]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3327,7 +3519,7 @@ func (x *HostMeshAttachmentRecorded) String() string {
 func (*HostMeshAttachmentRecorded) ProtoMessage() {}
 
 func (x *HostMeshAttachmentRecorded) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_host_agent_proto_msgTypes[39]
+	mi := &file_codewire_v1_host_agent_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3340,7 +3532,7 @@ func (x *HostMeshAttachmentRecorded) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostMeshAttachmentRecorded.ProtoReflect.Descriptor instead.
 func (*HostMeshAttachmentRecorded) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{39}
+	return file_codewire_v1_host_agent_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *HostMeshAttachmentRecorded) GetRequestId() string {
@@ -3551,7 +3743,7 @@ var file_codewire_v1_host_agent_proto_rawDesc = string([]byte{
 	0x20, 0x01, 0x28, 0x0b, 0x32, 0x18, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e,
 	0x76, 0x31, 0x2e, 0x48, 0x6f, 0x73, 0x74, 0x44, 0x65, 0x73, 0x74, 0x72, 0x6f, 0x79, 0x48, 0x00,
 	0x52, 0x07, 0x64, 0x65, 0x73, 0x74, 0x72, 0x6f, 0x79, 0x42, 0x06, 0x0a, 0x04, 0x6b, 0x69, 0x6e,
-	0x64, 0x22, 0xe8, 0x01, 0x0a, 0x0a, 0x48, 0x6f, 0x73, 0x74, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65,
+	0x64, 0x22, 0xbc, 0x02, 0x0a, 0x0a, 0x48, 0x6f, 0x73, 0x74, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65,
 	0x12, 0x14, 0x0a, 0x05, 0x76, 0x63, 0x70, 0x75, 0x73, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0d, 0x52,
 	0x05, 0x76, 0x63, 0x70, 0x75, 0x73, 0x12, 0x1d, 0x0a, 0x0a, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79,
 	0x5f, 0x6d, 0x69, 0x62, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x09, 0x6d, 0x65, 0x6d, 0x6f,
@@ -3565,8 +3757,50 @@ var file_codewire_v1_host_agent_proto_rawDesc = string([]byte{
 	0x6a, 0x65, 0x63, 0x74, 0x53, 0x70, 0x65, 0x63, 0x4a, 0x73, 0x6f, 0x6e, 0x12, 0x2e, 0x0a, 0x13,
 	0x70, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x5f, 0x73, 0x70, 0x65, 0x63, 0x5f, 0x73, 0x68, 0x61,
 	0x32, 0x35, 0x36, 0x18, 0x06, 0x20, 0x01, 0x28, 0x09, 0x52, 0x11, 0x70, 0x72, 0x6f, 0x6a, 0x65,
-	0x63, 0x74, 0x53, 0x70, 0x65, 0x63, 0x53, 0x68, 0x61, 0x32, 0x35, 0x36, 0x22, 0x0b, 0x0a, 0x09,
-	0x48, 0x6f, 0x73, 0x74, 0x53, 0x74, 0x61, 0x72, 0x74, 0x22, 0x0a, 0x0a, 0x08, 0x48, 0x6f, 0x73,
+	0x63, 0x74, 0x53, 0x70, 0x65, 0x63, 0x53, 0x68, 0x61, 0x32, 0x35, 0x36, 0x12, 0x52, 0x0a, 0x11,
+	0x63, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x5f, 0x62, 0x72, 0x69, 0x64, 0x67,
+	0x65, 0x18, 0x07, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x25, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69,
+	0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x48, 0x6f, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e,
+	0x74, 0x69, 0x61, 0x6c, 0x42, 0x72, 0x69, 0x64, 0x67, 0x65, 0x42, 0x6f, 0x6f, 0x74, 0x52, 0x10,
+	0x63, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x42, 0x72, 0x69, 0x64, 0x67, 0x65,
+	0x22, 0x5f, 0x0a, 0x09, 0x48, 0x6f, 0x73, 0x74, 0x53, 0x74, 0x61, 0x72, 0x74, 0x12, 0x52, 0x0a,
+	0x11, 0x63, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x5f, 0x62, 0x72, 0x69, 0x64,
+	0x67, 0x65, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x25, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77,
+	0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x48, 0x6f, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65,
+	0x6e, 0x74, 0x69, 0x61, 0x6c, 0x42, 0x72, 0x69, 0x64, 0x67, 0x65, 0x42, 0x6f, 0x6f, 0x74, 0x52,
+	0x10, 0x63, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x42, 0x72, 0x69, 0x64, 0x67,
+	0x65, 0x22, 0xaf, 0x02, 0x0a, 0x18, 0x48, 0x6f, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e,
+	0x74, 0x69, 0x61, 0x6c, 0x42, 0x72, 0x69, 0x64, 0x67, 0x65, 0x42, 0x6f, 0x6f, 0x74, 0x12, 0x3c,
+	0x0a, 0x1a, 0x6d, 0x61, 0x6e, 0x61, 0x67, 0x65, 0x64, 0x5f, 0x63, 0x72, 0x65, 0x64, 0x65, 0x6e,
+	0x74, 0x69, 0x61, 0x6c, 0x5f, 0x63, 0x6c, 0x69, 0x65, 0x6e, 0x74, 0x73, 0x18, 0x01, 0x20, 0x01,
+	0x28, 0x09, 0x52, 0x18, 0x6d, 0x61, 0x6e, 0x61, 0x67, 0x65, 0x64, 0x43, 0x72, 0x65, 0x64, 0x65,
+	0x6e, 0x74, 0x69, 0x61, 0x6c, 0x43, 0x6c, 0x69, 0x65, 0x6e, 0x74, 0x73, 0x12, 0x3e, 0x0a, 0x1b,
+	0x70, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x73, 0x65, 0x6c, 0x65, 0x63,
+	0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x73, 0x68, 0x61, 0x32, 0x35, 0x36, 0x18, 0x02, 0x20, 0x01, 0x28,
+	0x09, 0x52, 0x19, 0x70, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x65, 0x6c,
+	0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x68, 0x61, 0x32, 0x35, 0x36, 0x12, 0x1c, 0x0a, 0x09,
+	0x69, 0x6e, 0x74, 0x65, 0x72, 0x63, 0x65, 0x70, 0x74, 0x18, 0x03, 0x20, 0x01, 0x28, 0x08, 0x52,
+	0x09, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x63, 0x65, 0x70, 0x74, 0x12, 0x34, 0x0a, 0x16, 0x62, 0x6f,
+	0x75, 0x6e, 0x64, 0x5f, 0x63, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x5f, 0x68,
+	0x6f, 0x73, 0x74, 0x73, 0x18, 0x04, 0x20, 0x03, 0x28, 0x09, 0x52, 0x14, 0x62, 0x6f, 0x75, 0x6e,
+	0x64, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x48, 0x6f, 0x73, 0x74, 0x73,
+	0x12, 0x41, 0x0a, 0x0d, 0x62, 0x6f, 0x75, 0x6e, 0x64, 0x5f, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74,
+	0x73, 0x18, 0x05, 0x20, 0x03, 0x28, 0x0b, 0x32, 0x1c, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69,
+	0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x48, 0x6f, 0x73, 0x74, 0x42, 0x6f, 0x75, 0x6e, 0x64, 0x53,
+	0x65, 0x63, 0x72, 0x65, 0x74, 0x52, 0x0c, 0x62, 0x6f, 0x75, 0x6e, 0x64, 0x53, 0x65, 0x63, 0x72,
+	0x65, 0x74, 0x73, 0x22, 0xc3, 0x01, 0x0a, 0x0f, 0x48, 0x6f, 0x73, 0x74, 0x42, 0x6f, 0x75, 0x6e,
+	0x64, 0x53, 0x65, 0x63, 0x72, 0x65, 0x74, 0x12, 0x12, 0x0a, 0x04, 0x70, 0x61, 0x74, 0x68, 0x18,
+	0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x04, 0x70, 0x61, 0x74, 0x68, 0x12, 0x10, 0x0a, 0x03, 0x6b,
+	0x65, 0x79, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x03, 0x6b, 0x65, 0x79, 0x12, 0x1d, 0x0a,
+	0x0a, 0x62, 0x69, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x5f, 0x69, 0x64, 0x18, 0x03, 0x20, 0x01, 0x28,
+	0x09, 0x52, 0x09, 0x62, 0x69, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x49, 0x64, 0x12, 0x2d, 0x0a, 0x12,
+	0x62, 0x69, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x5f, 0x67, 0x65, 0x6e, 0x65, 0x72, 0x61, 0x74, 0x69,
+	0x6f, 0x6e, 0x18, 0x04, 0x20, 0x01, 0x28, 0x04, 0x52, 0x11, 0x62, 0x69, 0x6e, 0x64, 0x69, 0x6e,
+	0x67, 0x47, 0x65, 0x6e, 0x65, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x1b, 0x0a, 0x06, 0x70,
+	0x72, 0x65, 0x66, 0x69, 0x78, 0x18, 0x05, 0x20, 0x01, 0x28, 0x09, 0x48, 0x00, 0x52, 0x06, 0x70,
+	0x72, 0x65, 0x66, 0x69, 0x78, 0x88, 0x01, 0x01, 0x12, 0x14, 0x0a, 0x05, 0x68, 0x6f, 0x73, 0x74,
+	0x73, 0x18, 0x06, 0x20, 0x03, 0x28, 0x09, 0x52, 0x05, 0x68, 0x6f, 0x73, 0x74, 0x73, 0x42, 0x09,
+	0x0a, 0x07, 0x5f, 0x70, 0x72, 0x65, 0x66, 0x69, 0x78, 0x22, 0x0a, 0x0a, 0x08, 0x48, 0x6f, 0x73,
 	0x74, 0x53, 0x74, 0x6f, 0x70, 0x22, 0x0d, 0x0a, 0x0b, 0x48, 0x6f, 0x73, 0x74, 0x44, 0x65, 0x73,
 	0x74, 0x72, 0x6f, 0x79, 0x22, 0x6c, 0x0a, 0x15, 0x48, 0x6f, 0x73, 0x74, 0x4f, 0x70, 0x65, 0x72,
 	0x61, 0x74, 0x69, 0x6f, 0x6e, 0x50, 0x72, 0x6f, 0x67, 0x72, 0x65, 0x73, 0x73, 0x12, 0x21, 0x0a,
@@ -3920,7 +4154,7 @@ func file_codewire_v1_host_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_codewire_v1_host_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_codewire_v1_host_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
+var file_codewire_v1_host_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_codewire_v1_host_agent_proto_goTypes = []any{
 	(HostEnvironmentState)(0),          // 0: codewire.v1.HostEnvironmentState
 	(HostTunnelKind)(0),                // 1: codewire.v1.HostTunnelKind
@@ -3939,88 +4173,93 @@ var file_codewire_v1_host_agent_proto_goTypes = []any{
 	(*HostOperation)(nil),              // 14: codewire.v1.HostOperation
 	(*HostCreate)(nil),                 // 15: codewire.v1.HostCreate
 	(*HostStart)(nil),                  // 16: codewire.v1.HostStart
-	(*HostStop)(nil),                   // 17: codewire.v1.HostStop
-	(*HostDestroy)(nil),                // 18: codewire.v1.HostDestroy
-	(*HostOperationProgress)(nil),      // 19: codewire.v1.HostOperationProgress
-	(*HostOperationResult)(nil),        // 20: codewire.v1.HostOperationResult
-	(*HostOperationFailure)(nil),       // 21: codewire.v1.HostOperationFailure
-	(*HostStaleGeneration)(nil),        // 22: codewire.v1.HostStaleGeneration
-	(*HostEnvironmentObservation)(nil), // 23: codewire.v1.HostEnvironmentObservation
-	(*HostOpenTunnel)(nil),             // 24: codewire.v1.HostOpenTunnel
-	(*OpenHostTunnelRequest)(nil),      // 25: codewire.v1.OpenHostTunnelRequest
-	(*OpenHostTunnelResponse)(nil),     // 26: codewire.v1.OpenHostTunnelResponse
-	(*HostTunnelOpen)(nil),             // 27: codewire.v1.HostTunnelOpen
-	(*HostTunnelReady)(nil),            // 28: codewire.v1.HostTunnelReady
-	(*HostAccessRefresh)(nil),          // 29: codewire.v1.HostAccessRefresh
-	(*HostAccessGrant)(nil),            // 30: codewire.v1.HostAccessGrant
-	(*HostMeshAttachment)(nil),         // 31: codewire.v1.HostMeshAttachment
-	(*HostKeyRecord)(nil),              // 32: codewire.v1.HostKeyRecord
-	(*HostKeyRecorded)(nil),            // 33: codewire.v1.HostKeyRecorded
-	(*HostPeerRelayAllocate)(nil),      // 34: codewire.v1.HostPeerRelayAllocate
-	(*HostPeerRelayAllocation)(nil),    // 35: codewire.v1.HostPeerRelayAllocation
-	(*HostAccessRefusal)(nil),          // 36: codewire.v1.HostAccessRefusal
-	(*HostSandboxApiTokenRequest)(nil), // 37: codewire.v1.HostSandboxApiTokenRequest
-	(*HostSandboxApiTokenGrant)(nil),   // 38: codewire.v1.HostSandboxApiTokenGrant
-	(*HostMeshEnrollmentRequest)(nil),  // 39: codewire.v1.HostMeshEnrollmentRequest
-	(*HostMeshEnrollmentGrant)(nil),    // 40: codewire.v1.HostMeshEnrollmentGrant
-	(*HostMeshAttachmentReport)(nil),   // 41: codewire.v1.HostMeshAttachmentReport
-	(*HostMeshAttachmentRecorded)(nil), // 42: codewire.v1.HostMeshAttachmentRecorded
-	(HostPlatform)(0),                  // 43: codewire.v1.HostPlatform
+	(*HostCredentialBridgeBoot)(nil),   // 17: codewire.v1.HostCredentialBridgeBoot
+	(*HostBoundSecret)(nil),            // 18: codewire.v1.HostBoundSecret
+	(*HostStop)(nil),                   // 19: codewire.v1.HostStop
+	(*HostDestroy)(nil),                // 20: codewire.v1.HostDestroy
+	(*HostOperationProgress)(nil),      // 21: codewire.v1.HostOperationProgress
+	(*HostOperationResult)(nil),        // 22: codewire.v1.HostOperationResult
+	(*HostOperationFailure)(nil),       // 23: codewire.v1.HostOperationFailure
+	(*HostStaleGeneration)(nil),        // 24: codewire.v1.HostStaleGeneration
+	(*HostEnvironmentObservation)(nil), // 25: codewire.v1.HostEnvironmentObservation
+	(*HostOpenTunnel)(nil),             // 26: codewire.v1.HostOpenTunnel
+	(*OpenHostTunnelRequest)(nil),      // 27: codewire.v1.OpenHostTunnelRequest
+	(*OpenHostTunnelResponse)(nil),     // 28: codewire.v1.OpenHostTunnelResponse
+	(*HostTunnelOpen)(nil),             // 29: codewire.v1.HostTunnelOpen
+	(*HostTunnelReady)(nil),            // 30: codewire.v1.HostTunnelReady
+	(*HostAccessRefresh)(nil),          // 31: codewire.v1.HostAccessRefresh
+	(*HostAccessGrant)(nil),            // 32: codewire.v1.HostAccessGrant
+	(*HostMeshAttachment)(nil),         // 33: codewire.v1.HostMeshAttachment
+	(*HostKeyRecord)(nil),              // 34: codewire.v1.HostKeyRecord
+	(*HostKeyRecorded)(nil),            // 35: codewire.v1.HostKeyRecorded
+	(*HostPeerRelayAllocate)(nil),      // 36: codewire.v1.HostPeerRelayAllocate
+	(*HostPeerRelayAllocation)(nil),    // 37: codewire.v1.HostPeerRelayAllocation
+	(*HostAccessRefusal)(nil),          // 38: codewire.v1.HostAccessRefusal
+	(*HostSandboxApiTokenRequest)(nil), // 39: codewire.v1.HostSandboxApiTokenRequest
+	(*HostSandboxApiTokenGrant)(nil),   // 40: codewire.v1.HostSandboxApiTokenGrant
+	(*HostMeshEnrollmentRequest)(nil),  // 41: codewire.v1.HostMeshEnrollmentRequest
+	(*HostMeshEnrollmentGrant)(nil),    // 42: codewire.v1.HostMeshEnrollmentGrant
+	(*HostMeshAttachmentReport)(nil),   // 43: codewire.v1.HostMeshAttachmentReport
+	(*HostMeshAttachmentRecorded)(nil), // 44: codewire.v1.HostMeshAttachmentRecorded
+	(HostPlatform)(0),                  // 45: codewire.v1.HostPlatform
 }
 var file_codewire_v1_host_agent_proto_depIdxs = []int32{
 	5,  // 0: codewire.v1.AttachHostRequest.open:type_name -> codewire.v1.HostAttachOpen
 	7,  // 1: codewire.v1.AttachHostRequest.proof:type_name -> codewire.v1.HostAttachProof
 	9,  // 2: codewire.v1.AttachHostRequest.hello:type_name -> codewire.v1.HostHello
 	10, // 3: codewire.v1.AttachHostRequest.ping:type_name -> codewire.v1.HostPing
-	19, // 4: codewire.v1.AttachHostRequest.operation_progress:type_name -> codewire.v1.HostOperationProgress
-	20, // 5: codewire.v1.AttachHostRequest.operation_result:type_name -> codewire.v1.HostOperationResult
-	23, // 6: codewire.v1.AttachHostRequest.environment_observed:type_name -> codewire.v1.HostEnvironmentObservation
-	29, // 7: codewire.v1.AttachHostRequest.access_refresh:type_name -> codewire.v1.HostAccessRefresh
-	32, // 8: codewire.v1.AttachHostRequest.host_key_record:type_name -> codewire.v1.HostKeyRecord
-	34, // 9: codewire.v1.AttachHostRequest.peer_relay_allocate:type_name -> codewire.v1.HostPeerRelayAllocate
-	37, // 10: codewire.v1.AttachHostRequest.sandbox_api_token_request:type_name -> codewire.v1.HostSandboxApiTokenRequest
-	39, // 11: codewire.v1.AttachHostRequest.mesh_enrollment_request:type_name -> codewire.v1.HostMeshEnrollmentRequest
-	41, // 12: codewire.v1.AttachHostRequest.mesh_attachment_report:type_name -> codewire.v1.HostMeshAttachmentReport
+	21, // 4: codewire.v1.AttachHostRequest.operation_progress:type_name -> codewire.v1.HostOperationProgress
+	22, // 5: codewire.v1.AttachHostRequest.operation_result:type_name -> codewire.v1.HostOperationResult
+	25, // 6: codewire.v1.AttachHostRequest.environment_observed:type_name -> codewire.v1.HostEnvironmentObservation
+	31, // 7: codewire.v1.AttachHostRequest.access_refresh:type_name -> codewire.v1.HostAccessRefresh
+	34, // 8: codewire.v1.AttachHostRequest.host_key_record:type_name -> codewire.v1.HostKeyRecord
+	36, // 9: codewire.v1.AttachHostRequest.peer_relay_allocate:type_name -> codewire.v1.HostPeerRelayAllocate
+	39, // 10: codewire.v1.AttachHostRequest.sandbox_api_token_request:type_name -> codewire.v1.HostSandboxApiTokenRequest
+	41, // 11: codewire.v1.AttachHostRequest.mesh_enrollment_request:type_name -> codewire.v1.HostMeshEnrollmentRequest
+	43, // 12: codewire.v1.AttachHostRequest.mesh_attachment_report:type_name -> codewire.v1.HostMeshAttachmentReport
 	6,  // 13: codewire.v1.AttachHostResponse.challenge:type_name -> codewire.v1.HostChallenge
 	8,  // 14: codewire.v1.AttachHostResponse.attached:type_name -> codewire.v1.HostAttached
 	11, // 15: codewire.v1.AttachHostResponse.pong:type_name -> codewire.v1.HostPong
 	12, // 16: codewire.v1.AttachHostResponse.revoked:type_name -> codewire.v1.HostRevoked
 	14, // 17: codewire.v1.AttachHostResponse.operation:type_name -> codewire.v1.HostOperation
 	13, // 18: codewire.v1.AttachHostResponse.superseded:type_name -> codewire.v1.HostSuperseded
-	24, // 19: codewire.v1.AttachHostResponse.open_tunnel:type_name -> codewire.v1.HostOpenTunnel
-	30, // 20: codewire.v1.AttachHostResponse.access_grant:type_name -> codewire.v1.HostAccessGrant
-	33, // 21: codewire.v1.AttachHostResponse.host_key_recorded:type_name -> codewire.v1.HostKeyRecorded
-	35, // 22: codewire.v1.AttachHostResponse.peer_relay_allocation:type_name -> codewire.v1.HostPeerRelayAllocation
-	36, // 23: codewire.v1.AttachHostResponse.access_refused:type_name -> codewire.v1.HostAccessRefusal
-	38, // 24: codewire.v1.AttachHostResponse.sandbox_api_token_grant:type_name -> codewire.v1.HostSandboxApiTokenGrant
-	40, // 25: codewire.v1.AttachHostResponse.mesh_enrollment_grant:type_name -> codewire.v1.HostMeshEnrollmentGrant
-	42, // 26: codewire.v1.AttachHostResponse.mesh_attachment_recorded:type_name -> codewire.v1.HostMeshAttachmentRecorded
-	43, // 27: codewire.v1.HostHello.platform:type_name -> codewire.v1.HostPlatform
-	23, // 28: codewire.v1.HostHello.inventory:type_name -> codewire.v1.HostEnvironmentObservation
+	26, // 19: codewire.v1.AttachHostResponse.open_tunnel:type_name -> codewire.v1.HostOpenTunnel
+	32, // 20: codewire.v1.AttachHostResponse.access_grant:type_name -> codewire.v1.HostAccessGrant
+	35, // 21: codewire.v1.AttachHostResponse.host_key_recorded:type_name -> codewire.v1.HostKeyRecorded
+	37, // 22: codewire.v1.AttachHostResponse.peer_relay_allocation:type_name -> codewire.v1.HostPeerRelayAllocation
+	38, // 23: codewire.v1.AttachHostResponse.access_refused:type_name -> codewire.v1.HostAccessRefusal
+	40, // 24: codewire.v1.AttachHostResponse.sandbox_api_token_grant:type_name -> codewire.v1.HostSandboxApiTokenGrant
+	42, // 25: codewire.v1.AttachHostResponse.mesh_enrollment_grant:type_name -> codewire.v1.HostMeshEnrollmentGrant
+	44, // 26: codewire.v1.AttachHostResponse.mesh_attachment_recorded:type_name -> codewire.v1.HostMeshAttachmentRecorded
+	45, // 27: codewire.v1.HostHello.platform:type_name -> codewire.v1.HostPlatform
+	25, // 28: codewire.v1.HostHello.inventory:type_name -> codewire.v1.HostEnvironmentObservation
 	15, // 29: codewire.v1.HostOperation.create:type_name -> codewire.v1.HostCreate
 	16, // 30: codewire.v1.HostOperation.start:type_name -> codewire.v1.HostStart
-	17, // 31: codewire.v1.HostOperation.stop:type_name -> codewire.v1.HostStop
-	18, // 32: codewire.v1.HostOperation.destroy:type_name -> codewire.v1.HostDestroy
-	23, // 33: codewire.v1.HostOperationResult.done:type_name -> codewire.v1.HostEnvironmentObservation
-	21, // 34: codewire.v1.HostOperationResult.failed:type_name -> codewire.v1.HostOperationFailure
-	22, // 35: codewire.v1.HostOperationResult.stale_generation:type_name -> codewire.v1.HostStaleGeneration
-	0,  // 36: codewire.v1.HostEnvironmentObservation.state:type_name -> codewire.v1.HostEnvironmentState
-	1,  // 37: codewire.v1.HostOpenTunnel.kind:type_name -> codewire.v1.HostTunnelKind
-	27, // 38: codewire.v1.OpenHostTunnelRequest.open:type_name -> codewire.v1.HostTunnelOpen
-	28, // 39: codewire.v1.OpenHostTunnelRequest.ready:type_name -> codewire.v1.HostTunnelReady
-	21, // 40: codewire.v1.OpenHostTunnelRequest.failed:type_name -> codewire.v1.HostOperationFailure
-	31, // 41: codewire.v1.HostAccessGrant.mesh:type_name -> codewire.v1.HostMeshAttachment
-	31, // 42: codewire.v1.HostMeshEnrollmentGrant.attachment:type_name -> codewire.v1.HostMeshAttachment
-	2,  // 43: codewire.v1.HostMeshAttachmentReport.report:type_name -> codewire.v1.HostMeshReport
-	3,  // 44: codewire.v1.HostAgentService.AttachHost:input_type -> codewire.v1.AttachHostRequest
-	25, // 45: codewire.v1.HostAgentService.OpenHostTunnel:input_type -> codewire.v1.OpenHostTunnelRequest
-	4,  // 46: codewire.v1.HostAgentService.AttachHost:output_type -> codewire.v1.AttachHostResponse
-	26, // 47: codewire.v1.HostAgentService.OpenHostTunnel:output_type -> codewire.v1.OpenHostTunnelResponse
-	46, // [46:48] is the sub-list for method output_type
-	44, // [44:46] is the sub-list for method input_type
-	44, // [44:44] is the sub-list for extension type_name
-	44, // [44:44] is the sub-list for extension extendee
-	0,  // [0:44] is the sub-list for field type_name
+	19, // 31: codewire.v1.HostOperation.stop:type_name -> codewire.v1.HostStop
+	20, // 32: codewire.v1.HostOperation.destroy:type_name -> codewire.v1.HostDestroy
+	17, // 33: codewire.v1.HostCreate.credential_bridge:type_name -> codewire.v1.HostCredentialBridgeBoot
+	17, // 34: codewire.v1.HostStart.credential_bridge:type_name -> codewire.v1.HostCredentialBridgeBoot
+	18, // 35: codewire.v1.HostCredentialBridgeBoot.bound_secrets:type_name -> codewire.v1.HostBoundSecret
+	25, // 36: codewire.v1.HostOperationResult.done:type_name -> codewire.v1.HostEnvironmentObservation
+	23, // 37: codewire.v1.HostOperationResult.failed:type_name -> codewire.v1.HostOperationFailure
+	24, // 38: codewire.v1.HostOperationResult.stale_generation:type_name -> codewire.v1.HostStaleGeneration
+	0,  // 39: codewire.v1.HostEnvironmentObservation.state:type_name -> codewire.v1.HostEnvironmentState
+	1,  // 40: codewire.v1.HostOpenTunnel.kind:type_name -> codewire.v1.HostTunnelKind
+	29, // 41: codewire.v1.OpenHostTunnelRequest.open:type_name -> codewire.v1.HostTunnelOpen
+	30, // 42: codewire.v1.OpenHostTunnelRequest.ready:type_name -> codewire.v1.HostTunnelReady
+	23, // 43: codewire.v1.OpenHostTunnelRequest.failed:type_name -> codewire.v1.HostOperationFailure
+	33, // 44: codewire.v1.HostAccessGrant.mesh:type_name -> codewire.v1.HostMeshAttachment
+	33, // 45: codewire.v1.HostMeshEnrollmentGrant.attachment:type_name -> codewire.v1.HostMeshAttachment
+	2,  // 46: codewire.v1.HostMeshAttachmentReport.report:type_name -> codewire.v1.HostMeshReport
+	3,  // 47: codewire.v1.HostAgentService.AttachHost:input_type -> codewire.v1.AttachHostRequest
+	27, // 48: codewire.v1.HostAgentService.OpenHostTunnel:input_type -> codewire.v1.OpenHostTunnelRequest
+	4,  // 49: codewire.v1.HostAgentService.AttachHost:output_type -> codewire.v1.AttachHostResponse
+	28, // 50: codewire.v1.HostAgentService.OpenHostTunnel:output_type -> codewire.v1.OpenHostTunnelResponse
+	49, // [49:51] is the sub-list for method output_type
+	47, // [47:49] is the sub-list for method input_type
+	47, // [47:47] is the sub-list for extension type_name
+	47, // [47:47] is the sub-list for extension extendee
+	0,  // [0:47] is the sub-list for field type_name
 }
 
 func init() { file_codewire_v1_host_agent_proto_init() }
@@ -4066,18 +4305,19 @@ func file_codewire_v1_host_agent_proto_init() {
 		(*HostOperation_Stop)(nil),
 		(*HostOperation_Destroy)(nil),
 	}
-	file_codewire_v1_host_agent_proto_msgTypes[17].OneofWrappers = []any{
+	file_codewire_v1_host_agent_proto_msgTypes[15].OneofWrappers = []any{}
+	file_codewire_v1_host_agent_proto_msgTypes[19].OneofWrappers = []any{
 		(*HostOperationResult_Done)(nil),
 		(*HostOperationResult_Failed)(nil),
 		(*HostOperationResult_StaleGeneration)(nil),
 	}
-	file_codewire_v1_host_agent_proto_msgTypes[22].OneofWrappers = []any{
+	file_codewire_v1_host_agent_proto_msgTypes[24].OneofWrappers = []any{
 		(*OpenHostTunnelRequest_Open)(nil),
 		(*OpenHostTunnelRequest_Ready)(nil),
 		(*OpenHostTunnelRequest_Failed)(nil),
 		(*OpenHostTunnelRequest_Data)(nil),
 	}
-	file_codewire_v1_host_agent_proto_msgTypes[23].OneofWrappers = []any{
+	file_codewire_v1_host_agent_proto_msgTypes[25].OneofWrappers = []any{
 		(*OpenHostTunnelResponse_Data)(nil),
 	}
 	type x struct{}
@@ -4086,7 +4326,7 @@ func file_codewire_v1_host_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_codewire_v1_host_agent_proto_rawDesc), len(file_codewire_v1_host_agent_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   40,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

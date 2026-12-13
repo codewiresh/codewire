@@ -1404,6 +1404,7 @@ fn a_platform_lease_carries_no_placeholder() {
         placeholder: None,
         placeholder_failed: false,
         uses: None,
+        wire_coordinates: None,
     };
     assert!(BrokerCredentialLease::placeholder(&lease).is_none());
 }
@@ -1454,6 +1455,7 @@ async fn a_hosted_lease_swapped_in_is_one_use_per_send() {
         placeholder: None,
         placeholder_failed: false,
         uses,
+        wire_coordinates: None,
     };
     let uses = crate::credential_uses::CredentialUses::new();
     let binding = Uuid::new_v4();

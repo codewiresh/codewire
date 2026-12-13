@@ -460,7 +460,7 @@ providing 1 VM, `seed=14` local VM runtime).
 
 ## Slice 3b: credentials, private repositories and managed agents on a host
 
-Not yet shipped: from capability version 4, host-placed environments support
+From capability version 4, host-placed environments support
 platform credential profiles, platform application secrets, authenticated
 HTTPS and SSH `--repo` cloning, and managed agents (`cw run --agent …`) over
 a `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel on the host session

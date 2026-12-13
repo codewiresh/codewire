@@ -122,6 +122,12 @@ pub trait BrokerCredentialLease: Sized {
     fn placeholder_failed(&self) -> bool {
         false
     }
+    /// Runtime `(environment_id, generation)` coordinates for sealing AEAD
+    /// login envelopes when the guest VM's coordinates differ from the platform
+    /// grant context (#3609).
+    fn wire_coordinates(&self) -> Option<(uuid::Uuid, u64)> {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "local"))]

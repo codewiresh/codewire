@@ -389,7 +389,7 @@ pub(crate) fn boot_interception_with_bound_credentials(
     } else {
         clients.without_github()
     };
-    let clients = if gemini {
+    let clients = if gemini || (intercept && placeholders.is_empty()) {
         clients
     } else {
         clients.without_gemini()

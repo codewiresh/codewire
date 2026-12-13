@@ -613,8 +613,8 @@ async fn db_attached_capability_4_host_relays_credential_bridge_and_stops_on_rev
         ensure!(open_tunnel.generation == 3);
 
         let vm_bridge = SimulatedHostVmBridge {
-            environment_id: env_id.clone(),
-            operation_generation: 2,
+            environment_id: local_id.clone(),
+            operation_generation: 3,
             opened: Arc::new(AtomicUsize::new(0)),
             fd_opened: Arc::new(AtomicUsize::new(0)),
         };
@@ -757,6 +757,525 @@ async fn db_capability_3_host_never_opens_credential_bridge_tunnel() -> Result<(
             "capability-3 host must not receive an OpenTunnel frame"
         );
         ensure!(broker.admitted.load(Ordering::SeqCst) == 0);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+type RecordedGuestCommands = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+#[derive(Clone)]
+struct RecordingGuestDaemon {
+    commands: RecordedGuestCommands,
+}
+
+macro_rules! stub_guest_daemon {
+    ($( $method:ident($input:ty) -> $output:ty ),* $(,)?) => {
+        #[tonic::async_trait]
+        impl codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService
+            for RecordingGuestDaemon
+        {
+            type ExecSessionStream =
+                ReceiverStream<Result<codewire_daemon_proto::daemon::v1::ExecMessage, Status>>;
+            type PtySessionStream =
+                ReceiverStream<Result<codewire_daemon_proto::daemon::v1::PtyMessage, Status>>;
+            type ForwardTcpStream =
+                ReceiverStream<Result<codewire_daemon_proto::daemon::v1::ForwardTcpMessage, Status>>;
+            type ForwardUnixStream =
+                ReceiverStream<Result<codewire_daemon_proto::daemon::v1::ForwardTcpMessage, Status>>;
+            type AttachSessionStream = ReceiverStream<
+                Result<codewire_daemon_proto::daemon::v1::SessionAttachMessage, Status>,
+            >;
+            type CredentialBridgeStream =
+                ReceiverStream<Result<v1::CredentialBridgeGuestMessage, Status>>;
+            type IdentityBridgeStream = ReceiverStream<
+                Result<codewire_daemon_proto::daemon::v1::IdentityBridgeGuestMessage, Status>,
+            >;
+            type StreamMetricsStream = ReceiverStream<
+                Result<codewire_daemon_proto::daemon::v1::StreamMetricsResponse, Status>,
+            >;
+
+            async fn get_capabilities(
+                &self,
+                request: TonicRequest<codewire_daemon_proto::daemon::v1::GetCapabilitiesRequest>,
+            ) -> Result<
+                TonicResponse<codewire_daemon_proto::daemon::v1::GetCapabilitiesResponse>,
+                Status,
+            > {
+                if request
+                    .metadata()
+                    .get(codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    != Some("guest-daemon-cap")
+                {
+                    return Err(Status::unauthenticated("wrong daemon capability"));
+                }
+                Ok(TonicResponse::new(
+                    codewire_daemon_proto::daemon::v1::GetCapabilitiesResponse {
+                        protocol_version: codewire_daemon_proto::DAEMON_PROTOCOL_VERSION,
+                        minimum_protocol_version: codewire_daemon_proto::DAEMON_PROTOCOL_VERSION,
+                        state: codewire_daemon_proto::daemon::v1::DaemonState::Ready as i32,
+                        daemon_version: "test".into(),
+                        capabilities: vec![codewire_daemon_proto::DAEMON_CAPABILITY_EXEC.into()],
+                        message: String::new(),
+                        default_shell: String::new(),
+                    },
+                ))
+            }
+
+            async fn exec_session(
+                &self,
+                request: TonicRequest<Streaming<codewire_daemon_proto::daemon::v1::ExecMessage>>,
+            ) -> Result<TonicResponse<Self::ExecSessionStream>, Status> {
+                use codewire_daemon_proto::daemon::v1::{ExecMessage, ExitStatus, exec_message};
+
+                if request
+                    .metadata()
+                    .get(codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    != Some("guest-daemon-cap")
+                {
+                    return Err(Status::unauthenticated("wrong daemon capability"));
+                }
+                let mut stream = request.into_inner();
+                let first = stream
+                    .message()
+                    .await?
+                    .ok_or_else(|| Status::invalid_argument("missing start frame"))?;
+                let Some(exec_message::Payload::Start(start)) = first.payload else {
+                    return Err(Status::invalid_argument("expected start frame"));
+                };
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push((start.working_dir, start.command));
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    // Receiver drops only if the test harness cancelled the stream.
+                    let _ = tx
+                        .send(Ok(ExecMessage {
+                            payload: Some(exec_message::Payload::Exit(ExitStatus { code: 0 })),
+                        }))
+                        .await;
+                });
+                Ok(TonicResponse::new(ReceiverStream::new(rx)))
+            }
+
+            async fn pty_session(
+                &self,
+                _: TonicRequest<Streaming<codewire_daemon_proto::daemon::v1::PtyMessage>>,
+            ) -> Result<TonicResponse<Self::PtySessionStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn attach_session(
+                &self,
+                _: TonicRequest<
+                    Streaming<codewire_daemon_proto::daemon::v1::SessionAttachMessage>,
+                >,
+            ) -> Result<TonicResponse<Self::AttachSessionStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn credential_bridge(
+                &self,
+                _: TonicRequest<Streaming<v1::CredentialBridgeHostMessage>>,
+            ) -> Result<TonicResponse<Self::CredentialBridgeStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn identity_bridge(
+                &self,
+                _: TonicRequest<
+                    Streaming<codewire_daemon_proto::daemon::v1::IdentityBridgeHostMessage>,
+                >,
+            ) -> Result<TonicResponse<Self::IdentityBridgeStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn forward_tcp(
+                &self,
+                _: TonicRequest<Streaming<codewire_daemon_proto::daemon::v1::ForwardTcpMessage>>,
+            ) -> Result<TonicResponse<Self::ForwardTcpStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn forward_unix(
+                &self,
+                _: TonicRequest<Streaming<codewire_daemon_proto::daemon::v1::ForwardTcpMessage>>,
+            ) -> Result<TonicResponse<Self::ForwardUnixStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn stream_metrics(
+                &self,
+                _: TonicRequest<codewire_daemon_proto::daemon::v1::StreamMetricsRequest>,
+            ) -> Result<TonicResponse<Self::StreamMetricsStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            $(
+                async fn $method(
+                    &self,
+                    _: TonicRequest<$input>,
+                ) -> Result<TonicResponse<$output>, Status> {
+                    Err(Status::unimplemented("unused"))
+                }
+            )*
+        }
+    };
+}
+
+stub_guest_daemon!(
+    get_health(codewire_daemon_proto::daemon::v1::GetHealthRequest)
+        -> codewire_daemon_proto::daemon::v1::GetHealthResponse,
+    read_daemon_log(codewire_daemon_proto::daemon::v1::ReadDaemonLogRequest)
+        -> codewire_daemon_proto::daemon::v1::ReadDaemonLogResponse,
+    poweroff_guest(codewire_daemon_proto::daemon::v1::PoweroffGuestRequest)
+        -> codewire_daemon_proto::daemon::v1::PoweroffGuestResponse,
+    set_app_ports(codewire_daemon_proto::daemon::v1::SetAppPortsRequest)
+        -> codewire_daemon_proto::daemon::v1::SetAppPortsResponse,
+    refresh_workspace_access(codewire_daemon_proto::daemon::v1::RefreshWorkspaceAccessRequest)
+        -> codewire_daemon_proto::daemon::v1::RefreshWorkspaceAccessResponse,
+    get_activity(codewire_daemon_proto::daemon::v1::GetActivityRequest)
+        -> codewire_daemon_proto::daemon::v1::GetActivityResponse,
+    suspend(codewire_daemon_proto::daemon::v1::SuspendRequest)
+        -> codewire_daemon_proto::daemon::v1::SuspendResponse,
+    hibernate(codewire_daemon_proto::daemon::v1::HibernateRequest)
+        -> codewire_daemon_proto::daemon::v1::HibernateResponse,
+    launch_session(codewire_daemon_proto::daemon::v1::LaunchSessionRequest)
+        -> codewire_daemon_proto::daemon::v1::LaunchSessionResponse,
+    list_sessions(codewire_daemon_proto::daemon::v1::ListSessionsRequest)
+        -> codewire_daemon_proto::daemon::v1::ListSessionsResponse,
+    get_session(codewire_daemon_proto::daemon::v1::GetSessionRequest)
+        -> codewire_daemon_proto::daemon::v1::GetSessionResponse,
+    stop_session(codewire_daemon_proto::daemon::v1::StopSessionRequest)
+        -> codewire_daemon_proto::daemon::v1::StopSessionResponse,
+    restart_session(codewire_daemon_proto::daemon::v1::RestartSessionRequest)
+        -> codewire_daemon_proto::daemon::v1::RestartSessionResponse,
+    send_session_input(codewire_daemon_proto::daemon::v1::SendSessionInputRequest)
+        -> codewire_daemon_proto::daemon::v1::SendSessionInputResponse,
+    read_session_output(codewire_daemon_proto::daemon::v1::ReadSessionOutputRequest)
+        -> codewire_daemon_proto::daemon::v1::ReadSessionOutputResponse,
+    start_desktop(codewire_daemon_proto::daemon::v1::StartDesktopRequest)
+        -> codewire_daemon_proto::daemon::v1::StartDesktopResponse,
+    get_desktop(codewire_daemon_proto::daemon::v1::GetDesktopRequest)
+        -> codewire_daemon_proto::daemon::v1::GetDesktopResponse,
+    stop_desktop(codewire_daemon_proto::daemon::v1::StopDesktopRequest)
+        -> codewire_daemon_proto::daemon::v1::StopDesktopResponse,
+    start_browser(codewire_daemon_proto::daemon::v1::StartBrowserRequest)
+        -> codewire_daemon_proto::daemon::v1::StartBrowserResponse,
+    get_browser(codewire_daemon_proto::daemon::v1::GetBrowserRequest)
+        -> codewire_daemon_proto::daemon::v1::GetBrowserResponse,
+    stop_browser(codewire_daemon_proto::daemon::v1::StopBrowserRequest)
+        -> codewire_daemon_proto::daemon::v1::StopBrowserResponse,
+    list(codewire_daemon_proto::daemon::v1::ListRequest)
+        -> codewire_daemon_proto::daemon::v1::ListResponse,
+    stat(codewire_daemon_proto::daemon::v1::StatRequest)
+        -> codewire_daemon_proto::daemon::v1::StatResponse,
+    open_file(codewire_daemon_proto::daemon::v1::OpenFileRequest)
+        -> codewire_daemon_proto::daemon::v1::OperationStatus,
+    read(codewire_daemon_proto::daemon::v1::ReadRequest)
+        -> codewire_daemon_proto::daemon::v1::ReadResponse,
+    write(codewire_daemon_proto::daemon::v1::WriteRequest)
+        -> codewire_daemon_proto::daemon::v1::WriteResponse,
+    mkdir(codewire_daemon_proto::daemon::v1::MkdirRequest)
+        -> codewire_daemon_proto::daemon::v1::OperationStatus,
+    remove(codewire_daemon_proto::daemon::v1::RemoveRequest)
+        -> codewire_daemon_proto::daemon::v1::OperationStatus,
+    rename(codewire_daemon_proto::daemon::v1::RenameRequest)
+        -> codewire_daemon_proto::daemon::v1::OperationStatus,
+    set_stat(codewire_daemon_proto::daemon::v1::SetStatRequest)
+        -> codewire_daemon_proto::daemon::v1::OperationStatus,
+    readlink(codewire_daemon_proto::daemon::v1::ReadlinkRequest)
+        -> codewire_daemon_proto::daemon::v1::ReadlinkResponse,
+);
+
+async fn answer_daemon_grpc_tunnel(
+    served: &Served,
+    host_id: &str,
+    key: &SigningKey,
+    open: &HostOpenTunnel,
+    daemon: RecordingGuestDaemon,
+) -> Result<tokio::task::JoinHandle<()>> {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonServiceServer;
+
+    let client = HostAgentServiceClient::new(
+        Transport(served.client.clone()),
+        connectrpc::client::ClientConfig::new(served.url.parse()?).with_protocol(Protocol::Grpc),
+    );
+    let mut tunnel = client.open_host_tunnel().await?;
+    let sig = key
+        .sign(&tunnel_statement(host_id, &open.tunnel_id, &open.nonce))
+        .to_bytes()
+        .to_vec();
+    tunnel
+        .send(OpenHostTunnelRequest {
+            input: Some(open_host_tunnel_request::Input::Open(Box::new(
+                HostTunnelOpen {
+                    host_id: host_id.to_owned(),
+                    tunnel_id: open.tunnel_id.clone(),
+                    signature: sig,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        })
+        .await?;
+    tunnel
+        .send(OpenHostTunnelRequest {
+            input: Some(open_host_tunnel_request::Input::Ready(Box::new(
+                HostTunnelReady {
+                    daemon_capability: "guest-daemon-cap".into(),
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        })
+        .await?;
+
+    let (grpc_side, mut host_side) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let incoming = tokio_stream::once(Ok::<_, std::io::Error>(grpc_side));
+        // Tunnel duplex closes when the host tunnel pump exits.
+        let _ = Server::builder()
+            .add_service(DaemonServiceServer::new(daemon))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    Ok(tokio::spawn(async move {
+        let mut buf = vec![0_u8; 16 * 1024];
+        loop {
+            tokio::select! {
+                read = host_side.read(&mut buf) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tunnel
+                            .send(OpenHostTunnelRequest {
+                                input: Some(open_host_tunnel_request::Input::Data(
+                                    buf[..n].to_vec(),
+                                )),
+                                ..Default::default()
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                },
+                incoming = tunnel.message::<OpenHostTunnelResponse>() => match incoming {
+                    Ok(Some(view)) => {
+                        if let Some(open_host_tunnel_response::Output::Data(bytes)) =
+                            view.to_owned_message().output
+                            && host_side.write_all(&bytes).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                },
+            }
+        }
+    }))
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_capability_4_host_waits_for_credential_epoch_and_runs_in_guest_setup_over_daemon_tunnel()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let (host_id, key) = seed_org_and_providing_host(&db).await?;
+        let mut project_spec = codewire_project::ProjectSpec {
+            working_directory: "/workspace/app".into(),
+            repositories: vec![codewire_project::RepositorySpec {
+                source: "https://example.com/team/app.git".into(),
+                destination: "/workspace/app".into(),
+                ..Default::default()
+            }],
+            install_command: "npm ci".into(),
+            startup_script: "npm start".into(),
+            ..Default::default()
+        };
+        project_spec.secrets.organization = true;
+        let spec_val = serde_json::to_value(project_spec)?;
+        let env_id: String = sqlx::query_scalar(
+            "INSERT INTO environments (org_id, created_by, type, name, state, desired_state, \
+                                       runtime_backend, host_id, environment_operation_generation, \
+                                       project_spec) \
+             VALUES ($1, $2, 'sandbox', 'host-setup-env', 'running', 'started', 'host', $3, 2, $4) \
+             RETURNING id",
+        )
+        .bind(ORG)
+        .bind(OWNER)
+        .bind(&host_id)
+        .bind(spec_val)
+        .fetch_one(&db.pool)
+        .await?;
+
+        codewire_orchestration_worker::worker::env_log::emit_environment_log(
+            &db.pool,
+            &env_id,
+            "host_setup",
+            "pending",
+            "Setting up workspace on its host",
+            Some(serde_json::json!({
+                "host_operation_id": "op-create-1",
+                "operation_generation": 2,
+                "mode": "create",
+            })),
+        )
+        .await;
+
+        let local_id = Uuid::new_v4().to_string();
+        let broker = RecordingBroker {
+            admitted: Arc::new(AtomicUsize::new(0)),
+            front_doors: Arc::new(AtomicUsize::new(0)),
+            broker_stream_closed: Arc::new(AtomicBool::new(false)),
+            seen_metadata: Arc::new(Mutex::new(None)),
+        };
+        let broker_channel = in_memory_broker(broker.clone()).await;
+
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("relay-token");
+        std::fs::write(&token_path, RELAY_JWT)?;
+
+        let relay_settings = HostCredentialRelaySettings::with_endpoint(
+            db.pool.clone(),
+            token_path,
+            BrokerEndpoint::Preconfigured(broker_channel),
+            Limits::DEFAULT,
+        );
+        let served = serve_with_relay(&db, relay_settings).await?;
+
+        let mut session = attach_host_with_capability(&served, &host_id, &key, 4).await?;
+        session
+            .send(AttachHostRequest {
+                input: Some(attach_host_request::Input::EnvironmentObserved(Box::new(
+                    HostEnvironmentObservation {
+                        environment_id: env_id.clone(),
+                        local_environment_id: local_id.clone(),
+                        generation: 3,
+                        state: HostEnvironmentState::HOST_ENVIRONMENT_STATE_RUNNING.into(),
+                        vcpus: 2,
+                        memory_mib: 2048,
+                        disk_bytes: 10 << 30,
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            })
+            .await?;
+
+        let vm_bridge = SimulatedHostVmBridge {
+            environment_id: local_id.clone(),
+            operation_generation: 3,
+            opened: Arc::new(AtomicUsize::new(0)),
+            fd_opened: Arc::new(AtomicUsize::new(0)),
+        };
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let guest_daemon = RecordingGuestDaemon {
+            commands: Arc::clone(&commands),
+        };
+        let mut pumps = Vec::new();
+
+        let drive_tunnels = async {
+            loop {
+                match next_output(&mut session).await? {
+                    attach_host_response::Output::OpenTunnel(req) => match req.kind.as_known() {
+                        Some(HostTunnelKind::HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE) => {
+                            // Before answering the credential bridge tunnel, no
+                            // daemon setup command may have executed yet.
+                            ensure!(
+                                commands.lock().unwrap().is_empty(),
+                                "host_setup ran before CredentialBridgeOpen was admitted"
+                            );
+                            pumps.push(
+                                answer_credential_bridge_tunnel(
+                                    &served,
+                                    &host_id,
+                                    &key,
+                                    &req,
+                                    vm_bridge.clone(),
+                                )
+                                .await?,
+                            );
+                        }
+                        Some(HostTunnelKind::HOST_TUNNEL_KIND_DAEMON_GRPC) => {
+                            pumps.push(
+                                answer_daemon_grpc_tunnel(
+                                    &served,
+                                    &host_id,
+                                    &key,
+                                    &req,
+                                    guest_daemon.clone(),
+                                )
+                                .await?,
+                            );
+                        }
+                        other => anyhow::bail!("unexpected tunnel kind {other:?}"),
+                    },
+                    attach_host_response::Output::Pong(_) => {}
+                    other => anyhow::bail!("unexpected AttachHost output {other:?}"),
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        };
+
+        let wait_done = async {
+            let deadline = tokio::time::Instant::now() + BOUND;
+            loop {
+                let status: Option<String> = sqlx::query_scalar(
+                    "SELECT status FROM environment_logs \
+                     WHERE environment_id = $1 AND phase = 'host_setup' \
+                       AND metadata->>'host_operation_id' = 'op-create-1' \
+                       AND status IN ('completed', 'failed')",
+                )
+                .bind(&env_id)
+                .fetch_optional(&db.pool)
+                .await?;
+                if let Some(status) = status {
+                    ensure!(status == "completed", "host_setup ended {status}");
+                    return Ok::<_, anyhow::Error>(());
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for host_setup completion"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+
+        tokio::select! {
+            res = drive_tunnels => res?,
+            res = wait_done => res?,
+        }
+
+        for pump in pumps {
+            pump.abort();
+        }
+
+        let executed = commands.lock().unwrap().clone();
+        ensure!(
+            executed.iter().any(|(_, argv)| argv
+                .iter()
+                .any(|arg| arg == "https://example.com/team/app.git")),
+            "expected isolated git clone in guest commands: {executed:?}"
+        );
+        ensure!(
+            executed.iter().any(|(cwd, argv)| cwd == "/workspace/app"
+                && argv.last().map(String::as_str) == Some("npm ci")),
+            "expected install_command in /workspace/app: {executed:?}"
+        );
+        ensure!(
+            executed.iter().any(|(cwd, argv)| cwd == "/workspace/app"
+                && argv.last().map(String::as_str) == Some("npm start")),
+            "expected startup_script in /workspace/app: {executed:?}"
+        );
         Ok(())
     }
     .await;

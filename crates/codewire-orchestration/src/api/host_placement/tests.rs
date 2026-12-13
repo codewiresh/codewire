@@ -105,6 +105,24 @@ fn what_a_host_cant_run_yet_is_refused_by_name() {
         destination: "/workspace/app".into(),
         ..Default::default()
     }];
+    // SSH repositories, secrets and credentials are supported by capability-4
+    // hosts; `admit_for_request` gates them on host capability version.
+    for supported in [
+        HostRequest {
+            repositories: &ssh_repo,
+            ..request()
+        },
+        HostRequest {
+            secrets: true,
+            ..request()
+        },
+        HostRequest {
+            credentials: true,
+            ..request()
+        },
+    ] {
+        assert!(refuse_unsupported(&supported).is_ok());
+    }
     let auth_https_repo = [codewire_project::RepositorySpec {
         source: "https://token@github.com/example/app.git".into(),
         destination: "/workspace/app".into(),
@@ -122,13 +140,6 @@ fn what_a_host_cant_run_yet_is_refused_by_name() {
                 ..request()
             },
             "host_isolation_unsupported",
-        ),
-        (
-            HostRequest {
-                repositories: &ssh_repo,
-                ..request()
-            },
-            "host_repository_unsupported",
         ),
         (
             HostRequest {
@@ -150,20 +161,6 @@ fn what_a_host_cant_run_yet_is_refused_by_name() {
                 ..request()
             },
             "host_image_unsupported",
-        ),
-        (
-            HostRequest {
-                secrets: true,
-                ..request()
-            },
-            "host_credentials_unsupported",
-        ),
-        (
-            HostRequest {
-                credentials: true,
-                ..request()
-            },
-            "host_credentials_unsupported",
         ),
         (
             HostRequest {
@@ -328,4 +325,48 @@ fn mesh_network_placement_requires_host_access_capability() {
             .id,
         "host-1"
     );
+}
+
+#[test]
+fn credentials_secrets_and_ssh_repositories_require_credential_bridge_capability() {
+    let ssh_repo = [codewire_project::RepositorySpec {
+        source: "git@github.com:example/app.git".into(),
+        destination: "/workspace/app".into(),
+        ..Default::default()
+    }];
+    for bridged in [
+        HostRequest {
+            credentials: true,
+            ..request()
+        },
+        HostRequest {
+            secrets: true,
+            ..request()
+        },
+        HostRequest {
+            repositories: &ssh_repo,
+            ..request()
+        },
+    ] {
+        for old_version in [HOST_LIFECYCLE_CAPABILITY, HOST_MESH_NETWORK_CAPABILITY] {
+            let old = Candidate {
+                capability_version: old_version,
+                ..host()
+            };
+            assert_eq!(
+                code(admit_for_request(Some(old), &caller(), "box", &bridged)),
+                "host_upgrade_required"
+            );
+        }
+        let capable = Candidate {
+            capability_version: HOST_CREDENTIAL_BRIDGE_CAPABILITY,
+            ..host()
+        };
+        assert_eq!(
+            admit_for_request(Some(capable), &caller(), "box", &bridged)
+                .unwrap()
+                .id,
+            "host-1"
+        );
+    }
 }
