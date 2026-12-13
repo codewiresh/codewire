@@ -8,7 +8,7 @@ in [dev/SANDBOX-API-AUTH.md](../dev/SANDBOX-API-AUTH.md). The format is in
 
 ## Where it stands
 
-Updated 2026-12-06. All 5 Phase 1 journeys observed working on local Kind
+Updated 2026-12-13. All 5 Phase 1 journeys observed working on local Kind
 (`standard` Cloud Hypervisor microVM Sandboxes, kernel `6.18.48-codewire4`,
 `CODEWIRE_SANDBOX_API_AUTH_ENABLED=true`, commit `2f56d1935e` + SQL/pod-binding
 follow-up), on Dev (`https://codewire-dev.sh`, delivered source `a2288682258a`,
@@ -17,6 +17,12 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.c0004d1884af`), and
 on Production (`https://codewire.sh`, `v0.4.59`, source `551ffbdcce`,
 `codewire/deploy#493`, `infra#3248`, `standard` Cloud Hypervisor microVM
 Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
+All 5 Phase 2 (`sandbox:spawn`, `#7192`) journeys observed working on Dev
+(`https://codewire-dev.sh`, delivered source `a5ebe02bfc0a`, guest
+`cw v0.0.0-main.ea44b6951fc1`) over `/codewire/run/cw-api.sock`; guest CLI
+ergonomics follow-ups (`cw create` requiring `--no-profile --no-wait`, `cw ls`
+calling `ListOrganizations`, and `cw exec` calling `MeshPeerService` instead of
+`ExecService/Exec`) are recorded on `#7192`.
 
 | ID | Slice | Kind | Dev | Production |
 | --- | --- | --- | --- | --- |
@@ -27,11 +33,11 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
 | `sandbox-api-stop-revokes` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
 | `sandbox-api-local-vm-self-read` | #7193 | n/a (host local VM) | n/a | not yet observed |
 | `sandbox-api-local-vm-fail-closed` | #7193 | n/a (host local VM) | n/a | not yet observed |
-| `sandbox-spawn-opt-in-and-descendant-lifecycle` | #7192 | not yet observed | not yet observed | not yet observed |
-| `sandbox-spawn-depth-and-count-bounds` | #7192 | not yet observed | not yet observed | not yet observed |
-| `sandbox-spawn-egress-monotonicity` | #7192 | not yet observed | not yet observed | not yet observed |
-| `sandbox-spawn-descendant-isolation` | #7192 | not yet observed | not yet observed | not yet observed |
-| `sandbox-spawn-parent-cleanup` | #7192 | not yet observed | not yet observed | not yet observed |
+| `sandbox-spawn-opt-in-and-descendant-lifecycle` | #7192 | not yet observed | observed 2026-12-13 (UDS/CLI; CLI ergonomics follow-ups on #7192) | not yet observed |
+| `sandbox-spawn-depth-and-count-bounds` | #7192 | not yet observed | observed 2026-12-13 | not yet observed |
+| `sandbox-spawn-egress-monotonicity` | #7192 | not yet observed | observed 2026-12-13 | not yet observed |
+| `sandbox-spawn-descendant-isolation` | #7192 | not yet observed | observed 2026-12-13 | not yet observed |
+| `sandbox-spawn-parent-cleanup` | #7192 | not yet observed | observed 2026-12-13 | not yet observed |
 
 ## Before the walk
 
@@ -301,7 +307,7 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
   3. Inside `P` (no login, no `CODEWIRE_API_KEY`): `cw whoami` shows `self-read, sandbox:spawn`.
   4. Inside `P`: `cw create --name child-1`, `cw ls` (shows only `child-1`), `cw info child-1`, `cw exec child-1 -- echo hi`, `cw stop child-1`, `cw rm child-1`.
 - **Proof:** Default sandbox cannot spawn; opt-in parent completes full descendant lifecycle over `/codewire/run/cw-api.sock` with zero credentials in guest.
-- **Observed:** not yet observed.
+- **Observed:** Dev 2026-12-13 (`https://codewire-dev.sh`, delivered source `a5ebe02bfc0a`, Dev smoke identity, guest `cw v0.0.0-main.ea44b6951fc1`, no `~/.config/cw` or `CODEWIRE_API_KEY`): default sandbox `A` (`sp7192-125641-a`) reported `Capabilities: self-read` and `cw create --no-profile` failed with `this sandbox lacks the sandbox:spawn capability for /codewire.v1.EnvironmentService/CreateEnvironment`. Opt-in parent `P` (`sp7192-125641-p`, `--allow-spawn --spawn-max-depth 1 --spawn-max-children 2`) reported `Capabilities: self-read, sandbox:spawn`, created `sp7192-125641-c1` via `cw create --no-profile --no-wait` (recording `parentEnvironmentId`, `rootEnvironmentId`, `spawnDepth: 1`, `spawnMaxDepth: 1`, `spawnMaxChildren: 2`), listed only `c1` via `EnvironmentService/ListEnvironments` over `/codewire/run/cw-api.sock`, inspected it with `cw info`, ran commands via `ExecService/Exec` and wrote/read `/workspace/from-parent.txt` via `FileService/WriteFiles`, and stopped (`HTTP 200`, state `stopped`) and deleted (`HTTP 200`) it over `/codewire/run/cw-api.sock`. Guest CLI ergonomics follow-ups noted on `#7192`: bare `cw create` needs `--no-profile` (else ProfileService 404) and `--no-wait` (else StreamLogs 404), `cw ls` calls `ListOrganizations` (404), and `cw exec` calls `MeshPeerService/ExecMeshPeerCommand` (lacks `mesh-command`) instead of `ExecService/Exec`.
 
 ## 9. `sandbox-spawn-depth-and-count-bounds`: depth cap and per-root child cap are enforced (#7192)
 
@@ -311,7 +317,7 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
   1. Inside `child-1` (depth `1` of max `1`): `cw whoami` shows `self-read` only (no `sandbox:spawn`) and `cw create --name grandchild` is refused with `403`.
   2. Inside `P` (max children `2`): create `child-1` and `child-2`, then attempt `cw create --name child-3` and confirm refusal naming the child cap.
 - **Proof:** Fork-bomb depth and fan-out limits hold.
-- **Observed:** not yet observed.
+- **Observed:** Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity): inside leaf child `sp7192-125641-c1` (`spawnDepth: 1` of `spawnMaxDepth: 1`), `cw whoami` showed `Capabilities: self-read` only and `cw create --no-profile --no-wait` was refused with `this sandbox lacks the sandbox:spawn capability`. Inside `P` (`spawnMaxChildren: 2`), after creating two running children (`c1`, `c2`), creating `c3` was refused with `sandbox descendant limit reached (2/2)`.
 
 ## 10. `sandbox-spawn-egress-monotonicity`: child egress cannot widen beyond parent (#7192)
 
@@ -322,7 +328,7 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
   2. Inside `PL`: `cw create --name locked-child` succeeds and `cw info locked-child` shows `locked`.
   3. Inside `PL`: `cw create --name escape-child --policy open` is refused with `403 sandbox_permission_denied`.
 - **Proof:** Child inherits parent's restricted egress and cannot widen it.
-- **Observed:** not yet observed.
+- **Observed:** Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity): inside locked parent `sp7192-125641-pl` (`--policy locked --allow-spawn`), `cw create --no-profile --no-wait --name sp7192-125641-lc1` succeeded and `cw info` reported `NetworkPolicy: locked · enforced`; attempting `--policy open` was refused with `a locked sandbox can only spawn locked descendants; child egress cannot widen beyond parent`.
 
 ## 11. `sandbox-spawn-descendant-isolation`: parent cannot inspect, exec, stop, or delete siblings or unrelated sandboxes (#7192)
 
@@ -332,7 +338,7 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
   1. Inside `P`: `cw ls` does not include `B` or `P`.
   2. Inside `P`: `cw info "$B_ID"`, `cw exec "$B_ID" -- id`, `cw stop "$B_ID"`, `cw rm "$B_ID"` all fail with `403 sandbox_permission_denied`.
 - **Proof:** Descendant-only boundary holds across every `Spawn` RPC.
-- **Observed:** not yet observed.
+- **Observed:** Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity): inside `P`, `EnvironmentService/ListEnvironments` over `/codewire/run/cw-api.sock` returned only `sp7192-125641-c1` (neither sibling `A` nor `P` itself). Targeting sibling `A` (`e83a00fc-f0ec-4789-a6c9-92c12aac9042`) from inside `P` via `EnvironmentService/GetEnvironment`, `ExecService/Exec`, `EnvironmentService/StopEnvironment`, and `EnvironmentService/DeleteEnvironment` all returned HTTP `403` (`permission_denied`, `SANDBOX_PERMISSION_DENIED`, `"a sandbox token can only act on its own descendants"`).
 
 ## 12. `sandbox-spawn-parent-cleanup`: stopping or deleting parent cleans up descendants (#7192)
 
@@ -343,4 +349,4 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
   2. Stop `P` from host; confirm `child-1` transitions to `stopped`.
   3. Delete `P` from host; confirm `child-1` transitions to `destroyed`.
 - **Proof:** No orphaned running or live descendants remain after parent stop or delete.
-- **Observed:** not yet observed.
+- **Observed:** Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity): with two running descendants (`c1`, `c2`) under `P`, `cw --cloud stop sp7192-125641-p` stopped both children (`stopped` on first poll) and `cw --cloud rm sp7192-125641-p --yes` removed both children (no longer listed; 0 matching live sandboxes remaining after walk cleanup).

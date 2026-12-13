@@ -6,17 +6,17 @@ in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-12. Written first; every step is not yet observed.
+Updated 2026-12-13. Live Dev walk on `a5ebe02bfc0a` (including `#7703` / `5fba48f9f8`) with `@modelcontextprotocol/sdk` `StreamableHTTPClientTransport`, plus unauthenticated Production discovery/401 probe (`v0.4.85`, `7ed7d12a68`). Real-server `create_sandbox` (and `source_snapshot_id` fork) is currently blocked by a live bug (`project_spec is required` from `crates/codewire-mcp/src/tools/sandbox.rs`); authenticated Production smoke awaits an operator OpenBao session.
 
 | ID | Dev | Production |
 | --- | --- | --- |
-| `mcp-discovery-and-auth` | not yet observed | not yet observed |
-| `mcp-oauth-cimd-and-dcr` | not yet observed | not yet observed |
-| `mcp-sandbox-lifecycle` | not yet observed | not yet observed |
-| `mcp-exec-and-files` | not yet observed | not yet observed |
-| `mcp-sessions` | not yet observed | not yet observed |
-| `mcp-snapshots-ports-logs` | not yet observed | not yet observed |
-| `mcp-permissions-and-bounds` | not yet observed | not yet observed |
+| `mcp-discovery-and-auth` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`) | partly observed 2026-12-13 (`v0.4.85`: metadata + unauth 401; authenticated calls await operator smoke session) |
+| `mcp-oauth-cimd-and-dcr` | partly observed 2026-12-13 (`a5ebe02bfc0a`: DCR, interactive consent, CSRF/Sec-Fetch-Site 403, approve+PKCE+`/mcp`, non-openid `codewire.api`+deny, `invalid_target`, CIMD SSRF loopback refusal; external HTTPS CIMD happy-path not yet walked) | not yet observed |
+| `mcp-sandbox-lifecycle` | partly observed 2026-12-13 (`a5ebe02bfc0a`: `get_sandbox`, label-filtered `list_sandboxes`, `control_sandbox` stop/start, `delete_sandbox` passed; `create_sandbox` blocked by live `project_spec is required` bug) | not yet observed |
+| `mcp-exec-and-files` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`) | not yet observed |
+| `mcp-sessions` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`) | not yet observed |
+| `mcp-snapshots-ports-logs` | partly observed 2026-12-13 (`a5ebe02bfc0a`: idempotent `expose_port`, `get_sandbox_logs`, `list_snapshots` passed; `create_snapshot` ended `capture_failed` on Dev and `create_sandbox(source_snapshot_id)` hit `project_spec is required`) | not yet observed |
+| `mcp-permissions-and-bounds` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`: `--no-permissions` API key RBAC refusals, >256 KiB `read_file` 262,144-byte cap with `truncated: true`, zero bearer leakage) | not yet observed |
 
 ## Before the walk
 
@@ -56,6 +56,9 @@ Updated 2026-12-12. Written first; every step is not yet observed.
     root `type: "object"` with `properties`); notifications return `202 Accepted`;
     batch requests return a matching JSON array; resources list and read
     cleanly; and an unsupported `MCP-Protocol-Version` header returns `400`.
+- **Observed:**
+  - Dev 2026-12-13 (`https://codewire-dev.sh`, delivered source `a5ebe02bfc0a`, `#7408`): `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-authorization-server` returned the expected metadata (`registration_endpoint` + `client_id_metadata_document_supported: true`); unauthenticated `POST /mcp` and browser-cookie-only `POST /mcp` both returned HTTP `401` with `WWW-Authenticate: Bearer resource_metadata="https://codewire-dev.sh/.well-known/oauth-protected-resource/mcp", scope="codewire.api"` and `Cache-Control: no-store, private`; unsupported `MCP-Protocol-Version: 1999-01-01` returned `400`; `notifications/initialized` returned `202`; JSON-RPC batch returned `200` with `Cache-Control: no-store, private`; `@modelcontextprotocol/sdk` `StreamableHTTPClientTransport` validated all 19 Draft-07 tool schemas, `resources/list`, `resources/templates/list`, `resources/read` (`codewire://organizations`, `codewire://sandboxes`, `codewire://sandboxes/{id}`), and `list_organizations`.
+  - Production 2026-12-13 (`https://codewire.sh`, `v0.4.85`, source `7ed7d12a68`): `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, and unauthenticated `POST /mcp` (`401`, `WWW-Authenticate`, `Cache-Control: no-store, private`) verified; authenticated Production smoke awaits an operator OpenBao session.
 
 ## `mcp-oauth-cimd-and-dcr`: OAuth 2.1 onboarding and interactive consent for MCP clients
 
@@ -90,6 +93,8 @@ Updated 2026-12-12. Written first; every step is not yet observed.
   - An unknown or mismatched `resource` parameter is refused with
     `invalid_target`.
   - The resulting bearer token calls `list_organizations` on `/mcp` cleanly.
+- **Observed:**
+  - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, synthetic personal-walk browser session, `#7408`): DCR refused non-loopback `http://` redirect URI (`400`) and created public PKCE client (`mcp_dcr_*`, `token_endpoint_auth_method: "none"`, `201`); mismatched `resource` returned `invalid_target` (`302`); loopback CIMD `https://127.0.0.1/client.json` refused (`401`); `GET /api/oauth/authorize` redirected `302` to `/api/oidc/callback?id=...` without silently minting a code; consent page returned `200` with `Cache-Control: no-store, private`, `X-Frame-Options: DENY`, `frame-ancestors 'none'`, and narrow `form-action 'self' http://127.0.0.1:49152`; `POST /api/oidc/callback` refused `Sec-Fetch-Site: cross-site` (`403`) and forged CSRF (`403`); approval issued a `303` PKCE code that exchanged at `/api/oauth/token` (`scope=openid codewire.api`) and called `list_organizations` on `/mcp` cleanly (then revoked via `/api/oauth/revoke`); non-openid `scope=codewire.api` alone rendered consent and returned `error=access_denied` on denial. External HTTPS CIMD happy-path not yet walked.
 
 ## `mcp-sandbox-lifecycle`: create, inspect, list, control, and delete
 
@@ -101,6 +106,8 @@ Updated 2026-12-12. Written first; every step is not yet observed.
 - **What must be seen:** each tool returns structured JSON and a concise text
   summary; the Sandbox reaches `running`, appears in `list_sandboxes`, stops
   and starts cleanly, and is deleted afterwards.
+- **Observed:**
+  - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity, `#7408`): `create_sandbox` failed live with `project_spec is required` because `crates/codewire-mcp/src/tools/sandbox.rs` omits `project_spec` in `CreateEnvironmentRequest`. Against a scratch Sandbox created with a default `project_spec`, MCP `get_sandbox`, label-filtered `list_sandboxes`, `control_sandbox` (`stop` -> `stopped`, `start` -> `running`), and `delete_sandbox` all succeeded and left 0 live scratch Sandboxes.
 
 ## `mcp-exec-and-files`: exec, read, write, and list files
 
@@ -114,6 +121,8 @@ Updated 2026-12-12. Written first; every step is not yet observed.
 - **What must be seen:** `write_file`, `list_files`, and `read_file` round-trip
   identically; `exec_command` returns `exit_code`, `stdout`, `stderr`, and
   truncates oversized output cleanly with `truncated: true`.
+- **Observed:**
+  - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity, `#7408`): `write_file`, `list_files`, and `read_file` round-tripped `/workspace/mcp-demo/hello.txt` identically; `exec_command` verified the file (`exit_code: 0`) and truncated 80,000-byte stdout cleanly to 65,536 bytes with `truncated: true`.
 
 ## `mcp-sessions`: durable background sessions
 
@@ -125,6 +134,8 @@ Updated 2026-12-12. Written first; every step is not yet observed.
   terminate it with `stop_session`.
 - **What must be seen:** the session starts, accepts stdin, returns output
   incrementally, and stops cleanly.
+- **Observed:**
+  - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity, `#7408`): `launch_session` (`pty: true`, `sh`), `list_sessions`, `send_session_input`, `read_session_output` (observed marker), and `stop_session` all succeeded via `@modelcontextprotocol/sdk`.
 
 ## `mcp-snapshots-ports-logs`: snapshots, forks, preview ports, and logs
 
@@ -138,6 +149,8 @@ Updated 2026-12-12. Written first; every step is not yet observed.
 - **What must be seen:** `expose_port` is idempotent and returns the same
   `preview_url`; `get_sandbox_logs` returns bounded log lines; the snapshot is
   listed and forks into a running Sandbox.
+- **Observed:**
+  - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity, `#7408`): `expose_port(8080)` returned the same `preview_url` idempotently across two calls; `get_sandbox_logs(max_lines: 20)` returned 20 bounded lines; `create_snapshot` returned a `snapshot_id` visible in `list_snapshots` (ended `state: failed`, `failure_code: capture_failed` on Dev and was deleted); `create_sandbox(source_snapshot_id=...)` hit the same `project_spec is required` bug as plain `create_sandbox`.
 
 ## `mcp-permissions-and-bounds`: RBAC, API key permissions, and safety bounds
 
@@ -150,3 +163,5 @@ Updated 2026-12-12. Written first; every step is not yet observed.
 - **What must be seen:** permission refusals surface as MCP tool errors naming
   the missing permission; no secret or bearer token appears in any response or
   error.
+- **Observed:**
+  - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, `#7408`): with a freshly created `--no-permissions` API key (deleted afterwards), `list_sandboxes` succeeded while `create_sandbox` (`this API key lacks the write:environments permission`) and `delete_sandbox` (`this API key lacks the delete:environments permission`) returned MCP tool errors with zero key leakage; `read_file` on a 300,000-byte file without range bounds capped cleanly at `bytes_read: 262144` with `truncated: true`.

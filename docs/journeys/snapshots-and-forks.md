@@ -642,6 +642,7 @@ Issues: #7116, #7242.
   checkpoint is still running; `cw run app -- date -u +%s.%N` agrees with
   the host to within 50 ms.
 - **Observed:**
+  - A local VM on Linux, released `cw v0.4.85` (`7ed7d12a6870`), 2026-12-13 (#6355, post-#7696): in a PTY inside `local-smoke-isolation.sh`, the `Driving it` foreground `cw run app -- sh -c 'echo before > ~/marker'` (`0.38 s`) and `cw run app -- sh -c 'echo after > ~/marker'` (`0.35 s`) steps both exited `0` with the dim `Exited` line without Ctrl+C, and `cw checkpoint create app --name before-refactor` succeeded (`VM paused 1914 ms, workload frozen 2683 ms, total 6334 ms`); inside the isolated mount namespace `cw checkpoint restore before-refactor --yes` failed `start_prepare_failed` (`detail=path`). Evidence: #6355.
   - Linux: the refusal of a checkpoint an upgrade left unrestorable, in
     [local-vm-upgrade.md](local-vm-upgrade.md).
   - A local VM on Linux, the same builds, 2026-11-21, by cw-mac: with the

@@ -20,7 +20,7 @@ Updated 2026-12-08.
 | `sandbox-create-fails` | cw-cleanup | observed 2026-11-17 (#4483) | not yet observed; v0.4.21 lacks #4483's reasons |
 | `sandbox-credential-links` | cw-accounts | partly observed 2026-11-24 (Create's GitHub link, on every delivery) | not yet observed |
 | `sandbox-failure-trace-id` | cw-tracing | observed 2026-11-23 (#5633) | not yet observed |
-| `sandbox-run-exec` | cw-cleanup | observed 2026-11-14; a foreground `cw run` at a terminal returning with its status 2026-11-24 (#6355) | not yet observed |
+| `sandbox-run-exec` | cw-cleanup | observed 2026-11-14; a foreground `cw run` at a terminal returning with its status 2026-11-24 and re-verified 2026-12-13 on `a5ebe02bfc0a` (#6355) | not yet observed |
 | `sandbox-run-env` | cw-cli | partly observed 2026-12-01 (#5222), Dev source `609828ede5`, `cw` from `fcc15987cb` (cloud `cw run --env KEY` / `KEY=VALUE` / empty / unset, `ps` argv & server-log zero-leak, `cw create`/`init`/`exec --env KEY` refusals; local-VM `--agent claude --env KEY`, live `cw exec --cloud --env KEY`, and #5041 dispatch step not yet walked) | not yet observed |
 | `sandbox-shell` | cw-cleanup | observed 2026-11-14 | not yet observed |
 | `sandbox-msg-session` | cw-cli | observed 2026-11-21 (#5085), a build of ab7223798f; an unnamed session not walked | not yet observed |
@@ -461,6 +461,7 @@ Issue: #5633. The rule is in `docs/CONFIGURATION.md`, "Tracing".
   - `cw`'s own options go before the command. After `--`, every word is the
     command's.
 - **Observed:**
+  - Dev, 2026-12-13, as the Dev smoke identity on delivered source `a5ebe02bfc0a` with `cw` built from `8fe9a51925` (#6355, post-#7696): in a PTY, `cw --cloud run --in pty6355-123809 --name sh -- sh -c "echo hi; exit 3"` printed `hi` and `"Exited with status 3 - Output: cw --cloud logs pty6355-123809 --session sh - Restart: cw --cloud restart pty6355-123809 --session sh"` and exited `3` in `1.96 s`; `cw --cloud run --in pty6355-123809 -- sh -c "echo cloud-ok"` exited `0` in `2.19 s`; `cw --cloud run --tty --in pty6355-123809 --name bash -- bash` with `echo tty-ok; exit 4` typed exited `4` in `2.84 s`; the `job` run printed `run-output-1` / `run-output-2` and exited `0` in `2.50 s`, `cw --cloud ls` listed all 4 sessions `Exited`, and `cw --cloud logs` replayed both lines; `cw --cloud attach` to `sh` replayed `hi`, printed `"[cw] session exited; Ctrl+B r restarts, Ctrl+C leaves"`, and stayed attached (`3.78 s`) until Ctrl+C. On an isolated Linux local VM with released `cw v0.4.85` (`7ed7d12a6870`), `cw run --in app --name sh -- sh -c "echo hi; exit 3"` exited `3` (`0.26 s`), `cw run --in app --name sh0 -- true` exited `0` (`0.32 s`), and `cw run --tty --in app --name bash -- bash` with `exit 4` typed exited `4` (`2.66 s`), all printing the dim `Exited` line and returning without Ctrl+C. Evidence: #6355.
   - Dev, 2026-11-24 (cw-cli), as the smoke identity, at a terminal, with
     `cw` built from #6358's branch at 9da23f248b (#6355): `cw run --in S
     --name sh -- sh -c "echo hi; exit 3"` printed `hi` and "Exited with
