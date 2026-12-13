@@ -8,6 +8,9 @@ use codewire_server_core::AppResult;
 use codewire_server_core::auth::AuthUser;
 use uuid::Uuid;
 
+use super::host_managed::{
+    is_host_placed_environment, notify_host_sender, read_single_host_managed_message_record,
+};
 use super::messages::{MeshMessageRow, fetch_mesh_message_row};
 use super::{
     ManagedRecordState, format_mesh_reply_notification, is_running_environment_state,
@@ -69,6 +72,9 @@ pub(super) async fn read_single_managed_message_record(
     user: &AuthUser,
     row: &MeshMessageRow,
 ) -> Option<ParsedManagedMessageRecord> {
+    if row.to_peer_is_host {
+        return read_single_host_managed_message_record(state, user, row).await;
+    }
     let info = platform_agents::info(
         state,
         user,
@@ -371,6 +377,24 @@ impl MeshReplyNotifier for OrchestrationMeshReplyNotifier {
             is_admin: false,
             via_api_key: true,
         };
+        let framed =
+            format_mesh_reply_notification(target, terminal_state, reply_text, error_reason);
+        if is_host_placed_environment(&self.state.pool, &target.org_id, &target.from_peer_id)
+            .await
+            .unwrap_or(false)
+        {
+            if let Err(err) =
+                notify_host_sender(&self.state, &user, target, notify_session, &framed).await
+            {
+                tracing::warn!(
+                    message_id = %target.message_id,
+                    from_peer_id = %target.from_peer_id,
+                    error = %err,
+                    "failed to deliver Mesh reply notification to BYOM host sender inbox"
+                );
+            }
+            return;
+        }
         let Ok(info) = platform_agents::info(
             &self.state,
             &user,
@@ -408,8 +432,6 @@ impl MeshReplyNotifier for OrchestrationMeshReplyNotifier {
         else {
             return;
         };
-        let framed =
-            format_mesh_reply_notification(target, terminal_state, reply_text, error_reason);
         let req = proto::MutateEnvironmentAgentRequest {
             org_id: target.org_id.clone(),
             environment_id: target.from_peer_id.clone(),

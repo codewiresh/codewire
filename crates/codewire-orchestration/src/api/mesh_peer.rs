@@ -18,6 +18,7 @@
 mod commands;
 #[cfg(test)]
 mod database_tests;
+mod host_managed;
 mod inbox;
 mod messages;
 mod peers;
@@ -375,6 +376,35 @@ pub(super) struct PeerTargetRow {
     pub(super) target_network_access: Option<String>,
     pub(super) host_id: Option<String>,
     pub(super) host_name: Option<String>,
+    pub(super) host_online: bool,
+}
+
+impl PeerTargetRow {
+    pub(super) fn is_online(&self) -> bool {
+        is_running_environment_state(&self.state) && self.host_online
+    }
+
+    pub(super) fn require_online(&self) -> AppResult<()> {
+        if !is_running_environment_state(&self.state) {
+            return Err(AppError::Precondition(
+                format!(
+                    "target peer '{}' is not running (state: {})",
+                    self.node_name, self.state
+                )
+                .into(),
+            ));
+        }
+        if !self.host_online {
+            return Err(AppError::Precondition(
+                format!(
+                    "target peer '{}' host is offline or revoked",
+                    self.node_name
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn resolve_authorized_peer(
@@ -394,7 +424,15 @@ pub(super) async fn resolve_authorized_peer(
                   e.state,
                   ma.network_access AS target_network_access,
                   e.host_id,
-                  h.name AS host_name
+                  h.name AS host_name,
+                  CASE
+                    WHEN e.host_id IS NULL THEN true
+                    ELSE (
+                        h.id IS NOT NULL
+                        AND h.revoked_at IS NULL
+                        AND h.last_seen_at > now() - make_interval(secs => $5)
+                    )
+                  END AS host_online
              FROM environment_mesh_attachments ma
              JOIN environments e ON e.id = ma.environment_id
              LEFT JOIN hosts h ON h.id = e.host_id
@@ -420,6 +458,7 @@ pub(super) async fn resolve_authorized_peer(
     .bind(network_id)
     .bind(target_peer)
     .bind(caller_user_id)
+    .bind(crate::api::hosts::OFFLINE_AFTER_SECS)
     .fetch_optional(pool)
     .await?;
     row.ok_or_else(|| {

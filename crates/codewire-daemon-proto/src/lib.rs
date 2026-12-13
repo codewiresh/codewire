@@ -1545,3 +1545,5 @@ mod tests {
 
 /// Closed private platform managed-agent framing; authority remains with the caller.
 pub mod platform_managed;
+/// Verified sealed-memfd launcher for retained guest `cw` binaries.
+pub mod verified_guest_runtime;

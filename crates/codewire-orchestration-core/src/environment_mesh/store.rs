@@ -62,12 +62,15 @@ pub enum AttachmentReport {
 }
 
 /// The live-binding condition for `pod` of `environment`, matching
-/// `PgBindingStore::live_binding`: the binding is unreleased and is the
-/// backend's current Pod, and the environment is bindable.
+/// `PgBindingStore::live_binding` for hosted Kubernetes Sandboxes (the binding
+/// is unreleased and is the backend's current Pod, and the environment is
+/// bindable) or `HostAccessSettings` for BYOM Metal Host VMs (`pod` is the
+/// running VM's `host_environments.local_environment_id` on an active,
+/// non-revoked host, #7478).
 macro_rules! live_binding_sql {
     ($environment:literal, $pod:literal, $env_row:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM sandbox_workspace_bindings w ",
+            "((EXISTS (SELECT 1 FROM sandbox_workspace_bindings w ",
             "JOIN sandbox_environment_backend b ON b.environment_id = w.environment_id AND b.pod_uid = w.pod_uid ",
             "WHERE w.environment_id = ", $environment, " AND w.pod_uid = ", $pod, " ",
             "AND w.released_at IS NULL AND w.credential_scope = 'pod' ",
@@ -75,7 +78,17 @@ macro_rules! live_binding_sql {
             "AND ", $env_row, ".type = 'sandbox' ",
             "AND ", $env_row, ".state IN ('pending', 'creating', 'starting', 'running', 'resizing', 'restoring') ",
             "AND (", $env_row, ".desired_state = 'started' OR (", $env_row, ".state = 'resizing' AND ", $env_row, ".desired_state = 'resized')) ",
-            "AND ", $env_row, ".deletion_requested_at IS NULL"
+            "AND ", $env_row, ".deletion_requested_at IS NULL) ",
+            "OR (", $env_row, ".runtime_backend = 'host' ",
+            "AND ", $env_row, ".host_id IS NOT NULL ",
+            "AND ", $env_row, ".type = 'sandbox' ",
+            "AND ", $env_row, ".state = 'running' ",
+            "AND ", $env_row, ".desired_state = 'started' ",
+            "AND ", $env_row, ".deletion_requested_at IS NULL ",
+            "AND EXISTS (SELECT 1 FROM hosts h ",
+            "JOIN host_environments he ON he.host_id = h.id AND he.environment_id = ", $environment, " ",
+            "WHERE h.id = ", $env_row, ".host_id AND h.revoked_at IS NULL ",
+            "AND he.local_environment_id::text = ", $pod, " AND he.state = 'running')))"
         )
     };
 }

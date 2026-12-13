@@ -90,6 +90,8 @@ message AttachHostRequest {
     HostKeyRecord host_key_record = 9;
     HostPeerRelayAllocate peer_relay_allocate = 10;
     HostSandboxApiTokenRequest sandbox_api_token_request = 11;
+    HostMeshEnrollmentRequest mesh_enrollment_request = 12;
+    HostMeshAttachmentReport mesh_attachment_report = 13;
   }
 }
 
@@ -107,6 +109,8 @@ message AttachHostResponse {
     HostPeerRelayAllocation peer_relay_allocation = 10;
     HostAccessRefusal access_refused = 11;
     HostSandboxApiTokenGrant sandbox_api_token_grant = 12;
+    HostMeshEnrollmentGrant mesh_enrollment_grant = 13;
+    HostMeshAttachmentRecorded mesh_attachment_recorded = 14;
   }
 }
 
@@ -359,6 +363,17 @@ message HostAccessGrant {
   // duplicates), which the peer serves on its tailnet address. Empty when the
   // host's peers serve none.
   repeated int32 app_ports = 6;
+  // The hosted Codewire Mesh network this environment joins, when attached
+  // (#7478).
+  HostMeshAttachment mesh = 7;
+}
+
+// The hosted Codewire Mesh network an environment on a host joins (#7478).
+message HostMeshAttachment {
+  string mesh_url = 1;
+  string org_id = 2;
+  string network_id = 3;
+  string node_name = 4;
 }
 
 // Records the SSH host key of one running VM, which its tailnet peer serves.
@@ -435,4 +450,45 @@ message HostSandboxApiTokenGrant {
   string org_id = 5;
   string server_url = 6;
   repeated string capabilities = 7;
+}
+
+// Requests a one-use 60-second Mesh enrollment code for one running BYOM Host
+// VM attached to a hosted Mesh network (#7478).
+message HostMeshEnrollmentRequest {
+  string request_id = 1;
+  string environment_id = 2;
+  string local_environment_id = 3;
+  uint64 generation = 4;
+}
+
+message HostMeshEnrollmentGrant {
+  string request_id = 1;
+  string enrollment_code = 2 [debug_redact = true];
+  int64 expires_at = 3;
+  HostMeshAttachment attachment = 4;
+}
+
+enum HostMeshReport {
+  HOST_MESH_REPORT_UNSPECIFIED = 0;
+  HOST_MESH_REPORT_ATTACHED = 1;
+  HOST_MESH_REPORT_MESH_UNREACHABLE = 2;
+  HOST_MESH_REPORT_NETWORK_NOT_FOUND = 3;
+  HOST_MESH_REPORT_NOT_A_MEMBER = 4;
+  HOST_MESH_REPORT_NODE_NAME_TAKEN = 5;
+  HOST_MESH_REPORT_REVOKED = 6;
+  HOST_MESH_REPORT_REFUSED = 7;
+}
+
+// Reports what the host's per-VM Mesh peer observed of its Mesh membership
+// (#7478).
+message HostMeshAttachmentReport {
+  string request_id = 1;
+  string environment_id = 2;
+  string local_environment_id = 3;
+  uint64 generation = 4;
+  HostMeshReport report = 5;
+}
+
+message HostMeshAttachmentRecorded {
+  string request_id = 1;
 }

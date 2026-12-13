@@ -83,6 +83,10 @@ impl Drop for Served {
     }
 }
 
+fn connect_and_grpc_test_router(router: connectrpc::Router) -> axum::Router {
+    connect_router_with_protocol_policy(router, ProtocolPolicy::ConnectAndGrpc)
+}
+
 async fn serve(db: &TestDatabase, timing: Timing) -> Result<Served> {
     serve_with(db, timing, MAX_HANDSHAKES, Drain::default()).await
 }
@@ -101,24 +105,22 @@ async fn serve_with(
         db.pool.clone(),
         signals.clone(),
     );
-    let router = connect_router_with_protocol_policy(
-        router_with(
-            db.pool.clone(),
-            timing,
-            max_handshakes,
-            drain,
-            signals,
-            tunnels.clone(),
-            Some(Arc::new(HostAccessSettings {
-                session_secret: ACCESS_SECRET.into(),
-                coordinator_url: ACCESS_COORDINATOR.into(),
-                public_api_url: "https://api.example.test".into(),
-                sandbox_api_auth_enabled: true,
-                agent_mesh_enabled: true,
-            })),
-        ),
-        ProtocolPolicy::ConnectAndGrpc,
-    );
+    let router = connect_and_grpc_test_router(router_with(
+        db.pool.clone(),
+        timing,
+        max_handshakes,
+        drain,
+        signals,
+        tunnels.clone(),
+        Some(Arc::new(HostAccessSettings {
+            session_secret: ACCESS_SECRET.into(),
+            coordinator_url: ACCESS_COORDINATOR.into(),
+            mesh_url: "https://mesh.example.test".into(),
+            public_api_url: "https://api.example.test".into(),
+            sandbox_api_auth_enabled: true,
+            agent_mesh_enabled: true,
+        })),
+    ));
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     tokio::spawn(async move {
@@ -1810,3 +1812,97 @@ async fn db_sandbox_api_token_refuses_departed_or_disabled_creator() -> Result<(
 }
 
 mod credential_relay;
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_host_mesh_access_grant_enrollment_and_report() -> Result<()> {
+    use codewire_proto::codewire::v1::{
+        HostMeshAttachmentReport, HostMeshEnrollmentRequest, HostMeshReport,
+    };
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        setup(&db).await?;
+        let (id, key) = host(&db, "mesh-host", 5).await?;
+        running_on_host(&db, &id, "running").await?;
+        sqlx::query(
+            "INSERT INTO environment_mesh_attachments \
+             (environment_id, org_id, network_id, node_name, attached_by_user_id) \
+             VALUES ($1, $2, 'team-mesh', 'byom-node', $3)",
+        )
+        .bind(ENVIRONMENT)
+        .bind(ORG)
+        .bind(OWNER)
+        .execute(&db.pool)
+        .await?;
+
+        let served = serve(&db, Timing::DEFAULT).await?;
+        let mut session = access_session(&served, &id, &key).await?;
+
+        // 1. AccessRefresh returns HostAccessGrant.mesh with the attached Mesh coordinates.
+        session.send(refresh(LOCAL, 1)).await?;
+        match next_but_pongs(&mut session).await? {
+            attach_host_response::Output::AccessGrant(grant) => {
+                let mesh = grant.mesh.as_option().context("grant must carry mesh")?;
+                ensure!(mesh.mesh_url == "https://mesh.example.test");
+                ensure!(mesh.org_id == ORG);
+                ensure!(mesh.network_id == "team-mesh");
+                ensure!(mesh.node_name == "byom-node");
+            }
+            other => anyhow::bail!("expected AccessGrant, got {other:?}"),
+        }
+
+        // 2. MeshEnrollmentRequest mints a one-use cw_eenr_ enrollment code stored by SHA-256.
+        session
+            .send(input(attach_host_request::Input::MeshEnrollmentRequest(
+                Box::new(HostMeshEnrollmentRequest {
+                    request_id: REQUEST.into(),
+                    environment_id: ENVIRONMENT.into(),
+                    local_environment_id: LOCAL.into(),
+                    generation: 1,
+                    ..Default::default()
+                }),
+            )))
+            .await?;
+        match next_but_pongs(&mut session).await? {
+            attach_host_response::Output::MeshEnrollmentGrant(grant) => {
+                ensure!(grant.request_id == REQUEST);
+                ensure!(crate::environment_mesh::well_formed_enrollment_code(
+                    &grant.enrollment_code
+                ));
+            }
+            other => anyhow::bail!("expected MeshEnrollmentGrant, got {other:?}"),
+        }
+
+        // 3. MeshAttachmentReport updates environment_mesh_attachments and ENV_SELECT_COLS state.
+        session
+            .send(input(attach_host_request::Input::MeshAttachmentReport(
+                Box::new(HostMeshAttachmentReport {
+                    request_id: REQUEST.into(),
+                    environment_id: ENVIRONMENT.into(),
+                    local_environment_id: LOCAL.into(),
+                    generation: 1,
+                    report: HostMeshReport::HOST_MESH_REPORT_ATTACHED.into(),
+                    ..Default::default()
+                }),
+            )))
+            .await?;
+        ensure!(matches!(
+            next_but_pongs(&mut session).await?,
+            attach_host_response::Output::MeshAttachmentRecorded(_)
+        ));
+        let env_row = sqlx::query(&format!(
+            "SELECT {} FROM environments e {} WHERE e.id = $1",
+            crate::api::environments::ENV_SELECT_COLS,
+            crate::api::environments::ENV_SELECT_JOINS
+        ))
+        .bind(ENVIRONMENT)
+        .fetch_one(&db.pool)
+        .await?;
+        let env = crate::api::environments::scan_environment(&env_row)?;
+        ensure!(env.network_state.as_deref() == Some("attached"));
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

@@ -9,9 +9,8 @@ use codewire_server_core::connect::{AuthenticatedCaller, sandbox_permission_deni
 use codewire_server_core::{AppError, AppResult};
 
 use super::{
-    PeerTargetRow, effective_access, is_running_environment_state,
-    require_active_sandbox_mesh_attachment, require_agent_mesh_enabled, sandbox_as_creator_user,
-    to_access_proto,
+    PeerTargetRow, effective_access, require_active_sandbox_mesh_attachment,
+    require_agent_mesh_enabled, sandbox_as_creator_user, to_access_proto,
 };
 use crate::api::ApiState;
 use crate::api::environment_daemon::list_environment_daemon_sessions_core;
@@ -86,7 +85,15 @@ pub async fn list_mesh_peers(
                   e.state,
                   ma.network_access AS target_network_access,
                   e.host_id,
-                  h.name AS host_name
+                  h.name AS host_name,
+                  CASE
+                    WHEN e.host_id IS NULL THEN true
+                    ELSE (
+                        h.id IS NOT NULL
+                        AND h.revoked_at IS NULL
+                        AND h.last_seen_at > now() - make_interval(secs => $4)
+                    )
+                  END AS host_online
              FROM environment_mesh_attachments ma
              JOIN environments e ON e.id = ma.environment_id
              LEFT JOIN hosts h ON h.id = e.host_id
@@ -110,12 +117,13 @@ pub async fn list_mesh_peers(
     .bind(&org_id)
     .bind(&network_id)
     .bind(&caller_user.user_id)
+    .bind(crate::api::hosts::OFFLINE_AFTER_SECS)
     .fetch_all(&state.pool)
     .await?;
 
     let mut peers = Vec::with_capacity(rows.len());
     for row in rows {
-        let online = is_running_environment_state(&row.state);
+        let online = row.is_online();
         let eff = effective_access(&network_policy, row.target_network_access.as_deref());
         let sessions = if online {
             list_peer_sessions_best_effort(state, &caller_user, &org_id, &row.environment_id).await

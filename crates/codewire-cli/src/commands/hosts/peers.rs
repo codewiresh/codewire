@@ -281,6 +281,7 @@ pub(super) struct OnThisComputer {
     link: AccessLink,
     placement: Placement,
     coordinator: Arc<dyn CoordinatorDialer>,
+    extra_roots: Option<std::path::PathBuf>,
 }
 
 impl OnThisComputer {
@@ -288,11 +289,13 @@ impl OnThisComputer {
         link: AccessLink,
         placement: Placement,
         coordinator: Arc<dyn CoordinatorDialer>,
+        extra_roots: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             link,
             placement,
             coordinator,
+            extra_roots,
         }
     }
 }
@@ -349,11 +352,17 @@ impl OnThisComputer {
                 ended.clone(),
             ));
             let (_no_ports, app_ports) = watch::channel(AppPorts::new());
+            // Consumed only by the Linux host Mesh and vsock:7785 sandbox API proxy below.
+            let _ = &self.extra_roots;
             #[cfg(target_os = "linux")]
-            spawn_host_api_proxy(
+            spawn_host_mesh_and_api_proxy(
                 self.link.clone(),
+                plane.clone(),
+                grants.subscribe(),
+                app_ports.clone(),
                 self.placement.vm_name(vm.environment_id),
                 vm,
+                self.extra_roots.clone(),
                 ended.clone(),
             );
             let ssh = Arc::new(splice::SupervisorSplice::new(
@@ -467,18 +476,59 @@ where
     }
 }
 
-/// Starts the host-side `vsock:7785` sandbox API proxy (`<vsock_socket>_7785`)
-/// for one running BYOM Host VM so guest `/codewire/run/cw-api.sock` reaches
-/// `MeshPeerService` and self-read RPCs with zero credentials in the guest
-/// (#7478). Stops cleanly when `stop` becomes `true`.
+/// Starts the host-side per-VM Mesh network membership task (`daemon_mesh::run`)
+/// and `vsock:7785` sandbox API proxy (`<vsock_socket>_7785`) for one running
+/// BYOM Host VM so guest `/codewire/run/cw-api.sock` reaches `MeshPeerService`
+/// and self-read RPCs with zero credentials in the guest. Stops cleanly when
+/// `stop` becomes `true`.
 #[cfg(target_os = "linux")]
-fn spawn_host_api_proxy(
+#[allow(clippy::too_many_arguments)]
+fn spawn_host_mesh_and_api_proxy(
     link: AccessLink,
+    plane: Arc<plane::HostPlane>,
+    mesh_grants: watch::Receiver<codewire_daemon::access::WorkspaceAccessGrant>,
+    mesh_app_ports: watch::Receiver<AppPorts>,
     vm_name: String,
     vm: PeerKey,
+    extra_roots: Option<std::path::PathBuf>,
     stop: watch::Receiver<bool>,
 ) {
+    use codewire_workspace_access::daemon_mesh::{
+        self, DaemonMeshConfig, MemberTailnetJoiner, MeshConnectState, MeshControlPlane, MeshTiming,
+    };
+
+    let (current_membership, _membership_rx) = watch::channel(MeshConnectState::NotJoined);
+    let mesh_plane: Arc<dyn MeshControlPlane> = plane;
+    let mesh_stop = stop.clone();
+    tokio::spawn(daemon_mesh::run(
+        DaemonMeshConfig {
+            environment_id: vm.environment_id,
+            reserved_ports: BTreeSet::new(),
+            timing: MeshTiming::default(),
+            quiet: codewire_workspace_access::quiet::PlatformQuiet::new(),
+        },
+        mesh_grants,
+        mesh_plane,
+        Arc::new(MemberTailnetJoiner::new(None)),
+        mesh_app_ports,
+        current_membership,
+        mesh_stop,
+    ));
+
     tokio::spawn(async move {
+        let extra_roots_pem = match extra_roots.as_deref() {
+            Some(path) => match crate::pod_api_proxy::read_optional_roots(path) {
+                Ok(pem) => pem,
+                Err(error) => {
+                    eprintln!(
+                        "environment {}: could not read deployment CA for sandbox API proxy: {error:#}",
+                        vm.environment_id
+                    );
+                    return;
+                }
+            },
+            None => None,
+        };
         let access = match super::super::native::native_client().await {
             Ok(mut client) => match client.daemon_access(&vm_name).await {
                 Ok(access) => access,
@@ -512,7 +562,7 @@ fn spawn_host_api_proxy(
             }
         };
         let source = Arc::new(plane::HostSandboxApiTokenSource::new(link, vm));
-        crate::pod_api_proxy::serve_listener(listener, source, None, None, stop).await;
+        crate::pod_api_proxy::serve_listener(listener, source, None, extra_roots_pem, stop).await;
     });
 }
 

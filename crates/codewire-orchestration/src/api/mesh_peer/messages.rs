@@ -13,12 +13,16 @@ use codewire_server_core::{AppError, AppResult};
 use sqlx::postgres::PgListener;
 use uuid::Uuid;
 
+use super::host_managed::{
+    list_running_host_managed_sessions, queue_and_deliver_host_managed_message,
+    select_host_managed_session,
+};
 use super::peers::{is_daemon_session_running, is_managed_driver_command};
 use super::settlement::{reconcile_managed_mesh_message, spawn_managed_settlement_watcher};
 use super::{
     ActiveAttachmentRow, MAX_IN_FLIGHT_PER_PAIR, MAX_MESH_HOP_COUNT, MAX_MESH_MESSAGE_BYTES,
     MAX_SENDS_PER_MINUTE, MAX_WAIT_UP_TO_SECONDS, PeerTargetRow, access_rank, effective_access,
-    format_mesh_framed_text, is_running_environment_state, is_terminal_state, managed_driver_id,
+    format_mesh_framed_text, is_terminal_state, managed_driver_id,
     require_active_sandbox_mesh_attachment, require_agent_mesh_enabled, resolve_authorized_peer,
     sandbox_as_creator_user, select_managed_session, sha256_hex, timestamp_from_dt,
     to_message_state_proto,
@@ -41,6 +45,8 @@ pub(super) struct MeshMessageRow {
     pub(super) to_peer_name: String,
     pub(super) to_session_id: String,
     pub(super) to_session_name: String,
+    pub(super) to_driver_id: String,
+    pub(super) to_peer_is_host: bool,
     pub(super) delivery: String,
     pub(super) state: String,
     pub(super) fingerprint_sha256: String,
@@ -118,6 +124,8 @@ async fn lookup_idempotent_message(
                   COALESCE(NULLIF(m.to_peer_name, ''), ma_to.node_name, et.name, m.to_peer_id) AS to_peer_name,
                   m.to_session_id,
                   m.to_session_name,
+                  m.to_driver_id,
+                  (et.runtime_backend = 'host') AS to_peer_is_host,
                   m.delivery,
                   m.state,
                   m.fingerprint_sha256,
@@ -287,11 +295,87 @@ async fn dispatch_terminal_message(
     Ok((sid, sname, "terminal", "completed"))
 }
 
+async fn dispatch_host_managed_message(
+    state: &ApiState,
+    caller_user: AuthUser,
+    ctx: DispatchContext<'_>,
+) -> AppResult<(String, String, &'static str, &'static str)> {
+    let running = list_running_host_managed_sessions(
+        state,
+        &caller_user,
+        &ctx.sandbox.org_id,
+        &ctx.target.environment_id,
+    )
+    .await?;
+    let chosen = select_host_managed_session(&running, ctx.target_session)?.clone();
+    let sid = chosen.session_id.clone();
+    let sname = chosen.session_name.clone();
+
+    insert_mesh_message_row(
+        &state.pool,
+        InsertMeshMessage {
+            message_id: ctx.message_id_str,
+            request_id: ctx.request_id_str,
+            org_id: &ctx.sandbox.org_id,
+            network_id: &ctx.attachment.network_id,
+            from_peer_id: &ctx.sandbox.environment_id,
+            from_peer_name: &ctx.attachment.node_name,
+            from_user_id: &ctx.sandbox.creator_user_id,
+            from_session_id: ctx.from_session_id,
+            to_peer_id: &ctx.target.environment_id,
+            to_peer_name: &ctx.target.node_name,
+            to_session_id: &sid,
+            to_session_name: &sname,
+            to_driver_id: &chosen.driver_id,
+            notify_sender_session: ctx.from_session_id,
+            delivery: "managed",
+            state: "accepted",
+            fingerprint_sha256: ctx.fingerprint_sha256,
+            reply_to_message_id: ctx.reply_to_str,
+            hop_count: ctx.hop_count,
+        },
+    )
+    .await?;
+
+    if let Err(err) = queue_and_deliver_host_managed_message(
+        state,
+        &caller_user,
+        &ctx.sandbox.org_id,
+        &ctx.target.environment_id,
+        &chosen,
+        ctx.message_id_str,
+        &ctx.framed_text,
+    )
+    .await
+    {
+        // Best-effort status update when target daemon mutation fails after metadata insert.
+        let _ = sqlx::query(
+            "UPDATE mesh_agent_messages SET state = 'error', settled_at = NOW() WHERE message_id = $1",
+        )
+        .bind(ctx.message_id_str)
+        .execute(&state.pool)
+        .await;
+        return Err(err);
+    }
+
+    spawn_managed_settlement_watcher(
+        state.clone(),
+        caller_user,
+        ctx.message_id_str.to_owned(),
+        ctx.target.environment_id.clone(),
+    );
+
+    Ok((sid, sname, "managed", "accepted"))
+}
+
 async fn dispatch_managed_message(
     state: &ApiState,
     caller_user: AuthUser,
     ctx: DispatchContext<'_>,
 ) -> AppResult<(String, String, &'static str, &'static str)> {
+    if ctx.target.host_id.is_some() {
+        return dispatch_host_managed_message(state, caller_user, ctx).await;
+    }
     let info = platform_agents::info(
         state,
         &caller_user,
@@ -414,15 +498,7 @@ pub async fn send_mesh_message(
         &request.target_peer,
     )
     .await?;
-    if !is_running_environment_state(&target.state) {
-        return Err(AppError::Precondition(
-            format!(
-                "target peer '{}' is not running (state: {})",
-                target.node_name, target.state
-            )
-            .into(),
-        ));
-    }
+    target.require_online()?;
 
     let eff = effective_access(
         &attachment.network_policy,
@@ -637,6 +713,8 @@ pub(super) async fn fetch_mesh_message_row(
                   COALESCE(NULLIF(m.to_peer_name, ''), ma_to.node_name, et.name, m.to_peer_id) AS to_peer_name,
                   m.to_session_id,
                   m.to_session_name,
+                  m.to_driver_id,
+                  (et.runtime_backend = 'host') AS to_peer_is_host,
                   m.delivery,
                   m.state,
                   m.fingerprint_sha256,

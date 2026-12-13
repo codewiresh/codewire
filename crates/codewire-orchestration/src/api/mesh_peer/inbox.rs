@@ -5,6 +5,7 @@ use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::connect::{AuthenticatedCaller, sandbox_permission_denied};
 use codewire_server_core::{AppError, AppResult};
 
+use super::host_managed::{is_host_placed_environment, read_host_self_inbox};
 use super::{
     DEFAULT_INBOX_LIMIT, MAX_INBOX_LIMIT, managed_driver_id, parse_attested_mesh_header,
     sandbox_as_creator_user, select_managed_session, timestamp_from_dt, to_message_state_proto,
@@ -35,6 +36,22 @@ pub async fn read_self_inbox(
             ));
         }
     };
+    let limit = if request.limit == 0 {
+        DEFAULT_INBOX_LIMIT
+    } else {
+        request.limit.min(MAX_INBOX_LIMIT)
+    };
+    if is_host_placed_environment(&state.pool, &org_id, &environment_id).await? {
+        return read_host_self_inbox(
+            state,
+            &user,
+            &org_id,
+            &environment_id,
+            request.session_id.trim(),
+            limit,
+        )
+        .await;
+    }
     let info = platform_agents::info(
         state,
         &user,
@@ -60,11 +77,6 @@ pub async fn read_self_inbox(
     )
     .await?;
     let chosen = select_managed_session(&listed.sessions, request.session_id.trim())?;
-    let limit = if request.limit == 0 {
-        DEFAULT_INBOX_LIMIT
-    } else {
-        request.limit.min(MAX_INBOX_LIMIT)
-    };
 
     let read_resp = platform_agents::read(
         state,

@@ -34,7 +34,6 @@ use codewire_proto::codewire::v1::{
     HostTunnelReady, OpenHostTunnelRequest, OpenHostTunnelResponse, attach_host_request,
     attach_host_response, open_host_tunnel_request, open_host_tunnel_response,
 };
-use codewire_server_core::connect::{ProtocolPolicy, connect_router_with_protocol_policy};
 use connectrpc::client::{BidiStream, BoxFuture, ClientBody, ClientTransport};
 use connectrpc::{ConnectError, Protocol};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -113,19 +112,16 @@ async fn serve_with_relay(
     let address = listener.local_addr()?;
     let signals = HostOperationSignals::new();
     let tunnels = HostTunnels::new();
-    let router = connect_router_with_protocol_policy(
-        router_with_credential_relay(
-            db.pool.clone(),
-            Timing::DEFAULT,
-            MAX_HANDSHAKES,
-            Drain::default(),
-            signals,
-            tunnels,
-            None,
-            Some(relay),
-        ),
-        ProtocolPolicy::ConnectAndGrpc,
-    );
+    let router = super::connect_and_grpc_test_router(router_with_credential_relay(
+        db.pool.clone(),
+        Timing::DEFAULT,
+        MAX_HANDSHAKES,
+        Drain::default(),
+        signals,
+        tunnels,
+        None,
+        Some(relay),
+    ));
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     tokio::spawn(async move {

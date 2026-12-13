@@ -42,19 +42,19 @@ pub const MAX_OUTSTANDING_ENROLLMENTS: i64 = 8;
 pub const MAX_CHECKED_MEMBERS: usize = 256;
 
 /// A fresh code: the prefix and 32 random bytes as lowercase hex.
-pub(crate) fn generate_enrollment_code() -> std::io::Result<String> {
+pub fn generate_enrollment_code() -> std::io::Result<String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
     Ok(format!("{ENROLLMENT_CODE_PREFIX}{}", lower_hex(&bytes)))
 }
 
 /// The stored form of a code: lowercase hex SHA-256 of the whole code.
-pub(crate) fn enrollment_code_sha256(code: &str) -> String {
+pub fn enrollment_code_sha256(code: &str) -> String {
     lower_hex(&Sha256::digest(code.as_bytes()))
 }
 
 /// Whether `code` has the exact shape [`generate_enrollment_code`] makes.
-pub(crate) fn well_formed_enrollment_code(code: &str) -> bool {
+pub fn well_formed_enrollment_code(code: &str) -> bool {
     code.strip_prefix(ENROLLMENT_CODE_PREFIX)
         .is_some_and(|hex| {
             hex.len() == 64

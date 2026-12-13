@@ -110,9 +110,20 @@ pub async fn list_mesh_network_summaries(
         r#"WITH active_attachments AS (
                SELECT ma.network_id,
                       COUNT(*)::bigint AS attached_count,
-                      COUNT(*) FILTER (WHERE e.state = 'running')::bigint AS online_count
+                      COUNT(*) FILTER (
+                          WHERE e.state = 'running'
+                            AND (
+                                e.host_id IS NULL
+                                OR (
+                                    h.id IS NOT NULL
+                                    AND h.revoked_at IS NULL
+                                    AND h.last_seen_at > now() - make_interval(secs => $2)
+                                )
+                            )
+                      )::bigint AS online_count
                  FROM environment_mesh_attachments ma
                  JOIN environments e ON e.id = ma.environment_id
+                 LEFT JOIN hosts h ON h.id = e.host_id
                 WHERE ma.org_id = $1
                   AND ma.status <> 'failed'
                   AND ma.status <> 'revoked'
@@ -135,6 +146,7 @@ pub async fn list_mesh_network_summaries(
             ORDER BY network_id ASC"#,
     )
     .bind(&request.org_id)
+    .bind(crate::api::hosts::OFFLINE_AFTER_SECS)
     .fetch_all(&state.pool)
     .await?;
 

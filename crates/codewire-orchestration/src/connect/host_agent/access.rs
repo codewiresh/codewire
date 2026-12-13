@@ -12,8 +12,9 @@
 
 use codewire_proto::codewire::v1::{
     HostAccessGrant, HostAccessRefresh, HostAccessRefusal, HostKeyRecord, HostKeyRecorded,
-    HostPeerRelayAllocate, HostSandboxApiTokenGrant, HostSandboxApiTokenRequest,
-    attach_host_response,
+    HostMeshAttachment, HostMeshAttachmentRecorded, HostMeshAttachmentReport,
+    HostMeshEnrollmentGrant, HostMeshEnrollmentRequest, HostMeshReport, HostPeerRelayAllocate,
+    HostSandboxApiTokenGrant, HostSandboxApiTokenRequest, attach_host_response,
 };
 use codewire_server_core::peer_token::{self, PEER_TOKEN_LIFETIME_SECS};
 use codewire_server_core::sandbox_api_token::{
@@ -37,6 +38,8 @@ pub struct HostAccessSettings {
     pub session_secret: String,
     /// The public coordinator origin a peer joins.
     pub coordinator_url: String,
+    /// Public Mesh service origin a Mesh-attached VM peer joins (#7478).
+    pub mesh_url: String,
     /// Public API origin returned to host-side sandbox API proxies.
     pub public_api_url: String,
     /// Whether `cwsb_` sandbox API token issuance is enabled on this cluster.
@@ -66,6 +69,7 @@ pub(super) enum Refused {
     StaleGeneration,
     KeyConflict,
     InvalidKey,
+    InvalidReport,
     Unsupported,
     Unavailable,
 }
@@ -78,6 +82,7 @@ impl Refused {
             Refused::StaleGeneration => "stale_generation",
             Refused::KeyConflict => "key_conflict",
             Refused::InvalidKey => "invalid_key",
+            Refused::InvalidReport => "invalid_report",
             Refused::Unsupported => "unsupported",
             Refused::Unavailable => "unavailable",
         }
@@ -220,6 +225,23 @@ impl HostAccessSettings {
         ) else {
             return Ok(refusal(named.request_id, Refused::Unavailable));
         };
+        let mesh = if self.mesh_url.is_empty() {
+            None
+        } else {
+            match crate::environment_mesh::attachment_for(pool, named.environment_id).await {
+                Ok(attachment) => attachment.map(|att| HostMeshAttachment {
+                    mesh_url: self.mesh_url.clone(),
+                    org_id: att.org_id,
+                    network_id: att.network_id,
+                    node_name: att.node_name,
+                    ..Default::default()
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "host mesh attachment read failed");
+                    return Ok(refusal(named.request_id, Refused::Unavailable));
+                }
+            }
+        };
         tracing::info!(
             host_id,
             environment_id = named.environment_id,
@@ -235,6 +257,7 @@ impl HostAccessSettings {
                 coordinator_url: self.coordinator_url.clone(),
                 // The host's peers serve no application ports yet.
                 app_ports: Vec::new(),
+                mesh: mesh.into(),
                 ..Default::default()
             },
         )))
@@ -416,6 +439,174 @@ impl HostAccessSettings {
             }
             Err(refused) => refusal(named.request_id, refused),
         })
+    }
+
+    /// Answers `mesh_enrollment_request`: a one-use 60-second Mesh enrollment
+    /// code bound to `(environment_id, local_environment_id, operation_generation)`
+    /// so the host's per-VM Mesh peer joins `codewire-mesh` (#7478).
+    pub(super) async fn issue_mesh_enrollment(
+        &self,
+        pool: &PgPool,
+        host_id: &str,
+        session_generation: i64,
+        call: &HostMeshEnrollmentRequest,
+    ) -> Result<attach_host_response::Output, End> {
+        let named = Named {
+            request_id: request_id(&call.request_id)?,
+            environment_id: &call.environment_id,
+            local_environment_id: &call.local_environment_id,
+            generation: call.generation,
+        };
+        if self.mesh_url.is_empty() {
+            return Ok(refusal(named.request_id, Refused::Unsupported));
+        }
+        let facts = match sqlx::query_as::<_, Facts>(FACTS)
+            .bind(host_id)
+            .bind(session_generation)
+            .bind(named.environment_id)
+            .fetch_optional(pool)
+            .await
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                tracing::warn!(%error, "host mesh enrollment facts unavailable");
+                return Ok(refusal(named.request_id, Refused::Unavailable));
+            }
+        };
+        let operation_generation = match admitted(facts, &named) {
+            Ok(generation) => generation,
+            Err(refused) => return Ok(refusal(named.request_id, refused)),
+        };
+        let attachment =
+            match crate::environment_mesh::attachment_for(pool, named.environment_id).await {
+                Ok(Some(attachment)) => attachment,
+                Ok(None) => return Ok(refusal(named.request_id, Refused::Unsupported)),
+                Err(error) => {
+                    tracing::warn!(%error, "host mesh attachment lookup failed");
+                    return Ok(refusal(named.request_id, Refused::Unavailable));
+                }
+            };
+        let Ok(code) = crate::environment_mesh::generate_enrollment_code() else {
+            return Ok(refusal(named.request_id, Refused::Unavailable));
+        };
+        let Some(expires_at) = unix_now()
+            .map(|now| now.saturating_add(crate::environment_mesh::ENROLLMENT_LIFETIME_SECS))
+        else {
+            return Ok(refusal(named.request_id, Refused::Unavailable));
+        };
+        let outcome = match crate::environment_mesh::issue_enrollment(
+            pool,
+            named.environment_id,
+            named.local_environment_id,
+            operation_generation,
+            &crate::environment_mesh::enrollment_code_sha256(&code),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(%error, "host mesh enrollment insert failed");
+                return Ok(refusal(named.request_id, Refused::Unavailable));
+            }
+        };
+        match outcome {
+            crate::environment_mesh::IssueOutcome::Issued => {
+                Ok(attach_host_response::Output::MeshEnrollmentGrant(Box::new(
+                    HostMeshEnrollmentGrant {
+                        request_id: named.request_id.to_owned(),
+                        enrollment_code: code,
+                        expires_at,
+                        attachment: Some(HostMeshAttachment {
+                            mesh_url: self.mesh_url.clone(),
+                            org_id: attachment.org_id,
+                            network_id: attachment.network_id,
+                            node_name: attachment.node_name,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    },
+                )))
+            }
+            crate::environment_mesh::IssueOutcome::NotAttached => {
+                Ok(refusal(named.request_id, Refused::Unsupported))
+            }
+            crate::environment_mesh::IssueOutcome::Exhausted => {
+                Ok(refusal(named.request_id, Refused::Unavailable))
+            }
+        }
+    }
+
+    /// Answers `mesh_attachment_report`: updates `environment_mesh_attachments`
+    /// with the host per-VM Mesh peer's observed membership state (#7478).
+    pub(super) async fn report_mesh_attachment(
+        &self,
+        pool: &PgPool,
+        host_id: &str,
+        session_generation: i64,
+        call: &HostMeshAttachmentReport,
+    ) -> Result<attach_host_response::Output, End> {
+        let named = Named {
+            request_id: request_id(&call.request_id)?,
+            environment_id: &call.environment_id,
+            local_environment_id: &call.local_environment_id,
+            generation: call.generation,
+        };
+        let Some(report) = host_mesh_report(call.report) else {
+            return Ok(refusal(named.request_id, Refused::InvalidReport));
+        };
+        let facts = match sqlx::query_as::<_, Facts>(FACTS)
+            .bind(host_id)
+            .bind(session_generation)
+            .bind(named.environment_id)
+            .fetch_optional(pool)
+            .await
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                tracing::warn!(%error, "host mesh report facts unavailable");
+                return Ok(refusal(named.request_id, Refused::Unavailable));
+            }
+        };
+        if let Err(refused) = admitted(facts, &named) {
+            return Ok(refusal(named.request_id, refused));
+        }
+        match crate::environment_mesh::report_attachment(
+            pool,
+            named.environment_id,
+            named.local_environment_id,
+            report,
+        )
+        .await
+        {
+            Ok(true) => Ok(attach_host_response::Output::MeshAttachmentRecorded(
+                Box::new(HostMeshAttachmentRecorded {
+                    request_id: named.request_id.to_owned(),
+                    ..Default::default()
+                }),
+            )),
+            Ok(false) => Ok(refusal(named.request_id, Refused::Unsupported)),
+            Err(error) => {
+                tracing::warn!(%error, "host mesh attachment report update failed");
+                Ok(refusal(named.request_id, Refused::Unavailable))
+            }
+        }
+    }
+}
+
+pub(super) fn host_mesh_report(
+    report: buffa::EnumValue<HostMeshReport>,
+) -> Option<crate::environment_mesh::AttachmentReport> {
+    use crate::environment_mesh::AttachmentReport as R;
+    match report.as_known()? {
+        HostMeshReport::HOST_MESH_REPORT_UNSPECIFIED => None,
+        HostMeshReport::HOST_MESH_REPORT_ATTACHED => Some(R::Attached),
+        HostMeshReport::HOST_MESH_REPORT_MESH_UNREACHABLE => Some(R::Failed("mesh_unreachable")),
+        HostMeshReport::HOST_MESH_REPORT_NETWORK_NOT_FOUND => Some(R::Failed("network_not_found")),
+        HostMeshReport::HOST_MESH_REPORT_NOT_A_MEMBER => Some(R::Failed("not_a_member")),
+        HostMeshReport::HOST_MESH_REPORT_NODE_NAME_TAKEN => Some(R::Failed("node_name_taken")),
+        HostMeshReport::HOST_MESH_REPORT_REVOKED => Some(R::Revoked),
+        HostMeshReport::HOST_MESH_REPORT_REFUSED => Some(R::Failed("refused")),
     }
 }
 

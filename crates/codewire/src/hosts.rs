@@ -13,12 +13,14 @@ pub use codewire_proto::codewire::v1::{
     AttachHostRequest, AttachHostResponse, EnrollHostRequest, GetHostRequest, GrantHostRequest,
     Host, HostAccessGrant, HostAccessRefresh, HostAccessRefusal, HostAttached, HostCreate,
     HostEnvironmentObservation, HostEnvironmentState, HostKeyRecord, HostKeyRecorded, HostLimits,
-    HostOpenTunnel, HostOperation, HostOperationFailure, HostOperationResult,
-    HostPeerRelayAllocate, HostPeerRelayAllocation, HostPlatform, HostSandboxApiTokenGrant,
-    HostSandboxApiTokenRequest, HostStaleGeneration, HostState, HostTunnelKind, LeaveHostRequest,
-    ListHostsRequest, RevokeHostGrantRequest, RevokeHostRequest, UpdateHostProvideRequest,
-    attach_host_request, attach_host_response, grant_host_request, host_operation,
-    host_operation_result, revoke_host_grant_request,
+    HostMeshAttachment, HostMeshAttachmentRecorded, HostMeshAttachmentReport,
+    HostMeshEnrollmentGrant, HostMeshEnrollmentRequest, HostMeshReport, HostOpenTunnel,
+    HostOperation, HostOperationFailure, HostOperationResult, HostPeerRelayAllocate,
+    HostPeerRelayAllocation, HostPlatform, HostSandboxApiTokenGrant, HostSandboxApiTokenRequest,
+    HostStaleGeneration, HostState, HostTunnelKind, LeaveHostRequest, ListHostsRequest,
+    RevokeHostGrantRequest, RevokeHostRequest, UpdateHostProvideRequest, attach_host_request,
+    attach_host_response, grant_host_request, host_operation, host_operation_result,
+    revoke_host_grant_request,
 };
 use codewire_proto::codewire::v1::{
     AttachHostResponseView, HostAgentServiceClient, HostServiceClient, OpenHostTunnelResponseView,
@@ -205,6 +207,8 @@ pub enum AccessCall {
     RecordKey(HostKeyRecord),
     AllocateRelay(HostPeerRelayAllocate),
     SandboxApiToken(HostSandboxApiTokenRequest),
+    MeshEnrollment(HostMeshEnrollmentRequest),
+    ReportMeshAttachment(HostMeshAttachmentReport),
 }
 
 impl AccessCall {
@@ -214,6 +218,8 @@ impl AccessCall {
             Self::RecordKey(call) => &call.request_id,
             Self::AllocateRelay(call) => &call.request_id,
             Self::SandboxApiToken(call) => &call.request_id,
+            Self::MeshEnrollment(call) => &call.request_id,
+            Self::ReportMeshAttachment(call) => &call.request_id,
         }
     }
 }
@@ -225,6 +231,8 @@ pub enum AccessAnswer {
     KeyRecorded(HostKeyRecorded),
     RelayAllocation(Box<HostPeerRelayAllocation>),
     SandboxApiToken(Box<HostSandboxApiTokenGrant>),
+    MeshEnrollment(Box<HostMeshEnrollmentGrant>),
+    MeshAttachmentRecorded(HostMeshAttachmentRecorded),
     Refused(HostAccessRefusal),
 }
 
@@ -235,6 +243,8 @@ impl AccessAnswer {
             Self::KeyRecorded(answer) => &answer.request_id,
             Self::RelayAllocation(answer) => &answer.request_id,
             Self::SandboxApiToken(answer) => &answer.request_id,
+            Self::MeshEnrollment(answer) => &answer.request_id,
+            Self::MeshAttachmentRecorded(answer) => &answer.request_id,
             Self::Refused(answer) => &answer.request_id,
         }
     }
@@ -518,6 +528,12 @@ impl AttachedHost {
             AccessCall::SandboxApiToken(call) => {
                 attach_host_request::Input::SandboxApiTokenRequest(Box::new(call))
             }
+            AccessCall::MeshEnrollment(call) => {
+                attach_host_request::Input::MeshEnrollmentRequest(Box::new(call))
+            }
+            AccessCall::ReportMeshAttachment(call) => {
+                attach_host_request::Input::MeshAttachmentReport(Box::new(call))
+            }
         };
         self.stream
             .send(input(call))
@@ -567,6 +583,12 @@ impl AttachedHost {
             }
             Some(attach_host_response::Output::SandboxApiTokenGrant(grant)) => {
                 HostEvent::Access(AccessAnswer::SandboxApiToken(grant))
+            }
+            Some(attach_host_response::Output::MeshEnrollmentGrant(grant)) => {
+                HostEvent::Access(AccessAnswer::MeshEnrollment(grant))
+            }
+            Some(attach_host_response::Output::MeshAttachmentRecorded(recorded)) => {
+                HostEvent::Access(AccessAnswer::MeshAttachmentRecorded(*recorded))
             }
             Some(attach_host_response::Output::AccessRefused(refusal)) => {
                 HostEvent::Access(AccessAnswer::Refused(*refusal))

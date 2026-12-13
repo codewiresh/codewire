@@ -460,3 +460,655 @@ async fn mesh_peer_sql_policy_idempotency_and_settlement_against_postgres() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn byom_host_vm_mesh_peer_discovery_managed_messaging_and_self_inbox_over_host_tunnels() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use codewire_daemon_proto::daemon::v1 as daemon_v1;
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::{
+        DaemonService, DaemonServiceServer,
+    };
+    use codewire_daemon_proto::{
+        DAEMON_AUTH_TOKEN_HEADER, DAEMON_CAPABILITY_EXEC, DAEMON_CAPABILITY_SESSION_INPUT,
+        DAEMON_CAPABILITY_SESSIONS, DAEMON_PROTOCOL_VERSION,
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{Request, Response, Status, Streaming};
+    use zeroize::Zeroizing;
+
+    use crate::api::host_tunnels::OpenedTunnel;
+
+    const DAEMON_CAP: &str = "byom-test-daemon-cap-secret";
+
+    #[derive(Clone)]
+    struct FakeByomGuestDaemon {
+        guest_env_id: String,
+        driver_id: String,
+        session_id: String,
+        session_name: String,
+        executable: String,
+        messages: Arc<StdMutex<HashMap<String, Value>>>,
+        delivered_lines: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl FakeByomGuestDaemon {
+        fn new(guest_env_id: Uuid, driver_id: Uuid, session_name: &str) -> Self {
+            let digest = "c".repeat(64);
+            let driver_str = driver_id.hyphenated().to_string();
+            Self {
+                guest_env_id: guest_env_id.hyphenated().to_string(),
+                session_id: format!("session-{driver_str}"),
+                driver_id: driver_str,
+                session_name: session_name.to_owned(),
+                executable: format!("/run/codewire-runtime/cw/{digest}/cw"),
+                messages: Arc::new(StdMutex::new(HashMap::new())),
+                delivered_lines: Arc::new(StdMutex::new(Vec::new())),
+            }
+        }
+
+        fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+            let got = req
+                .metadata()
+                .get(DAEMON_AUTH_TOKEN_HEADER)
+                .and_then(|v| v.to_str().ok());
+            if got != Some(DAEMON_CAP) {
+                return Err(Status::unauthenticated("bad daemon capability"));
+            }
+            Ok(())
+        }
+
+        fn handle_agent_control(
+            &self,
+            command: &[String],
+            stdin: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            let guest_root = format!(
+                "/home/codewire/.local/state/codewire/managed-agents-v1/{}",
+                self.guest_env_id
+            );
+            let expected = codewire_daemon_proto::verified_guest_runtime::command(
+                &self.executable,
+                &[
+                    "_agent-control".to_owned(),
+                    "--environment".to_owned(),
+                    self.guest_env_id.clone(),
+                    "--guest-root".to_owned(),
+                    guest_root,
+                ],
+            )
+            .map_err(|e| e.to_owned())?;
+            if command != expected {
+                return Err(format!("unexpected _agent-control command: {command:?}"));
+            }
+            let req: Value = serde_json::from_slice(stdin).map_err(|e| e.to_string())?;
+            match req.get("op").and_then(Value::as_str) {
+                Some("queue") => {
+                    let msg_id = req["message_id"].as_str().unwrap().to_owned();
+                    let text = req["text"].as_str().unwrap().to_owned();
+                    let action = req["action"].as_str().unwrap_or("message").to_owned();
+                    let record = json!({
+                        "id": msg_id,
+                        "driver_id": self.driver_id,
+                        "target_session_id": self.session_id,
+                        "action": action,
+                        "state": "requested",
+                        "text": text,
+                        "result": Value::Null,
+                        "error": Value::Null,
+                        "created_at": "2026-12-13T00:00:00Z",
+                        "updated_at": "2026-12-13T00:00:01Z",
+                    });
+                    self.messages.lock().unwrap().insert(msg_id, record.clone());
+                    serde_json::to_vec(&json!({ "record": record })).map_err(|e| e.to_string())
+                }
+                Some("mark_delivery") => {
+                    let msg_id = req["message_id"].as_str().unwrap();
+                    let outcome = req["outcome"].as_str().unwrap();
+                    let mut guard = self.messages.lock().unwrap();
+                    let entry = guard.get_mut(msg_id).ok_or("missing queued message")?;
+                    if outcome == "written" {
+                        // Simulate the BYOM guest agent completing its turn once delivered.
+                        entry["state"] = json!("completed");
+                        entry["result"] = json!("BYOM worker finished checks.");
+                    } else {
+                        entry["state"] = json!("undelivered");
+                    }
+                    let cloned = entry.clone();
+                    serde_json::to_vec(&json!({ "record": cloned })).map_err(|e| e.to_string())
+                }
+                Some("get_message") => {
+                    let msg_id = req["message_id"].as_str().unwrap();
+                    let guard = self.messages.lock().unwrap();
+                    let record = guard.get(msg_id).cloned().ok_or("unknown message_id")?;
+                    serde_json::to_vec(&json!({ "record": record })).map_err(|e| e.to_string())
+                }
+                Some("status") => {
+                    let guard = self.messages.lock().unwrap();
+                    let mut list: Vec<Value> = guard.values().cloned().collect();
+                    list.sort_by(|a, b| {
+                        a.get("id")
+                            .and_then(Value::as_str)
+                            .cmp(&b.get("id").and_then(Value::as_str))
+                    });
+                    serde_json::to_vec(&json!({ "messages": list })).map_err(|e| e.to_string())
+                }
+                other => Err(format!("unsupported op: {other:?}")),
+            }
+        }
+    }
+
+    macro_rules! impl_byom_daemon {
+        ($( $method:ident ( $input:ty ) -> $output:ty ),* $(,)?) => {
+            #[tonic::async_trait]
+            impl DaemonService for FakeByomGuestDaemon {
+                type ExecSessionStream = ReceiverStream<Result<daemon_v1::ExecMessage, Status>>;
+                type PtySessionStream = ReceiverStream<Result<daemon_v1::PtyMessage, Status>>;
+                type ForwardTcpStream = ReceiverStream<Result<daemon_v1::ForwardTcpMessage, Status>>;
+                type ForwardUnixStream = ReceiverStream<Result<daemon_v1::ForwardTcpMessage, Status>>;
+                type AttachSessionStream = ReceiverStream<Result<daemon_v1::SessionAttachMessage, Status>>;
+                type CredentialBridgeStream =
+                    ReceiverStream<Result<codewire_daemon_proto::codewire::bridge::v1::CredentialBridgeGuestMessage, Status>>;
+                type IdentityBridgeStream =
+                    ReceiverStream<Result<daemon_v1::IdentityBridgeGuestMessage, Status>>;
+                type StreamMetricsStream = ReceiverStream<Result<daemon_v1::StreamMetricsResponse, Status>>;
+
+                async fn get_capabilities(
+                    &self,
+                    req: Request<daemon_v1::GetCapabilitiesRequest>,
+                ) -> Result<Response<daemon_v1::GetCapabilitiesResponse>, Status> {
+                    self.check_auth(&req)?;
+                    Ok(Response::new(daemon_v1::GetCapabilitiesResponse {
+                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                        minimum_protocol_version: 1,
+                        capabilities: vec![
+                            DAEMON_CAPABILITY_EXEC.into(),
+                            DAEMON_CAPABILITY_SESSIONS.into(),
+                            DAEMON_CAPABILITY_SESSION_INPUT.into(),
+                        ],
+                        state: daemon_v1::DaemonState::Ready as i32,
+                        message: "ready".into(),
+                        ..Default::default()
+                    }))
+                }
+
+                async fn get_health(
+                    &self,
+                    req: Request<daemon_v1::GetHealthRequest>,
+                ) -> Result<Response<daemon_v1::GetHealthResponse>, Status> {
+                    self.check_auth(&req)?;
+                    Ok(Response::new(daemon_v1::GetHealthResponse {
+                        message: "ready".into(),
+                        ..Default::default()
+                    }))
+                }
+
+                async fn list_sessions(
+                    &self,
+                    req: Request<daemon_v1::ListSessionsRequest>,
+                ) -> Result<Response<daemon_v1::ListSessionsResponse>, Status> {
+                    self.check_auth(&req)?;
+                    let guest_root = format!(
+                        "/home/codewire/.local/state/codewire/managed-agents-v1/{}",
+                        self.guest_env_id
+                    );
+                    let cmd = codewire_daemon_proto::verified_guest_runtime::command(
+                        &self.executable,
+                        &[
+                            "_agent-driver".to_owned(),
+                            "--environment".to_owned(),
+                            self.guest_env_id.clone(),
+                            "--driver-id".to_owned(),
+                            self.driver_id.clone(),
+                            "--guest-root".to_owned(),
+                            guest_root,
+                        ],
+                    )
+                    .unwrap();
+                    Ok(Response::new(daemon_v1::ListSessionsResponse {
+                        sessions: vec![daemon_v1::SessionRecord {
+                            session_id: self.session_id.clone(),
+                            name: self.session_name.clone(),
+                            state: daemon_v1::SessionLifecycleState::Running as i32,
+                            command: cmd,
+                            program_status: Some(daemon_v1::SessionProgramStatus {
+                                state: daemon_v1::ProgramStatusState::Idle as i32,
+                                app: "codex".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                    }))
+                }
+
+                async fn send_session_input(
+                    &self,
+                    req: Request<daemon_v1::SendSessionInputRequest>,
+                ) -> Result<Response<daemon_v1::SendSessionInputResponse>, Status> {
+                    self.check_auth(&req)?;
+                    let inner = req.into_inner();
+                    if inner.session_id != self.session_id {
+                        return Err(Status::not_found("unknown session_id"));
+                    }
+                    self.delivered_lines
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&inner.data).into_owned());
+                    Ok(Response::new(daemon_v1::SendSessionInputResponse {}))
+                }
+
+                async fn exec_session(
+                    &self,
+                    req: Request<Streaming<daemon_v1::ExecMessage>>,
+                ) -> Result<Response<Self::ExecSessionStream>, Status> {
+                    self.check_auth(&req)?;
+                    let mut inbound = req.into_inner();
+                    let this = self.clone();
+                    let (tx, rx) = mpsc::channel(8);
+                    tokio::spawn(async move {
+                        let mut command = Vec::new();
+                        let mut stdin = Vec::new();
+                        while let Ok(Some(msg)) = inbound.message().await {
+                            match msg.payload {
+                                Some(daemon_v1::exec_message::Payload::Start(start)) => {
+                                    command = start.command;
+                                }
+                                Some(daemon_v1::exec_message::Payload::Stdin(chunk)) => {
+                                    stdin.extend_from_slice(&chunk);
+                                }
+                                Some(daemon_v1::exec_message::Payload::CloseStdin(())) => break,
+                                _ => {}
+                            }
+                        }
+                        let (stdout, stderr, code) = if command.first().map(String::as_str)
+                            == Some("echo")
+                        {
+                            (b"byom-exec-ok\n".to_vec(), Vec::new(), 0)
+                        } else {
+                            match this.handle_agent_control(&command, &stdin) {
+                                Ok(out) => (out, Vec::new(), 0),
+                                Err(err) => (Vec::new(), err.into_bytes(), 1),
+                            }
+                        };
+                        if !stdout.is_empty() {
+                            let _ = tx
+                                .send(Ok(daemon_v1::ExecMessage {
+                                    payload: Some(daemon_v1::exec_message::Payload::Stdout(stdout)),
+                                }))
+                                .await;
+                        }
+                        if !stderr.is_empty() {
+                            let _ = tx
+                                .send(Ok(daemon_v1::ExecMessage {
+                                    payload: Some(daemon_v1::exec_message::Payload::Stderr(stderr)),
+                                }))
+                                .await;
+                        }
+                        let _ = tx
+                            .send(Ok(daemon_v1::ExecMessage {
+                                payload: Some(daemon_v1::exec_message::Payload::Exit(
+                                    daemon_v1::ExitStatus { code },
+                                )),
+                            }))
+                            .await;
+                    });
+                    Ok(Response::new(ReceiverStream::new(rx)))
+                }
+
+                $(
+                    async fn $method(&self, _req: Request<$input>) -> Result<Response<$output>, Status> {
+                        Err(Status::unimplemented("unused in BYOM Mesh test"))
+                    }
+                )*
+            }
+        };
+    }
+
+    impl_byom_daemon! {
+        poweroff_guest(daemon_v1::PoweroffGuestRequest) -> daemon_v1::PoweroffGuestResponse,
+        set_app_ports(daemon_v1::SetAppPortsRequest) -> daemon_v1::SetAppPortsResponse,
+        refresh_workspace_access(daemon_v1::RefreshWorkspaceAccessRequest) -> daemon_v1::RefreshWorkspaceAccessResponse,
+        get_activity(daemon_v1::GetActivityRequest) -> daemon_v1::GetActivityResponse,
+        stream_metrics(daemon_v1::StreamMetricsRequest) -> Self::StreamMetricsStream,
+        suspend(daemon_v1::SuspendRequest) -> daemon_v1::SuspendResponse,
+        hibernate(daemon_v1::HibernateRequest) -> daemon_v1::HibernateResponse,
+        read_daemon_log(daemon_v1::ReadDaemonLogRequest) -> daemon_v1::ReadDaemonLogResponse,
+        launch_session(daemon_v1::LaunchSessionRequest) -> daemon_v1::LaunchSessionResponse,
+        get_session(daemon_v1::GetSessionRequest) -> daemon_v1::GetSessionResponse,
+        stop_session(daemon_v1::StopSessionRequest) -> daemon_v1::StopSessionResponse,
+        restart_session(daemon_v1::RestartSessionRequest) -> daemon_v1::RestartSessionResponse,
+        read_session_output(daemon_v1::ReadSessionOutputRequest) -> daemon_v1::ReadSessionOutputResponse,
+        attach_session(Streaming<daemon_v1::SessionAttachMessage>) -> Self::AttachSessionStream,
+        pty_session(Streaming<daemon_v1::PtyMessage>) -> Self::PtySessionStream,
+        forward_tcp(Streaming<daemon_v1::ForwardTcpMessage>) -> Self::ForwardTcpStream,
+        forward_unix(Streaming<daemon_v1::ForwardTcpMessage>) -> Self::ForwardUnixStream,
+        credential_bridge(Streaming<codewire_daemon_proto::codewire::bridge::v1::CredentialBridgeHostMessage>) -> Self::CredentialBridgeStream,
+        identity_bridge(Streaming<daemon_v1::IdentityBridgeHostMessage>) -> Self::IdentityBridgeStream,
+        start_desktop(daemon_v1::StartDesktopRequest) -> daemon_v1::StartDesktopResponse,
+        get_desktop(daemon_v1::GetDesktopRequest) -> daemon_v1::GetDesktopResponse,
+        stop_desktop(daemon_v1::StopDesktopRequest) -> daemon_v1::StopDesktopResponse,
+        start_browser(daemon_v1::StartBrowserRequest) -> daemon_v1::StartBrowserResponse,
+        get_browser(daemon_v1::GetBrowserRequest) -> daemon_v1::GetBrowserResponse,
+        stop_browser(daemon_v1::StopBrowserRequest) -> daemon_v1::StopBrowserResponse,
+        list(daemon_v1::ListRequest) -> daemon_v1::ListResponse,
+        stat(daemon_v1::StatRequest) -> daemon_v1::StatResponse,
+        open_file(daemon_v1::OpenFileRequest) -> daemon_v1::OperationStatus,
+        read(daemon_v1::ReadRequest) -> daemon_v1::ReadResponse,
+        write(daemon_v1::WriteRequest) -> daemon_v1::WriteResponse,
+        mkdir(daemon_v1::MkdirRequest) -> daemon_v1::OperationStatus,
+        remove(daemon_v1::RemoveRequest) -> daemon_v1::OperationStatus,
+        rename(daemon_v1::RenameRequest) -> daemon_v1::OperationStatus,
+        set_stat(daemon_v1::SetStatRequest) -> daemon_v1::OperationStatus,
+        readlink(daemon_v1::ReadlinkRequest) -> daemon_v1::ReadlinkResponse,
+    }
+
+    let db_url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must be set for mesh_peer database test");
+    ensure_schema(&db_url).await.expect("apply migrations");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&db_url)
+        .await
+        .expect("connect test postgres");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org_id = format!("org-byom-{suffix}");
+    let owner_id = format!("usr-byom-{suffix}");
+    let host_id = Uuid::new_v4().hyphenated().to_string();
+    let env_lead = Uuid::new_v4().hyphenated().to_string();
+    let env_worker = Uuid::new_v4().hyphenated().to_string();
+    let local_lead = Uuid::new_v4();
+    let local_worker = Uuid::new_v4();
+    let network_id = format!("byom-net-{suffix}");
+
+    sqlx::query("INSERT INTO users (id, email, name, enabled) VALUES ($1, $2, 'BYOM Owner', true)")
+        .bind(&owner_id)
+        .bind(format!("byom-{suffix}@example.test"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, 'BYOM Org', $2, $3)",
+    )
+    .bind(&org_id)
+    .bind(format!("byom-{suffix}"))
+    .bind(&owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2, $3, 'owner')")
+        .bind(format!("mem-{suffix}"))
+        .bind(&org_id)
+        .bind(&owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO hosts (id, org_id, owner_user_id, name, platform, capability_version, public_key, provide, max_vms, last_seen_at) \
+         VALUES ($1, $2, $3, 'byom-metal-box', 'linux-x86_64-kvm', 3, decode(repeat('11', 32), 'hex'), true, 4, NOW())",
+    )
+    .bind(&host_id)
+    .bind(&org_id)
+    .bind(&owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mesh_network_policies (org_id, network_id, peer_access, updated_by_user_id) \
+         VALUES ($1, $2, 'commands', $3)",
+    )
+    .bind(&org_id)
+    .bind(&network_id)
+    .bind(&owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (eid, name, local_id) in [
+        (&env_lead, "lead-byom", local_lead),
+        (&env_worker, "worker-byom", local_worker),
+    ] {
+        sqlx::query(
+            "INSERT INTO environments \
+             (id, org_id, created_by, type, name, state, desired_state, runtime_backend, host_id, \
+              cpu_millicores, memory_mb, disk_gb, isolation_tier, project_spec) \
+             VALUES ($1, $2, $3, 'sandbox', $4, 'running', 'started', 'host', $5, 1000, 1024, 10, 'standard', '{}'::jsonb)",
+        )
+        .bind(eid)
+        .bind(&org_id)
+        .bind(&owner_id)
+        .bind(name)
+        .bind(&host_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO host_environments (host_id, environment_id, local_environment_id, generation, state) \
+             VALUES ($1, $2, $3, 1, 'running')",
+        )
+        .bind(&host_id)
+        .bind(eid)
+        .bind(local_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environment_mesh_attachments \
+             (environment_id, org_id, network_id, node_name, attached_by_user_id, status, status_pod_uid, status_changed_at) \
+             VALUES ($1, $2, $3, $4, $5, 'attached', $6, NOW())",
+        )
+        .bind(eid)
+        .bind(&org_id)
+        .bind(&network_id)
+        .bind(name)
+        .bind(&owner_id)
+        .bind(local_id.hyphenated().to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mut state = crate::api::test_state::offline(pool.clone()).await;
+    state.agent_mesh_enabled = true;
+
+    let lead_daemon = FakeByomGuestDaemon::new(local_lead, Uuid::new_v4(), "lead-agent");
+    let worker_daemon = FakeByomGuestDaemon::new(local_worker, Uuid::new_v4(), "worker-agent");
+
+    let mut registration = state.host_tunnels.register(&host_id, 1);
+    let tunnels = Arc::clone(&state.host_tunnels);
+    let env_lead_clone = env_lead.clone();
+    let lead_daemon_clone = lead_daemon.clone();
+    let worker_daemon_clone = worker_daemon.clone();
+    let tunnel_pump = tokio::spawn(async move {
+        while let Some(open_req) = registration.requests.recv().await {
+            let Some(pending) = tunnels.take_pending(&open_req.tunnel_id) else {
+                continue;
+            };
+            let daemon = if open_req.environment_id == env_lead_clone {
+                lead_daemon_clone.clone()
+            } else {
+                worker_daemon_clone.clone()
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let _ = pending.opened.send(Ok(OpenedTunnel {
+                stream: client_io,
+                daemon_capability: Zeroizing::new(DAEMON_CAP.to_owned()),
+            }));
+            tokio::spawn(async move {
+                let incoming =
+                    futures::stream::once(async move { Ok::<_, std::io::Error>(server_io) });
+                let _ = tonic::transport::Server::builder()
+                    .add_service(DaemonServiceServer::new(daemon))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+        }
+    });
+
+    let lead_principal = SandboxPrincipal {
+        environment_id: env_lead.clone(),
+        pod_uid: format!("host:{host_id}"),
+        environment_name: Some("lead-byom".into()),
+        org_id: org_id.clone(),
+        creator_user_id: owner_id.clone(),
+        generation: 1,
+        capabilities: SandboxCapabilities::for_mesh_network_policy(true, Some("commands")),
+    };
+
+    // 1. ListMeshPeers reports both BYOM Host VMs online with HostVm placement and running _agent-driver sessions.
+    let peers_resp = list_mesh_peers(
+        &state,
+        AuthenticatedCaller::Sandbox(&lead_principal),
+        &proto::ListMeshPeersRequest {
+            org_id: org_id.clone(),
+            network_id: network_id.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("ListMeshPeers succeeds for BYOM Host VMs");
+    assert_eq!(peers_resp.peers.len(), 2);
+    for peer in &peers_resp.peers {
+        assert_eq!(
+            peer.placement.as_known(),
+            Some(proto::MeshPeerPlacement::HostVm)
+        );
+        assert_eq!(peer.host_name, "byom-metal-box");
+        assert!(peer.online);
+        assert_eq!(peer.sessions.len(), 1);
+        assert!(peer.sessions[0].managed);
+        assert_eq!(peer.sessions[0].agent_kind, "codex");
+    }
+
+    // 2. SendMeshMessage dispatches a managed message to worker-byom over HostTunnels (_agent-control queue + SendSessionInput + mark_delivery).
+    let send_resp = send_mesh_message(
+        &state,
+        AuthenticatedCaller::Sandbox(&lead_principal),
+        &proto::SendMeshMessageRequest {
+            org_id: org_id.clone(),
+            request_id: Uuid::new_v4().hyphenated().to_string(),
+            target_peer: "worker-byom".into(),
+            text: "Please verify the BYOM build.".into(),
+            notify_sender_session: Some(lead_daemon.session_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("SendMeshMessage to BYOM Host VM succeeds");
+    let msg_id = send_resp.message.message_id.clone();
+    assert_eq!(send_resp.message.delivery, "managed");
+    assert_eq!(worker_daemon.delivered_lines.lock().unwrap().len(), 1);
+
+    // 3. GetMeshMessage reconciles the single MessageRecord via _agent-control, settles in Postgres, and notifies lead-byom's inbox.
+    let got = get_mesh_message(
+        &state,
+        AuthenticatedCaller::Sandbox(&lead_principal),
+        &proto::GetMeshMessageRequest {
+            org_id: org_id.clone(),
+            message_id: msg_id.clone(),
+            wait_up_to_seconds: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("GetMeshMessage from BYOM Host VM succeeds");
+    assert_eq!(
+        got.message.state.as_known(),
+        Some(proto::MeshMessageState::Completed)
+    );
+    assert_eq!(got.message.reply_text, "BYOM worker finished checks.");
+
+    // 4. ReadSelfInbox on lead-byom sees the automatic [Mesh reply to ...] notification from worker-byom!
+    let inbox_resp = read_self_inbox(
+        &state,
+        AuthenticatedCaller::Sandbox(&lead_principal),
+        &proto::ReadSelfInboxRequest {
+            org_id: org_id.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("ReadSelfInbox on BYOM Host VM succeeds");
+    assert_eq!(inbox_resp.session_id, lead_daemon.session_id);
+    assert_eq!(inbox_resp.entries.len(), 1);
+    assert_eq!(inbox_resp.entries[0].from_peer_name, "worker-byom");
+    assert!(
+        inbox_resp.entries[0]
+            .text
+            .contains("BYOM worker finished checks.")
+    );
+
+    // 5. ExecMeshPeerCommand executes on worker-byom over HostTunnels under commands policy.
+    let exec_resp = exec_mesh_peer_command(
+        &state,
+        AuthenticatedCaller::Sandbox(&lead_principal),
+        &proto::ExecMeshPeerCommandRequest {
+            org_id: org_id.clone(),
+            target_peer: "worker-byom".into(),
+            command: vec!["echo".into(), "byom-exec-ok".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("ExecMeshPeerCommand on BYOM Host VM succeeds");
+    assert_eq!(exec_resp.exit_code, 0);
+    assert_eq!(exec_resp.stdout, b"byom-exec-ok\n");
+
+    // 6. Revoking the BYOM host immediately marks peers offline and refuses SendMeshMessage.
+    sqlx::query("UPDATE hosts SET revoked_at = NOW() WHERE id = $1")
+        .bind(&host_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let offline_peers = list_mesh_peers(
+        &state,
+        AuthenticatedCaller::Sandbox(&lead_principal),
+        &proto::ListMeshPeersRequest {
+            org_id: org_id.clone(),
+            network_id: network_id.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(offline_peers.peers.iter().all(|p| !p.online));
+
+    let refused_err = send_mesh_message(
+        &state,
+        AuthenticatedCaller::Sandbox(&lead_principal),
+        &proto::SendMeshMessageRequest {
+            org_id: org_id.clone(),
+            request_id: Uuid::new_v4().hyphenated().to_string(),
+            target_peer: "worker-byom".into(),
+            text: "Should fail closed.".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("SendMeshMessage to revoked BYOM host must fail closed");
+    assert!(
+        matches!(refused_err, AppError::Precondition(ref detail) if detail.contains("offline or revoked")),
+        "unexpected error: {refused_err:?}"
+    );
+
+    tunnel_pump.abort();
+    sqlx::query("DELETE FROM environments WHERE org_id = $1")
+        .bind(&org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(&org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(&owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

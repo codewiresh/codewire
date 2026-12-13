@@ -2,6 +2,7 @@ use codewire_daemon_proto::daemon::v1 as daemon_v1;
 use codewire_server_core::AppError;
 
 use super::commands::append_bounded;
+use super::host_managed::{parse_host_managed_session, select_host_managed_session};
 use super::inbox::parse_inbox_entries;
 use super::messages::select_terminal_session;
 use super::peers::daemon_session_to_peer_session;
@@ -201,4 +202,117 @@ fn parse_inbox_entries_extracts_result_and_server_attested_mesh_origins() {
         entries[1].state.as_known(),
         Some(proto::MeshMessageState::Accepted)
     );
+}
+
+#[test]
+fn parse_host_managed_session_verifies_pinned_runtime_launcher_and_guest_root() {
+    let digest = "a".repeat(64);
+    let executable = format!("/run/codewire-runtime/cw/{digest}/cw");
+    let guest_env = "11111111-1111-4111-8111-111111111111";
+    let driver_id = "22222222-2222-4222-8222-222222222222";
+    let guest_root = format!("/home/codewire/.local/state/codewire/managed-agents-v1/{guest_env}");
+    let args = vec![
+        "_agent-driver".to_owned(),
+        "--environment".to_owned(),
+        guest_env.to_owned(),
+        "--driver-id".to_owned(),
+        driver_id.to_owned(),
+        "--guest-root".to_owned(),
+        guest_root.clone(),
+    ];
+    let verified_cmd =
+        codewire_daemon_proto::verified_guest_runtime::command(&executable, &args).unwrap();
+    let record = daemon_v1::SessionRecord {
+        session_id: format!("session-{driver_id}"),
+        name: "byom-agent".into(),
+        state: daemon_v1::SessionLifecycleState::Running as i32,
+        command: verified_cmd,
+        ..Default::default()
+    };
+    let parsed = parse_host_managed_session(&record).expect("valid verified-runtime session");
+    assert_eq!(parsed.executable, executable);
+    assert_eq!(parsed.guest_environment_id, guest_env);
+    assert_eq!(parsed.driver_id, driver_id);
+    assert_eq!(parsed.guest_root, guest_root);
+
+    // Unpinned runtime path must be rejected.
+    let mut unpinned = record.clone();
+    unpinned.command = vec![
+        "/tmp/cw".into(),
+        "_agent-driver".into(),
+        "--environment".into(),
+        guest_env.into(),
+        "--driver-id".into(),
+        driver_id.into(),
+        "--guest-root".into(),
+        guest_root.clone(),
+    ];
+    assert!(parse_host_managed_session(&unpinned).is_none());
+
+    // Tampered launcher prefix before executable must be rejected.
+    let mut tampered_launcher = record.clone();
+    tampered_launcher.command[0] = "/bin/sh".into();
+    assert!(parse_host_managed_session(&tampered_launcher).is_none());
+
+    // Mismatched --guest-root path traversal must be rejected.
+    let mut bad_root = record;
+    let last = bad_root.command.len() - 1;
+    bad_root.command[last] = "/tmp/evil-root".into();
+    assert!(parse_host_managed_session(&bad_root).is_none());
+}
+
+#[test]
+fn select_host_managed_session_defaults_to_sole_session_and_refuses_ambiguous() {
+    let digest = "b".repeat(64);
+    let mk = |sid: &str, name: &str, driver_id: &str| {
+        let guest_env = "11111111-1111-4111-8111-111111111111";
+        parse_host_managed_session(&daemon_v1::SessionRecord {
+            session_id: sid.into(),
+            name: name.into(),
+            command: vec![
+                format!("/run/codewire-runtime/cw/{digest}/cw"),
+                "_agent-driver".into(),
+                "--environment".into(),
+                guest_env.into(),
+                "--driver-id".into(),
+                driver_id.into(),
+                "--guest-root".into(),
+                format!("/home/codewire/.local/state/codewire/managed-agents-v1/{guest_env}"),
+            ],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let s1 = mk("session-1", "lead", "22222222-2222-4222-8222-222222222222");
+    let s2 = mk(
+        "session-2",
+        "reviewer",
+        "33333333-3333-4333-8333-333333333333",
+    );
+
+    assert!(matches!(
+        select_host_managed_session(&[], ""),
+        Err(AppError::Precondition(_))
+    ));
+    assert_eq!(
+        select_host_managed_session(std::slice::from_ref(&s1), "")
+            .unwrap()
+            .session_name,
+        "lead"
+    );
+    let both = [s1, s2];
+    assert!(matches!(
+        select_host_managed_session(&both, ""),
+        Err(AppError::BadRequest(_))
+    ));
+    assert_eq!(
+        select_host_managed_session(&both, "reviewer")
+            .unwrap()
+            .session_id,
+        "session-2"
+    );
+    assert!(matches!(
+        select_host_managed_session(&both, "missing"),
+        Err(AppError::NotFound(_))
+    ));
 }

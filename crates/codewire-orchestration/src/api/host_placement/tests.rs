@@ -93,6 +93,13 @@ fn what_a_host_cant_run_yet_is_refused_by_name() {
         })
         .is_ok()
     );
+    assert!(
+        refuse_unsupported(&HostRequest {
+            network: true,
+            ..request()
+        })
+        .is_ok()
+    );
     let ssh_repo = [codewire_project::RepositorySpec {
         source: "git@github.com:example/app.git".into(),
         destination: "/workspace/app".into(),
@@ -157,13 +164,6 @@ fn what_a_host_cant_run_yet_is_refused_by_name() {
                 ..request()
             },
             "host_credentials_unsupported",
-        ),
-        (
-            HostRequest {
-                network: true,
-                ..request()
-            },
-            "host_network_unsupported",
         ),
         (
             HostRequest {
@@ -301,4 +301,31 @@ fn a_host_admits_up_to_each_of_its_limits_and_no_further() {
         ..host()
     };
     assert!(check_room(&unbounded, &request()).is_ok());
+}
+
+#[test]
+fn mesh_network_placement_requires_host_access_capability() {
+    let mesh_request = HostRequest {
+        network: true,
+        ..request()
+    };
+    assert_eq!(
+        code(admit_for_request(
+            Some(host()),
+            &caller(),
+            "box",
+            &mesh_request
+        )),
+        "host_upgrade_required"
+    );
+    let capable = Candidate {
+        capability_version: HOST_MESH_NETWORK_CAPABILITY,
+        ..host()
+    };
+    assert_eq!(
+        admit_for_request(Some(capable), &caller(), "box", &mesh_request)
+            .unwrap()
+            .id,
+        "host-1"
+    );
 }

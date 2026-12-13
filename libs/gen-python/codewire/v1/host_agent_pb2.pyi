@@ -22,6 +22,17 @@ class HostTunnelKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     HOST_TUNNEL_KIND_UNSPECIFIED: _ClassVar[HostTunnelKind]
     HOST_TUNNEL_KIND_DAEMON_GRPC: _ClassVar[HostTunnelKind]
     HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE: _ClassVar[HostTunnelKind]
+
+class HostMeshReport(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    HOST_MESH_REPORT_UNSPECIFIED: _ClassVar[HostMeshReport]
+    HOST_MESH_REPORT_ATTACHED: _ClassVar[HostMeshReport]
+    HOST_MESH_REPORT_MESH_UNREACHABLE: _ClassVar[HostMeshReport]
+    HOST_MESH_REPORT_NETWORK_NOT_FOUND: _ClassVar[HostMeshReport]
+    HOST_MESH_REPORT_NOT_A_MEMBER: _ClassVar[HostMeshReport]
+    HOST_MESH_REPORT_NODE_NAME_TAKEN: _ClassVar[HostMeshReport]
+    HOST_MESH_REPORT_REVOKED: _ClassVar[HostMeshReport]
+    HOST_MESH_REPORT_REFUSED: _ClassVar[HostMeshReport]
 HOST_ENVIRONMENT_STATE_UNSPECIFIED: HostEnvironmentState
 HOST_ENVIRONMENT_STATE_STOPPED: HostEnvironmentState
 HOST_ENVIRONMENT_STATE_STARTING: HostEnvironmentState
@@ -31,9 +42,17 @@ HOST_ENVIRONMENT_STATE_ABSENT: HostEnvironmentState
 HOST_TUNNEL_KIND_UNSPECIFIED: HostTunnelKind
 HOST_TUNNEL_KIND_DAEMON_GRPC: HostTunnelKind
 HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE: HostTunnelKind
+HOST_MESH_REPORT_UNSPECIFIED: HostMeshReport
+HOST_MESH_REPORT_ATTACHED: HostMeshReport
+HOST_MESH_REPORT_MESH_UNREACHABLE: HostMeshReport
+HOST_MESH_REPORT_NETWORK_NOT_FOUND: HostMeshReport
+HOST_MESH_REPORT_NOT_A_MEMBER: HostMeshReport
+HOST_MESH_REPORT_NODE_NAME_TAKEN: HostMeshReport
+HOST_MESH_REPORT_REVOKED: HostMeshReport
+HOST_MESH_REPORT_REFUSED: HostMeshReport
 
 class AttachHostRequest(_message.Message):
-    __slots__ = ("open", "proof", "hello", "ping", "operation_progress", "operation_result", "environment_observed", "access_refresh", "host_key_record", "peer_relay_allocate", "sandbox_api_token_request")
+    __slots__ = ("open", "proof", "hello", "ping", "operation_progress", "operation_result", "environment_observed", "access_refresh", "host_key_record", "peer_relay_allocate", "sandbox_api_token_request", "mesh_enrollment_request", "mesh_attachment_report")
     OPEN_FIELD_NUMBER: _ClassVar[int]
     PROOF_FIELD_NUMBER: _ClassVar[int]
     HELLO_FIELD_NUMBER: _ClassVar[int]
@@ -45,6 +64,8 @@ class AttachHostRequest(_message.Message):
     HOST_KEY_RECORD_FIELD_NUMBER: _ClassVar[int]
     PEER_RELAY_ALLOCATE_FIELD_NUMBER: _ClassVar[int]
     SANDBOX_API_TOKEN_REQUEST_FIELD_NUMBER: _ClassVar[int]
+    MESH_ENROLLMENT_REQUEST_FIELD_NUMBER: _ClassVar[int]
+    MESH_ATTACHMENT_REPORT_FIELD_NUMBER: _ClassVar[int]
     open: HostAttachOpen
     proof: HostAttachProof
     hello: HostHello
@@ -56,10 +77,12 @@ class AttachHostRequest(_message.Message):
     host_key_record: HostKeyRecord
     peer_relay_allocate: HostPeerRelayAllocate
     sandbox_api_token_request: HostSandboxApiTokenRequest
-    def __init__(self, open: _Optional[_Union[HostAttachOpen, _Mapping]] = ..., proof: _Optional[_Union[HostAttachProof, _Mapping]] = ..., hello: _Optional[_Union[HostHello, _Mapping]] = ..., ping: _Optional[_Union[HostPing, _Mapping]] = ..., operation_progress: _Optional[_Union[HostOperationProgress, _Mapping]] = ..., operation_result: _Optional[_Union[HostOperationResult, _Mapping]] = ..., environment_observed: _Optional[_Union[HostEnvironmentObservation, _Mapping]] = ..., access_refresh: _Optional[_Union[HostAccessRefresh, _Mapping]] = ..., host_key_record: _Optional[_Union[HostKeyRecord, _Mapping]] = ..., peer_relay_allocate: _Optional[_Union[HostPeerRelayAllocate, _Mapping]] = ..., sandbox_api_token_request: _Optional[_Union[HostSandboxApiTokenRequest, _Mapping]] = ...) -> None: ...
+    mesh_enrollment_request: HostMeshEnrollmentRequest
+    mesh_attachment_report: HostMeshAttachmentReport
+    def __init__(self, open: _Optional[_Union[HostAttachOpen, _Mapping]] = ..., proof: _Optional[_Union[HostAttachProof, _Mapping]] = ..., hello: _Optional[_Union[HostHello, _Mapping]] = ..., ping: _Optional[_Union[HostPing, _Mapping]] = ..., operation_progress: _Optional[_Union[HostOperationProgress, _Mapping]] = ..., operation_result: _Optional[_Union[HostOperationResult, _Mapping]] = ..., environment_observed: _Optional[_Union[HostEnvironmentObservation, _Mapping]] = ..., access_refresh: _Optional[_Union[HostAccessRefresh, _Mapping]] = ..., host_key_record: _Optional[_Union[HostKeyRecord, _Mapping]] = ..., peer_relay_allocate: _Optional[_Union[HostPeerRelayAllocate, _Mapping]] = ..., sandbox_api_token_request: _Optional[_Union[HostSandboxApiTokenRequest, _Mapping]] = ..., mesh_enrollment_request: _Optional[_Union[HostMeshEnrollmentRequest, _Mapping]] = ..., mesh_attachment_report: _Optional[_Union[HostMeshAttachmentReport, _Mapping]] = ...) -> None: ...
 
 class AttachHostResponse(_message.Message):
-    __slots__ = ("challenge", "attached", "pong", "revoked", "operation", "superseded", "open_tunnel", "access_grant", "host_key_recorded", "peer_relay_allocation", "access_refused", "sandbox_api_token_grant")
+    __slots__ = ("challenge", "attached", "pong", "revoked", "operation", "superseded", "open_tunnel", "access_grant", "host_key_recorded", "peer_relay_allocation", "access_refused", "sandbox_api_token_grant", "mesh_enrollment_grant", "mesh_attachment_recorded")
     CHALLENGE_FIELD_NUMBER: _ClassVar[int]
     ATTACHED_FIELD_NUMBER: _ClassVar[int]
     PONG_FIELD_NUMBER: _ClassVar[int]
@@ -72,6 +95,8 @@ class AttachHostResponse(_message.Message):
     PEER_RELAY_ALLOCATION_FIELD_NUMBER: _ClassVar[int]
     ACCESS_REFUSED_FIELD_NUMBER: _ClassVar[int]
     SANDBOX_API_TOKEN_GRANT_FIELD_NUMBER: _ClassVar[int]
+    MESH_ENROLLMENT_GRANT_FIELD_NUMBER: _ClassVar[int]
+    MESH_ATTACHMENT_RECORDED_FIELD_NUMBER: _ClassVar[int]
     challenge: HostChallenge
     attached: HostAttached
     pong: HostPong
@@ -84,7 +109,9 @@ class AttachHostResponse(_message.Message):
     peer_relay_allocation: HostPeerRelayAllocation
     access_refused: HostAccessRefusal
     sandbox_api_token_grant: HostSandboxApiTokenGrant
-    def __init__(self, challenge: _Optional[_Union[HostChallenge, _Mapping]] = ..., attached: _Optional[_Union[HostAttached, _Mapping]] = ..., pong: _Optional[_Union[HostPong, _Mapping]] = ..., revoked: _Optional[_Union[HostRevoked, _Mapping]] = ..., operation: _Optional[_Union[HostOperation, _Mapping]] = ..., superseded: _Optional[_Union[HostSuperseded, _Mapping]] = ..., open_tunnel: _Optional[_Union[HostOpenTunnel, _Mapping]] = ..., access_grant: _Optional[_Union[HostAccessGrant, _Mapping]] = ..., host_key_recorded: _Optional[_Union[HostKeyRecorded, _Mapping]] = ..., peer_relay_allocation: _Optional[_Union[HostPeerRelayAllocation, _Mapping]] = ..., access_refused: _Optional[_Union[HostAccessRefusal, _Mapping]] = ..., sandbox_api_token_grant: _Optional[_Union[HostSandboxApiTokenGrant, _Mapping]] = ...) -> None: ...
+    mesh_enrollment_grant: HostMeshEnrollmentGrant
+    mesh_attachment_recorded: HostMeshAttachmentRecorded
+    def __init__(self, challenge: _Optional[_Union[HostChallenge, _Mapping]] = ..., attached: _Optional[_Union[HostAttached, _Mapping]] = ..., pong: _Optional[_Union[HostPong, _Mapping]] = ..., revoked: _Optional[_Union[HostRevoked, _Mapping]] = ..., operation: _Optional[_Union[HostOperation, _Mapping]] = ..., superseded: _Optional[_Union[HostSuperseded, _Mapping]] = ..., open_tunnel: _Optional[_Union[HostOpenTunnel, _Mapping]] = ..., access_grant: _Optional[_Union[HostAccessGrant, _Mapping]] = ..., host_key_recorded: _Optional[_Union[HostKeyRecorded, _Mapping]] = ..., peer_relay_allocation: _Optional[_Union[HostPeerRelayAllocation, _Mapping]] = ..., access_refused: _Optional[_Union[HostAccessRefusal, _Mapping]] = ..., sandbox_api_token_grant: _Optional[_Union[HostSandboxApiTokenGrant, _Mapping]] = ..., mesh_enrollment_grant: _Optional[_Union[HostMeshEnrollmentGrant, _Mapping]] = ..., mesh_attachment_recorded: _Optional[_Union[HostMeshAttachmentRecorded, _Mapping]] = ...) -> None: ...
 
 class HostAttachOpen(_message.Message):
     __slots__ = ("host_id",)
@@ -315,20 +342,34 @@ class HostAccessRefresh(_message.Message):
     def __init__(self, request_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., local_environment_id: _Optional[str] = ..., generation: _Optional[int] = ...) -> None: ...
 
 class HostAccessGrant(_message.Message):
-    __slots__ = ("request_id", "peer_token", "peer_token_expires_at", "operation_generation", "coordinator_url", "app_ports")
+    __slots__ = ("request_id", "peer_token", "peer_token_expires_at", "operation_generation", "coordinator_url", "app_ports", "mesh")
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     PEER_TOKEN_FIELD_NUMBER: _ClassVar[int]
     PEER_TOKEN_EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
     OPERATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
     COORDINATOR_URL_FIELD_NUMBER: _ClassVar[int]
     APP_PORTS_FIELD_NUMBER: _ClassVar[int]
+    MESH_FIELD_NUMBER: _ClassVar[int]
     request_id: str
     peer_token: str
     peer_token_expires_at: int
     operation_generation: int
     coordinator_url: str
     app_ports: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, request_id: _Optional[str] = ..., peer_token: _Optional[str] = ..., peer_token_expires_at: _Optional[int] = ..., operation_generation: _Optional[int] = ..., coordinator_url: _Optional[str] = ..., app_ports: _Optional[_Iterable[int]] = ...) -> None: ...
+    mesh: HostMeshAttachment
+    def __init__(self, request_id: _Optional[str] = ..., peer_token: _Optional[str] = ..., peer_token_expires_at: _Optional[int] = ..., operation_generation: _Optional[int] = ..., coordinator_url: _Optional[str] = ..., app_ports: _Optional[_Iterable[int]] = ..., mesh: _Optional[_Union[HostMeshAttachment, _Mapping]] = ...) -> None: ...
+
+class HostMeshAttachment(_message.Message):
+    __slots__ = ("mesh_url", "org_id", "network_id", "node_name")
+    MESH_URL_FIELD_NUMBER: _ClassVar[int]
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_ID_FIELD_NUMBER: _ClassVar[int]
+    NODE_NAME_FIELD_NUMBER: _ClassVar[int]
+    mesh_url: str
+    org_id: str
+    network_id: str
+    node_name: str
+    def __init__(self, mesh_url: _Optional[str] = ..., org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., node_name: _Optional[str] = ...) -> None: ...
 
 class HostKeyRecord(_message.Message):
     __slots__ = ("request_id", "environment_id", "local_environment_id", "generation", "public_key_openssh")
@@ -427,3 +468,47 @@ class HostSandboxApiTokenGrant(_message.Message):
     server_url: str
     capabilities: _containers.RepeatedScalarFieldContainer[str]
     def __init__(self, request_id: _Optional[str] = ..., token: _Optional[str] = ..., expires_at: _Optional[int] = ..., environment_id: _Optional[str] = ..., org_id: _Optional[str] = ..., server_url: _Optional[str] = ..., capabilities: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class HostMeshEnrollmentRequest(_message.Message):
+    __slots__ = ("request_id", "environment_id", "local_environment_id", "generation")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    LOCAL_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    GENERATION_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    environment_id: str
+    local_environment_id: str
+    generation: int
+    def __init__(self, request_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., local_environment_id: _Optional[str] = ..., generation: _Optional[int] = ...) -> None: ...
+
+class HostMeshEnrollmentGrant(_message.Message):
+    __slots__ = ("request_id", "enrollment_code", "expires_at", "attachment")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    ENROLLMENT_CODE_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
+    ATTACHMENT_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    enrollment_code: str
+    expires_at: int
+    attachment: HostMeshAttachment
+    def __init__(self, request_id: _Optional[str] = ..., enrollment_code: _Optional[str] = ..., expires_at: _Optional[int] = ..., attachment: _Optional[_Union[HostMeshAttachment, _Mapping]] = ...) -> None: ...
+
+class HostMeshAttachmentReport(_message.Message):
+    __slots__ = ("request_id", "environment_id", "local_environment_id", "generation", "report")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    LOCAL_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    GENERATION_FIELD_NUMBER: _ClassVar[int]
+    REPORT_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    environment_id: str
+    local_environment_id: str
+    generation: int
+    report: HostMeshReport
+    def __init__(self, request_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., local_environment_id: _Optional[str] = ..., generation: _Optional[int] = ..., report: _Optional[_Union[HostMeshReport, str]] = ...) -> None: ...
+
+class HostMeshAttachmentRecorded(_message.Message):
+    __slots__ = ("request_id",)
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    def __init__(self, request_id: _Optional[str] = ...) -> None: ...

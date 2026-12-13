@@ -260,6 +260,8 @@ fn echo(mut answer: AccessAnswer, request_id: &str) -> AccessAnswer {
         AccessAnswer::KeyRecorded(recorded) => recorded.request_id = request_id.into(),
         AccessAnswer::RelayAllocation(allocation) => allocation.request_id = request_id.into(),
         AccessAnswer::SandboxApiToken(grant) => grant.request_id = request_id.into(),
+        AccessAnswer::MeshEnrollment(grant) => grant.request_id = request_id.into(),
+        AccessAnswer::MeshAttachmentRecorded(recorded) => recorded.request_id = request_id.into(),
         AccessAnswer::Refused(refusal) => refusal.request_id = request_id.into(),
     }
     answer
@@ -441,4 +443,76 @@ fn an_invalid_grant_is_not_taken() {
     };
     granted.coordinator_url = "http://coordinator.codewire.test".into();
     assert!(host_grant(&granted, SystemTime::now()).is_none());
+}
+
+#[tokio::test]
+async fn a_grant_with_mesh_carries_its_mesh_target_and_mesh_refusals_keep_the_peer_running() {
+    use codewire_client::hosts::{
+        HostMeshAttachment, HostMeshAttachmentRecorded, HostMeshEnrollmentGrant, HostMeshReport,
+    };
+    use codewire_workspace_access::daemon_mesh::{MeshControlPlane as _, MeshReport};
+
+    let AccessAnswer::Grant(mut with_mesh) = grant(7) else {
+        unreachable!()
+    };
+    let attachment = HostMeshAttachment {
+        mesh_url: "https://mesh.codewire.test".into(),
+        org_id: "org-1".into(),
+        network_id: "team-net".into(),
+        node_name: "byom-worker".into(),
+        ..Default::default()
+    };
+    with_mesh.mesh = Some(attachment.clone()).into();
+
+    let (plane, refused, mut seen) = plane(vec![
+        Some(AccessAnswer::Grant(with_mesh)),
+        Some(AccessAnswer::MeshEnrollment(Box::new(
+            HostMeshEnrollmentGrant {
+                enrollment_code:
+                    "cw_eenr_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .into(),
+                expires_at: 9_999_999_999,
+                attachment: Some(attachment).into(),
+                ..Default::default()
+            },
+        ))),
+        Some(AccessAnswer::MeshAttachmentRecorded(
+            HostMeshAttachmentRecorded::default(),
+        )),
+        Some(refusal("unsupported", false)),
+    ]);
+
+    let granted = plane.refresh_access().await.unwrap();
+    let mesh = granted.mesh().expect("grant carries MeshTarget");
+    assert_eq!(mesh.mesh_url(), "https://mesh.codewire.test");
+    assert_eq!(mesh.org_id(), "org-1");
+    assert_eq!(mesh.network_id(), "team-net");
+    assert_eq!(mesh.node_name(), "byom-worker");
+
+    let _ = seen.recv().await;
+    let enrollment = plane.issue_mesh_enrollment().await.unwrap();
+    assert_eq!(enrollment.target.network_id(), "team-net");
+    assert!(matches!(
+        seen.recv().await,
+        Some(AccessCall::MeshEnrollment(_))
+    ));
+
+    plane
+        .report_mesh_attachment(MeshReport::Attached)
+        .await
+        .unwrap();
+    let Some(AccessCall::ReportMeshAttachment(reported)) = seen.recv().await else {
+        panic!("expected ReportMeshAttachment");
+    };
+    assert_eq!(
+        reported.report.as_known(),
+        Some(HostMeshReport::HOST_MESH_REPORT_ATTACHED)
+    );
+
+    // Non-retryable Mesh refusal stops Mesh membership only, never the SSH tailnet peer.
+    assert_eq!(
+        plane.issue_mesh_enrollment().await.unwrap_err(),
+        ControlPlaneError::Refused
+    );
+    assert!(!*refused.borrow(), "SSH tailnet peer must remain active");
 }

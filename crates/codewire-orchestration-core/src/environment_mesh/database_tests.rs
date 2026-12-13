@@ -434,3 +434,85 @@ async fn db_issuing_is_bounded_and_reports_read_only_for_the_current_pod() -> Re
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_host_placed_vm_enrollment_redeem_and_recheck_tracks_host_liveness() -> Result<()> {
+    const HOST_ID: &str = "99999999-1111-4111-8111-111111111111";
+    const LOCAL_VM_ID: &str = "88888888-2222-4222-8222-222222222222";
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, 4).await?;
+        sqlx::query(
+            "INSERT INTO hosts (id, org_id, owner_user_id, name, platform, capability_version, public_key, provide, max_vms, last_seen_at) \
+             VALUES ($1, $2, $3, 'byom-box', 'linux-x86_64-kvm', 3, decode(repeat('07', 32), 'hex'), true, 2, now())",
+        )
+        .bind(HOST_ID)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query("UPDATE environments SET runtime_backend = 'host', host_id = $2 WHERE id = $1")
+            .bind(ENV)
+            .bind(HOST_ID)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO host_environments (host_id, environment_id, local_environment_id, generation, state) \
+             VALUES ($1, $2, $3::uuid, 1, 'running')",
+        )
+        .bind(HOST_ID)
+        .bind(ENV)
+        .bind(LOCAL_VM_ID)
+        .execute(&db.pool)
+        .await?;
+
+        let code = generate_enrollment_code()?;
+        let sha = enrollment_code_sha256(&code);
+        ensure!(
+            issue_enrollment(&db.pool, ENV, LOCAL_VM_ID, 4, &sha).await? == IssueOutcome::Issued
+        );
+        let member = store::redeem_enrollment(&db.pool, &sha, ORGANIZATION, NETWORK)
+            .await?
+            .expect("host VM enrollment code must redeem");
+        ensure!(member.environment_id == ENV);
+        ensure!(member.pod_uid == LOCAL_VM_ID);
+        ensure!(member.operation_generation == 4);
+
+        let incarnation = Incarnation {
+            environment_id: ENV.into(),
+            org_id: ORGANIZATION.into(),
+            network_id: NETWORK.into(),
+            pod_uid: LOCAL_VM_ID.into(),
+            operation_generation: 4,
+        };
+        ensure!(
+            store::check_members(&db.pool, std::slice::from_ref(&incarnation)).await?
+                == vec![MemberStatus::Live]
+        );
+
+        // Host revoking or VM stopping turns the incarnation Stale immediately.
+        sqlx::query("UPDATE hosts SET revoked_at = now() WHERE id = $1")
+            .bind(HOST_ID)
+            .execute(&db.pool)
+            .await?;
+        ensure!(
+            store::check_members(&db.pool, std::slice::from_ref(&incarnation)).await?
+                == vec![MemberStatus::Stale]
+        );
+
+        // Destroying the environment turns it Gone.
+        sqlx::query("UPDATE environments SET state = 'destroyed' WHERE id = $1")
+            .bind(ENV)
+            .execute(&db.pool)
+            .await?;
+        ensure!(
+            store::check_members(&db.pool, std::slice::from_ref(&incarnation)).await?
+                == vec![MemberStatus::Gone]
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

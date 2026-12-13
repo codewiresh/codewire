@@ -121,6 +121,7 @@ pub fn router(
             coordinator_url: crate::workspace_binding::public_coordinator_url(
                 &state.sandbox_cfg.api_base_url,
             ),
+            mesh_url: state.sandbox_cfg.mesh_public_url.clone(),
             public_api_url: state.sandbox_cfg.api_base_url.clone(),
             sandbox_api_auth_enabled: codewire_server_core::sandbox_api_token::enabled_from_env(),
             agent_mesh_enabled: state.agent_mesh_enabled,
@@ -666,6 +667,38 @@ impl Serving<'_> {
                             Some(access) => {
                                 access
                                     .issue_sandbox_api_token(
+                                        &self.context.pool,
+                                        &self.host.id,
+                                        self.session_generation,
+                                        &call,
+                                    )
+                                    .await?
+                            }
+                            None => access::unavailable(&call.request_id)?,
+                        };
+                        send(tx, answer).await?;
+                    }
+                    attach_host_request::Input::MeshEnrollmentRequest(call) => {
+                        let answer = match self.access()? {
+                            Some(access) => {
+                                access
+                                    .issue_mesh_enrollment(
+                                        &self.context.pool,
+                                        &self.host.id,
+                                        self.session_generation,
+                                        &call,
+                                    )
+                                    .await?
+                            }
+                            None => access::unavailable(&call.request_id)?,
+                        };
+                        send(tx, answer).await?;
+                    }
+                    attach_host_request::Input::MeshAttachmentReport(call) => {
+                        let answer = match self.access()? {
+                            Some(access) => {
+                                access
+                                    .report_mesh_attachment(
                                         &self.context.pool,
                                         &self.host.id,
                                         self.session_generation,

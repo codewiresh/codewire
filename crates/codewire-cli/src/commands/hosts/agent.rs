@@ -123,10 +123,15 @@ pub(super) async fn run(_globals: &Globals) -> anyhow::Result<()> {
         ))
         .try_init();
     let (link, mut calls) = peers::link();
+    let extra_roots = enrollment
+        .deployment_ca
+        .as_ref()
+        .map(|_| dir.join(config::DEPLOYMENT_CA_FILE));
     let peers = Peers::start(Arc::new(peers::OnThisComputer::new(
         link,
         operations::Placement::new(&enrollment.host_id),
         coordinator(&dir, &enrollment),
+        extra_roots,
     )));
     let key_store = HostKeyStore::open(&dir, enrollment.key_store)
         .map_err(|error| key_store_error(enrollment.key_store, error))?;

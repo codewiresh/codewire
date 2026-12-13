@@ -13,8 +13,8 @@ use codewire_server_core::{AppError, AppResult};
 use super::peers::daemon_session_to_peer_session;
 use super::{
     DEFAULT_EXEC_TIMEOUT_SECONDS, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_SECONDS,
-    effective_access, is_running_environment_state, require_active_sandbox_mesh_attachment,
-    require_agent_mesh_enabled, resolve_authorized_peer, sandbox_as_creator_user,
+    effective_access, require_active_sandbox_mesh_attachment, require_agent_mesh_enabled,
+    resolve_authorized_peer, sandbox_as_creator_user,
 };
 use crate::api::ApiState;
 use crate::api::environment_daemon::{
@@ -54,11 +54,7 @@ pub async fn exec_mesh_peer_command(
         &request.target_peer,
     )
     .await?;
-    if !is_running_environment_state(&target.state) {
-        return Err(AppError::Precondition(
-            format!("target peer '{}' is not running", target.node_name).into(),
-        ));
-    }
+    target.require_online()?;
     let eff = effective_access(
         &attachment.network_policy,
         target.target_network_access.as_deref(),
@@ -194,11 +190,7 @@ pub async fn launch_mesh_peer_session(
         &request.target_peer,
     )
     .await?;
-    if !is_running_environment_state(&target.state) {
-        return Err(AppError::Precondition(
-            format!("target peer '{}' is not running", target.node_name).into(),
-        ));
-    }
+    target.require_online()?;
     let eff = effective_access(
         &attachment.network_policy,
         target.target_network_access.as_deref(),

@@ -245,7 +245,7 @@ pub(crate) async fn run_host_api_proxy(
     Ok(())
 }
 
-fn read_optional_roots(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_optional_roots(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
         Ok(_) => Ok(None),

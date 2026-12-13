@@ -21,6 +21,9 @@ use super::hosts::HostState;
 
 /// The host capability a create needs: lifecycle operations (#4510).
 pub(crate) const HOST_LIFECYCLE_CAPABILITY: i32 = 2;
+/// The host capability a Mesh-attached create needs: per-VM peers and access
+/// calls (#3609 slice 3, #7478).
+pub(crate) const HOST_MESH_NETWORK_CAPABILITY: i32 = 3;
 
 /// A create's request ID: 16 to 64 letters, digits, '-' or '_', the same
 /// rule as billing's Add credit request IDs.
@@ -116,12 +119,6 @@ pub(crate) fn refuse_unsupported(request: &HostRequest<'_>) -> AppResult<()> {
             "environments on a host currently support public HTTPS repositories only; authenticated and SSH repositories come with host credentials",
         );
     }
-    if request.network {
-        return unsupported(
-            "host_network_unsupported",
-            "environments on a host can't join a Mesh network yet",
-        );
-    }
     if request.network_policy {
         return Err(network_policy_unsupported());
     }
@@ -214,9 +211,26 @@ pub(crate) async fn resolve_host(
     .bind(super::hosts::OFFLINE_AFTER_SECS)
     .fetch_optional(&mut **transaction)
     .await?;
-    let candidate = admit(candidate, user, host)?;
+    let candidate = admit_for_request(candidate, user, host, request)?;
     check_room(&candidate, request)?;
     Ok(candidate.id)
+}
+
+fn admit_for_request(
+    candidate: Option<Candidate>,
+    user: &AuthUser,
+    host: &str,
+    request: &HostRequest<'_>,
+) -> AppResult<Candidate> {
+    let candidate = admit(candidate, user, host)?;
+    if request.network && candidate.capability_version < HOST_MESH_NETWORK_CAPABILITY {
+        return Err(coded_owned(
+            StatusCode::CONFLICT,
+            "host_upgrade_required",
+            format!("host {host:?} runs a `cw` too old to join a Mesh network; upgrade it there"),
+        ));
+    }
+    Ok(candidate)
 }
 
 fn admit(candidate: Option<Candidate>, user: &AuthUser, host: &str) -> AppResult<Candidate> {

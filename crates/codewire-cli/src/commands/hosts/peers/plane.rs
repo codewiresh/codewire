@@ -8,12 +8,13 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use codewire_client::hosts::{
     AccessAnswer, AccessCall, HostAccessGrant, HostAccessRefresh, HostAccessRefusal, HostKeyRecord,
-    HostPeerRelayAllocate,
+    HostMeshAttachmentReport, HostMeshEnrollmentRequest, HostMeshReport, HostPeerRelayAllocate,
 };
-use codewire_daemon::access::{AccessFields, WorkspaceAccessGrant};
+use codewire_daemon::access::{AccessFields, MeshFields, MeshTarget, WorkspaceAccessGrant};
 use codewire_workspace_access::daemon_access::{
     AccessControlPlane, ControlPlaneError, PeerRelayAllocation,
 };
+use codewire_workspace_access::daemon_mesh::{MeshControlPlane, MeshEnrollment, MeshReport};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
@@ -136,7 +137,12 @@ pub(super) fn host_grant(grant: &HostAccessGrant, now: SystemTime) -> Option<Wor
             direct_udp_endpoints: &[],
             peer_relay_endpoints: &[],
             app_ports: &[],
-            mesh: None,
+            mesh: grant.mesh.as_option().map(|mesh| MeshFields {
+                mesh_url: &mesh.mesh_url,
+                org_id: &mesh.org_id,
+                network_id: &mesh.network_id,
+                node_name: &mesh.node_name,
+            }),
             identity_files: None,
             tailscale: None,
         },
@@ -206,6 +212,75 @@ impl AccessControlPlane for HostPlane {
                 addr_ports: allocation.addr_ports,
             }),
             // No relay leaves the peer on DERP; it doesn't stop it.
+            AccessAnswer::Refused(refusal) if refusal.retryable => {
+                Err(ControlPlaneError::Retryable)
+            }
+            AccessAnswer::Refused(_) => Err(ControlPlaneError::Refused),
+            _ => Err(ControlPlaneError::Retryable),
+        }
+    }
+}
+
+#[async_trait]
+impl MeshControlPlane for HostPlane {
+    async fn issue_mesh_enrollment(&self) -> Result<MeshEnrollment, ControlPlaneError> {
+        let call = AccessCall::MeshEnrollment(HostMeshEnrollmentRequest {
+            request_id: Self::request_id(),
+            environment_id: self.vm.environment_id.to_string(),
+            local_environment_id: self.vm.local_environment_id.to_string(),
+            generation: self.vm.generation,
+            ..Default::default()
+        });
+        match self.link.ask(call).await? {
+            AccessAnswer::MeshEnrollment(grant) => {
+                let Some(att) = grant.attachment.as_option() else {
+                    return Err(ControlPlaneError::Retryable);
+                };
+                let target = MeshTarget::from_fields(&MeshFields {
+                    mesh_url: &att.mesh_url,
+                    org_id: &att.org_id,
+                    network_id: &att.network_id,
+                    node_name: &att.node_name,
+                })
+                .ok_or(ControlPlaneError::Retryable)?;
+                if grant.enrollment_code.is_empty() {
+                    return Err(ControlPlaneError::Retryable);
+                }
+                Ok(MeshEnrollment {
+                    code: zeroize::Zeroizing::new(grant.enrollment_code),
+                    target,
+                })
+            }
+            // A Mesh refusal stops only Mesh membership for this grant, never
+            // the VM's SSH tailnet peer.
+            AccessAnswer::Refused(refusal) if refusal.retryable => {
+                Err(ControlPlaneError::Retryable)
+            }
+            AccessAnswer::Refused(_) => Err(ControlPlaneError::Refused),
+            _ => Err(ControlPlaneError::Retryable),
+        }
+    }
+
+    async fn report_mesh_attachment(&self, report: MeshReport) -> Result<(), ControlPlaneError> {
+        let wire_report = match report {
+            MeshReport::Attached => HostMeshReport::HOST_MESH_REPORT_ATTACHED,
+            MeshReport::MeshUnreachable => HostMeshReport::HOST_MESH_REPORT_MESH_UNREACHABLE,
+            MeshReport::NetworkNotFound => HostMeshReport::HOST_MESH_REPORT_NETWORK_NOT_FOUND,
+            MeshReport::NotAMember => HostMeshReport::HOST_MESH_REPORT_NOT_A_MEMBER,
+            MeshReport::NodeNameTaken => HostMeshReport::HOST_MESH_REPORT_NODE_NAME_TAKEN,
+            MeshReport::Revoked => HostMeshReport::HOST_MESH_REPORT_REVOKED,
+            MeshReport::Refused => HostMeshReport::HOST_MESH_REPORT_REFUSED,
+        };
+        let call = AccessCall::ReportMeshAttachment(HostMeshAttachmentReport {
+            request_id: Self::request_id(),
+            environment_id: self.vm.environment_id.to_string(),
+            local_environment_id: self.vm.local_environment_id.to_string(),
+            generation: self.vm.generation,
+            report: wire_report.into(),
+            ..Default::default()
+        });
+        match self.link.ask(call).await? {
+            AccessAnswer::MeshAttachmentRecorded(_) => Ok(()),
             AccessAnswer::Refused(refusal) if refusal.retryable => {
                 Err(ControlPlaneError::Retryable)
             }

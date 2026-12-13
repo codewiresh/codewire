@@ -234,9 +234,12 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     CASE WHEN t.auto_image_ref IS NULL THEN t.name ELSE NULL END AS preset_name,
     ma.network_id AS mesh_network_id,
     CASE WHEN ma.environment_id IS NULL THEN NULL
-         WHEN ma.status = 'pending' OR ma.status_pod_uid IS DISTINCT FROM b.pod_uid THEN 'pending'
+         WHEN ma.status = 'pending'
+           OR ma.status_pod_uid IS DISTINCT FROM COALESCE(b.pod_uid, he.local_environment_id::text)
+         THEN 'pending'
          ELSE ma.status END AS mesh_network_state,
-    CASE WHEN ma.status = 'failed' AND ma.status_pod_uid IS NOT DISTINCT FROM b.pod_uid
+    CASE WHEN ma.status = 'failed'
+          AND ma.status_pod_uid IS NOT DISTINCT FROM COALESCE(b.pod_uid, he.local_environment_id::text)
          THEN ma.failure END AS mesh_network_failure,
     ma.network_access AS mesh_network_access,
     "#,
@@ -248,6 +251,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
 pub(crate) const ENV_SELECT_JOINS: &str = concat!(
     r#"LEFT JOIN environment_presets t ON e.preset_id = t.id
     LEFT JOIN hosts h ON h.id = e.host_id
+    LEFT JOIN host_environments he ON he.host_id = e.host_id AND he.environment_id = e.id
     LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id
     LEFT JOIN platform_environment_access_bindings ab ON ab.environment_id = e.id
     LEFT JOIN environment_mesh_attachments ma ON ma.environment_id = e.id
