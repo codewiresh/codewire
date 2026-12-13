@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 use super::progress::wait_for_network_progress_attempt_observed;
 use super::{
-    CloudHypervisorRunner, HostedSendError, NETWORK_WORKER_RETRY_DELAY,
+    CloudHypervisorRunner, GRACEFUL_STOP_TIMEOUT, HostedSendError, NETWORK_WORKER_RETRY_DELAY,
     NetworkProgressAttemptError, NetworkProgressGoal, NetworkStackLaunch, NetworkWorkerMode,
     NetworkWorkerProcess, RunnerError, SIGNAL_STOP_TIMEOUT, Signal, StartupOwnership, boot_seed,
     hosted, kill_and_reap, network_stack_attach_timeout, preflight, signal_or_observe_exit,
@@ -681,20 +681,14 @@ impl ConfidentialRunningVm {
         Ok(false)
     }
 
-    /// Requests graceful shutdown, then stops the VMM and host network worker
-    /// cleanly.
+    /// Shuts down the confidential VM and exits the Cloud Hypervisor VMM
+    /// process cleanly, then stops the host network worker and egress broker.
+    ///
+    /// Cloud Hypervisor's `PUT /vm.shutdown` stops the vCPUs while keeping the
+    /// VMM process alive waiting for API calls; `PUT /vmm.shutdown` both shuts
+    /// down the VM (closing its disks) and exits the VMM process.
     pub async fn stop(mut self, grace: Duration) -> Result<(), RunnerError> {
-        let _ = self.api.shutdown().await;
-        if !self.process.wait_exited(grace).await? {
-            let _ = self.api.shutdown_vmm().await;
-            if !self.process.wait_exited(SIGNAL_STOP_TIMEOUT).await?
-                && !signal_or_observe_exit(&self.process, Signal::TERM)?
-                && !self.process.wait_exited(SIGNAL_STOP_TIMEOUT).await?
-            {
-                let _ = kill_and_reap(&self.process, &mut self.child).await;
-            }
-        }
-        let _ = self.child.wait().await;
+        stop_confidential_vmm_process(&self.api, &self.process, &mut self.child, grace).await?;
         if let Some(mut worker) = self.network_worker.take() {
             let _ = stop_network_worker_process(&mut worker).await;
             if let Some(broker) = worker.broker.as_mut() {
@@ -703,6 +697,28 @@ impl ConfidentialRunningVm {
         }
         Ok(())
     }
+}
+
+fn confidential_vmm_exit_wait(grace: Duration) -> Duration {
+    grace.min(GRACEFUL_STOP_TIMEOUT)
+}
+
+async fn stop_confidential_vmm_process(
+    api: &ChApiClient,
+    process: &LiveProcess,
+    child: &mut tokio::process::Child,
+    grace: Duration,
+) -> Result<(), RunnerError> {
+    let vmm_wait = confidential_vmm_exit_wait(grace);
+    let _ = api.shutdown_vmm().await;
+    if !process.wait_exited(vmm_wait).await?
+        && !signal_or_observe_exit(process, Signal::TERM)?
+        && !process.wait_exited(SIGNAL_STOP_TIMEOUT).await?
+    {
+        let _ = kill_and_reap(process, child).await;
+    }
+    let _ = child.wait().await;
+    Ok(())
 }
 
 fn build_confidential_seed(
@@ -798,5 +814,82 @@ mod tests {
         );
         let tail_only = sanitize_diagnostic_lines(b"old-line\nnew-line\n", 9, 64);
         assert_eq!(tail_only, vec!["new-line".to_owned()]);
+    }
+
+    #[test]
+    fn confidential_vmm_exit_wait_caps_long_grace_to_graceful_stop_timeout() {
+        assert_eq!(
+            confidential_vmm_exit_wait(Duration::from_secs(45)),
+            GRACEFUL_STOP_TIMEOUT
+        );
+        assert_eq!(
+            confidential_vmm_exit_wait(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn confidential_stop_requests_vmm_shutdown_without_45s_vm_shutdown_stall() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = dir.path().join("ch.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let sleep_bin = std::fs::canonicalize("/bin/sleep").unwrap();
+        let mut child = tokio::process::Command::new(&sleep_bin)
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id().expect("child pid");
+        let process = LiveProcess::capture_child(pid, &sleep_bin).unwrap();
+        let killer_process = LiveProcess::capture_child(pid, &sleep_bin).unwrap();
+        let api = ChApiClient::new(&socket_path).unwrap();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut seen_requests = Vec::new();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 512];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            seen_requests.push(req.clone());
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            if req.starts_with("PUT /api/v1/vmm.shutdown ") {
+                let _ = shutdown_tx.send(());
+            }
+            seen_requests
+        });
+
+        let killer = tokio::spawn(async move {
+            if shutdown_rx.await.is_ok() {
+                let _ = signal_or_observe_exit(&killer_process, Signal::TERM);
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        stop_confidential_vmm_process(&api, &process, &mut child, Duration::from_secs(45))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        killer.await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].starts_with("PUT /api/v1/vmm.shutdown "),
+            "expected PUT /api/v1/vmm.shutdown, got: {:?}",
+            seen[0]
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "confidential stop stalled for {elapsed:?}"
+        );
     }
 }
