@@ -71,6 +71,8 @@ crc32fast = { workspace = true }
 getrandom = "0.3"
 rand = { workspace = true }
 zeroize = { workspace = true }
+ring = { workspace = true }
+x509-parser = { workspace = true, features = ["verify"] }
 
 [dev-dependencies]
 codewire-egress-front-door-bridge = { workspace = true }

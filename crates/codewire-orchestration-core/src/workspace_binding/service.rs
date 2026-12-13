@@ -169,6 +169,11 @@ pub struct WorkspaceBindingState {
     agent_mesh_enabled: bool,
     /// Optional sender-inbox notifier for `DeliverMeshReply` (#7478).
     mesh_reply_notifier: Option<Arc<dyn MeshReplyNotifier>>,
+    /// Pinned Trustee AS EAR JWT verifier for confidential SEV-SNP Pods (#76, #2321).
+    trustee_verifier: Option<Arc<crate::confidential_attestation::TrusteeTokenVerifier>>,
+    /// Deployment-pinned runtime provenance snapshot persisted alongside each
+    /// verified confidential Pod attestation (#76, #2321).
+    confidential_provenance: crate::confidential_attestation::ConfidentialProvenanceSnapshot,
 }
 
 /// A host key a daemon sent with its `BindWorkspace` (#6790), recorded in
@@ -223,7 +228,22 @@ impl WorkspaceBindingState {
             sandbox_api_auth_enabled: false,
             agent_mesh_enabled: false,
             mesh_reply_notifier: None,
+            trustee_verifier: None,
+            confidential_provenance:
+                crate::confidential_attestation::ConfidentialProvenanceSnapshot::default(),
         }
+    }
+
+    /// Configures Trustee AS EAR JWT verification and deployment runtime
+    /// provenance for `RecordConfidentialAttestation` (#76, #2321).
+    pub fn with_confidential_attestation(
+        mut self,
+        verifier: Option<Arc<crate::confidential_attestation::TrusteeTokenVerifier>>,
+        provenance: crate::confidential_attestation::ConfidentialProvenanceSnapshot,
+    ) -> Self {
+        self.trustee_verifier = verifier;
+        self.confidential_provenance = provenance;
+        self
     }
 
     /// Enables `IssueSandboxApiToken` on this listener (#6978).
@@ -1813,6 +1833,26 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
             .await;
         observe("deliver_mesh_reply", result)
     }
+
+    async fn record_confidential_attestation(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<
+            '_,
+            codewire_proto::codewire::internal::v1::RecordConfidentialAttestationRequest,
+        >,
+    ) -> ServiceResult<codewire_proto::codewire::internal::v1::RecordConfidentialAttestationResponse>
+    {
+        let result = self
+            .state
+            .record_confidential_attestation(
+                ctx.headers(),
+                peer_of(&ctx),
+                request.to_owned_message(),
+            )
+            .await;
+        observe("record_confidential_attestation", result)
+    }
 }
 
 const MAX_MESH_REPLY_TEXT_BYTES: usize = 64 * 1024;
@@ -1935,4 +1975,149 @@ pub(super) fn should_warn_missing_direct_udp_endpoints(
             == Some(crate::sandbox::template::RUNTIME_CLASS_STANDARD);
     }
     true
+}
+
+impl WorkspaceBindingState {
+    /// Verifies and records per-Pod Trustee EAR attestation evidence for a
+    /// bound confidential SEV-SNP sandbox (#76, #2321).
+    pub(crate) async fn record_confidential_attestation(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+        request: codewire_proto::codewire::internal::v1::RecordConfidentialAttestationRequest,
+    ) -> Result<
+        codewire_proto::codewire::internal::v1::RecordConfidentialAttestationResponse,
+        BindError,
+    > {
+        let ear_token = zeroize::Zeroizing::new(request.ear_token);
+        let Some(verifier) = self.trustee_verifier.as_deref() else {
+            return Err(BindError::FailedPrecondition);
+        };
+        let Some(proto_meta) = request.report_metadata.into_option() else {
+            return Err(BindError::InvalidArgument);
+        };
+        let metadata = submitted_metadata_from_proto(proto_meta)?;
+
+        let bound = self.bound(headers, peer).await?;
+        still_valid(&bound.caller.identity)?;
+        let is_confidential = bound
+            .caller
+            .member
+            .labels
+            .get("codewire.sh/isolation-tier")
+            .map(String::as_str)
+            == Some("confidential");
+        if !is_confidential {
+            return Err(BindError::FailedPrecondition);
+        }
+
+        let Some((manifest_sha256_fingerprint, init_data_sha256)) = self
+            .store
+            .lookup_confidential_storage_binding(&bound.binding.environment_id)
+            .await
+            .map_err(|_| BindError::Unavailable)?
+        else {
+            return Err(BindError::FailedPrecondition);
+        };
+
+        let verified = verifier
+            .verify_ear_and_metadata(
+                ear_token,
+                &metadata,
+                crate::confidential_attestation::ExpectedAttestationBinding {
+                    environment_id: &bound.binding.environment_id,
+                    manifest_sha256_fingerprint: &manifest_sha256_fingerprint,
+                    init_data_sha256: &init_data_sha256,
+                },
+                self.confidential_provenance.clone(),
+                chrono::Utc::now(),
+            )
+            .map_err(|error| {
+                tracing::warn!(
+                    environment_id = %bound.binding.environment_id,
+                    pod_uid = %bound.binding.pod_uid,
+                    reason = %error,
+                    "confidential attestation verification refused"
+                );
+                match error {
+                    crate::confidential_attestation::AttestationVerifyError::InvalidInput(_) => {
+                        BindError::InvalidArgument
+                    }
+                    crate::confidential_attestation::AttestationVerifyError::Unconfigured
+                    | crate::confidential_attestation::AttestationVerifyError::VerificationFailed(
+                        _,
+                    ) => BindError::FailedPrecondition,
+                }
+            })?;
+
+        let recorded = self
+            .store
+            .record_confidential_attestation(
+                &bound.binding.environment_id,
+                bound.binding.environment_generation,
+                &bound.binding.pod_uid,
+                &verified,
+            )
+            .await
+            .map_err(|_| BindError::Unavailable)?;
+        if !recorded {
+            return Err(BindError::FailedPrecondition);
+        }
+        Ok(
+            codewire_proto::codewire::internal::v1::RecordConfidentialAttestationResponse {
+                recorded: true,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+fn tcb_from_proto(
+    tcb: codewire_proto::codewire::internal::v1::SnpTcbVersion,
+) -> Result<crate::confidential_attestation::SanitizedTcbVersion, BindError> {
+    let to_u8 = |value: u32| u8::try_from(value).map_err(|_| BindError::InvalidArgument);
+    Ok(crate::confidential_attestation::SanitizedTcbVersion {
+        fmc: tcb.fmc.map(to_u8).transpose()?,
+        bootloader: to_u8(tcb.bootloader)?,
+        tee: to_u8(tcb.tee)?,
+        snp: to_u8(tcb.snp)?,
+        microcode: to_u8(tcb.microcode)?,
+    })
+}
+
+fn submitted_metadata_from_proto(
+    meta: codewire_proto::codewire::internal::v1::SnpReportMetadata,
+) -> Result<crate::confidential_attestation::SubmittedSnpMetadata, BindError> {
+    let to_u8 = |value: u32| u8::try_from(value).map_err(|_| BindError::InvalidArgument);
+    let reported_tcb = tcb_from_proto(
+        meta.reported_tcb
+            .into_option()
+            .ok_or(BindError::InvalidArgument)?,
+    )?;
+    let current_tcb = tcb_from_proto(
+        meta.current_tcb
+            .into_option()
+            .ok_or(BindError::InvalidArgument)?,
+    )?;
+    let committed_tcb = tcb_from_proto(
+        meta.committed_tcb
+            .into_option()
+            .ok_or(BindError::InvalidArgument)?,
+    )?;
+    Ok(crate::confidential_attestation::SubmittedSnpMetadata {
+        report_version: meta.report_version,
+        vmpl: meta.vmpl,
+        guest_svn: meta.guest_svn,
+        sig_algo: meta.sig_algo,
+        policy: meta.policy,
+        plat_info: meta.plat_info,
+        cpuid_family: meta.cpuid_family.map(to_u8).transpose()?,
+        cpuid_model: meta.cpuid_model.map(to_u8).transpose()?,
+        cpuid_stepping: meta.cpuid_stepping.map(to_u8).transpose()?,
+        firmware_current: meta.firmware_current,
+        firmware_committed: meta.firmware_committed,
+        reported_tcb,
+        current_tcb,
+        committed_tcb,
+    })
 }

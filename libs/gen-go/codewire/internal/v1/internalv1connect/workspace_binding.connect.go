@@ -66,6 +66,9 @@ const (
 	// WorkspaceBindingServiceDeliverMeshReplyProcedure is the fully-qualified name of the
 	// WorkspaceBindingService's DeliverMeshReply RPC.
 	WorkspaceBindingServiceDeliverMeshReplyProcedure = "/codewire.internal.v1.WorkspaceBindingService/DeliverMeshReply"
+	// WorkspaceBindingServiceRecordConfidentialAttestationProcedure is the fully-qualified name of the
+	// WorkspaceBindingService's RecordConfidentialAttestation RPC.
+	WorkspaceBindingServiceRecordConfidentialAttestationProcedure = "/codewire.internal.v1.WorkspaceBindingService/RecordConfidentialAttestation"
 )
 
 // WorkspaceBindingServiceClient is a client for the codewire.internal.v1.WorkspaceBindingService
@@ -116,6 +119,13 @@ type WorkspaceBindingServiceClient interface {
 	// Delivers the settled reply of a cross-environment Mesh message addressed to
 	// the bound Pod back to the originating sender's inbox (#7478).
 	DeliverMeshReply(context.Context, *connect.Request[v1.DeliverMeshReplyRequest]) (*connect.Response[v1.DeliverMeshReplyResponse], error)
+	// Records cryptographically verified Trustee EAR attestation evidence for a
+	// bound confidential SEV-SNP Pod (#76, #2321). Write-once per Pod: the server
+	// verifies the EAR JWT signature against Trustee AS's pinned certificate
+	// chain, binds its measured init_data and storage claims to this Pod's
+	// environment, immediately zeroizes the token, and persists only sanitized
+	// non-secret claims.
+	RecordConfidentialAttestation(context.Context, *connect.Request[v1.RecordConfidentialAttestationRequest]) (*connect.Response[v1.RecordConfidentialAttestationResponse], error)
 }
 
 // NewWorkspaceBindingServiceClient constructs a client for the
@@ -203,22 +213,30 @@ func NewWorkspaceBindingServiceClient(httpClient connect.HTTPClient, baseURL str
 			connect.WithIdempotency(connect.IdempotencyIdempotent),
 			connect.WithClientOptions(opts...),
 		),
+		recordConfidentialAttestation: connect.NewClient[v1.RecordConfidentialAttestationRequest, v1.RecordConfidentialAttestationResponse](
+			httpClient,
+			baseURL+WorkspaceBindingServiceRecordConfidentialAttestationProcedure,
+			connect.WithSchema(workspaceBindingServiceMethods.ByName("RecordConfidentialAttestation")),
+			connect.WithIdempotency(connect.IdempotencyIdempotent),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // workspaceBindingServiceClient implements WorkspaceBindingServiceClient.
 type workspaceBindingServiceClient struct {
-	bindWorkspace         *connect.Client[v1.BindWorkspaceRequest, v1.BindWorkspaceResponse]
-	refreshAccess         *connect.Client[v1.RefreshAccessRequest, v1.RefreshAccessResponse]
-	recordHostKey         *connect.Client[v1.RecordHostKeyRequest, v1.RecordHostKeyResponse]
-	allocatePeerRelay     *connect.Client[v1.AllocatePeerRelayRequest, v1.AllocatePeerRelayResponse]
-	issueMeshEnrollment   *connect.Client[v1.IssueMeshEnrollmentRequest, v1.IssueMeshEnrollmentResponse]
-	reportMeshAttachment  *connect.Client[v1.ReportMeshAttachmentRequest, v1.ReportMeshAttachmentResponse]
-	reportWake            *connect.Client[v1.ReportWakeRequest, v1.ReportWakeResponse]
-	issueIdentityToken    *connect.Client[v1.IssueIdentityTokenRequest, v1.IssueIdentityTokenResponse]
-	reportTailscaleStatus *connect.Client[v1.ReportTailscaleStatusRequest, v1.ReportTailscaleStatusResponse]
-	issueSandboxApiToken  *connect.Client[v1.IssueSandboxApiTokenRequest, v1.IssueSandboxApiTokenResponse]
-	deliverMeshReply      *connect.Client[v1.DeliverMeshReplyRequest, v1.DeliverMeshReplyResponse]
+	bindWorkspace                 *connect.Client[v1.BindWorkspaceRequest, v1.BindWorkspaceResponse]
+	refreshAccess                 *connect.Client[v1.RefreshAccessRequest, v1.RefreshAccessResponse]
+	recordHostKey                 *connect.Client[v1.RecordHostKeyRequest, v1.RecordHostKeyResponse]
+	allocatePeerRelay             *connect.Client[v1.AllocatePeerRelayRequest, v1.AllocatePeerRelayResponse]
+	issueMeshEnrollment           *connect.Client[v1.IssueMeshEnrollmentRequest, v1.IssueMeshEnrollmentResponse]
+	reportMeshAttachment          *connect.Client[v1.ReportMeshAttachmentRequest, v1.ReportMeshAttachmentResponse]
+	reportWake                    *connect.Client[v1.ReportWakeRequest, v1.ReportWakeResponse]
+	issueIdentityToken            *connect.Client[v1.IssueIdentityTokenRequest, v1.IssueIdentityTokenResponse]
+	reportTailscaleStatus         *connect.Client[v1.ReportTailscaleStatusRequest, v1.ReportTailscaleStatusResponse]
+	issueSandboxApiToken          *connect.Client[v1.IssueSandboxApiTokenRequest, v1.IssueSandboxApiTokenResponse]
+	deliverMeshReply              *connect.Client[v1.DeliverMeshReplyRequest, v1.DeliverMeshReplyResponse]
+	recordConfidentialAttestation *connect.Client[v1.RecordConfidentialAttestationRequest, v1.RecordConfidentialAttestationResponse]
 }
 
 // BindWorkspace calls codewire.internal.v1.WorkspaceBindingService.BindWorkspace.
@@ -276,6 +294,12 @@ func (c *workspaceBindingServiceClient) DeliverMeshReply(ctx context.Context, re
 	return c.deliverMeshReply.CallUnary(ctx, req)
 }
 
+// RecordConfidentialAttestation calls
+// codewire.internal.v1.WorkspaceBindingService.RecordConfidentialAttestation.
+func (c *workspaceBindingServiceClient) RecordConfidentialAttestation(ctx context.Context, req *connect.Request[v1.RecordConfidentialAttestationRequest]) (*connect.Response[v1.RecordConfidentialAttestationResponse], error) {
+	return c.recordConfidentialAttestation.CallUnary(ctx, req)
+}
+
 // WorkspaceBindingServiceHandler is an implementation of the
 // codewire.internal.v1.WorkspaceBindingService service.
 type WorkspaceBindingServiceHandler interface {
@@ -324,6 +348,13 @@ type WorkspaceBindingServiceHandler interface {
 	// Delivers the settled reply of a cross-environment Mesh message addressed to
 	// the bound Pod back to the originating sender's inbox (#7478).
 	DeliverMeshReply(context.Context, *connect.Request[v1.DeliverMeshReplyRequest]) (*connect.Response[v1.DeliverMeshReplyResponse], error)
+	// Records cryptographically verified Trustee EAR attestation evidence for a
+	// bound confidential SEV-SNP Pod (#76, #2321). Write-once per Pod: the server
+	// verifies the EAR JWT signature against Trustee AS's pinned certificate
+	// chain, binds its measured init_data and storage claims to this Pod's
+	// environment, immediately zeroizes the token, and persists only sanitized
+	// non-secret claims.
+	RecordConfidentialAttestation(context.Context, *connect.Request[v1.RecordConfidentialAttestationRequest]) (*connect.Response[v1.RecordConfidentialAttestationResponse], error)
 }
 
 // NewWorkspaceBindingServiceHandler builds an HTTP handler from the service implementation. It
@@ -406,6 +437,13 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 		connect.WithIdempotency(connect.IdempotencyIdempotent),
 		connect.WithHandlerOptions(opts...),
 	)
+	workspaceBindingServiceRecordConfidentialAttestationHandler := connect.NewUnaryHandler(
+		WorkspaceBindingServiceRecordConfidentialAttestationProcedure,
+		svc.RecordConfidentialAttestation,
+		connect.WithSchema(workspaceBindingServiceMethods.ByName("RecordConfidentialAttestation")),
+		connect.WithIdempotency(connect.IdempotencyIdempotent),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.internal.v1.WorkspaceBindingService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case WorkspaceBindingServiceBindWorkspaceProcedure:
@@ -430,6 +468,8 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 			workspaceBindingServiceIssueSandboxApiTokenHandler.ServeHTTP(w, r)
 		case WorkspaceBindingServiceDeliverMeshReplyProcedure:
 			workspaceBindingServiceDeliverMeshReplyHandler.ServeHTTP(w, r)
+		case WorkspaceBindingServiceRecordConfidentialAttestationProcedure:
+			workspaceBindingServiceRecordConfidentialAttestationHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -481,4 +521,8 @@ func (UnimplementedWorkspaceBindingServiceHandler) IssueSandboxApiToken(context.
 
 func (UnimplementedWorkspaceBindingServiceHandler) DeliverMeshReply(context.Context, *connect.Request[v1.DeliverMeshReplyRequest]) (*connect.Response[v1.DeliverMeshReplyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.DeliverMeshReply is not implemented"))
+}
+
+func (UnimplementedWorkspaceBindingServiceHandler) RecordConfidentialAttestation(context.Context, *connect.Request[v1.RecordConfidentialAttestationRequest]) (*connect.Response[v1.RecordConfidentialAttestationResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.RecordConfidentialAttestation is not implemented"))
 }

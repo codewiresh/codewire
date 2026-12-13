@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use zeroize::Zeroizing;
 
 use super::init_data::ConfidentialInitData;
-use super::sev_guest::SnpAttestationReport;
+use super::sev_guest::{SnpAttestationReport, SnpReportMetadata};
 
 /// KBS protocol version spoken with Trustee (`kbs/v0`).
 pub const KBS_PROTOCOL_VERSION: &str = "0.4.0";
@@ -416,6 +416,58 @@ pub fn compute_rcar_report_data(
     Ok(algorithm.digest_to_report_data(&serialized))
 }
 
+/// Attestation receipt captured from Trustee KBS `POST /kbs/v0/attest` and
+/// the guest's hardware SEV-SNP report, delivered once to orchestration's
+/// `WorkspaceBindingService` for cryptographic EAR verification (#76, #2321).
+pub struct ConfidentialAttestationReceipt {
+    ear_token: Zeroizing<String>,
+    report_metadata: SnpReportMetadata,
+}
+
+impl std::fmt::Debug for ConfidentialAttestationReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfidentialAttestationReceipt")
+            .field("ear_token", &"<redacted>")
+            .field("report_metadata", &self.report_metadata)
+            .finish()
+    }
+}
+
+impl ConfidentialAttestationReceipt {
+    pub fn ear_token(&self) -> &str {
+        self.ear_token.as_str()
+    }
+
+    pub fn report_metadata(&self) -> &SnpReportMetadata {
+        &self.report_metadata
+    }
+
+    /// Encodes the receipt as JSON in a zeroizing buffer for the read-only
+    /// guest-to-daemon tmpfs handoff.
+    pub fn encode_json(&self) -> Result<Zeroizing<Vec<u8>>, KbsError> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            ear_token: &'a str,
+            report_metadata: &'a SnpReportMetadata,
+        }
+        serde_json::to_vec(&Wire {
+            ear_token: self.ear_token.as_str(),
+            report_metadata: &self.report_metadata,
+        })
+        .map(Zeroizing::new)
+        .map_err(|source| KbsError::Json {
+            stage: "attestation-receipt",
+            source,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct AttestResponse {
+    #[serde(default)]
+    token: Option<String>,
+}
+
 /// Authenticated Trustee KBS session holding the ephemeral P-256 private key
 /// and session cookie in guest RAM.
 pub struct KbsSession<T: KbsTransport> {
@@ -423,6 +475,7 @@ pub struct KbsSession<T: KbsTransport> {
     transport: T,
     keypair: TeeKeyPair,
     cookie: String,
+    attestation_receipt: Option<ConfidentialAttestationReceipt>,
 }
 
 impl<T: KbsTransport> KbsSession<T> {
@@ -502,12 +555,28 @@ impl<T: KbsTransport> KbsSession<T> {
         if let Some(updated_cookie) = attest_resp.cookie {
             cookie = updated_cookie;
         }
+        let attestation_receipt = serde_json::from_slice::<AttestResponse>(&attest_resp.body)
+            .ok()
+            .and_then(|parsed| parsed.token)
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty())
+            .map(|token| ConfidentialAttestationReceipt {
+                ear_token: Zeroizing::new(token),
+                report_metadata: report.to_sanitized_metadata(),
+            });
         Ok(Self {
             base_url,
             transport,
             keypair,
             cookie,
+            attestation_receipt,
         })
+    }
+
+    /// Takes the Trustee EAR attestation receipt captured during `attest_snp`,
+    /// leaving `None` in the session.
+    pub fn take_attestation_receipt(&mut self) -> Option<ConfidentialAttestationReceipt> {
+        self.attestation_receipt.take()
     }
 
     /// Fetches and decrypts a JWE-wrapped KBS resource (`<repo>/<type>/<tag>`).

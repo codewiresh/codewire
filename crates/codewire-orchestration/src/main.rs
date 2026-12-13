@@ -1080,7 +1080,29 @@ async fn main() -> anyhow::Result<()> {
             codewire_orchestration::api::mesh_peer::OrchestrationMeshReplyNotifier::new(
                 api_state.clone(),
             ),
-        )),
+        ))
+        .with_confidential_attestation(
+            codewire_orchestration_core::confidential_attestation::TrusteeTokenVerifier::from_env_optional()?
+                .map(Arc::new),
+            {
+                let mut prov =
+                    codewire_orchestration_core::confidential_attestation::ConfidentialProvenanceSnapshot {
+                        cw_runtime_catalog_sha256: api_state
+                            .sandbox_cfg
+                            .confidential_cw_runtime_catalog_sha256
+                            .clone(),
+                        ..Default::default()
+                    };
+                if let Some(std_rt) = api_state.sandbox_cfg.standard_runtime.as_ref() {
+                    prov.runtime_image = Some(std_rt.runtime_image().to_owned());
+                    let disk = std_rt.primary_disk();
+                    prov.workspace_image = Some(disk.workspace_image().to_owned());
+                    prov.workspace_disk_image = Some(disk.disk_image().to_owned());
+                    prov.dm_verity_root_hash = disk.dm_verity_root_hash().map(str::to_owned);
+                }
+                prov
+            },
+        ),
     );
     // There is no plaintext form: inside a cluster it serves TLS with the
     // internal identity, and outside one no workspace exists to call it, so

@@ -80,6 +80,16 @@ service WorkspaceBindingService {
   rpc DeliverMeshReply(DeliverMeshReplyRequest) returns (DeliverMeshReplyResponse) {
     option idempotency_level = IDEMPOTENT;
   }
+
+  // Records cryptographically verified Trustee EAR attestation evidence for a
+  // bound confidential SEV-SNP Pod (#76, #2321). Write-once per Pod: the server
+  // verifies the EAR JWT signature against Trustee AS's pinned certificate
+  // chain, binds its measured init_data and storage claims to this Pod's
+  // environment, immediately zeroizes the token, and persists only sanitized
+  // non-secret claims.
+  rpc RecordConfidentialAttestation(RecordConfidentialAttestationRequest) returns (RecordConfidentialAttestationResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
 }
 
 message BindWorkspaceRequest {
@@ -380,4 +390,48 @@ message DeliverMeshReplyRequest {
 message DeliverMeshReplyResponse {
   // True when orchestration delivered (or had already delivered) the reply.
   bool delivered = 1;
+}
+
+// Sanitized non-secret fields from the guest's 1184-byte AMD SEV-SNP hardware
+// attestation report. Raw reports, launch measurements, chip IDs, report IDs,
+// host_data, and signatures never cross this boundary.
+message SnpReportMetadata {
+  uint32 report_version = 1;
+  uint32 vmpl = 2;
+  uint32 guest_svn = 3;
+  uint32 sig_algo = 4;
+  uint64 policy = 5;
+  uint64 plat_info = 6;
+  optional uint32 cpuid_family = 7;
+  optional uint32 cpuid_model = 8;
+  optional uint32 cpuid_stepping = 9;
+  string firmware_current = 10;
+  string firmware_committed = 11;
+  SnpTcbVersion reported_tcb = 12;
+  SnpTcbVersion current_tcb = 13;
+  SnpTcbVersion committed_tcb = 14;
+}
+
+message SnpTcbVersion {
+  optional uint32 fmc = 1;
+  uint32 bootloader = 2;
+  uint32 tee = 3;
+  uint32 snp = 4;
+  uint32 microcode = 5;
+}
+
+message RecordConfidentialAttestationRequest {
+  // Compact JWS EAR token returned by Trustee KBS POST /kbs/v0/attest.
+  // Verified in memory against the pinned Trustee AS certificate chain and
+  // zeroized immediately; never logged or persisted.
+  string ear_token = 1 [debug_redact = true];
+  // Sanitized hardware report metadata cross-checked against the verified EAR
+  // claims.
+  SnpReportMetadata report_metadata = 2;
+}
+
+message RecordConfidentialAttestationResponse {
+  // True when the verified attestation row was recorded (or already matched
+  // an identical write-once record for this Pod).
+  bool recorded = 1;
 }

@@ -363,6 +363,23 @@ impl WorkspaceBindingService for ScriptedService {
     ) -> ServiceResult<codewire_proto::codewire::internal::v1::DeliverMeshReplyResponse> {
         Err(ConnectError::unimplemented("unused in test"))
     }
+
+    async fn record_confidential_attestation(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<
+            '_,
+            codewire_proto::codewire::internal::v1::RecordConfidentialAttestationRequest,
+        >,
+    ) -> ServiceResult<codewire_proto::codewire::internal::v1::RecordConfidentialAttestationResponse>
+    {
+        connectrpc::Response::ok(
+            codewire_proto::codewire::internal::v1::RecordConfidentialAttestationResponse {
+                recorded: true,
+                ..Default::default()
+            },
+        )
+    }
 }
 
 struct Fixture {

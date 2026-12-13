@@ -285,6 +285,16 @@ pub trait MetadataStore: Send + Sync {
     async fn mark_error(&self, environment_id: &str, error: &str) -> anyhow::Result<()>;
     async fn mark_deleting(&self, environment_id: &str) -> anyhow::Result<Option<String>>;
     async fn mark_deleted(&self, environment_id: &str) -> anyhow::Result<()>;
+    async fn record_init_data_sha256(
+        &self,
+        _environment_id: &str,
+        _init_data_sha256: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn clear_init_data_sha256(&self, _environment_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -484,6 +494,9 @@ impl ConfidentialStorageManager {
             self.record_provider_error(environment_id, &error).await;
             return Err(error.into());
         }
+        self.metadata
+            .record_init_data_sha256(environment_id, &init_data_sha256)
+            .await?;
 
         Ok(init_data_sha256)
     }
@@ -503,6 +516,7 @@ impl ConfidentialStorageManager {
             self.record_provider_error(environment_id, &error).await;
             return Err(error.into());
         }
+        self.metadata.clear_init_data_sha256(environment_id).await?;
         Ok(())
     }
 
@@ -806,6 +820,36 @@ impl MetadataStore for PgMetadataStore {
 
     async fn mark_deleted(&self, environment_id: &str) -> anyhow::Result<()> {
         update_metadata_state(&self.pool, environment_id, "deleted", None).await
+    }
+
+    async fn record_init_data_sha256(
+        &self,
+        environment_id: &str,
+        init_data_sha256: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"UPDATE confidential_storage_keys
+               SET init_data_sha256 = $2, updated_at = NOW()
+               WHERE environment_id = $1
+                 AND state NOT IN ('deleting', 'deleted')"#,
+        )
+        .bind(environment_id)
+        .bind(init_data_sha256)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn clear_init_data_sha256(&self, environment_id: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"UPDATE confidential_storage_keys
+               SET init_data_sha256 = NULL, updated_at = NOW()
+               WHERE environment_id = $1"#,
+        )
+        .bind(environment_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 

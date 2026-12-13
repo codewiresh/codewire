@@ -163,6 +163,18 @@ impl WorkspaceBindingService for CountingBindService {
     ) -> ServiceResult<codewire_proto::codewire::internal::v1::DeliverMeshReplyResponse> {
         Err(ConnectError::unimplemented("unused in test"))
     }
+
+    async fn record_confidential_attestation(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<
+            '_,
+            codewire_proto::codewire::internal::v1::RecordConfidentialAttestationRequest,
+        >,
+    ) -> ServiceResult<codewire_proto::codewire::internal::v1::RecordConfidentialAttestationResponse>
+    {
+        Err(ConnectError::unimplemented("unused in test"))
+    }
 }
 
 fn temp_hosted_paths(dir: &std::path::Path, pki: &SyntheticPki) -> HostedPaths {

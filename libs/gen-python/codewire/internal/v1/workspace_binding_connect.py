@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, DeliverMeshReplyRequest, DeliverMeshReplyResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse
+from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, DeliverMeshReplyRequest, DeliverMeshReplyResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse, RecordConfidentialAttestationRequest, RecordConfidentialAttestationResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -66,6 +66,9 @@ class WorkspaceBindingService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def deliver_mesh_reply(self, request: DeliverMeshReplyRequest, ctx: RequestContext[DeliverMeshReplyRequest, DeliverMeshReplyResponse]) -> DeliverMeshReplyResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def record_confidential_attestation(self, request: RecordConfidentialAttestationRequest, ctx: RequestContext[RecordConfidentialAttestationRequest, RecordConfidentialAttestationResponse]) -> RecordConfidentialAttestationResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -191,6 +194,16 @@ class WorkspaceBindingServiceASGIApplication(ConnectASGIApplication[WorkspaceBin
                         idempotency_level=IdempotencyLevel.IDEMPOTENT,
                     ),
                     function=svc.deliver_mesh_reply,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/RecordConfidentialAttestation": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RecordConfidentialAttestation",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=RecordConfidentialAttestationRequest,
+                        output=RecordConfidentialAttestationResponse,
+                        idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                    ),
+                    function=svc.record_confidential_attestation,
                 ),
             },
             interceptors=interceptors,
@@ -452,6 +465,26 @@ class WorkspaceBindingServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def record_confidential_attestation(
+        self,
+        request: RecordConfidentialAttestationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RecordConfidentialAttestationResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RecordConfidentialAttestation",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=RecordConfidentialAttestationRequest,
+                output=RecordConfidentialAttestationResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class WorkspaceBindingServiceSync(Protocol):
     def bind_workspace(self, request: BindWorkspaceRequest, ctx: RequestContext[BindWorkspaceRequest, BindWorkspaceResponse]) -> BindWorkspaceResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -484,6 +517,9 @@ class WorkspaceBindingServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def deliver_mesh_reply(self, request: DeliverMeshReplyRequest, ctx: RequestContext[DeliverMeshReplyRequest, DeliverMeshReplyResponse]) -> DeliverMeshReplyResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def record_confidential_attestation(self, request: RecordConfidentialAttestationRequest, ctx: RequestContext[RecordConfidentialAttestationRequest, RecordConfidentialAttestationResponse]) -> RecordConfidentialAttestationResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -607,6 +643,16 @@ class WorkspaceBindingServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.IDEMPOTENT,
                     ),
                     function=service.deliver_mesh_reply,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/RecordConfidentialAttestation": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RecordConfidentialAttestation",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=RecordConfidentialAttestationRequest,
+                        output=RecordConfidentialAttestationResponse,
+                        idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                    ),
+                    function=service.record_confidential_attestation,
                 ),
             },
             interceptors=interceptors,
@@ -852,6 +898,25 @@ class WorkspaceBindingServiceClientSync(ConnectClientSync):
                 service_name="codewire.internal.v1.WorkspaceBindingService",
                 input=DeliverMeshReplyRequest,
                 output=DeliverMeshReplyResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def record_confidential_attestation(
+        self,
+        request: RecordConfidentialAttestationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RecordConfidentialAttestationResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RecordConfidentialAttestation",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=RecordConfidentialAttestationRequest,
+                output=RecordConfidentialAttestationResponse,
                 idempotency_level=IdempotencyLevel.IDEMPOTENT,
             ),
             headers=headers,

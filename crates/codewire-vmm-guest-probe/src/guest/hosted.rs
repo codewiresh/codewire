@@ -38,6 +38,10 @@ pub(super) const HOSTED_BINDING_TOKEN_PATH: &str = "/run/codewire/hosted/binding
 pub(super) const HOSTED_CREDENTIAL_TOKEN_PATH: &str = "/run/codewire/hosted/credential-token";
 /// The Pod's `cw-egress` token, in broker mode only.
 pub(super) const HOSTED_EGRESS_TOKEN_PATH: &str = "/run/codewire/hosted/egress-token";
+/// The confidential guest's Trustee EAR attestation receipt, in confidential
+/// SEV-SNP mode only.
+pub(super) const HOSTED_ATTESTATION_DIR_PATH: &str = "/run/codewire/hosted/attestation";
+const ATTESTATION_FILE_NAME: &str = "evidence.json";
 /// The TUN device a broker-mode daemon attaches `cwegress0` through.
 const TUN_DEVICE: (&str, i64, i64) = ("/dev/net/tun", 10, 200);
 /// The daemon's own state directory, the container's `/codewire/run`.
@@ -78,6 +82,7 @@ struct HostedLayout {
     egress_token_dir: PathBuf,
     run_dir: PathBuf,
     restore_dir: PathBuf,
+    attestation_dir: PathBuf,
 }
 
 impl Default for HostedLayout {
@@ -91,6 +96,7 @@ impl Default for HostedLayout {
             egress_token_dir: PathBuf::from(HOSTED_EGRESS_TOKEN_PATH),
             run_dir: PathBuf::from(HOSTED_RUN_PATH),
             restore_dir: PathBuf::from(HOSTED_RESTORE_DIR_PATH),
+            attestation_dir: PathBuf::from(HOSTED_ATTESTATION_DIR_PATH),
         }
     }
 }
@@ -138,6 +144,7 @@ pub(super) struct HostedState {
     layout: HostedLayout,
     broker_mode: bool,
     confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
+    attestation_receipt: Mutex<Option<crate::confidential::kbs::ConfidentialAttestationReceipt>>,
     received: Mutex<Received>,
     changed: Condvar,
 }
@@ -147,11 +154,13 @@ impl HostedState {
         layout: HostedLayout,
         broker_mode: bool,
         confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
+        attestation_receipt: Option<crate::confidential::kbs::ConfidentialAttestationReceipt>,
     ) -> Self {
         Self {
             layout,
             broker_mode,
             confidential_init_data,
+            attestation_receipt: Mutex::new(attestation_receipt),
             received: Mutex::new(Received::default()),
             changed: Condvar::new(),
         }
@@ -197,6 +206,30 @@ impl HostedState {
         // Root-owned read-only directory bind-mounted into the workspace
         // container for post-restore settings (#6647).
         create_dir(&self.layout.restore_dir, 0o755)?;
+        if self.confidential_init_data.is_some() {
+            create_owned_dir(&self.layout.attestation_dir, uid, gid)?;
+            if let Some(receipt) = self
+                .attestation_receipt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                let encoded = receipt
+                    .encode_json()
+                    .context("encode confidential attestation receipt")?;
+                let staged = self
+                    .layout
+                    .attestation_dir
+                    .join(format!(".{ATTESTATION_FILE_NAME}"));
+                write_durable(&staged, encoded.as_slice(), 0o400)?;
+                lchown(&staged, uid, gid)?;
+                fs::rename(
+                    &staged,
+                    self.layout.attestation_dir.join(ATTESTATION_FILE_NAME),
+                )
+                .context("publish confidential attestation receipt")?;
+            }
+        }
         create_owned_dir(&self.layout.run_dir, uid, gid)
     }
 
@@ -365,7 +398,7 @@ pub(super) fn admit_thaw() -> Result<()> {
 /// exchange derives its key from the current boot identity (`checkpoint`), so
 /// a post-restore `Resume` rotates the hosted control key automatically.
 pub(super) fn start(seed: &Seed) -> Result<Arc<HostedState>> {
-    start_with_confidential(seed, None)
+    start_with_confidential(seed, None, None)
 }
 
 /// Starts the hosted control listener in confidential AMD SEV-SNP mode
@@ -374,13 +407,16 @@ pub(super) fn start(seed: &Seed) -> Result<Arc<HostedState>> {
 pub(super) fn start_confidential(
     seed: &Seed,
     init_data: crate::confidential::init_data::ConfidentialInitData,
+    attestation_receipt: Option<crate::confidential::kbs::ConfidentialAttestationReceipt>,
 ) -> Result<Arc<HostedState>> {
-    start_with_confidential(seed, Some(init_data))
+    let _ = CONFIDENTIAL.set(());
+    start_with_confidential(seed, Some(init_data), attestation_receipt)
 }
 
 fn start_with_confidential(
     _seed: &Seed,
     confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
+    attestation_receipt: Option<crate::confidential::kbs::ConfidentialAttestationReceipt>,
 ) -> Result<Arc<HostedState>> {
     // Verify the current boot identity yields a valid key before listening.
     current_control_key()?;
@@ -396,6 +432,7 @@ fn start_with_confidential(
         HostedLayout::default(),
         mode == HostedEgressMode::Broker,
         confidential_init_data,
+        attestation_receipt,
     ));
     let _ = HOSTED_STATE.set(Arc::clone(&state)); // Set once per boot.
     let served = Arc::clone(&state);
@@ -756,9 +793,16 @@ fn create_owned_dir(path: &Path, uid: u32, gid: u32) -> Result<()> {
 /// Set once this boot is hosted, so the workspace container's configuration
 /// mounts the hosted files.
 static ACTIVE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+/// Set once this boot is confidential SEV-SNP so the workspace container
+/// mounts the read-only Trustee attestation receipt directory.
+static CONFIDENTIAL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 pub(super) fn active() -> bool {
     ACTIVE.get().is_some()
+}
+
+fn confidential() -> bool {
+    CONFIDENTIAL.get().is_some()
 }
 
 /// The guest TUN's name. A hosted daemon (and the Phase 1 OCI pull helper)
@@ -845,9 +889,15 @@ pub(super) fn container_mounts() -> Vec<serde_json::Value> {
             codewire_daemon_proto::EGRESS_TOKEN_MOUNT_PATH,
             "ro",
         ),
+        (
+            HOSTED_ATTESTATION_DIR_PATH,
+            codewire_daemon_proto::CONFIDENTIAL_ATTESTATION_EVIDENCE_MOUNT_PATH,
+            "ro",
+        ),
     ]
     .into_iter()
     .filter(|(source, ..)| *source != HOSTED_EGRESS_TOKEN_PATH || broker())
+    .filter(|(source, ..)| *source != HOSTED_ATTESTATION_DIR_PATH || confidential())
     .map(|(source, destination, access)| {
         serde_json::json!({
             "destination": destination, "type": "none", "source": source,
@@ -1214,6 +1264,7 @@ mod tests {
             egress_token_dir: root.join("egress-token"),
             run_dir: root.join("run"),
             restore_dir: root.join("restore"),
+            attestation_dir: root.join("attestation"),
         }
     }
 
@@ -1248,7 +1299,7 @@ mod tests {
     fn init_running_boot(layout: HostedLayout) -> HostedState {
         // SAFETY: getuid and getgid read this process's ids and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let state = HostedState::new(layout, true, None);
+        let state = HostedState::new(layout, true, None, None);
         state
             .accept(HostedMessage::Settings(test_settings(
                 "old-pod-uid",
@@ -1288,7 +1339,7 @@ mod tests {
             raw_init_data.as_bytes(),
         )
         .unwrap();
-        let state = HostedState::new(test_layout(dir.path()), true, Some(init_data));
+        let state = HostedState::new(test_layout(dir.path()), true, Some(init_data), None);
 
         let mut hostile = test_settings("pod-uid-1", "rogue.crt", "ROGUE-CA");
         hostile.environment.insert(

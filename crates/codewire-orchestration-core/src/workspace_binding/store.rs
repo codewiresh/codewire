@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::PgPool;
 use sqlx::postgres::PgListener;
+use sqlx::{PgPool, Row};
 use tokio::sync::Notify;
 
 use codewire_access::FirstBindSecret;
@@ -414,6 +414,30 @@ pub trait BindingStore: Send + Sync {
         _terminal_state: &str,
     ) -> Result<Option<MeshReplyTarget>, BindingStoreUnavailable> {
         Ok(None)
+    }
+
+    /// Loads the currently authorized confidential storage binding
+    /// `(manifest_sha256_fingerprint, init_data_sha256)` for `environment_id`
+    /// so `RecordConfidentialAttestation` can verify the EAR JWT against the
+    /// exact boot authorization (#76, #2321).
+    async fn lookup_confidential_storage_binding(
+        &self,
+        _environment_id: &str,
+    ) -> Result<Option<(String, String)>, BindingStoreUnavailable> {
+        Ok(None)
+    }
+
+    /// Persists a cryptographically verified confidential attestation row
+    /// write-once per `pod_uid` (#76, #2321). Returns `true` when inserted or
+    /// already present for the same `(pod_uid, environment_id)`.
+    async fn record_confidential_attestation(
+        &self,
+        _environment_id: &str,
+        _operation_generation: i64,
+        _pod_uid: &str,
+        _verified: &crate::confidential_attestation::VerifiedConfidentialAttestation,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        Err(BindingStoreUnavailable)
     }
 
     /// Refreshes `warm_pool_slots.daemon_parked_at` when an unclaimed direct
@@ -1063,6 +1087,149 @@ impl BindingStore for PgBindingStore {
             );
             BindingStoreUnavailable
         })
+    }
+
+    async fn lookup_confidential_storage_binding(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<(String, String)>, BindingStoreUnavailable> {
+        let row = sqlx::query(
+            r#"SELECT manifest_sha256_fingerprint, init_data_sha256
+                 FROM confidential_storage_keys
+                WHERE environment_id = $1
+                  AND state NOT IN ('deleting', 'deleted')
+                  AND manifest_sha256_fingerprint IS NOT NULL
+                  AND init_data_sha256 IS NOT NULL"#,
+        )
+        .bind(environment_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id,
+                "confidential storage binding lookup failed"
+            );
+            BindingStoreUnavailable
+        })?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let manifest_sha: String = row
+            .try_get("manifest_sha256_fingerprint")
+            .map_err(|error| {
+                tracing::warn!(error = %error, "decode confidential manifest fingerprint failed");
+                BindingStoreUnavailable
+            })?;
+        let init_data_sha: String = row.try_get("init_data_sha256").map_err(|error| {
+            tracing::warn!(error = %error, "decode confidential init_data_sha256 failed");
+            BindingStoreUnavailable
+        })?;
+        Ok(Some((manifest_sha, init_data_sha)))
+    }
+
+    async fn record_confidential_attestation(
+        &self,
+        environment_id: &str,
+        operation_generation: i64,
+        pod_uid: &str,
+        verified: &crate::confidential_attestation::VerifiedConfidentialAttestation,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        let reported_tcb = serde_json::to_value(verified.reported_tcb).map_err(|error| {
+            tracing::warn!(error = %error, "serialize reported_tcb failed");
+            BindingStoreUnavailable
+        })?;
+        let ear_trustworthiness =
+            serde_json::to_value(&verified.ear_trustworthiness).map_err(|error| {
+                tracing::warn!(error = %error, "serialize ear_trustworthiness failed");
+                BindingStoreUnavailable
+            })?;
+        let provenance = serde_json::to_value(&verified.provenance).map_err(|error| {
+            tracing::warn!(error = %error, "serialize confidential provenance failed");
+            BindingStoreUnavailable
+        })?;
+        let inserted = sqlx::query(
+            r#"INSERT INTO confidential_pod_attestations (
+                   pod_uid, environment_id, operation_generation, attested_at,
+                   tee, report_version, vmpl, sig_algo,
+                   cpuid_family, cpuid_model, cpuid_stepping,
+                   firmware_current, firmware_committed, reported_tcb,
+                   policy_debug_allowed, policy_migrate_ma, policy_smt_allowed,
+                   policy_single_socket, policy_abi_major, policy_abi_minor,
+                   platform_smt_enabled, platform_tsme_enabled,
+                   ear_status, ear_policy_id, ear_trustworthiness,
+                   trust_root_tier, provenance
+               )
+               VALUES (
+                   $1, $2, $3, $4,
+                   $5, $6, $7, $8,
+                   $9, $10, $11,
+                   $12, $13, $14,
+                   $15, $16, $17,
+                   $18, $19, $20,
+                   $21, $22,
+                   $23, $24, $25,
+                   $26, $27
+               )
+               ON CONFLICT (pod_uid) DO NOTHING"#,
+        )
+        .bind(pod_uid)
+        .bind(environment_id)
+        .bind(operation_generation)
+        .bind(verified.attested_at)
+        .bind(&verified.tee)
+        .bind(verified.report_version)
+        .bind(verified.vmpl)
+        .bind(verified.sig_algo)
+        .bind(verified.cpuid_family)
+        .bind(verified.cpuid_model)
+        .bind(verified.cpuid_stepping)
+        .bind(&verified.firmware_current)
+        .bind(&verified.firmware_committed)
+        .bind(reported_tcb)
+        .bind(verified.policy_debug_allowed)
+        .bind(verified.policy_migrate_ma)
+        .bind(verified.policy_smt_allowed)
+        .bind(verified.policy_single_socket)
+        .bind(verified.policy_abi_major)
+        .bind(verified.policy_abi_minor)
+        .bind(verified.platform_smt_enabled)
+        .bind(verified.platform_tsme_enabled)
+        .bind(&verified.ear_status)
+        .bind(&verified.ear_policy_id)
+        .bind(ear_trustworthiness)
+        .bind(&verified.trust_root_tier)
+        .bind(provenance)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id,
+                pod_uid,
+                "record confidential attestation failed"
+            );
+            BindingStoreUnavailable
+        })?;
+        if inserted.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let existing_env: Option<String> = sqlx::query_scalar(
+            "SELECT environment_id FROM confidential_pod_attestations WHERE pod_uid = $1",
+        )
+        .bind(pod_uid)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id,
+                pod_uid,
+                "verify existing confidential attestation row failed"
+            );
+            BindingStoreUnavailable
+        })?;
+        Ok(existing_env.as_deref() == Some(environment_id))
     }
 
     async fn settle_mesh_message(

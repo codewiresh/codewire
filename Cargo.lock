@@ -2600,6 +2600,7 @@ dependencies = [
  "rand 0.8.6",
  "regorus",
  "reqwest",
+ "ring",
  "russh",
  "russh-sftp",
  "rustix",
@@ -2620,6 +2621,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 

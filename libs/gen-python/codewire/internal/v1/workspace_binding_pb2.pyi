@@ -336,3 +336,63 @@ class DeliverMeshReplyResponse(_message.Message):
     DELIVERED_FIELD_NUMBER: _ClassVar[int]
     delivered: bool
     def __init__(self, delivered: _Optional[bool] = ...) -> None: ...
+
+class SnpReportMetadata(_message.Message):
+    __slots__ = ("report_version", "vmpl", "guest_svn", "sig_algo", "policy", "plat_info", "cpuid_family", "cpuid_model", "cpuid_stepping", "firmware_current", "firmware_committed", "reported_tcb", "current_tcb", "committed_tcb")
+    REPORT_VERSION_FIELD_NUMBER: _ClassVar[int]
+    VMPL_FIELD_NUMBER: _ClassVar[int]
+    GUEST_SVN_FIELD_NUMBER: _ClassVar[int]
+    SIG_ALGO_FIELD_NUMBER: _ClassVar[int]
+    POLICY_FIELD_NUMBER: _ClassVar[int]
+    PLAT_INFO_FIELD_NUMBER: _ClassVar[int]
+    CPUID_FAMILY_FIELD_NUMBER: _ClassVar[int]
+    CPUID_MODEL_FIELD_NUMBER: _ClassVar[int]
+    CPUID_STEPPING_FIELD_NUMBER: _ClassVar[int]
+    FIRMWARE_CURRENT_FIELD_NUMBER: _ClassVar[int]
+    FIRMWARE_COMMITTED_FIELD_NUMBER: _ClassVar[int]
+    REPORTED_TCB_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_TCB_FIELD_NUMBER: _ClassVar[int]
+    COMMITTED_TCB_FIELD_NUMBER: _ClassVar[int]
+    report_version: int
+    vmpl: int
+    guest_svn: int
+    sig_algo: int
+    policy: int
+    plat_info: int
+    cpuid_family: int
+    cpuid_model: int
+    cpuid_stepping: int
+    firmware_current: str
+    firmware_committed: str
+    reported_tcb: SnpTcbVersion
+    current_tcb: SnpTcbVersion
+    committed_tcb: SnpTcbVersion
+    def __init__(self, report_version: _Optional[int] = ..., vmpl: _Optional[int] = ..., guest_svn: _Optional[int] = ..., sig_algo: _Optional[int] = ..., policy: _Optional[int] = ..., plat_info: _Optional[int] = ..., cpuid_family: _Optional[int] = ..., cpuid_model: _Optional[int] = ..., cpuid_stepping: _Optional[int] = ..., firmware_current: _Optional[str] = ..., firmware_committed: _Optional[str] = ..., reported_tcb: _Optional[_Union[SnpTcbVersion, _Mapping]] = ..., current_tcb: _Optional[_Union[SnpTcbVersion, _Mapping]] = ..., committed_tcb: _Optional[_Union[SnpTcbVersion, _Mapping]] = ...) -> None: ...
+
+class SnpTcbVersion(_message.Message):
+    __slots__ = ("fmc", "bootloader", "tee", "snp", "microcode")
+    FMC_FIELD_NUMBER: _ClassVar[int]
+    BOOTLOADER_FIELD_NUMBER: _ClassVar[int]
+    TEE_FIELD_NUMBER: _ClassVar[int]
+    SNP_FIELD_NUMBER: _ClassVar[int]
+    MICROCODE_FIELD_NUMBER: _ClassVar[int]
+    fmc: int
+    bootloader: int
+    tee: int
+    snp: int
+    microcode: int
+    def __init__(self, fmc: _Optional[int] = ..., bootloader: _Optional[int] = ..., tee: _Optional[int] = ..., snp: _Optional[int] = ..., microcode: _Optional[int] = ...) -> None: ...
+
+class RecordConfidentialAttestationRequest(_message.Message):
+    __slots__ = ("ear_token", "report_metadata")
+    EAR_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    REPORT_METADATA_FIELD_NUMBER: _ClassVar[int]
+    ear_token: str
+    report_metadata: SnpReportMetadata
+    def __init__(self, ear_token: _Optional[str] = ..., report_metadata: _Optional[_Union[SnpReportMetadata, _Mapping]] = ...) -> None: ...
+
+class RecordConfidentialAttestationResponse(_message.Message):
+    __slots__ = ("recorded",)
+    RECORDED_FIELD_NUMBER: _ClassVar[int]
+    recorded: bool
+    def __init__(self, recorded: _Optional[bool] = ...) -> None: ...

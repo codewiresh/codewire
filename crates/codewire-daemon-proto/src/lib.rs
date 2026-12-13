@@ -42,6 +42,13 @@ pub const ORCHESTRATION_INTERNAL_TLS_PORT: u16 = 8088;
 pub const WORKSPACE_BINDING_TOKEN_AUDIENCE: &str = "codewire.internal.workspace-binding.v1";
 pub const WORKSPACE_BINDING_TOKEN_MOUNT_PATH: &str = "/var/run/secrets/codewire/workspace-binding";
 pub const WORKSPACE_BINDING_TOKEN_PATH: &str = "/var/run/secrets/codewire/workspace-binding/token";
+/// Read-only mount where a confidential SEV-SNP guest's PID 1 places the
+/// Trustee EAR attestation receipt and sanitized hardware report metadata for
+/// `cw __hosted-daemon` to submit once to `WorkspaceBindingService` (#76, #2321).
+pub const CONFIDENTIAL_ATTESTATION_EVIDENCE_MOUNT_PATH: &str =
+    "/run/codewire-confidential-attestation";
+pub const CONFIDENTIAL_ATTESTATION_EVIDENCE_FILE: &str =
+    "/run/codewire-confidential-attestation/evidence.json";
 pub const WORKSPACE_BINDING_TOKEN_EXPIRATION_SECONDS: i64 = 600;
 /// Dedicated orchestration listener that serves only `WorkspaceBindingService`.
 pub const WORKSPACE_BINDING_PORT: u16 = 8087;

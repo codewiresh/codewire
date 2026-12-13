@@ -1,7 +1,9 @@
 //! AMD SEV-SNP 1184-byte attestation report decoder, Trustee-compatible JSON
 //! serializer, and Linux `/dev/sev-guest` `SNP_GET_REPORT` ioctl wrapper.
 
-use serde::{Serialize, Serializer, ser::SerializeTuple};
+use std::fmt;
+
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeTuple};
 
 /// Exact byte length of an AMD SEV-SNP attestation report (`ATT_REP_FW_LEN`).
 pub const SNP_REPORT_LEN: usize = 1184;
@@ -33,7 +35,7 @@ pub enum SevGuestError {
 }
 
 /// AMD SEV-SNP TCB version matching `virtee/sev 7.1.0` JSON layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TcbVersion {
     pub fmc: Option<u8>,
     pub bootloader: u8,
@@ -65,11 +67,39 @@ impl TcbVersion {
 }
 
 /// Firmware version triple (`current` / `committed`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirmwareVersion {
     pub major: u8,
     pub minor: u8,
     pub build: u8,
+}
+
+impl fmt::Display for FirmwareVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.build)
+    }
+}
+
+/// Sanitized non-secret fields extracted from an AMD SEV-SNP attestation
+/// report for per-sandbox trust reporting (#76, #2321). Explicitly excludes
+/// launch measurements, chip IDs, report IDs, report_data, host_data, key
+/// digests, family/image IDs, and raw signatures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnpReportMetadata {
+    pub report_version: u32,
+    pub vmpl: u32,
+    pub guest_svn: u32,
+    pub sig_algo: u32,
+    pub policy: u64,
+    pub plat_info: u64,
+    pub cpuid_family: Option<u8>,
+    pub cpuid_model: Option<u8>,
+    pub cpuid_stepping: Option<u8>,
+    pub firmware_current: String,
+    pub firmware_committed: String,
+    pub reported_tcb: TcbVersion,
+    pub current_tcb: TcbVersion,
+    pub committed_tcb: TcbVersion,
 }
 
 /// ECDSA P-384 signature embedded in an SEV-SNP attestation report.
@@ -197,6 +227,29 @@ impl SnpAttestationReport {
                 s: read_array(bytes, 0x2e8),
             },
         })
+    }
+
+    /// Extracts only non-secret hardware metadata suitable for per-sandbox
+    /// trust reporting. Sensitive report fields (`measurement`, `chip_id`,
+    /// `report_id`, `report_id_ma`, `report_data`, `host_data`, key digests,
+    /// `signature`) are never included.
+    pub fn to_sanitized_metadata(&self) -> SnpReportMetadata {
+        SnpReportMetadata {
+            report_version: self.version,
+            vmpl: self.vmpl,
+            guest_svn: self.guest_svn,
+            sig_algo: self.sig_algo,
+            policy: self.policy,
+            plat_info: self.plat_info,
+            cpuid_family: self.cpuid_fam_id,
+            cpuid_model: self.cpuid_mod_id,
+            cpuid_stepping: self.cpuid_step,
+            firmware_current: self.current.to_string(),
+            firmware_committed: self.committed.to_string(),
+            reported_tcb: self.reported_tcb,
+            current_tcb: self.current_tcb,
+            committed_tcb: self.committed_tcb,
+        }
     }
 }
 

@@ -2150,6 +2150,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Managed browser session metadata goes with its Sandbox (0112, #7566).
             "browser_sessions:cascade",
             "confidential_activation_slots:cascade",
+            // Verified per-Pod SEV-SNP attestation evidence goes with its Sandbox (0120, #76, #2321).
+            "confidential_pod_attestations:cascade",
             "confidential_storage_keys:cascade",
             "environment_access:cascade",
             // Inbound channel thread mappings and config go with their

@@ -190,6 +190,9 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         .context("install hosted daemon binding")?;
     #[cfg(target_os = "linux")]
     let recorded_host_key = keep_bind_host_key(&paths, &bound, bind_host_key);
+    if config.measured().is_some() {
+        submit_confidential_attestation_if_present(&client).await;
+    }
     // The binding was accepted for exactly this Pod.
     let pod_uid = config.pod_uid().to_owned();
     #[cfg(target_os = "linux")]
@@ -277,6 +280,123 @@ async fn prewarm_browser_if_configured(
                 "headless Chromium pre-warm failed; falling back to on-demand start"
             );
             None
+        }
+    }
+}
+
+async fn submit_confidential_attestation_if_present(client: &hosted_binding::BindingClient) {
+    use codewire_proto::codewire::internal::v1::{
+        RecordConfidentialAttestationRequest, SnpReportMetadata, SnpTcbVersion,
+    };
+
+    #[derive(serde::Deserialize)]
+    struct WireTcb {
+        fmc: Option<u8>,
+        bootloader: u8,
+        tee: u8,
+        snp: u8,
+        microcode: u8,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WireMetadata {
+        report_version: u32,
+        vmpl: u32,
+        guest_svn: u32,
+        sig_algo: u32,
+        policy: u64,
+        plat_info: u64,
+        cpuid_family: Option<u8>,
+        cpuid_model: Option<u8>,
+        cpuid_stepping: Option<u8>,
+        firmware_current: String,
+        firmware_committed: String,
+        reported_tcb: WireTcb,
+        current_tcb: WireTcb,
+        committed_tcb: WireTcb,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WireReceipt {
+        ear_token: String,
+        report_metadata: WireMetadata,
+    }
+
+    let raw = match std::fs::read(codewire_daemon_proto::CONFIDENTIAL_ATTESTATION_EVIDENCE_FILE) {
+        Ok(bytes) => zeroize::Zeroizing::new(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read confidential attestation receipt");
+            return;
+        }
+    };
+    let parsed: WireReceipt = match serde_json::from_slice(&raw) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not decode confidential attestation receipt");
+            return;
+        }
+    };
+    let ear_token = zeroize::Zeroizing::new(parsed.ear_token);
+    let to_proto_tcb = |tcb: &WireTcb| SnpTcbVersion {
+        fmc: tcb.fmc.map(u32::from),
+        bootloader: u32::from(tcb.bootloader),
+        tee: u32::from(tcb.tee),
+        snp: u32::from(tcb.snp),
+        microcode: u32::from(tcb.microcode),
+        ..Default::default()
+    };
+    let meta = parsed.report_metadata;
+    let proto_meta = SnpReportMetadata {
+        report_version: meta.report_version,
+        vmpl: meta.vmpl,
+        guest_svn: meta.guest_svn,
+        sig_algo: meta.sig_algo,
+        policy: meta.policy,
+        plat_info: meta.plat_info,
+        cpuid_family: meta.cpuid_family.map(u32::from),
+        cpuid_model: meta.cpuid_model.map(u32::from),
+        cpuid_stepping: meta.cpuid_stepping.map(u32::from),
+        firmware_current: meta.firmware_current,
+        firmware_committed: meta.firmware_committed,
+        reported_tcb: Some(to_proto_tcb(&meta.reported_tcb)).into(),
+        current_tcb: Some(to_proto_tcb(&meta.current_tcb)).into(),
+        committed_tcb: Some(to_proto_tcb(&meta.committed_tcb)).into(),
+        ..Default::default()
+    };
+
+    for attempt in 0..3 {
+        let req = RecordConfidentialAttestationRequest {
+            ear_token: ear_token.as_str().to_owned(),
+            report_metadata: Some(proto_meta.clone()).into(),
+            ..Default::default()
+        };
+        match client.record_confidential_attestation(req).await {
+            Ok(recorded) => {
+                tracing::info!(
+                    recorded,
+                    "submitted confidential SEV-SNP attestation receipt"
+                );
+                return;
+            }
+            Err(hosted_binding::AttemptError::Rejected(
+                connectrpc::ErrorCode::Unavailable
+                | connectrpc::ErrorCode::DeadlineExceeded
+                | connectrpc::ErrorCode::ResourceExhausted,
+            )) => {
+                if attempt + 1 < 3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt + 1))).await;
+                } else {
+                    tracing::warn!("transient failure submitting confidential attestation receipt");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "orchestration refused confidential attestation receipt"
+                );
+                return;
+            }
         }
     }
 }

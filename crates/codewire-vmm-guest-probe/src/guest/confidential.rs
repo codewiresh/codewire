@@ -384,6 +384,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
         fetch_snp_report(report_data).map_err(|err| KbsError::Report(err.to_string()))
     })
     .context("attest SEV-SNP guest to Trustee KBS")?;
+    let attestation_receipt = kbs.take_attestation_receipt();
 
     let manifest_bytes = kbs
         .get_resource(&init_data.storage_manifest_resource_path())
@@ -502,7 +503,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     //    WorkspacePlan from the dm-verity-verified image disk and hand off into
     //    the hosted daemon supervision loop with measured init_data overrides
     //    enforced on HostedSettings.
-    let hosted = hosted::start_confidential(&seed, init_data)?;
+    let hosted = hosted::start_confidential(&seed, init_data, attestation_receipt)?;
     let verity_root_sha = Sha256Value::parse_hex(&verity.root_hash)
         .context("parse measured workspace verity root hash")?;
     let lower_path = Path::new(root_lower_path());

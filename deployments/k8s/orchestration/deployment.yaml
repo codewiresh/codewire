@@ -305,6 +305,9 @@ spec:
             - name: confidential-storage-kbs-ca
               mountPath: /etc/codewire/confidential-storage-kbs
               readOnly: true
+            - name: confidential-storage-as-token-ca
+              mountPath: /etc/codewire/confidential-storage-as-token-ca
+              readOnly: true
             # The credential relay (design §4) presents this projected token
             # to the broker, which accepts it only as this ServiceAccount in
             # this namespace, and verifies the broker with its public roots.
@@ -363,6 +366,10 @@ spec:
         - name: confidential-storage-kbs-ca
           configMap:
             name: codewire-trustee-kbs-ca
+            optional: true
+        - name: confidential-storage-as-token-ca
+          configMap:
+            name: codewire-trustee-as-token-ca
             optional: true
         # Group-readable through the pod fsGroup, like the internal TLS leaf.
         - name: credential-relay-identity

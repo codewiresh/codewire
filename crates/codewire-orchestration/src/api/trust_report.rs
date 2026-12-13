@@ -23,6 +23,7 @@ use super::ApiState;
 use super::environments::{coded, require_environment_access, require_org_member};
 use crate::runtime::{MemberEvidence, Placement};
 
+const TRUST_LEVEL_VERIFIED: &str = "verified";
 const TRUST_LEVEL_DEV_PROOF: &str = "dev_proof";
 const TRUST_LEVEL_NOT_CONFIDENTIAL: &str = "not_confidential";
 const TRUST_LEVEL_UNVERIFIED: &str = "unverified";
@@ -121,7 +122,39 @@ struct TrustReportRow {
     namespace: Option<String>,
     pod_name: Option<String>,
     pod_ip: Option<String>,
+    pod_uid: Option<String>,
     observed_runtime_class: Option<String>,
+    kbs_uri: Option<String>,
+    manifest_uri: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PersistedAttestationRow {
+    attested_at: chrono::DateTime<chrono::Utc>,
+    verified_at: chrono::DateTime<chrono::Utc>,
+    tee: String,
+    report_version: i32,
+    vmpl: i32,
+    sig_algo: i32,
+    cpuid_family: Option<i32>,
+    cpuid_model: Option<i32>,
+    cpuid_stepping: Option<i32>,
+    firmware_current: String,
+    firmware_committed: String,
+    reported_tcb: serde_json::Value,
+    policy_debug_allowed: bool,
+    policy_migrate_ma: bool,
+    policy_smt_allowed: bool,
+    policy_single_socket: bool,
+    policy_abi_major: i32,
+    policy_abi_minor: i32,
+    platform_smt_enabled: bool,
+    platform_tsme_enabled: bool,
+    ear_status: String,
+    ear_policy_id: String,
+    ear_trustworthiness: serde_json::Value,
+    trust_root_tier: String,
+    provenance: serde_json::Value,
 }
 
 struct LiveObservation {
@@ -155,7 +188,26 @@ pub(crate) async fn get_environment_trust_report_core(
         .to_string();
     let runtime = runtime_from_class(&runtime_class);
     let confidential = runtime.profile == RUNTIME_PROFILE_CONFIDENTIAL;
-    let (attestation, trustee, summary) = trust_sections(confidential, runtime.profile.as_str());
+    let persisted = if confidential {
+        match row.pod_uid.as_deref().and_then(non_empty) {
+            Some(pod_uid) => load_pod_attestation(state, &row.id, pod_uid).await?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let resource_uri = row
+        .manifest_uri
+        .as_deref()
+        .and_then(non_empty)
+        .or_else(|| row.kbs_uri.as_deref().and_then(non_empty));
+    let (attestation, trustee, summary) = trust_sections(
+        confidential,
+        runtime.profile.as_str(),
+        persisted.as_ref(),
+        resource_uri,
+    );
+    let provenance = provenance_section(persisted.as_ref());
 
     let placement = TrustReportPlacement {
         namespace: row.namespace.clone().and_then(trimmed_optional),
@@ -181,7 +233,7 @@ pub(crate) async fn get_environment_trust_report_core(
         runtime,
         placement,
         images: live.images,
-        provenance: provenance_section(),
+        provenance,
         attestation,
         trustee,
         summary,
@@ -196,7 +248,8 @@ async fn load_trust_report_row(
     let row = sqlx::query(
         r#"
         SELECT e.id, e.org_id, e.type, e.state, e.isolation_tier,
-               b.namespace, b.pod_name, b.pod_ip,
+               b.namespace, b.pod_name, b.pod_ip, b.pod_uid,
+               k.kbs_uri, k.manifest_uri,
                (
                  SELECT runtime_class
                    FROM sandbox_running_sessions s
@@ -207,6 +260,7 @@ async fn load_trust_report_row(
                ) AS observed_runtime_class
           FROM environments e
           LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id
+          LEFT JOIN confidential_storage_keys k ON k.environment_id = e.id
          WHERE e.id = $1 AND e.org_id = $2
         "#,
     )
@@ -239,8 +293,74 @@ async fn load_trust_report_row(
         namespace: row.try_get("namespace")?,
         pod_name: row.try_get("pod_name")?,
         pod_ip: row.try_get("pod_ip")?,
+        pod_uid: row.try_get("pod_uid")?,
         observed_runtime_class: row.try_get("observed_runtime_class")?,
+        kbs_uri: row.try_get("kbs_uri")?,
+        manifest_uri: row.try_get("manifest_uri")?,
     })
+}
+
+async fn load_pod_attestation(
+    state: &ApiState,
+    env_id: &str,
+    pod_uid: &str,
+) -> AppResult<Option<PersistedAttestationRow>> {
+    let row = sqlx::query(
+        r#"
+        SELECT attested_at, verified_at, tee, report_version, vmpl, sig_algo,
+               cpuid_family, cpuid_model, cpuid_stepping,
+               firmware_current, firmware_committed, reported_tcb,
+               policy_debug_allowed, policy_migrate_ma, policy_smt_allowed,
+               policy_single_socket, policy_abi_major, policy_abi_minor,
+               platform_smt_enabled, platform_tsme_enabled,
+               ear_status, ear_policy_id, ear_trustworthiness,
+               trust_root_tier, provenance
+          FROM confidential_pod_attestations
+         WHERE pod_uid = $1 AND environment_id = $2
+        "#,
+    )
+    .bind(pod_uid)
+    .bind(env_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, env_id, pod_uid, "pod attestation query failed");
+        coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to load confidential attestation evidence",
+        )
+    })?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(PersistedAttestationRow {
+        attested_at: row.try_get("attested_at")?,
+        verified_at: row.try_get("verified_at")?,
+        tee: row.try_get("tee")?,
+        report_version: row.try_get("report_version")?,
+        vmpl: row.try_get("vmpl")?,
+        sig_algo: row.try_get("sig_algo")?,
+        cpuid_family: row.try_get("cpuid_family")?,
+        cpuid_model: row.try_get("cpuid_model")?,
+        cpuid_stepping: row.try_get("cpuid_stepping")?,
+        firmware_current: row.try_get("firmware_current")?,
+        firmware_committed: row.try_get("firmware_committed")?,
+        reported_tcb: row.try_get("reported_tcb")?,
+        policy_debug_allowed: row.try_get("policy_debug_allowed")?,
+        policy_migrate_ma: row.try_get("policy_migrate_ma")?,
+        policy_smt_allowed: row.try_get("policy_smt_allowed")?,
+        policy_single_socket: row.try_get("policy_single_socket")?,
+        policy_abi_major: row.try_get("policy_abi_major")?,
+        policy_abi_minor: row.try_get("policy_abi_minor")?,
+        platform_smt_enabled: row.try_get("platform_smt_enabled")?,
+        platform_tsme_enabled: row.try_get("platform_tsme_enabled")?,
+        ear_status: row.try_get("ear_status")?,
+        ear_policy_id: row.try_get("ear_policy_id")?,
+        ear_trustworthiness: row.try_get("ear_trustworthiness")?,
+        trust_root_tier: row.try_get("trust_root_tier")?,
+        provenance: row.try_get("provenance")?,
+    }))
 }
 
 async fn observe_live_runtime(state: &ApiState, row: &TrustReportRow) -> LiveObservation {
@@ -334,47 +454,164 @@ fn runtime_from_class(runtime_class: &str) -> TrustReportRuntime {
 fn trust_sections(
     confidential: bool,
     profile: &str,
+    persisted: Option<&PersistedAttestationRow>,
+    resource_uri: Option<&str>,
 ) -> (
     TrustReportAttestation,
     TrustReportTrustee,
     TrustReportSummary,
 ) {
     if confidential {
-        let metadata = BTreeMap::from([
-            ("report_version".to_string(), "5".to_string()),
-            ("vmpl".to_string(), "1".to_string()),
-            ("signature_algorithm".to_string(), "1".to_string()),
-            ("cpuid_family".to_string(), "25".to_string()),
-            ("current_tcb_version".to_string(), "1.58.1".to_string()),
-            ("committed_tcb_version".to_string(), "1.58.1".to_string()),
+        let Some(row) = persisted else {
+            return (
+                TrustReportAttestation {
+                    status: "unverified".to_string(),
+                    tee: "sev-snp".to_string(),
+                    report_available: false,
+                    report_source: None,
+                    metadata: BTreeMap::new(),
+                },
+                TrustReportTrustee {
+                    status: "unverified".to_string(),
+                    resource_uri: resource_uri.map(str::to_owned),
+                    reference_values: None,
+                    policy: None,
+                    evidence_issues: Vec::new(),
+                },
+                TrustReportSummary {
+                    trust_level: TRUST_LEVEL_UNVERIFIED.to_string(),
+                    production_verified: false,
+                    warnings: vec![
+                        "No cryptographically verified Trustee EAR attestation receipt is recorded for the active confidential Pod yet.".to_string(),
+                        "Raw SEV-SNP reports, launch measurements, KBS tokens, and tenant material are intentionally not exposed.".to_string(),
+                    ],
+                },
+            );
+        };
+
+        let mut metadata = BTreeMap::from([
+            (
+                "attested_at".to_string(),
+                row.attested_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            (
+                "verified_at".to_string(),
+                row.verified_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            ("report_version".to_string(), row.report_version.to_string()),
+            ("vmpl".to_string(), row.vmpl.to_string()),
+            ("signature_algorithm".to_string(), row.sig_algo.to_string()),
+            ("firmware_current".to_string(), row.firmware_current.clone()),
+            (
+                "firmware_committed".to_string(),
+                row.firmware_committed.clone(),
+            ),
+            (
+                "policy_debug_allowed".to_string(),
+                row.policy_debug_allowed.to_string(),
+            ),
+            (
+                "policy_migrate_ma".to_string(),
+                row.policy_migrate_ma.to_string(),
+            ),
+            (
+                "policy_smt_allowed".to_string(),
+                row.policy_smt_allowed.to_string(),
+            ),
+            (
+                "policy_single_socket".to_string(),
+                row.policy_single_socket.to_string(),
+            ),
+            (
+                "policy_abi_major".to_string(),
+                row.policy_abi_major.to_string(),
+            ),
+            (
+                "policy_abi_minor".to_string(),
+                row.policy_abi_minor.to_string(),
+            ),
+            (
+                "platform_smt_enabled".to_string(),
+                row.platform_smt_enabled.to_string(),
+            ),
+            (
+                "platform_tsme_enabled".to_string(),
+                row.platform_tsme_enabled.to_string(),
+            ),
+            ("ear_status".to_string(), row.ear_status.clone()),
         ]);
+        if let Some(family) = row.cpuid_family {
+            metadata.insert("cpuid_family".to_string(), family.to_string());
+        }
+        if let Some(model) = row.cpuid_model {
+            metadata.insert("cpuid_model".to_string(), model.to_string());
+        }
+        if let Some(stepping) = row.cpuid_stepping {
+            metadata.insert("cpuid_stepping".to_string(), stepping.to_string());
+        }
+        if let Ok(tcb) = serde_json::from_value::<
+            codewire_orchestration_core::confidential_attestation::SanitizedTcbVersion,
+        >(row.reported_tcb.clone())
+        {
+            if let Some(fmc) = tcb.fmc {
+                metadata.insert("reported_tcb_fmc".to_string(), fmc.to_string());
+            }
+            metadata.insert(
+                "reported_tcb_bootloader".to_string(),
+                tcb.bootloader.to_string(),
+            );
+            metadata.insert("reported_tcb_tee".to_string(), tcb.tee.to_string());
+            metadata.insert("reported_tcb_snp".to_string(), tcb.snp.to_string());
+            metadata.insert(
+                "reported_tcb_microcode".to_string(),
+                tcb.microcode.to_string(),
+            );
+        }
+        if let Some(map) = row.ear_trustworthiness.as_object() {
+            for key in ["executables", "hardware", "configuration"] {
+                if let Some(val) = map.get(key).and_then(serde_json::Value::as_i64) {
+                    metadata.insert(format!("ear_{key}"), val.to_string());
+                }
+            }
+        }
+
+        let production_verified = row.trust_root_tier == "production";
+        let trust_level = if production_verified {
+            TRUST_LEVEL_VERIFIED
+        } else {
+            TRUST_LEVEL_DEV_PROOF
+        };
+        let mut warnings = Vec::new();
+        if !production_verified {
+            warnings.push(
+                "Attestation is cryptographically verified per-sandbox against Dev Trustee trust roots; production trust roots are not active here.".to_string(),
+            );
+        }
+        warnings.push(
+            "Raw SEV-SNP reports, launch measurements, KBS tokens, and tenant material are intentionally not exposed.".to_string(),
+        );
+
         return (
             TrustReportAttestation {
-                status: "dev_evidence_available".to_string(),
-                tee: "sev-snp".to_string(),
-                report_available: false,
-                report_source: Some("Gitea #618 dev smoke".to_string()),
+                status: "verified".to_string(),
+                tee: row.tee.clone(),
+                report_available: true,
+                report_source: Some("trustee-ear-verified".to_string()),
                 metadata,
             },
             TrustReportTrustee {
-                status: "dev_policy_matched".to_string(),
-                resource_uri: Some("kbs:///default/codewire/runtime-test-resource".to_string()),
-                reference_values: Some("dev_reference_values_registered".to_string()),
-                policy: Some("claim_bound_dev_policy".to_string()),
-                evidence_issues: vec![
-                    "#619".to_string(),
-                    "#620".to_string(),
-                    "#621".to_string(),
-                    "#622".to_string(),
-                ],
+                status: row.ear_status.clone(),
+                resource_uri: resource_uri.map(str::to_owned),
+                reference_values: Some("rvps_verified".to_string()),
+                policy: Some(row.ear_policy_id.clone()),
+                evidence_issues: Vec::new(),
             },
             TrustReportSummary {
-                trust_level: TRUST_LEVEL_DEV_PROOF.to_string(),
-                production_verified: false,
-                warnings: vec![
-                    "Current confidential evidence is dev-only; production trust roots and persisted per-environment attestation are not yet provisioned.".to_string(),
-                    "Raw SEV-SNP reports, launch measurements, KBS tokens, and tenant material are intentionally not exposed.".to_string(),
-                ],
+                trust_level: trust_level.to_string(),
+                production_verified,
+                warnings,
             },
         );
     }
@@ -424,17 +661,47 @@ fn trust_sections(
     )
 }
 
-fn provenance_section() -> TrustReportProvenance {
+fn provenance_section(persisted: Option<&PersistedAttestationRow>) -> TrustReportProvenance {
+    let Some(row) = persisted else {
+        return TrustReportProvenance {
+            status: "not_available".to_string(),
+            guest_kernel: None,
+            guest_initrd: None,
+            guest_image: None,
+            firmware: None,
+            source: None,
+            notes: vec![
+                "Runtime provenance is recorded when a confidential Pod completes Trustee EAR attestation.".to_string(),
+            ],
+        };
+    };
+    let prov = serde_json::from_value::<
+        codewire_orchestration_core::confidential_attestation::ConfidentialProvenanceSnapshot,
+    >(row.provenance.clone())
+    .unwrap_or_default();
+    let mut notes = Vec::new();
+    if let Some(catalog_sha) = prov.cw_runtime_catalog_sha256.as_deref() {
+        notes.push(format!("cw_runtime_catalog_sha256: {catalog_sha}"));
+    }
+    if let Some(verity) = prov.dm_verity_root_hash.as_deref() {
+        notes.push(format!("workspace_dm_verity_root_hash: {verity}"));
+    }
+    let has_any = prov.runtime_image.is_some()
+        || prov.workspace_disk_image.is_some()
+        || prov.guest_kernel_sha256.is_some()
+        || prov.firmware_igvm_sha256.is_some();
     TrustReportProvenance {
-        status: "not_available".to_string(),
-        guest_kernel: None,
-        guest_initrd: None,
-        guest_image: None,
-        firmware: None,
-        source: None,
-        notes: vec![
-            "Guest kernel, initrd/image, and firmware provenance are not persisted by the runtime API yet.".to_string(),
-        ],
+        status: if has_any {
+            "verified".to_string()
+        } else {
+            "not_available".to_string()
+        },
+        guest_kernel: prov.guest_kernel_sha256,
+        guest_initrd: prov.guest_initrd_sha256,
+        guest_image: prov.workspace_disk_image.or(prov.workspace_image),
+        firmware: prov.firmware_igvm_sha256,
+        source: prov.runtime_image,
+        notes,
     }
 }
 
@@ -476,7 +743,7 @@ mod tests {
         assert_eq!(gvisor.runtime_class, RUNTIME_CLASS_GVISOR);
         assert_eq!(gvisor.handler, "runsc");
         assert!(!gvisor.confidential);
-        let (_, _, summary) = trust_sections(false, RUNTIME_PROFILE_GVISOR);
+        let (_, _, summary) = trust_sections(false, RUNTIME_PROFILE_GVISOR, None, None);
         assert_eq!(summary.trust_level, TRUST_LEVEL_NOT_CONFIDENTIAL);
         assert!(summary.warnings[0].contains("gVisor"));
         assert!(runtime_from_class(RUNTIME_CLASS_CONFIDENTIAL).confidential);
@@ -581,32 +848,105 @@ mod tests {
         assert_eq!(standard.runtime_class, "standard");
         assert_eq!(standard.handler, "runc");
         assert!(!standard.confidential);
-        let (_, _, summary) = trust_sections(false, "standard");
+        let (_, _, summary) = trust_sections(false, "standard", None, None);
         assert_eq!(summary.trust_level, "not_confidential");
     }
 
     #[test]
-    fn confidential_trust_sections_are_dev_only_and_redacted() {
-        let (attestation, trustee, summary) = trust_sections(true, "confidential");
+    fn confidential_trust_sections_fail_closed_when_unverified_and_serve_persisted_ear_evidence() {
+        // Without a verified per-Pod attestation row, confidential fails closed.
+        let (unverified_att, unverified_trustee, unverified_summary) =
+            trust_sections(true, "confidential", None, None);
+        assert_eq!(unverified_att.status, "unverified");
+        assert!(!unverified_att.report_available);
+        assert_eq!(unverified_trustee.status, "unverified");
+        assert_eq!(unverified_summary.trust_level, TRUST_LEVEL_UNVERIFIED);
+        assert!(!unverified_summary.production_verified);
 
-        assert_eq!(attestation.status, "dev_evidence_available");
+        // With a cryptographically verified per-Pod EAR row, real sanitized
+        // hardware/TCB/Trustee evidence and provenance are returned.
+        let persisted = PersistedAttestationRow {
+            attested_at: chrono::DateTime::from_timestamp(1_797_000_000, 0).unwrap(),
+            verified_at: chrono::DateTime::from_timestamp(1_797_000_002, 0).unwrap(),
+            tee: "sev-snp".to_string(),
+            report_version: 5,
+            vmpl: 0,
+            sig_algo: 1,
+            cpuid_family: Some(25),
+            cpuid_model: Some(17),
+            cpuid_stepping: Some(1),
+            firmware_current: "1.58.1".to_string(),
+            firmware_committed: "1.58.1".to_string(),
+            reported_tcb: serde_json::json!({"bootloader": 7, "tee": 0, "snp": 24, "microcode": 115}),
+            policy_debug_allowed: false,
+            policy_migrate_ma: false,
+            policy_smt_allowed: true,
+            policy_single_socket: false,
+            policy_abi_major: 1,
+            policy_abi_minor: 52,
+            platform_smt_enabled: true,
+            platform_tsme_enabled: false,
+            ear_status: "affirming".to_string(),
+            ear_policy_id: "codewire-cpv-v2".to_string(),
+            ear_trustworthiness: serde_json::json!({"executables": 3, "hardware": 2, "configuration": 2}),
+            trust_root_tier: "dev".to_string(),
+            provenance: serde_json::json!({
+                "runtime_image": "registry.example.com/codewire/pod-runtime@sha256:0123456789abcdef",
+                "cw_runtime_catalog_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        };
+        let uri = "kbs:///default/codewire-storage-manifests/sha256-deadbeef";
+        let (attestation, trustee, summary) =
+            trust_sections(true, "confidential", Some(&persisted), Some(uri));
+        assert_eq!(attestation.status, "verified");
         assert_eq!(attestation.tee, "sev-snp");
-        assert!(!attestation.report_available);
+        assert!(attestation.report_available);
         assert_eq!(
             attestation.report_source.as_deref(),
-            Some("Gitea #618 dev smoke")
+            Some("trustee-ear-verified")
         );
         assert_eq!(
-            trustee.resource_uri.as_deref(),
-            Some("kbs:///default/codewire/runtime-test-resource")
+            attestation.metadata.get("vmpl").map(String::as_str),
+            Some("0")
         );
-        assert_eq!(summary.trust_level, "dev_proof");
+        assert_eq!(
+            attestation
+                .metadata
+                .get("firmware_current")
+                .map(String::as_str),
+            Some("1.58.1")
+        );
+        assert_eq!(
+            attestation
+                .metadata
+                .get("reported_tcb_bootloader")
+                .map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(trustee.status, "affirming");
+        assert_eq!(trustee.policy.as_deref(), Some("codewire-cpv-v2"));
+        assert_eq!(trustee.resource_uri.as_deref(), Some(uri));
+        assert_eq!(summary.trust_level, TRUST_LEVEL_DEV_PROOF);
         assert!(!summary.production_verified);
         assert!(
             summary
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("Raw SEV-SNP reports"))
+        );
+
+        let prov = provenance_section(Some(&persisted));
+        assert_eq!(prov.status, "verified");
+        assert!(
+            prov.source
+                .as_deref()
+                .unwrap()
+                .contains("pod-runtime@sha256:")
+        );
+        assert!(
+            prov.notes
+                .iter()
+                .any(|n| n.contains("cw_runtime_catalog_sha256"))
         );
     }
 }

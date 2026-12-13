@@ -31,7 +31,8 @@ use codewire_proto::codewire::internal::v1::{
     ReportMeshAttachmentRequest, ReportTailscaleStatusRequest, ReportWakeRequest,
 };
 use codewire_proto::codewire::internal::v1::{
-    BindWorkspaceRequest, BindWorkspaceResponse, WorkspaceAccess, WorkspaceBindingServiceClient,
+    BindWorkspaceRequest, BindWorkspaceResponse, RecordConfidentialAttestationRequest,
+    WorkspaceAccess, WorkspaceBindingServiceClient,
 };
 #[cfg(target_os = "linux")]
 use codewire_proto::codewire::internal::v1::{
@@ -575,6 +576,21 @@ impl BindingClient {
             )
             .await
             .map(|_| ())
+            .map_err(|error| classify(&error))
+    }
+
+    /// Submits the confidential SEV-SNP Trustee EAR attestation receipt once
+    /// for this bound Pod (#76, #2321).
+    pub(crate) async fn record_confidential_attestation(
+        &self,
+        request: RecordConfidentialAttestationRequest,
+    ) -> Result<bool, AttemptError> {
+        let _in_flight = self.in_flight.lock().await;
+        let options = self.authorized().await?;
+        self.client
+            .record_confidential_attestation_with_options(request, options)
+            .await
+            .map(|resp| resp.into_owned().recorded)
             .map_err(|error| classify(&error))
     }
 }
