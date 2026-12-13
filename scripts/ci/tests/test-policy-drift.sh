@@ -40,37 +40,36 @@ EOF
 
 # --- the Pod builder ---
 cases="$(python3 -I -B "$BUILDER" "$GOLDENS" "$work/policy.yaml" "$REGISTRY" "$work/pods")"
-for name in pass-warm-pool-sandboxtemplate pass-warm-pool-subfolder-sandboxtemplate \
-  pass-identity-free-sandboxtemplate pass-confidential-sandboxtemplate \
-  pass-warm-pool-broker-sandboxtemplate pass-environment-broker-sandboxtemplate \
+for name in pass-confidential-sandboxtemplate \
   pass-confidential-broker-sandboxtemplate pass-standard-sandboxtemplate \
   deny-mount-registry deny-mount-renamed deny-mount-script deny-runc deny-dind-digest \
   deny-privileged-workspace deny-privileged-init-numeric-name deny-devnet-disk \
   deny-standard-disk-writable deny-standard-two-kvm; do
   grep -qw -- "$name" <<<"$cases" || fail "the builder made no $name case"
 done
+for retired in warm-pool-sandboxtemplate warm-pool-subfolder-sandboxtemplate \
+  identity-free-sandboxtemplate warm-pool-broker-sandboxtemplate \
+  environment-broker-sandboxtemplate; do
+  grep -qw -- "pass-$retired" <<<"$cases" && fail "retired commodity golden $retired must not be emitted as pass-*"
+  grep -qw -- "deny-$retired" <<<"$cases" && fail "retired commodity golden $retired must not be emitted as deny-* yet"
+done
 # The numeric-name control is the warm-pool Pod plus mount-workspace's copy named 1.
 python3 -I - "$work/pods" <<'PY'
 import json, pathlib, sys
 pods = pathlib.Path(sys.argv[1])
 deny = json.loads((pods / "deny-privileged-init-numeric-name.json").read_text())
-good = json.loads((pods / "pass-warm-pool-sandboxtemplate.json").read_text())
 inits = deny["spec"]["initContainers"]
 assert inits[-1]["name"] == "1", inits[-1]["name"]
 mount = next(c for c in inits if c["name"] == "mount-workspace")
 assert {**inits[-1], "name": "mount-workspace"} == mount, "the copy differs from mount-workspace beyond its name"
 assert inits[-1]["securityContext"]["privileged"] is True
-del inits[-1]
-for pod in (deny, good):
-    pod["metadata"]["name"] = ""
-assert deny == good, "deny-privileged-init-numeric-name differs from the warm-pool Pod beyond its added container"
 PY
 # The disk-backed control is the broker Pod with only its device volume changed.
 python3 -I - "$work/pods" <<'PY'
 import json, pathlib, sys
 pods = pathlib.Path(sys.argv[1])
 deny = json.loads((pods / "deny-devnet-disk.json").read_text())
-good = json.loads((pods / "pass-warm-pool-broker-sandboxtemplate.json").read_text())
+good = json.loads((pods / "pass-confidential-broker-sandboxtemplate.json").read_text())
 devnet = [v for v in deny["spec"]["volumes"] if v["name"] == "egress-devnet"]
 assert devnet == [{"name": "egress-devnet", "emptyDir": {}}], devnet
 for pod in (deny, good):
@@ -141,7 +140,7 @@ grep -q 'missing hosted SandboxTemplate goldens: confidential-sandboxtemplate' "
   fail 'missing golden not named'
 # A tree from before the TUN device's volume (#5667): named, not a crash.
 cp "$GOLDENS/confidential-sandboxtemplate.golden.json" "$work/goldens/"
-python3 -I -B - "$work/goldens/warm-pool-broker-sandboxtemplate.golden.json" <<'PY'
+python3 -I -B - "$work/goldens/confidential-broker-sandboxtemplate.golden.json" <<'PY'
 import json, sys
 path = sys.argv[1]
 golden = json.load(open(path))
@@ -151,7 +150,7 @@ json.dump(golden, open(path, "w"))
 PY
 python3 -I -B "$BUILDER" "$work/goldens" "$work/policy.yaml" "$REGISTRY" "$work/stale" 2>"$work/err" &&
   fail 'a broker golden without its TUN device volume was accepted'
-grep -q 'warm-pool-broker-sandboxtemplate has 0 egress-devnet volumes, not one; a tree from before #5667 needs main merged' \
+grep -q 'confidential-broker-sandboxtemplate has 0 egress-devnet volumes, not one; a tree from before #5667 needs main merged' \
   "$work/err" || fail 'a broker golden without its TUN device volume is not named'
 # A tree from before the standard profile (#5602): its golden is missing, and
 # the refusal says to merge main.
@@ -256,7 +255,7 @@ grep -q 'land the infra pull request' "$work/out" || fail 'the infra refusal giv
 FAKE_FLIP=deny-mount-script run_check && fail 'an admitted control case passed'
 grep -q 'admitted the control case deny-mount-script' "$work/out" || fail 'the control failure is not named'
 
-FAKE_ERROR=pass-warm-pool-sandboxtemplate run_check && fail 'a kyverno error passed'
+FAKE_ERROR=pass-standard-sandboxtemplate run_check && fail 'a kyverno error passed'
 grep -q 'kyverno errored' "$work/out" || fail 'the kyverno error is not named'
 
 # The clusters come from the infrastructure checkout. One policy is not Dev and

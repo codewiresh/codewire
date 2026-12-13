@@ -232,8 +232,8 @@ rg -F 'COCO_IMAGE_REGISTRY_AUTH_URI="${COCO_IMAGE_REGISTRY_AUTH_URI:-kbs:///defa
   "$SMOKE" >/dev/null
 rg -F 'SANDBOX_NAMESPACE="$SANDBOX_NAMESPACE"' "$SMOKE" >/dev/null
 rg -F 'EXPECTED_KATA_COCO_IMAGE_REGISTRY_AUTH_URI="$COCO_IMAGE_REGISTRY_AUTH_URI"' "$SMOKE" >/dev/null
-[[ "$(yq -er '.overhead.podFixed.cpu' "$RUNTIME_PROFILE_DIR/runtime-class-commodity.yaml")" == "250m" ]]
-[[ "$(yq -er '.overhead.podFixed.memory' "$RUNTIME_PROFILE_DIR/runtime-class-commodity.yaml")" == "1536Mi" ]]
+[[ ! -e "$RUNTIME_PROFILE_DIR/runtime-class-commodity.yaml" ]]
+[[ ! -e "$RUNTIME_PROFILE_DIR/runtime-class-commodity-32g.yaml" ]]
 [[ "$(yq -er '.overhead.podFixed.cpu' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "250m" ]]
 [[ "$(yq -er '.overhead.podFixed.memory' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "256Mi" ]]
 [[ "$(yq -er '.handler' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "runc" ]]

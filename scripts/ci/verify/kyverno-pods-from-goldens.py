@@ -32,19 +32,21 @@ import yaml
 # SandboxTemplate golden must be named here or in LOCAL_ONLY, so none is
 # silently left unchecked.
 HOSTED = (
-    "warm-pool-sandboxtemplate",
-    "warm-pool-subfolder-sandboxtemplate",
-    "identity-free-sandboxtemplate",
     "confidential-sandboxtemplate",
-    # The broker-mode templates a cluster renders while it runs hosted egress
-    # (#4000): the warm pool's, and the per-environment one, standard and
-    # confidential (#5002). Every cluster's policy must admit them, whether
-    # or not that cluster has turned hosted egress on yet.
-    "warm-pool-broker-sandboxtemplate",
-    "environment-broker-sandboxtemplate",
+    # The broker-mode confidential template (#4000, #5002).
     "confidential-broker-sandboxtemplate",
     # Codewire's own VM runtime in the Pod (#5602).
     "standard-sandboxtemplate",
+)
+# Retired commodity SandboxTemplate goldens (#7506): kept classified while
+# legacy fixtures exist, and omitted from pass-* (and not yet asserted deny-*
+# until every hosted cluster's Kyverno policy refuses commodity).
+RETIRED_COMMODITY = (
+    "warm-pool-sandboxtemplate",
+    "warm-pool-subfolder-sandboxtemplate",
+    "identity-free-sandboxtemplate",
+    "warm-pool-broker-sandboxtemplate",
+    "environment-broker-sandboxtemplate",
 )
 # Hosted templates whose golden a pending change adds (#5602): checked like
 # HOSTED when the golden is present, not required while it is absent, so the
@@ -150,7 +152,9 @@ def cases(goldens: pathlib.Path, policy_text: str, registry: str) -> dict[str, d
         raise Refused("the goldens directory is not a directory of the tree")
     templates = sorted(path.name.removesuffix(".golden.json")
                        for path in goldens.glob("*sandboxtemplate*.golden.json"))
-    unknown = sorted(set(templates) - set(HOSTED) - set(HOSTED_WHEN_PRESENT) - set(LOCAL_ONLY))
+    unknown = sorted(
+        set(templates) - set(HOSTED) - set(RETIRED_COMMODITY) - set(HOSTED_WHEN_PRESENT) - set(LOCAL_ONLY)
+    )
     if unknown:
         raise Refused(f"unclassified SandboxTemplate goldens: {', '.join(unknown)}")
     missing = sorted(set(HOSTED) - set(templates))
@@ -198,11 +202,11 @@ def cases(goldens: pathlib.Path, policy_text: str, registry: str) -> dict[str, d
         if len(devnet) != 1:
             # The base's script runs over a pull request's own goldens; a tree
             # from before #5667 has none, and the cluster refuses its broker Pod.
-            raise Refused(f"warm-pool-broker-sandboxtemplate has {len(devnet)} {DEVNET} volumes, not one; "
+            raise Refused(f"confidential-broker-sandboxtemplate has {len(devnet)} {DEVNET} volumes, not one; "
                           "a tree from before #5667 needs main merged")
         devnet[0]["emptyDir"] = {}
 
-    mutated("deny-devnet-disk", disk_backed, "warm-pool-broker-sandboxtemplate")
+    mutated("deny-devnet-disk", disk_backed, "confidential-broker-sandboxtemplate")
 
     # #5602: the standard Pod's image disk mounted writable, and a second
     # KVM device. The Pod is otherwise exactly its golden.

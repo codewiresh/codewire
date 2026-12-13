@@ -11,14 +11,6 @@ diagnostic/bootstrap compatibility path and is refused by managed creation
 unless `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true` is set. This base adds the
 defense-in-depth runtime classes used by the Codewire Guard umbrella:
 
-- `commodity`: commodity KVM nodes running Kata + Cloud Hypervisor through
-  the `kata-clh` CRI handler. This is VM isolation and defense in depth, not
-  CoCo/SNP-grade cryptographic host-root protection. It takes workspaces up to
-  16 GiB of memory.
-- `commodity-32g`: the same, for larger workspaces. The commodity classes
-  differ only in overhead, because the margin a VM needs grows with its size
-  (#3718). Orchestration picks the class from the workspace's memory
-  (`commodity_runtime_class`).
 - `confidential`: Codewire's confidential AMD SEV-SNP VM runtime inside the Pod,
   on the node's ordinary `runc` handler (For #76). Schedules only onto nodes
   labelled `node.codewire.sh/confidential-snp=true`, where the SEV-SNP device

@@ -842,8 +842,6 @@ runcRuntimeClass: true
 # running Pods keep running without it, and applying the chart restores it.
 runtimeProfiles:
   enabled: true
-  commodity: true
-  commodity32g: true
   confidential: true
   standard: true
   gvisor: true
