@@ -54,8 +54,10 @@ pub(super) struct MeshMessageRow {
     pub(super) state: String,
     pub(super) fingerprint_sha256: String,
     pub(super) hop_count: i32,
+    pub(super) notify_sender_session: String,
     pub(super) created_at: chrono::DateTime<chrono::Utc>,
     pub(super) settled_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) reply_delivered_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn row_to_proto_message(
@@ -140,8 +142,10 @@ async fn lookup_idempotent_message(
                   m.state,
                   m.fingerprint_sha256,
                   m.hop_count,
+                  m.notify_sender_session,
                   m.created_at,
-                  m.settled_at
+                  m.settled_at,
+                  m.reply_delivered_at
              FROM mesh_agent_messages m
              LEFT JOIN environments ef ON ef.id = m.from_peer_id
              JOIN environments et ON et.id = m.to_peer_id
@@ -842,8 +846,10 @@ pub(super) async fn fetch_mesh_message_row(
                   m.state,
                   m.fingerprint_sha256,
                   m.hop_count,
+                  m.notify_sender_session,
                   m.created_at,
-                  m.settled_at
+                  m.settled_at,
+                  m.reply_delivered_at
              FROM mesh_agent_messages m
              LEFT JOIN environments ef ON ef.id = m.from_peer_id
              JOIN environments et ON et.id = m.to_peer_id

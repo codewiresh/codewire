@@ -119,7 +119,7 @@ pub(crate) trait LocalSandboxApiBackend: Send + Sync + 'static {
 
 struct SupervisorSandboxBackend {
     supervisor: Arc<Supervisor>,
-    vsock_dir: PathBuf,
+    vm_sockets_dir: PathBuf,
 }
 
 #[async_trait]
@@ -148,9 +148,10 @@ impl LocalSandboxApiBackend for SupervisorSandboxBackend {
             || LOCAL_SANDBOX_ORG_ID.to_owned(),
             |m| m.organization_id.clone(),
         );
-        let mesh_bridge_socket = mesh
-            .is_some()
-            .then(|| self.vsock_dir.join(mesh_peer::MESH_PEER_BRIDGE_SOCKET_NAME));
+        let mesh_bridge_socket = mesh.is_some().then(|| {
+            self.vm_sockets_dir
+                .join(mesh_peer::MESH_PEER_BRIDGE_SOCKET_NAME)
+        });
         Some(LocalSandboxSnapshot {
             environment_id: record.id,
             name: record.name,
@@ -299,26 +300,30 @@ pub(super) struct SandboxApiProxies {
     armed: Mutex<HashMap<Uuid, ArmedSandboxApiProxy>>,
 }
 
+fn supervisor_vm_sandbox_api_dirs(
+    supervisor_root: &Path,
+    environment_id: Uuid,
+) -> Option<(PathBuf, PathBuf)> {
+    let engine_root = supervisor_root.join("engine");
+    let sockets = crate::socket_dir::prepare(&engine_root).ok()?;
+    let vm_name = environment_id.to_string();
+    let vm_sockets_dir =
+        crate::socket_dir::ensure_subdirectory(&sockets, &["vms", &vm_name]).ok()?;
+    let vm_sockets_root = PrivateRoot::open(&vm_sockets_dir).ok()?;
+    let vsock_dir = vm_sockets_root.ensure_dir(Path::new("vsock"), 0o700).ok()?;
+    Some((vm_sockets_dir, vsock_dir))
+}
+
 impl SandboxApiProxies {
-    /// Binds `<sockets_root>/vms/<environment_id>/vsock/<vsock_socket>_7785`
+    /// Binds `<engine_sockets_root>/vms/<environment_id>/vsock/<vsock_socket>_7785`
     /// and serves the fail-closed `SelfRead` API for `environment_id`.
     /// Best-effort on bind failure so a socket error never blocks VM start,
     /// matching [`super::hibernate_ports::HibernatePortWakers`].
     pub(super) async fn arm(&self, supervisor: Arc<Supervisor>, environment_id: Uuid) {
         self.release(environment_id).await;
-        let Ok(sockets) = crate::socket_dir::prepare(supervisor.root.path()) else {
-            return;
-        };
-        let vm_name = environment_id.to_string();
-        let Ok(vm_sockets_dir) =
-            crate::socket_dir::ensure_subdirectory(&sockets, &["vms", &vm_name])
+        let Some((vm_sockets_dir, vsock_dir)) =
+            supervisor_vm_sandbox_api_dirs(supervisor.root.path(), environment_id)
         else {
-            return;
-        };
-        let Ok(vm_sockets_root) = PrivateRoot::open(&vm_sockets_dir) else {
-            return;
-        };
-        let Ok(vsock_dir) = vm_sockets_root.ensure_dir(Path::new("vsock"), 0o700) else {
             return;
         };
         let socket_path = vsock_dir.join(VSOCK_API_PROXY_SOCKET_NAME);
@@ -330,12 +335,12 @@ impl SandboxApiProxies {
         let mut supervisor_shutdown = supervisor.shutdown.subscribe();
         let backend: Arc<dyn LocalSandboxApiBackend> = Arc::new(SupervisorSandboxBackend {
             supervisor: Arc::clone(&supervisor),
-            vsock_dir: vsock_dir.clone(),
+            vm_sockets_dir: vm_sockets_dir.clone(),
         });
         let bridge_done = mesh_peer::spawn_mesh_bridge_if_attached(
             Arc::clone(&supervisor),
             environment_id,
-            &vsock_dir,
+            &vm_sockets_dir,
             Arc::clone(&backend),
             cancel_rx.clone(),
         );
@@ -1064,5 +1069,31 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         server_task.await.expect("server shutdown");
+    }
+
+    #[test]
+    fn sandbox_api_proxy_binds_in_engine_vsock_dir_beside_vmm_vsock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let supervisor_root = parent.path().join("native-state");
+        let engine_root = supervisor_root.join("engine");
+        std::fs::create_dir_all(&engine_root).unwrap();
+        std::fs::set_permissions(&supervisor_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&engine_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let vm_id = Uuid::new_v4();
+        let vm_paths =
+            crate::state::VmPaths::create(&PrivateRoot::open(&engine_root).unwrap(), vm_id)
+                .expect("vm paths");
+
+        let (vm_sockets_dir, vsock_dir) =
+            supervisor_vm_sandbox_api_dirs(&supervisor_root, vm_id).expect("api dirs");
+        assert_eq!(
+            vsock_dir, vm_paths.vsock_dir,
+            "vsock.sock_7785 must share the engine vsock directory with Cloud Hypervisor's vsock.sock"
+        );
+        assert_eq!(vm_sockets_dir, vm_paths.sockets_dir);
     }
 }

@@ -1114,3 +1114,4 @@ async fn byom_host_vm_mesh_peer_discovery_managed_messaging_and_self_inbox_over_
 }
 
 mod local_peer_tests;
+mod multi_replica_tests;

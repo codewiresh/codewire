@@ -93,7 +93,13 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
     let code = match target {
         #[cfg(unix)]
         EnvironmentSessionTarget::Host { environment, .. } => {
-            exec_on_host(&environment.path, &args, env).await?
+            let api_socket = if environment.network.is_some() {
+                let _ = super::host_session_client(&environment).await?;
+                Some(environment.root().join("cw-api.sock"))
+            } else {
+                None
+            };
+            exec_on_host_with_socket(&environment.path, api_socket.as_deref(), &args, env).await?
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         EnvironmentSessionTarget::NativeLocal {
@@ -620,9 +626,19 @@ fn in_terminal_background(
 /// A trusted host's command, run here as you in the environment's folder:
 /// a relative `-w` is inside it. The terminal stays with the command, so
 /// Ctrl-C reaches it and `cw` reports how it ended.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 async fn exec_on_host(
     folder: &std::path::Path,
+    args: &ExecArgs,
+    env: std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<i32> {
+    exec_on_host_with_socket(folder, None, args, env).await
+}
+
+#[cfg(unix)]
+async fn exec_on_host_with_socket(
+    folder: &std::path::Path,
+    api_socket: Option<&std::path::Path>,
     args: &ExecArgs,
     env: std::collections::BTreeMap<String, String>,
 ) -> anyhow::Result<i32> {
@@ -631,10 +647,20 @@ async fn exec_on_host(
         Some(workdir) => folder.join(workdir),
         None => folder.to_owned(),
     };
-    let mut child = crate::process::tokio_command(&args.command[0], &[])
-        .args(&args.command[1..])
-        .current_dir(&dir)
-        .envs(env)
+    let mut cmd = crate::process::tokio_command(&args.command[0], &[]);
+    cmd.args(&args.command[1..]).current_dir(&dir);
+    if !env.contains_key(crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV) {
+        match api_socket {
+            Some(sock) => {
+                cmd.env(crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV, sock);
+            }
+            None => {
+                cmd.env_remove(crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV);
+            }
+        }
+    }
+    cmd.envs(&env);
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("run {} in {}", args.command[0], dir.display()))?;
     // Ctrl-C is the command's to handle; cw only waits for how it ends.
@@ -858,6 +884,29 @@ mod tests {
         assert!(
             missing.starts_with("run no-such-command-here in "),
             "{missing}"
+        );
+
+        let sock = folder.path().join("cw-api.sock");
+        let check_sock = exec_on_host_with_socket(
+            folder.path(),
+            Some(&sock),
+            &exec_args(&[
+                "cw",
+                "exec",
+                "sh",
+                "-c",
+                "test \"$CODEWIRE_SANDBOX_API_SOCKET\" = \"$EXPECTED_SOCK\"",
+            ]),
+            std::collections::BTreeMap::from([(
+                "EXPECTED_SOCK".to_owned(),
+                sock.to_string_lossy().into_owned(),
+            )]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            check_sock, 0,
+            "mesh host exec must receive CODEWIRE_SANDBOX_API_SOCKET"
         );
     }
 

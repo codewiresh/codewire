@@ -178,7 +178,10 @@ pub(super) async fn settle_mesh_message_in_pool(
             r#"UPDATE mesh_agent_messages
                   SET state = $3,
                       settled_at = COALESCE(settled_at, NOW()),
-                      reply_delivered_at = NOW()
+                      reply_delivered_at = CASE
+                          WHEN from_peer_id IS NOT NULL THEN NOW()
+                          ELSE reply_delivered_at
+                      END
                 WHERE message_id = $1
                   AND to_peer_id = $2"#,
         )
@@ -247,7 +250,10 @@ pub(super) async fn reconcile_managed_mesh_message(
     let Some(parsed) = read_single_managed_message_record(state, user, row).await else {
         return (String::new(), String::new());
     };
-    if !is_terminal_state(&row.state) {
+    let needs_local_delivery = row.reply_delivered_at.is_none()
+        && row.from_peer_id.is_none()
+        && !row.notify_sender_session.is_empty();
+    if !is_terminal_state(&row.state) || needs_local_delivery {
         match parsed.state {
             Some(ManagedRecordState::Running)
                 if ManagedRecordState::parse(&row.state) == Some(ManagedRecordState::Accepted) =>
@@ -312,11 +318,19 @@ pub(super) fn spawn_managed_settlement_watcher(
             let Ok(Some(mut row)) = fetch_mesh_message_row(&state.pool, &message_id).await else {
                 break;
             };
-            if is_terminal_state(&row.state) {
+            let settled_and_delivered = is_terminal_state(&row.state)
+                && (row.reply_delivered_at.is_some()
+                    || row.from_peer_id.is_some()
+                    || row.notify_sender_session.is_empty());
+            if settled_and_delivered {
                 break;
             }
             let _ = reconcile_managed_mesh_message(&state, &caller_user, &mut row).await;
-            if is_terminal_state(&row.state) {
+            let settled_after = is_terminal_state(&row.state)
+                && (row.reply_delivered_at.is_some()
+                    || row.from_peer_id.is_some()
+                    || row.notify_sender_session.is_empty());
+            if settled_after {
                 break;
             }
 
@@ -377,6 +391,18 @@ impl MeshReplyNotifier for OrchestrationMeshReplyNotifier {
             .local_mesh_peers
             .local_sender_for_message(&target.message_id)
         {
+            let claimed = sqlx::query(
+                "UPDATE mesh_agent_messages SET reply_delivered_at = NOW() \
+                 WHERE message_id = $1 AND reply_delivered_at IS NULL",
+            )
+            .bind(&target.message_id)
+            .execute(&self.state.pool)
+            .await
+            .map(|res| res.rows_affected() == 1)
+            .unwrap_or(false);
+            if !claimed {
+                return;
+            }
             notify_local_sender(
                 &self.state,
                 &from_local_peer_id,

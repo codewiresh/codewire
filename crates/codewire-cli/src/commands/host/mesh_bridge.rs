@@ -1,6 +1,8 @@
 //! In-process `cw-api.sock` and `MeshPeerService` bridge integration for
 //! Mesh-attached Trusted Local Hosts (`_host-daemon`, #7478).
 
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,24 +11,27 @@ use codewire_local_vmm::host_mesh_peer_bridge::{
     BoxFuture, HostMeshPeerBackend, serve_host_mesh_peer_bridge,
 };
 use codewire_local_vmm::local_mesh_guest::{
-    LocalMeshGuestError, exec_daemon_command_from_channel, is_daemon_session_running,
-    launch_daemon_session, select_terminal_daemon_session,
+    LocalMeshGuestError, is_daemon_session_running, launch_daemon_session,
+    select_terminal_daemon_session,
 };
 use codewire_local_vmm::mesh_ingress::MeshAttachment;
 use codewire_proto::codewire::v1 as proto;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
     HostEnvironment, OsEnv, REQUEST_TIMEOUT, ResolvePaths, check_socket_path, connect_host,
-    connect_host_channel, read_private,
+    read_private,
 };
 use crate::commands::sessions::agents::{
     deliver_host_managed_message, deliver_host_mesh_reply, host_peer_sessions,
     read_host_managed_record, read_host_self_inbox,
 };
 
-const EXEC_CHANNEL_TIMEOUT: Duration = Duration::from_secs(310);
+const DEFAULT_HOST_EXEC_TIMEOUT_SECONDS: u32 = 60;
+const MAX_HOST_EXEC_TIMEOUT_SECONDS: u32 = 300;
+const MAX_HOST_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub(super) struct HostMeshBridgeGuard {
     stop_tx: watch::Sender<bool>,
@@ -101,12 +106,145 @@ struct HostDaemonMeshBackend {
 }
 
 impl HostDaemonMeshBackend {
-    fn resolve_working_dir(&self, requested: &str) -> String {
+    fn resolve_working_dir(&self, requested: &str) -> PathBuf {
         let trimmed = requested.trim();
         if trimmed.is_empty() {
-            self.environment.path.to_string_lossy().into_owned()
+            self.environment.path.clone()
         } else {
-            trimmed.to_owned()
+            let candidate = Path::new(trimmed);
+            if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                self.environment.path.join(candidate)
+            }
+        }
+    }
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0_u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = cap.saturating_sub(out.len());
+        if remaining == 0 {
+            truncated = true;
+            continue;
+        }
+        let take = n.min(remaining);
+        out.extend_from_slice(&buf[..take]);
+        if take < n {
+            truncated = true;
+        }
+    }
+    Ok((out, truncated))
+}
+
+async fn exec_host_peer_command(
+    environment: &HostEnvironment,
+    command: Vec<String>,
+    working_dir: PathBuf,
+    timeout_seconds: u32,
+) -> Result<proto::ExecMeshPeerCommandResponse, LocalMeshGuestError> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    if command.is_empty() || command[0].trim().is_empty() {
+        return Err(LocalMeshGuestError::BadRequest(
+            "command is required".into(),
+        ));
+    }
+    let timeout_secs = if timeout_seconds == 0 {
+        DEFAULT_HOST_EXEC_TIMEOUT_SECONDS
+    } else {
+        timeout_seconds.min(MAX_HOST_EXEC_TIMEOUT_SECONDS)
+    };
+
+    let mut cmd = crate::process::tokio_command(&command[0], &[]);
+    cmd.args(&command[1..])
+        .current_dir(&working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0)
+        .env_remove("CW_ENVIRONMENT")
+        .env_remove("CW_SESSION_ID")
+        .env(
+            crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV,
+            environment.root().join("cw-api.sock"),
+        );
+
+    let mut child = cmd.spawn().map_err(|err| {
+        LocalMeshGuestError::Upstream(format!("peer command failed to start: {err}"))
+    })?;
+    let pid = child.id();
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| LocalMeshGuestError::Upstream("peer command stdout unavailable".into()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| LocalMeshGuestError::Upstream("peer command stderr unavailable".into()))?;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(u64::from(timeout_secs)), async {
+        let (stdout_res, stderr_res, status) = tokio::join!(
+            read_bounded_pipe(stdout_pipe, MAX_HOST_EXEC_OUTPUT_BYTES),
+            read_bounded_pipe(stderr_pipe, MAX_HOST_EXEC_OUTPUT_BYTES),
+            child.wait()
+        );
+        let status = status.map_err(|err| {
+            LocalMeshGuestError::Upstream(format!("peer command wait failed: {err}"))
+        })?;
+        let (stdout_bytes, out_trunc) = stdout_res.map_err(|err| {
+            LocalMeshGuestError::Upstream(format!("peer command stdout read failed: {err}"))
+        })?;
+        let (mut stderr_bytes, err_trunc) = stderr_res.map_err(|err| {
+            LocalMeshGuestError::Upstream(format!("peer command stderr read failed: {err}"))
+        })?;
+        let mut truncated = out_trunc || err_trunc;
+        let remaining_for_stderr = MAX_HOST_EXEC_OUTPUT_BYTES.saturating_sub(stdout_bytes.len());
+        if stderr_bytes.len() > remaining_for_stderr {
+            stderr_bytes.truncate(remaining_for_stderr);
+            truncated = true;
+        }
+        let exit_code = status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+            .unwrap_or(1);
+        Ok(proto::ExecMeshPeerCommandResponse {
+            exit_code,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+            truncated,
+            ..Default::default()
+        })
+    })
+    .await;
+
+    match outcome {
+        Ok(res) => res,
+        Err(_) => {
+            if let Some(group) = pid
+                .and_then(|raw| i32::try_from(raw).ok())
+                .filter(|&raw| raw > 1)
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                // Process group may already have exited between timeout and signal delivery.
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            // Child may already have exited once its process group received SIGKILL.
+            let _ = child.kill().await;
+            Err(LocalMeshGuestError::Timeout(
+                "peer command timed out".into(),
+            ))
         }
     }
 }
@@ -249,17 +387,8 @@ impl HostMeshPeerBackend for HostDaemonMeshBackend {
                 }
                 Kind::ExecCommand(req) => {
                     let working_dir = self.resolve_working_dir(&req.working_dir);
-                    let (channel, token) =
-                        connect_host_channel(&self.environment, EXEC_CHANNEL_TIMEOUT)
-                            .await
-                            .map_err(|err| {
-                                LocalMeshGuestError::Upstream(format!(
-                                    "host daemon channel unavailable: {err}"
-                                ))
-                            })?;
-                    let resp = exec_daemon_command_from_channel(
-                        channel,
-                        &token,
+                    let resp = exec_host_peer_command(
+                        &self.environment,
                         req.command,
                         working_dir,
                         req.timeout_seconds,
@@ -268,7 +397,10 @@ impl HostMeshPeerBackend for HostDaemonMeshBackend {
                     Ok(Some(Output::ExecCommand(Box::new(resp))))
                 }
                 Kind::LaunchSession(req) => {
-                    let working_dir = self.resolve_working_dir(&req.working_dir);
+                    let working_dir = self
+                        .resolve_working_dir(&req.working_dir)
+                        .to_string_lossy()
+                        .into_owned();
                     let client = connect_host(&self.environment, REQUEST_TIMEOUT)
                         .await
                         .map_err(|err| {
@@ -397,5 +529,60 @@ mod tests {
                 "commands host must admit {allowed:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn exec_host_peer_command_runs_in_host_folder_with_socket_and_bounds_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let rt = dir.path().join("rt");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+
+        let environment = HostEnvironment {
+            id: Uuid::new_v4().to_string(),
+            name: "host-cmd-test".into(),
+            path: ws.clone(),
+            created_at: "2026-12-13T00:00:00Z".into(),
+            state: "running".into(),
+            network: Some("local:test-net".into()),
+            network_access: Some("commands".into()),
+            runtime_root: Some(rt.clone()),
+        };
+        let backend = HostDaemonMeshBackend {
+            environment: environment.clone(),
+            ceiling: LocalHostAccessCeiling::Commands,
+        };
+
+        let resolved_sub = backend.resolve_working_dir("sub");
+        let resp = exec_host_peer_command(
+            &environment,
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '%s|%s|%s' \"${PWD##*/}\" \"$CODEWIRE_SANDBOX_API_SOCKET\" \"${CW_SESSION_ID:-none}\""
+                    .into(),
+            ],
+            resolved_sub,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.exit_code, 0);
+        assert!(!resp.truncated);
+        assert_eq!(
+            String::from_utf8(resp.stdout).unwrap(),
+            format!("sub|{}|none", rt.join("cw-api.sock").display())
+        );
+
+        let timed_out = exec_host_peer_command(
+            &environment,
+            vec!["sh".into(), "-c".into(), "sleep 10".into()],
+            ws,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(timed_out, LocalMeshGuestError::Timeout(_)));
     }
 }

@@ -1119,7 +1119,10 @@ impl BindingStore for PgBindingStore {
                 r#"UPDATE mesh_agent_messages
                       SET state = $3,
                           settled_at = COALESCE(settled_at, NOW()),
-                          reply_delivered_at = NOW()
+                          reply_delivered_at = CASE
+                              WHEN from_peer_id IS NOT NULL THEN NOW()
+                              ELSE reply_delivered_at
+                          END
                     WHERE message_id = $1
                       AND to_peer_id = $2"#,
             )
