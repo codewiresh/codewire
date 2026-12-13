@@ -1598,6 +1598,7 @@ mod tests {
             ("CREDENTIAL_GMAIL_OAUTH_NOT_CONFIGURED", UNKNOWN, UNKNOWN),
             ("CREDENTIAL_SLACK_OAUTH_NOT_CONFIGURED", UNKNOWN, UNKNOWN),
             ("CREDENTIAL_NOTION_OAUTH_NOT_CONFIGURED", UNKNOWN, UNKNOWN),
+            ("CREDENTIAL_BOUND_HOST_RESERVED", UNKNOWN, UNKNOWN),
             // After the challenge the service names a new credential after the
             // GitHub login, which has no `/`, so only the requested name can
             // reserve a provider.

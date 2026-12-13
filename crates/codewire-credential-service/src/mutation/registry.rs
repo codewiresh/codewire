@@ -2,7 +2,8 @@
 //! docs/dev/SECRETS-AND-CREDENTIALS.md, "Registry (Docker/OCI) credentials (#5967)").
 
 use codewire_access::{
-    CredentialMetadata, RegistryBinding, ReservedHosts, StoredRegistryBinding, registry_preset,
+    BindingError, CredentialMetadata, RegistryBinding, RegistryBindingError, ReservedHosts,
+    StoredRegistryBinding, registry_preset,
 };
 use codewire_protected_store::ProtectedValue;
 use codewire_server_core::auth::CredentialMutationAuthority;
@@ -93,6 +94,13 @@ impl CredentialMutationOwner {
     }
 }
 
+fn map_registry_binding_error(error: RegistryBindingError) -> Error {
+    match error {
+        RegistryBindingError::Binding(BindingError::DeploymentHost(_)) => Error::BoundHostReserved,
+        _ => Error::InvalidInput,
+    }
+}
+
 /// Normalize and validate a registry binding from explicit hosts/endpoint or a
 /// named built-in preset (`docker-hub`, `ghcr`). Presets are validated strictly
 /// and canonicalized into exact host + endpoint strings stored at creation.
@@ -132,8 +140,12 @@ fn resolve_registry_binding(
                 token_endpoint: trimmed_endpoint.or_else(|| expected.token_endpoint.clone()),
                 preset: Some(preset_def.name.to_owned()),
             };
-            let parsed_explicit = explicit.parse(reserved).map_err(|_| Error::InvalidInput)?;
-            let parsed_expected = expected.parse(reserved).map_err(|_| Error::InvalidInput)?;
+            let parsed_explicit = explicit
+                .parse(reserved)
+                .map_err(map_registry_binding_error)?;
+            let parsed_expected = expected
+                .parse(reserved)
+                .map_err(map_registry_binding_error)?;
             if parsed_explicit != parsed_expected {
                 return Err(Error::InvalidInput);
             }
@@ -152,7 +164,9 @@ fn resolve_registry_binding(
         }
     };
 
-    let parsed = candidate.parse(reserved).map_err(|_| Error::InvalidInput)?;
+    let parsed = candidate
+        .parse(reserved)
+        .map_err(map_registry_binding_error)?;
     let mut canonical = StoredRegistryBinding::from(&parsed);
     canonical.preset = candidate.preset;
     Ok(canonical)
@@ -269,5 +283,19 @@ mod tests {
             with_token.token_endpoint.as_deref(),
             Some("https://auth.example.com/v2/token")
         );
+    }
+
+    #[test]
+    fn resolve_registry_binding_distinguishes_deployment_reserved_hosts() {
+        let reserved = ReservedHosts::new(["registry.internal.example.test"]).unwrap();
+        let err = resolve_registry_binding(
+            vec!["registry.internal.example.test".into()],
+            "robot".into(),
+            None,
+            None,
+            &reserved,
+        )
+        .unwrap_err();
+        assert_eq!(err, Error::BoundHostReserved);
     }
 }

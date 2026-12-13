@@ -538,6 +538,27 @@ mod tests {
                     .into_response(),
                     "/codewire.v1.CredentialMutationService/AddBoundCredential" => {
                         let req = AddBoundCredentialRequest::decode_from_slice(&body).unwrap();
+                        if req.hosts == vec!["reserved.example.com"] {
+                            use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+                            let detail = codewire_proto::google::rpc::ErrorInfo {
+                                reason: "CREDENTIAL_BOUND_HOST_RESERVED".into(),
+                                domain: "codewire.sh".into(),
+                                ..Default::default()
+                            };
+                            let encoded = STANDARD_NO_PAD.encode(detail.encode_to_vec());
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "code": "invalid_argument",
+                                    "message": "that hostname is reserved by Codewire and cannot be bound",
+                                    "details": [{
+                                        "type": "google.rpc.ErrorInfo",
+                                        "value": encoded,
+                                    }]
+                                })),
+                            )
+                                .into_response();
+                        }
                         assert_eq!(req.name, "forgejo-api");
                         assert_eq!(req.hosts, vec!["git.example.com"]);
                         assert_eq!(req.presentation, "header");
@@ -688,7 +709,7 @@ mod tests {
             .post(format!(
                 "http://{app_addr}/settings/credentials/_actions/credentials/bound/add"
             ))
-            .headers(headers)
+            .headers(headers.clone())
             .form(&[
                 ("_csrf", csrf.as_str()),
                 ("name", "bad-openai"),
@@ -714,6 +735,40 @@ mod tests {
         assert!(
             !html.contains(SECRET_CANARY),
             "rejected bound form must never echo token"
+        );
+
+        // 3. Upstream reserved-host rejection (CREDENTIAL_BOUND_HOST_RESERVED)
+        // renders the specific reserved-host message rather than bound-invalid.
+        let upstream_reserved = client
+            .post(format!(
+                "http://{app_addr}/settings/credentials/_actions/credentials/bound/add"
+            ))
+            .headers(headers)
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("name", "reserved-host-token"),
+                ("presentation", "header"),
+                ("hosts", "reserved.example.com"),
+                ("token", SECRET_CANARY),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upstream_reserved.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let reserved_html = upstream_reserved.text().await.unwrap();
+        assert!(
+            reserved_html.contains("That hostname is reserved by Codewire and cannot be bound."),
+            "expected reserved-host feedback, got: {reserved_html}"
+        );
+        assert!(
+            !reserved_html.contains(
+                "Check the proxy-injected token name, hosts, presentation settings, and token value."
+            ),
+            "must not fall back to generic bound-invalid feedback"
+        );
+        assert!(
+            !reserved_html.contains(SECRET_CANARY),
+            "upstream-rejected bound form must never echo token"
         );
         dash_task.abort();
         api_task.abort();

@@ -3,7 +3,8 @@
 //! credentials: generic bearer and basic (#5043)").
 
 use codewire_access::{
-    CredentialMetadata, ReservedHosts, StoredBoundCredentialBinding, StoredPresentation,
+    BindingError, BoundCredentialBindingError, CredentialMetadata, ReservedHosts,
+    StoredBoundCredentialBinding, StoredPresentation,
 };
 use codewire_protected_store::ProtectedValue;
 use codewire_server_core::auth::CredentialMutationAuthority;
@@ -183,7 +184,12 @@ fn resolve_bound_binding(
         env_var: trimmed_env_var,
         prefix: trimmed_prefix,
     };
-    let parsed = candidate.parse(reserved).map_err(|_| Error::InvalidInput)?;
+    let parsed = candidate.parse(reserved).map_err(|error| match error {
+        BoundCredentialBindingError::Binding(BindingError::DeploymentHost(_)) => {
+            Error::BoundHostReserved
+        }
+        _ => Error::InvalidInput,
+    })?;
     let canonical = StoredBoundCredentialBinding::from(&parsed);
     Ok((canonical, parsed))
 }
@@ -326,5 +332,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_bound_binding_distinguishes_deployment_reserved_hosts() {
+        let reserved = ReservedHosts::new(["*.internal.example.test"]).unwrap();
+        let err = resolve_bound_binding(
+            vec!["api.internal.example.test".into()],
+            "header".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            &reserved,
+        )
+        .unwrap_err();
+        assert_eq!(err, Error::BoundHostReserved);
+
+        let provider_err = resolve_bound_binding(
+            vec!["api.openai.com".into()],
+            "header".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            &reserved,
+        )
+        .unwrap_err();
+        assert_eq!(provider_err, Error::InvalidInput);
     }
 }

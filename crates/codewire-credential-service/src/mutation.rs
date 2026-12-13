@@ -94,6 +94,8 @@ pub enum CredentialMutationError {
     AntigravitySignInExpired,
     /// A new or renamed credential's name starts with a provider id and `/`.
     NameReservesProvider,
+    /// A host-bound or registry credential named a deployment-reserved host.
+    BoundHostReserved,
     /// Gmail OAuth client credentials are not configured on this server.
     GmailOAuthNotConfigured,
     /// Slack OAuth client credentials are not configured on this server.

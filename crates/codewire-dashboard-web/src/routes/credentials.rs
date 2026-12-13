@@ -434,6 +434,7 @@ async fn bound_addition_error(
     let reason = crate::error::codewire_reason(error).ok().flatten();
     let mapped = match (error.code, reason.as_deref()) {
         (_, Some("CREDENTIAL_NAME_RESERVES_PROVIDER")) => "bound-name-reserved",
+        (_, Some("CREDENTIAL_BOUND_HOST_RESERVED")) => "bound-host-reserved",
         (ErrorCode::AlreadyExists, _) => "bound-name-exists",
         (ErrorCode::InvalidArgument, _) => "bound-invalid",
         _ => credential_error_code(error.code, None, false),

@@ -922,6 +922,10 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
             ConnectCode::InvalidArgument,
             "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
         ),
+        Error::BoundHostReserved => (
+            ConnectCode::InvalidArgument,
+            "that hostname is reserved by Codewire and cannot be bound",
+        ),
         Error::GmailOAuthNotConfigured => (
             ConnectCode::FailedPrecondition,
             "Gmail OAuth is not configured on this server; no credential was changed",
@@ -954,6 +958,7 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         Error::AntigravitySignInCodeInvalid => "CREDENTIAL_ANTIGRAVITY_SIGN_IN_CODE_INVALID",
         Error::AntigravitySignInExpired => "CREDENTIAL_ANTIGRAVITY_SIGN_IN_EXPIRED",
         Error::NameReservesProvider => "CREDENTIAL_NAME_RESERVES_PROVIDER",
+        Error::BoundHostReserved => "CREDENTIAL_BOUND_HOST_RESERVED",
         Error::GmailOAuthNotConfigured => "CREDENTIAL_GMAIL_OAUTH_NOT_CONFIGURED",
         Error::SlackOAuthNotConfigured => "CREDENTIAL_SLACK_OAUTH_NOT_CONFIGURED",
         Error::NotionOAuthNotConfigured => "CREDENTIAL_NOTION_OAUTH_NOT_CONFIGURED",
@@ -1074,6 +1079,11 @@ mod tests {
             (
                 Error::NameReservesProvider,
                 "CREDENTIAL_NAME_RESERVES_PROVIDER",
+                connectrpc::ErrorCode::InvalidArgument,
+            ),
+            (
+                Error::BoundHostReserved,
+                "CREDENTIAL_BOUND_HOST_RESERVED",
                 connectrpc::ErrorCode::InvalidArgument,
             ),
         ] {
