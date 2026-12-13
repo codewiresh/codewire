@@ -389,30 +389,232 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
            LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan"#;
 
-/// Locks an active organization row (`FOR SHARE OF o` or `FOR UPDATE OF o`)
-/// and loads its quota/plan admission state in one round trip. Returns `None`
-/// when the organization is missing or no longer `active`.
+/// Acquires the per-organization transaction-scoped quota admission advisory
+/// lock so concurrent finite-quota creates, starts, and resizes serialize
+/// atomically without placing `FOR UPDATE` (`LockTupleExclusive`) on
+/// `public.organizations` (which would otherwise block `FOR KEY SHARE` child
+/// inserts such as `sandbox_audit_events` and `sandbox_running_sessions`, #7140).
+pub async fn lock_org_quota_advisory_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('org-quota-admission:' || $1, 0))")
+        .bind(org_id)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+/// Locks an organization row `FOR SHARE` (fencing organization deletion and
+/// admin/billing `FOR UPDATE` writes) and acquires the per-organization
+/// transaction-scoped quota advisory lock in the canonical
+/// `organizations FOR SHARE -> org-quota-admission` order. Returns `false`
+/// when the organization row does not exist.
+pub async fn lock_org_quota_admission_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM organizations WHERE id = $1 FOR SHARE")
+            .bind(org_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+    lock_org_quota_advisory_in(transaction, org_id).await?;
+    Ok(true)
+}
+
+/// Locks an active organization row (`FOR SHARE OF o`) and loads its
+/// quota/plan admission state in one round trip. When `lock_mode` is
+/// [`OrgLockMode::Update`], also acquires the per-organization quota
+/// admission advisory lock so finite-quota creates serialize atomically
+/// without taking `organizations FOR UPDATE`. Returns `None` when the
+/// organization is missing or no longer `active`.
 pub async fn lock_active_org_quota_state_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
     lock_mode: OrgLockMode,
 ) -> Result<Option<OrgQuotaState>, sqlx::Error> {
-    let sql = match lock_mode {
-        OrgLockMode::Share => {
-            format!(
-                "{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1 AND o.deletion_state = 'active' FOR SHARE OF o"
-            )
-        }
-        OrgLockMode::Update => {
-            format!(
-                "{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1 AND o.deletion_state = 'active' FOR UPDATE OF o"
-            )
-        }
-    };
-    sqlx::query_as(&sql)
+    let sql = format!(
+        "{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1 AND o.deletion_state = 'active' FOR SHARE OF o"
+    );
+    let state: Option<OrgQuotaState> = sqlx::query_as(&sql)
         .bind(org_id)
         .fetch_optional(&mut **transaction)
-        .await
+        .await?;
+    if state.is_some() && lock_mode == OrgLockMode::Update {
+        lock_org_quota_advisory_in(transaction, org_id).await?;
+    }
+    Ok(state)
+}
+
+/// Combined single-round-trip owner, organization, membership, and optional
+/// generated-name advisory lock state loaded at the start of environment
+/// create (`TX1`, #7140).
+#[derive(Debug, Clone)]
+pub struct CreateOwnersAdmission {
+    pub user_active: bool,
+    pub org_state: Option<OrgQuotaState>,
+    pub member_locked: bool,
+    pub candidate_name_locked: bool,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct CombinedCreateAdmissionRow {
+    user_active: bool,
+    org_found: bool,
+    member_locked: bool,
+    candidate_name_locked: bool,
+    suspended: Option<bool>,
+    cloud_waiting: Option<bool>,
+    rate_card: Option<String>,
+    slug: Option<String>,
+    sub_status: Option<String>,
+    plan_key: Option<String>,
+    plan_display_name: Option<String>,
+    max_concurrent_sandboxes: Option<i32>,
+    max_vcpu: Option<i32>,
+    max_memory_gib: Option<i32>,
+    max_disk_gib: Option<i32>,
+    quota_max_environments: Option<i32>,
+    quota_max_sandbox: Option<i32>,
+    quota_max_cpu_millicores: Option<i32>,
+    quota_max_memory_mb: Option<i32>,
+    dedicated_cpu: Option<bool>,
+    systemd_environments_enabled: Option<bool>,
+}
+
+/// Acquires `users FOR SHARE` (via `codewire_platform_lock_owner`),
+/// `organizations FOR SHARE OF o`, optional `org_members FOR SHARE`, and an
+/// optional non-blocking generated-name advisory lock in one Postgres
+/// round-trip while preserving the global `user -> organization -> org_members`
+/// lock order via `AS MATERIALIZED` CTEs (#7140).
+///
+/// When `lock_mode` is [`OrgLockMode::Update`], follows up with the
+/// per-organization quota admission advisory lock so subsequent usage counts
+/// run on a fresh `READ COMMITTED` snapshot after serialization.
+pub async fn lock_create_owners_and_quota_state_combined_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    org_id: &str,
+    lock_mode: OrgLockMode,
+    lock_member: bool,
+    candidate_generated_name: Option<&str>,
+) -> Result<CreateOwnersAdmission, sqlx::Error> {
+    let row: CombinedCreateAdmissionRow = sqlx::query_as(
+        r#"WITH user_lock AS MATERIALIZED (
+               SELECT public.codewire_platform_lock_owner('user', $2::text) AS active
+           ),
+           org_row AS MATERIALIZED (
+               SELECT o.suspended_at IS NOT NULL AS suspended,
+                      o.cloud_activated_at IS NULL AS cloud_waiting,
+                      o.rate_card,
+                      o.slug,
+                      os.status AS sub_status,
+                      d.plan_key,
+                      d.display_name AS plan_display_name,
+                      d.max_concurrent_sandboxes,
+                      d.max_vcpu,
+                      d.max_memory_gib,
+                      d.max_disk_gib,
+                      q.max_concurrent_environments AS quota_max_environments,
+                      q.max_concurrent_sandbox AS quota_max_sandbox,
+                      q.max_cpu_millicores AS quota_max_cpu_millicores,
+                      q.max_memory_mb AS quota_max_memory_mb,
+                      o.dedicated_cpu,
+                      o.systemd_environments_enabled
+                 FROM organizations o
+                 LEFT JOIN environment_quotas q ON q.org_id = o.id
+                 LEFT JOIN org_subscriptions os ON os.org_id = o.id
+                 LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+                WHERE o.id = $1
+                  AND o.deletion_state = 'active'
+                  AND EXISTS (SELECT 1 FROM user_lock WHERE active)
+                  FOR SHARE OF o
+           ),
+           member_lock AS MATERIALIZED (
+               SELECT m.id
+                 FROM org_members m
+                WHERE $3::boolean
+                  AND m.user_id = $2
+                  AND m.org_id = $1
+                  AND EXISTS (SELECT 1 FROM org_row)
+                  FOR SHARE OF m
+           )
+           SELECT (SELECT active FROM user_lock) AS user_active,
+                  (o.rate_card IS NOT NULL) AS org_found,
+                  EXISTS (SELECT 1 FROM member_lock) AS member_locked,
+                  CASE
+                      WHEN $4::text IS NOT NULL AND o.rate_card IS NOT NULL
+                           AND (NOT $3::boolean OR EXISTS (SELECT 1 FROM member_lock))
+                      THEN pg_try_advisory_xact_lock(
+                          hashtextextended('environment-name:' || length($1)::text || ':' || $1 || ':' || $4, 0)
+                      )
+                      ELSE false
+                  END AS candidate_name_locked,
+                  o.suspended,
+                  o.cloud_waiting,
+                  o.rate_card,
+                  o.slug,
+                  o.sub_status,
+                  o.plan_key,
+                  o.plan_display_name,
+                  o.max_concurrent_sandboxes,
+                  o.max_vcpu,
+                  o.max_memory_gib,
+                  o.max_disk_gib,
+                  o.quota_max_environments,
+                  o.quota_max_sandbox,
+                  o.quota_max_cpu_millicores,
+                  o.quota_max_memory_mb,
+                  o.dedicated_cpu,
+                  o.systemd_environments_enabled
+             FROM (SELECT 1) AS _one
+             LEFT JOIN org_row o ON true"#,
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(lock_member)
+    .bind(candidate_generated_name)
+    .fetch_one(&mut **transaction)
+    .await?;
+
+    let org_state = if row.org_found {
+        Some(OrgQuotaState {
+            suspended: row.suspended.unwrap_or(false),
+            cloud_waiting: row.cloud_waiting.unwrap_or(false),
+            rate_card: row.rate_card.unwrap_or_default(),
+            slug: row.slug.unwrap_or_default(),
+            sub_status: row.sub_status,
+            plan_key: row.plan_key,
+            plan_display_name: row.plan_display_name,
+            max_concurrent_sandboxes: row.max_concurrent_sandboxes,
+            max_vcpu: row.max_vcpu,
+            max_memory_gib: row.max_memory_gib,
+            max_disk_gib: row.max_disk_gib,
+            quota_max_environments: row.quota_max_environments,
+            quota_max_sandbox: row.quota_max_sandbox,
+            quota_max_cpu_millicores: row.quota_max_cpu_millicores,
+            quota_max_memory_mb: row.quota_max_memory_mb,
+            dedicated_cpu: row.dedicated_cpu.unwrap_or(false),
+            systemd_environments_enabled: row.systemd_environments_enabled.unwrap_or(false),
+        })
+    } else {
+        None
+    };
+
+    if org_state.is_some() && lock_mode == OrgLockMode::Update {
+        lock_org_quota_advisory_in(transaction, org_id).await?;
+    }
+
+    Ok(CreateOwnersAdmission {
+        user_active: row.user_active,
+        org_state,
+        member_locked: row.member_locked,
+        candidate_name_locked: row.candidate_name_locked,
+    })
 }
 
 async fn load_org_quota_state(

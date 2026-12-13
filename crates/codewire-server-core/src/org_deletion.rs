@@ -28,9 +28,12 @@ pub use admin::{
     OrganizationDeletionPlan, OrganizationDeletionState, begin_admin_organization_deletion_in,
     organization_deletion_plan,
 };
-use lease_admission::{admit_mutation_lease_in, admit_mutation_lease_on};
+use lease_admission::{
+    admit_environment_runtime_mutation_lease_on, admit_mutation_lease_in, admit_mutation_lease_on,
+};
 pub use lease_handle::{
-    OrganizationMutationLeaseHandle, run_organization_runtime_mutation_with_lease,
+    OrganizationMutationLeaseHandle, run_deferred_organization_runtime_mutation_with_lease,
+    run_organization_runtime_mutation_with_lease,
 };
 
 const DELETION_REQUESTED_ACTION: &str = "org.deletion_requested";
@@ -837,39 +840,7 @@ pub async fn acquire_environment_runtime_mutation_lease(
     organization_id: &str,
     environment_id: &str,
 ) -> Result<OrganizationMutationLease, AppError> {
-    let lease = admit_organization_mutation_lease(
-        pool,
-        organization_id,
-        OrganizationMutationClass::EnvironmentRuntimeDispatch,
-        Some(environment_id),
-    )
-    .await?;
-    let mutable: Option<bool> = sqlx::query_scalar(
-        r#"SELECT state NOT IN ('destroying', 'destroyed')
-                  AND desired_state <> 'destroyed'
-                  AND external_cleanup_completed_at IS NULL
-           FROM environments
-           WHERE id = $1 AND org_id = $2"#,
-    )
-    .bind(environment_id)
-    .bind(organization_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(AppError::from)?;
-    match mutable {
-        Some(true) => {}
-        Some(false) => {
-            release_organization_mutation_lease(pool, &lease.id).await?;
-            return Err(AppError::Conflict(
-                "environment destruction is in progress".into(),
-            ));
-        }
-        None => {
-            release_organization_mutation_lease(pool, &lease.id).await?;
-            return Err(AppError::NotFound("environment not found".into()));
-        }
-    }
-    Ok(lease)
+    admit_environment_runtime_mutation_lease_on(pool, organization_id, environment_id).await
 }
 
 async fn finish_organization_runtime_mutation<T, F>(

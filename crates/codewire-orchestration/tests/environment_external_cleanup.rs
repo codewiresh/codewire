@@ -728,3 +728,37 @@ async fn organization_wide_ambiguity_blocks_only_until_a_later_proof() {
 
     cleanup(&pool, &fixture).await;
 }
+
+/// #7140: external cleanup uses `organizations FOR SHARE` (relying on
+/// `environments FOR UPDATE` vs `acquire_environment_runtime_mutation_lease`'s
+/// `environments FOR SHARE`), so destroying one sandbox never takes
+/// `organizations FOR UPDATE` (`LockTupleExclusive`) and stalls concurrent
+/// same-organization creates, audit inserts, or billing sessions.
+#[tokio::test]
+async fn complete_external_cleanup_does_not_block_on_organizations_for_share() {
+    let Some(pool) = pool().await else { return };
+    let fixture = seed(&pool, "destroying").await;
+
+    let mut share_tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR SHARE")
+        .bind(&fixture.org_id)
+        .fetch_one(&mut *share_tx)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Service::<PgLifecycleStore>::for_pool(pool.clone()).complete_external_cleanup(
+            &fixture.env_id,
+            false,
+            proof(&pool).await,
+        ),
+    )
+    .await
+    .expect("complete_external_cleanup must not wait behind organizations FOR SHARE")
+    .unwrap();
+    assert!(cleanup_marked(&pool, &fixture.env_id).await);
+
+    share_tx.rollback().await.unwrap();
+    cleanup(&pool, &fixture).await;
+}

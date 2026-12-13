@@ -29,8 +29,9 @@ use crate::worker::activity_authority::{
     ActivityAuthority, inline_create_active_run_id, is_authority_lost,
 };
 use crate::worker::create::direct_warm::{
-    DirectWarmInsertLease, DirectWarmPoolTarget, InlineCreatedAudit, PreLeasedDirectSlot,
-    has_ready_direct_slot, match_direct_warm_pool, record_preleased_direct_slot_committed,
+    DirectWarmInsertLease, DirectWarmPoolTarget, DirectWarmPreleasePlan, InlineCreatedAudit,
+    PreLeasedDirectSlot, has_ready_direct_slot, match_direct_warm_pool,
+    prepare_direct_warm_prelease_plan, record_preleased_direct_slot_committed,
     try_claim_and_lease_direct_slot_in_tx, try_direct_warm_create,
     try_direct_warm_create_preleased,
 };
@@ -209,6 +210,56 @@ impl InlineWarmPrefetch {
             None => Self::standard(None, preset_template_config),
         }
     }
+}
+
+/// Builds a candidate generation-0 [`EnvironmentRow`] in memory before the
+/// combined plain `TX1` insert+lease CTE executes (#7140).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_plain_inline_row_for_insert(
+    env_id: &str,
+    org_id: &str,
+    created_by: &str,
+    preset_id: Option<&str>,
+    env_type: &str,
+    cpu_millicores: i32,
+    memory_mb: i32,
+    disk_gb: i32,
+    isolation_tier: &str,
+    ttl_seconds: Option<i32>,
+    org_state: &OrgQuotaState,
+    runtime: &RecordedRuntime,
+    project_spec: &codewire_project::ProjectSpec,
+) -> Option<Box<EnvironmentRow>> {
+    EnvironmentRow::from_plain_inline_create(PlainInlineEnvironmentInput {
+        id: env_id.to_owned(),
+        org_id: org_id.to_owned(),
+        created_by: created_by.to_owned(),
+        preset_id: preset_id.map(str::to_owned),
+        env_type: env_type.to_owned(),
+        state: "pending".to_owned(),
+        desired_state: "started".to_owned(),
+        cpu_millicores,
+        memory_mb,
+        disk_gb,
+        isolation_tier: isolation_tier.to_owned(),
+        dedicated_cpu: org_state.dedicated_cpu(),
+        systemd_workspace: runtime.systemd_workspace,
+        runtime_profile: runtime.profile.clone(),
+        systemd_environments_enabled: org_state.systemd_environments_enabled(),
+        ttl_seconds,
+        project_spec: project_spec.clone(),
+    })
+    .map(Box::new)
+}
+
+/// Resolves a [`DirectWarmPreleasePlan`] in memory for the combined single-CTE
+/// plain direct-warm `TX1` insert (#7140).
+pub(super) fn prepare_prelease_plan_for_insert(
+    inline_row: Option<Box<EnvironmentRow>>,
+    plan: Option<&DirectWarmInsertPlan<'_>>,
+) -> Option<DirectWarmPreleasePlan> {
+    let (plan, row) = (plan?, inline_row?);
+    prepare_direct_warm_prelease_plan(&plan.wctx.sandbox_cfg, *row, plan.preset_template_config)
 }
 
 /// Builds a candidate generation-1 [`EnvironmentRow`] in memory from the exact

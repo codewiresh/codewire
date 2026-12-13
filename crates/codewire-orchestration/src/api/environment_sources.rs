@@ -120,9 +120,44 @@ pub(crate) async fn update_environment_sources_core(
     .await
 }
 
+/// Acquire the global `user -> organization -> org_members` lock order (plus
+/// an optional non-blocking generated-name advisory lock) in one Postgres
+/// round-trip (#7140).
+pub(crate) async fn lock_create_owners_combined_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &AuthUser,
+    organization: &str,
+    lock_mode: crate::quota::OrgLockMode,
+    lock_member: bool,
+    candidate_generated_name: Option<&str>,
+) -> AppResult<(crate::quota::OrgQuotaState, bool)> {
+    if !user.permits_organization(organization) {
+        return Err(AppError::Forbidden);
+    }
+    let admission = crate::quota::lock_create_owners_and_quota_state_combined_in(
+        tx,
+        &user.user_id,
+        organization,
+        lock_mode,
+        lock_member,
+        candidate_generated_name,
+    )
+    .await
+    .map_err(database_error)?;
+    if !admission.user_active {
+        return Err(not_found());
+    }
+    let org_state = admission.org_state.ok_or_else(not_found)?;
+    if lock_member && !admission.member_locked {
+        return Err(not_found());
+    }
+    Ok((org_state, admission.candidate_name_locked))
+}
+
 /// Acquire the global user -> organization lock order for environment create,
 /// loading the active organization's quota/plan admission state in the same
 /// query as the organization row lock.
+#[allow(dead_code)]
 pub(crate) async fn lock_create_owners_and_quota_state_in(
     tx: &mut Transaction<'_, Postgres>,
     user: &AuthUser,
@@ -228,7 +263,8 @@ pub async fn admit_create_sources_in(
 }
 
 /// Fast path for `insert_environment` when no project secrets or credential
-/// profile are selected: locks membership and runs every source/confirmation
+/// profile are selected: locks membership (unless already locked by
+/// [`lock_create_owners_combined_in`]) and runs every source/confirmation
 /// validation before the single-CTE insert that writes `environments` and
 /// `environment_access` together.
 pub(crate) async fn admit_plain_create_sources_before_insert_in(
@@ -236,12 +272,15 @@ pub(crate) async fn admit_plain_create_sources_before_insert_in(
     user: &AuthUser,
     organization: &str,
     body: &CreateEnvironmentBody,
+    member_already_locked: bool,
 ) -> AppResult<()> {
     debug_assert!(
         body.project_spec.secrets.project.is_empty() && body.project_spec.credentials.is_none(),
         "plain create source fast path requires no project secrets or credential profile"
     );
-    lock_membership_in(tx, user, organization).await?;
+    if !member_already_locked {
+        lock_membership_in(tx, user, organization).await?;
+    }
     let selection = EnvironmentSourceSelection {
         secrets: body.project_spec.secrets.clone(),
         credentials: body.project_spec.credentials.clone(),

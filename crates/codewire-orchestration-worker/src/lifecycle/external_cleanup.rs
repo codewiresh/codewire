@@ -36,7 +36,7 @@ impl PgLifecycleStore {
         let organization_id = organization_id
             .ok_or_else(|| anyhow::anyhow!("environment external cleanup target not found"))?;
         let organization_locked: Option<String> =
-            sqlx::query_scalar("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+            sqlx::query_scalar("SELECT id FROM organizations WHERE id = $1 FOR SHARE")
                 .bind(&organization_id)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -48,11 +48,18 @@ impl PgLifecycleStore {
         if let Some(authority) = &self.authority {
             authority.lock_transaction(&mut tx).await?;
         }
-        // The organization row lock above orders this statement after every
-        // committed runtime admission; a later admission sees the marker and
-        // releases itself. Only dispatches that may target this environment
-        // (its own, and organization-wide ones such as creation or leases
-        // admitted before leases recorded their environment) can block it:
+        // `organizations FOR SHARE` orders cleanup against organization
+        // deletion (`organizations FOR UPDATE`) without taking
+        // `LockTupleExclusive` on `organizations` and stalling unrelated
+        // same-organization creates, audit inserts, or billing sessions (#7140).
+        // Per-environment ordering against runtime dispatch admission is
+        // enforced by `environments FOR UPDATE` below versus the single-CTE
+        // `environments FOR SHARE` in `acquire_environment_runtime_mutation_lease`:
+        // either admission commits first (blocking this cleanup) or this marker
+        // commits first (so admission sees `external_cleanup_completed_at IS NOT NULL`
+        // and refuses with 409 Conflict). Only dispatches that may target this
+        // environment (its own, and legacy organization-wide ones with
+        // `environment_id IS NULL`) can block it:
         // - an active one may still be acting;
         // - an ambiguous one that settled after `proof` began may have acted
         //   while the proof ran, so the next attempt must prove absence again.

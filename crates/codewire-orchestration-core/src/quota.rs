@@ -8,8 +8,10 @@ use crate::errors::{coded, coded_owned};
 
 pub mod admission;
 pub use admission::{
-    OrgLockMode, OrgQuotaState, QuotaRequest, check_quota_in, check_quota_with_org_state_in,
-    lock_active_org_quota_state_in,
+    CreateOwnersAdmission, OrgLockMode, OrgQuotaState, QuotaRequest, check_quota_in,
+    check_quota_with_org_state_in, lock_active_org_quota_state_in,
+    lock_create_owners_and_quota_state_combined_in, lock_org_quota_admission_in,
+    lock_org_quota_advisory_in,
 };
 
 /// Mirrors `api.OrgEnvironmentUsage`.

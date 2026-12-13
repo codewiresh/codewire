@@ -86,6 +86,86 @@ pub enum DirectWarmInsertLease {
     NotLeased,
 }
 
+/// Precomputed direct warm-Pod claim target and metadata prepared in memory
+/// before the combined `TX1` insert+slot-lease CTE executes (#7140).
+pub struct DirectWarmPreleasePlan {
+    pub row: EnvironmentRow,
+    pub intent: RenderingIntent,
+    pub initial_bootstrap: CapturedBootstrap,
+    pub target: super::DirectWarmPoolTarget,
+    pub run_id: String,
+    pub claim_name: String,
+    pub access_ready_started_message: &'static str,
+}
+
+impl DirectWarmPreleasePlan {
+    /// Builds a [`PreLeasedDirectSlot`] once the combined `TX1` CTE leased
+    /// `slot` and inserted the environment directly in `state = 'creating'` at
+    /// generation 1.
+    pub fn into_preleased(
+        mut self,
+        pool: &sqlx::PgPool,
+        slot: WarmPoolSlotRow,
+        started: Instant,
+    ) -> anyhow::Result<PreLeasedDirectSlot> {
+        anyhow::ensure!(
+            !slot.namespace.trim().is_empty(),
+            "leased direct warm-Pod slot missing namespace"
+        );
+        let claim_elapsed = started.elapsed();
+        let authority = ActivityAuthority::from_inline_claimed(pool, &self.row.id, &self.run_id, 1);
+        self.row.state = "creating".to_owned();
+        Ok(PreLeasedDirectSlot {
+            authority,
+            row: self.row,
+            intent: self.intent,
+            slot,
+            initial_bootstrap: self.initial_bootstrap,
+            claim_elapsed,
+            accepted_at: started,
+            created_audit: None,
+        })
+    }
+}
+
+/// Computes direct warm-Pod pool eligibility and claim metadata purely in
+/// memory so `insert_environment` can fold `INSERT INTO environments`,
+/// `warm_pool_slots` leasing (`FOR UPDATE SKIP LOCKED`), and generation-1
+/// claim writes into a single Postgres CTE (#7140).
+pub fn prepare_direct_warm_prelease_plan(
+    sandbox_cfg: &SandboxWorkerCfg,
+    row: EnvironmentRow,
+    preset_template_config: Option<&(String, String)>,
+) -> Option<DirectWarmPreleasePlan> {
+    if row.env_type != "sandbox" || !sandbox_cfg.has_warm_pools_configured() {
+        return None;
+    }
+    let (image_ref, template_base) = resolve_environment_template_config_in_memory(
+        sandbox_cfg.standard_runtime.as_ref(),
+        &row,
+        preset_template_config,
+    )?;
+    let intent =
+        environment_rendering_intent(&image_ref, &template_base, &row, row.operation_generation)
+            .ok()?;
+    if validate_template_metadata(&row, &intent).is_err() {
+        return None;
+    }
+    let initial_bootstrap = pod_scope_capture(&row)?;
+    let target = match_direct_warm_pool(sandbox_cfg, &row, &image_ref, &intent)?;
+    let run_id = inline_create_active_run_id(&row.id);
+    let claim_name = direct_claim_name(&row.id);
+    Some(DirectWarmPreleasePlan {
+        row,
+        intent,
+        initial_bootstrap,
+        target,
+        run_id,
+        claim_name,
+        access_ready_started_message: ACCESS_READY_STARTED_MESSAGE,
+    })
+}
+
 /// Attempts to collapse `claim_inline_creating` and `lease_ready_slot_in_tx`
 /// directly into `insert_environment`'s open Postgres transaction on the plain
 /// direct-warm fast path.

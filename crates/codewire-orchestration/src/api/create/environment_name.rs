@@ -79,6 +79,14 @@ async fn try_lock_name(
     .await?)
 }
 
+pub(crate) async fn in_use_in(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+    name: &str,
+) -> AppResult<bool> {
+    in_use(transaction, org_id, name).await
+}
+
 async fn in_use(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,

@@ -276,10 +276,9 @@ impl Service<PgLifecycleStore> {
         }
 
         let mut tx = self.store.pool.begin().await?;
-        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
-            .bind(org_id)
-            .fetch_one(&mut *tx)
-            .await?;
+        if !crate::quota::lock_org_quota_admission_in(&mut tx, org_id).await? {
+            anyhow::bail!("organization {org_id} not found");
+        }
         // A host environment's start needs no credit or compute headroom.
         let (backend, disk_gb): (String, i32) = sqlx::query_as(
             "SELECT runtime_backend, disk_gb FROM environments WHERE id = $1 AND org_id = $2",

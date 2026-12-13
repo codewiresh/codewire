@@ -62,8 +62,9 @@ mod tx3;
 #[cfg(test)]
 pub(super) use atomic_lease::claim_and_lease_direct_slot_for_target_in_tx;
 pub use atomic_lease::{
-    DirectWarmInsertLease, InlineCreatedAudit, PreLeasedDirectSlot,
-    record_preleased_direct_slot_committed, try_claim_and_lease_direct_slot_in_tx,
+    DirectWarmInsertLease, DirectWarmPreleasePlan, InlineCreatedAudit, PreLeasedDirectSlot,
+    prepare_direct_warm_prelease_plan, record_preleased_direct_slot_committed,
+    try_claim_and_lease_direct_slot_in_tx,
 };
 #[cfg(test)]
 use tx3::{DirectCreateCommitEntries, can_fast_path_noop_setup};

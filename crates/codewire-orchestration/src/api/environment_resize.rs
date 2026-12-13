@@ -751,12 +751,7 @@ async fn begin_resize_operation_with_enforcement(
     max_memory_mb: i32,
 ) -> AppResult<(EnvironmentResizeOperation, bool)> {
     let mut tx = pool.begin().await?;
-    let org_exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
-            .bind(&params.org_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if org_exists.is_none() {
+    if !crate::quota::lock_org_quota_admission_in(&mut tx, &params.org_id).await? {
         return Err(coded(
             StatusCode::NOT_FOUND,
             "org_not_found",

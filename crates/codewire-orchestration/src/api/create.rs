@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::http::StatusCode;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org_deletion::{
-    OrganizationRuntimeMutationError, run_organization_runtime_mutation_with_lease,
+    OrganizationMutationLeaseHandle, OrganizationRuntimeMutationError,
+    run_deferred_organization_runtime_mutation_with_lease,
 };
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgPool, Row};
@@ -881,7 +882,9 @@ async fn insert_environment(
     pool: &PgPool,
     p: InsertEnvironmentParams<'_>,
 ) -> AppResult<Environment> {
-    Ok(insert_environment_with_inline_row(pool, p, None).await?.0)
+    Ok(insert_environment_with_inline_row(pool, p, None, None)
+        .await?
+        .0)
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -889,6 +892,7 @@ async fn insert_environment_with_inline_row(
     pool: &PgPool,
     p: InsertEnvironmentParams<'_>,
     direct_warm: Option<&inline_warm::DirectWarmInsertPlan<'_>>,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> AppResult<(Environment, Option<Box<inline_warm::InlineWarmPrefetch>>)> {
     let backend = p.backend();
     let project_spec = serde_json::to_value(&p.body.project_spec).map_err(|error| {
@@ -900,11 +904,12 @@ async fn insert_environment_with_inline_row(
         )
     })?;
 
-    // Only serialize same-org creates on `organizations FOR UPDATE` when an
-    // org-wide aggregate count (finite quota or host placement capacity) must
-    // be checked atomically against the insert. Otherwise `FOR SHARE` fences
-    // org deletion and every admin/billing update while letting concurrent
-    // creates run in parallel.
+    // Only serialize same-org creates on the per-organization quota admission
+    // advisory lock (`OrgLockMode::Update`, keeping `organizations FOR SHARE`)
+    // when an org-wide aggregate count (finite quota or host placement
+    // capacity) must be checked atomically against the insert. Otherwise
+    // `FOR SHARE` alone fences org deletion and every admin/billing update
+    // while letting concurrent creates run in parallel.
     let initial_lock_mode =
         if p.body.placement_host.is_some() || p.quota.has_finite_usage_limit(p.env_type, backend) {
             crate::quota::OrgLockMode::Update
@@ -919,6 +924,7 @@ async fn insert_environment_with_inline_row(
         p.quota,
         initial_lock_mode,
         direct_warm,
+        org_mutation_lease,
     ))
     .await?
     {
@@ -935,6 +941,7 @@ async fn insert_environment_with_inline_row(
                 fresh_quota,
                 crate::quota::OrgLockMode::Update,
                 direct_warm,
+                org_mutation_lease,
             ))
             .await?
             {
@@ -961,25 +968,51 @@ async fn insert_environment_attempt(
     quota: OrgQuota,
     lock_mode: crate::quota::OrgLockMode,
     direct_warm: Option<&inline_warm::DirectWarmInsertPlan<'_>>,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> AppResult<InsertEnvironmentAttempt> {
     let backend = p.backend();
     let preset_id = p.preset_id.filter(|id| !id.is_empty());
     let source_snapshot_id = p.body.source_snapshot_id.as_deref();
+    let lease_id = org_mutation_lease.map(OrganizationMutationLeaseHandle::lease_id);
+    let lease_deadline = org_mutation_lease
+        .map(OrganizationMutationLeaseHandle::deadline_seconds)
+        .unwrap_or(60);
+    let lease_incarnation =
+        org_mutation_lease.and_then(OrganizationMutationLeaseHandle::owner_incarnation);
+    let plain_create = source_snapshot_id.is_none()
+        && p.body.project_spec.secrets.project.is_empty()
+        && p.body.project_spec.credentials.is_none()
+        && p.body.network.is_none()
+        && p.body.network_policy.is_none()
+        && p.body.tailscale.is_none();
+    let candidate_generated_name = (plain_create && p.name.as_deref().is_none_or(str::is_empty))
+        .then(|| format!("env-{}", generate_short_id()));
 
-    const SQL: &str = r#"INSERT INTO environments
-            (org_id, created_by, preset_id, type, name,
-             cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
-             shutdown_at, project_spec, source_snapshot_id,
-             runtime_backend, host_id, create_request_id, idle_stop_seconds,
-             systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-             labels, visibility,
-             parent_environment_id, root_environment_id,
-             spawn_depth, spawn_max_depth, spawn_max_children)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-             $24, $25, $26, $27, $28)
-         RETURNING id"#;
+    const SQL: &str = r#"WITH env_ins AS (
+            INSERT INTO environments
+                (org_id, created_by, preset_id, type, name,
+                 cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
+                 shutdown_at, project_spec, source_snapshot_id,
+                 runtime_backend, host_id, create_request_id, idle_stop_seconds,
+                 systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+                 labels, visibility,
+                 parent_environment_id, root_environment_id,
+                 spawn_depth, spawn_max_depth, spawn_max_children)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
+                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+                 $24, $25, $26, $27, $28)
+             RETURNING id
+         ),
+         lease_ins AS (
+             INSERT INTO organization_mutation_leases
+                 (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
+             SELECT $29, $1, 'environment_runtime_dispatch',
+                    NOW() + ($30 * INTERVAL '1 second'), env_ins.id, $31
+               FROM env_ins
+              WHERE $29::text IS NOT NULL
+         )
+         SELECT id FROM env_ins"#;
     let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
         pool.clone(),
         codewire_access::builtin_provider_catalog(),
@@ -988,16 +1021,19 @@ async fn insert_environment_attempt(
         .begin_transaction()
         .await
         .map_err(crate::access_profiles::profile_error)?;
-    let org_state = super::environment_sources::lock_create_owners_and_quota_state_in(
-        &mut transaction,
-        p.user,
-        p.org_id,
-        lock_mode,
-    )
-    .await?;
+    let (org_state, candidate_name_locked) =
+        super::environment_sources::lock_create_owners_combined_in(
+            &mut transaction,
+            p.user,
+            p.org_id,
+            lock_mode,
+            plain_create,
+            candidate_generated_name.as_deref(),
+        )
+        .await?;
     // If an admin/billing update tightened rate_card, plan, or quotas after
     // `admission_quota` ran, roll back the FOR SHARE transaction cleanly and
-    // retry under FOR UPDATE rather than upgrading the lock in-place.
+    // retry with the per-organization quota admission advisory lock.
     if lock_mode == crate::quota::OrgLockMode::Share
         && org_state.requires_exclusive_org_lock(p.env_type, backend)
     {
@@ -1027,8 +1063,6 @@ async fn insert_environment_attempt(
         )
         .await?;
     }
-    let name =
-        environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?;
     let host_id = placed_host(&mut transaction, p, source_snapshot_id.is_some()).await?;
     let snapshot = match source_snapshot_id {
         Some(snapshot_id) => {
@@ -1046,99 +1080,89 @@ async fn insert_environment_attempt(
     };
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) =
         timeouts::resolve(p.body, snapshot, &p.runtime.profile)?;
-    let plain_create = source_snapshot_id.is_none()
-        && p.body.project_spec.secrets.project.is_empty()
-        && p.body.project_spec.credentials.is_none()
-        && p.body.network.is_none()
-        && p.body.network_policy.is_none()
-        && p.body.tailscale.is_none();
     let (environment, prefetch) = if plain_create {
         super::environment_sources::admit_plain_create_sources_before_insert_in(
             &mut transaction,
             p.user,
             p.org_id,
             p.body,
+            true,
         )
         .await?;
-        let mut environment = if host_id.is_none()
+        let combined_result = if candidate_name_locked
+            && host_id.is_none()
             && (preset_id.is_none() || p.preset_name.is_some())
+            && let (Some(plan), Some(candidate_name)) =
+                (direct_warm, candidate_generated_name.as_deref())
         {
-            // A brand-new plain K8s environment has zero child rows in any of
-            // the 11 joined tables (`hosts`, `sandbox_environment_backend`,
-            // `platform_environment_access_bindings`, mesh, network policy,
-            // egress enforcement, or tailscale). Returning only the DB-default
-            // columns from `env_ins` avoids an 11-table LEFT JOIN on every
-            // insert while preserving exact field parity (#7140).
-            const PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
-                   INSERT INTO environments
-                       (org_id, created_by, preset_id, type, name,
-                        cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
-                        shutdown_at, project_spec, source_snapshot_id,
-                        runtime_backend, host_id, create_request_id, idle_stop_seconds,
-                        systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-                        labels, visibility,
-                        parent_environment_id, root_environment_id,
-                        spawn_depth, spawn_max_depth, spawn_max_children)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                        CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-                        $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                        $24, $25, $26, $27, $28)
-                    RETURNING id, state, desired_state, recoverable, state_changed_at,
-                              retry_count, environment_operation_generation, shutdown_at,
-                              total_running_seconds, created_at, protected
-               ),
-               access_ins AS (
-                   INSERT INTO environment_access (environment_id, user_id, permission, granted_by)
-                   SELECT id, $2, 'owner', $2 FROM env_ins
-               )
-               SELECT id, state, desired_state, recoverable, state_changed_at,
-                      retry_count, environment_operation_generation, shutdown_at,
-                      total_running_seconds, created_at, protected
-                 FROM env_ins"#;
-            let row = sqlx::query(PLAIN_INSERT_SQL)
-                .bind(p.org_id)
-                .bind(&p.user.user_id)
-                .bind(preset_id)
-                .bind(p.env_type)
-                .bind(&name)
-                .bind(p.cpu_millicores)
-                .bind(p.memory_mb)
-                .bind(p.disk_gb)
-                .bind(p.isolation_tier)
-                .bind(p.ttl_seconds)
-                .bind(p.ttl_seconds)
-                .bind(project_spec)
-                .bind(source_snapshot_id)
-                .bind(backend.as_str())
-                .bind(host_id.as_deref())
-                .bind(p.body.request_id.as_deref())
-                .bind(idle_stop_seconds)
-                .bind(p.runtime.systemd_workspace)
-                .bind(&p.runtime.profile)
-                .bind(idle_suspend_seconds)
-                .bind(idle_hibernate_seconds)
-                .bind(sqlx::types::Json(&p.body.labels))
-                .bind(p.body.visibility.as_str())
-                .bind(p.body.spawn.parent_environment_id.as_deref())
-                .bind(p.body.spawn.root_environment_id.as_deref())
-                .bind(p.body.spawn.spawn_depth)
-                .bind(p.body.spawn.spawn_max_depth)
-                .bind(p.body.spawn.spawn_max_children)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(insert_refused)?;
-            build_plain_inserted_environment(
-                &row,
-                p,
+            let env_id = uuid::Uuid::new_v4().to_string();
+            let inline_row = inline_warm::build_plain_inline_row_for_insert(
+                &env_id,
+                p.org_id,
+                &p.user.user_id,
                 preset_id,
-                name,
-                idle_stop_seconds,
-                idle_suspend_seconds,
-                idle_hibernate_seconds,
-            )?
+                p.env_type,
+                p.cpu_millicores,
+                p.memory_mb,
+                p.disk_gb,
+                p.isolation_tier,
+                p.ttl_seconds,
+                &org_state,
+                &p.runtime,
+                &p.body.project_spec,
+            );
+            if let Some(prelease) =
+                inline_warm::prepare_prelease_plan_for_insert(inline_row, Some(plan))
+            {
+                match fast_insert::try_combined_plain_direct_warm_insert(
+                    &mut transaction,
+                    p,
+                    project_spec,
+                    preset_id,
+                    candidate_name.to_owned(),
+                    idle_stop_seconds,
+                    idle_suspend_seconds,
+                    idle_hibernate_seconds,
+                    plan,
+                    prelease,
+                    org_mutation_lease,
+                )
+                .await?
+                {
+                    fast_insert::CombinedPlainDirectInsert::Inserted {
+                        environment,
+                        prefetch,
+                    } => Some((*environment, prefetch)),
+                    fast_insert::CombinedPlainDirectInsert::NameTaken => None,
+                }
+            } else {
+                None
+            }
         } else {
-            let sql = format!(
-                r#"WITH env_ins AS (
+            None
+        };
+        if let Some((environment, prefetch)) = combined_result {
+            (environment, prefetch)
+        } else {
+            let name = if candidate_name_locked
+                && let Some(candidate_name) = candidate_generated_name
+                && !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
+            {
+                candidate_name
+            } else {
+                environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref())
+                    .await?
+            };
+            let mut environment = if host_id.is_none()
+                && (preset_id.is_none() || p.preset_name.is_some())
+            {
+                // A brand-new plain K8s environment has zero child rows in any of
+                // the 11 joined tables (`hosts`, `sandbox_environment_backend`,
+                // `platform_environment_access_bindings`, mesh, network policy,
+                // egress enforcement, or tailscale). Returning only the DB-default
+                // columns from `env_ins` avoids an 11-table LEFT JOIN on every
+                // insert while preserving exact field parity (#7140).
+                const PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
                        INSERT INTO environments
                            (org_id, created_by, preset_id, type, name,
                             cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
@@ -1152,67 +1176,161 @@ async fn insert_environment_attempt(
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                             $24, $25, $26, $27, $28)
-                        RETURNING *
+                        RETURNING id, state, desired_state, recoverable, state_changed_at,
+                                  retry_count, environment_operation_generation, shutdown_at,
+                                  total_running_seconds, created_at, protected
                    ),
                    access_ins AS (
                        INSERT INTO environment_access (environment_id, user_id, permission, granted_by)
                        SELECT id, $2, 'owner', $2 FROM env_ins
+                   ),
+                   lease_ins AS (
+                       INSERT INTO organization_mutation_leases
+                           (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
+                       SELECT $29, $1, 'environment_runtime_dispatch',
+                              NOW() + ($30 * INTERVAL '1 second'), env_ins.id, $31
+                         FROM env_ins
+                        WHERE $29::text IS NOT NULL
                    )
-                   SELECT {ENV_SELECT_COLS} FROM env_ins e {ENV_SELECT_JOINS}"#
-            );
-            let row = sqlx::query(&sql)
-                .bind(p.org_id)
-                .bind(&p.user.user_id)
-                .bind(preset_id)
-                .bind(p.env_type)
-                .bind(&name)
-                .bind(p.cpu_millicores)
-                .bind(p.memory_mb)
-                .bind(p.disk_gb)
-                .bind(p.isolation_tier)
-                .bind(p.ttl_seconds)
-                .bind(p.ttl_seconds)
-                .bind(project_spec)
-                .bind(source_snapshot_id)
-                .bind(backend.as_str())
-                .bind(host_id.as_deref())
-                .bind(p.body.request_id.as_deref())
-                .bind(idle_stop_seconds)
-                .bind(p.runtime.systemd_workspace)
-                .bind(&p.runtime.profile)
-                .bind(idle_suspend_seconds)
-                .bind(idle_hibernate_seconds)
-                .bind(sqlx::types::Json(&p.body.labels))
-                .bind(p.body.visibility.as_str())
-                .bind(p.body.spawn.parent_environment_id.as_deref())
-                .bind(p.body.spawn.root_environment_id.as_deref())
-                .bind(p.body.spawn.spawn_depth)
-                .bind(p.body.spawn.spawn_max_depth)
-                .bind(p.body.spawn.spawn_max_children)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(insert_refused)?;
-            scan_environment(&row)?
-        };
-        let prefetch = if host_id.is_none() {
-            let inline_row = inline_warm::build_plain_inline_row(
-                &environment,
-                &org_state,
-                &p.runtime,
-                &p.body.project_spec,
-            );
-            inline_warm::try_prelease_in_insert_tx(
-                &mut transaction,
-                &mut environment,
-                inline_row,
-                direct_warm,
-            )
-            .await?
-        } else {
-            None
-        };
-        (environment, prefetch)
+                   SELECT id, state, desired_state, recoverable, state_changed_at,
+                          retry_count, environment_operation_generation, shutdown_at,
+                          total_running_seconds, created_at, protected
+                     FROM env_ins"#;
+                let row = sqlx::query(PLAIN_INSERT_SQL)
+                    .bind(p.org_id)
+                    .bind(&p.user.user_id)
+                    .bind(preset_id)
+                    .bind(p.env_type)
+                    .bind(&name)
+                    .bind(p.cpu_millicores)
+                    .bind(p.memory_mb)
+                    .bind(p.disk_gb)
+                    .bind(p.isolation_tier)
+                    .bind(p.ttl_seconds)
+                    .bind(p.ttl_seconds)
+                    .bind(project_spec)
+                    .bind(source_snapshot_id)
+                    .bind(backend.as_str())
+                    .bind(host_id.as_deref())
+                    .bind(p.body.request_id.as_deref())
+                    .bind(idle_stop_seconds)
+                    .bind(p.runtime.systemd_workspace)
+                    .bind(&p.runtime.profile)
+                    .bind(idle_suspend_seconds)
+                    .bind(idle_hibernate_seconds)
+                    .bind(sqlx::types::Json(&p.body.labels))
+                    .bind(p.body.visibility.as_str())
+                    .bind(p.body.spawn.parent_environment_id.as_deref())
+                    .bind(p.body.spawn.root_environment_id.as_deref())
+                    .bind(p.body.spawn.spawn_depth)
+                    .bind(p.body.spawn.spawn_max_depth)
+                    .bind(p.body.spawn.spawn_max_children)
+                    .bind(lease_id)
+                    .bind(lease_deadline)
+                    .bind(lease_incarnation)
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(insert_refused)?;
+                build_plain_inserted_environment(
+                    &row,
+                    p,
+                    preset_id,
+                    name,
+                    idle_stop_seconds,
+                    idle_suspend_seconds,
+                    idle_hibernate_seconds,
+                )?
+            } else {
+                let sql = format!(
+                    r#"WITH env_ins AS (
+                           INSERT INTO environments
+                               (org_id, created_by, preset_id, type, name,
+                                cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
+                                shutdown_at, project_spec, source_snapshot_id,
+                                runtime_backend, host_id, create_request_id, idle_stop_seconds,
+                                systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+                                labels, visibility,
+                                parent_environment_id, root_environment_id,
+                                spawn_depth, spawn_max_depth, spawn_max_children)
+                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                                CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
+                                $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+                                $24, $25, $26, $27, $28)
+                            RETURNING *
+                       ),
+                       access_ins AS (
+                           INSERT INTO environment_access (environment_id, user_id, permission, granted_by)
+                           SELECT id, $2, 'owner', $2 FROM env_ins
+                       ),
+                       lease_ins AS (
+                           INSERT INTO organization_mutation_leases
+                               (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
+                           SELECT $29, $1, 'environment_runtime_dispatch',
+                                  NOW() + ($30 * INTERVAL '1 second'), env_ins.id, $31
+                             FROM env_ins
+                            WHERE $29::text IS NOT NULL
+                       )
+                       SELECT {ENV_SELECT_COLS} FROM env_ins e {ENV_SELECT_JOINS}"#
+                );
+                let row = sqlx::query(&sql)
+                    .bind(p.org_id)
+                    .bind(&p.user.user_id)
+                    .bind(preset_id)
+                    .bind(p.env_type)
+                    .bind(&name)
+                    .bind(p.cpu_millicores)
+                    .bind(p.memory_mb)
+                    .bind(p.disk_gb)
+                    .bind(p.isolation_tier)
+                    .bind(p.ttl_seconds)
+                    .bind(p.ttl_seconds)
+                    .bind(project_spec)
+                    .bind(source_snapshot_id)
+                    .bind(backend.as_str())
+                    .bind(host_id.as_deref())
+                    .bind(p.body.request_id.as_deref())
+                    .bind(idle_stop_seconds)
+                    .bind(p.runtime.systemd_workspace)
+                    .bind(&p.runtime.profile)
+                    .bind(idle_suspend_seconds)
+                    .bind(idle_hibernate_seconds)
+                    .bind(sqlx::types::Json(&p.body.labels))
+                    .bind(p.body.visibility.as_str())
+                    .bind(p.body.spawn.parent_environment_id.as_deref())
+                    .bind(p.body.spawn.root_environment_id.as_deref())
+                    .bind(p.body.spawn.spawn_depth)
+                    .bind(p.body.spawn.spawn_max_depth)
+                    .bind(p.body.spawn.spawn_max_children)
+                    .bind(lease_id)
+                    .bind(lease_deadline)
+                    .bind(lease_incarnation)
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(insert_refused)?;
+                scan_environment(&row)?
+            };
+            let prefetch = if host_id.is_none() {
+                let inline_row = inline_warm::build_plain_inline_row(
+                    &environment,
+                    &org_state,
+                    &p.runtime,
+                    &p.body.project_spec,
+                );
+                inline_warm::try_prelease_in_insert_tx(
+                    &mut transaction,
+                    &mut environment,
+                    inline_row,
+                    direct_warm,
+                )
+                .await?
+            } else {
+                None
+            };
+            (environment, prefetch)
+        }
     } else {
+        let name =
+            environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?;
         let row = sqlx::query(SQL)
             .bind(p.org_id)
             .bind(&p.user.user_id)
@@ -1242,6 +1360,9 @@ async fn insert_environment_attempt(
             .bind(p.body.spawn.spawn_depth)
             .bind(p.body.spawn.spawn_max_depth)
             .bind(p.body.spawn.spawn_max_children)
+            .bind(lease_id)
+            .bind(lease_deadline)
+            .bind(lease_incarnation)
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
@@ -1333,6 +1454,9 @@ async fn insert_environment_attempt(
             .await?;
         (scan_environment(&row)?, None)
     };
+    if let Some(lease) = org_mutation_lease {
+        lease.mark_admitted();
+    }
     transaction.commit().await?;
     inline_warm::record_insert_commit_side_effects(direct_warm, prefetch.as_deref());
     Ok(InsertEnvironmentAttempt::Inserted {
@@ -1442,6 +1566,7 @@ struct CreateOrgAdmissionRow {
 }
 
 struct CreateOrgAdmissionContext {
+    org_active: bool,
     rate_limits: rate_limits::SandboxRateLimits,
     quota_row: crate::quota::OrgQuotaRow,
 }
@@ -1515,6 +1640,7 @@ async fn load_create_org_admission_context(
         rate_limits::SandboxRateLimits::FREE
     };
     Ok(CreateOrgAdmissionContext {
+        org_active: row.org_active,
         rate_limits,
         quota_row: crate::quota::OrgQuotaRow {
             rate_card: row.rate_card,
@@ -1848,14 +1974,19 @@ pub(crate) async fn create_environment_core(
         timeouts::validate_bounds(&body)?;
     }
 
+    if !org_admission.org_active {
+        return Err(AppError::Conflict(
+            "organization deletion is in progress".into(),
+        ));
+    }
+
     let dispatch_ambiguous = AtomicBool::new(false);
     // The admitted operation outlives a dropped request, so it owns its inputs.
     let owned_state = state.clone();
     let owned_user = user.clone();
     let owned_org_id = org_id.to_owned();
-    Box::pin(run_organization_runtime_mutation_with_lease(
+    Box::pin(run_deferred_organization_runtime_mutation_with_lease(
         pool,
-        org_id,
         move |org_mutation_lease| {
             Box::pin(async move {
                 let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
@@ -1955,6 +2086,7 @@ pub(crate) async fn create_environment_core(
                             standard_runtime: state.sandbox_cfg.standard_runtime.as_ref(),
                         },
                         direct_warm.as_ref(),
+                        Some(org_mutation_lease.as_ref()),
                     )
                     .await?;
                     tracing::Span::current().record("environment_id", env.id.as_str());
@@ -2000,6 +2132,7 @@ pub(crate) async fn create_environment_core(
 }
 
 mod create_defaults;
+mod fast_insert;
 pub(crate) mod inline_warm;
 pub(crate) mod source_snapshot;
 pub(crate) mod timeouts;
@@ -4848,6 +4981,7 @@ credentials: {profile: user/work}
                 standard_runtime: None,
             },
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4907,6 +5041,34 @@ credentials: {profile: user/work}
         );
         assert_eq!(resolved_quota.max_memory_mb, expected_quota.max_memory_mb);
 
+        fixture.cleanup().await;
+    }
+
+    /// #7140: finite-quota creates serialize via `pg_advisory_xact_lock` while
+    /// keeping `organizations FOR SHARE`, so they never place
+    /// `LockTupleExclusive` on `organizations` and never stall behind or block
+    /// concurrent `FOR SHARE` / `FOR KEY SHARE` transactions.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_finite_quota_org_creates_do_not_block_on_organizations_for_share() {
+        let fixture = QuotaFixture::new(6, 3).await;
+        let mut share_tx = fixture.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR SHARE")
+            .bind(&fixture.org_id)
+            .fetch_one(&mut *share_tx)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.create(&CreateEnvironmentBody::default()),
+        )
+        .await
+        .expect("finite-quota create must not block on organizations FOR SHARE")
+        .expect("finite-quota create succeeds under quota");
+
+        share_tx.rollback().await.unwrap();
+        assert_eq!(fixture.environment_count().await, 1);
         fixture.cleanup().await;
     }
 }
