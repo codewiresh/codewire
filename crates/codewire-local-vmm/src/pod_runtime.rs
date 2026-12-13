@@ -1311,9 +1311,12 @@ async fn restore_and_wait(
         }
     }
 
-    // Re-bind succeeded: delete memory file & metadata BEFORE opening ports
-    // and marking Ready (`docs/dev/SANDBOX-SLEEP.md`, "After a restore").
-    snapshot_checkpoint::clear_all_restore_artifacts(engine_root);
+    // Re-bind succeeded: delete restore metadata synchronously BEFORE opening
+    // ports and marking Ready (`docs/dev/SANDBOX-SLEEP.md`, "After a restore"),
+    // then unlink the multi-GiB `checkpoints/in/memory-ranges` tree on a
+    // tracked background task right after `mark_ready` so LINSTOR discard
+    // latency stays off restore TTI (#7140).
+    snapshot_checkpoint::clear_restore_metadata(engine_root);
     let published_tasks = match hosted::open_published_ports(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
@@ -1337,6 +1340,9 @@ async fn restore_and_wait(
         let _ = running.stop().await;
         return RestoreOutcome::Finished(Err(error.into()));
     }
+    suspender
+        .spawn_restore_checkpoint_cleanup(engine_root.to_path_buf())
+        .await;
     let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {
         // The restored daemon already signalled `rebind-ok\n`, so the host
         // tailnet can immediately query the post-restore binding and grant.

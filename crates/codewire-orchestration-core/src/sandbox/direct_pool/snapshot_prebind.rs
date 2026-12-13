@@ -18,14 +18,15 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use futures::StreamExt;
 use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Toleration};
 use k8s_openapi::api::node::v1::RuntimeClass;
-use kube::api::{Api, ListParams};
+use kube::api::{Api, ListParams, WatchEvent, WatchParams};
 
 use super::blank_pvc::{SELECTED_NODE_ANNOTATION, node_eligible_for_blank_pvc};
 use crate::sandbox::template::RUNTIME_CLASS_STANDARD;
 
-const SNAPSHOT_PREBIND_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SNAPSHOT_PREBIND_WATCH_FALLBACK: Duration = Duration::from_secs(2);
 
 /// Maximum time spent waiting for a snapshot-backed PVC to pre-bind before
 /// falling back to creating the Pod anyway so normal readiness diagnostics run.
@@ -173,15 +174,36 @@ pub async fn wait_for_snapshot_pvc_bound(
             }
             SnapshotPvcBindCheck::Pending => {}
         }
-        if tokio::time::Instant::now() >= deadline {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
             tracing::warn!(
                 pvc = pvc_name,
                 duration_ms = started.elapsed().as_millis(),
                 "direct snapshot PVC did not pre-bind before timeout; proceeding to Pod creation"
             );
             return Ok(false);
-        }
-        tokio::time::sleep(SNAPSHOT_PREBIND_POLL_INTERVAL).await;
+        };
+        let wait_window = remaining.min(SNAPSHOT_PREBIND_WATCH_FALLBACK);
+        let version = pvc.metadata.resource_version.as_deref().unwrap_or("");
+        let changed = async {
+            let params = WatchParams::default()
+                .fields(&format!("metadata.name={pvc_name}"))
+                .timeout(wait_window.as_secs().clamp(1, 290) as u32)
+                .disable_bookmarks();
+            let Ok(events) = pvcs_api.watch(&params, version).await else {
+                tokio::time::sleep(Duration::from_millis(100).min(wait_window)).await;
+                return;
+            };
+            let mut events = std::pin::pin!(events);
+            while let Some(event) = events.next().await {
+                if matches!(
+                    event,
+                    Ok(WatchEvent::Added(_) | WatchEvent::Modified(_) | WatchEvent::Deleted(_))
+                ) {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(wait_window, changed).await;
     }
 }
 

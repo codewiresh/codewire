@@ -163,6 +163,19 @@ pub(super) fn clear_all_restore_artifacts(engine_root: &Path) {
     );
 }
 
+/// Removes only the small hibernate and live-snapshot metadata directories
+/// (`runtime/hibernate` and `runtime/snapshot-checkpoint`) synchronously before
+/// opening published ports; the multi-GiB `checkpoints/in/memory-ranges` tree
+/// is unlinked on a tracked background task immediately after `mark_ready` so
+/// thin-LVM discard latency stays off the restore TTI critical path (#7140).
+pub(super) fn clear_restore_metadata(engine_root: &Path) {
+    clear_dir_nofollow(&engine_root.join(HIBERNATE_DIR_NAME), "hibernate");
+    clear_dir_nofollow(
+        &engine_root.join(SNAPSHOT_CHECKPOINT_DIR_NAME),
+        "snapshot-checkpoint",
+    );
+}
+
 pub(super) struct RestoreAdmission<'a> {
     pub image_disk_id: &'a str,
     pub build_id: &'a str,

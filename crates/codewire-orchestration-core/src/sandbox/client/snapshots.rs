@@ -236,23 +236,55 @@ impl SandboxClient {
     }
 
     /// Wait until the VolumeSnapshot `name` is ready, and return its size. An
-    /// error the driver reports ends the wait.
+    /// error the driver reports ends the wait. Uses a Kubernetes `Watch` from
+    /// the observed `resourceVersion` so readiness wakes immediately instead of
+    /// sleeping through 250ms poll intervals (#7140).
     pub async fn wait_for_volume_snapshot(
         &self,
         name: &str,
         timeout: Duration,
     ) -> anyhow::Result<String> {
+        use futures::StreamExt as _;
+        use kube::api::{WatchEvent, WatchParams};
+
+        let api = self.volume_snapshots();
         let wait = async {
             loop {
-                match self.volume_snapshot_progress(name).await? {
+                let object = api
+                    .get(name)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("get VolumeSnapshot {name}: {error}"))?;
+                match volume_snapshot_progress(&object) {
                     VolumeSnapshotProgress::Ready { restore_size } => return Ok(restore_size),
                     VolumeSnapshotProgress::Failed => {
                         anyhow::bail!("VolumeSnapshot {name} failed")
                     }
-                    VolumeSnapshotProgress::Pending => {
-                        tokio::time::sleep(Duration::from_millis(250)).await
-                    }
+                    VolumeSnapshotProgress::Pending => {}
                 }
+                let version = object.metadata.resource_version.as_deref().unwrap_or("");
+                let fallback = Duration::from_secs(2);
+                let changed = async {
+                    let params = WatchParams::default()
+                        .fields(&format!("metadata.name={name}"))
+                        .timeout(fallback.as_secs().clamp(1, 290) as u32)
+                        .disable_bookmarks();
+                    let Ok(events) = api.watch(&params, version).await else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        return;
+                    };
+                    let mut events = std::pin::pin!(events);
+                    while let Some(event) = events.next().await {
+                        if matches!(
+                            event,
+                            Ok(WatchEvent::Added(_)
+                                | WatchEvent::Modified(_)
+                                | WatchEvent::Deleted(_))
+                        ) {
+                            return;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(fallback, changed).await;
             }
         };
         tokio::time::timeout(timeout, wait)

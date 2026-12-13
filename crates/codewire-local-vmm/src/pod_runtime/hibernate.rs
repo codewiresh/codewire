@@ -338,7 +338,12 @@ pub(super) fn clear_dir_nofollow(path: &Path, label: &str) {
 /// subsequent hibernate on the restored VM.
 pub(super) fn clear_hibernate_artifacts(engine_root: &Path) {
     clear_dir_nofollow(&engine_root.join(HIBERNATE_DIR_NAME), "hibernate");
+    clear_vm_checkpoint_entries(engine_root);
+}
 
+/// Removes every child entry inside `vm/checkpoints/` while preserving
+/// `checkpoints/` itself (same inode for Landlock) and syncing the directory.
+pub(super) fn clear_vm_checkpoint_entries(engine_root: &Path) {
     let vm_checkpoints = vm_checkpoints_dir(engine_root);
     match fs::symlink_metadata(&vm_checkpoints) {
         Ok(meta) if meta.file_type().is_dir() => match fs::read_dir(&vm_checkpoints) {

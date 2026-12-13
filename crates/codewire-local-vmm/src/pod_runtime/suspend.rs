@@ -697,11 +697,48 @@ impl<V: PausableVm> Suspender<V> {
     }
 
     /// Waits for any in-flight background snapshot cleanup spawned by
-    /// [`Self::wake`] to finish before a caller touches `checkpoints/` (e.g.
-    /// hibernate or stop).
+    /// Wait for any background snapshot/restore checkpoint cleanup to finish
+    /// before a caller touches `checkpoints/` (e.g. hibernate, snapshot
+    /// capture, or stop).
     pub(super) async fn wait_for_snapshot_cleanup(&self) {
         let mut state = self.state.lock().await;
         self.wait_for_snapshot_cleanup_locked(&mut state).await;
+    }
+
+    /// Schedules background removal of restored `checkpoints/in` entries right
+    /// after `mark_ready` so multi-GiB memory-file unlink stays off restore
+    /// TTI while still completing before any subsequent hibernate, snapshot
+    /// capture, or stop (#7140).
+    pub(super) async fn spawn_restore_checkpoint_cleanup(&self, engine_root: PathBuf) {
+        let mut state = self.state.lock().await;
+        let previous = state.pending_snapshot_cleanup.take();
+        state.pending_snapshot_cleanup = Some(tokio::spawn(async move {
+            let mut completed_ok = true;
+            if let Some(prev) = previous {
+                match prev.await {
+                    Ok(ok) => completed_ok &= ok,
+                    Err(error) => {
+                        eprintln!(
+                            "standard runtime: previous checkpoint cleanup task failed: {error}"
+                        );
+                        completed_ok = false;
+                    }
+                }
+            }
+            match tokio::task::spawn_blocking(move || {
+                hibernate::clear_vm_checkpoint_entries(&engine_root);
+            })
+            .await
+            {
+                Ok(()) => completed_ok,
+                Err(error) => {
+                    eprintln!(
+                        "standard runtime: background restore checkpoint cleanup failed: {error}"
+                    );
+                    false
+                }
+            }
+        }));
     }
 
     fn spawn_snapshot_cleanup(&self, state: &mut State) {
