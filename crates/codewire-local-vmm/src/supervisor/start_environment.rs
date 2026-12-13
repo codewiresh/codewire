@@ -9,6 +9,7 @@ impl SupervisorRpc {
         request: v1::EnvironmentSelector,
     ) -> Result<Response<v1::Operation>, Status> {
         let start_with_uncleared_disk = request.start_with_uncleared_disk;
+        let host_bridge = request.host_credential_bridge.clone();
         let (name, request_id, expected_environment_id) = mutation_selection(request)?;
         self.start_drains()?;
         let lease = self
@@ -64,6 +65,11 @@ impl SupervisorRpc {
                     true.into(),
                 );
             }
+            host_credential_bridge::journal_start_payload(
+                &mut payload,
+                &environment,
+                host_bridge.as_ref(),
+            )?;
             self.supervisor
                 .core()
                 .store
@@ -86,4 +92,38 @@ impl SupervisorRpc {
         }
         Ok(Response::new(response))
     }
+}
+
+pub(super) fn start_operation_generation(
+    operation: &OperationRecord,
+) -> Result<u64, SupervisorError> {
+    if operation.kind != OperationKind::Start {
+        return Err(SupervisorError::InvalidState);
+    }
+    let fields = operation
+        .payload
+        .as_object()
+        .filter(|fields| {
+            let optional = usize::from(matches!(
+                checkpoints::start_payload_override(fields),
+                Ok(true)
+            )) + usize::from(
+                host_credential_bridge::from_start_payload(fields)
+                    .is_ok_and(|bridge| bridge.is_some()),
+            );
+            fields.len() == 2 + optional
+                || (fields.len() == 3 + optional
+                    && checkpoints::start_payload_checkpoint(fields).is_ok_and(|id| id.is_some()))
+        })
+        .ok_or(SupervisorError::InvalidState)?;
+    fields
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| valid_environment_name(name))
+        .ok_or(SupervisorError::InvalidState)?;
+    fields
+        .get("generation")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|generation| *generation > 0)
+        .ok_or(SupervisorError::InvalidState)
 }

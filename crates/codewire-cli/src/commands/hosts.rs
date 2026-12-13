@@ -32,8 +32,9 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use super::*;
 
 /// The host capability this `cw` offers: 2 runs lifecycle operations, 3
-/// also runs a tailnet peer for each running VM and makes its access calls.
-pub(crate) const HOST_CAPABILITY_VERSION: u32 = 3;
+/// also runs a tailnet peer for each running VM and makes its access calls,
+/// and 4 also serves `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE`.
+pub(crate) const HOST_CAPABILITY_VERSION: u32 = 4;
 /// This computer's enrollment, beside the platform config.
 const ENROLLMENT_FILE: &str = "host.json";
 
@@ -1054,6 +1055,8 @@ async fn leave(globals: &Globals, args: HostLeaveArgs) -> anyhow::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod agent;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod credential_bridge;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod operations;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

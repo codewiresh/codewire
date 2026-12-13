@@ -204,6 +204,7 @@ pub(super) async fn create_from_snapshot(
             idle_suspend_seconds: 0,
             idle_hibernate_seconds: 0,
             labels: labels.clone(),
+            host_credential_bridge: None,
         });
     }
     if matches!(args.output, OutputFormat::Text) {

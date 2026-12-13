@@ -93,6 +93,23 @@ fn platform_project(
 pub(in crate::supervisor) fn managed_clients(
     environment: &EnvironmentRecord,
 ) -> Result<Option<ManagedCredentialClients>, SupervisorError> {
+    if let Some(bridge) = environment.host_credential_bridge.as_ref() {
+        let json = environment
+            .project_spec_json
+            .as_deref()
+            .ok_or(SupervisorError::InvalidState)?;
+        let sha256 = environment
+            .project_spec_sha256
+            .as_deref()
+            .ok_or(SupervisorError::InvalidState)?;
+        validate_project_intent(json, sha256, None).map_err(|_| SupervisorError::InvalidState)?;
+        let project: ProjectSpec =
+            serde_json::from_slice(json).map_err(|_| SupervisorError::InvalidState)?;
+        return bridge
+            .validate_for_project(&project)
+            .map(Some)
+            .map_err(SupervisorError::from);
+    }
     let Some(project) = platform_project(environment)? else {
         return Ok(None);
     };
@@ -171,6 +188,9 @@ pub(in crate::supervisor) fn broker_binding(
     environment: &EnvironmentRecord,
     config_directory: &Path,
 ) -> Result<Option<PlatformCredentialBinding>, SupervisorError> {
+    if environment.host_credential_bridge.is_some() {
+        return Ok(None);
+    }
     let Some(project) = platform_project(environment)? else {
         return Ok(None);
     };

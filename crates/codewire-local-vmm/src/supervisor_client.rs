@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod cleared_disk;
 pub use cleared_disk::*;
+mod host_credential_bridge;
 mod labels;
 
 const SUPERVISOR_INFO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -146,6 +147,9 @@ impl NativeSupervisorClient {
         let name = request.name.clone();
         if !request.labels.is_empty() {
             self.require_labels()?;
+        }
+        if request.host_credential_bridge.is_some() {
+            self.require_host_credential_bridge()?;
         }
         let operation = match self.inner.create_environment(request).await {
             Ok(response) => response.into_inner(),
@@ -618,6 +622,9 @@ impl NativeSupervisorClient {
         &mut self,
         selector: v1::EnvironmentSelector,
     ) -> Result<v1::Operation, Status> {
+        if selector.host_credential_bridge.is_some() {
+            self.require_host_credential_bridge()?;
+        }
         let operation = self.inner.start_environment(selector).await?.into_inner();
         self.follow(operation).await
     }
@@ -638,14 +645,6 @@ impl NativeSupervisorClient {
     ) -> Result<v1::Operation, Status> {
         let operation = self.inner.delete_environment(selector).await?.into_inner();
         self.follow(operation).await
-    }
-
-    pub async fn daemon_access(&mut self, name: &str) -> Result<v1::DaemonAccess, Status> {
-        Ok(self
-            .inner
-            .get_daemon_access(read_selector(name))
-            .await?
-            .into_inner())
     }
 
     /// The local HTTPS router's state and, for `name`, its labelled ports'

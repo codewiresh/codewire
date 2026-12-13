@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{Supervisor, SupervisorError, egress_intercept};
 
-mod bound_secrets;
+pub(in crate::supervisor) mod bound_secrets;
 use crate::control::v1;
 use crate::network_policy_store::SelectedPolicy;
 use crate::runner_service::RunnerClient;
@@ -104,6 +104,23 @@ impl Supervisor {
     ) -> Result<BootEgress, SupervisorError> {
         let environment_id = Uuid::parse_str(&broker.environment_id.to_string())
             .map_err(|_| SupervisorError::InvalidState)?;
+        let host_bridge = self
+            .core()
+            .state
+            .environments
+            .get(&broker.environment_name)
+            .and_then(|environment| environment.host_credential_bridge.clone());
+        if let Some(host_bridge) = host_bridge {
+            return super::host_credential_bridge::boot_egress(
+                self,
+                operation_id,
+                environment_id,
+                broker.environment_generation,
+                &host_bridge,
+                clients,
+            )
+            .await;
+        }
         let authority = self.authority_serves().await;
         let network_policy = self
             .core()

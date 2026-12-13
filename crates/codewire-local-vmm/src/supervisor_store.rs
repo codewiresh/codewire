@@ -40,6 +40,7 @@ use crate::workspace_generation::WorkspaceGenerationRecord;
 #[cfg(test)]
 use crate::workspace_plan::WorkspacePlan;
 
+mod host_credential_bridge;
 mod retained_images;
 mod schema;
 use self::schema::*;
@@ -1251,6 +1252,11 @@ fn write_state(
             return Err(SupervisorStoreError::InvalidState);
         }
         write_labels(transaction, environment)?;
+        host_credential_bridge::write(
+            transaction,
+            environment.id,
+            environment.host_credential_bridge.as_ref(),
+        )?;
         transaction.execute(
             "DELETE FROM owned_objects WHERE environment_id = ?1",
             [environment.id.to_string()],
@@ -1317,25 +1323,9 @@ fn write_state(
          WHERE NOT EXISTS (SELECT 1 FROM desired_environments wanted WHERE wanted.id = environments.id)",
         [],
     )?;
-    // Discriminators outlive their environment only while its create is
-    // still journaled; a create records them before the environment exists.
-    let key_suffix_start = i64::try_from(DIRECT_SHARE_DISCRIMINATORS_KEY_PREFIX.len() + 1)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    transaction.execute(
-        "DELETE FROM supervisor_metadata
-         WHERE key GLOB ?1
-           AND substr(key, ?2) NOT IN (SELECT id FROM desired_environments)
-           AND substr(key, ?2) NOT IN (
-             SELECT environment_id FROM operations
-             WHERE kind = 'create'
-               AND phase IN ('intent', 'effect_applied')
-               AND environment_id IS NOT NULL
-           )",
-        params![
-            format!("{DIRECT_SHARE_DISCRIMINATORS_KEY_PREFIX}*"),
-            key_suffix_start,
-        ],
-    )?;
+    // Per-environment metadata rows outlive their environment only while its
+    // create is still journaled.
+    host_credential_bridge::sweep_removed_environment_metadata(transaction)?;
     if let Some(current) = &state.current {
         let id = state
             .environments
@@ -1987,6 +1977,7 @@ mod tests {
             staging_workspace_generation: None,
             rollback_workspace_generation: None,
             labels: Default::default(),
+            host_credential_bridge: None,
         }
     }
 

@@ -216,7 +216,7 @@ pub(super) fn admit(
 /// credentials (`bound_credential_hosts`, #5043) can't be served: one that
 /// doesn't intercept, or whose hosts' union with `credentials` conflicts or
 /// exceeds `MAX_BOUND_HOSTS_PER_ENVIRONMENT`.
-pub(super) fn admit_with_bound_credentials(
+pub(in crate::supervisor) fn admit_with_bound_credentials(
     record: &[FirstBindSecret],
     bound_credential_hosts: &[String],
     interception: &v1::Interception,
@@ -246,7 +246,7 @@ pub(super) fn admit_with_bound_credentials(
 
 /// The names a boot's selected credentials bind, which its bound secrets'
 /// hosts may not repeat: every host the front door routes for `clients`.
-pub(super) fn credential_intercepts(
+pub(in crate::supervisor) fn credential_intercepts(
     intercept: bool,
     clients: codewire_access::ManagedCredentialClients,
 ) -> InterceptSet {

@@ -334,6 +334,7 @@ pub(super) fn project_environment() -> EnvironmentRecord {
         staging_workspace_generation: None,
         rollback_workspace_generation: None,
         labels: Default::default(),
+        host_credential_bridge: None,
     }
 }
 
@@ -2256,7 +2257,7 @@ async fn skill_refresh_replay_uses_current_intent_after_a_source_only_change() {
             name: "dev".to_owned(),
             request_id: request_id.to_string(),
             environment_id: environment_id.to_string(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -3538,13 +3539,7 @@ async fn native_create_rejects_each_unpinned_platform_source_before_state_mutati
             project_spec_json: selected.project_spec_json.unwrap(),
             project_spec_sha256: selected.project_spec_sha256.unwrap(),
             implicit_path_mode: "clone".to_owned(),
-            local_mounts: Vec::new(),
-            host_ports: Vec::new(),
-            mesh: None,
-            access_profile_id: String::new(),
-            access_profile_revision: 0,
-            access_profile_reference: String::new(),
-            platform_source_authority: None,
+            ..Default::default()
         };
         let (_parent, core) = test_supervisor_core(project_environment());
         let credential_root = core.config.credential_authority_root.clone();
@@ -3592,7 +3587,7 @@ async fn native_start_journals_admitted_mixed_sources_before_runtime_authority()
             name: "dev".to_owned(),
             request_id: request_id.to_string(),
             environment_id: environment_id.to_string(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -4021,7 +4016,7 @@ fn create_journal_reconstructs_exact_canonical_project_intent() {
         access_profile_id: "11111111-1111-4111-8111-111111111111".to_owned(),
         access_profile_revision: 7,
         access_profile_reference: "user/work".to_owned(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     validate_create(&request).unwrap();
     let mut incomplete = request.clone();
@@ -4382,12 +4377,7 @@ fn create_journal_reconstructs_copy_mounts_and_accepts_explicit_direct_shape() {
             mode: v1::LocalMountMode::Copy as i32,
             read_only: None,
         }],
-        host_ports: Vec::new(),
-        mesh: None,
-        access_profile_id: String::new(),
-        access_profile_revision: 0,
-        access_profile_reference: String::new(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     validate_create(&request).unwrap();
     let workspace_plan = WorkspacePlan::from_inputs(vec![WorkspaceInput::local(
@@ -4470,12 +4460,7 @@ async fn create_preparation_admits_an_explicit_copy_mount_without_an_implicit_pa
             mode: v1::LocalMountMode::Copy as i32,
             read_only: None,
         }],
-        host_ports: Vec::new(),
-        mesh: None,
-        access_profile_id: String::new(),
-        access_profile_revision: 0,
-        access_profile_reference: String::new(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     validate_create(&request).unwrap();
     let (_parent, core) = test_supervisor_core(project_environment());
@@ -4540,12 +4525,7 @@ async fn create_preparation_binds_an_explicit_direct_mount_for_durable_replay() 
             mode: v1::LocalMountMode::Direct as i32,
             read_only: Some(false),
         }],
-        host_ports: Vec::new(),
-        mesh: None,
-        access_profile_id: String::new(),
-        access_profile_revision: 0,
-        access_profile_reference: String::new(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     validate_create(&request).unwrap();
     let (_parent, core) = test_supervisor_core(project_environment());
@@ -4661,13 +4641,7 @@ async fn create_copies_the_implicit_source_without_its_kept_paths() {
         project_spec_sha256: format!("{:x}", Sha256::digest(&project_spec_json)),
         project_spec_json,
         implicit_path_mode: "copy".to_owned(),
-        local_mounts: Vec::new(),
-        host_ports: Vec::new(),
-        mesh: None,
-        access_profile_id: String::new(),
-        access_profile_revision: 0,
-        access_profile_reference: String::new(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     validate_create(&request).unwrap();
     let (_parent, core) = test_supervisor_core(project_environment());
@@ -4772,12 +4746,10 @@ async fn create_revalidates_a_direct_share_before_its_first_lifecycle_effect() {
             mode: v1::LocalMountMode::Direct as i32,
             read_only: Some(true),
         }],
-        host_ports: Vec::new(),
-        mesh: None,
         access_profile_id: "11111111-1111-4111-8111-111111111111".to_owned(),
         access_profile_revision: 7,
         access_profile_reference: "user/work".to_owned(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     validate_create(&request).unwrap();
     let (_parent, mut core) = test_supervisor_core(project_environment());
@@ -4850,12 +4822,7 @@ async fn replayed_create_quarantines_its_live_runner_when_private_roots_are_unre
             mode: v1::LocalMountMode::Direct as i32,
             read_only: Some(true),
         }],
-        host_ports: Vec::new(),
-        mesh: None,
-        access_profile_id: String::new(),
-        access_profile_revision: 0,
-        access_profile_reference: String::new(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     let (_parent, mut core) = test_supervisor_core(environment);
     let operation = core
@@ -5809,7 +5776,7 @@ async fn select_environment_persists_the_new_current_environment() {
             name: "selected".to_owned(),
             request_id: Uuid::new_v4().to_string(),
             environment_id: selected_id.to_string(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5833,7 +5800,7 @@ async fn select_environment_rejects_a_recreated_identity_without_changing_curren
             name: "dev".to_owned(),
             request_id: Uuid::new_v4().to_string(),
             environment_id: Uuid::new_v4().to_string(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -5851,8 +5818,7 @@ async fn lifecycle_rpc_commits_before_the_detached_worker_completes() {
         .stop_environment(Request::new(v1::EnvironmentSelector {
             name: "dev".to_owned(),
             request_id: Uuid::new_v4().to_string(),
-            environment_id: String::new(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -7022,7 +6988,7 @@ async fn recovering_create_waits_at_its_latest_checkpoint_for_the_owner_authorit
         access_profile_id: "11111111-1111-4111-8111-111111111111".to_owned(),
         access_profile_revision: 7,
         access_profile_reference: "user/work".to_owned(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     let payload = create_operation_payload(&request, &workspace_plan).unwrap();
     let (_parent, core) = test_supervisor_core(environment);
@@ -7166,7 +7132,7 @@ async fn a_new_mutation_cannot_terminalize_an_authority_deferred_recovery() {
             name: "dev".to_owned(),
             request_id: new_request_id.to_string(),
             environment_id: environment_id.to_string(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -7557,7 +7523,7 @@ async fn delete_replay_preserves_the_stable_environment_precondition() {
             name: "dev".to_owned(),
             request_id: request_id.to_string(),
             environment_id: Uuid::new_v4().to_string(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -7597,7 +7563,7 @@ async fn start_replay_cannot_cross_a_recreated_environment_identity() {
             name: "dev".to_owned(),
             request_id: request_id.to_string(),
             environment_id: current_environment_id.to_string(),
-            start_with_uncleared_disk: false,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -9279,14 +9245,7 @@ async fn content_collection_retains_bundles_owned_by_pending_creates() {
         request_id: request_id.to_string(),
         project_spec_sha256: format!("{:x}", Sha256::digest(&project_spec_json)),
         project_spec_json,
-        implicit_path_mode: String::new(),
-        local_mounts: Vec::new(),
-        host_ports: Vec::new(),
-        mesh: None,
-        access_profile_id: String::new(),
-        access_profile_revision: 0,
-        access_profile_reference: String::new(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     let workspace_plan = WorkspacePlan {
         schema_version: 1,
@@ -10068,6 +10027,7 @@ fn failed_create_never_marks_a_different_environment_error() {
         staging_workspace_generation: None,
         rollback_workspace_generation: None,
         labels: Default::default(),
+        host_credential_bridge: None,
     };
     let state = SupervisorState {
         schema_version: SUPERVISOR_STATE_SCHEMA,

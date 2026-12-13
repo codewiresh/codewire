@@ -22,6 +22,7 @@ mod failed_create;
 mod failure_codes;
 use failure_codes::{create_failure_code, lifecycle_failure_cause};
 mod halt;
+mod host_credential_bridge;
 mod labels;
 use halt::{HaltReason, fatal_drain_error};
 mod hibernate;
@@ -46,6 +47,7 @@ mod sources;
 mod ssh;
 mod staging;
 mod start_environment;
+use start_environment::start_operation_generation;
 mod start_failure;
 mod start_state;
 mod state_disk_clear;
@@ -1952,6 +1954,9 @@ impl Supervisor {
             return Err(SupervisorError::InvalidRequest);
         }
         if let Some(pinned) = sources::platform::managed_clients(environment)? {
+            if environment.host_credential_bridge.is_some() {
+                return Ok(pinned);
+            }
             return Ok(sources::platform::clients_for_start(pinned, || {
                 self.platform_github_connected(environment, generation)
             })
@@ -2884,6 +2889,7 @@ impl Supervisor {
                             staging_workspace_generation: None,
                             rollback_workspace_generation: None,
                             labels: labels::of_create(request),
+                            host_credential_bridge: host_credential_bridge::of_create(request)?,
                         })
                     };
                     // Whether it selects itself is decided in the same
@@ -5025,6 +5031,7 @@ impl Supervisor {
                             .environments
                             .get_mut(name)
                             .ok_or_else(|| SupervisorError::NotFound(name.to_owned()))?;
+                        host_credential_bridge::apply_start_payload(environment, &operation)?;
                         reserve_boot_generation(environment, target_generation)?;
                         Ok(())
                     })?;
@@ -7444,6 +7451,15 @@ impl LocalSupervisorService for SupervisorRpc {
         self.update_labels(request.into_inner()).map(Response::new)
     }
 
+    async fn get_credential_bridge_access(
+        &self,
+        request: Request<v1::GetCredentialBridgeAccessRequest>,
+    ) -> Result<Response<v1::CredentialBridgeAccess>, Status> {
+        self.credential_bridge_access(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
     async fn create_network_policy(
         &self,
         request: Request<v1::CreateNetworkPolicyRequest>,
@@ -8294,7 +8310,9 @@ fn validate_create(request: &v1::CreateEnvironmentRequest) -> Result<Uuid, Super
         }
         validate_mesh_for_project(mesh, &project)?;
     }
-    create_request_access_selection(request, &project)?;
+    if !host_credential_bridge::validate_create(request, &project)? {
+        create_request_access_selection(request, &project)?;
+    }
     validate_local_mount_requests(&request.local_mounts)?;
     validate_request_destinations(&project, &request.local_mounts)?;
     if project.repositories.is_empty() && request.local_mounts.is_empty() {
@@ -9153,35 +9171,6 @@ fn reserve_boot_generation(
         runner.error_code = None;
     }
     Ok(())
-}
-
-fn start_operation_generation(operation: &OperationRecord) -> Result<u64, SupervisorError> {
-    if operation.kind != OperationKind::Start {
-        return Err(SupervisorError::InvalidState);
-    }
-    let fields = operation
-        .payload
-        .as_object()
-        .filter(|fields| {
-            let optional = usize::from(matches!(
-                checkpoints::start_payload_override(fields),
-                Ok(true)
-            ));
-            fields.len() == 2 + optional
-                || (fields.len() == 3 + optional
-                    && checkpoints::start_payload_checkpoint(fields).is_ok_and(|id| id.is_some()))
-        })
-        .ok_or(SupervisorError::InvalidState)?;
-    fields
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|name| valid_environment_name(name))
-        .ok_or(SupervisorError::InvalidState)?;
-    fields
-        .get("generation")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|generation| *generation > 0)
-        .ok_or(SupervisorError::InvalidState)
 }
 
 struct ReconcilePrecondition {

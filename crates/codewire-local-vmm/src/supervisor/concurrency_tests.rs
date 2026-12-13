@@ -71,7 +71,7 @@ fn stuck_create(
         access_profile_id: "11111111-1111-4111-8111-111111111111".to_owned(),
         access_profile_revision: 7,
         access_profile_reference: "user/work".to_owned(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     let payload = create_operation_payload(&request, &environment.workspace_plan).unwrap();
     core.state.environments.insert(name.to_owned(), environment);
@@ -132,7 +132,7 @@ fn selector(service: &SupervisorRpc, name: &str) -> v1::EnvironmentSelector {
         name: name.to_owned(),
         request_id: Uuid::new_v4().to_string(),
         environment_id: service.supervisor.environment(name).unwrap().id.to_string(),
-        start_with_uncleared_disk: false,
+        ..Default::default()
     }
 }
 
@@ -782,13 +782,7 @@ async fn a_create_reaching_its_journal_after_a_retire_began_is_refused() {
         project_spec_json: environment.project_spec_json.unwrap(),
         project_spec_sha256: environment.project_spec_sha256.unwrap(),
         implicit_path_mode: "copy".to_owned(),
-        local_mounts: Vec::new(),
-        host_ports: Vec::new(),
-        mesh: None,
-        access_profile_id: String::new(),
-        access_profile_revision: 0,
-        access_profile_reference: String::new(),
-        platform_source_authority: None,
+        ..Default::default()
     };
     // A running collection holds the create at its content writer, past
     // the request's entry check and its drain.

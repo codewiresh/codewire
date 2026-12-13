@@ -43,6 +43,9 @@ pub(super) fn projection_sha256_for_boot(
     broker_request: &CredentialBrokerEnsureRequest,
     environment: &EnvironmentRecord,
 ) -> Result<String, SupervisorError> {
+    if let Some(bridge) = environment.host_credential_bridge.as_ref() {
+        return Ok(bridge.projection_selection_sha256().to_owned());
+    }
     if broker_request.projection.is_none() && broker_request.platform.is_none() {
         return Ok(String::new());
     }
@@ -88,6 +91,12 @@ pub(super) fn local_launch_projection(
     validate_project_intent(json, sha256, None).map_err(|_| SupervisorError::InvalidState)?;
     let project: ProjectSpec =
         serde_json::from_slice(json).map_err(|_| SupervisorError::InvalidState)?;
+    if let Some(bridge) = environment.host_credential_bridge.as_ref() {
+        bridge
+            .validate_for_project(&project)
+            .map_err(SupervisorError::from)?;
+        return Ok(None);
+    }
     let has_platform = platform::requires_platform_authority(&project)?;
     // Validate any pinned platform metadata even when this function returns
     // only local scope IDs (or no local projection). This never reads login or

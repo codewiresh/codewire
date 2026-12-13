@@ -620,6 +620,7 @@ mod tests {
             staging_workspace_generation: None,
             rollback_workspace_generation: None,
             labels: Default::default(),
+            host_credential_bridge: None,
         }
     }
 

@@ -57,6 +57,9 @@ impl Supervisor {
         generation: u64,
         clients: ManagedCredentialClients,
     ) -> Result<Vec<v1::SeedCredentialPlaceholder>, SupervisorError> {
+        if let Some(host_bridge) = environment.host_credential_bridge.as_ref() {
+            return Ok(host_bridge.seed_placeholders_proto());
+        }
         let wanted = WantedSlots::for_boot(egress.intercept, clients);
         if wanted.anthropic.is_none() && !wanted.github && !wanted.gemini && !wanted.openai {
             return Ok(Vec::new());

@@ -5,6 +5,7 @@
 //! stopped state before exposing it through the supervisor protocol.
 
 pub(crate) mod direct_share;
+pub(crate) mod host_credential_bridge;
 pub(crate) mod legacy;
 pub(crate) mod oci;
 pub(crate) mod workspace;
@@ -30,6 +31,7 @@ use crate::mesh_ingress::{
 };
 use crate::workspace_generation::{WorkspaceGenerationError, WorkspaceGenerationRecord};
 
+use self::host_credential_bridge::HostCredentialBridge;
 use self::legacy::{
     MINIMUM_DOCKER_DISK_BYTES, MINIMUM_STATE_DISK_BYTES, ProcessIdentity, SocketIdentity,
     valid_root_disk_bytes,
@@ -178,6 +180,13 @@ pub(crate) struct EnvironmentRecord {
     /// Its labels (#5804); a record written before labels has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) labels: Labels,
+    /// Material-free host credential-bridge boot bindings (#3609, slice 3b).
+    #[serde(
+        rename = "host_bridge",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) host_credential_bridge: Option<HostCredentialBridge>,
 }
 
 impl EnvironmentRecord {
@@ -238,10 +247,11 @@ impl EnvironmentRecord {
             skill_snapshot_count: skill_snapshot
                 .and_then(|snapshot| u32::try_from(snapshot.skills().len()).ok())
                 .unwrap_or_default(),
-            requires_credential_authority: self.access_profile.is_some()
-                || project
-                    .as_ref()
-                    .is_some_and(|project| !project.secrets.is_empty()),
+            requires_credential_authority: self.host_credential_bridge.is_none()
+                && (self.access_profile.is_some()
+                    || project
+                        .as_ref()
+                        .is_some_and(|project| !project.secrets.is_empty())),
             host_ports: host_ports_to_proto(&self.host_ports),
             mesh: mesh_attachment_to_proto(self.mesh.as_ref()),
             error_code: self
@@ -702,6 +712,12 @@ pub(crate) fn environment_access_metadata_valid(environment: &EnvironmentRecord)
     let Ok(project) = serde_json::from_slice::<ProjectSpec>(json) else {
         return false;
     };
+    if let Some(bridge) = &environment.host_credential_bridge {
+        return environment.access_profile.is_none()
+            && environment.access_binding.is_none()
+            && environment.platform_source_authority.is_none()
+            && bridge.validate_for_project(&project).is_ok();
+    }
     let (profile_id, revision, reference) = match (
         environment.access_profile.as_ref(),
         environment.access_binding.as_ref(),

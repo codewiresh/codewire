@@ -15,7 +15,7 @@ use crate::control::v1;
 // Bump for every detached-supervisor behavior change, even if the protobuf
 // message layout itself remains wire-compatible. Linux and Darwin serve the
 // same shared supervisor; Darwin's former stopped-state dispatcher was 8.
-pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 33;
+pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 34;
 /// The oldest supervisor protocol this cw works with: v0.3.388's (#2826). After a cw
 /// update, a supervisor in [minimum, current] keeps serving its VMs; only an
 /// idle older one is replaced (`supervisor_upgrade`).
@@ -117,6 +117,10 @@ pub const SUPERVISOR_PROTOCOL_CHANGES: &[(u32, &str)] = &[
         33,
         "labels (#5804): CreateEnvironmentRequest.labels, Environment.labels, ListEnvironmentsRequest.labels and UpdateEnvironmentLabels, stored in supervisor.db schema 13; an older supervisor would drop them, and cannot open the store after this one migrated it",
     ),
+    (
+        34,
+        "host credential bridge (#3609, slice 3b): GetCredentialBridgeAccess returns a running generation's daemon access and front-door pairing secret over the owner-only socket, and CreateEnvironmentRequest/EnvironmentSelector host_credential_bridge configures material-free interception and seed placeholders without the host's local credential authority; an older supervisor has neither",
+    ),
 ];
 
 /// A supervisor capability newer than the minimum protocol.
@@ -162,10 +166,13 @@ pub enum SupervisorFeature {
     /// Labels set at create, changed by `UpdateEnvironmentLabels` and used
     /// to filter the list.
     Labels,
+    /// `GetCredentialBridgeAccess` and `HostCredentialBridgeBoot` for
+    /// host-placed environments (#3609, slice 3b).
+    HostCredentialBridge,
 }
 
 impl SupervisorFeature {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Retire,
         Self::Ssh,
         Self::NetworkPolicies,
@@ -184,6 +191,7 @@ impl SupervisorFeature {
         Self::LocalHibernate,
         Self::LocalIdleSleep,
         Self::Labels,
+        Self::HostCredentialBridge,
     ];
 
     /// The protocol that introduced it.
@@ -207,6 +215,7 @@ impl SupervisorFeature {
             Self::LocalHibernate => 31,
             Self::LocalIdleSleep => 32,
             Self::Labels => 33,
+            Self::HostCredentialBridge => 34,
         }
     }
 }
@@ -514,7 +523,7 @@ mod tests {
     fn compatibility_requires_the_expected_configuration_but_not_host_effects() {
         let config = test_config();
         let info = supervisor_info(&config);
-        assert_eq!(info.protocol_version, 33);
+        assert_eq!(info.protocol_version, 34);
         assert!(admit_supervisor_info(&info, None).is_ok());
         assert!(admit_supervisor_info(&info, Some(&config.configuration_digest())).is_ok());
         assert!(matches!(

@@ -649,12 +649,12 @@ pub(crate) async fn create_native_environment(
         local_mounts,
         implicit_vm_only,
         network_policy: policy.reference(),
-        snapshot: None,
         idle_suspend_seconds,
         idle_hibernate_seconds,
         labels: super::labels::labels_from_args(&args.labels)?
             .into_iter()
             .collect(),
+        ..Default::default()
     };
     let progress = NativeProgress::new(caps).interruptible(
         caps,

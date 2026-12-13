@@ -3,6 +3,9 @@
 
 use crate::host_port::{HostPortBinding, validate_canonical_host_port_bindings};
 use crate::mesh_ingress::MeshAttachment;
+use crate::supervisor_metadata::host_credential_bridge::{
+    HOST_CREDENTIAL_BRIDGE_KEY_PREFIX, HostCredentialBridge,
+};
 use crate::supervisor_metadata::{
     EnvironmentRecord, PlatformSourceAuthority, RunnerRecord, SUPERVISOR_STATE_SCHEMA,
     StoredEnvironmentState, SupervisorState,
@@ -13,7 +16,7 @@ use crate::workspace_plan::WorkspacePlan;
 use codewire_access::{
     AccessProfileId, AccessProfileReference, EnvironmentAccessBinding, EnvironmentId,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -222,6 +225,7 @@ pub(crate) fn load_state(connection: &Connection) -> Result<SupervisorState, Sup
             )?,
             // A schema 13 store reads them from their own column.
             labels: Default::default(),
+            host_credential_bridge: load_host_credential_bridge(connection, id)?,
         };
         if current_id.as_deref() == Some(id_text.as_str()) {
             current = Some(name.clone());
@@ -242,6 +246,25 @@ pub(crate) fn load_state(connection: &Connection) -> Result<SupervisorState, Sup
         .validate()
         .map_err(|_| SupervisorStoreError::InvalidState)?;
     Ok(state)
+}
+
+fn load_host_credential_bridge(
+    connection: &Connection,
+    environment_id: Uuid,
+) -> Result<Option<HostCredentialBridge>, SupervisorStoreError> {
+    let key = format!("{HOST_CREDENTIAL_BRIDGE_KEY_PREFIX}{environment_id}");
+    let encoded: Option<String> = connection
+        .query_row(
+            "SELECT value FROM supervisor_metadata WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    encoded
+        .map(|value| {
+            HostCredentialBridge::decode(&value).map_err(|_| SupervisorStoreError::InvalidState)
+        })
+        .transpose()
 }
 
 fn decode_access_binding(

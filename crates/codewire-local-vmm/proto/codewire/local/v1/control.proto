@@ -90,6 +90,51 @@ service LocalSupervisorService {
   // makes `set` the whole set (#5804, protocol 33). A change that would
   // leave a set over a limit changes nothing. Labels stay on this host.
   rpc UpdateEnvironmentLabels(UpdateEnvironmentLabelsRequest) returns (UpdateEnvironmentLabelsResponse);
+  // Owner-only access for the host agent's HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE
+  // relay (#3609, slice 3b, protocol 34): the running generation's daemon
+  // transport alongside its front-door pairing secret (absent when the boot
+  // does not intercept). Fails unless the named environment matches
+  // environment_id and expected_generation and its VM generation is live.
+  rpc GetCredentialBridgeAccess(GetCredentialBridgeAccessRequest) returns (CredentialBridgeAccess);
+}
+
+message GetCredentialBridgeAccessRequest {
+  string name = 1;
+  string environment_id = 2;
+  uint64 expected_generation = 3;
+}
+
+message CredentialBridgeAccess {
+  DaemonAccess daemon = 1;
+  // Present only when daemon.front_door_socket is non-empty: the boot's
+  // FrontDoorPairing secret from GetBootSecrets on its runner.
+  BootSecret front_door_pairing = 2;
+}
+
+// Material-free boot configuration for a host-placed environment whose
+// credentials and secrets are served over HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE
+// by the platform control plane (#3609, slice 3b, protocol 34). When set, the
+// supervisor boots the VM with these non-secret client and interception
+// bindings without consulting the host's local credential authority or login.
+message HostCredentialBridgeBoot {
+  // Canonical ManagedCredentialClients::encode() string (e.g. "v1:anthropic,github").
+  // Empty means no managed credential clients ("v1:").
+  string managed_credential_clients = 1;
+  // Lowercase 64-hex SHA-256 of the platform projection selection; empty when
+  // the environment has no projection selection.
+  string projection_selection_sha256 = 2;
+  // Start the local TLS front door (egress_intercept) for this boot.
+  bool intercept = 3;
+  // Non-secret cwp1_ seed placeholders for intercepted slots. Must be empty
+  // unless intercept is true.
+  repeated SeedCredentialPlaceholder credential_placeholders = 4;
+  // Canonical hosts of selected host-bound credentials to bind on the TLS
+  // front door alongside managed client routes. Must be empty unless intercept
+  // is true.
+  repeated string bound_credential_hosts = 5;
+  // Sealed platform bound-secret boot record, if any, whose hosts the runner
+  // binds on the TLS front door. Must be absent unless intercept is true.
+  PlatformBootRecord platform_bound_secrets = 6;
 }
 
 message UpdateEnvironmentLabelsRequest {
@@ -986,6 +1031,9 @@ message CreateEnvironmentRequest {
   // cloud environment's. A create from a snapshot or a VM checkpoint takes
   // only these.
   map<string, string> labels = 23;
+  // Material-free host credential-bridge boot bindings (#3609, slice 3b,
+  // protocol 34). Mutually exclusive with local credential authority fields.
+  HostCredentialBridgeBoot host_credential_bridge = 24;
 }
 
 // What a create from a local disk snapshot takes from it.
@@ -1106,6 +1154,10 @@ message EnvironmentSelector {
   // be cleared of an earlier sign-in (#6277). Refused for a VM on a platform
   // profile; every other RPC ignores it.
   bool start_with_uncleared_disk = 4;
+  // StartEnvironment only (#3609, slice 3b, protocol 34): updates a
+  // host-placed environment's material-free credential-bridge boot bindings
+  // for this start and later boots; every other RPC ignores it.
+  HostCredentialBridgeBoot host_credential_bridge = 5;
 }
 
 message UpdateHostPortsRequest {

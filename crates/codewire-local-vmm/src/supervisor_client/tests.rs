@@ -182,56 +182,48 @@ impl LocalSupervisorService for ProtocolPeer {
     ) -> Result<Response<v1::NetworkPolicy>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn list_network_policies(
         &self,
         _: Request<v1::ListNetworkPoliciesRequest>,
     ) -> Result<Response<v1::ListNetworkPoliciesResponse>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn get_network_policy(
         &self,
         _: Request<v1::GetNetworkPolicyRequest>,
     ) -> Result<Response<v1::NetworkPolicy>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn update_network_policy(
         &self,
         _: Request<v1::UpdateNetworkPolicyRequest>,
     ) -> Result<Response<v1::NetworkPolicy>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn delete_network_policy(
         &self,
         _: Request<v1::NetworkPolicySelector>,
     ) -> Result<Response<v1::NetworkPolicy>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn list_orphans(
         &self,
         _: Request<v1::ListOrphansRequest>,
     ) -> Result<Response<v1::ListOrphansResponse>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn start_environment(
         &self,
         _: Request<v1::EnvironmentSelector>,
     ) -> Result<Response<v1::Operation>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn restart_environment(
         &self,
         _: Request<v1::EnvironmentSelector>,
     ) -> Result<Response<v1::Operation>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
-
     async fn refresh_environment_skills(
         &self,
         _: Request<v1::EnvironmentSelector>,
@@ -296,6 +288,13 @@ impl LocalSupervisorService for ProtocolPeer {
         &self,
         _: Request<v1::EnvironmentSelector>,
     ) -> Result<Response<v1::DaemonAccess>, Status> {
+        Err(Status::unimplemented("unused synthetic method"))
+    }
+
+    async fn get_credential_bridge_access(
+        &self,
+        _: Request<v1::GetCredentialBridgeAccessRequest>,
+    ) -> Result<Response<v1::CredentialBridgeAccess>, Status> {
         Err(Status::unimplemented("unused synthetic method"))
     }
 

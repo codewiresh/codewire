@@ -72,6 +72,7 @@ pub(super) fn create_operation_payload(
     // `labels` (#5804).
     snapshots::journal_payload(&mut payload, request)?;
     labels::journal_payload(&mut payload, request);
+    host_credential_bridge::journal_create_payload(&mut payload, request)?;
     Ok(payload)
 }
 
@@ -91,6 +92,7 @@ pub(super) fn create_request_from_operation(
                 "idle_suspend_seconds",
                 "idle_hibernate_seconds",
                 "labels",
+                host_credential_bridge::PAYLOAD_KEY,
             ]
             .into_iter()
             .filter(|key| fields.contains_key(*key))
@@ -226,6 +228,7 @@ pub(super) fn create_request_from_operation(
         idle_suspend_seconds,
         idle_hibernate_seconds,
         labels: labels::from_payload(fields)?,
+        host_credential_bridge: host_credential_bridge::from_create_payload(fields)?,
         network_policy,
         name,
         source_path,
