@@ -543,6 +543,7 @@ mod tests {
             api_keys_url: "/example-org/api-keys/".into(),
             members_url: "/example-org/members/".into(),
             billing_url: "/example-org/billing/".into(),
+            i18n: Default::default(),
         }
     }
 

@@ -1,12 +1,10 @@
 //! Every route the dashboard serves answers `no-store` (#5054): an edge that
-//! caches what isn't marked would serve one visitor's page to another. The
-//! walk reads the routes from `mod.rs`, so a new route is covered without
-//! being listed; only the anonymous homepage may be shared.
+//! caches what isn't marked would serve one visitor's page (or locale) to
+//! another. The walk reads the routes from `mod.rs`, so a new route is covered
+//! without being listed.
 
 use axum::http::header;
 use codewire_server_core::auth::SESSION_COOKIE_NAME;
-
-use crate::security::HOME_CACHE_CONTROL;
 
 const ROUTES: &str = include_str!("mod.rs");
 const ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -133,14 +131,9 @@ async fn every_route_forbids_storage_but_the_anonymous_homepage() {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or_default()
                     .to_owned();
-                let public_home = path == "/" && *method == "get" && !signed_in;
-                let allowed = if public_home {
-                    policy == HOME_CACHE_CONTROL
-                } else {
-                    policy
-                        .split(',')
-                        .any(|directive| directive.trim() == "no-store")
-                };
+                let allowed = policy
+                    .split(',')
+                    .any(|directive| directive.trim() == "no-store");
                 if !allowed {
                     stored.push(format!(
                         "{method} {path} signed_in={signed_in}: {} Cache-Control {policy:?}",

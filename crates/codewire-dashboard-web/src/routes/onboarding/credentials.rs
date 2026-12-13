@@ -222,7 +222,15 @@ pub(crate) async fn render_code_step(
         flags.ai_done(),
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(4, &identity, &org.slug, csrf.clone(), step_done, false);
+    let chrome = chrome(
+        4,
+        &identity,
+        &org.slug,
+        csrf.clone(),
+        step_done,
+        false,
+        headers,
+    );
     let (requested_dialog, message_code, error_code, retained_name, is_rejected_error) =
         match &in_place {
             Some(state) => (
@@ -324,7 +332,15 @@ pub(crate) async fn render_ai_step(
         flags.ai_done(),
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(5, &identity, &org.slug, csrf.clone(), step_done, false);
+    let chrome = chrome(
+        5,
+        &identity,
+        &org.slug,
+        csrf.clone(),
+        step_done,
+        false,
+        headers,
+    );
     let (requested_dialog, message_code, error_code, retained_name, agy_url, is_rejected_error) =
         match &in_place {
             Some(state) => (

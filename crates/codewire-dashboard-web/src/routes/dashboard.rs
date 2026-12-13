@@ -82,7 +82,7 @@ pub(super) async fn dashboard(
         .iter()
         .find(|organization| organization.slug == query.org)
         .or_else(|| view.organizations.first())
-        .map(OrganizationContext::from_row);
+        .map(|row| OrganizationContext::from_row(row).with_i18n(view.i18n));
     match current {
         Some(organization) => {
             view.select_organization(&organization, Vec::new(), false);
@@ -136,6 +136,7 @@ pub(super) async fn overview_fragment(
         StatusCode::OK,
         AccountOverviewTemplate {
             overview: &overview,
+            i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(&headers)),
         },
     )
 }
@@ -176,6 +177,7 @@ fn build_dashboard_view(
     let has_organizations = !organizations.is_empty();
     let user_name = identity.display_name().to_owned();
     let preferred_locale = identity.preferred_locale();
+    super::preferences::sync_logged_out_cookie_to_profile(state, headers, preferred_locale);
     DashboardView {
         account_id: identity.id,
         user_name,
@@ -286,6 +288,8 @@ fn shell_from_organizations(
         }
     }
     let has_organizations = !organizations.is_empty();
+    let preferred_locale = identity.preferred_locale();
+    super::preferences::sync_logged_out_cookie_to_profile(state, headers, preferred_locale);
     DashboardView {
         account_id: identity.id.clone(),
         user_name: identity.display_name().to_owned(),
@@ -319,9 +323,7 @@ fn shell_from_organizations(
         updates_enabled: state.updates.is_some(),
         updates_active: false,
         i18n: crate::i18n::I18n::new(
-            identity
-                .preferred_locale()
-                .unwrap_or_else(|| crate::i18n::Locale::from_headers(headers)),
+            preferred_locale.unwrap_or_else(|| crate::i18n::Locale::from_headers(headers)),
         ),
     }
 }
@@ -349,7 +351,7 @@ pub(super) async fn optional_updates_shell_view(
         .iter()
         .find(|organization| !selected_slug.is_empty() && organization.slug == selected_slug)
         .or_else(|| view.organizations.first())
-        .map(OrganizationContext::from_row);
+        .map(|row| OrganizationContext::from_row(row).with_i18n(view.i18n));
     if let Some(organization) = current {
         view.select_organization(&organization, Vec::new(), false);
         view.sandbox_rail_loading = true;
@@ -502,7 +504,7 @@ pub(super) async fn personal_settings_shell_view_from_organizations(
         .organizations
         .iter()
         .find(|row| !selected_slug.is_empty() && row.slug == selected_slug)
-        .map(crate::view::OrganizationContext::from_row)
+        .map(|row| crate::view::OrganizationContext::from_row(row).with_i18n(view.i18n))
     else {
         return Ok(view);
     };
@@ -551,7 +553,7 @@ pub(super) async fn select_shell_organization(
     else {
         return Ok(());
     };
-    let organization = crate::view::OrganizationContext::from_row(row);
+    let organization = crate::view::OrganizationContext::from_row(row).with_i18n(view.i18n);
     let rail =
         crate::environment_connect::environments(state, cookie, &organization.id, false).await;
     let rail_available = rail.is_ok();

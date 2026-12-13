@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ chrome.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Choose a plan · Codewire</title>
+    <title>{{ chrome.i18n.t("onboarding.plan.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
@@ -18,7 +18,7 @@
       <section class="cw-onboarding-shell cw-onboarding-shell--wide" aria-labelledby="onboarding-plan-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-plan-title">{% if waiting_activation %}Choose your plan{% else %}Choose a plan to unlock Cloud{% endif %}</h1>
+          <h1 id="onboarding-plan-title">{% if waiting_activation %}{{ chrome.i18n.t("onboarding.plan.title_waiting") }}{% else %}{{ chrome.i18n.t("onboarding.plan.title_cloud") }}{% endif %}</h1>
           {% if waiting_activation %}
           <p class="cw-onboarding-subtitle">{% if let Some(credit) = credit_balance %}$0 charged today — your card won’t be billed until your account is activated. You have {{ credit }} of free compute ready when activated, and local VMs stay free forever.{% else %}$0 charged today — your card won’t be billed until your account is activated. Local VMs stay free forever.{% endif %}</p>
           {% else %}
@@ -142,15 +142,15 @@
 
         <div class="cw-onboarding-skip">
           {% if chrome.org_only %}
-          <a class="cw-link-button" href="/{{ chrome.org_slug }}/" data-umami-event="onboarding-plan-skip" data-umami-event-location="page">Skip for now</a>
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/" data-umami-event="onboarding-plan-skip" data-umami-event-location="page">{{ chrome.i18n.t("onboarding.skip") }}</a>
           {% else %}
           <form method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/skip">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-            <button class="cw-link-button" type="submit" data-umami-event="onboarding-plan-skip" data-umami-event-location="page">Skip for now — don’t add a card today</button>
+            <button class="cw-link-button" type="submit" data-umami-event="onboarding-plan-skip" data-umami-event-location="page">{{ chrome.i18n.t("onboarding.plan.skip_no_card") }}</button>
           </form>
           {% endif %}
         </div>
-        <p class="cw-onboarding-enterprise">Need higher concurrency, self-hosted support, or SSO? <a href="mailto:hello@codewire.sh">Contact us</a></p>
+        <p class="cw-onboarding-enterprise">{{ chrome.i18n.t("onboarding.plan.enterprise_prefix") }} <a href="mailto:hello@codewire.sh">{{ chrome.i18n.t("onboarding.plan.contact_us") }}</a></p>
       </section>
     {% include "onboarding-footer.html" %}
     {% if billing_enabled && !has_payment_method && !stripe_publishable_key.is_empty() %}
@@ -167,17 +167,17 @@
           <p class="cw-field-error" role="alert" data-card-error hidden></p>
           <div class="cw-top-up-line" data-card-top-up-row>
             <input class="cw-switch" type="checkbox" role="switch" id="payg-top-up" name="top_up" value="true" data-card-top-up checked>
-            <label class="cw-label" for="payg-top-up">Automatic top-up ($20)</label>
+            <label class="cw-label" for="payg-top-up">{{ chrome.i18n.t("onboarding.plan.auto_top_up") }}</label>
             <input type="hidden" name="top_up_amount" value="20" data-card-top-up-amount>
           </div>
           <p class="cw-muted" role="status" data-card-status hidden></p>
         </div>
         <footer class="cw-dialog-actions">
           {% if !chrome.org_only %}
-          <button class="cw-link-button cw-onboarding-modal-skip" type="submit" form="onboarding-plan-skip-form" data-umami-event="onboarding-plan-skip" data-umami-event-location="modal">Skip adding a card</button>
+          <button class="cw-link-button cw-onboarding-modal-skip" type="submit" form="onboarding-plan-skip-form" data-umami-event="onboarding-plan-skip" data-umami-event-location="modal">{{ chrome.i18n.t("onboarding.plan.skip_card") }}</button>
           {% endif %}
-          <button class="cw-button cw-button--outline" type="button" data-dialog-close data-card-cancel>Cancel</button>
-          <button class="cw-button" type="submit" data-card-submit>Save card &amp; continue</button>
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close data-card-cancel>{{ chrome.i18n.t("common.cancel") }}</button>
+          <button class="cw-button" type="submit" data-card-submit>{{ chrome.i18n.t("onboarding.plan.save_card_continue") }}</button>
         </footer>
       </form>
       {% if !chrome.org_only %}

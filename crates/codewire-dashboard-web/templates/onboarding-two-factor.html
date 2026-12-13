@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ chrome.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Secure your account · Codewire</title>
+    <title>{{ chrome.i18n.t("onboarding.2fa.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
@@ -15,8 +15,8 @@
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-2fa-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-2fa-title">Secure your account</h1>
-          <p class="cw-onboarding-subtitle">Add an authenticator app to protect your sandboxes and credentials.</p>
+          <h1 id="onboarding-2fa-title">{{ chrome.i18n.t("onboarding.2fa.title") }}</h1>
+          <p class="cw-onboarding-subtitle">{{ chrome.i18n.t("onboarding.2fa.subtitle") }}</p>
         </header>
         {% if !error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ error }}</p>{% endif %}
         {% if two_factor_enabled %}
@@ -27,16 +27,16 @@
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-shield"/></svg>
               </div>
               <div>
-                <h2 class="cw-onboarding-provider-title">Two-factor authentication is enabled on your account</h2>
-                <p class="cw-onboarding-provider-desc">Your sandboxes and credentials are protected by an authenticator app.</p>
+                <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("onboarding.2fa.enabled_title") }}</h2>
+                <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.2fa.enabled_desc") }}</p>
               </div>
             </div>
-            <span class="cw-badge" data-tone="success">Enabled</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("settings.security.2fa_enabled") }}</span>
           </div>
         </div>
-        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="{{ return_to }}">Continue</a>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="{{ return_to }}">{{ chrome.i18n.t("onboarding.continue") }}</a>
         <div class="cw-onboarding-skip">
-          <a class="cw-link-button" href="/settings/security/">Manage two-factor authentication</a>
+          <a class="cw-link-button" href="/settings/security/">{{ chrome.i18n.t("onboarding.2fa.manage") }}</a>
         </div>
         {% else %}
         <form method="post" action="/setup-2fa/_actions/verify">
@@ -46,8 +46,8 @@
             <div class="cw-onboarding-qr" aria-label="Authenticator setup QR code">{{ qr_svg|safe }}</div>
             <div class="cw-onboarding-totp-col">
               <div class="cw-onboarding-totp-step">
-                <p class="cw-onboarding-totp-label">1. Scan with your authenticator</p>
-                <p class="cw-onboarding-totp-hint">Use 1Password, Apple Passwords, or Google Authenticator, or enter the key manually:</p>
+                <p class="cw-onboarding-totp-label">{{ chrome.i18n.t("onboarding.2fa.step1") }}</p>
+                <p class="cw-onboarding-totp-hint">{{ chrome.i18n.t("onboarding.2fa.step1_hint") }}</p>
                 <div class="cw-onboarding-manual-key">
                   <code data-testid="totp-secret" data-totp-secret-display data-masked="true" data-masked-text="{{ masked_secret }}" data-full-text="{{ grouped_secret }}" data-raw-secret="{{ secret }}">{{ masked_secret }}</code>
                   <span class="cw-onboarding-manual-actions">
@@ -61,18 +61,18 @@
                 </div>
               </div>
               <div class="cw-onboarding-totp-step">
-                <label class="cw-onboarding-totp-label" for="code">2. Enter 6-digit code</label>
+                <label class="cw-onboarding-totp-label" for="code">{{ chrome.i18n.t("onboarding.2fa.step2") }}</label>
                 <input class="cw-input cw-onboarding-totp-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" data-totp-code required autofocus>
               </div>
             </div>
           </div>
-          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit" data-totp-submit>Enable two-factor authentication</button>
+          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit" data-totp-submit>{{ chrome.i18n.t("onboarding.2fa.enable_cta") }}</button>
         </form>
         <div class="cw-onboarding-skip">
           <form method="post" action="/setup-2fa/_actions/skip">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
             <input type="hidden" name="return_to" value="{{ return_to }}">
-            <button class="cw-link-button" type="submit" data-umami-event="onboarding-step-skip" data-umami-event-step="2fa">Set up later</button>
+            <button class="cw-link-button" type="submit" data-umami-event="onboarding-step-skip" data-umami-event-step="2fa">{{ chrome.i18n.t("onboarding.2fa.later") }}</button>
           </form>
         </div>
         {% endif %}

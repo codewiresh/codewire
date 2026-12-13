@@ -233,6 +233,11 @@ async fn the_page_lists_what_goes_and_asks_for_the_typed_email() {
     .await;
     assert_eq!(page.status, StatusCode::OK);
     assert_private(&page);
+    let normalized = page
+        .body
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#34;", "&quot;");
     for text in [
         "Solo Lab",
         "2 environments deleted with it",
@@ -242,7 +247,7 @@ async fn the_page_lists_what_goes_and_asks_for_the_typed_email() {
         "<a class=\"cw-back-link\" href=\"/settings/\"><svg class=\"cw-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg",
         "#icon-chevron-left\"/></svg><span>Back</span></a>",
     ] {
-        assert!(page.body.contains(text), "missing {text}");
+        assert!(normalized.contains(text), "missing {text}");
     }
 
     let (services, _) = upstream("blocked").await;

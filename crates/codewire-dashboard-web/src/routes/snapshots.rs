@@ -670,6 +670,7 @@ mod tests {
             api_keys_url: "/example/api-keys/".to_owned(),
             members_url: "/example/members/".to_owned(),
             billing_url: "/example/billing/".to_owned(),
+            i18n: Default::default(),
         }
     }
 

@@ -1110,7 +1110,10 @@ pub(super) async fn setup_two_factor_action(
                 return_to: safe_target(&form.return_to),
                 backup_codes: setup.backup_codes,
             };
-            render_page(TwoFactorRecoveryTemplate { view: &view })
+            render_page(TwoFactorRecoveryTemplate {
+                view: &view,
+                i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(&headers)),
+            })
         }
         Ok(response) if response.status == StatusCode::UNAUTHORIZED => {
             redirect(auth_url_for_target("/login", &form.return_to), &headers)
@@ -1225,6 +1228,7 @@ fn setup_two_factor_response(
             false,
         ],
         org_only: false,
+        i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(headers)),
     };
     let response = with_csrf_cookie(
         render_template(

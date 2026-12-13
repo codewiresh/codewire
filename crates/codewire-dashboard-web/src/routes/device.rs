@@ -122,7 +122,10 @@ fn render_device(
         approved,
     };
     with_csrf_cookie(
-        render_page(DeviceTemplate { view: &view }),
+        render_page(DeviceTemplate {
+            view: &view,
+            i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(headers)),
+        }),
         csrf_cookie(&state.public_origin, &csrf),
     )
 }

@@ -1,5 +1,47 @@
 const app = document.querySelector("[data-dashboard-app]");
 
+const cwI18nStrings = {
+  en: {
+    copied: "Copied",
+    cancel: "Cancel",
+    deleting: "Deleting…",
+    discardTitle: "Discard changes?",
+    discardDesc: "Your unsaved changes will be lost. Keep editing to return to the form.",
+    keepEditing: "Keep editing",
+    discardChanges: "Discard changes",
+    discardDraft: "Discard draft",
+    loadingSandboxSettings: "Loading Sandbox settings…",
+  },
+  ja: {
+    copied: "コピーしました",
+    cancel: "キャンセル",
+    deleting: "削除中…",
+    discardTitle: "変更を破棄しますか？",
+    discardDesc: "未保存の変更は失われます。フォームに戻るには「編集を続ける」を選択してください。",
+    keepEditing: "編集を続ける",
+    discardChanges: "変更を破棄",
+    discardDraft: "下書きを破棄",
+    loadingSandboxSettings: "サンドボックス設定を読み込み中…",
+  },
+  "zh-CN": {
+    copied: "已复制",
+    cancel: "取消",
+    deleting: "正在删除…",
+    discardTitle: "放弃更改？",
+    discardDesc: "未保存的更改将会丢失。选择「继续编辑」以返回表单。",
+    keepEditing: "继续编辑",
+    discardChanges: "放弃更改",
+    discardDraft: "放弃草稿",
+    loadingSandboxSettings: "正在加载沙箱设置…",
+  },
+};
+
+function cwT(key) {
+  const lang = document.documentElement.lang || "en";
+  const table = cwI18nStrings[lang] || cwI18nStrings[lang.split("-")[0]] || cwI18nStrings.en;
+  return table[key] || cwI18nStrings.en[key] || key;
+}
+
 (() => {
   "use strict";
   document.addEventListener("submit", (event) => {
@@ -256,7 +298,7 @@ const app = document.querySelector("[data-dashboard-app]");
       const header = document.createElement("header");
       header.className = "cw-dialog-header";
       const title = document.createElement("h2");
-      title.textContent = "Discard changes?";
+      title.textContent = cwT("discardTitle");
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.className = "cw-icon-button cw-dialog-close";
@@ -272,18 +314,18 @@ const app = document.querySelector("[data-dashboard-app]");
       header.append(title, closeBtn);
       const description = document.createElement("p");
       description.className = "cw-dialog-body";
-      description.textContent = "Your unsaved changes will be lost. Keep editing to return to the form.";
+      description.textContent = cwT("discardDesc");
       const actions = document.createElement("footer");
       actions.className = "cw-dialog-actions";
       const keep = document.createElement("button");
       keep.type = "button";
       keep.className = "cw-button cw-button--outline";
-      keep.textContent = "Keep editing";
+      keep.textContent = cwT("keepEditing");
       keep.autofocus = true;
       const discard = document.createElement("button");
       discard.type = "button";
       discard.className = "cw-button cw-danger-button";
-      discard.textContent = "Discard changes";
+      discard.textContent = cwT("discardChanges");
       const save = document.createElement("button");
       save.type = "button";
       save.className = "cw-button";
@@ -342,7 +384,7 @@ const app = document.querySelector("[data-dashboard-app]");
           : "Your draft is saved in this tab and comes back when you open Create Sandbox again.";
     if (discard) {
       discard.hidden = !!keepDraft?.detour;
-      discard.textContent = keepDraft ? "Discard draft" : "Discard changes";
+      discard.textContent = keepDraft ? cwT("discardDraft") : cwT("discardChanges");
     }
     if (save) {
       save.hidden = !keepDraft;
@@ -2091,7 +2133,7 @@ if (app) {
       return;
     }
     const words = button.querySelector("svg") ? null : button.textContent;
-    const doneLabel = button.dataset.copyDone || "Copied";
+    const doneLabel = button.dataset.copyDone || cwT("copied");
     icon(button, "check");
     if (label) button.setAttribute("aria-label", doneLabel);
     if (words) button.textContent = doneLabel;
@@ -2403,7 +2445,7 @@ if (app) {
     cancel.type = "button";
     cancel.dataset.dialogClose = "";
     cancel.autofocus = true;
-    cancel.textContent = "Cancel";
+    cancel.textContent = cwT("cancel");
     const submit = document.createElement("button");
     submit.className = "cw-button";
     submit.type = "submit";
@@ -2443,7 +2485,7 @@ if (app) {
         if (meta && !meta.querySelector(".cw-rail-deleting-label")) {
           const label = document.createElement("span");
           label.className = "cw-rail-deleting-label";
-          label.textContent = "Deleting…";
+          label.textContent = cwT("deleting");
           meta.insertBefore(label, dot || null);
         }
       });
@@ -2454,7 +2496,7 @@ if (app) {
         const badge = row.querySelector(".cw-status");
         if (badge instanceof HTMLElement) {
           badge.dataset.tone = "warning";
-          badge.textContent = "Deleting…";
+          badge.textContent = cwT("deleting");
         }
       }
     };
@@ -2804,7 +2846,7 @@ if (app) {
         if (content) {
           const loading = document.createElement("p");
           loading.setAttribute("role", "status");
-          loading.textContent = "Loading Sandbox settings…";
+          loading.textContent = cwT("loadingSandboxSettings");
           content.replaceChildren(loading);
         }
         window.htmx?.process(dialog);

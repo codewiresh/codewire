@@ -1,12 +1,12 @@
 <section id="organization-content" class="cw-org-content" aria-live="polite">
   <header class="cw-page-header cw-page-header--stacked">
     <div class="cw-page-header-row">
-      <h1 class="cw-page-title">Presets</h1>
+      <h1 class="cw-page-title">{{ organization.i18n.t("common.presets") }}</h1>
       {% if organization.can_admin %}
-      <button class="cw-button" type="button" data-dialog-open="create-preset" aria-haspopup="dialog" aria-controls="create-preset"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add Preset</span></button>
+      <button class="cw-button" type="button" data-dialog-open="create-preset" aria-haspopup="dialog" aria-controls="create-preset"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>{{ organization.i18n.t("org.presets.add") }}</span></button>
       {% endif %}
     </div>
-    <p class="cw-page-description">Reusable Sandbox configuration, resources, and startup behavior for your organization.</p>
+    <p class="cw-page-description">{{ organization.i18n.t("org.presets.description") }}</p>
   </header>
 
   {% if !page.message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ page.message }}</div>{% endif %}
@@ -41,7 +41,7 @@
 
   {% if organization.can_admin %}
   <dialog class="cw-dialog cw-preset-dialog" data-dialog id="create-preset" aria-labelledby="add-preset-title"{% if page.create_form.expanded %} data-dialog-auto-open{% endif %}>
-    <header class="cw-dialog-header"><h2 id="add-preset-title">Create Preset</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button></header>
+    <header class="cw-dialog-header"><h2 id="add-preset-title">{{ organization.i18n.t("org.presets.create_title") }}</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="{{ organization.i18n.t("common.close") }}" title="{{ organization.i18n.t("common.close") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button></header>
     <form data-dirty-guard method="post" action="/{{ organization.slug }}/presets/_actions/create" hx-post="/{{ organization.slug }}/presets/_actions/create" hx-target="#organization-content" hx-swap="outerHTML">
       <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
       <div class="cw-dialog-body cw-org-form">

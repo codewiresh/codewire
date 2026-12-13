@@ -70,7 +70,10 @@ pub(super) async fn invitation_page(
         return invitation_response(with_csrf_cookie(
             render_template(
                 StatusCode::OK,
-                InvitationOpeningTemplate { csrf_token: &csrf },
+                InvitationOpeningTemplate {
+                    csrf_token: &csrf,
+                    i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(&headers)),
+                },
             ),
             csrf_cookie(&state.public_origin, &csrf),
         ));
@@ -271,7 +274,13 @@ fn render_invitation(
         error,
     };
     invitation_response(with_csrf_cookie(
-        render_template(StatusCode::OK, InvitationTemplate { view: &view }),
+        render_template(
+            StatusCode::OK,
+            InvitationTemplate {
+                view: &view,
+                i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(headers)),
+            },
+        ),
         csrf_cookie(&state.public_origin, &csrf),
     ))
 }

@@ -1,9 +1,9 @@
 {% if view.sandbox_rail_loading %}
-<p class="cw-rail-status" role="status">Loading Sandboxes…</p>
+<p class="cw-rail-status" role="status">{{ view.i18n.t("sandbox.loading") }}</p>
 {% else if !view.sandbox_rail_available %}
-<p class="cw-rail-status" role="status">Sandbox status is temporarily unavailable.</p>
+<p class="cw-rail-status" role="status">{{ view.i18n.t("sandbox.rail.unavailable") }}</p>
 {% else if view.sandboxes.is_empty() %}
-<p class="cw-rail-status">No Sandboxes yet.</p>
+<p class="cw-rail-status">{{ view.i18n.t("sandbox.rail.empty") }}</p>
 {% else %}
 <ul class="cw-rail-list">
   {% for sandbox in view.sandboxes %}
@@ -15,7 +15,7 @@
           <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
           <span class="cw-rail-count" data-rail-session-count hidden></span>
           <span class="cw-rail-visibility" title="{{ sandbox.visibility_tooltip() }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{{ sandbox.visibility_icon() }}"/></svg><span class="cw-sr-only">{{ sandbox.visibility_label() }}</span></span>
-          {% if sandbox.deletion_started() %}<span class="cw-rail-deleting-label">Deleting…</span>{% endif %}
+          {% if sandbox.deletion_started() %}<span class="cw-rail-deleting-label">{{ view.i18n.t("sandbox.rail.deleting") }}</span>{% endif %}
           <span class="cw-rail-dot" data-tone="{{ sandbox.state_tone }}" aria-hidden="true"></span>
         </span>
       </a>

@@ -725,7 +725,8 @@ async fn the_page_shows_each_visitor_their_branch() {
         with_invitation(authority(&csrf)),
     )
     .await;
-    assert!(page.body.contains("This invitation is for s\u{2022}\u{2022}\u{2022}@elsewhere.test. You're signed in as synthetic.invitee@example.test."));
+    let normalized = page.body.replace("&#39;", "'").replace("&#x27;", "'");
+    assert!(normalized.contains("This invitation is for s\u{2022}\u{2022}\u{2022}@elsewhere.test. You're signed in as synthetic.invitee@example.test."));
     assert!(
         page.body
             .contains(r#"action="/accept-invite/_actions/switch""#)

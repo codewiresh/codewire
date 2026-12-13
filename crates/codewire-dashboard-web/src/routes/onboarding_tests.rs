@@ -416,6 +416,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         csrf_token: "csrf-token".into(),
         step_done: [true, true, true, false, false, false],
         org_only: false,
+        i18n: Default::default(),
     };
     let form = OrganizationFormView::default();
     let c1 = chrome_with_org(1);
@@ -531,6 +532,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         csrf_token: "csrf-token".into(),
         step_done: [false; 6],
         org_only: false,
+        i18n: Default::default(),
     };
     let html = OnboardingWorkspaceTemplate {
         chrome: &no_org,
@@ -556,6 +558,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
         csrf_token: "csrf-token".into(),
         step_done: [true, true, false, false, false, false],
         org_only: false,
+        i18n: Default::default(),
     };
     let step4_html = OnboardingCodeTemplate {
         chrome: &skipped_2fa,
@@ -1642,6 +1645,7 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
         csrf_token: "csrf-token".into(),
         step_done: [false; 6],
         org_only: false,
+        i18n: Default::default(),
     };
 
     let c0 = make_chrome(0);

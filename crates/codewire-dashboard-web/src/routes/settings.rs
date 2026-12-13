@@ -1237,7 +1237,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let body = render_organizations(&settings);
+        let body = render_organizations(&settings)
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'");
 
         assert!(body.contains(r#"<a href="/acme/">ACME</a>"#));
         assert!(body.contains("Member · Joined Nov 13, 2026"));
@@ -1266,7 +1268,9 @@ mod tests {
             organizations_available: true,
             ..Default::default()
         };
-        let body = render_organizations(&empty);
+        let body = render_organizations(&empty)
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'");
         assert!(body.contains("You're not in an organization yet."));
         assert!(body.contains(r#"href="/organizations/new/""#));
         assert!(body.contains(r#"href="/settings/invitations/""#));
@@ -1749,7 +1753,10 @@ mod tests {
             page: &page,
         }
         .render()
-        .expect("render delete account");
+        .expect("render delete account")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#34;", "&quot;");
         assert!(
             body.contains("Deleting your account permanently removes it. This can't be undone.")
         );
@@ -1780,7 +1787,10 @@ mod tests {
             page: &page,
         }
         .render()
-        .expect("render delete account");
+        .expect("render delete account")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#34;", "&quot;");
         for text in [
             "Solo",
             "2 environments deleted with it",

@@ -253,6 +253,7 @@ fn preset_feedback_queries_and_template_escaping() {
         api_keys_url: "/api-keys".into(),
         members_url: "/members".into(),
         billing_url: "/billing".into(),
+        i18n: Default::default(),
     };
     let preset_page = PresetsPageView {
         presets: vec![crate::view::PresetRow {
@@ -532,6 +533,7 @@ fn presets_page_disables_custom_image_inputs_with_coming_soon_notice() {
         api_keys_url: "/safe/api-keys/".into(),
         members_url: "/safe/members/".into(),
         billing_url: "/safe/billing/".into(),
+        i18n: Default::default(),
     };
     let page = PresetsPageView {
         presets: vec![crate::view::PresetRow {

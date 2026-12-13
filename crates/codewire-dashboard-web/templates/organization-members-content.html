@@ -1,12 +1,12 @@
 <section id="organization-content" class="cw-org-content" aria-live="polite"{% if page.has_one_time_invitation %} hx-history="false"{% endif %}>
   <header class="cw-page-header cw-page-header--stacked">
     <div class="cw-page-header-row">
-      <h1 class="cw-page-title">Members</h1>
+      <h1 class="cw-page-title">{{ organization.i18n.t("nav.members") }}</h1>
       {% if organization.can_admin %}
-      <button class="cw-button" type="button" data-dialog-open="invite-member" aria-haspopup="dialog" aria-controls="invite-member"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Invite Member</span></button>
+      <button class="cw-button" type="button" data-dialog-open="invite-member" aria-haspopup="dialog" aria-controls="invite-member"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>{{ organization.i18n.t("org.members.invite") }}</span></button>
       {% endif %}
     </div>
-    <p class="cw-page-description">Membership, roles, assignments, and invitations.</p>
+    <p class="cw-page-description">{{ organization.i18n.t("org.members.description") }}</p>
   </header>
 
   {% if !page.message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ page.message }}</div>{% endif %}
@@ -14,13 +14,13 @@
 
   {% if page.has_one_time_invitation %}
   <section class="cw-section" aria-labelledby="invitation-created-title">
-    <div class="cw-section-header"><div><h2 id="invitation-created-title" class="cw-section-title">Invitation created</h2><p class="cw-section-description">Share this link now. It will not be shown again.</p></div></div>
-    <code class="cw-key-secret" data-secret-kind="invitation-url">{{ page.one_time_invitation_url }}</code><div class="cw-dialog-actions"><a class="cw-button" href="{{ page.one_time_invitation_url }}">Open invitation</a></div>
+    <div class="cw-section-header"><div><h2 id="invitation-created-title" class="cw-section-title">{{ organization.i18n.t("org.members.invite_created") }}</h2><p class="cw-section-description">{{ organization.i18n.t("org.members.invite_share") }}</p></div></div>
+    <code class="cw-key-secret" data-secret-kind="invitation-url">{{ page.one_time_invitation_url }}</code><div class="cw-dialog-actions"><a class="cw-button" href="{{ page.one_time_invitation_url }}">{{ organization.i18n.t("org.members.open_invite") }}</a></div>
   </section>
   {% endif %}
 
   <section class="cw-section" aria-labelledby="members-title">
-    <div class="cw-section-header"><div><h2 id="members-title" class="cw-section-title">Members ({{ page.members.len() }})</h2></div></div>
+    <div class="cw-section-header"><div><h2 id="members-title" class="cw-section-title">{{ organization.i18n.t1("org.members.count", "count", page.members.len()) }}</h2></div></div>
     <div class="cw-list">
       {% for member in page.members %}
       <div class="cw-list-row">
@@ -41,7 +41,7 @@
   </section>
 
   {% if !page.invitations.is_empty() %}
-  <section class="cw-section" aria-labelledby="invitations-title"><div class="cw-section-header"><div><h2 id="invitations-title" class="cw-section-title">Pending Invitations ({{ page.invitations.len() }})</h2></div></div><div class="cw-list">
+  <section class="cw-section" aria-labelledby="invitations-title"><div class="cw-section-header"><div><h2 id="invitations-title" class="cw-section-title">{{ organization.i18n.t1("org.members.pending_count", "count", page.invitations.len()) }}</h2></div></div><div class="cw-list">
     {% for invitation in page.invitations %}<div class="cw-list-row"><div class="cw-person"><span class="cw-avatar" aria-hidden="true">@</span><div class="cw-person-copy"><strong>{{ invitation.email }}</strong><span>Invited by {{ invitation.inviter_name }} · Expires {{ invitation.expires }}</span></div></div><div class="cw-row-actions"><span class="cw-badge">{{ invitation.role }}</span><form method="post" action="/{{ organization.slug }}/members/_actions/revoke-invitation" hx-post="/{{ organization.slug }}/members/_actions/revoke-invitation"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="invitation_id" value="{{ invitation.id }}"><button class="cw-text-action cw-text-action--danger" type="submit" aria-label="Revoke invitation for {{ invitation.email }}">Revoke</button></form></div></div>{% endfor %}
   </div></section>
   {% endif %}

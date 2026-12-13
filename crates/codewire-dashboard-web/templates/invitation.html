@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <script src="/assets/codewire/accept-invite-v1.js" defer></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Join {{ view.invitation.organization_name }} · Codewire</title>
+    <title>{{ i18n.t1("invite.page_title", "org", view.invitation.organization_name) }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/auth-v2.css">
@@ -15,26 +15,26 @@
       <a class="cw-auth-brand" href="/" aria-label="Codewire home"><img src="/assets/codewire/brand-icon-v1.svg" width="48" height="48" alt="Codewire"></a>
       <section class="cw-auth-panel" aria-labelledby="invite-title">
         <header class="cw-auth-header">
-          <h1 id="invite-title" class="cw-page-title">Join {{ view.invitation.organization_name }}</h1>
-          <p class="cw-auth-copy">{{ view.invitation.inviter_name }} invited you to join as {{ view.invitation.role }}.</p>
+          <h1 id="invite-title" class="cw-page-title">{{ i18n.t1("invite.title", "org", view.invitation.organization_name) }}</h1>
+          <p class="cw-auth-copy">{{ i18n.t2("invite.copy", "inviter", view.invitation.inviter_name, "role", view.invitation.role) }}</p>
         </header>
-        <dl class="cw-invite-details"><div><dt>Team</dt><dd>{{ view.invitation.organization_name }}</dd></div><div><dt>Invited email</dt><dd>{{ view.invitation.email }}</dd></div><div><dt>Role</dt><dd>{{ view.invitation.role }}</dd></div></dl>
+        <dl class="cw-invite-details"><div><dt>{{ i18n.t("invite.team") }}</dt><dd>{{ view.invitation.organization_name }}</dd></div><div><dt>{{ i18n.t("invite.invited_email") }}</dt><dd>{{ view.invitation.email }}</dd></div><div><dt>{{ i18n.t("invite.role") }}</dt><dd>{{ view.invitation.role }}</dd></div></dl>
         {% if !view.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ view.error }}</div>{% endif %}
         {% match view.state %}
         {% when InvitationState::SignedOut %}
-        <p class="cw-auth-copy">Sign in, or create an account, with the address this invitation was sent to ({{ view.invitation.email }}). You come back here to accept.</p>
-        <div class="cw-auth-actions"><a class="cw-button cw-button--pill cw-button--large" href="{{ view.login_url }}">Sign in</a><form method="post" action="/signup/invited"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><input type="hidden" name="invitation_token" value="{{ view.signup_token }}"><input type="hidden" name="email_hint" value="{{ view.invitation.email }}"><button class="cw-button cw-button--outline cw-button--pill cw-button--large" type="submit">Create account</button></form></div>
+        <p class="cw-auth-copy">{{ i18n.t1("invite.signed_out_copy", "email", view.invitation.email) }}</p>
+        <div class="cw-auth-actions"><a class="cw-button cw-button--pill cw-button--large" href="{{ view.login_url }}">{{ i18n.t("common.sign_in") }}</a><form method="post" action="/signup/invited"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><input type="hidden" name="invitation_token" value="{{ view.signup_token }}"><input type="hidden" name="email_hint" value="{{ view.invitation.email }}"><button class="cw-button cw-button--outline cw-button--pill cw-button--large" type="submit">{{ i18n.t("invite.create_account") }}</button></form></div>
         {% when InvitationState::OtherAccount %}
-        <div class="cw-alert cw-alert--warning" role="alert">This invitation is for {{ view.invitation.email }}. You're signed in as {{ view.signed_in_as }}.</div>
-        <form class="cw-form" method="post" action="/accept-invite/_actions/switch"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="submit">Switch account</button></form>
+        <div class="cw-alert cw-alert--warning" role="alert">{{ i18n.t2("invite.other_account", "email", view.invitation.email, "current", view.signed_in_as) }}</div>
+        <form class="cw-form" method="post" action="/accept-invite/_actions/switch"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="submit">{{ i18n.t("invite.switch_account") }}</button></form>
         {% when InvitationState::Unverified %}
-        <div class="cw-alert cw-alert--warning" role="alert">Verify your email address, then accept the invitation again. <form class="cw-auth-resend" method="post" action="/settings/_actions/send-verification"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><button class="cw-link-button cw-auth-resend-link" type="submit">Send a verification email</button></form></div>
+        <div class="cw-alert cw-alert--warning" role="alert">{{ i18n.t("invite.unverified") }} <form class="cw-auth-resend" method="post" action="/settings/_actions/send-verification"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><button class="cw-link-button cw-auth-resend-link" type="submit">{{ i18n.t("invite.send_verification") }}</button></form></div>
         {% when InvitationState::Ready %}
         <form class="cw-form" method="post" action="/accept-invite/_actions/accept">
           <input type="hidden" name="_csrf" value="{{ view.csrf_token }}">
-          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit">Accept invitation</button>
+          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit">{{ i18n.t("invite.accept") }}</button>
         </form>
-        <p class="cw-auth-secondary"><a href="/dashboard/">Cancel and return to dashboard</a></p>
+        <p class="cw-auth-secondary"><a href="/dashboard/">{{ i18n.t("invite.cancel_return") }}</a></p>
         {% endmatch %}
         <form hidden data-invitation-open method="post" action="/accept-invite/_actions/open"><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><input type="hidden" name="t" value=""></form>
       </section>

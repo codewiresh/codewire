@@ -15,7 +15,7 @@
         </span>
         <div>
           <h2 class="cw-org-name">{{ organization.name }} <span class="cw-badge">{{ organization.role }}</span></h2>
-          <p class="cw-org-meta">Plan: {{ organization.billing_plan }} · {{ organization.slug }}</p>
+          <p class="cw-org-meta">{{ i18n.t1("org.list.plan", "plan", organization.billing_plan) }} · {{ organization.slug }}</p>
         </div>
       </div>
       <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
@@ -27,8 +27,8 @@
     <span class="cw-empty-icon" aria-hidden="true">
       <svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-building"/></svg>
     </span>
-    <h2 class="cw-empty-title">No organizations yet</h2>
-    <p class="cw-empty-copy">Create your first organization to start creating Sandboxes.</p>
+    <h2 class="cw-empty-title">{{ i18n.t("org.list.empty_title") }}</h2>
+    <p class="cw-empty-copy">{{ i18n.t("org.list.empty_copy") }}</p>
   </div>
   {% endif %}
 </section>

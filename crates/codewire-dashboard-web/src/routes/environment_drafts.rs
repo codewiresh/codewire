@@ -143,7 +143,12 @@ pub(super) async fn restore(
     if !draft.matches(&identity.id, &organization.id, &form.draft) {
         return unavailable(StatusCode::FORBIDDEN);
     }
-    let organization = OrganizationContext::from_row(organization);
+    let organization =
+        OrganizationContext::from_row(organization).with_i18n(crate::i18n::I18n::new(
+            identity
+                .preferred_locale()
+                .unwrap_or_else(|| crate::i18n::Locale::from_headers(&headers)),
+        ));
     let mut fields = super::environments::default_create_form(form.csrf, true);
     fields.account_locked = organization.cloud_activation_pending || !identity.cloud_activated();
     fields.draft_actor = identity.id;

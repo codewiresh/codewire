@@ -1140,6 +1140,7 @@ mod tests {
             api_keys_url: "/api-keys".into(),
             members_url: "/members".into(),
             billing_url: "/billing".into(),
+            i18n: Default::default(),
         };
         let secret_page = SecretBucketPageView {
             creation_draft_query: String::new(),

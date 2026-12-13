@@ -183,6 +183,21 @@ impl I18n {
         self.fmt(key, &[(name, rendered.as_str())])
     }
 
+    /// Convenience helper for two-placeholder messages.
+    #[allow(dead_code)]
+    pub(crate) fn t2(
+        self,
+        key: &str,
+        name1: &str,
+        value1: impl Display,
+        name2: &str,
+        value2: impl Display,
+    ) -> String {
+        let r1 = value1.to_string();
+        let r2 = value2.to_string();
+        self.fmt(key, &[(name1, r1.as_str()), (name2, r2.as_str())])
+    }
+
     /// Simple count-aware plural lookup (`{key}.one` for English `count == 1`,
     /// otherwise `{key}.other`), substituting `{count}`.
     #[allow(dead_code)]
@@ -520,5 +535,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn template_i18n_keys_exist_in_catalog() {
+        let catalogs = catalogs();
+        let templates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(&templates_dir).expect("read templates dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("html") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read template");
+            for pattern in [
+                ".i18n.t(\"",
+                "i18n.t(\"",
+                ".i18n.t1(\"",
+                "i18n.t1(\"",
+                ".i18n.t2(\"",
+                "i18n.t2(\"",
+                ".i18n.fmt(\"",
+                "i18n.fmt(\"",
+            ] {
+                let mut rest = content.as_str();
+                while let Some(idx) = rest.find(pattern) {
+                    rest = &rest[idx + pattern.len()..];
+                    if let Some(end) = rest.find('"') {
+                        let key = &rest[..end];
+                        if !catalogs.en.contains_key(key) {
+                            missing.push(format!(
+                                "{}: {key}",
+                                path.file_name().unwrap().to_string_lossy()
+                            ));
+                        }
+                        rest = &rest[end + 1..];
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "template i18n keys missing from en.toml: {missing:#?}"
+        );
     }
 }

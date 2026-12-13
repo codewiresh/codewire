@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ chrome.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Bring your AI subscription · Codewire</title>
+    <title>{{ chrome.i18n.t("onboarding.ai.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/settings-v1.css">
@@ -17,8 +17,8 @@
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-ai-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-ai-title">Bring your AI subscription</h1>
-          <p class="cw-onboarding-subtitle">Connect Claude, Codex, or Antigravity to run agents on the plan you already pay for. Connected accounts are added to your default profile.</p>
+          <h1 id="onboarding-ai-title">{{ chrome.i18n.t("onboarding.ai.title") }}</h1>
+          <p class="cw-onboarding-subtitle">{{ chrome.i18n.t("onboarding.ai.subtitle") }}</p>
         </header>
 
         {% if !message.is_empty() %}<p class="cw-onboarding-notice" data-tone="success" role="status">{{ message }}</p>{% endif %}
@@ -26,23 +26,23 @@
 
         <p class="cw-onboarding-trust">
           <svg class="cw-icon cw-onboarding-trust-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-shield"/></svg>
-          <span>Protected by Codewire’s credential proxy. Sandboxes never see your keys.</span>
+          <span>{{ chrome.i18n.t("onboarding.ai.trust") }}</span>
         </p>
 
         <div class="cw-onboarding-providers">
           <div class="cw-onboarding-provider-row">
             <div>
               <h2 class="cw-onboarding-provider-title">Claude</h2>
-              <p class="cw-onboarding-provider-desc">Use your Claude Pro or Max subscription with Claude Code.</p>
+              <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.ai.claude_desc") }}</p>
             </div>
             {% if claude_connected %}
-            <span class="cw-badge" data-tone="success">Connected</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("settings.methods.connected") }}</span>
             {% else %}
             <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#add-claude-subscription-token">
               <input type="hidden" name="dialog" value="add-claude-subscription-token">
               <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-claude-subscription-token" aria-haspopup="dialog" aria-controls="add-claude-subscription-token">
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-claude"/></svg>
-                <span>Connect Claude</span>
+                <span>{{ chrome.i18n.t("onboarding.ai.connect_claude") }}</span>
               </button>
             </form>
             {% endif %}
@@ -51,16 +51,16 @@
           <div class="cw-onboarding-provider-row">
             <div>
               <h2 class="cw-onboarding-provider-title">ChatGPT Codex</h2>
-              <p class="cw-onboarding-provider-desc">Use your ChatGPT subscription for Codex agents.</p>
+              <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.ai.codex_desc") }}</p>
             </div>
             {% if codex_connected %}
-            <span class="cw-badge" data-tone="success">Connected</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("settings.methods.connected") }}</span>
             {% else %}
             <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#connect-codex">
               <input type="hidden" name="dialog" value="connect-codex">
               <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="connect-codex" aria-haspopup="dialog" aria-controls="connect-codex">
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-openai"/></svg>
-                <span>Connect Codex</span>
+                <span>{{ chrome.i18n.t("onboarding.ai.connect_codex") }}</span>
               </button>
             </form>
             {% endif %}
@@ -69,16 +69,16 @@
           <div class="cw-onboarding-provider-row">
             <div>
               <h2 class="cw-onboarding-provider-title">Antigravity</h2>
-              <p class="cw-onboarding-provider-desc">Use your Google Antigravity subscription for agy agents.</p>
+              <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.ai.agy_desc") }}</p>
             </div>
             {% if antigravity_connected %}
-            <span class="cw-badge" data-tone="success">Connected</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("settings.methods.connected") }}</span>
             {% else %}
             <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#add-antigravity-sign-in">
               <input type="hidden" name="dialog" value="add-antigravity-sign-in">
               <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-antigravity-sign-in" aria-haspopup="dialog" aria-controls="add-antigravity-sign-in">
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-antigravity"/></svg>
-                <span>Connect Antigravity</span>
+                <span>{{ chrome.i18n.t("onboarding.ai.connect_agy") }}</span>
               </button>
             </form>
             {% endif %}
@@ -86,26 +86,26 @@
 
           <div class="cw-onboarding-provider-row">
             <div>
-              <h2 class="cw-onboarding-provider-title">API key</h2>
-              <p class="cw-onboarding-provider-desc">Bring an Anthropic, OpenAI, or Gemini API key instead.</p>
+              <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("onboarding.ai.api_key_title") }}</h2>
+              <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.ai.api_key_desc") }}</p>
             </div>
             {% if api_key_connected %}
-            <span class="cw-badge" data-tone="success">Key saved</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("onboarding.ai.key_saved") }}</span>
             {% else %}
             <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/ai#add-api-key">
               <input type="hidden" name="dialog" value="add-api-key">
               <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-api-key" aria-haspopup="dialog" aria-controls="add-api-key">
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-key"/></svg>
-                <span>Add key</span>
+                <span>{{ chrome.i18n.t("onboarding.ai.add_key") }}</span>
               </button>
             </form>
             {% endif %}
           </div>
         </div>
 
-        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/cli">Continue</a>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/cli">{{ chrome.i18n.t("onboarding.continue") }}</a>
         <div class="cw-onboarding-skip">
-          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/cli" data-umami-event="onboarding-step-skip" data-umami-event-step="ai">Skip for now</a>
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/cli" data-umami-event="onboarding-step-skip" data-umami-event-step="ai">{{ chrome.i18n.t("onboarding.skip") }}</a>
         </div>
       </section>
     {% include "onboarding-footer.html" %}

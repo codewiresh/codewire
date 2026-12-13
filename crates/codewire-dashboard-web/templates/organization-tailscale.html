@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
-    <title>Tailscale · {{ organization.name }} · Codewire</title>
+    <title>{{ view.i18n.t1("org.tailscale.page_title", "org", organization.name) }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
@@ -29,7 +29,7 @@
             <div class="cw-page-header-row">
               <div class="cw-tailscale-title-group">
                 <span class="cw-ts-tile" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
-                <h1 class="cw-page-title">Tailscale</h1>
+                <h1 class="cw-page-title">{{ view.i18n.t("nav.tailscale") }}</h1>
               </div>
               {% if organization.can_admin && !page.unavailable %}
               <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>

@@ -389,7 +389,10 @@ mod tests {
         assert_eq!(
             template
                 .matches("data-dialog-close autofocus>Cancel")
-                .count(),
+                .count()
+                + template
+                    .matches("data-dialog-close autofocus>{{ view.i18n.t(\"common.cancel\") }}")
+                    .count(),
             6
         );
         assert_eq!(

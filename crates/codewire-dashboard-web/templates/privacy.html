@@ -60,14 +60,14 @@
   <article class="doc" aria-labelledby="privacy-title">
     <header class="hero">
       <div class="grid meta">
-        <p class="label">(Legal)</p>
-        <p class="label grey">Privacy policy</p>
+        <p class="label">{{ i18n.t("legal.tag") }}</p>
+        <p class="label grey">{{ i18n.t("legal.privacy.heading") }}</p>
         <p class="label grey">Effective November 28, 2026</p>
         <p class="label grey">Product Engineering BV</p>
       </div>
       <div class="grid ptitle">
-        <h1 id="privacy-title">Privacy policy</h1>
-        <p class="lede">What we collect, why, and who else sees it. <span>We do not sell your data.</span></p>
+        <h1 id="privacy-title">{{ i18n.t("legal.privacy.heading") }}</h1>
+        <p class="lede">{{ i18n.t("legal.privacy.lede") }} <span>{{ i18n.t("legal.privacy.lede_em") }}</span>{% if !i18n.t("legal.english_governs").is_empty() %} {{ i18n.t("legal.english_governs") }}{% endif %}</p>
       </div>
     </header>
 

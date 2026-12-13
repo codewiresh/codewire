@@ -220,6 +220,7 @@ fn chrome(
     csrf_token: String,
     step_done: [bool; 6],
     org_only: bool,
+    headers: &HeaderMap,
 ) -> OnboardingChrome {
     OnboardingChrome {
         step,
@@ -228,6 +229,11 @@ fn chrome(
         csrf_token,
         step_done,
         org_only,
+        i18n: crate::i18n::I18n::new(
+            identity
+                .preferred_locale()
+                .unwrap_or_else(|| crate::i18n::Locale::from_headers(headers)),
+        ),
     }
 }
 
@@ -589,7 +595,7 @@ pub(super) async fn workspace_page(State(state): State<AppState>, headers: Heade
         false,
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(1, &identity, "", csrf.clone(), step_done, false);
+    let chrome = chrome(1, &identity, "", csrf.clone(), step_done, false, &headers);
     with_csrf_cookie(
         render_page(OnboardingWorkspaceTemplate {
             chrome: &chrome,
@@ -629,7 +635,15 @@ pub(super) async fn create_workspace_action(
         false,
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(1, &identity, &org_slug, csrf.clone(), step_done, false);
+    let chrome = chrome(
+        1,
+        &identity,
+        &org_slug,
+        csrf.clone(),
+        step_done,
+        false,
+        &headers,
+    );
     if form.has_errors() {
         return with_csrf_cookie(
             render_template(
@@ -763,7 +777,15 @@ pub(super) async fn plan_page(
         false,
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(2, &identity, &org.slug, csrf.clone(), step_done, org_only);
+    let chrome = chrome(
+        2,
+        &identity,
+        &org.slug,
+        csrf.clone(),
+        step_done,
+        org_only,
+        &headers,
+    );
     let waiting_activation = !identity.cloud_activated()
         || org.cloud_activation_pending
         || facts.cloud_activation_pending;
@@ -1153,7 +1175,15 @@ pub(super) async fn two_factor_page(
         false,
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(3, &identity, &org.slug, csrf.clone(), step_done, false);
+    let chrome = chrome(
+        3,
+        &identity,
+        &org.slug,
+        csrf.clone(),
+        step_done,
+        false,
+        &headers,
+    );
     let setup = match post_json::<_, TwoFactorEnableResponse>(
         &state,
         "/api/auth/two-factor/enable",

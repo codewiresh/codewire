@@ -12,7 +12,7 @@
   <div class="cw-alert cw-alert--error" role="alert">{{ form.form_error }}</div>
   {% endif %}
   <div class="cw-field">
-    <label class="cw-label" for="organization-name">Organization name</label>
+    <label class="cw-label" for="organization-name">{{ i18n.t("org.create.name_label") }}</label>
     <input
       class="cw-input"
       id="organization-name"
@@ -29,10 +29,10 @@
     {% if !form.name_error.is_empty() %}
     <p class="cw-field-error" id="organization-name-error" role="alert">{{ form.name_error }}</p>
     {% endif %}
-    <p class="cw-field-help" id="organization-name-help">A display name for your organization</p>
+    <p class="cw-field-help" id="organization-name-help">{{ i18n.t("org.create.name_help") }}</p>
   </div>
   <div class="cw-field">
-    <label class="cw-label" for="organization-slug">Slug</label>
+    <label class="cw-label" for="organization-slug">{{ i18n.t("org.create.slug_label") }}</label>
     <input
       class="cw-input cw-input--mono"
       id="organization-slug"
@@ -51,13 +51,13 @@
     {% if !form.slug_error.is_empty() %}
     <p class="cw-field-error" id="organization-slug-error" role="alert">{{ form.slug_error }}</p>
     {% endif %}
-    <p class="cw-field-help" id="organization-slug-help">URL-safe identifier. Used in organization URLs and API calls.</p>
+    <p class="cw-field-help" id="organization-slug-help">{{ i18n.t("org.create.slug_help") }}</p>
   </div>
   <div class="cw-form-actions">
-    <a class="cw-button cw-button--outline" href="/dashboard/">Cancel</a>
+    <a class="cw-button cw-button--outline" href="/dashboard/">{{ i18n.t("common.cancel") }}</a>
     <button class="cw-button" type="submit">
-      <span class="cw-submit-idle">Create Organization</span>
-      <span class="cw-submit-busy">Creating…</span>
+      <span class="cw-submit-idle">{{ i18n.t("org.create.title") }}</span>
+      <span class="cw-submit-busy">{{ i18n.t("org.create.creating") }}</span>
     </button>
   </div>
 </form>

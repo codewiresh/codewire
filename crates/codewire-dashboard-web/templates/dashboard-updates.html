@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
-    <title>Updates · Codewire</title>
+    <title>{{ view.i18n.t("updates.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
@@ -25,12 +25,12 @@
         <header class="cw-console-header"><div class="cw-console-breadcrumb"><strong>updates</strong></div>{% include "console-account.html" %}</header>
         <div class="cw-main-inner"><div class="cw-page cw-updates-page">
           <header class="cw-page-header">
-            <div><h1 id="updates-title" class="cw-page-title">Updates</h1><p class="cw-page-description">What’s new in Codewire, newest first.</p></div>
+            <div><h1 id="updates-title" class="cw-page-title">{{ view.i18n.t("nav.updates") }}</h1><p class="cw-page-description">{{ view.i18n.t("updates.description") }}</p></div>
           </header>
           {% match posts %}{% when Some with (posts) %}{% if posts.is_empty() %}
           <section class="cw-card cw-empty" aria-labelledby="updates-empty-title">
-            <h2 id="updates-empty-title" class="cw-empty-title">Nothing posted yet</h2>
-            <p class="cw-empty-copy">Product updates and releases will appear here as they ship.</p>
+            <h2 id="updates-empty-title" class="cw-empty-title">{{ view.i18n.t("updates.empty_title") }}</h2>
+            <p class="cw-empty-copy">{{ view.i18n.t("updates.empty_copy") }}</p>
           </section>
           {% else %}
           <div class="cw-updates-feed">
@@ -45,7 +45,7 @@
             {% endfor %}
           </div>
           {% endif %}{% when None %}
-          <div class="cw-alert cw-alert--warning" role="status">Updates can’t be loaded right now. Try again in a few minutes.</div>
+          <div class="cw-alert cw-alert--warning" role="status">{{ view.i18n.t("updates.unavailable") }}</div>
           {% endmatch %}
         </div></div>
       </main>

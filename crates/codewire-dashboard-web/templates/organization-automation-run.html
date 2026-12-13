@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
@@ -26,7 +26,7 @@
           <a class="cw-back-link" href="/{{ organization.slug }}/automations/{{ page.automation.id }}/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>
           <header class="cw-page-header cw-page-header--stacked">
             <div class="cw-page-header-row">
-              <h1 class="cw-page-title">Run details</h1>
+              <h1 class="cw-page-title">{{ view.i18n.t("org.automations.run_details") }}</h1>
               <span class="cw-badge cw-badge--{{ page.run.status_tone }}" role="status">{{ page.run.status_label }}</span>
             </div>
           </header>

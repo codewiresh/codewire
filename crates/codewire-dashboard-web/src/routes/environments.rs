@@ -1116,7 +1116,11 @@ pub(super) async fn create_options_fragment(
     if row.id != request.organization {
         return create_options_error(StatusCode::FORBIDDEN);
     }
-    let organization = OrganizationContext::from_row(row);
+    let organization = OrganizationContext::from_row(row).with_i18n(crate::i18n::I18n::new(
+        identity
+            .preferred_locale()
+            .unwrap_or_else(|| crate::i18n::Locale::from_headers(&headers)),
+    ));
     let mut form = default_create_form(request.csrf, true);
     form.account_locked = organization.cloud_activation_pending || !identity.cloud_activated();
     form.draft_actor = identity.id;
@@ -3771,6 +3775,7 @@ mod tests {
             api_keys_url: "/test/api-keys/".into(),
             members_url: "/test/members/".into(),
             billing_url: "/test/billing/".into(),
+            i18n: Default::default(),
         }
     }
 
@@ -4968,8 +4973,12 @@ mod tests {
     fn the_state_filter_names_deleted_sandboxes_as_the_rows_do() {
         let template = include_str!("../../templates/organization-environments-content.html");
         assert!(template.contains(
-            "<option value=\"destroyed\"{% if page.state_selected(\"destroyed\") %} selected{% endif %}>Deleted</option>"
+            "<option value=\"destroyed\"{% if page.state_selected(\"destroyed\") %} selected{% endif %}>{{ organization.i18n.t(\"sandbox.state.deleted\") }}</option>"
         ));
+        assert_eq!(
+            crate::i18n::I18n::default().t("sandbox.state.deleted"),
+            "Deleted"
+        );
         assert!(!template.contains(">Destroyed<"));
     }
 
@@ -5872,6 +5881,7 @@ mod tests {
             api_keys_url: "/organization/api-keys/".to_owned(),
             members_url: "/organization/members/".to_owned(),
             billing_url: "/organization/billing/".to_owned(),
+            i18n: Default::default(),
         };
 
         let html = EnvironmentCreateFormTemplate {
@@ -5935,6 +5945,7 @@ mod tests {
             api_keys_url: String::new(),
             members_url: String::new(),
             billing_url: String::new(),
+            i18n: Default::default(),
         };
         let page = EnvironmentsPageView {
             environments: Vec::new(),
@@ -6019,6 +6030,7 @@ mod tests {
             api_keys_url: String::new(),
             members_url: String::new(),
             billing_url: String::new(),
+            i18n: Default::default(),
         };
         let active = crate::view::EnvironmentResizeOperationView {
             environment_id: "environment-id".to_owned(),
@@ -6080,6 +6092,7 @@ mod tests {
             api_keys_url: "/organization/api-keys/".to_owned(),
             members_url: "/organization/members/".to_owned(),
             billing_url: "/organization/billing/".to_owned(),
+            i18n: Default::default(),
         };
 
         let html = EnvironmentCreateFormTemplate {
@@ -6177,6 +6190,7 @@ mod tests {
             api_keys_url: "/organization/api-keys/".to_owned(),
             members_url: "/organization/members/".to_owned(),
             billing_url: "/organization/billing/".to_owned(),
+            i18n: Default::default(),
         };
 
         let html = EnvironmentCreateFormTemplate {

@@ -1,6 +1,6 @@
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse as _, Response},
 };
 use serde::Deserialize;
@@ -10,7 +10,6 @@ use crate::{
         render_page, render_public_home_page, render_public_page, render_public_updates_page,
         render_template, render_updates_page,
     },
-    security::HOME_CACHE_CONTROL,
     state::AppState,
     templates::{
         AuthStatusTemplate, DashboardUpdatesTemplate, HomeTemplate, PricingTemplate,
@@ -32,24 +31,19 @@ struct VerifyEmailResponse {
     access_pending: bool,
 }
 
-/// The homepage, which a shared cache keeps one copy of (#5054).
+/// The homepage is localized per visitor (`codewire_locale` cookie,
+/// `Accept-Language`, `CF-IPCountry`), so it stays `no-store, private` rather
+/// than letting a shared CDN cache serve one visitor's language to another.
 pub(super) async fn home(
     State(state): State<AppState>,
     headers: HeaderMap,
     i18n: crate::i18n::I18n,
 ) -> Response {
-    let mut response = render_public_home_page(HomeTemplate {
+    render_public_home_page(HomeTemplate {
         public_origin: state.public_origin.clone(),
         i18n,
         csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
-    });
-    if response.status() == StatusCode::OK {
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(HOME_CACHE_CONTROL),
-        );
-    }
-    response
+    })
 }
 
 pub(super) async fn pricing(
@@ -218,8 +212,8 @@ mod tests {
     use codewire_server_core::auth::SESSION_COOKIE_NAME;
 
     use super::{
-        HOME_CACHE_CONTROL, HomeTemplate, PricingTemplate, PrivacyTemplate, TermsTemplate,
-        UpdatesTemplate, verified_view,
+        HomeTemplate, PricingTemplate, PrivacyTemplate, TermsTemplate, UpdatesTemplate,
+        verified_view,
     };
 
     fn config() -> crate::Config {
@@ -254,11 +248,30 @@ mod tests {
 
         let anonymous = client.get(format!("{origin}/")).send().await.unwrap();
         assert_eq!(anonymous.status(), StatusCode::OK);
-        assert_eq!(
-            anonymous.headers()[header::CACHE_CONTROL],
-            HOME_CACHE_CONTROL
+        assert!(
+            anonymous.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
         );
         assert!(!anonymous.headers().contains_key(header::SET_COOKIE));
+
+        // Explicit locale cookie switches the rendered language on `/`.
+        let japanese = client
+            .get(format!("{origin}/"))
+            .header(header::COOKIE, "codewire_locale=ja")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(japanese.status(), StatusCode::OK);
+        assert!(
+            japanese.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
+        let ja_body = japanese.text().await.unwrap();
+        assert!(ja_body.contains(r#"<html lang="ja">"#));
 
         // A signed-in visitor without a CSRF cookie is handed one with the
         // page, so that page must never be shared.
@@ -270,14 +283,21 @@ mod tests {
             .unwrap();
         assert_eq!(signed_in.status(), StatusCode::OK);
         assert!(signed_in.headers().contains_key(header::SET_COOKIE));
-        assert_eq!(
-            signed_in.headers()[header::CACHE_CONTROL],
-            crate::security::PRIVATE_CACHE_CONTROL
+        assert!(
+            signed_in.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
         );
 
         // Other pages stay private.
         let login = client.get(format!("{origin}/login")).send().await.unwrap();
-        assert_ne!(login.headers()[header::CACHE_CONTROL], HOME_CACHE_CONTROL);
+        assert!(
+            login.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
         server.abort();
     }
 

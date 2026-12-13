@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ chrome.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Waiting for activation · Codewire</title>
+    <title>{{ chrome.i18n.t("onboarding.waiting.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
@@ -14,44 +14,44 @@
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-waiting-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-waiting-title">Your account is waiting for activation</h1>
+          <h1 id="onboarding-waiting-title">{{ chrome.i18n.t("onboarding.waiting.title") }}</h1>
           <p class="cw-onboarding-subtitle">Everything is set up for <strong>{{ org_name }}</strong>. We’ll email <strong>{{ chrome.email }}</strong> the moment your account is activated.</p>
         </header>
 
         <div class="cw-onboarding-providers">
           <div class="cw-onboarding-provider-row">
             <div>
-              <h2 class="cw-onboarding-provider-title">Organization</h2>
+              <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("common.organization") }}</h2>
               <p class="cw-onboarding-provider-desc">{{ org_name }}</p>
             </div>
-            <span class="cw-badge" data-tone="success">Ready</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("onboarding.waiting.ready") }}</span>
           </div>
           <div class="cw-onboarding-provider-row">
             <div>
-              <h2 class="cw-onboarding-provider-title">Billing</h2>
+              <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("nav.billing") }}</h2>
               <p class="cw-onboarding-provider-desc">{{ billing_summary }}</p>
             </div>
             <span class="cw-badge" data-tone="{{ billing_badge_tone }}">{{ billing_badge_label }}</span>
           </div>
           <div class="cw-onboarding-provider-row">
             <div>
-              <h2 class="cw-onboarding-provider-title">Email confirmed</h2>
+              <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("onboarding.waiting.email_confirmed") }}</h2>
               <p class="cw-onboarding-provider-desc">{{ chrome.email }}</p>
             </div>
-            <span class="cw-badge" data-tone="success">Confirmed</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("onboarding.waiting.confirmed") }}</span>
           </div>
           <div class="cw-onboarding-provider-row">
             <div>
-              <h2 class="cw-onboarding-provider-title">Cloud sandboxes</h2>
-              <p class="cw-onboarding-provider-desc">Unlocks automatically when we enable your account.</p>
+              <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("onboarding.waiting.cloud_sandboxes") }}</h2>
+              <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.waiting.cloud_desc") }}</p>
             </div>
-            <span class="cw-badge" data-tone="warning">Waiting for activation</span>
+            <span class="cw-badge" data-tone="warning">{{ chrome.i18n.t("onboarding.waiting.badge") }}</span>
           </div>
         </div>
 
         <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit">Go to Dashboard</button>
+          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit">{{ chrome.i18n.t("onboarding.waiting.go_dashboard") }}</button>
         </form>
       </section>
     {% include "onboarding-footer.html" %}

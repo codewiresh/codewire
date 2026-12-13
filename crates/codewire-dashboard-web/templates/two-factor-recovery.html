@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <script src="/assets/codewire/recovery-codes-v1.js" defer></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Save recovery codes · Codewire</title>
+    <title>{{ i18n.t("recovery.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/auth-v2.css">
@@ -15,18 +15,18 @@
       <a class="cw-auth-brand" href="/" aria-label="Codewire home"><img src="/assets/codewire/brand-icon-v1.svg" width="48" height="48" alt="Codewire"></a>
       <section class="cw-auth-panel" aria-labelledby="recovery-title">
         <header class="cw-auth-header">
-          <h1 id="recovery-title" class="cw-page-title">Two-factor authentication enabled</h1>
-          <p class="cw-auth-copy">Save these recovery codes now. Each code works once, and Codewire will not show this set again.</p>
+          <h1 id="recovery-title" class="cw-page-title">{{ i18n.t("recovery.title") }}</h1>
+          <p class="cw-auth-copy">{{ i18n.t("recovery.copy") }}</p>
         </header>
         <div class="cw-setup-grid">
           <section class="cw-recovery-codes" aria-labelledby="backup-title">
-            <div class="cw-recovery-codes-heading"><h2 id="backup-title" class="cw-card-title">Save recovery codes</h2><button class="cw-button cw-button--outline cw-button--small" type="button" data-copy-codes hidden><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg><span>Copy codes</span></button></div>
+            <div class="cw-recovery-codes-heading"><h2 id="backup-title" class="cw-card-title">{{ i18n.t("recovery.heading") }}</h2><button class="cw-button cw-button--outline cw-button--small" type="button" data-copy-codes hidden><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg><span>{{ i18n.t("recovery.copy_codes") }}</span></button></div>
             <ul class="cw-backup-codes" data-recovery-codes>
               {% for code in view.backup_codes %}<li><code data-testid="recovery-code">{{ code }}</code></li>{% endfor %}
             </ul>
             <p class="cw-recovery-codes-status" role="status" data-copy-codes-status></p>
           </section>
-          <a class="cw-button cw-button--pill cw-button--large cw-auth-submit" href="{{ view.return_to }}">Continue to Codewire</a>
+          <a class="cw-button cw-button--pill cw-button--large cw-auth-submit" href="{{ view.return_to }}">{{ i18n.t("recovery.continue") }}</a>
         </div>
       </section>
     </main>

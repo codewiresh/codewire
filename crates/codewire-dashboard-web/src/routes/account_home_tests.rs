@@ -527,7 +527,12 @@ async fn the_overview_sends_a_signed_out_browser_to_sign_in() {
 }
 
 fn render(overview: &AccountOverviewView) -> String {
-    AccountOverviewTemplate { overview }.render().unwrap()
+    AccountOverviewTemplate {
+        overview,
+        i18n: Default::default(),
+    }
+    .render()
+    .unwrap()
 }
 
 fn steps(cli: bool, card: bool, sandbox: bool, can_admin: bool) -> GetStartedView {

@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
-    <title>Create Organization · Codewire</title>
+    <title>{{ view.i18n.t("org.create.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
@@ -33,12 +33,13 @@
           <div class="cw-page cw-form-page">
             <a class="cw-back-link" href="/dashboard/">
               <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg>
-              Back to Dashboard
+              {{ view.i18n.t("org.create.back") }}
             </a>
             <section class="cw-card" aria-labelledby="create-organization-title">
               <header class="cw-card-header cw-form-header">
-                <h1 id="create-organization-title" class="cw-page-title">Create Organization</h1>
+                <h1 id="create-organization-title" class="cw-page-title">{{ view.i18n.t("org.create.title") }}</h1>
               </header>
+              {% let i18n = view.i18n %}
               {% include "organization-form.html" %}
             </section>
           </div>

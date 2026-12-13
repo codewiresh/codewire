@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Delete account · Codewire</title>
+    <title>{{ view.i18n.t("settings.delete.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
@@ -26,27 +26,27 @@
         <div class="cw-settings-layout">
           {% let settings_section = "account" %}{% include "settings-nav.html" %}
           <div class="cw-settings-content cw-account-page">
-        <a class="cw-back-link" href="/settings/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>
-        <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">Delete account</h1></div><p class="cw-page-description">Deleting your account cannot be undone.</p></header>
+        <a class="cw-back-link" href="/settings/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>{{ view.i18n.t("common.back") }}</span></a>
+        <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">{{ view.i18n.t("settings.delete.title") }}</h1></div><p class="cw-page-description">{{ view.i18n.t("settings.delete.subtitle") }}</p></header>
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         {% if page.blocking.is_empty() %}
         <section id="delete-account" class="cw-section cw-section--danger" aria-labelledby="delete-account-title">
-          <header class="cw-section-header"><div><h2 id="delete-account-title" class="cw-section-title">Delete your account</h2><p class="cw-section-description">Your sessions, API keys and CLI sign-ins stop working at once. A confirmation is sent to {{ page.email }} when the deletion is done, and you can sign up again with this address later.</p></div></header>
-            <h3 class="cw-section-label">Deleted with your account</h3>
-            {% if page.personal.is_empty() %}<p class="cw-muted">No organizations. Only your own account data is deleted.</p>{% else %}<ul class="cw-row-list">{% for organization in page.personal %}<li><strong>{{ organization.name }}</strong><p class="cw-muted">{{ organization.detail }}</p></li>{% endfor %}</ul>{% endif %}
-            {% if !page.shared.is_empty() %}<h3 class="cw-section-label">You leave</h3>
+          <header class="cw-section-header"><div><h2 id="delete-account-title" class="cw-section-title">{{ view.i18n.t("settings.delete.heading") }}</h2><p class="cw-section-description">{{ view.i18n.t1("settings.delete.confirm_desc", "email", page.email) }}</p></div></header>
+            <h3 class="cw-section-label">{{ view.i18n.t("settings.delete.deleted_with") }}</h3>
+            {% if page.personal.is_empty() %}<p class="cw-muted">{{ view.i18n.t("settings.delete.no_orgs") }}</p>{% else %}<ul class="cw-row-list">{% for organization in page.personal %}<li><strong>{{ organization.name }}</strong><p class="cw-muted">{{ organization.detail }}</p></li>{% endfor %}</ul>{% endif %}
+            {% if !page.shared.is_empty() %}<h3 class="cw-section-label">{{ view.i18n.t("settings.delete.you_leave") }}</h3>
             <ul class="cw-row-list">{% for organization in page.shared %}<li><strong>{{ organization.name }}</strong><p class="cw-muted">{{ organization.detail }}</p></li>{% endfor %}</ul>{% endif %}
-            <p class="cw-alert cw-alert--warning">{% if page.personal.is_empty() %}Deleting your account permanently removes it. This can't be undone.{% else %}Deleting your account permanently removes it, the organizations under &quot;Deleted with your account&quot; and all their resources. This can't be undone.{% endif %}</p>
+            <p class="cw-alert cw-alert--warning">{% if page.personal.is_empty() %}{{ view.i18n.t("settings.delete.warn_only_account") }}{% else %}{{ view.i18n.t("settings.delete.warn_with_orgs") }}{% endif %}</p>
             <form class="cw-form cw-confirm-form" method="post" action="/settings/_actions/delete-account"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="account_id" value="{{ page.account_id }}">
-              <div class="cw-field"><label class="cw-label" for="delete-account-email">Type <strong>{{ page.email }}</strong> to confirm</label><input class="cw-input" id="delete-account-email" name="confirm_email" type="email" required pattern="{{ page.email_pattern }}" maxlength="320" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
-              <div class="cw-form-actions"><a class="cw-button cw-button--outline" href="/settings/">Cancel</a><button class="cw-button cw-danger-button" type="submit">Delete account</button></div>
+              <div class="cw-field"><label class="cw-label" for="delete-account-email">{{ view.i18n.t1("settings.delete.type_to_confirm", "email", page.email) }}</label><input class="cw-input" id="delete-account-email" name="confirm_email" type="email" required pattern="{{ page.email_pattern }}" maxlength="320" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+              <div class="cw-form-actions"><a class="cw-button cw-button--outline" href="/settings/">{{ view.i18n.t("common.cancel") }}</a><button class="cw-button cw-danger-button" type="submit">{{ view.i18n.t("settings.delete.title") }}</button></div>
             </form>
         </section>
         {% else %}
         <section id="delete-account" class="cw-section" aria-labelledby="delete-account-blocked-title">
-          <header class="cw-section-header"><div><h2 id="delete-account-blocked-title" class="cw-section-title">Transfer or delete these organizations first</h2><p class="cw-section-description">You are the only owner of these organizations and others are members. Make another member an owner, or delete the organization, then come back.</p></div></header>
+          <header class="cw-section-header"><div><h2 id="delete-account-blocked-title" class="cw-section-title">{{ view.i18n.t("settings.delete.blocked_title") }}</h2><p class="cw-section-description">{{ view.i18n.t("settings.delete.blocked_desc") }}</p></div></header>
             <ul class="cw-row-list">{% for organization in page.blocking %}<li><a href="{{ organization.url }}">{{ organization.name }}</a><p class="cw-muted">{{ organization.detail }}</p></li>{% endfor %}</ul>
-            <div class="cw-form-actions"><a class="cw-text-action" href="/settings/">Back to account</a></div>
+            <div class="cw-form-actions"><a class="cw-text-action" href="/settings/">{{ view.i18n.t("settings.delete.back_to_account") }}</a></div>
         </section>
         {% endif %}
           </div>

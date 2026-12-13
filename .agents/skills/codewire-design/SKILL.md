@@ -30,6 +30,9 @@ UI iteration checkpoint, which gates landing. Do not restate these elsewhere.
 - Keep production templates and editable `packages/codewire-design` fixtures
   on the same tokens, components and route CSS. A fidelity change is incomplete
   when only the fixture or only the production template changes.
+- Keep user-visible copy updated across every supported language (`en`, `ja`,
+  `zh-CN`) in the same commit. Never add or change user-facing copy in English
+  only (section 11).
 - During active iteration use `make kind-watch` against the retained local
   cluster; use `make design-system` only for fixture-only work. Image rebuilds
   need no separate approval. Run `scripts/dev/preflight.sh --explain` before
@@ -50,6 +53,9 @@ UI iteration checkpoint, which gates landing. Do not restate these elsewhere.
 - Markup: `crates/codewire-dashboard-web/templates/` (production) and
   `packages/codewire-design/reference/fixtures/` (editable fixtures).
 - Behaviour: `packages/codewire-design/*.js`, loaded by both.
+- Translations: `crates/codewire-dashboard-web/locales/{en,ja,zh-CN}.toml`
+  (SSR catalog) and locale-keyed tables reading `document.documentElement.lang`
+  in `packages/codewire-design/*.js` (client-only strings).
 
 ## 1. Centre trailing actions on the control line
 
@@ -351,3 +357,52 @@ Journey: `docs/journeys/dashboard-keyboard.md`.
   keyboard, hold its response, and assert that `document.activeElement` is
   still the control while the request runs and after it ends, on success and
   on failure.
+
+## 11. Internationalization and multi-language copy
+
+Every user-visible copy change ships in all supported locales (`en`, `ja`,
+`zh-CN`) in the same commit. Updating English without updating Japanese and
+Simplified Chinese is incomplete.
+
+- **Use the translation catalogs.** Put user-facing SSR copy in
+  `crates/codewire-dashboard-web/locales/en.toml`, `ja.toml`, and `zh-CN.toml`,
+  and render it through `i18n.t("key")`, `i18n.t1(...)`, `i18n.t2(...)`, or
+  `i18n.fmt(...)`. For client-only dynamic strings in
+  `packages/codewire-design/*.js`, look up by `document.documentElement.lang`
+  with entries for `en`, `ja`, and `zh-CN` (as `theme.js` and `dashboard.js`
+  do). Never hardcode new English-only UI copy in a localized template or JS
+  file.
+- **Keep translations in sync when editing copy.** Adding a new key fails tests
+  if any locale is missing; changing the meaning of an existing `en.toml` key
+  must update `ja.toml` and `zh-CN.toml` in the same change so translations
+  never go stale.
+- **Translate full sentences with placeholders, not fragments.** Use `{name}`
+  placeholders (`t1`, `t2`, `fmt`) instead of concatenating phrases around a
+  variable, because Japanese and Chinese word order differs from English. Never
+  use `|safe` on interpolated translations.
+- **Terminology:**
+  - **Japanese (`ja`):** Translate product concepts naturally (`サンドボックス`,
+    `スナップショット`, `チェックポイント`, `シークレット`, `認証情報`, `組織`,
+    `請求`, `メンバー`, `プリセット`, `ホスト`, `メッシュネットワーク`,
+    `ネットワークポリシー`, `自動化`). Keep `Codewire` and standard technical
+    acronyms/proper nouns (`SSH`, `API`, `CLI`, `SDK`, `URL`, `2FA`, `VM`, `QR`,
+    `UTC`, `GitHub`, `Tailscale`, `Claude`, `Codex`, `Antigravity`, `Gemini`).
+  - **Simplified Chinese (`zh-CN`):** Use natural Simplified Chinese (`沙箱`,
+    `快照`, `检查点`, `密钥`, `凭据`, `组织`, `账单`, `成员`, `预设`, `主机`,
+    `网状网络`, `网络策略`, `自动化`), keeping `Codewire` and standard
+    technical acronyms/proper nouns.
+- **Set `<html lang>` and protect CJK layout.** Every user-facing page sets
+  `<html lang="{{ view.i18n.lang() }}">` (or `i18n.lang()` /
+  `chrome.i18n.lang()`), never hardcoded `lang="en"`, so the `:lang(ja)` and
+  `:lang(zh)` font stacks, CJK line-height tokens (`--leading-ui-cjk`,
+  `--leading-body-cjk`), `line-break: strict`, and `text-box: normal` apply
+  automatically. Avoid fixed widths that clip CJK or longer labels at 1440px
+  and 390px.
+- **Guards:** `cargo test -p codewire-dashboard-web --lib i18n::tests` enforces
+  100% key parity, non-empty translations, matching `{placeholder}` sets across
+  `en.toml`, `ja.toml`, and `zh-CN.toml`, and verifies that every
+  `i18n.t*("...")` key used in `templates/*.html` exists in `en.toml`.
+- **Review checklist:** every added or edited user-facing string exists and is
+  updated in `en.toml`, `ja.toml`, and `zh-CN.toml` (or in all three locales of
+  the JS string table); no new user-facing template hardcodes `lang="en"`;
+  `i18n::tests` passes.

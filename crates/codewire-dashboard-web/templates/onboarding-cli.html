@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ chrome.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Install the Codewire CLI · Codewire</title>
+    <title>{{ chrome.i18n.t("onboarding.cli.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/onboarding-v1.css">
@@ -17,49 +17,49 @@
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-cli-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-cli-title">Install the Codewire CLI</h1>
-          <p class="cw-onboarding-subtitle">Create and manage local or cloud sandboxes straight from your terminal. Local VMs stay free forever.</p>
+          <h1 id="onboarding-cli-title">{{ chrome.i18n.t("onboarding.cli.title") }}</h1>
+          <p class="cw-onboarding-subtitle">{{ chrome.i18n.t("onboarding.cli.subtitle") }}</p>
         </header>
 
-        <p class="cw-onboarding-notice" data-tone="success" role="status" data-cli-status-url="/{{ chrome.org_slug }}/onboarding/cli/_status" data-cli-signed-in="{{ cli_signed_in }}"{% if !cli_signed_in %} hidden{% endif %}>CLI signed in</p>
+        <p class="cw-onboarding-notice" data-tone="success" role="status" data-cli-status-url="/{{ chrome.org_slug }}/onboarding/cli/_status" data-cli-signed-in="{{ cli_signed_in }}"{% if !cli_signed_in %} hidden{% endif %}>{{ chrome.i18n.t("onboarding.cli.signed_in") }}</p>
 
         <ol class="cw-onboarding-cli-steps">
           <li>
             <section class="cw-copy-command" aria-label="Install command">
-              <p>1. Install on macOS or Linux</p>
+              <p>{{ chrome.i18n.t("onboarding.cli.step1") }}</p>
               <div><code>curl -fsSL https://get.codewire.sh | sh</code><button class="cw-icon-button" type="button" data-copy-command data-umami-event="cta-copy-install-command" data-umami-event-location="onboarding-cli" aria-label="Copy install command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
             </section>
           </li>
           <li>
             <section class="cw-copy-command" aria-label="Sign in command">
-              <p>2. Sign in to your account</p>
+              <p>{{ chrome.i18n.t("onboarding.cli.step2") }}</p>
               <div><code>cw login</code><button class="cw-icon-button" type="button" data-copy-command data-umami-event="onboarding-cli-copy-step" data-umami-event-step="login" aria-label="Copy login command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
             </section>
           </li>
           <li>
             <section class="cw-copy-command" aria-label="Local sandbox command">
-              <p>3. Try a free local sandbox right now</p>
+              <p>{{ chrome.i18n.t("onboarding.cli.step3") }}</p>
               <div><code>cw create --local --name app --path .</code><button class="cw-icon-button" type="button" data-copy-command data-umami-event="onboarding-cli-copy-step" data-umami-event-step="create-local" aria-label="Copy local sandbox command"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-copy"/></svg></button></div>
             </section>
           </li>
         </ol>
 
-        <p class="cw-onboarding-cli-agent">Or hand it to your agent: <button class="cw-link-button" type="button" data-copy-prompt data-umami-event="cta-copy-install-prompt" data-umami-event-location="onboarding-cli" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then sign in with `cw login` and create a free local sandbox with `cw create --local --name app --path .`. Docs for agents: https://codewire.sh/docs/llms.txt">copy the prompt</button></p>
+        <p class="cw-onboarding-cli-agent">{{ chrome.i18n.t("overview.or_hand_agent") }} <button class="cw-link-button" type="button" data-copy-prompt data-umami-event="cta-copy-install-prompt" data-umami-event-location="onboarding-cli" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then sign in with `cw login` and create a free local sandbox with `cw create --local --name app --path .`. Docs for agents: https://codewire.sh/docs/llms.txt">{{ chrome.i18n.t("overview.copy_prompt") }}</button></p>
 
         {% if waiting_activation %}
-        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/waiting">Continue</a>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/waiting">{{ chrome.i18n.t("onboarding.continue") }}</a>
         <div class="cw-onboarding-skip">
-          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/waiting" data-umami-event="onboarding-step-skip" data-umami-event-step="cli">Skip for now</a>
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/waiting" data-umami-event="onboarding-step-skip" data-umami-event-step="cli">{{ chrome.i18n.t("onboarding.skip") }}</a>
         </div>
         {% else %}
         <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit">Finish setup</button>
+          <button class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" type="submit">{{ chrome.i18n.t("onboarding.cli.finish") }}</button>
         </form>
         <div class="cw-onboarding-skip">
           <form method="post" action="/{{ chrome.org_slug }}/onboarding/_actions/complete">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-            <button class="cw-link-button" type="submit" data-umami-event="onboarding-step-skip" data-umami-event-step="cli">Skip for now</button>
+            <button class="cw-link-button" type="submit" data-umami-event="onboarding-step-skip" data-umami-event-step="cli">{{ chrome.i18n.t("onboarding.skip") }}</button>
           </form>
         </div>
         {% endif %}

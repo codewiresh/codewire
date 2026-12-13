@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
-    <title>Snapshots · {{ organization.name }} · Codewire</title>
+    <title>{{ view.i18n.t1("snapshots.page_title", "org", organization.name) }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
@@ -26,12 +26,12 @@
         <div class="cw-main-inner"><div class="cw-page cw-page--wide">
           <header class="cw-page-header cw-page-header--stacked">
             <div class="cw-page-header-row">
-              <h1 class="cw-page-title">Snapshots</h1>
+              <h1 class="cw-page-title">{{ view.i18n.t("nav.snapshots") }}</h1>
               {% if !page.capturable_sandboxes.is_empty() %}
-              <button class="cw-button cw-button--accent cw-button--pill" type="button" data-dialog-open="take-snapshot" aria-haspopup="dialog" aria-controls="take-snapshot"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Create snapshot</span></button>
+              <button class="cw-button cw-button--accent cw-button--pill" type="button" data-dialog-open="take-snapshot" aria-haspopup="dialog" aria-controls="take-snapshot"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>{{ view.i18n.t("snapshots.create") }}</span></button>
               {% endif %}
             </div>
-            <p class="cw-page-description">Private workspace snapshots you captured in {{ organization.name }}. Start new Sandboxes from any ready snapshot.</p>
+            <p class="cw-page-description">{{ view.i18n.t1("snapshots.description", "org", organization.name) }}</p>
           </header>
 
           {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
@@ -41,19 +41,19 @@
           <form class="cw-environment-toolbar" id="snapshots-filters" method="get" action="/{{ organization.slug }}/snapshots/" hx-get="/{{ organization.slug }}/snapshots/_fragments/list" hx-target="#snapshots-list" hx-push-url="/{{ organization.slug }}/snapshots/" hx-trigger="change, submit">
             <div class="cw-environment-filters cw-snapshots-filters">
               <label class="cw-sr-only" for="snapshots-search">Search snapshots</label>
-              <input class="cw-input" id="snapshots-search" name="search" type="search" value="{{ page.search }}" placeholder="Search snapshots…" autocomplete="off" hx-get="/{{ organization.slug }}/snapshots/_fragments/list" hx-target="#snapshots-list" hx-include="#snapshots-filters" hx-trigger="input changed delay:250ms, search">
+              <input class="cw-input" id="snapshots-search" name="search" type="search" value="{{ page.search }}" placeholder="{{ view.i18n.t("snapshots.search_placeholder") }}" autocomplete="off" hx-get="/{{ organization.slug }}/snapshots/_fragments/list" hx-target="#snapshots-list" hx-include="#snapshots-filters" hx-trigger="input changed delay:250ms, search">
               <label class="cw-sr-only" for="snapshots-state">Filter by state</label>
               <select class="cw-select" id="snapshots-state" name="state">
-                <option value=""{% if page.state_selected("") %} selected{% endif %}>All states</option>
-                <option value="ready"{% if page.state_selected("ready") %} selected{% endif %}>Ready</option>
-                <option value="capturing"{% if page.state_selected("capturing") %} selected{% endif %}>Capturing</option>
-                <option value="failed"{% if page.state_selected("failed") %} selected{% endif %}>Failed</option>
-                <option value="deleting"{% if page.state_selected("deleting") %} selected{% endif %}>Deleting</option>
+                <option value=""{% if page.state_selected("") %} selected{% endif %}>{{ view.i18n.t("sandbox.state.all") }}</option>
+                <option value="ready"{% if page.state_selected("ready") %} selected{% endif %}>{{ view.i18n.t("snapshots.state.ready") }}</option>
+                <option value="capturing"{% if page.state_selected("capturing") %} selected{% endif %}>{{ view.i18n.t("snapshots.state.capturing") }}</option>
+                <option value="failed"{% if page.state_selected("failed") %} selected{% endif %}>{{ view.i18n.t("snapshots.state.failed") }}</option>
+                <option value="deleting"{% if page.state_selected("deleting") %} selected{% endif %}>{{ view.i18n.t("snapshots.state.deleting") }}</option>
               </select>
               {% if !page.source_filters.is_empty() %}
               <label class="cw-sr-only" for="snapshots-source">Filter by source Sandbox</label>
               <select class="cw-select" id="snapshots-source" name="source">
-                <option value=""{% if page.source_selected("") %} selected{% endif %}>All Sandboxes</option>
+                <option value=""{% if page.source_selected("") %} selected{% endif %}>{{ view.i18n.t("snapshots.all_sandboxes") }}</option>
                 {% for source in page.source_filters %}
                 <option value="{{ source.value }}"{% if page.source_selected(source.value) %} selected{% endif %}>{{ source.label }}</option>
                 {% endfor %}
@@ -62,7 +62,7 @@
             </div>
             <div class="cw-snapshots-toolbar-actions">
               <span class="cw-snapshots-count">{{ page.total_count }} {% if page.total_count == 1 %}snapshot{% else %}snapshots{% endif %}</span>
-              <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hx-get="{{ page.list_fragment_url }}" hx-target="#snapshots-list" hx-include="#snapshots-filters"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-refresh"/></svg><span>Refresh</span></button>
+              <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hx-get="{{ page.list_fragment_url }}" hx-target="#snapshots-list" hx-include="#snapshots-filters"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-refresh"/></svg><span>{{ view.i18n.t("snapshots.refresh") }}</span></button>
             </div>
           </form>
           {% endif %}
@@ -73,7 +73,7 @@
 
           {% if !page.capturable_sandboxes.is_empty() %}
           <dialog class="cw-dialog" data-dialog id="take-snapshot" aria-labelledby="take-snapshot-title">
-            <header class="cw-dialog-header"><h2 id="take-snapshot-title">Create snapshot</h2></header>
+            <header class="cw-dialog-header"><h2 id="take-snapshot-title">{{ view.i18n.t("snapshots.create") }}</h2></header>
             <div class="cw-dialog-body">
               <form class="cw-form" id="take-snapshot-form" method="post" action="/{{ organization.slug }}/snapshots/_actions/create" data-dirty-guard data-take-snapshot-form>
                 <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
@@ -90,15 +90,15 @@
                   <p class="cw-field-help" data-snapshot-capture-help>{% if page.capturable_sandboxes[0].is_live %}Captures a private snapshot of this running Sandbox's workspace disk without stopping processes. Delivered sign-ins are cleared.{% else %}Saves this stopped Sandbox's workspace disk as a private snapshot. Delivered sign-ins are cleared.{% endif %}</p>
                 </div>
                 <div class="cw-field">
-                  <label class="cw-label" for="take-snapshot-name">Snapshot name</label>
+                  <label class="cw-label" for="take-snapshot-name">{{ view.i18n.t("snapshots.name_label") }}</label>
                   <input class="cw-input" id="take-snapshot-name" name="name" value="{{ page.capturable_sandboxes[0].suggested_snapshot_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false" data-snapshot-name-input>
                   <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
                 </div>
               </form>
             </div>
             <footer class="cw-dialog-actions">
-              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
-              <button class="cw-button" type="submit" form="take-snapshot-form">Create snapshot</button>
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>{{ view.i18n.t("common.cancel") }}</button>
+              <button class="cw-button" type="submit" form="take-snapshot-form">{{ view.i18n.t("snapshots.create") }}</button>
             </footer>
           </dialog>
           {% endif %}

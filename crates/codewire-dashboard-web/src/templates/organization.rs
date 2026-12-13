@@ -1,4 +1,5 @@
 use crate::billing_connect::BillingPageView;
+use crate::i18n::I18n;
 use crate::view::ApiKeysPageView;
 use crate::view::DashboardView;
 use crate::view::MembersPageView;
@@ -30,6 +31,7 @@ pub(crate) struct AccountHomeTemplate<'a> {
 #[template(path = "account-overview.html")]
 pub(crate) struct AccountOverviewTemplate<'a> {
     pub(crate) overview: &'a crate::account_home::AccountOverviewView,
+    pub(crate) i18n: I18n,
 }
 
 #[derive(Template)]
@@ -37,6 +39,7 @@ pub(crate) struct AccountOverviewTemplate<'a> {
 pub(crate) struct OrganizationListTemplate<'a> {
     pub(crate) organizations: &'a [OrganizationRow],
     pub(crate) has_organizations: bool,
+    pub(crate) i18n: I18n,
 }
 
 #[derive(Template)]
@@ -52,6 +55,7 @@ pub(crate) struct NewOrganizationTemplate<'a> {
 pub(crate) struct OrganizationFormTemplate<'a> {
     pub(crate) form: &'a OrganizationFormView,
     pub(crate) csrf_token: &'a str,
+    pub(crate) i18n: I18n,
 }
 
 #[derive(Template)]

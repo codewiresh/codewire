@@ -26,10 +26,10 @@
       <div class="cw-onboarding-footer-links">
         <form method="post" action="/settings/_actions/sign-out">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-          <button class="cw-onboarding-footer-action" type="submit">Sign out</button>
+          <button class="cw-onboarding-footer-action" type="submit">{{ chrome.i18n.t("common.sign_out") }}</button>
         </form>
-        {% if !chrome.org_slug.is_empty() %}<a class="cw-onboarding-danger" href="/{{ chrome.org_slug }}/settings/">Delete organization</a>{% endif %}
-        <a class="cw-onboarding-danger" href="/settings/delete-account/">Delete account</a>
+        {% if !chrome.org_slug.is_empty() %}<a class="cw-onboarding-danger" href="/{{ chrome.org_slug }}/settings/">{{ chrome.i18n.t("onboarding.delete_org") }}</a>{% endif %}
+        <a class="cw-onboarding-danger" href="/settings/delete-account/">{{ chrome.i18n.t("settings.delete.title") }}</a>
       </div>
-      <div>Signed in as {{ chrome.email }}</div>
+      <div>{{ chrome.i18n.t1("onboarding.signed_in_as", "email", chrome.email) }}</div>
     </footer>

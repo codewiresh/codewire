@@ -1,19 +1,19 @@
 <section id="organization-content" class="cw-org-content" aria-live="polite"{% if page.has_one_time_key %} hx-history="false"{% endif %}>
   <header class="cw-page-header cw-page-header--stacked">
     <div class="cw-page-header-row">
-      <div class="cw-page-title-row"><h1 class="cw-page-title">API keys</h1><span class="cw-badge">{{ page.keys.len() }}<span class="cw-sr-only">{% if page.keys.len() == 1 %} key{% else %} keys{% endif %}</span></span></div>
-      <button class="cw-button" type="button" data-dialog-open="create-org-api-key" aria-haspopup="dialog" aria-controls="create-org-api-key"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Create key</span></button>
+      <div class="cw-page-title-row"><h1 class="cw-page-title">{{ organization.i18n.t("nav.api_keys") }}</h1><span class="cw-badge">{{ page.keys.len() }}<span class="cw-sr-only">{% if page.keys.len() == 1 %} key{% else %} keys{% endif %}</span></span></div>
+      <button class="cw-button" type="button" data-dialog-open="create-org-api-key" aria-haspopup="dialog" aria-controls="create-org-api-key"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>{{ organization.i18n.t("settings.api_keys.create") }}</span></button>
     </div>
-    <p class="cw-page-description">Codewire API keys for {{ organization.name }}, for the CLI and SDK.</p>
+    <p class="cw-page-description">{{ organization.i18n.t1("org.api_keys.description", "org", organization.name) }}</p>
   </header>
 
   <dialog class="cw-dialog cw-org-dialog cw-api-key-dialog" data-dialog id="create-org-api-key" aria-labelledby="create-key-title"{% if page.form.expanded %} data-dialog-auto-open{% endif %}>
     <header class="cw-dialog-header">
-      <h2 id="create-key-title">Create API key</h2>
-      <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+      <h2 id="create-key-title">{{ organization.i18n.t("settings.api_keys.create_title") }}</h2>
+      <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="{{ organization.i18n.t("common.close") }}" title="{{ organization.i18n.t("common.close") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
     </header>
     <div class="cw-dialog-body">
-      <p>The key belongs to {{ organization.name }} and is shown once after creation.</p>
+      <p>{{ organization.i18n.t1("org.api_keys.create_desc", "org", organization.name) }}</p>
       {% if !page.form.form_error.is_empty() %}
       <p class="cw-alert cw-alert--error" role="alert">{{ page.form.form_error }}</p>
       {% endif %}

@@ -34,6 +34,7 @@ fn two_factor_template_exposes_an_escaped_manual_setup_key() {
         csrf_token: "csrf-token".into(),
         step_done: [true, true, false, false, false, false],
         org_only: false,
+        i18n: Default::default(),
     };
     let body = OnboardingTwoFactorTemplate {
         chrome: &chrome,
@@ -60,9 +61,12 @@ fn two_factor_recovery_template_reveals_codes_only_after_verification() {
         return_to: "/dashboard".into(),
         backup_codes: vec!["<unsafe-recovery>".into()],
     };
-    let body = TwoFactorRecoveryTemplate { view: &view }
-        .render()
-        .expect("render two-factor recovery page");
+    let body = TwoFactorRecoveryTemplate {
+        view: &view,
+        i18n: Default::default(),
+    }
+    .render()
+    .expect("render two-factor recovery page");
 
     assert!(body.contains("Two-factor authentication enabled"));
     assert!(body.contains("data-testid=\"recovery-code\""));
@@ -858,6 +862,7 @@ fn organization_template_escapes_upstream_data() {
     let body = OrganizationListTemplate {
         organizations: &organizations,
         has_organizations: true,
+        i18n: Default::default(),
     }
     .render()
     .expect("render organization fragment");
@@ -876,6 +881,7 @@ fn organization_form_escapes_preserved_values_and_csrf_token() {
     let body = OrganizationFormTemplate {
         form: &form,
         csrf_token: "csrf-token",
+        i18n: Default::default(),
     }
     .render()
     .expect("render organization form");
@@ -1581,6 +1587,7 @@ fn sandbox_workspace_and_rail_share_environment_id_hooks_for_tab_persistence() {
         api_keys_url: "/acme/api-keys/".to_owned(),
         members_url: "/acme/members/".to_owned(),
         billing_url: "/acme/billing/".to_owned(),
+        i18n: Default::default(),
     };
     let page = crate::view::TerminalPageView {
         account_id: "acct_1".to_owned(),

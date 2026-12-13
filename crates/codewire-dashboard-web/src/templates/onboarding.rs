@@ -1,3 +1,4 @@
+use crate::i18n::I18n;
 use crate::view::OrganizationFormView;
 use askama::Template;
 
@@ -18,6 +19,7 @@ pub(crate) struct OnboardingChrome {
     /// When true (creating a new org as an already-onboarded user), show only
     /// the 2-step org-creation progress bar and finish directly on `/{slug}/`.
     pub(crate) org_only: bool,
+    pub(crate) i18n: I18n,
 }
 
 #[derive(Template)]

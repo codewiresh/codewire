@@ -42,6 +42,7 @@ pub(super) async fn organization_fragment(
         Ok(organizations) => render_page(OrganizationListTemplate {
             organizations: &organizations,
             has_organizations: !organizations.is_empty(),
+            i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(&headers)),
         }),
         Err(WebError::Unauthorized) => login_redirect(DASHBOARD_PATH, &headers),
         Err(WebError::TwoFactorRequired) => two_factor_redirect(DASHBOARD_PATH, &headers),

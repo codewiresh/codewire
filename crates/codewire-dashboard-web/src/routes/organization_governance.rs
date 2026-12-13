@@ -627,7 +627,7 @@ pub(super) async fn get_context_without_rail(
         .iter()
         .find(|organization| organization.slug == slug)
         .ok_or_else(|| error_page(WebError::NotFound))?;
-    let organization = OrganizationContext::from_row(row);
+    let organization = OrganizationContext::from_row(row).with_i18n(dashboard.i18n);
     let cookie = canonical_cookie(headers).map_err(|()| login_redirect(continuation, headers))?;
     dashboard.select_organization(&organization, Vec::new(), false);
     dashboard.sandbox_rail_loading = true;
@@ -1067,6 +1067,7 @@ mod tests {
             api_keys_url: "/synthetic/api-keys/".into(),
             members_url: "/synthetic/members/".into(),
             billing_url: "/synthetic/billing/".into(),
+            i18n: Default::default(),
         };
         let marker = "https://codewire.test/accept-invite#t=synthetic-marker";
         let render = |has_one_time_invitation| {
@@ -1117,6 +1118,7 @@ mod tests {
             api_keys_url: "/synthetic/api-keys/".into(),
             members_url: "/synthetic/members/".into(),
             billing_url: "/synthetic/billing/".into(),
+            i18n: Default::default(),
         };
         let marker = "cw_synthetic_one_time_api_key_marker";
         let render = |has_one_time_key| {

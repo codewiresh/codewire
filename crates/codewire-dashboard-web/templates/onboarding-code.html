@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ chrome.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Connect GitHub, Git, and SSH · Codewire</title>
+    <title>{{ chrome.i18n.t("onboarding.code.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/settings-v1.css">
@@ -17,8 +17,8 @@
       <section class="cw-onboarding-shell" aria-labelledby="onboarding-code-title">
         {% include "onboarding-close.html" %}
         <header class="cw-onboarding-header">
-          <h1 id="onboarding-code-title">Connect GitHub, Git, and SSH</h1>
-          <p class="cw-onboarding-subtitle">Give sandboxes access to clone private repositories and push pull requests.</p>
+          <h1 id="onboarding-code-title">{{ chrome.i18n.t("onboarding.code.title") }}</h1>
+          <p class="cw-onboarding-subtitle">{{ chrome.i18n.t("onboarding.code.subtitle") }}</p>
         </header>
         {% if !message.is_empty() %}<p class="cw-onboarding-notice" data-tone="success" role="status">{{ message }}</p>{% endif %}
         {% if page.active_dialog.is_empty() && !page.error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ page.error }}</p>{% endif %}
@@ -29,16 +29,16 @@
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-github"/></svg>
               </div>
               <div>
-                <h2 class="cw-onboarding-provider-title">Connect GitHub</h2>
-                <p class="cw-onboarding-provider-desc">Authorize GitHub to access your repositories.</p>
+                <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("onboarding.code.github_title") }}</h2>
+                <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.code.github_desc") }}</p>
               </div>
             </div>
             {% if github_connected %}
-            <span class="cw-badge" data-tone="success">Connected</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("settings.methods.connected") }}</span>
             {% else %}
             <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/code#connect-github">
               <input type="hidden" name="dialog" value="connect-github">
-              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="connect-github" aria-haspopup="dialog" aria-controls="connect-github">Connect GitHub</button>
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="connect-github" aria-haspopup="dialog" aria-controls="connect-github">{{ chrome.i18n.t("onboarding.code.github_title") }}</button>
             </form>
             {% endif %}
           </div>
@@ -49,24 +49,24 @@
                 <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-key"/></svg>
               </div>
               <div>
-                <h2 class="cw-onboarding-provider-title">Create or import SSH key</h2>
-                <p class="cw-onboarding-provider-desc">Works with GitLab, Bitbucket, Forgejo, or any Git host.</p>
+                <h2 class="cw-onboarding-provider-title">{{ chrome.i18n.t("onboarding.code.ssh_title") }}</h2>
+                <p class="cw-onboarding-provider-desc">{{ chrome.i18n.t("onboarding.code.ssh_desc") }}</p>
               </div>
             </div>
             {% if ssh_connected %}
-            <span class="cw-badge" data-tone="success">Key added</span>
+            <span class="cw-badge" data-tone="success">{{ chrome.i18n.t("onboarding.code.key_added") }}</span>
             {% else %}
             <form class="cw-dialog-launcher" method="get" action="/{{ chrome.org_slug }}/onboarding/code#add-ssh">
               <input type="hidden" name="dialog" value="add-ssh">
-              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-ssh" aria-haspopup="dialog" aria-controls="add-ssh">Add SSH key</button>
+              <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit" data-dialog-open="add-ssh" aria-haspopup="dialog" aria-controls="add-ssh">{{ chrome.i18n.t("onboarding.code.add_ssh") }}</button>
             </form>
             {% endif %}
           </div>
         </div>
 
-        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/ai">Continue</a>
+        <a class="cw-button cw-button--pill cw-button--large cw-onboarding-submit" href="/{{ chrome.org_slug }}/onboarding/ai">{{ chrome.i18n.t("onboarding.continue") }}</a>
         <div class="cw-onboarding-skip">
-          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/ai" data-umami-event="onboarding-step-skip" data-umami-event-step="code">Skip for now</a>
+          <a class="cw-link-button" href="/{{ chrome.org_slug }}/onboarding/ai" data-umami-event="onboarding-step-skip" data-umami-event-step="code">{{ chrome.i18n.t("onboarding.skip") }}</a>
         </div>
       </section>
     {% include "onboarding-footer.html" %}

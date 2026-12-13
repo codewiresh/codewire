@@ -323,7 +323,14 @@ pub(crate) fn form_response(
     csrf_token: &str,
 ) -> Response {
     if headers.contains_key(HTMX_REQUEST) {
-        render_template(status, OrganizationFormTemplate { form, csrf_token })
+        render_template(
+            status,
+            OrganizationFormTemplate {
+                form,
+                csrf_token,
+                i18n: view.i18n,
+            },
+        )
     } else {
         render_template(
             status,

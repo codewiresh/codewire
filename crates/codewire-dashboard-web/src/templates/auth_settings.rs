@@ -1,3 +1,4 @@
+use crate::i18n::I18n;
 use crate::view::AccountDeletionPageView;
 use crate::view::AuthFormView;
 use crate::view::CredentialSettingsView;
@@ -37,18 +38,21 @@ pub(crate) struct AuthStatusTemplate<'a> {
 #[template(path = "two-factor-recovery.html")]
 pub(crate) struct TwoFactorRecoveryTemplate<'a> {
     pub(crate) view: &'a TwoFactorRecoveryView,
+    pub(crate) i18n: I18n,
 }
 
 #[derive(Template)]
 #[template(path = "device.html")]
 pub(crate) struct DeviceTemplate<'a> {
     pub(crate) view: &'a DevicePageView,
+    pub(crate) i18n: I18n,
 }
 
 #[derive(Template)]
 #[template(path = "invitation.html")]
 pub(crate) struct InvitationTemplate<'a> {
     pub(crate) view: &'a InvitationPageView,
+    pub(crate) i18n: I18n,
 }
 
 /// The invitation page before it knows which invitation (#3840): its script
@@ -57,6 +61,7 @@ pub(crate) struct InvitationTemplate<'a> {
 #[template(path = "invitation-opening.html")]
 pub(crate) struct InvitationOpeningTemplate<'a> {
     pub(crate) csrf_token: &'a str,
+    pub(crate) i18n: I18n,
 }
 
 #[derive(Template)]

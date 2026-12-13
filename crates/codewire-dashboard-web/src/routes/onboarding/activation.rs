@@ -71,7 +71,7 @@ pub(in crate::routes) async fn welcome_page(
         false,
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(0, &identity, "", csrf.clone(), step_done, false);
+    let chrome = chrome(0, &identity, "", csrf.clone(), step_done, false, &headers);
     with_csrf_cookie(
         render_page(OnboardingWelcomeTemplate { chrome: &chrome }),
         csrf_cookie(&state.public_origin, &csrf),
@@ -137,7 +137,15 @@ pub(in crate::routes) async fn cli_page(
         flags.ai_done(),
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(6, &identity, &org.slug, csrf.clone(), step_done, false);
+    let chrome = chrome(
+        6,
+        &identity,
+        &org.slug,
+        csrf.clone(),
+        step_done,
+        false,
+        &headers,
+    );
     with_csrf_cookie(
         render_page(OnboardingCliTemplate {
             chrome: &chrome,
@@ -235,7 +243,15 @@ pub(in crate::routes) async fn waiting_page(
         true,
         identity.cli_signed_in(),
     ];
-    let chrome = chrome(7, &identity, &org.slug, csrf.clone(), step_done, false);
+    let chrome = chrome(
+        7,
+        &identity,
+        &org.slug,
+        csrf.clone(),
+        step_done,
+        false,
+        &headers,
+    );
     with_csrf_cookie(
         render_page(OnboardingWaitingTemplate {
             chrome: &chrome,

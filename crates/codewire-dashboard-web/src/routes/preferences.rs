@@ -67,6 +67,32 @@ async fn set_locale(
     response
 }
 
+/// If a signed-in user has no saved `preferred_locale` on their profile yet
+/// (`users.preferred_locale IS NULL`) and their browser holds an explicit
+/// `codewire_locale` cookie from before sign-in, persist it to their profile
+/// in the background so it syncs across devices.
+pub(crate) fn sync_logged_out_cookie_to_profile(
+    state: &AppState,
+    headers: &HeaderMap,
+    profile_locale: Option<Locale>,
+) {
+    if profile_locale.is_some() {
+        return;
+    }
+    let Some(cookie_locale) = crate::i18n::locale_from_cookie(headers) else {
+        return;
+    };
+    let Ok(session_cookie) = security::canonical_cookie(headers) else {
+        return;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let state = state.clone();
+        handle.spawn(async move {
+            let _ = persist_preferred_locale(&state, session_cookie, cookie_locale).await;
+        });
+    }
+}
+
 async fn persist_preferred_locale(
     state: &AppState,
     session_cookie: HeaderValue,

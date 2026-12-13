@@ -402,6 +402,7 @@ mod tests {
             api_keys_url: "/synthetic/api-keys/".into(),
             members_url: "/synthetic/members/".into(),
             billing_url: "/synthetic/billing/".into(),
+            i18n: Default::default(),
         };
         for (wire, expected) in [
             ("", "Hosted default"),
@@ -597,6 +598,7 @@ mod tests {
             api_keys_url: "/synthetic/api-keys/".into(),
             members_url: "/synthetic/members/".into(),
             billing_url: "/synthetic/billing/".into(),
+            i18n: Default::default(),
         };
         let disabled_html = SandboxSettingsTemplate {
             organization: &organization,

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ view.i18n.lang() }}">
   <head>
     <meta charset="utf-8">
     <script src="/assets/codewire/theme-v1.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Invitations · Codewire</title>
+    <title>{{ view.i18n.t("settings.invitations.page_title") }}</title>
     <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/codewire/design-v1.css">
     <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
@@ -25,25 +25,25 @@
         <div class="cw-settings-layout">
           {% let settings_section = "invitations" %}{% include "settings-nav.html" %}
           <div class="cw-settings-content">
-        <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">Invitations</h1></div><p class="cw-page-description">Organizations that invited {{ page.email }}.</p></header>
+        <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">{{ view.i18n.t("nav.invitations") }}</h1></div><p class="cw-page-description">{{ view.i18n.t1("settings.invitations.description", "email", page.email) }}</p></header>
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         <section class="cw-section" aria-labelledby="invitations-title">
-          <header class="cw-section-header"><div><h2 id="invitations-title" class="cw-section-title">Pending invitations</h2><p class="cw-section-description">Accepting one makes you a member of that organization with the role it names.</p></div></header>
+          <header class="cw-section-header"><div><h2 id="invitations-title" class="cw-section-title">{{ view.i18n.t("settings.invitations.pending_title") }}</h2><p class="cw-section-description">{{ view.i18n.t("settings.invitations.pending_desc") }}</p></div></header>
           {% if !page.email_verified %}
-            <p class="cw-alert cw-alert--warning" role="status">Verify your email address to see the invitations sent to it.</p>
-            <form method="post" action="/settings/_actions/send-verification"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><button class="cw-text-action" type="submit">Send verification email</button></form>
+            <p class="cw-alert cw-alert--warning" role="status">{{ view.i18n.t("settings.invitations.verify_email") }}</p>
+            <form method="post" action="/settings/_actions/send-verification"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><button class="cw-text-action" type="submit">{{ view.i18n.t("settings.account.send_verification") }}</button></form>
           {% else if let Some(invitations) = page.invitations %}
             {% if invitations.is_empty() %}
-            <p class="cw-settings-muted">No pending invitations. When an organization invites {{ page.email }}, it appears here.</p>
+            <p class="cw-settings-muted">{{ view.i18n.t1("settings.invitations.empty", "email", page.email) }}</p>
             {% else %}
             <ul class="cw-row-list">
               {% for invitation in invitations %}
-              <li class="cw-security-row"><h3>{{ invitation.organization_name }} <span class="cw-badge">{{ invitation.role }}</span>{% for assignment in invitation.assignments %} <span class="cw-badge" data-tone="{{ assignment.tone }}">{{ assignment.label }}</span>{% endfor %}</h3><p>Invited by {{ invitation.inviter_name }} · Expires {{ invitation.expires }}</p><div class="cw-security-actions"><form method="post" action="/settings/invitations/_actions/accept"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="invitation_id" value="{{ invitation.id }}"><button class="cw-button cw-button--small" type="submit"><span>Accept</span><span class="cw-sr-only"> invitation to {{ invitation.organization_name }}</span></button></form></div></li>
+              <li class="cw-security-row"><h3>{{ invitation.organization_name }} <span class="cw-badge">{{ invitation.role }}</span>{% for assignment in invitation.assignments %} <span class="cw-badge" data-tone="{{ assignment.tone }}">{{ assignment.label }}</span>{% endfor %}</h3><p>{{ view.i18n.t2("settings.invitations.meta", "inviter", invitation.inviter_name, "expires", invitation.expires) }}</p><div class="cw-security-actions"><form method="post" action="/settings/invitations/_actions/accept"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="invitation_id" value="{{ invitation.id }}"><button class="cw-button cw-button--small" type="submit"><span>{{ view.i18n.t("settings.invitations.accept") }}</span><span class="cw-sr-only"> invitation to {{ invitation.organization_name }}</span></button></form></div></li>
               {% endfor %}
             </ul>
             {% endif %}
           {% else %}
-            <p class="cw-alert cw-alert--warning" role="status">Your invitations are unavailable right now. Reload to try again.</p>
+            <p class="cw-alert cw-alert--warning" role="status">{{ view.i18n.t("settings.invitations.unavailable") }}</p>
           {% endif %}
         </section>
           </div>

@@ -1398,6 +1398,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) api_keys_url: String,
     pub(crate) members_url: String,
     pub(crate) billing_url: String,
+    pub(crate) i18n: crate::i18n::I18n,
 }
 
 impl OrganizationContext {
@@ -1420,7 +1421,13 @@ impl OrganizationContext {
             api_keys_url: format!("{local_base}/api-keys/"),
             members_url: format!("{local_base}/members/"),
             billing_url: format!("{local_base}/billing/"),
+            i18n: crate::i18n::I18n::default(),
         }
+    }
+
+    pub(crate) fn with_i18n(mut self, i18n: crate::i18n::I18n) -> Self {
+        self.i18n = i18n;
+        self
     }
 }
 
