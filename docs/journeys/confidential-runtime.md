@@ -11,14 +11,14 @@ This journey was written before the code (#76, #2321). The format is in
 
 ## Where it stands
 
-Updated 2026-12-09. Written first; every step is not yet observed.
+Updated 2026-12-13. Observed on Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@sha256:3b71cab280f45afea97098719c86a534f5ec69fdf47c68b01b62b13d1560d2b0`, `workspace-disk@sha256:e2f57bf010f2f5d0118f00aa220b5390ec4ddd91a9f4dd61c8e92857a2ea20bd`); remaining sub-step gaps noted below. Production not yet observed.
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
-| `confidential-device-plugin` | not yet observed | not yet observed | not yet observed |
-| `confidential-attestation-and-storage` | not yet observed | not yet observed | not yet observed |
-| `confidential-egress-and-binding` | not yet observed | not yet observed | not yet observed |
-| `confidential-refusals` | not yet observed | not yet observed | not yet observed |
+| `confidential-device-plugin` | live | observed (`e2fd24f47729`, 2026-12-13) | not yet observed |
+| `confidential-attestation-and-storage` | live | partly observed (`e2fd24f47729`, 2026-12-13) | not yet observed |
+| `confidential-egress-and-binding` | live | partly observed (`e2fd24f47729`, 2026-12-13) | not yet observed |
+| `confidential-refusals` | live | partly observed (`e2fd24f47729`, 2026-12-13) | not yet observed |
 
 ## Before the walk
 
@@ -53,7 +53,9 @@ Updated 2026-12-09. Written first; every step is not yet observed.
 - **Gotchas:** `/dev/sev` missing or mode `0600` root-only prevents non-root
   Cloud Hypervisor from executing `KVM_SEV_INIT2`; both devices must be
   character devices for health to report `Healthy`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev (`e2fd24f47729`, `pod-runtime@sha256:3b71cab280f45afea97098719c86a534f5ec69fdf47c68b01b62b13d1560d2b0`, 2026-12-13, #76, #2321): Dev AMD SEV-SNP node advertised `codewire.sh/sev-snp` as `Healthy`, non-root UID 1000 `confidential` Pod received `/dev/kvm` and `/dev/sev` rw without added capabilities, and Kyverno refused a non-`confidential` Pod requesting `codewire.sh/sev-snp`.
+  - Production: not yet observed.
 
 ## `confidential-attestation-and-storage`: hardware SNP report, Trustee KBS release, and encrypted Block PVC
 
@@ -77,7 +79,9 @@ Updated 2026-12-09. Written first; every step is not yet observed.
 - **Gotchas:** Cloud Hypervisor takes `host_data` as 64 lowercase hex chars
   (not base64); `shared=off` is required for `guest_memfd`, and snapshot or
   hibernate must remain disabled.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@sha256:3b71cab280f45afea97098719c86a534f5ec69fdf47c68b01b62b13d1560d2b0`, `workspace-disk@sha256:e2f57bf010f2f5d0118f00aa220b5390ec4ddd91a9f4dd61c8e92857a2ea20bd`, 2026-12-13, #76, #2321): partly observed — fresh `cw create --cloud --isolation confidential` booted a 2 vCPU / 4 GiB / 10 GiB SEV-SNP VM in 24s (`SEV-SNP guest is ready after 17226 ms`), guest `dmesg` confirmed `AMD SEV SEV-ES SEV-SNP` at `VMPL0` with `VMPCK0`, Trustee KBS returned HTTP 200 on `/kbs/v0/auth`, `/kbs/v0/attest`, `codewire-storage-manifests`, and `codewire-workspace-luks` matching offline-computed Cloud Hypervisor v55.0 IGVM launch measurements, encrypted `COCOPV` + `dm-integrity` + `dm-crypt` formatted and mounted the raw `linstor-confidential` `Block` PVC at `/workspace`, `cw stop` removed the Pod while keeping the PVC bound, and `cw start` booted a fresh SEV-SNP VM in 21s (`15617 ms` guest ready), re-attested to Trustee KBS, verified `/generation/image-verity`, and preserved `/workspace/gate4-persist.txt` with exact SHA-256 `08d778c51993a48fce24b2c970e655237a0fbe13275a436cb44e76c1e58b046f` (prior Gate 3 on Dev SEV-SNP hardware also confirmed zero plaintext on raw backing storage and ciphertext/metadata tamper failures). Gaps not yet observed: node-reboot persistence walk and `cw env report` live inspection.
+  - Production: not yet observed.
 
 ## `confidential-egress-and-binding`: untrusted-host boundary, broker egress, and guest-side tailnet
 
@@ -98,7 +102,9 @@ Updated 2026-12-09. Written first; every step is not yet observed.
 - **Gotchas:** host `cw __native-network-worker` must be up before guest
   attestation so early-boot `codewire-vmm-guest-probe` can dial Trustee KBS
   over vsock `eth0` without a guest NIC.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@sha256:3b71cab280f45afea97098719c86a534f5ec69fdf47c68b01b62b13d1560d2b0`, 2026-12-13, #76, #2321): partly observed — Pod ran under `runtimeClassName: confidential` (`runc`, shell-free `pod-runtime`, no Kata/dind sidecar) with `cw-daemon-net-<env>` NetworkPolicy, `cw --cloud exec` succeeded inside the SEV-SNP guest with `/dev/sev-guest` and `/dev/mapper` hidden from the workspace container, and HTTPS egress through `codewire-egress` returned `HTTP/2 200`. Gaps not yet observed: interactive `cw ssh`, in-guest `docker run`, locked-egress unlisted-host refusal walk, and guest-terminated mTLS on `:7777`.
+  - Production: not yet observed.
 
 ## `confidential-refusals`: fail-closed attestation, revocation, and placement guards
 
@@ -119,4 +125,6 @@ Updated 2026-12-09. Written first; every step is not yet observed.
   Pods scheduled on non-SNP nodes.
 - **Gotchas:** negative tests must never leave stale RVPS authorizations or
   uncleaned Block PVCs behind.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@sha256:3b71cab280f45afea97098719c86a534f5ec69fdf47c68b01b62b13d1560d2b0`, 2026-12-13, #76, #2321): partly observed — 1-byte tampered `init_data` was refused by Trustee KBS (`PolicyDeny`), `cw --cloud snapshot create` and `cw --cloud hibernate` were cleanly refused on confidential environments, and `cw --cloud rm --yes` revoked RVPS authorization (`POST /kbs/v0/reference-value` 200), deleted both KBS resources (`codewire-storage-manifests` and `codewire-workspace-luks`, 200), and removed the Pod, Block PVC, and NetworkPolicy. Gaps not yet observed: post-stop replay against revoked RVPS and zero-capacity placement Pending-without-fallback walk.
+  - Production: not yet observed.
