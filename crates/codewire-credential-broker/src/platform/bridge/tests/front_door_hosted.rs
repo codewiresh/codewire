@@ -139,12 +139,19 @@ impl Answer {
 }
 
 fn ready(f: &DatabaseFixture) -> v1::CredentialBridgeGuestMessage {
+    let (environment_id, environment_generation) = f
+        .authority
+        .session
+        .lock()
+        .unwrap()
+        .wire_coordinates()
+        .unwrap();
     v1::CredentialBridgeGuestMessage {
         payload: Some(v1::credential_bridge_guest_message::Payload::Ready(
             v1::CredentialBridgeReady {
                 protocol_version: CREDENTIAL_BRIDGE_PROTOCOL_VERSION,
-                environment_id: f.context.environment_id.to_string(),
-                environment_generation: f.context.environment_generation,
+                environment_id: environment_id.to_string(),
+                environment_generation,
             },
         )),
     }
@@ -888,6 +895,122 @@ async fn hosted_agent_logins_deliver_placeholders_when_intercepted_and_deny_othe
             ),
             "not-intercepted hosted epoch must deny claude login: {frame:?}"
         );
+        Ok(())
+    })
+    .await
+}
+
+/// #3609 slice 3b: a host-placed environment whose VM wire coordinates differ
+/// from its cloud environment coordinates joins `front_door_bridge`, swaps its
+/// per-environment Anthropic placeholder for the real credential over
+/// restricted SQL, and refuses with 403 `credential_revoked` on the next
+/// request once revoked.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn host_placed_front_door_swaps_anthropic_and_refuses_on_revoke() -> Result<()> {
+    use crate::platform::PlatformHostIdentity;
+
+    hosted_case(async |f, hosted| {
+        let host_id = Uuid::new_v4();
+        let vm_environment_id = Uuid::new_v4();
+        let vm_generation = 2_u64;
+        ensure!(vm_environment_id.to_string() != f.context.environment_id.as_str());
+        ensure!(vm_generation != f.context.environment_generation);
+
+        sqlx::query(
+            "INSERT INTO hosts(id, org_id, owner_user_id, name, platform, capability_version, public_key, provide, max_vms) \
+             VALUES ($1, 'synthetic-org', 'synthetic-owner', 's3b-host', 'linux-x86_64-kvm', 4, $2, TRUE, 2)",
+        )
+        .bind(host_id.to_string())
+        .bind([9_u8; 32].as_slice())
+        .execute(&f.db.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE environments SET runtime_backend = 'host', host_id = $2 WHERE id = $1",
+        )
+        .bind(f.context.environment_id.as_str())
+        .bind(host_id.to_string())
+        .execute(&f.db.pool)
+        .await?;
+
+        let sign_in = f
+            .store
+            .create(
+                &f.owner,
+                sign_in_registration("ClaudeHost"),
+                &sign_in_material("host-usage", 3_600, 60, None),
+            )
+            .await?;
+        let binding = f.select(CapabilitySlot::anthropic(), &sign_in).await?;
+        let placeholder = placeholder(f, &binding, &CapabilitySlot::anthropic()).await?;
+
+        {
+            let mut session = f.authority.session.lock().unwrap();
+            *session = PlatformRuntimeSession::host(
+                PlatformPodIdentity {
+                    namespace: "synthetic-workloads".into(),
+                    name: "relay".into(),
+                    uid: Uuid::new_v4(),
+                },
+                PlatformHostIdentity {
+                    host_id,
+                    vm_environment_id,
+                    vm_generation,
+                },
+                session.context.clone(),
+                session.credential_owner.clone(),
+                true,
+                session.identity_expires_at_unix,
+            )?;
+        }
+
+        let mut front_door = hosted.front_door(f).await?;
+        let make_req = || v1::CredentialBridgeRequest {
+            capability_slot: "anthropic".into(),
+            route: "anthropic-api".into(),
+            request_id: Uuid::new_v4().to_string(),
+            method: "GET".into(),
+            path: "/api/oauth/usage".into(),
+            query: String::new(),
+            headers: vec![
+                header("authorization", format!("Bearer {placeholder}")),
+                header("anthropic-beta", "oauth-2025-04-20"),
+            ],
+            body: Vec::new(),
+            intercepted_host: "api.anthropic.com".into(),
+            destination_ip: String::new(),
+            streamed_body: false,
+            intercept_decision: Vec::new(),
+        };
+
+        let answer = front_door.send(make_req()).await?;
+        let sent = hosted.provider.sent();
+        ensure!(sent.len() == 1, "{} provider calls", sent.len());
+        ensure!(
+            sent_header(&sent[0].2, "authorization") == [&b"Bearer synthetic-access-host-usage"[..]],
+            "provider must receive swapped token on host-placed front door"
+        );
+        let Answer::Http { status, body, .. } = &answer else {
+            anyhow::bail!("{answer:?}");
+        };
+        ensure!(*status == 200);
+        ensure!(!contains(body, "synthetic-access-host-usage"));
+
+        let current = f.store.record(&f.owner, &sign_in.metadata.id).await?;
+        f.store
+            .revoke(&f.owner, &sign_in.metadata.id, current.version)
+            .await?;
+        let revoked_answer = front_door.send(make_req()).await?;
+        ensure!(
+            matches!(revoked_answer, Answer::Http { status: 403, .. }),
+            "{revoked_answer:?}"
+        );
+        ensure!(
+            revoked_answer.header(codewire_access::REFUSAL_HEADER)
+                == Some(Refusal::CredentialRevoked.reason().as_bytes()),
+            "{revoked_answer:?}"
+        );
+        ensure!(hosted.provider.calls() == 1, "revoked credential must not reach provider");
         Ok(())
     })
     .await

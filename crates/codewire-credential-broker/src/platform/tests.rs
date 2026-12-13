@@ -113,7 +113,7 @@ pub(super) async fn between_record_reads() {
 }
 
 pub(super) struct SyntheticAuthority {
-    session: Mutex<PlatformRuntimeSession>,
+    pub(super) session: Mutex<PlatformRuntimeSession>,
     gate: SessionGate,
     /// Every `current_session` call: one runtime authority resolve.
     calls: AtomicUsize,
@@ -177,7 +177,7 @@ impl SyntheticAuthority {
 type Adapter = PlatformBrokerLeaseProvider<SyntheticAuthority>;
 
 pub(super) struct Fixture {
-    db: TestDatabase,
+    pub(super) db: TestDatabase,
     pub(super) pool: PgPool,
     pub(super) provider: Arc<SyntheticKek>,
     pub(super) store: Arc<PlatformCredentialStore>,

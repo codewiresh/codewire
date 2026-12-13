@@ -887,9 +887,9 @@ fn source_selection_wire(
 fn public_source_selection(
     environment: &v1::Environment,
 ) -> Result<Option<proto::EnvironmentSourceSelection>, connectrpc::ConnectError> {
-    if environment.project_spec_json.is_empty() && environment.project_spec_sha256.is_empty() {
-        // Missing private metadata is an unavailable capability, not an empty
-        // selection which an API client could accidentally use to clear pins.
+    if environment.host_credential_bridge
+        || (environment.project_spec_json.is_empty() && environment.project_spec_sha256.is_empty())
+    {
         return Ok(None);
     }
     validate_project_intent(

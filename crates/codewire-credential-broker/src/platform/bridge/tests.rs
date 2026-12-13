@@ -346,12 +346,13 @@ impl Fixture {
 
     fn ready(&self) -> v1::CredentialBridgeGuestMessage {
         let session = self.authenticator.authority.session.lock().unwrap();
+        let (environment_id, environment_generation) = session.wire_coordinates().unwrap();
         v1::CredentialBridgeGuestMessage {
             payload: Some(v1::credential_bridge_guest_message::Payload::Ready(
                 v1::CredentialBridgeReady {
                     protocol_version: CREDENTIAL_BRIDGE_PROTOCOL_VERSION,
-                    environment_id: session.context.environment_id.to_string(),
-                    environment_generation: session.context.environment_generation,
+                    environment_id: environment_id.to_string(),
+                    environment_generation,
                 },
             )),
         }

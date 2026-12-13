@@ -298,6 +298,49 @@ fn public_source_clear_is_complete_and_new_platform_authority_is_never_inferred(
     );
 }
 
+#[test]
+fn host_credential_bridge_environment_lists_without_source_metadata_and_refuses_local_source_updates()
+ {
+    let mut environment = super::super::tests::project_environment();
+    let mut project: codewire_project::ProjectSpec =
+        serde_json::from_slice(environment.project_spec_json.as_deref().unwrap()).unwrap();
+    project.secrets.user = Some(codewire_project::StoragePlacement::Platform);
+    project.credentials = Some(codewire_project::CredentialBinding {
+        profile: "platform:id:11111111-1111-4111-8111-111111111111".into(),
+    });
+    let json = project.canonical_json().unwrap();
+    environment.project_spec_sha256 = Some(format!("{:x}", Sha256::digest(&json)));
+    environment.project_spec_json = Some(json);
+    environment.host_credential_bridge = Some(
+        crate::supervisor_metadata::host_credential_bridge::HostCredentialBridge::from_proto(
+            &v1::HostCredentialBridgeBoot {
+                managed_credential_clients: "v1:anthropic".into(),
+                projection_selection_sha256: "a".repeat(64),
+                intercept: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let private = environment.proto(false);
+    assert!(!private.requires_credential_authority);
+    let public = public_environment(Uuid::new_v4(), &private)
+        .expect("host-bridged environment must convert to public_environment for host_key lookup");
+    assert!(!public.source_selection.is_set());
+
+    let request = proto::UpdateEnvironmentSourcesRequest {
+        expected_operation_generation: private.generation,
+        expected: Some(proto::EnvironmentSourceSelection::default()).into(),
+        replacement: Some(proto::EnvironmentSourceSelection::default()).into(),
+        ..Default::default()
+    };
+    assert!(
+        native_source_replacement(&request, &private).is_err(),
+        "host-bridged environment must refuse direct local UpdateEnvironmentSources"
+    );
+}
+
 #[tokio::test]
 async fn real_public_uds_source_update_uses_the_durable_native_operation_and_complete_cas() {
     let (_parent, core) =

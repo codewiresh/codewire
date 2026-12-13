@@ -277,6 +277,7 @@ impl EnvironmentRecord {
             idle_hibernate_seconds: 0,
             idle_hibernate_skip_reason: String::new(),
             labels: self.labels.clone().into_iter().collect(),
+            host_credential_bridge: self.host_credential_bridge.is_some(),
         }
     }
 

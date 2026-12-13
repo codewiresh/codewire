@@ -531,23 +531,28 @@ where
         tokio::time::timeout_at(deadline, async {
             let presented =
                 EpochHandle::presented(metadata).ok_or_else(front_door::handle_refused)?;
-            self.join(FrontDoorScope::Owner(owner), &presented, input, permit)
-                .await
+            self.join(
+                front_door::ClaimTarget::Owner(owner),
+                &presented,
+                input,
+                permit,
+            )
+            .await
         })
         .await
         .map_err(|_| Status::deadline_exceeded("front-door bridge admission timed out"))?
     }
 
-    /// Join the epoch in `scope` whose handle is `presented`, as its
+    /// Join the epoch in `target` whose handle is `presented`, as its
     /// front-door entry. Shared by the hosted and delegated joins.
     async fn join(
         &self,
-        scope: FrontDoorScope,
+        target: front_door::ClaimTarget,
         presented: &EpochHandle,
         input: BoxStream<'static, Result<v1::CredentialBridgeGuestMessage, Status>>,
         permit: OwnedSemaphorePermit,
     ) -> Result<ReceiverStream<Result<v1::CredentialBridgeHostMessage, Status>>, Status> {
-        let claim = self.state.front_doors.claim(&scope, presented, permit)?;
+        let claim = self.state.front_doors.claim(&target, presented, permit)?;
         let epoch = Epoch {
             shutdown: self.state.shutdown.clone(),
             input_closed: CancellationToken::new(),
@@ -625,8 +630,8 @@ where
             admitted,
             sink,
             receiver,
-            environment_id,
-            generation,
+            binding,
+            wire: (environment_id, generation),
             projected,
             projection_config,
             registry_credentials,
@@ -639,10 +644,7 @@ where
         let hosted_not_intercepted = matches!(joinable, Joinable::Binding(_)) && !relay_intercepted;
         let scope = match joinable {
             Joinable::No => None,
-            Joinable::Binding(_) => relay_intercepted.then_some(FrontDoorScope::Binding {
-                environment_id,
-                generation,
-            }),
+            Joinable::Binding(_) => relay_intercepted.then_some(binding),
             Joinable::Owner(owner, _) => {
                 delegated_front_door.then_some(FrontDoorScope::Owner(owner))
             }
@@ -841,6 +843,7 @@ where
             ..provider
         };
         let session = &provider.session;
+        let binding = FrontDoorScope::binding(session)?;
         let (environment_id, generation) = session.wire_coordinates().map_err(|_| denied())?;
         let env_field = tracing::field::display(&session.context.environment_id);
         tracing::Span::current().record("environment_id", env_field);
@@ -985,8 +988,8 @@ where
             admitted,
             sink,
             receiver,
-            environment_id,
-            generation,
+            binding,
+            wire: (environment_id, generation),
             projected,
             projection_config,
             registry_credentials,
@@ -1000,8 +1003,8 @@ struct Admission<A, U> {
     admitted: AdmittedCredentialBridge<RelayTransport>,
     sink: ResponseSink,
     receiver: mpsc::Receiver<Result<v1::CredentialBridgeHostMessage, Status>>,
-    environment_id: Uuid,
-    generation: u64,
+    binding: FrontDoorScope,
+    wire: (Uuid, u64),
     /// An intercepted epoch's projected placeholders; `None` for any other.
     projected: Option<ProjectedPlaceholders>,
     /// Hot-synced epoch projection config (#6736); `None` when the authority
@@ -1292,19 +1295,12 @@ where
                     .await
                     .map_err(PlatformBridgeAuthenticationError::status)?;
                 let session = authority.current_session().await.map_err(runtime_status)?;
-                let environment_id = Uuid::parse_str(session.context.environment_id.as_str())
-                    .map_err(|_| denied())?;
-                let generation = session.context.environment_generation;
-                tracing::Span::current()
-                    .record("environment_id", tracing::field::display(environment_id));
-                // Then the handle, only among this binding's live epochs.
+                let target = front_door::ClaimTarget::binding(&session)?;
+                let env_field = tracing::field::display(&session.context.environment_id);
+                tracing::Span::current().record("environment_id", env_field);
                 let presented =
                     EpochHandle::presented(&metadata).ok_or_else(front_door::handle_refused)?;
-                let scope = FrontDoorScope::Binding {
-                    environment_id,
-                    generation,
-                };
-                self.join(scope, &presented, input.boxed(), permit).await
+                self.join(target, &presented, input.boxed(), permit).await
             })
             .await
             .map_err(|_| Status::deadline_exceeded("front-door bridge admission timed out"))??;

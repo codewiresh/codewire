@@ -109,6 +109,38 @@ pub enum FrontDoorScope {
     Owner(String),
 }
 
+impl FrontDoorScope {
+    pub(super) fn binding(
+        session: &crate::platform::PlatformRuntimeSession,
+    ) -> Result<Self, Status> {
+        let environment_id = Uuid::parse_str(session.context.environment_id.as_str())
+            .map_err(|_| handle_refused())?;
+        Ok(Self::Binding {
+            environment_id,
+            generation: session.context.environment_generation,
+        })
+    }
+}
+
+pub(super) enum ClaimTarget {
+    Owner(String),
+    Binding {
+        scope: FrontDoorScope,
+        wire: (Uuid, u64),
+    },
+}
+
+impl ClaimTarget {
+    pub(super) fn binding(
+        session: &crate::platform::PlatformRuntimeSession,
+    ) -> Result<Self, Status> {
+        Ok(Self::Binding {
+            scope: FrontDoorScope::binding(session)?,
+            wire: session.wire_coordinates().map_err(|_| handle_refused())?,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     slots: Mutex<Vec<Slot>>,
@@ -203,15 +235,22 @@ impl Registry {
     /// until the first stream's guard is dropped.
     pub(super) fn claim(
         &self,
-        scope: &FrontDoorScope,
+        target: &ClaimTarget,
         presented: &EpochHandle,
         permit: OwnedSemaphorePermit,
     ) -> Result<Claim, Status> {
+        let (scope, expected_wire) = match target {
+            ClaimTarget::Owner(owner) => (FrontDoorScope::Owner(owner.clone()), None),
+            ClaimTarget::Binding { scope, wire } => (scope.clone(), Some(*wire)),
+        };
         let slots = self
             .slots
             .lock()
             .map_err(|_| Status::unavailable("credential broker unavailable"))?;
-        let slot = find(&slots, scope, presented)?;
+        let slot = find(&slots, &scope, presented)?;
+        if expected_wire.is_some_and(|wire| (slot.environment_id, slot.generation) != wire) {
+            return Err(handle_refused());
+        }
         if slot
             .occupied
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

@@ -1271,6 +1271,9 @@ message Environment {
   string idle_hibernate_skip_reason = 42;
   // Keys and values its user set to find and group it (#5804, protocol 33).
   map<string, string> labels = 43;
+  // True when orchestration owns platform credential-bridge admission for this
+  // placed VM (#3609, slice 3b).
+  bool host_credential_bridge = 44;
 }
 
 message ListEnvironmentsRequest {

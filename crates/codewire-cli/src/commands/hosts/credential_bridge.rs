@@ -46,7 +46,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const STREAM_BUFFER: usize = 32;
-const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(9);
 const DAEMON_RETRY_DELAY: Duration = Duration::from_millis(50);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const FRONT_DOOR_PAIR_TIMEOUT: Duration = Duration::from_secs(5);

@@ -411,3 +411,71 @@ async fn a_missing_interception_header_refuses_the_epoch() {
         .await;
     assert!(epoch.is_ok());
 }
+
+#[tokio::test]
+async fn a_host_placed_front_door_stream_joins_on_vm_wire_coordinates_and_refuses_mismatches() {
+    use crate::platform::PlatformHostIdentity;
+
+    let fixture = Fixture::db_free_intercepted().await;
+    let host_id = Uuid::new_v4();
+    let vm_environment_id = Uuid::new_v4();
+    let vm_generation = 2;
+    let make_host_session = |cloud_gen: u64, vm_gen: u64| {
+        let current = fixture.authenticator.authority.session.lock().unwrap();
+        let mut context = current.context.clone();
+        context.environment_generation = cloud_gen;
+        let relay = PlatformPodIdentity {
+            namespace: "synthetic-workloads".into(),
+            name: "relay".into(),
+            uid: Uuid::new_v4(),
+        };
+        PlatformRuntimeSession::host(
+            relay,
+            PlatformHostIdentity {
+                host_id,
+                vm_environment_id,
+                vm_generation: vm_gen,
+            },
+            context,
+            current.credential_owner.clone(),
+            true,
+            current.identity_expires_at_unix,
+        )
+        .unwrap()
+    };
+
+    let host_session = make_host_session(7, vm_generation);
+    assert_ne!(
+        host_session.context.environment_id.as_str(),
+        vm_environment_id.to_string(),
+    );
+    *fixture.authenticator.authority.session.lock().unwrap() = host_session;
+
+    let (epoch_input, epoch) = fixture
+        .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
+        .await;
+    let epoch = epoch.unwrap();
+    let handle = handle_of(&epoch);
+
+    let (fd_input, joined) = fixture.join(Some("synthetic-allow"), Some(&handle)).await;
+    let joined = joined.expect("host-placed front-door stream must join admitted epoch");
+    drop((fd_input, joined));
+    while fixture.service.streams_in_use() > 1 {
+        tokio::task::yield_now().await;
+    }
+
+    // Bumping the cloud operation generation invalidates the earlier epoch handle.
+    *fixture.authenticator.authority.session.lock().unwrap() = make_host_session(8, vm_generation);
+    let (_input, wrong_cloud_gen) = fixture.join(Some("synthetic-allow"), Some(&handle)).await;
+    assert_eq!(wrong_cloud_gen.unwrap_err().code(), Code::PermissionDenied);
+
+    // Bumping the local VM boot generation also invalidates the earlier epoch handle.
+    *fixture.authenticator.authority.session.lock().unwrap() =
+        make_host_session(7, vm_generation + 1);
+    let (_input, wrong_vm_gen) = fixture.join(Some("synthetic-allow"), Some(&handle)).await;
+    assert_eq!(wrong_vm_gen.unwrap_err().code(), Code::PermissionDenied);
+
+    drop((epoch_input, epoch));
+    fixture.slots_released().await;
+    fixture.finish().await;
+}
