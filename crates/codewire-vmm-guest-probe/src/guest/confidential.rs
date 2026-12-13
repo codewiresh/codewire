@@ -71,8 +71,9 @@ const DM_INTEGRITY_SB_MAGIC: [u8; 8] = *b"integrt\0";
 /// Byte offset of `le64 provided_data_sectors` inside `struct superblock`.
 const DM_INTEGRITY_PROVIDED_SECTORS_OFFSET: usize = 16;
 
-/// Measured binding trust root filename installed into `HostedSettings`.
-const MEASURED_BINDING_ROOTS_FILENAME: &str = "measured-binding-roots.pem";
+/// Measured binding trust root filename installed into `HostedSettings`
+/// (must match `codewire_daemon_proto::WORKSPACE_BINDING_TLS_ROOTS_FILE`).
+const MEASURED_BINDING_ROOTS_FILENAME: &str = "ca.crt";
 const WORKSPACE_BINDING_URL_ENV: &str = "CODEWIRE_WORKSPACE_BINDING_URL";
 const SANDBOX_API_PROXY_ENV: &str = "CODEWIRE_SANDBOX_API_PROXY";
 
@@ -249,6 +250,14 @@ pub fn apply_measured_overrides(settings: &mut HostedSettings, init_data: &Confi
     settings.environment.insert(
         WORKSPACE_BINDING_URL_ENV.to_owned(),
         init_data.binding_url.clone(),
+    );
+    settings.environment.insert(
+        codewire_daemon_proto::WORKSPACE_MEASURED_BINDING_ROOTS_ENV.to_owned(),
+        init_data.measured_binding_roots.clone(),
+    );
+    settings.environment.insert(
+        codewire_daemon_proto::WORKSPACE_MEASURED_ENVIRONMENT_ID_ENV.to_owned(),
+        init_data.environment_id.to_string(),
     );
     settings
         .environment
@@ -920,6 +929,14 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
             "https://evil-host.example".to_owned(),
         );
         env.insert(
+            codewire_daemon_proto::WORKSPACE_MEASURED_BINDING_ROOTS_ENV.to_owned(),
+            "ROGUE-PEM".to_owned(),
+        );
+        env.insert(
+            codewire_daemon_proto::WORKSPACE_MEASURED_ENVIRONMENT_ID_ENV.to_owned(),
+            "00000000-0000-0000-0000-000000000000".to_owned(),
+        );
+        env.insert(
             codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV.to_owned(),
             "true".to_owned(),
         );
@@ -945,6 +962,21 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
                 .map(String::as_str),
             Some("https://binding.measured.example/v1")
         );
+        assert_eq!(
+            settings
+                .environment
+                .get(codewire_daemon_proto::WORKSPACE_MEASURED_BINDING_ROOTS_ENV)
+                .map(String::as_str),
+            Some(init_data.measured_binding_roots.as_str())
+        );
+        assert_eq!(
+            settings
+                .environment
+                .get(codewire_daemon_proto::WORKSPACE_MEASURED_ENVIRONMENT_ID_ENV)
+                .map(String::as_str),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(MEASURED_BINDING_ROOTS_FILENAME, "ca.crt");
         assert!(
             !settings
                 .environment
