@@ -2446,8 +2446,6 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-vm-death-recovery-proof.sh|\
       scripts/runtime/dev/load-dev-sandbox-capacity.sh|\
       scripts/runtime/tests/test-sandbox-capacity-load.sh|\
-      scripts/runtime/dev/prove-dev-runtime-memory-fill.sh|\
-      scripts/runtime/tests/test-runtime-memory-fill-proof.sh|\
       scripts/runtime/dev/kill-test-overhead-matrix.sh|\
       scripts/runtime/tests/test-kill-test-overhead-matrix.sh|\
       scripts/runtime/dev/kill-test-round.sh|\

@@ -31,8 +31,7 @@ sizing guide says `podFixed` must cover guest- and host-side overhead, and that
 operators tune it for their own deployment. When a Pod's containers all reach
 their limits while writing to disk, its guest RAM is full and only this margin is
 left for the VMM, virtiofsd and their host page cache. Below it the host OOM-kills
-the VM. Re-measure with `scripts/runtime/dev/prove-dev-runtime-memory-fill.sh`
-before changing a value or supporting a larger shape.
+the VM.
 
 `overhead` can change in place, but a Pod keeps the value it was admitted with: a
 running sandbox gets the new value at its next start, and unclaimed warm-pool
