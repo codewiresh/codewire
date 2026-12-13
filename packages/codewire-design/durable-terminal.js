@@ -861,8 +861,35 @@
     const organizationDeleted = () => endAll(organizationDeleting);
     // Once the server revoked a tab's access, nothing later on the page, such
     // as the status feed failing with the same sign-in, replaces that line or
-    // offers Reconnect: the page moves to sign-in instead (#5943).
+    // offers Reconnect: the page holds the line briefly so it is readable, then
+    // moves to sign-in (#5943, #6338).
     const accessRevoked = "Access revoked. Sign in again to continue.";
+    const revokedRedirectMs = 1500;
+    let accessRevokedState = false;
+    let revokedRedirectTimer = null;
+    function signInHref() {
+      const target = new URL("/login", window.location.origin);
+      target.searchParams.set("return_to", `${window.location.pathname}${window.location.search}`);
+      return target.href;
+    }
+    function revokeAccess() {
+      accessRevokedState = true;
+      epoch += 1;
+      authorized = false;
+      requestController?.abort();
+      agentRequestController?.abort();
+      for (const tab of terminalTabs()) {
+        tab.revoked = true;
+        detach(tab);
+      }
+      updateControls();
+      if (revokedRedirectTimer === null) {
+        revokedRedirectTimer = setTimeout(() => {
+          revokedRedirectTimer = null;
+          window.location.replace(signInHref());
+        }, revokedRedirectMs);
+      }
+    }
     function detach(tab, text = "Disconnected", keepWanted = false, tone = "neutral") {
       if (!keepWanted) {
         tab.wanted = false;
@@ -1243,9 +1270,8 @@
         } else if (finalStatus) {
           detach(tab, "Connection closed before terminal output could be confirmed.", false, "danger");
         } else if (event.code === 1008 && event.reason === "access revoked") {
-          // Reconnecting can't succeed; the page moves to sign-in instead.
-          tab.revoked = true;
-          detach(tab);
+          // Reconnecting can't succeed; stop every tab and move to sign-in.
+          revokeAccess();
         } else if (event.code === 1008 && event.reason === "organization is being deleted") {
           // The deletion ended the stream (#3586): as a refusal no retry can
           // change, every open terminal says so and stops.
@@ -4311,6 +4337,8 @@
     window.addEventListener("pagehide", () => {
       suspended = true;
       epoch += 1;
+      clearTimeout(revokedRedirectTimer);
+      revokedRedirectTimer = null;
       requestController?.abort();
       agentRequestController?.abort();
       pending = false;
@@ -4325,6 +4353,7 @@
     window.addEventListener("pageshow", (event) => {
       if (!event.persisted) return;
       suspended = false;
+      accessRevokedState = false;
       void refresh();
     });
     // An identity doubt pauses every terminal and hides output until a full
@@ -4397,7 +4426,7 @@
       syncLatency();
     }
     function foreground() {
-      if (suspended || runtimeSuspended || document.hidden) return;
+      if (suspended || runtimeSuspended || accessRevokedState || document.hidden) return;
       if (pending) { foregroundCheck = true; return; }
       void checkAccount();
     }

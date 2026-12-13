@@ -99,6 +99,12 @@ async function gotoFixture(page: Page) {
   await page.goto(`${origin}/reference/fixtures/terminal-tabs.html`);
 }
 
+async function gotoFixtureWithQuery(page: Page, suffix: string) {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/terminal-tabs.html${suffix}`);
+}
+
 // Start-up is the page's own asynchronous work. The first readiness read
 // disables the readiness refresh until it settles, and its fetch aborts after
 // 10 s (terminal-readiness.js). For a ready Sandbox it starts the session
@@ -127,6 +133,11 @@ async function settleStartup(page: Page) {
 
 async function openFixture(page: Page) {
   await gotoFixture(page);
+  await settleStartup(page);
+}
+
+async function openFixtureWithQuery(page: Page, suffix: string) {
+  await gotoFixtureWithQuery(page, suffix);
   await settleStartup(page);
 }
 
@@ -2894,12 +2905,18 @@ test("a terminal closed because its organization is being deleted says why and s
   await expect(connectionStatus(page, sessionId(1))).toHaveText(organizationDeleting);
   await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeHidden();
   await advance(page, 30_000);
+  await expect(page).toHaveURL(/\/reference\/fixtures\/terminal-tabs\.html$/);
   expect(state.connections).toHaveLength(1);
   expect(state.launches).toBe(0);
 });
 
-test("a terminal whose access is revoked says so and offers no Reconnect", async ({ page }) => {
+test("a terminal whose access is revoked says so, offers no Reconnect, and moves to sign-in", async ({ page }) => {
   const state = await transport(page);
+  await page.route("**/login**", (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: "<!doctype html><main>Sign in</main>",
+  }));
   state.sessions = [{ sessionId: sessionId(1), state: "running" }];
   await openFixture(page);
   await expect.poll(() => state.connections.length).toBe(1);
@@ -2909,7 +2926,11 @@ test("a terminal whose access is revoked says so and offers no Reconnect", async
   state.connections[0].route.close({ code: 1008, reason: "access revoked" });
   await expect(connectionStatus(page, sessionId(1))).toHaveText("Access revoked. Sign in again to continue.");
   await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeHidden();
-  await advance(page, 30_000);
+  await advance(page, 1_000);
+  await expect(page).toHaveURL(/\/reference\/fixtures\/terminal-tabs\.html$/);
+  await expect(connectionStatus(page, sessionId(1))).toHaveText("Access revoked. Sign in again to continue.");
+  await page.clock.fastForward(4_000);
+  await expect(page).toHaveURL(/\/login\?return_to=%2Freference%2Ffixtures%2Fterminal-tabs\.html$/);
   expect(state.connections).toHaveLength(1);
 });
 
@@ -2931,6 +2952,7 @@ test("a terminal whose member left the organization says so, asks no sign-in and
   }, { environmentId: environment, available: true, running: true, setupComplete: true });
   await expect(connectionStatus(page, sessionId(1))).toHaveText("You're no longer a member of this organization.");
   await advance(page, 30_000);
+  await expect(page).toHaveURL(/\/reference\/fixtures\/terminal-tabs\.html$/);
   expect(state.connections).toHaveLength(1);
 });
 
@@ -2938,6 +2960,11 @@ test("a terminal whose member left the organization says so, asks no sign-in and
 // line stays, with no Reconnect, until the page moves to sign-in (#5943).
 test("a revoked terminal keeps its line when the Sandbox status then fails or returns", async ({ page }) => {
   const state = await transport(page);
+  await page.route("**/login**", (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: "<!doctype html><main>Sign in</main>",
+  }));
   state.sessions = [{ sessionId: sessionId(1), state: "running" }];
   await openFixture(page);
   await expect.poll(() => state.connections.length).toBe(1);
@@ -2955,8 +2982,39 @@ test("a revoked terminal keeps its line when the Sandbox status then fails or re
   await status(true);
   await expect(connectionStatus(page, sessionId(1))).toHaveText("Access revoked. Sign in again to continue.");
   await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeHidden();
-  await advance(page, 30_000);
+  await page.clock.fastForward(5_000);
+  await expect(page).toHaveURL(/\/login\?return_to=%2Freference%2Ffixtures%2Fterminal-tabs\.html$/);
   expect(state.connections).toHaveLength(1);
+});
+
+test("a revoked terminal stops sibling tabs, resists focus re-check, and moves to sign-in with return_to", async ({ page }) => {
+  const state = await transport(page);
+  await page.route("**/login**", (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: "<!doctype html><main>Sign in</main>",
+  }));
+  state.sessions = [
+    { sessionId: sessionId(1), state: "running" },
+    { sessionId: sessionId(2), state: "running" },
+  ];
+  await openFixtureWithQuery(page, "?list_state=running");
+  await expect.poll(() => state.connections.length).toBe(2);
+  await expectAttached(page);
+  await pauseClock(page);
+  await settleReadiness(page);
+  state.listStatus = 401;
+  state.connections[0].route.close({ code: 1008, reason: "access revoked" });
+  await expect(connectionStatus(page, sessionId(1))).toHaveText("Access revoked. Sign in again to continue.");
+  await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeHidden();
+  await expect.poll(() => state.connections[1].closed).toBe(true);
+  const listsBeforeFocus = state.lists;
+  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+  await expect(connectionStatus(page, sessionId(1))).toHaveText("Access revoked. Sign in again to continue.");
+  expect(state.lists).toBe(listsBeforeFocus);
+  await page.clock.fastForward(5_000);
+  await expect(page).toHaveURL(/\/login\?return_to=%2Freference%2Ffixtures%2Fterminal-tabs\.html%3Flist_state%3Drunning$/);
+  expect(state.connections).toHaveLength(2);
 });
 
 test("Sandbox lifecycle changes pause terminal controls without automatic launch, and re-attaches existing sessions automatically when ready again", async ({ page }) => {
