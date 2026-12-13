@@ -125,6 +125,12 @@ fn guest_stage_ms_field(stage: GuestBootStage) -> &'static str {
         GuestBootStage::WorkspaceFailed => "workspace_failed_ms",
         GuestBootStage::DockerToolingMissing => "docker_tooling_missing_ms",
         GuestBootStage::WorkspaceLaunchRefused => "workspace_launch_refused_ms",
+        GuestBootStage::ConfidentialInitVerified => "confidential_init_verified_ms",
+        GuestBootStage::ConfidentialKbsAttesting => "confidential_kbs_attesting_ms",
+        GuestBootStage::ConfidentialStorageUnlocking => "confidential_storage_unlocking_ms",
+        GuestBootStage::ConfidentialStorageFormatting => "confidential_storage_formatting_ms",
+        GuestBootStage::ConfidentialStorageMounted => "confidential_storage_mounted_ms",
+        GuestBootStage::ConfidentialImageVerifying => "confidential_image_verifying_ms",
     }
 }
 
@@ -151,6 +157,12 @@ pub(super) fn guest_stage_name(stage: GuestBootStage) -> &'static str {
         GuestBootStage::WorkspaceFailed => "workspace_failed",
         GuestBootStage::DockerToolingMissing => "docker_tooling_missing",
         GuestBootStage::WorkspaceLaunchRefused => "workspace_launch_refused",
+        GuestBootStage::ConfidentialInitVerified => "confidential_init_verified",
+        GuestBootStage::ConfidentialKbsAttesting => "confidential_kbs_attesting",
+        GuestBootStage::ConfidentialStorageUnlocking => "confidential_storage_unlocking",
+        GuestBootStage::ConfidentialStorageFormatting => "confidential_storage_formatting",
+        GuestBootStage::ConfidentialStorageMounted => "confidential_storage_mounted",
+        GuestBootStage::ConfidentialImageVerifying => "confidential_image_verifying",
     }
 }
 

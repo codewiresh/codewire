@@ -947,6 +947,18 @@ pub async fn handle_environment_start(
     // `wait_for_ready` stage as create's Claim readiness wait.
     let ready_started = std::time::Instant::now();
     emit_start_log(authority, "wait_for_ready", "started", "", None).await?;
+    let confidential_observer = (env.isolation_tier == "confidential")
+        .then(|| ctx.runtime.clone())
+        .flatten()
+        .map(|runtime| {
+            super::confidential_progress::spawn_confidential_boot_observer(
+                runtime,
+                placement.clone(),
+                env_id.to_owned(),
+                authority.clone(),
+                START_MUTATION_STATES,
+            )
+        });
     let ready_result = await_reconcile_or_cancel(
         &activity_ctx,
         super::create::wait_with_early_bind(
@@ -961,6 +973,9 @@ pub async fn handle_environment_start(
         ),
     )
     .await;
+    if let Some(observer) = confidential_observer {
+        observer.finish().await;
+    }
     let ready_elapsed = ready_started.elapsed();
     if let Err(e) = ready_result {
         if is_lifecycle_control_loss(&e) {

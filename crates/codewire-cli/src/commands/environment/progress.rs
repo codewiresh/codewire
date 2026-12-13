@@ -1144,6 +1144,14 @@ fn cold_start_reason(metadata: Option<&Value>) -> Option<&'static str> {
 fn phase_display_label(phase: &str) -> Option<&'static str> {
     match phase {
         "create_claim" => Some("Request accepted"),
+        "confidential_capacity" => Some("Waiting for confidential capacity"),
+        "confidential_storage_provision" => Some("Authorizing encrypted storage"),
+        "confidential_vm_boot" => Some("Booting AMD SEV-SNP VM"),
+        "confidential_attestation" => Some("Attesting hardware with Trustee KBS"),
+        "confidential_storage_unlock" => Some("Unlocking encrypted workspace disk"),
+        "confidential_storage_format" => Some("Formatting encrypted workspace disk"),
+        "confidential_image_verify" => Some("Verifying workspace rootfs"),
+        "confidential_daemon_start" => Some("Starting workspace daemon"),
         "access_ready" => Some(SANDBOX_START_LABEL),
         "pod_created" => Some("Sandbox created"),
         "pod_scheduled" => Some("Placed on a node"),

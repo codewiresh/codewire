@@ -21,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::progress::wait_for_network_progress_attempt_observed;
 use super::{
     CloudHypervisorRunner, HostedSendError, NETWORK_WORKER_RETRY_DELAY,
     NetworkProgressAttemptError, NetworkProgressGoal, NetworkStackLaunch, NetworkWorkerMode,
@@ -262,6 +263,19 @@ fn sanitize_diagnostic_lines(
         lines.push(current);
     }
     lines
+}
+
+/// Emits one closed, host-authored structured stderr marker so the
+/// orchestration worker can surface live confidential SEV-SNP boot stages in
+/// the dashboard and CLI without adding Pod RBAC or extra TCP listeners.
+pub fn emit_confidential_boot_stage_marker(stage: &str) {
+    let at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    eprintln!(
+        "confidential runtime: vm-boot-stage {{\"stage\":\"{stage}\",\"at_unix_ms\":{at_unix_ms}}}"
+    );
 }
 
 /// Live handle to a confidential AMD SEV-SNP Cloud Hypervisor VM.
@@ -547,6 +561,51 @@ impl ConfidentialRunningVm {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Spawns a background observer over the authenticated guest progress
+    /// vsock port (`7776`) that writes closed, host-authored structured stderr
+    /// stage markers as the confidential SEV-SNP guest progresses through
+    /// attestation, storage unlock/format, dm-verity verification, and daemon
+    /// start (#76, #2321).
+    pub fn spawn_boot_stage_observer(&self, timeout: Duration) -> tokio::task::JoinHandle<()> {
+        let hybrid = self.hybrid.clone();
+        let token = self.token.clone();
+        let vm_id = self.vm_id;
+        let generation = self.generation;
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut last_token: Option<&'static str> = None;
+            loop {
+                match wait_for_network_progress_attempt_observed(
+                    &hybrid,
+                    token.as_str(),
+                    vm_id,
+                    generation,
+                    deadline,
+                    NetworkProgressGoal::Terminal,
+                    None,
+                    |stage| {
+                        if let Some(tok) = stage.confidential_boot_stage_token()
+                            && last_token != Some(tok)
+                        {
+                            last_token = Some(tok);
+                            emit_confidential_boot_stage_marker(tok);
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(_) => return,
+                    Err(NetworkProgressAttemptError::Retry)
+                        if tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(NETWORK_WORKER_RETRY_DELAY).await;
+                    }
+                    Err(_) => return,
+                }
+            }
+        })
     }
 
     /// Waits for the guest's authenticated terminal boot stage

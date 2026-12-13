@@ -46,6 +46,19 @@ pub enum GuestBootStage {
     /// The daemon refused a workspace launch before it ran: the host side it
     /// waits for never came, or the launch expired (#6281).
     WorkspaceLaunchRefused = 20,
+    /// Confidential SEV-SNP guest verified its measured init_data and cw-runtime
+    /// catalog and is ready for the host network worker before dialing KBS.
+    ConfidentialInitVerified = 21,
+    /// Confidential SEV-SNP guest is running Trustee KBS RCAR attestation.
+    ConfidentialKbsAttesting = 22,
+    /// Confidential SEV-SNP guest is unlocking encrypted dm-integrity/dm-crypt storage.
+    ConfidentialStorageUnlocking = 23,
+    /// Confidential SEV-SNP guest is formatting a fresh encrypted volume on first boot.
+    ConfidentialStorageFormatting = 24,
+    /// Confidential SEV-SNP guest mounted its encrypted /state volume.
+    ConfidentialStorageMounted = 25,
+    /// Confidential SEV-SNP guest is activating dm-verity over CWIMAGE1.
+    ConfidentialImageVerifying = 26,
 }
 
 impl GuestBootStage {
@@ -69,6 +82,12 @@ impl GuestBootStage {
             "daemon-started" => Some(Self::DaemonStarted),
             "workspace-docker-tooling-missing" => Some(Self::DockerToolingMissing),
             "workspace-launch-refused" => Some(Self::WorkspaceLaunchRefused),
+            "confidential-init-verified" => Some(Self::ConfidentialInitVerified),
+            "confidential-kbs-attesting" => Some(Self::ConfidentialKbsAttesting),
+            "confidential-storage-unlocking" => Some(Self::ConfidentialStorageUnlocking),
+            "confidential-storage-formatting" => Some(Self::ConfidentialStorageFormatting),
+            "confidential-storage-mounted" => Some(Self::ConfidentialStorageMounted),
+            "confidential-image-verifying" => Some(Self::ConfidentialImageVerifying),
             value if value.starts_with("setup-") => Some(Self::SetupFailed),
             value if value.starts_with("workspace-") || value == "workspace-container-exited" => {
                 Some(Self::WorkspaceFailed)
@@ -102,6 +121,65 @@ impl GuestBootStage {
         (u16::from(self.is_terminal()) * FLAG_TERMINAL)
             | (u16::from(self.is_failure()) * FLAG_FAILURE)
     }
+
+    /// Monotonic progression rank used by the host vsock progress verifier.
+    /// Confidential stages (`21..=26`) slot cleanly between `DisksAdmitted`
+    /// and `RootMounted` without renumbering existing `1..=20` wire IDs.
+    pub fn monotonic_rank(self) -> u16 {
+        match self {
+            Self::StateMounted => 10,
+            Self::CgroupsReady => 20,
+            Self::DisksAdmitted => 30,
+            Self::ConfidentialInitVerified => 31,
+            Self::ConfidentialKbsAttesting => 32,
+            Self::ConfidentialStorageUnlocking => 33,
+            Self::ConfidentialStorageFormatting => 34,
+            Self::ConfidentialStorageMounted => 35,
+            Self::ConfidentialImageVerifying => 36,
+            Self::RootMounted => 40,
+            Self::SetupHeaderReady => 50,
+            Self::SetupContentReady => 60,
+            Self::RootLayersReady => 70,
+            Self::WorkspacePlanReady => 80,
+            Self::OwnershipReady => 90,
+            Self::ContainerControlReady => 100,
+            Self::RootGenerationReady => 110,
+            Self::PersistentLayoutReady => 120,
+            Self::RuncLaunching => 130,
+            Self::RuncRunning => 140,
+            Self::WorkspaceRunning => 150,
+            Self::DaemonStarted => 160,
+            Self::SetupFailed => 170,
+            Self::WorkspaceFailed => 180,
+            Self::DockerToolingMissing => 190,
+            Self::WorkspaceLaunchRefused => 200,
+        }
+    }
+
+    /// Closed snake_case boot phase token emitted by `pod-runtime` for live
+    /// confidential startup progress in the dashboard and CLI (#76, #2321).
+    pub fn confidential_boot_stage_token(self) -> Option<&'static str> {
+        match self {
+            Self::ConfidentialInitVerified => Some("confidential_vm_boot"),
+            Self::ConfidentialKbsAttesting => Some("confidential_attestation"),
+            Self::ConfidentialStorageUnlocking => Some("confidential_storage_unlock"),
+            Self::ConfidentialStorageFormatting => Some("confidential_storage_format"),
+            Self::ConfidentialStorageMounted | Self::ConfidentialImageVerifying => {
+                Some("confidential_image_verify")
+            }
+            Self::RootMounted
+            | Self::WorkspacePlanReady
+            | Self::OwnershipReady
+            | Self::ContainerControlReady
+            | Self::RootGenerationReady
+            | Self::PersistentLayoutReady
+            | Self::RuncLaunching
+            | Self::RuncRunning
+            | Self::WorkspaceRunning
+            | Self::DaemonStarted => Some("confidential_daemon_start"),
+            _ => None,
+        }
+    }
 }
 
 impl TryFrom<u16> for GuestBootStage {
@@ -129,6 +207,12 @@ impl TryFrom<u16> for GuestBootStage {
             18 => Ok(Self::WorkspaceFailed),
             19 => Ok(Self::DockerToolingMissing),
             20 => Ok(Self::WorkspaceLaunchRefused),
+            21 => Ok(Self::ConfidentialInitVerified),
+            22 => Ok(Self::ConfidentialKbsAttesting),
+            23 => Ok(Self::ConfidentialStorageUnlocking),
+            24 => Ok(Self::ConfidentialStorageFormatting),
+            25 => Ok(Self::ConfidentialStorageMounted),
+            26 => Ok(Self::ConfidentialImageVerifying),
             _ => Err(ProgressError::InvalidStage),
         }
     }
@@ -428,7 +512,19 @@ mod tests {
         let stage = stage.unwrap();
         assert!(stage.is_failure() && stage.is_terminal());
         assert_eq!(GuestBootStage::try_from(20).unwrap(), stage);
-        assert!(GuestBootStage::try_from(21).is_err());
+        assert_eq!(
+            GuestBootStage::try_from(21).unwrap(),
+            GuestBootStage::ConfidentialInitVerified
+        );
+        assert!(GuestBootStage::try_from(27).is_err());
+        assert!(
+            GuestBootStage::ConfidentialInitVerified.monotonic_rank()
+                < GuestBootStage::ConfidentialKbsAttesting.monotonic_rank()
+        );
+        assert!(
+            GuestBootStage::ConfidentialImageVerifying.monotonic_rank()
+                < GuestBootStage::RootMounted.monotonic_rank()
+        );
         assert_eq!(
             GuestBootStage::from_persisted("workspace-install-failed"),
             Some(GuestBootStage::WorkspaceFailed)

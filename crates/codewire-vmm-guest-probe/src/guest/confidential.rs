@@ -360,7 +360,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     let cw_binary = resolve_measured_cw_binary(expected_catalog_sha)?;
 
     create_dir(Path::new("/run/codewire"), 0o700)?;
-    start_boot_progress(&seed, GuestBootStage::RootMounted)?;
+    start_boot_progress(&seed, GuestBootStage::ConfidentialInitVerified)?;
     let mut network_agent = spawn_guest_network_agent()?;
     network_agent
         .wait_for_host()
@@ -374,6 +374,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     )
     .context("publish confidential guest resolver configuration")?;
 
+    record_boot_stage("confidential-kbs-attesting")?;
     let transport = CliKbsTransport::new_in_netns(
         cw_binary,
         init_data.kbs_ca_pem.clone(),
@@ -383,7 +384,6 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
         fetch_snp_report(report_data).map_err(|err| KbsError::Report(err.to_string()))
     })
     .context("attest SEV-SNP guest to Trustee KBS")?;
-    record_boot_stage("disks-admitted")?;
 
     let manifest_bytes = kbs
         .get_resource(&init_data.storage_manifest_resource_path())
@@ -405,6 +405,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
         .context("verify confidential storage master key digest")?;
     let keys = DerivedVolumeKeys::derive(&master_key, &manifest);
 
+    record_boot_stage("confidential-storage-unlocking")?;
     let dm = DmControl::open().context("open /dev/mapper/control")?;
     let unlocked =
         unlock_or_initialize_storage(&workspace_device, &manifest, manifest_digest, &keys, &dm)?;
@@ -448,10 +449,11 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     )
     .context("mount encrypted confidential volume at /state")?;
     create_dir(Path::new(CONTROL_PATH), 0o700)?;
-    record_boot_stage("state-mounted")?;
+    record_boot_stage("confidential-storage-mounted")?;
 
     // 2. Discover CWIMAGE1, activate read-only dm-verity verified against
     //    measured init_data.workspace_verity, and mount at /image.
+    record_boot_stage("confidential-image-verifying")?;
     let image_device = wait_for_disk_by_serial(
         Path::new(SYS_BLOCK_PATH),
         Path::new(DEV_PATH),
@@ -703,6 +705,7 @@ pub fn unlock_or_initialize_storage(
         slot0.iter().all(|&b| b == 0) && slot1.iter().all(|&b| b == 0),
         "confidential volume metadata is non-zero but failed HMAC verification; refusing to format"
     );
+    let _ = record_boot_stage("confidential-storage-formatting");
 
     // Probe-activate a 1-block (8-sector) dm-integrity target so Linux writes
     // the fresh dm-integrity superblock with exact `provided_data_sectors`.

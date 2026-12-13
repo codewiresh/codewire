@@ -102,7 +102,7 @@ mod boot_seed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod checkpoint;
 #[cfg(target_os = "linux")]
-mod confidential;
+pub(crate) mod confidential;
 pub(crate) mod egress_control;
 mod egress_status;
 mod front_door;

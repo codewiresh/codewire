@@ -674,6 +674,42 @@ fn the_page_lists_every_setup_phase_orchestration_writes() {
     assert_eq!(listed, steps);
 }
 
+/// The page lists, as confidential boot steps, exactly `CONFIDENTIAL_BOOT_PHASES`
+/// in orchestration's `confidential_progress.rs` (#76, #2321).
+#[test]
+fn the_page_lists_every_confidential_boot_phase_orchestration_writes() {
+    const WORKER: &str = include_str!(
+        "../../../../codewire-orchestration-worker/src/worker/confidential_progress.rs"
+    );
+    const PAGE: &str = include_str!("../../../../../packages/codewire-design/setup-progress.js");
+
+    let worker_body = WORKER
+        .split("pub const CONFIDENTIAL_BOOT_PHASES: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("confidential_progress.rs defines CONFIDENTIAL_BOOT_PHASES");
+    let expected: std::collections::BTreeSet<String> = worker_body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
+
+    let page_body = PAGE
+        .split("const BOOT_PHASES = new Map([")
+        .nth(1)
+        .and_then(|rest| rest.split("]);").next())
+        .expect("setup-progress.js defines BOOT_PHASES");
+    let listed: std::collections::BTreeSet<String> = page_body
+        .split("[\"")
+        .skip(1)
+        .filter_map(|entry| entry.split('"').next().map(str::to_owned))
+        .collect();
+
+    assert!(!expected.is_empty());
+    assert_eq!(listed, expected);
+}
+
 /// #4767: orchestration writes a Sandbox's TTL checkpoint in the same instant
 /// as its `complete`, and rows of one instant are ordered by their random ids.
 /// A run whose `complete` comes second to last has still ended.

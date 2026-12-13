@@ -17,6 +17,7 @@ pub mod activity_authority;
 pub mod billing_sessions;
 pub mod checkpoints;
 pub mod cloudflare;
+pub mod confidential_progress;
 pub mod confidential_slots;
 pub mod create;
 pub mod credential_relay;

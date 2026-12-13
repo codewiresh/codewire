@@ -62,7 +62,7 @@ pub(crate) const TERMINAL_PROTOCOL_SCRIPT_PATH: &str = "/assets/codewire/termina
 pub(crate) const TERMINAL_READINESS_SCRIPT_PATH: &str = "/assets/codewire/terminal-readiness-v8.js";
 pub(crate) const SUSPEND_SCREEN_SCRIPT_PATH: &str = "/assets/codewire/suspend-screen-v1.js";
 pub(crate) const SANDBOX_METRICS_SCRIPT_PATH: &str = "/assets/codewire/sandbox-metrics-v1.js";
-pub(crate) const SETUP_PROGRESS_SCRIPT_PATH: &str = "/assets/codewire/setup-progress-v8.js";
+pub(crate) const SETUP_PROGRESS_SCRIPT_PATH: &str = "/assets/codewire/setup-progress-v9.js";
 pub(crate) const SANDBOX_RESIZE_SCRIPT_PATH: &str = "/assets/codewire/sandbox-resize-v3.js";
 /// The Billing page's card form, over Stripe's Payment Element (#4750).
 pub(crate) const BILLING_CARDS_SCRIPT_PATH: &str = "/assets/codewire/billing-cards-v1.js";

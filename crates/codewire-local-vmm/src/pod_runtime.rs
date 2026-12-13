@@ -323,6 +323,7 @@ pub async fn run_confidential_with_tailnet(
             udp_peers: settings.udp_peers.clone(),
         })
         .await?;
+    crate::runner::confidential::emit_confidential_boot_stage_marker("confidential_vm_boot");
 
     let executable = fs::canonicalize(std::env::current_exe()?)?;
     // Start the host network worker BEFORE hosted control handoff so the
@@ -336,6 +337,7 @@ pub async fn run_confidential_with_tailnet(
         let _ = running.stop(STOP_TIMEOUT).await;
         return Err(error.into());
     }
+    let stage_observer = running.spawn_boot_stage_observer(CONFIDENTIAL_BOOT_TIMEOUT);
 
     let mut last_tokens = initial_tokens.clone();
     if let (Some(hs), Some(tok)) = (hosted_settings, initial_tokens) {
@@ -346,6 +348,7 @@ pub async fn run_confidential_with_tailnet(
             )
             .await
         {
+            stage_observer.abort();
             running.log_boot_diagnostics("send-hosted-settings");
             let _ = running.stop(STOP_TIMEOUT).await;
             return Err(error.into());
@@ -357,6 +360,7 @@ pub async fn run_confidential_with_tailnet(
             )
             .await
         {
+            stage_observer.abort();
             running.log_boot_diagnostics("send-hosted-tokens");
             let _ = running.stop(STOP_TIMEOUT).await;
             return Err(error.into());
@@ -367,6 +371,7 @@ pub async fn run_confidential_with_tailnet(
         match hosted::open_direct_published_ports(&running.paths().vsock_socket).await {
             Ok(tasks) => tasks,
             Err(error) => {
+                stage_observer.abort();
                 running.log_boot_diagnostics("open-published-ports");
                 let _ = running.stop(STOP_TIMEOUT).await;
                 return Err(error);
@@ -380,8 +385,12 @@ pub async fn run_confidential_with_tailnet(
         .authenticated_guest_terminal_stage(CONFIDENTIAL_BOOT_TIMEOUT)
         .await
     {
-        Ok(stage) => stage,
+        Ok(stage) => {
+            stage_observer.abort();
+            stage
+        }
         Err(error) => {
+            stage_observer.abort();
             running.log_boot_diagnostics("terminal-stage");
             for task in published_tasks {
                 task.abort();

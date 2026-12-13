@@ -30,6 +30,7 @@
     sec.hidden = true;
     sec.dataset.setupProgress = "";
     sec.dataset.setupStarting = "";
+    if (root.dataset.terminalConfidential === "true") sec.dataset.setupConfidential = "";
     sec.dataset.setupEnvironmentId = envId;
     sec.dataset.setupOrgSlug = orgSlug;
     const h2 = document.createElement("h2");
@@ -118,6 +119,29 @@
     ["startup_script", "Running startup script"],
     ["register_ports", "Registering ports"],
   ]);
+  // Live confidential SEV-SNP startup sub-steps emitted during VM create and
+  // restart (#76, #2321). The dashboard's setup_progress tests hold this list
+  // to CONFIDENTIAL_BOOT_PHASES in orchestration's confidential_progress.rs.
+  const BOOT_PHASES = new Map([
+    ["confidential_capacity", "Checking confidential node capacity"],
+    ["confidential_storage_provision", "Provisioning encrypted disk & attestation policy"],
+    ["confidential_vm_boot", "Booting AMD SEV-SNP VM"],
+    ["confidential_attestation", "Attesting hardware with Trustee KBS"],
+    ["confidential_storage_unlock", "Unlocking encrypted workspace disk"],
+    ["confidential_storage_format", "Formatting encrypted workspace disk"],
+    ["confidential_image_verify", "Verifying workspace rootfs"],
+    ["confidential_daemon_start", "Starting workspace daemon"],
+  ]);
+  const BOOT_STAGE_PARENT = new Map([
+    ["confidential_capacity", "volume"],
+    ["confidential_storage_provision", "volume"],
+    ["confidential_vm_boot", "vm"],
+    ["confidential_attestation", "vm"],
+    ["confidential_storage_unlock", "vm"],
+    ["confidential_storage_format", "vm"],
+    ["confidential_image_verify", "vm"],
+    ["confidential_daemon_start", "vm"],
+  ]);
   const STARTING = "Starting the Sandbox";
   const WAKING = "Restoring memory and processes";
   const SETUP_GROUP = "Setting up your project";
@@ -172,8 +196,10 @@
   const seconds = (milliseconds) => milliseconds < 10_000 ? `${(milliseconds / 1000).toFixed(1)} s` : `${Math.round(milliseconds / 1000)} s`;
   const stages = new Map();
   const coldStages = new Map();
+  const bootSteps = new Map();
   let isColdStart = false;
   let coldReason = null;
+  let confidentialBootOnly = false;
   let maxBarFraction = 0;
   let ended = false;
   let source = null;
@@ -181,6 +207,7 @@
   let firstSeen = null;
   let done = false;
   let startRow = null;
+  const confidential = section.hasAttribute("data-setup-confidential");
   let starting = section.hasAttribute("data-setup-starting");
   let waking = section.hasAttribute("data-setup-waking");
   const retrying = section.hasAttribute("data-setup-retry");
@@ -325,12 +352,91 @@
     }
   }
 
+  function attachBootStep(parent, node) {
+    if (!parent) return;
+    if (!parent.nested) {
+      parent.nested = document.createElement("ol");
+      parent.nested.className = "cw-setup-repositories";
+      parent.item.append(parent.nested);
+    }
+    parent.nested.append(node);
+  }
+
+  function bootStepParent(phase) {
+    if (isColdStart) {
+      const coldKey = BOOT_STAGE_PARENT.get(phase);
+      if (coldKey === "vm") {
+        settleColdStagesUpTo("host", undefined);
+        activateColdStage("vm");
+      }
+      return coldStages.get(coldKey) ?? coldStages.get("vm") ?? startRow;
+    }
+    return startRow;
+  }
+
+  function bootStepFor(phase) {
+    const existing = bootSteps.get(phase);
+    if (existing) return existing;
+    const labelText = BOOT_PHASES.get(phase);
+    if (!labelText) return null;
+    const parent = bootStepParent(phase);
+    if (!parent) return null;
+    const node = document.createElement("li");
+    node.className = "cw-setup-stage";
+    const label = document.createElement("span");
+    label.className = "cw-setup-stage-label";
+    label.textContent = labelText;
+    const { container, detail } = row(label);
+    node.append(container);
+    attachBootStep(parent, node);
+    const step = { item: node, label, detail, local: Date.now(), started: null };
+    bootSteps.set(phase, step);
+    return step;
+  }
+
+  function settleBootSteps(parentKey) {
+    for (const [phase, step] of bootSteps.entries()) {
+      if (parentKey && BOOT_STAGE_PARENT.get(phase) !== parentKey) continue;
+      if (step.item.dataset.state !== "running") continue;
+      step.item.dataset.state = "completed";
+      step.detail.textContent = seconds(Math.max(0, Date.now() - step.local));
+    }
+  }
+
+  function handleBootEvent(event) {
+    if (retrying || resumed || !starting) return;
+    if (confidentialBootOnly) {
+      const sinceMs = Date.parse(section.dataset.setupSince || "");
+      const eventAt = Date.parse(event.createdAt || "");
+      if (Number.isFinite(sinceMs) && Number.isFinite(eventAt) && eventAt < sinceMs - 15_000) return;
+    }
+    const step = bootStepFor(event.phase);
+    if (!step) return;
+    if (step.started === null) {
+      const at = Date.parse(event.createdAt || "");
+      if (Number.isFinite(at)) step.started = event.durationMs !== undefined ? at - event.durationMs : at;
+    }
+    if (event.status === "started" || event.status === "progress") {
+      if (step.item.dataset.state !== "completed") {
+        step.item.dataset.state = "running";
+        say(`${step.label.textContent}…`);
+      }
+    } else if (event.status === "completed" || event.status === "warning") {
+      step.item.dataset.state = event.status;
+      step.detail.textContent = elapsed(step, event);
+    }
+    progress();
+    follow();
+  }
+
   // Hold the running step on its row, clamped so the list starts at the top
   // and ends with its last step on the window's bottom row.
   function follow() {
     if (!(view instanceof HTMLElement)) return;
-    const all = [startRow, ...coldStages.values(), ...stages.values()].filter(Boolean);
-    const target = all.find((stage) => stage.item.dataset.state === "running") ?? all.at(-1);
+    const all = [startRow, ...bootSteps.values(), ...coldStages.values(), ...stages.values()].filter(Boolean);
+    const target = [...bootSteps.values()].find((step) => step.item.dataset.state === "running")
+      ?? all.find((stage) => stage.item.dataset.state === "running")
+      ?? all.at(-1);
     if (!target) return;
     const line = target.item.querySelector(".cw-setup-row");
     const height = line instanceof HTMLElement ? line.offsetHeight : 0;
@@ -382,7 +488,7 @@
   }
 
   function tick() {
-    for (const stage of [startRow, ...coldStages.values(), ...stages.values()]) {
+    for (const stage of [startRow, ...coldStages.values(), ...bootSteps.values(), ...stages.values()]) {
       if (stage?.item.dataset.state === "running") stage.detail.textContent = seconds(Math.max(0, Date.now() - stage.local));
     }
     progress();
@@ -415,6 +521,9 @@
       }
       coldStages.set(def.key, stage);
     }
+    for (const [phase, step] of bootSteps.entries()) {
+      attachBootStep(coldStages.get(BOOT_STAGE_PARENT.get(phase)) ?? coldStages.get("vm"), step.item);
+    }
     progress();
     follow();
   }
@@ -424,6 +533,7 @@
     if (!stage || stage.item.dataset.state === "completed") return;
     const wasRunning = stage.item.dataset.state === "running";
     stage.item.dataset.state = "completed";
+    settleBootSteps(key);
     if (durationMs !== undefined) {
       stage.detail.textContent = seconds(durationMs);
     } else if (wasRunning || stage.detail.textContent) {
@@ -503,6 +613,7 @@
   }
 
   function settleStart() {
+    settleBootSteps(null);
     if (startRow && startRow.item.dataset.state === "running") {
       startRow.item.dataset.state = "completed";
       startRow.detail.textContent = seconds(Math.max(0, Date.now() - startRow.local));
@@ -513,6 +624,11 @@
   }
 
   function show(event) {
+    if (BOOT_PHASES.has(event.phase)) {
+      handleBootEvent(event);
+      return;
+    }
+    if (confidentialBootOnly) return;
     if (event.phase === "complete") {
       if (event.status === "completed" || event.status === "warning") {
         done = true;
@@ -674,8 +790,10 @@
     source = null;
     stages.clear();
     coldStages.clear();
+    bootSteps.clear();
     isColdStart = false;
     coldReason = null;
+    confidentialBootOnly = false;
     maxBarFraction = 0;
     list.replaceChildren();
     if (failure instanceof HTMLElement) { failure.hidden = true; failure.textContent = ""; }
@@ -736,9 +854,17 @@
       return;
     }
     // A start whose setup already completed or failed on an earlier run is a
-    // restart: it runs no setup and follows no stream (#4767). A first start
-    // follows setup once it begins.
-    if (starting && !source && detail.setupComplete !== true && detail.setupFailed !== true) followStream();
+    // restart: it runs no setup and follows no stream (#4767), except a
+    // confidential Sandbox which streams its live VM/attestation boot steps in
+    // boot-only mode without replaying earlier setup rows (#76, #2321).
+    if (starting && !source) {
+      if (detail.setupComplete !== true && detail.setupFailed !== true) {
+        followStream();
+      } else if (confidential && !waking) {
+        confidentialBootOnly = true;
+        followStream();
+      }
+    }
     if (detail.running === true) settleStart();
     // A failed setup leaves the Sandbox usable: the failure becomes a banner
     // over its terminals, and the list stops here (#4767).

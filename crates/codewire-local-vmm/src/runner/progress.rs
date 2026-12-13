@@ -29,7 +29,31 @@ pub(super) async fn wait_for_network_progress_attempt(
     generation: u64,
     deadline: tokio::time::Instant,
     goal: NetworkProgressGoal,
+    times: Option<&mut GuestStageTimes>,
+) -> Result<GuestBootStage, NetworkProgressAttemptError> {
+    wait_for_network_progress_attempt_observed(
+        hybrid,
+        token,
+        vm_id,
+        generation,
+        deadline,
+        goal,
+        times,
+        |_| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn wait_for_network_progress_attempt_observed(
+    hybrid: &HybridVsockTarget,
+    token: &str,
+    vm_id: Uuid,
+    generation: u64,
+    deadline: tokio::time::Instant,
+    goal: NetworkProgressGoal,
     mut times: Option<&mut GuestStageTimes>,
+    mut on_stage: impl FnMut(GuestBootStage),
 ) -> Result<GuestBootStage, NetworkProgressAttemptError> {
     let connected = tokio::time::timeout_at(
         deadline,
@@ -79,23 +103,34 @@ pub(super) async fn wait_for_network_progress_attempt(
         }
         let frame = ProgressFrame::decode(&bytes, &challenge, token, vm_id, generation)
             .map_err(|_| NetworkProgressAttemptError::Rejected)?;
-        if frame.sequence <= sequence || stage.is_some_and(|previous| frame.stage < previous) {
+        if frame.sequence <= sequence
+            || stage.is_some_and(|previous: GuestBootStage| {
+                frame.stage.monotonic_rank() < previous.monotonic_rank()
+            })
+        {
             return Err(NetworkProgressAttemptError::Rejected);
         }
         sequence = frame.sequence;
         stage = Some(frame.stage);
+        on_stage(frame.stage);
         if let Some(times) = times.as_deref_mut() {
             times.record(frame.stage);
         }
         if frame.stage.is_failure()
             || match goal {
                 NetworkProgressGoal::NetworkReady => {
-                    frame.stage >= GuestBootStage::RootGenerationReady
+                    frame.stage.monotonic_rank()
+                        >= GuestBootStage::RootGenerationReady.monotonic_rank()
                 }
                 #[cfg(target_os = "linux")]
-                NetworkProgressGoal::RootMounted => frame.stage >= GuestBootStage::RootMounted,
+                NetworkProgressGoal::RootMounted => {
+                    frame.stage.monotonic_rank()
+                        >= GuestBootStage::ConfidentialInitVerified.monotonic_rank()
+                }
                 NetworkProgressGoal::Terminal => frame.stage.is_terminal(),
-                NetworkProgressGoal::LayersReady => frame.stage >= GuestBootStage::RootLayersReady,
+                NetworkProgressGoal::LayersReady => {
+                    frame.stage.monotonic_rank() >= GuestBootStage::RootLayersReady.monotonic_rank()
+                }
             }
         {
             return Ok(frame.stage);

@@ -142,10 +142,17 @@ impl RunnerEvents {
 
 fn guest_boot_stage_proto(stage: GuestBootStage) -> v1::GuestBootStage {
     match stage {
-        GuestBootStage::StateMounted => v1::GuestBootStage::StateMounted,
+        GuestBootStage::StateMounted
+        | GuestBootStage::ConfidentialInitVerified
+        | GuestBootStage::ConfidentialKbsAttesting
+        | GuestBootStage::ConfidentialStorageUnlocking
+        | GuestBootStage::ConfidentialStorageFormatting
+        | GuestBootStage::ConfidentialStorageMounted => v1::GuestBootStage::StateMounted,
         GuestBootStage::CgroupsReady => v1::GuestBootStage::CgroupsReady,
         GuestBootStage::DisksAdmitted => v1::GuestBootStage::DisksAdmitted,
-        GuestBootStage::RootMounted => v1::GuestBootStage::RootMounted,
+        GuestBootStage::RootMounted | GuestBootStage::ConfidentialImageVerifying => {
+            v1::GuestBootStage::RootMounted
+        }
         GuestBootStage::SetupHeaderReady => v1::GuestBootStage::SetupHeaderReady,
         GuestBootStage::SetupContentReady => v1::GuestBootStage::SetupContentReady,
         GuestBootStage::RootLayersReady => v1::GuestBootStage::RootLayersReady,

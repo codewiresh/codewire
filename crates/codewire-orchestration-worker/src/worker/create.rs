@@ -1242,6 +1242,15 @@ async fn run_environment_create(
                         .await?;
                         return Err(error);
                     }
+                    let storage_started = std::time::Instant::now();
+                    emit_create_log(
+                        authority,
+                        "confidential_storage_provision",
+                        "started",
+                        "",
+                        None,
+                    )
+                    .await?;
                     match authority
                         .run_external_mutation(
                             CREATE_MUTATION_STATES,
@@ -1249,7 +1258,17 @@ async fn run_environment_create(
                         )
                         .await
                     {
-                        Ok(uri) => confidential_storage_manifest_uri = Some(uri),
+                        Ok(uri) => {
+                            emit_create_log(
+                                authority,
+                                "confidential_storage_provision",
+                                "completed",
+                                "",
+                                duration_meta(storage_started),
+                            )
+                            .await?;
+                            confidential_storage_manifest_uri = Some(uri);
+                        }
                         Err(error) => {
                             emit_create_log(
                                 authority,
@@ -1786,6 +1805,18 @@ async fn run_environment_create(
                 seed_backend.claim_name = created_claim_name;
                 seed_backend.claim_uid = claim_uid;
                 let mut pending_identity = None;
+                let confidential_observer = (env.isolation_tier == "confidential")
+                    .then(|| ctx.runtime.clone())
+                    .flatten()
+                    .map(|runtime| {
+                        super::confidential_progress::spawn_confidential_boot_observer(
+                            runtime,
+                            placement.clone(),
+                            env_id.to_owned(),
+                            authority.clone(),
+                            CREATE_MUTATION_STATES,
+                        )
+                    });
                 let gateway_result = wait_with_fast_early_bind_recording(
                     ctx,
                     &env,
@@ -1822,6 +1853,9 @@ async fn run_environment_create(
                     pending_identity = pending;
                     pod_uid
                 });
+                if let Some(observer) = confidential_observer {
+                    observer.finish().await;
+                }
                 let gateway_elapsed = gateway_started.elapsed();
                 let gateway_meta = Some(serde_json::json!({
                     "duration_ms": duration_ms(gateway_elapsed),
