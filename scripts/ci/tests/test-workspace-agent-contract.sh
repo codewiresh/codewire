@@ -90,8 +90,14 @@ EOF
 cat >"$work/bin/mkdir" <<'EOF'
 #!/bin/sh
 # The host-side fake must never create a real workspace user's home directory.
-[ "$*" = '-p /home/codewire/.npm-global/lib' ] || exit 99
-printf 'lib-prepared\n' >"$FAKE_PREFIX_STATE"
+if [ "$*" = '-p /home/codewire/.npm-global/lib' ]; then
+  printf 'lib-prepared\n' >"$FAKE_PREFIX_STATE"
+  exit 0
+fi
+case " $* " in
+  *' /home/codewire'*) exit 99 ;;
+esac
+exec /bin/mkdir "$@"
 EOF
 # Not on PATH: the contract itself runs under the host's bash.
 cat >"$work/interactive-bash" <<'EOF'
@@ -389,6 +395,7 @@ run_contract() {
     FAIL_AGENT="${FAIL_AGENT:-}" \
     FAKE_CODEX_VERSION="${FAKE_CODEX_VERSION:-0.172.0}" \
     FAKE_PREFIX_STATE="$work/prefix-state" \
+    NPM_CONFIG_PREFIX="$work/npm-global" \
     FAKE_FIXTURE_UID="$fixture_uid" \
     FAKE_SSH_EXPECTED_UID="${FAKE_SSH_EXPECTED_UID:-$fixture_uid}" \
     FAKE_SSH_ROOT="$work/ssh" \
@@ -670,6 +677,41 @@ fi
 grep -Fxq 'workspace image verification: kimi upgrade does not upgrade into the home' "$work/route.err" ||
   fail 'in-place agent upgrade route was not reported'
 cp "$work/kimi.saved" "$work/agents/upgrade/kimi"
+# An Amp wrapper that handles only the first update and leaves npm's direct
+# `<prefix>/bin/amp` link in place fails on the second `amp update` (#6554).
+cp "$work/agents/upgrade/amp" "$work/amp.saved"
+cat >"$work/agents/upgrade/amp" <<'EOF'
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  update | up)
+    version=latest
+    shift
+    while [ "$#" -gt 0 ]; do
+      case $1 in
+        --target-version) version=${2:?--target-version needs a version}; shift 2 ;;
+        --target-version=*) version=${1#*=}; shift ;;
+        *) exit 2 ;;
+      esac
+    done
+    exec npm install --global --allow-scripts=@ampcode/cli "@sourcegraph/amp@$version" ;;
+esac
+exec /opt/codewire/agents/npm/lib/node_modules/@ampcode/cli/bin/amp "$@"
+EOF
+chmod 0755 "$work/agents/upgrade/amp"
+if run_contract >"$work/amp-second.out" 2>"$work/amp-second.err"; then
+  fail 'a one-shot amp upgrade wrapper passed the contract'
+fi
+grep -Fxq 'workspace image verification: second amp update did not route through the upgrade wrapper' "$work/amp-second.err" ||
+  fail 'one-shot amp upgrade wrapper failure was not reported'
+cp "$work/amp.saved" "$work/agents/upgrade/amp"
+sed -i 's|export AMP_SKIP_UPDATE_CHECK=.*|:|' "$work/agents/upgrade/amp"
+if run_contract >"$work/amp-autoupdate.out" 2>"$work/amp-autoupdate.err"; then
+  fail 'an amp wrapper that leaves background self-updates enabled passed the contract'
+fi
+grep -Fxq 'workspace image verification: updated amp did not run the home binary safely' "$work/amp-autoupdate.err" ||
+  fail 'amp background self-update failure was not reported'
+cp "$work/amp.saved" "$work/agents/upgrade/amp"
 for shell_case in 'himBHc:interactive bash hashes command paths' 'mBc:interactive bash did not start'; do
   flags="${shell_case%%:*}"
   if FAKE_INTERACTIVE_FLAGS="$flags" run_contract >"$work/shell.out" 2>"$work/shell.err"; then

@@ -40,7 +40,7 @@ Updated 2026-12-08.
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
 | `sandbox-cp-download` | cw-workspace-mount | observed 2026-11-13 (#4394) | not yet observed |
 | `sandbox-rollout` | cw-rollout | observed 2026-11-13 (#4426) | not yet observed |
-| `sandbox-amp` | cw-integrations | observed 2026-12-06 (#5037), and on an isolated local Linux VM (`cw` v0.4.51); signed-in LLM turn not yet observed; second `amp update` still fails (#6554) | not yet observed |
+| `sandbox-amp` | cw-integrations | partly observed 2026-12-06 (#5037), and on an isolated local Linux VM (`cw` v0.4.51); repeat `amp update` (#6554) and signed-in LLM turn not yet observed | not yet observed |
 | `sandbox-amp-orb` | cw-integrations | not yet observed | not yet observed |
 | `sandbox-claude-runner` | cw-integrations | partly observed 2026-12-06 (#5042, Dev `6435ddca96`, `cw` v0.4.51): egress policy, metadata block, `hooks/spawn-runner` create/cp/detach/idempotency/auto-`cw rm`, `--no-profile` vs `selected_credential_only` refusal, and host orchestrator hook discovery verified; live Anthropic-queued session requires an owner self-hosted environment key (`ccr:pool_id`) | not yet observed |
 
@@ -1914,7 +1914,7 @@ an error the client can retry.
 
 ## `sandbox-amp`: Amp from the image, and its update into the home
 
-Issue: #5049.
+Issues: #5049, #6554.
 
 - **Entry points:** `cw run --in SANDBOX -- amp …`, and `amp` in a sandbox's
   terminal.
@@ -1923,7 +1923,11 @@ Issue: #5049.
   - `amp update`, after which the home's copy is the one that runs;
   - a sandbox stopped and started after the update, where the home's copy
     remains;
-  - `amp update --porcelain`, which the image's wrapper refuses.
+  - a second `amp update`, which still routes through the upgrade wrapper so
+    `@ampcode/cli`'s postinstall places the native binary instead of hitting
+    Amp's own npm 12 incompatibilities;
+  - `amp update --porcelain`, which the wrapper refuses both before and after
+    the first update.
 - **Driving it:**
 
   ```sh
@@ -1932,6 +1936,8 @@ Issue: #5049.
   cw run --in amp-walk --no-tty -- amp update
   cw run --in amp-walk --no-tty -- sh -lc 'command -v amp; amp --version'
   cw stop amp-walk && cw start amp-walk
+  cw run --in amp-walk --no-tty -- sh -lc 'command -v amp; amp --version'
+  cw run --in amp-walk --no-tty -- amp update
   cw run --in amp-walk --no-tty -- sh -lc 'command -v amp; amp --version'
   cw run --in amp-walk --no-tty -- amp update --porcelain
   ```
@@ -1943,21 +1949,26 @@ Issue: #5049.
   - **Fresh:** `command -v amp` is `/opt/codewire/agents/upgrade/amp`, and
     the version is the one pinned in `images/workspace/agents/package.json`.
   - **After `amp update`:** `command -v amp` is
-    `/home/codewire/.npm-global/bin/amp`, `amp --version` runs and prints the
-    newer or the same version, and it is still there after the stop and start.
+    `/home/codewire/.npm-global/bin/amp` (linked to
+    `/opt/codewire/agents/upgrade/amp`), `amp --version` runs the home copy
+    and prints the newer or the same version, and it is still there after the
+    stop and start.
+  - **A second `amp update`:** exits 0 through the wrapper and leaves
+    `amp --version` running the home copy's native binary, rather than failing
+    with `npm view @sourcegraph/amp@latest failed: exited with code 0` or
+    replacing the binary with `@ampcode/cli`'s uninitialized stub.
   - **The refused option:** `--porcelain` exits 2 and names the one option
-    the wrapper takes.
+    the wrapper takes, after an update as well as before one.
 - **Gotchas:**
   - A home install without the wrapper (`npm install --global
     @sourcegraph/amp`) skips `@ampcode/cli`'s postinstall and leaves a stub
-    that prints "Amp native binary not installed".
+    that prints "Amp native binary not installed", and overwrites
+    `/home/codewire/.npm-global/bin/amp` with npm's direct symlink; run
+    `/opt/codewire/agents/upgrade/amp update` to restore the home copy and its
+    wrapper link.
   - `amp -x` reads stdin if left open; under `cw run --no-tty`, wrap the
     command with `</dev/null` (`sh -lc 'amp -x "..." </dev/null'`) or it exits
     with `Error: Timeout while reading from stdin`.
-  - After the first update, `amp update` is the home copy's own updater. On
-    both Dev and a local Linux VM it fails even at the latest version:
-    `Error: could not check for updates: npm view @sourcegraph/amp@latest failed: exited with code 0`
-    (#6554), although `npm view @sourcegraph/amp@latest version` succeeds.
 - **Observed:**
   - Dev, 2026-12-06 (`with-dev-personal-walk.sh`, `cw` v0.4.51, scratch
     Sandbox `amp-walk-5037` created with `--no-profile`, removed afterwards):
@@ -1988,8 +1999,8 @@ Issue: #5049.
     `amp update` to `/home/codewire/.npm-global/bin/amp`
     (`0.0.1796544052-gbc7ca7`), persistence across `cw --local stop`/`start`,
     and second `amp update` reproducing #6554. Evidence: #5037.
-  - Live signed-in LLM turn (requires a user Amp account/key) and Production:
-    not yet observed.
+  - Repeat `amp update` after #6554, live signed-in LLM turn (requires a user
+    Amp account/key), and Production: not yet observed.
 
 ## `sandbox-amp-orb`: a preset that meets Amp's orb image contract
 

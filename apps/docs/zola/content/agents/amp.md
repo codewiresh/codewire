@@ -1,7 +1,7 @@
 ---
 title: Amp
 description: Run Sourcegraph Amp as a durable terminal session in a Codewire local VM or cloud sandbox, sign in with device code or AMP_API_KEY, and update it cleanly.
-updated: 2026-12-06
+updated: 2026-12-13
 weight: 4
 ---
 
@@ -150,19 +150,13 @@ cw run --in amp-demo --no-tty -- sh -lc 'command -v amp; amp --version'
 0.0.1796544052-gbc7ca7 (released 2026-12-06T08:00:52.000Z, 2h ago)
 ```
 
-To pin a specific release on the first update, pass `--target-version VERSION`.
+To pin a specific release, pass `--target-version VERSION`. Later `amp update` runs keep updating that home install through `/home/codewire/.npm-global/bin/amp`.
 
 ## Gotchas
 
 - **Close stdin for non-interactive `amp -x`:** `amp -x` waits on stdin if the stream stays open. In `cw run --no-tty`, wrap the command with `</dev/null` (`sh -lc 'amp -x "..." </dev/null'`); otherwise Amp exits with `Error: Timeout while reading from stdin`.
-- **Manual `npm install` needs `--allow-scripts=@ampcode/cli`:** plain `npm install --global @sourcegraph/amp` skips `@ampcode/cli`'s postinstall script and leaves a stub that prints `Amp native binary not installed`.
-- **Image wrapper `amp update` flags:** before the first update, `/opt/codewire/agents/upgrade/amp` accepts only `--target-version VERSION`; passing any other option (such as `--porcelain`) exits with code `2`.
-- **A second `amp update` currently fails:** once `/home/codewire/.npm-global/bin/amp` takes precedence on `PATH`, later `amp update` calls run Amp's own updater, which currently fails inside a Codewire environment with `Error: could not check for updates: npm view @sourcegraph/amp@latest failed: exited with code 0` even though `npm view @sourcegraph/amp@latest version` succeeds. To update again, pass the version explicitly or call the image wrapper directly:
-  ```sh
-  cw run --in amp-demo --no-tty -- sh -lc 'amp update --target-version "$(npm view @sourcegraph/amp@latest version)"'
-  # or:
-  cw run --in amp-demo --no-tty -- /opt/codewire/agents/upgrade/amp update
-  ```
+- **Manual `npm install` needs `--allow-scripts=@ampcode/cli`:** plain `npm install --global @sourcegraph/amp` skips `@ampcode/cli`'s postinstall script, leaves a stub that prints `Amp native binary not installed`, and replaces `/home/codewire/.npm-global/bin/amp` with npm's direct symlink. Run `/opt/codewire/agents/upgrade/amp update` to restore a working home install.
+- **Wrapper `amp update` flags:** `amp update` (and `amp up`) accepts only `--target-version VERSION`; passing any other option (such as `--porcelain`) exits with code `2`.
 - **Amp self-hosted orbs:** if you want Amp's own servers to launch Codewire sandboxes as self-hosted orbs instead of running Amp inside a sandbox yourself, see the Amp orb preset recipe in [Presets](@/environments/presets.md).
 
 ## Related

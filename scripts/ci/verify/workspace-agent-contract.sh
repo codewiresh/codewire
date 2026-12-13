@@ -185,6 +185,88 @@ for route in \
 done
 rm -rf "$upgrade_stubs"
 
+# Amp's built-in updater breaks on npm 12 (`npm view --json` returns a
+# one-element array, and `npm install -g` without `--allow-scripts=@ampcode/cli`
+# skips the native binary postinstall; #6554). Prove that once `amp update`
+# installs into `<prefix>/bin/amp`, `<prefix>/bin` takes PATH precedence, runs
+# the home binary with background self-update checks off, and keeps later
+# `amp update` / `amp up` calls routed through the upgrade wrapper.
+amp_fixture="$(mktemp -d)"
+amp_prefix="$amp_fixture/prefix"
+amp_stubs="$amp_fixture/stubs"
+mkdir -p "$amp_stubs"
+cat >"$amp_stubs/npm" <<'EOF'
+#!/bin/sh
+set -eu
+case "${1:-}:${2:-}:${3:-}:${4:-}" in
+  install:--global:--allow-scripts=@ampcode/cli:@sourcegraph/amp@*) ;;
+  *) printf 'unexpected npm invocation: %s\n' "$*" >&2; exit 96 ;;
+esac
+version="${4#@sourcegraph/amp@}"
+prefix="${NPM_CONFIG_PREFIX:?missing NPM_CONFIG_PREFIX}"
+cli_bin="$prefix/lib/node_modules/@sourcegraph/amp/node_modules/@ampcode/cli/bin"
+mkdir -p "$cli_bin" "$prefix/bin"
+cat >"$cli_bin/amp" <<AMP_BIN
+#!/bin/sh
+case "\${1:-}" in
+  update | up) printf 'amp built-in updater ran\n' >&2; exit 91 ;;
+esac
+printf 'amp-home %s skip=%s args=%s\n' '$version' "\${AMP_SKIP_UPDATE_CHECK:-unset}" "\$*"
+AMP_BIN
+chmod 0755 "$cli_bin/amp"
+ln -sf amp "$cli_bin/amp.exe"
+ln -sf ../lib/node_modules/@sourcegraph/amp/node_modules/@ampcode/cli/bin/amp.exe "$prefix/bin/amp"
+printf 'installed %s\n' "$version" >>"$prefix/installs.log"
+EOF
+chmod 0755 "$amp_stubs/npm"
+amp_path="$amp_prefix/bin:$upgrade_root:$amp_stubs:$PATH"
+if ! env NPM_CONFIG_PREFIX="$amp_prefix" PATH="$amp_path" sh -c 'amp update' </dev/null >/dev/null; then
+  rm -rf "$amp_fixture"
+  printf 'workspace image verification: initial amp update failed\n' >&2
+  exit 1
+fi
+resolved_home_amp="$(env NPM_CONFIG_PREFIX="$amp_prefix" PATH="$amp_path" sh -c 'command -v amp' </dev/null)"
+if [ "$resolved_home_amp" != "$amp_prefix/bin/amp" ]; then
+  rm -rf "$amp_fixture"
+  printf 'workspace image verification: amp did not resolve to the home prefix after update\n' >&2
+  exit 1
+fi
+if ! env NPM_CONFIG_PREFIX="$amp_prefix" PATH="$amp_path" sh -c 'amp update' </dev/null >/dev/null 2>&1; then
+  rm -rf "$amp_fixture"
+  printf 'workspace image verification: second amp update did not route through the upgrade wrapper\n' >&2
+  exit 1
+fi
+home_amp_out="$(env -u AMP_SKIP_UPDATE_CHECK NPM_CONFIG_PREFIX="$amp_prefix" PATH="$amp_path" \
+  sh -c 'amp --version' </dev/null)"
+if [ "$home_amp_out" != 'amp-home latest skip=1 args=--version' ]; then
+  rm -rf "$amp_fixture"
+  printf 'workspace image verification: updated amp did not run the home binary safely\n' >&2
+  exit 1
+fi
+if ! env NPM_CONFIG_PREFIX="$amp_prefix" PATH="$amp_path" \
+  sh -c 'amp up --target-version 0.0.2' </dev/null >/dev/null 2>&1; then
+  rm -rf "$amp_fixture"
+  printf 'workspace image verification: amp up --target-version did not route through the upgrade wrapper\n' >&2
+  exit 1
+fi
+pinned_amp_out="$(env AMP_SKIP_UPDATE_CHECK=0 NPM_CONFIG_PREFIX="$amp_prefix" PATH="$amp_path" \
+  sh -c 'amp --version' </dev/null)"
+if [ "$pinned_amp_out" != 'amp-home 0.0.2 skip=0 args=--version' ]; then
+  rm -rf "$amp_fixture"
+  printf 'workspace image verification: amp up --target-version did not update the home binary\n' >&2
+  exit 1
+fi
+set +e
+env NPM_CONFIG_PREFIX="$amp_prefix" PATH="$amp_path" sh -c 'amp update --porcelain' </dev/null >/dev/null 2>&1
+porcelain_status=$?
+set -e
+if [ "$porcelain_status" -ne 2 ]; then
+  rm -rf "$amp_fixture"
+  printf 'workspace image verification: amp update did not refuse unsupported flags after update\n' >&2
+  exit 1
+fi
+rm -rf "$amp_fixture"
+
 # A user-prefix agent update must take effect in an already-open terminal.
 # Interactive bash therefore resolves PATH on every command instead of hashing.
 interactive_flags="$("$interactive_shell" -ic 'printf %s "$-"' </dev/null 2>/dev/null)"

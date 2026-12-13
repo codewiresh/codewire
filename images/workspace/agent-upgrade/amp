@@ -4,8 +4,22 @@
 # prefers from then on. Its native binary is placed by @ampcode/cli's
 # postinstall, which a user install skips unless that one package's script
 # is allowed; without it the home copy would be a stub that cannot start.
-# Everything else is Amp itself.
+#
+# Amp's built-in updater also breaks on npm 12 (#6554): `npm view ... --json`
+# returns a single-element array that Amp rejects (`exited with code 0`), and
+# Amp's own `npm install -g` omits `--allow-scripts=@ampcode/cli`, replacing
+# the native binary with the stub. Re-pointing `<prefix>/bin/amp` to this
+# wrapper after each install keeps later updates on the working path and skips
+# background self-update checks that would overwrite the binary without scripts.
 set -eu
+shipped=/opt/codewire/agents/npm/lib/node_modules/@ampcode/cli/bin/amp
+self="$(readlink -f "$0")"
+prefix="${NPM_CONFIG_PREFIX:-${npm_config_prefix:-$HOME/.npm-global}}"
+home_bin="$prefix/lib/node_modules/@sourcegraph/amp/node_modules/@ampcode/cli/bin/amp"
+if [ ! -x "$home_bin" ]; then
+  home_bin="$prefix/lib/node_modules/@ampcode/cli/bin/amp"
+fi
+
 case "${1:-}" in
   update | up)
     version=latest
@@ -17,6 +31,25 @@ case "${1:-}" in
         *) printf 'amp update: here it takes only --target-version VERSION, not %s\n' "$1" >&2; exit 2 ;;
       esac
     done
-    exec npm install --global --allow-scripts=@ampcode/cli "@sourcegraph/amp@$version" ;;
+    npm install --global --allow-scripts=@ampcode/cli "@sourcegraph/amp@$version"
+    if [ -L "$prefix/bin/amp" ]; then
+      installed="$(readlink -f "$prefix/bin/amp" || true)"
+      case "$installed" in
+        "$self" | '') ;;
+        "$prefix/"*/bin/amp)
+          if [ -x "$installed" ]; then
+            tmp="$prefix/bin/.amp.wrapper.$$"
+            rm -f "$tmp"
+            ln -s "$self" "$tmp"
+            mv -f "$tmp" "$prefix/bin/amp"
+          fi ;;
+      esac
+    fi
+    exit 0 ;;
 esac
-exec /opt/codewire/agents/npm/lib/node_modules/@ampcode/cli/bin/amp "$@"
+
+export AMP_SKIP_UPDATE_CHECK="${AMP_SKIP_UPDATE_CHECK:-1}"
+if [ -x "$home_bin" ]; then
+  exec "$home_bin" "$@"
+fi
+exec "$shipped" "$@"
