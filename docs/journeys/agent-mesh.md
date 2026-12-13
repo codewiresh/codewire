@@ -11,23 +11,25 @@ contract is in [SPEC.md](../../SPEC.md) ("Networking and egress") and
 
 ## Where the walk stands
 
-Updated 2026-12-13. Phase 1 (`#7478`) verified live on Dev at `bf19e89140` with
-`CODEWIRE_AGENT_MESH_ENABLED=true`. Phase 2 (`#7478`, Local VM + Trusted Local
-Host + offline `cw mesh up`) observed end-to-end on Linux local (`cw mesh up` +
-Cloud Hypervisor `v55.0` KVM Local VM + Trusted Local Hosts) and partially on
-live Dev (`29429a34bd`; outbound Local VM → Cloud Sandbox `cw exec`, uniform
-3-placement `cw network nodes`, zero guest credentials, and `--access`
-boundaries observed; multi-replica `Cloud → Local` standby-to-leader forwarding
-fixed pending Dev promotion, and BYOM Metal Host VM pending an enrolled Dev
-host).
+Updated 2026-12-13. Phase 1 (`#7478`) verified live on Dev at `bf19e89140` and
+`0b76365c49` (including `--policy locked` Cloud Sandbox Mesh discovery,
+managed messaging, and peer commands) with `CODEWIRE_AGENT_MESH_ENABLED=true`.
+Phase 2 (`#7478`, Local VM + Trusted Local Host + offline `cw mesh up`)
+observed end-to-end on Linux local (`cw mesh up` + Cloud Hypervisor `v55.0` KVM
+Local VM + Trusted Local Hosts) and across all three active placements on
+2-replica live Dev (`0b76365c49`: bidirectional `Cloud Sandbox (open & locked) ↔
+KVM Local VM ↔ Trusted Local Host` managed messaging, multi-connection peer
+`cw exec`, `cw run --detach`, `cw msg --terminal`, zero guest credentials, and
+`--access` boundaries; only `BYOM Metal Host VM --on host:NAME` remains pending
+an enrolled BYOM host on Dev).
 
 | ID | Phase | Kind | Dev | Production |
 | --- | --- | --- | --- | --- |
-| `agent-mesh-cloud-to-cloud` | Phase 1 (#7478) | live Dev walk (partial: managed-agent inbox pending) | pass (2026-12-10, `bf19e89140`; discovery, zero-cred socket, terminal `msg`/`wait`) | not yet observed |
+| `agent-mesh-cloud-to-cloud` | Phase 1 (#7478) | live Dev walk (partial: provider-backed hosted `EnvironmentAgentService` turn not invoked) | pass (2026-12-10 `bf19e89140` & 2026-12-13 `0b76365c49`; `open` and `--policy locked` discovery, zero-cred socket, `cw exec`, terminal `msg`/`wait`) | not yet observed |
 | `agent-mesh-commands-policy` | Phase 1 (#7478) | live Dev walk | pass (2026-12-10, `bf19e89140`) | not yet observed |
 | `agent-mesh-boundaries` | Phase 1 (#7478) | live Dev walk (partial: multi-user `operator` grant covered by PG integration test) | pass (2026-12-10, `bf19e89140`) | not yet observed |
 | `agent-mesh-revocation-and-loops` | Phase 1 (#7478) | live Dev walk + PG integration test | pass (2026-12-10, `bf19e89140`: instant downgrade to `ports`) | not yet observed |
-| `agent-mesh-local-vm-and-host` | Phase 2 (#7478) | Linux local (`cw mesh up` + KVM Local VM + Trusted Local Host): pass (2026-12-13, built from `29429a34bd` + fixes) | partial (2026-12-13, `29429a34bd`: 3-placement join/discovery, refusals, and Local VM → Cloud `cw exec` pass; 2-replica `Cloud → Local` forwarding pending Dev promotion; BYOM host not enrolled on Dev) | not yet observed |
+| `agent-mesh-local-vm-and-host` | Phase 2 (#7478) | Linux local (`cw mesh up` + KVM Local VM + Trusted Local Host): pass (2026-12-13, built from `29429a34bd` + fixes) | pass for `cloud` ↔ `local-vm` ↔ `host` (2026-12-13, `0b76365c49` on 2-replica Dev; BYOM `--on host:NAME` not yet observed: no BYOM host enrolled on Dev) | not yet observed |
 
 ## Before the walk
 
@@ -65,15 +67,19 @@ host).
   - `locked-worker` receives and settles the message under `locked` egress, and
     the reply lands in `lead`'s inbox via `cw inbox`.
   - Zero `cwsb_` or user login material exists inside any guest VM.
-- **Observed:** 2026-12-10 on Dev (`bf19e89140`, `CODEWIRE_AGENT_MESH_ENABLED=true`):
-  verified `/codewire/run/cw-api.sock` (`0600`), zero `CODEWIRE_API_KEY` /
-  `cwsb_` / `~/.config/cw` inside guest VMs, `cw whoami` reporting
-  `self-read, mesh-message` (and `mesh-command` under `commands`),
-  `cw network nodes` listing same-network peers with zero `pod_uid`/`claim_uid`,
-  and `cw msg --terminal` + `cw wait --message` completing cleanly across
-  Sandboxes. Managed-agent (`EnvironmentAgentService`) inbox delivery and
-  `locked` egress walk remain to be observed once a managed agent is started in
-  the test Sandboxes.
+- **Observed:** 2026-12-10 on Dev (`bf19e89140`) and 2026-12-13 on Dev
+  (`0b76365c49`, `CODEWIRE_AGENT_MESH_ENABLED=true`): verified
+  `/codewire/run/cw-api.sock` (`0600`), zero `CODEWIRE_API_KEY` / `cwsb_` /
+  `~/.config/cw` inside both `open` and `--policy locked` guest VMs,
+  `cw whoami` reporting `self-read, mesh-message` (and `mesh-command` under
+  `commands`), `cw network nodes` listing same-network peers uniformly across
+  `open` and `locked` Sandboxes with zero `pod_uid`/`claim_uid`, managed
+  `cw msg` + `cw wait --message` from both `open` and `--policy locked` Cloud
+  Sandboxes settling cleanly under `locked` egress, and bidirectional `cw exec`
+  + `cw msg --terminal` completing across `open` and `locked` Sandboxes.
+  Provider-backed hosted `EnvironmentAgentService` (`codex`/`claude`/`agy`/`pi`)
+  inbox delivery remains unexercised on Dev to avoid synthetic walks invoking
+  live external model credentials.
 
 ## 2. `agent-mesh-commands-policy`: `--access managed` refuses commands; `--access commands` allows them
 
@@ -190,26 +196,38 @@ host).
     ceiling still refusing `cw exec` on a `commands` network; bidirectional
     `cw exec` (`local-vm` ↔ `host`) plus cross-peer `cw run --detach` and
     `cw msg --terminal`; and exact-name teardown leaving `[]`.
-  - **2026-12-13 on Dev (`29429a34bd`):** Verified `cw --cloud network create`
-    and `cw --cloud network policy`; refusal when `--type host` joins
-    `cloud:<name>` without `--access`; hosted `standard` Cloud Sandbox, local
-    Cloud Hypervisor KVM VM, and Trusted Local Hosts (`--access managed`,
+  - **2026-12-13 on Dev (`29429a34bd` initial walk, then `0b76365c49` re-observed
+    on 2-replica `codewire-orchestration`):** At `29429a34bd`, 2-replica Dev
+    `codewire-orchestration` surfaced `504 upstream request timeout` on
+    `Cloud → Local` task dispatch and `forbidden` on multi-connection
+    `Host → Cloud` calls when hitting the standby Pod. After promoting
+    `0b76365c49` (standby-to-leader `MeshPeerService` forwarding via
+    `orchestration_leader` and standby `:8087` `reply_delivered_at`
+    preservation), re-observed the full 3-placement walk live on 2-replica Dev:
+    `cw --cloud network create` and `cw --cloud network policy`; refusal when
+    `--type host` joins `cloud:<name>` without `--access`; hosted `standard`
+    Cloud Sandboxes (both `open` and `--policy locked`), local Cloud Hypervisor
+    KVM VM (`6.18.48-codewire6`), and Trusted Local Hosts (`--access managed`,
     `--access ports`, `--access commands`) attaching to one hosted Cloud Mesh
-    network; zero credentials in both Cloud Sandbox and Local VM guests;
-    `cw whoami` inside Trusted Local Host preferring local `cw-api.sock`
-    (`local://host-daemon`) even when `CW_CONFIG_DIR` holds an active Cloud
-    OAuth sign-in; uniform `cw network nodes` from inside all three placements
-    (`cloud`, `local-vm`, `host`); Cloud Sandbox refusal of `cw msg` to a
-    `ports` Trusted Local Host and refusal of `cw exec` to a Local VM under
-    `managed`; and zero-credential KVM Local VM → hosted Dev Cloud Sandbox
-    `cw exec` succeeding live over `/codewire/run/cw-api.sock`, followed by
-    exact-name cleanup of all scratch environments and throwaway Mesh networks.
-    Two Dev legs remain **not yet observed**: (1) on 2-replica Dev
-    `codewire-orchestration` at `29429a34bd`, `Cloud → Local` task dispatch hit
-    `504 upstream request timeout` and multi-connection `Host → Cloud` calls hit
-    `forbidden` when landing on the non-heartbeat Pod — standby-to-leader
-    `MeshPeerService` forwarding via `orchestration_leader` and local-sender
-    `reply_delivered_at` preservation are fixed in code and pending Dev
-    promotion to re-observe; (2) `Cloud Sandbox ↔ BYOM Metal Host VM`
-    (`--on host:NAME`) is covered by PostgreSQL tunnel integration tests and
-    pending an enrolled BYOM host on Dev (`cw hosts` currently empty).
+    network; zero credentials in `open` Cloud Sandbox, `locked` Cloud Sandbox,
+    and Local VM guests; `cw whoami` inside Trusted Local Host preferring local
+    `cw-api.sock` (`local://host-daemon`) even when `CW_CONFIG_DIR` holds an
+    active Cloud OAuth sign-in; uniform `cw network nodes` across all three
+    placements (`cloud`, `local-vm`, `host`); `open` Cloud Sandbox → Trusted
+    Local Host, `--policy locked` Cloud Sandbox → Trusted Local Host, and KVM
+    Local VM → Trusted Local Host managed `noel` (`--model faux/echo`) `cw msg`
+    + `cw wait --message` settling in under 1s across 2-replica Dev and
+    recording all three completed turns in `cw inbox --local`; per-host
+    `--access managed` ceiling refusing `cw exec` from Cloud Sandbox even under
+    a `commands` network (`403`); bidirectional `cw exec` across every
+    authorized pair (`open` & `locked` Cloud Sandbox ↔ Trusted Local Host,
+    `open` & `locked` Cloud Sandbox ↔ KVM Local VM, and KVM Local VM ↔ Trusted
+    Local Host over the hosted Cloud Mesh), including 4 consecutive
+    multi-connection `Trusted Local Host → Cloud Sandbox` `cw exec` calls with
+    zero standby `forbidden` errors; cross-placement `cw run --detach` +
+    `cw msg --terminal` in both `Cloud → KVM Local VM` and `Trusted Local Host →
+    Cloud Sandbox` directions; and exact-name cleanup leaving `[]` locally and
+    zero scratch Cloud Sandboxes or networks on Dev. Only `Cloud Sandbox ↔ BYOM
+    Metal Host VM` (`--on host:NAME`, covered by PostgreSQL tunnel integration
+    tests) remains **not yet observed** on Dev because no BYOM host is enrolled
+    in the Dev test organization (`cw hosts` empty).
