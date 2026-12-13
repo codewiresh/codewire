@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Admin, rate limits fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/billing-admin.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-route="admin" data-dashboard-app>
+<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>rate-limits</strong></div></header><div class="cw-main-inner"><div class="cw-page cw-admin-stack">
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Rate limits</h1><p>Inspect and adjust global limits, per-user overrides, plan defaults, and live active windows.</p></div></header>
+
+        <section class="cw-section" aria-labelledby="global-limits-heading">
+          <header class="cw-section-header"><div><h2 id="global-limits-heading" class="cw-section-title">Global limits</h2><p class="cw-section-description">Configurable limits in <code>rate_limit::LIMITS</code>. Setting 0 blocks the action; fixed security caps cannot be overridden.</p></div></header>
+          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Limit</th><th scope="col">Window</th><th scope="col">Code default</th><th scope="col">Global override</th><th scope="col">Updated</th><th scope="col">Actions</th></tr></thead><tbody>
+            <tr>
+              <td><code>sandbox_create</code> <span class="cw-badge">Per user</span></td>
+              <td>1 min</td>
+              <td>10 (paid: 120)</td>
+              <td><span class="cw-muted">Default</span></td>
+              <td><span class="cw-muted">—</span></td>
+              <td><div class="cw-rate-limit-inline"><form method="post" action="/admin/rate-limits/_actions/global/set"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="name" value="sandbox_create"><label class="cw-sr-only" for="global-limit-sandbox_create">Max requests for sandbox_create</label><input class="cw-input cw-input--small cw-rate-limit-input" id="global-limit-sandbox_create" name="max_requests" type="number" min="0" step="1" value="10" required><button class="cw-button cw-button--small" type="submit">Save</button></form></div></td>
+            </tr>
+            <tr>
+              <td><code>sandbox_create_hourly</code> <span class="cw-badge">Per user</span></td>
+              <td>1 hr</td>
+              <td>60 (paid: 1000)</td>
+              <td><span class="cw-muted">Default</span></td>
+              <td><span class="cw-muted">—</span></td>
+              <td><div class="cw-rate-limit-inline"><form method="post" action="/admin/rate-limits/_actions/global/set"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="name" value="sandbox_create_hourly"><label class="cw-sr-only" for="global-limit-sandbox_create_hourly">Max requests for sandbox_create_hourly</label><input class="cw-input cw-input--small cw-rate-limit-input" id="global-limit-sandbox_create_hourly" name="max_requests" type="number" min="0" step="1" value="60" required><button class="cw-button cw-button--small" type="submit">Save</button></form></div></td>
+            </tr>
+            <tr>
+              <td><code>snapshot_create</code> <span class="cw-badge">Per user</span></td>
+              <td>1 min</td>
+              <td>10</td>
+              <td><span class="cw-status cw-status--quiet" data-tone="warning">25</span></td>
+              <td><time datetime="2026-12-10T15:00:00Z">Dec 10, 2026, 15:00 UTC</time><span class="cw-access-email">admin-1</span></td>
+              <td><div class="cw-rate-limit-inline"><form method="post" action="/admin/rate-limits/_actions/global/set"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="name" value="snapshot_create"><label class="cw-sr-only" for="global-limit-snapshot_create">Max requests for snapshot_create</label><input class="cw-input cw-input--small cw-rate-limit-input" id="global-limit-snapshot_create" name="max_requests" type="number" min="0" step="1" value="25" required><button class="cw-button cw-button--small" type="submit">Save</button></form><form method="post" action="/admin/rate-limits/_actions/global/clear"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="name" value="snapshot_create"><button class="cw-text-action cw-text-action--danger" type="submit"><span>Reset</span><span class="cw-sr-only"> snapshot_create</span></button></form></div></td>
+            </tr>
+            <tr>
+              <td><code>signup</code> <span class="cw-badge">Global</span></td>
+              <td>1 hr</td>
+              <td>100</td>
+              <td><span class="cw-muted">Default</span></td>
+              <td><span class="cw-muted">—</span></td>
+              <td><div class="cw-rate-limit-inline"><form method="post" action="/admin/rate-limits/_actions/global/set"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="name" value="signup"><label class="cw-sr-only" for="global-limit-signup">Max requests for signup</label><input class="cw-input cw-input--small cw-rate-limit-input" id="global-limit-signup" name="max_requests" type="number" min="0" step="1" value="100" required><button class="cw-button cw-button--small" type="submit">Save</button></form></div></td>
+            </tr>
+          </tbody></table></div>
+        </section>
+
+        <section class="cw-section" aria-labelledby="user-overrides-heading">
+          <header class="cw-section-header"><div><h2 id="user-overrides-heading" class="cw-section-title">Per-user overrides</h2><p class="cw-section-description">Override per-user limits for an individual account to raise capacity or throttle abuse.</p></div></header>
+          <div class="cw-admin-section">
+            <form class="cw-filter-form" method="get" action="/admin/rate-limits/">
+              <div class="cw-field"><label class="cw-label" for="rate-limit-user-search">Filter or search user</label><input class="cw-input" id="rate-limit-user-search" name="q" type="search" value="" placeholder="Email, name, or user ID"></div>
+              <button class="cw-button cw-button--outline" type="submit">Search</button>
+            </form>
+
+            <form class="cw-form" method="post" action="/admin/rate-limits/_actions/override/set" data-user-override-form>
+              <input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="q" value="">
+              <div class="cw-form-grid">
+                <div class="cw-field"><label class="cw-label" for="override-user-id">Account</label><input class="cw-input" id="override-user-id" name="user_id" type="text" value="" required placeholder="Search above or enter user ID"></div>
+                <div class="cw-field"><label class="cw-label" for="override-limit-name">Limit</label><select class="cw-select" id="override-limit-name" name="name" required><option value="sandbox_create">sandbox_create</option><option value="sandbox_create_hourly">sandbox_create_hourly</option><option value="sandbox_start">sandbox_start</option><option value="snapshot_create">snapshot_create</option><option value="org_create">org_create</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="override-max-requests">Max requests</label><input class="cw-input" id="override-max-requests" name="max_requests" type="number" min="0" step="1" required placeholder="e.g. 250"></div>
+              </div>
+              <button class="cw-button" type="submit">Save override</button>
+            </form>
+
+            <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Account</th><th scope="col">Limit</th><th scope="col">Override</th><th scope="col">Updated</th><th scope="col">Action</th></tr></thead><tbody>
+              <tr>
+                <td><a href="admin-accounts.html"><strong>Ada Lovelace</strong></a><span class="cw-access-email">ada@example.test</span></td>
+                <td><code>sandbox_create</code></td>
+                <td><span class="cw-status cw-status--quiet" data-tone="warning">250</span></td>
+                <td><time datetime="2026-12-10T15:10:00Z">Dec 10, 2026, 15:10 UTC</time><span class="cw-access-email">admin-1</span></td>
+                <td><form method="post" action="/admin/rate-limits/_actions/override/clear"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="user_id" value="0123456789abcdef0123456789abcdef"><input type="hidden" name="name" value="sandbox_create"><input type="hidden" name="q" value=""><button class="cw-text-action cw-text-action--danger" type="submit"><span>Remove</span><span class="cw-sr-only"> sandbox_create for ada@example.test</span></button></form></td>
+              </tr>
+              <tr>
+                <td><a href="admin-accounts.html"><strong>Alan Turing</strong></a><span class="cw-access-email">alan@example.test</span></td>
+                <td><code>sandbox_start</code></td>
+                <td><span class="cw-status cw-status--quiet" data-tone="warning">2</span></td>
+                <td><time datetime="2026-12-10T15:12:00Z">Dec 10, 2026, 15:12 UTC</time><span class="cw-access-email">admin-1</span></td>
+                <td><form method="post" action="/admin/rate-limits/_actions/override/clear"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="user_id" value="33333333333333333333333333333333"><input type="hidden" name="name" value="sandbox_start"><input type="hidden" name="q" value=""><button class="cw-text-action cw-text-action--danger" type="submit"><span>Remove</span><span class="cw-sr-only"> sandbox_start for alan@example.test</span></button></form></td>
+              </tr>
+            </tbody></table></div>
+          </div>
+        </section>
+
+        <section class="cw-section" aria-labelledby="plan-defaults-heading">
+          <header class="cw-section-header"><div><h2 id="plan-defaults-heading" class="cw-section-title">Plan defaults</h2><p class="cw-section-description">Per-plan Sandbox create and start rate limits in <code>billing_plan_definitions</code>. Changes apply immediately to admission and <code>/pricing</code>.</p></div></header>
+          <div class="cw-admin-section">
+            <form class="cw-form cw-rate-limit-plan-form" method="post" action="/admin/rate-limits/_actions/plan/update" data-plan-rate-limits-form="payg">
+              <input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="plan_key" value="payg"><input type="hidden" name="expected_updated_at" value="1795392000.123456000"><input type="hidden" name="max_vcpu" value="8"><input type="hidden" name="max_memory_gib" value="16"><input type="hidden" name="max_disk_gib" value="120"><input type="hidden" name="max_concurrent_sandboxes" value="3"><input type="hidden" name="max_team_members" value="1">
+              <h3>Pay as you go</h3>
+              <p class="cw-section-description">Usage-based · no monthly fee · Updated <time datetime="2026-12-10T00:00:00Z">Dec 10, 2026, 00:00 UTC</time></p>
+              <div class="cw-form-grid">
+                <div class="cw-field"><label class="cw-label" for="plan-payg-creates-min">Creates per minute</label><input class="cw-input" id="plan-payg-creates-min" name="max_creates_per_minute" type="number" min="1" step="1" value="20" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-payg-creates-hr">Creates per hour</label><input class="cw-input" id="plan-payg-creates-hr" name="max_creates_per_hour" type="number" min="1" step="1" value="200" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-payg-starts-min">Starts per minute</label><input class="cw-input" id="plan-payg-starts-min" name="max_starts_per_minute" type="number" min="1" step="1" value="20" required></div>
+              </div>
+              <button class="cw-button" type="submit">Save Pay as you go rate limits</button>
+            </form>
+            <form class="cw-form cw-rate-limit-plan-form" method="post" action="/admin/rate-limits/_actions/plan/update" data-plan-rate-limits-form="pro">
+              <input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="plan_key" value="pro"><input type="hidden" name="expected_updated_at" value="1795392000.123456000"><input type="hidden" name="max_vcpu" value="8"><input type="hidden" name="max_memory_gib" value="16"><input type="hidden" name="max_disk_gib" value="120"><input type="hidden" name="max_concurrent_sandboxes" value="5"><input type="hidden" name="max_team_members" value="5">
+              <h3>Pro</h3>
+              <p class="cw-section-description">$20/mo · $20 included compute · Updated <time datetime="2026-12-10T00:00:00Z">Dec 10, 2026, 00:00 UTC</time></p>
+              <div class="cw-form-grid">
+                <div class="cw-field"><label class="cw-label" for="plan-pro-creates-min">Creates per minute</label><input class="cw-input" id="plan-pro-creates-min" name="max_creates_per_minute" type="number" min="1" step="1" value="120" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-pro-creates-hr">Creates per hour</label><input class="cw-input" id="plan-pro-creates-hr" name="max_creates_per_hour" type="number" min="1" step="1" value="1200" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-pro-starts-min">Starts per minute</label><input class="cw-input" id="plan-pro-starts-min" name="max_starts_per_minute" type="number" min="1" step="1" value="120" required></div>
+              </div>
+              <button class="cw-button" type="submit">Save Pro rate limits</button>
+            </form>
+            <form class="cw-form cw-rate-limit-plan-form" method="post" action="/admin/rate-limits/_actions/plan/update" data-plan-rate-limits-form="max">
+              <input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="plan_key" value="max"><input type="hidden" name="expected_updated_at" value="1795392000.123456000"><input type="hidden" name="max_vcpu" value="16"><input type="hidden" name="max_memory_gib" value="32"><input type="hidden" name="max_disk_gib" value="200"><input type="hidden" name="max_concurrent_sandboxes" value="15"><input type="hidden" name="max_team_members" value="10">
+              <h3>Max</h3>
+              <p class="cw-section-description">$100/mo · $100 included compute · Updated <time datetime="2026-12-10T00:00:00Z">Dec 10, 2026, 00:00 UTC</time></p>
+              <div class="cw-form-grid">
+                <div class="cw-field"><label class="cw-label" for="plan-max-creates-min">Creates per minute</label><input class="cw-input" id="plan-max-creates-min" name="max_creates_per_minute" type="number" min="1" step="1" value="360" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-max-creates-hr">Creates per hour</label><input class="cw-input" id="plan-max-creates-hr" name="max_creates_per_hour" type="number" min="1" step="1" value="4500" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-max-starts-min">Starts per minute</label><input class="cw-input" id="plan-max-starts-min" name="max_starts_per_minute" type="number" min="1" step="1" value="360" required></div>
+              </div>
+              <button class="cw-button" type="submit">Save Max rate limits</button>
+            </form>
+            <form class="cw-form cw-rate-limit-plan-form" method="post" action="/admin/rate-limits/_actions/plan/update" data-plan-rate-limits-form="ultra">
+              <input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="plan_key" value="ultra"><input type="hidden" name="expected_updated_at" value="1795392000.123456000"><input type="hidden" name="max_vcpu" value="16"><input type="hidden" name="max_memory_gib" value="32"><input type="hidden" name="max_disk_gib" value="200"><input type="hidden" name="max_concurrent_sandboxes" value=""><input type="hidden" name="max_team_members" value="">
+              <h3>Ultra</h3>
+              <p class="cw-section-description">$250/mo · $250 included compute · Updated <time datetime="2026-12-10T00:00:00Z">Dec 10, 2026, 00:00 UTC</time></p>
+              <div class="cw-form-grid">
+                <div class="cw-field"><label class="cw-label" for="plan-ultra-creates-min">Creates per minute</label><input class="cw-input" id="plan-ultra-creates-min" name="max_creates_per_minute" type="number" min="1" step="1" value="720" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-ultra-creates-hr">Creates per hour</label><input class="cw-input" id="plan-ultra-creates-hr" name="max_creates_per_hour" type="number" min="1" step="1" value="15000" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-ultra-starts-min">Starts per minute</label><input class="cw-input" id="plan-ultra-starts-min" name="max_starts_per_minute" type="number" min="1" step="1" value="720" required></div>
+              </div>
+              <button class="cw-button" type="submit">Save Ultra rate limits</button>
+            </form>
+          </div>
+        </section>
+
+        <section class="cw-section" aria-labelledby="live-usage-heading">
+          <header class="cw-section-header"><div><h2 id="live-usage-heading" class="cw-section-title">Live active windows</h2><p class="cw-section-description">Active non-expired <code>rate_limit</code> counters ordered by utilization.</p></div></header>
+          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Key</th><th scope="col">Limit</th><th scope="col">Account / Subject</th><th scope="col">Usage</th><th scope="col">Effective cap</th><th scope="col">Resets</th></tr></thead><tbody>
+            <tr>
+              <td><code>env_start:33333333333333333333333333333333</code></td>
+              <td><code>sandbox_start</code></td>
+              <td><a href="admin-accounts.html">alan@example.test</a></td>
+              <td><span class="cw-status cw-status--quiet" data-tone="danger">2 / 2</span></td>
+              <td>2 / 1 min <span class="cw-badge" data-tone="purple">User override</span></td>
+              <td><time datetime="2026-12-10T15:15:40Z">Dec 10, 2026, 15:15 UTC</time></td>
+            </tr>
+            <tr>
+              <td><code>env_create:0123456789abcdef0123456789abcdef</code></td>
+              <td><code>sandbox_create</code></td>
+              <td><a href="admin-accounts.html">ada@example.test</a></td>
+              <td><span class="cw-status cw-status--quiet" data-tone="warning">210 / 250</span></td>
+              <td>250 / 1 min <span class="cw-badge" data-tone="purple">User override</span></td>
+              <td><time datetime="2026-12-10T15:15:52Z">Dec 10, 2026, 15:15 UTC</time></td>
+            </tr>
+            <tr>
+              <td><code>signup:all</code></td>
+              <td><code>signup</code></td>
+              <td><code>all</code></td>
+              <td><span class="cw-status cw-status--quiet" data-tone="success">12 / 100</span></td>
+              <td>100 / 1 hr <span class="cw-badge" data-tone="neutral">Code default</span></td>
+              <td><time datetime="2026-12-10T16:00:00Z">Dec 10, 2026, 16:00 UTC</time></td>
+            </tr>
+          </tbody></table></div>
+        </section>
+</div></div></main>
+</body>
+</html>

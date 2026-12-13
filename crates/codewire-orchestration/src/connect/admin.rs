@@ -9,24 +9,26 @@ use std::sync::Arc;
 use buffa_types::{Duration, Struct, Timestamp, Value};
 use codewire_admin_proto::codewire::admin::v1::{
     AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminService,
-    AuditLogEntry as ProtoAuditLogEntry, ClearOrganizationEnvironmentQuotaRequest,
-    ClearOrganizationEnvironmentQuotaResponse, CompleteNodeMaintenanceRequest,
-    CompleteNodeMaintenanceResponse, CreditLedgerEntry as ProtoCreditLedgerEntry,
-    EnvironmentLifecycleJournalEntry, EnvironmentQuota as ProtoEnvironmentQuota,
-    EnvironmentStartupTiming, FeedbackEntry as ProtoFeedbackEntry, FeedbackSender,
-    GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest,
+    AuditLogEntry as ProtoAuditLogEntry, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse,
+    ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse,
+    ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse,
+    CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse,
+    CreditLedgerEntry as ProtoCreditLedgerEntry, EnvironmentLifecycleJournalEntry,
+    EnvironmentQuota as ProtoEnvironmentQuota, EnvironmentStartupTiming,
+    FeedbackEntry as ProtoFeedbackEntry, FeedbackSender, GetClusterCapacityRequest,
+    GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest,
     GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest,
     GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest,
     GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest,
     GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest,
     GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest,
-    GetOrganizationOverviewResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest,
-    ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest,
-    ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse,
-    ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse,
-    ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest,
-    ListStandardRuntimeOrganizationsResponse, NodeCapacity,
-    NodeMaintenanceRun as ProtoNodeMaintenanceRun,
+    GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest,
+    GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse,
+    ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse,
+    ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest,
+    ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse,
+    ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse,
+    NodeCapacity, NodeMaintenanceRun as ProtoNodeMaintenanceRun,
     NodeMaintenanceSandbox as ProtoNodeMaintenanceSandbox, NodeReservedCapacity, NodeUsedCapacity,
     Organization as ProtoOrganization, OrganizationApiKey as ProtoOrganizationApiKey,
     OrganizationBilling as ProtoOrganizationBilling,
@@ -36,15 +38,17 @@ use codewire_admin_proto::codewire::admin::v1::{
     OrganizationSubscription as ProtoOrganizationSubscription, PrepareNodeMaintenanceRequest,
     PrepareNodeMaintenanceResponse, SandboxCounts as ProtoSandboxCounts,
     SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse,
-    SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse,
-    SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse,
-    SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse,
-    SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse,
-    SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse,
-    SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse,
-    SetOrganizationRateCardRequest, SetOrganizationRateCardResponse,
-    SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse,
-    SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, ShapeFit,
+    SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest,
+    SetOrganizationAgentChatResponse, SetOrganizationAssistantChannelsRequest,
+    SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest,
+    SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest,
+    SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest,
+    SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest,
+    SetOrganizationGvisorEnvironmentsResponse, SetOrganizationRateCardRequest,
+    SetOrganizationRateCardResponse, SetOrganizationStandardRuntimeRequest,
+    SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest,
+    SetOrganizationTailscaleResponse, SetUserRateLimitOverrideRequest,
+    SetUserRateLimitOverrideResponse, ShapeFit,
     StandardRuntimeOrganization as ProtoStandardRuntimeOrganization, StartupPhaseSummary,
     SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest,
     UnsuspendAccountResponse,
@@ -721,6 +725,116 @@ impl AdminService for AdminConnectService {
                 .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(CompleteNodeMaintenanceResponse {
             run: Some(proto_node_maintenance_run(run)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn get_rate_limits(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GetRateLimitsRequest>,
+    ) -> ServiceResult<GetRateLimitsResponse> {
+        let request = request.view();
+        let overview = admin::rate_limits::get_rate_limits_core(
+            &self.state.pool,
+            request.user_query,
+            request.active_window_limit,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(super::admin_rate_limits::proto_rate_limits_overview(
+            overview,
+        ))
+    }
+
+    async fn set_global_rate_limit(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetGlobalRateLimitRequest>,
+    ) -> ServiceResult<SetGlobalRateLimitResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let limit = admin::rate_limits::set_global_rate_limit_core(
+            &self.state.pool,
+            &actor.user_id,
+            request.name,
+            request.max_requests,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetGlobalRateLimitResponse {
+            limit: Some(super::admin_rate_limits::proto_global_rate_limit(limit)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn clear_global_rate_limit(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ClearGlobalRateLimitRequest>,
+    ) -> ServiceResult<ClearGlobalRateLimitResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let cleared = admin::rate_limits::clear_global_rate_limit_core(
+            &self.state.pool,
+            &actor.user_id,
+            request.name,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ClearGlobalRateLimitResponse {
+            name: request.name.trim().to_owned(),
+            cleared,
+            ..Default::default()
+        })
+    }
+
+    async fn set_user_rate_limit_override(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetUserRateLimitOverrideRequest>,
+    ) -> ServiceResult<SetUserRateLimitOverrideResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let user_id = required_id("/user_id", request.user_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let user_override = admin::rate_limits::set_user_rate_limit_override_core(
+            &self.state.pool,
+            &actor.user_id,
+            user_id,
+            request.name,
+            request.max_requests,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetUserRateLimitOverrideResponse {
+            user_override: Some(super::admin_rate_limits::proto_user_override(user_override))
+                .into(),
+            ..Default::default()
+        })
+    }
+
+    async fn clear_user_rate_limit_override(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ClearUserRateLimitOverrideRequest>,
+    ) -> ServiceResult<ClearUserRateLimitOverrideResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let user_id = required_id("/user_id", request.user_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let cleared = admin::rate_limits::clear_user_rate_limit_override_core(
+            &self.state.pool,
+            &actor.user_id,
+            user_id,
+            request.name,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ClearUserRateLimitOverrideResponse {
+            user_id: user_id.to_owned(),
+            name: request.name.trim().to_owned(),
+            cleared,
             ..Default::default()
         })
     }

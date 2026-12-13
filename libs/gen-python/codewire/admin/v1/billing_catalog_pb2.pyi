@@ -475,7 +475,7 @@ class ListPlanDefinitionsRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class PlanDefinition(_message.Message):
-    __slots__ = ("plan_key", "display_name", "monthly_price_cents", "included_compute_nano_usd", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members", "updated_at")
+    __slots__ = ("plan_key", "display_name", "monthly_price_cents", "included_compute_nano_usd", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members", "updated_at", "max_creates_per_minute", "max_creates_per_hour", "max_starts_per_minute")
     PLAN_KEY_FIELD_NUMBER: _ClassVar[int]
     DISPLAY_NAME_FIELD_NUMBER: _ClassVar[int]
     MONTHLY_PRICE_CENTS_FIELD_NUMBER: _ClassVar[int]
@@ -486,6 +486,9 @@ class PlanDefinition(_message.Message):
     MAX_DISK_GIB_FIELD_NUMBER: _ClassVar[int]
     MAX_TEAM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
     UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    MAX_CREATES_PER_MINUTE_FIELD_NUMBER: _ClassVar[int]
+    MAX_CREATES_PER_HOUR_FIELD_NUMBER: _ClassVar[int]
+    MAX_STARTS_PER_MINUTE_FIELD_NUMBER: _ClassVar[int]
     plan_key: str
     display_name: str
     monthly_price_cents: int
@@ -496,7 +499,10 @@ class PlanDefinition(_message.Message):
     max_disk_gib: int
     max_team_members: int
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    max_creates_per_minute: int
+    max_creates_per_hour: int
+    max_starts_per_minute: int
+    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
 
 class ListPlanDefinitionsResponse(_message.Message):
     __slots__ = ("plans",)
@@ -505,7 +511,7 @@ class ListPlanDefinitionsResponse(_message.Message):
     def __init__(self, plans: _Optional[_Iterable[_Union[PlanDefinition, _Mapping]]] = ...) -> None: ...
 
 class UpdatePlanDefinitionRequest(_message.Message):
-    __slots__ = ("plan_key", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members", "expected_updated_at")
+    __slots__ = ("plan_key", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members", "expected_updated_at", "max_creates_per_minute", "max_creates_per_hour", "max_starts_per_minute")
     PLAN_KEY_FIELD_NUMBER: _ClassVar[int]
     MAX_CONCURRENT_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
     MAX_VCPU_FIELD_NUMBER: _ClassVar[int]
@@ -513,6 +519,9 @@ class UpdatePlanDefinitionRequest(_message.Message):
     MAX_DISK_GIB_FIELD_NUMBER: _ClassVar[int]
     MAX_TEAM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    MAX_CREATES_PER_MINUTE_FIELD_NUMBER: _ClassVar[int]
+    MAX_CREATES_PER_HOUR_FIELD_NUMBER: _ClassVar[int]
+    MAX_STARTS_PER_MINUTE_FIELD_NUMBER: _ClassVar[int]
     plan_key: str
     max_concurrent_sandboxes: int
     max_vcpu: int
@@ -520,7 +529,10 @@ class UpdatePlanDefinitionRequest(_message.Message):
     max_disk_gib: int
     max_team_members: int
     expected_updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, plan_key: _Optional[str] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., expected_updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    max_creates_per_minute: int
+    max_creates_per_hour: int
+    max_starts_per_minute: int
+    def __init__(self, plan_key: _Optional[str] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., expected_updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
 
 class UpdatePlanDefinitionResponse(_message.Message):
     __slots__ = ("plan",)

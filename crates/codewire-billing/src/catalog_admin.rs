@@ -677,6 +677,11 @@ pub struct PlanDefinitionLimits {
     pub max_memory_gib: i32,
     pub max_disk_gib: i32,
     pub max_team_members: Option<i32>,
+    /// Optional sandbox create/start rate-limit caps (> 0). `None` preserves
+    /// the plan's stored value.
+    pub max_creates_per_minute: Option<i32>,
+    pub max_creates_per_hour: Option<i32>,
+    pub max_starts_per_minute: Option<i32>,
 }
 
 /// List every self-serve cloud plan definition ordered by display tier
@@ -760,6 +765,20 @@ pub fn plan_definition_limit_issues(limits: PlanDefinitionLimits) -> Vec<Validat
             path: Cow::Borrowed("/max_team_members"),
             message: Cow::Borrowed("must be at least 1, or omitted for unlimited"),
         });
+    }
+    for (value, path) in [
+        (limits.max_creates_per_minute, "/max_creates_per_minute"),
+        (limits.max_creates_per_hour, "/max_creates_per_hour"),
+        (limits.max_starts_per_minute, "/max_starts_per_minute"),
+    ] {
+        if let Some(cap) = value
+            && cap < 1
+        {
+            issues.push(ValidationIssue {
+                path: Cow::Borrowed(path),
+                message: Cow::Borrowed("must be at least 1"),
+            });
+        }
     }
     issues
 }
@@ -849,6 +868,42 @@ pub async fn update_plan_definition_core(
             }),
         );
     }
+    let max_creates_per_minute = limits
+        .max_creates_per_minute
+        .unwrap_or(previous.max_creates_per_minute);
+    let max_creates_per_hour = limits
+        .max_creates_per_hour
+        .unwrap_or(previous.max_creates_per_hour);
+    let max_starts_per_minute = limits
+        .max_starts_per_minute
+        .unwrap_or(previous.max_starts_per_minute);
+    if previous.max_creates_per_minute != max_creates_per_minute {
+        changed.insert(
+            "max_creates_per_minute".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_creates_per_minute,
+                "value": max_creates_per_minute,
+            }),
+        );
+    }
+    if previous.max_creates_per_hour != max_creates_per_hour {
+        changed.insert(
+            "max_creates_per_hour".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_creates_per_hour,
+                "value": max_creates_per_hour,
+            }),
+        );
+    }
+    if previous.max_starts_per_minute != max_starts_per_minute {
+        changed.insert(
+            "max_starts_per_minute".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_starts_per_minute,
+                "value": max_starts_per_minute,
+            }),
+        );
+    }
     if changed.is_empty() {
         return Ok(previous);
     }
@@ -860,6 +915,9 @@ pub async fn update_plan_definition_core(
                   max_memory_gib = $4,
                   max_disk_gib = $5,
                   max_team_members = $6,
+                  max_creates_per_minute = $7,
+                  max_creates_per_hour = $8,
+                  max_starts_per_minute = $9,
                   updated_at = NOW()
             WHERE plan_key = $1
         RETURNING plan_key, display_name, monthly_price_cents,
@@ -874,6 +932,9 @@ pub async fn update_plan_definition_core(
     .bind(limits.max_memory_gib)
     .bind(limits.max_disk_gib)
     .bind(limits.max_team_members)
+    .bind(max_creates_per_minute)
+    .bind(max_creates_per_hour)
+    .bind(max_starts_per_minute)
     .fetch_one(&mut *transaction)
     .await
     .map_err(failed)?;
@@ -1643,6 +1704,9 @@ mod tests {
             max_memory_gib: 16,
             max_disk_gib: 120,
             max_team_members: Some(5),
+            max_creates_per_minute: Some(120),
+            max_creates_per_hour: Some(1200),
+            max_starts_per_minute: Some(120),
         };
         assert!(plan_definition_limit_issues(valid).is_empty());
 
@@ -1652,6 +1716,9 @@ mod tests {
             max_memory_gib: 4,
             max_disk_gib: 100,
             max_team_members: Some(0),
+            max_creates_per_minute: Some(0),
+            max_creates_per_hour: Some(-1),
+            max_starts_per_minute: Some(0),
         };
         let small_paths: Vec<_> = plan_definition_limit_issues(too_small)
             .into_iter()
@@ -1665,6 +1732,9 @@ mod tests {
                 "/max_disk_gib",
                 "/max_concurrent_sandboxes",
                 "/max_team_members",
+                "/max_creates_per_minute",
+                "/max_creates_per_hour",
+                "/max_starts_per_minute",
             ]
         );
 
@@ -1674,6 +1744,9 @@ mod tests {
             max_memory_gib: 64,
             max_disk_gib: 250,
             max_team_members: None,
+            max_creates_per_minute: None,
+            max_creates_per_hour: None,
+            max_starts_per_minute: None,
         };
         let large_paths: Vec<_> = plan_definition_limit_issues(too_large)
             .into_iter()
@@ -1711,6 +1784,9 @@ mod tests {
             max_memory_gib: before.max_memory_gib,
             max_disk_gib: 160,
             max_team_members: before.max_team_members,
+            max_creates_per_minute: None,
+            max_creates_per_hour: None,
+            max_starts_per_minute: None,
         };
         let updated = update_plan_definition_core(&pool, &actor, "pro", raised, before.updated_at)
             .await
@@ -1779,6 +1855,9 @@ mod tests {
                 max_memory_gib: before.max_memory_gib,
                 max_disk_gib: before.max_disk_gib,
                 max_team_members: before.max_team_members,
+                max_creates_per_minute: Some(before.max_creates_per_minute),
+                max_creates_per_hour: Some(before.max_creates_per_hour),
+                max_starts_per_minute: Some(before.max_starts_per_minute),
             },
             updated.updated_at,
         )

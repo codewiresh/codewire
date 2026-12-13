@@ -416,6 +416,9 @@ message PlanDefinition {
   int32 max_disk_gib = 8;
   optional int32 max_team_members = 9;
   google.protobuf.Timestamp updated_at = 10;
+  int32 max_creates_per_minute = 11;
+  int32 max_creates_per_hour = 12;
+  int32 max_starts_per_minute = 13;
 }
 
 message ListPlanDefinitionsResponse {
@@ -431,6 +434,11 @@ message UpdatePlanDefinitionRequest {
   optional int32 max_team_members = 6;
   // The plan row's updated_at as the caller last read it.
   google.protobuf.Timestamp expected_updated_at = 7;
+  // Optional sandbox rate-limit caps (> 0). When omitted, the plan's stored
+  // rate limits are preserved.
+  optional int32 max_creates_per_minute = 8;
+  optional int32 max_creates_per_hour = 9;
+  optional int32 max_starts_per_minute = 10;
 }
 
 message UpdatePlanDefinitionResponse {

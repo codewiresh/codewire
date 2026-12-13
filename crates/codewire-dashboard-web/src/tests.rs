@@ -507,12 +507,16 @@ fn admin_accounts_template_escapes_access_request_fields() {
             linked_at: "2026-11-12T09:30:00".into(),
         }],
         organizations: Vec::new(),
+        rate_limit_overrides: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     }];
     let body = AdminAccountsTemplate {
         view: &view,
         accounts: &accounts,
         one_account: false,
+        account_filter_id: "",
+        rate_limit_overrides: &[],
+        rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
         waiting_count: 0,
@@ -595,12 +599,16 @@ fn admin_account_access_formats_microsecond_timestamps_as_dates() {
             linked_at: "2026-11-14T17:55:21.123456".into(),
         }],
         organizations: Vec::new(),
+        rate_limit_overrides: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     }];
     let body = AdminAccountsTemplate {
         view: &view,
         accounts: &accounts,
         one_account: false,
+        account_filter_id: "",
+        rate_limit_overrides: &[],
+        rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
         waiting_count: 0,
@@ -675,6 +683,7 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         created_at: "2026-11-12T12:00:00".into(),
         identities: Vec::new(),
         organizations: Vec::new(),
+        rate_limit_overrides: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     };
     // An address SES suppressed is marked beside its verification (#4548).
@@ -691,6 +700,9 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         view: &view,
         accounts: &accounts,
         one_account: false,
+        account_filter_id: "",
+        rate_limit_overrides: &[],
+        rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
         waiting_count: 0,
@@ -774,6 +786,7 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         created_at: "2026-11-12T12:00:00".into(),
         identities: Vec::new(),
         organizations: Vec::new(),
+        rate_limit_overrides: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     };
     let accounts = vec![
@@ -785,6 +798,9 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         view: &view,
         accounts: &accounts,
         one_account: false,
+        account_filter_id: "",
+        rate_limit_overrides: &[],
+        rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
         waiting_count: 0,

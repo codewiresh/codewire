@@ -1323,7 +1323,11 @@ mod tests {
                 .replace(r#"href="/admin/audit/""#, r##"href="#admin-audit""##)
                 .replace(r#"href="/admin/feedback/""#, r##"href="#admin-feedback""##)
                 .replace(r#"href="/admin/billing/""#, r##"href="#admin-billing""##)
-                .replace(r#"href="/admin/pricing/""#, r#"href="admin-pricing.html""#);
+                .replace(r#"href="/admin/pricing/""#, r#"href="admin-pricing.html""#)
+                .replace(
+                    r#"href="/admin/rate-limits/""#,
+                    r#"href="admin-rate-limits.html""#,
+                );
             for (from, to) in replacements {
                 nav = nav.replace(from, to);
             }

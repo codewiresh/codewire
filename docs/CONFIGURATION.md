@@ -467,7 +467,40 @@ Effective cap precedence (highest wins):
    without an active plan and the `ultra` row for `billing_exempt`).
 5. Free default (10/min creates, 60/hr creates, 10/min starts).
 
-To set a per-user override in SQL:
+To manage global overrides, per-user overrides, plan defaults, and active
+windows without raw SQL, platform administrators can use **Admin → Rate Limits**
+(`/admin/rate-limits/`) and the per-user rate-limit overrides section on
+**Admin → Accounts** (`/admin/accounts/`):
+
+- **Global limits (`rate_limit_settings`)** lists every named limit in
+  `rate_limit::LIMITS` with its window, code default, and current global
+  override. Operators can set any non-negative count (`0` blocks the action)
+  or reset the row back to its code/plan default. Fixed security caps outside
+  `rate_limit::LIMITS` (such as admin deletion caps, user token issue caps, and
+  card-setup per-org/per-user caps) cannot be overridden through the API or
+  dashboard.
+- **Per-user overrides (`rate_limit_overrides`)** searches accounts by email,
+  name, or user ID and lets operators set or remove overrides for per-user
+  limits (`sandbox_create`, `sandbox_create_hourly`, `sandbox_start`,
+  `snapshot_create`, `org_create`), both raising above and throttling below
+  plan/global defaults. Active overrides for each account are also surfaced on
+  `/admin/accounts/`.
+- **Plan defaults (`billing_plan_definitions`)** edits
+  `max_creates_per_minute`, `max_creates_per_hour`, and
+  `max_starts_per_minute` (`>= 1`) for `payg`, `pro`, `max`, and `ultra` with
+  optimistic concurrency (`expected_updated_at`). Edits take effect immediately
+  in orchestration admission and on live `/pricing` via `GetPublicRates`.
+- **Live active windows (`rate_limit`)** displays current non-expired window
+  counters (key, limit name, subject/account, current count, effective cap and
+  source, and window reset time), ordered by utilization so accounts near or
+  hitting their cap appear first.
+- Every read and write requires a platform-administrator session (non-admins
+  and organization API keys receive `403 permission_denied`; dashboard form
+  actions enforce same-origin and CSRF validation), and every mutation commits
+  its `audit_logs` entry (`admin.rate_limit.*` /
+  `admin.billing.plan_definition_updated`) in the same database transaction.
+
+To set a per-user override in SQL directly:
 
 ```sql
 INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by)

@@ -6,6 +6,8 @@ use sqlx::PgPool;
 
 use super::*;
 
+mod rate_limits;
+
 use crate::test_database_support::TestDatabase;
 
 const ADMIN: &str = "quota-admin";

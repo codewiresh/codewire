@@ -312,6 +312,9 @@ pub(crate) struct PlanDefinitionView {
     pub(crate) max_disk_gib: String,
     pub(crate) max_concurrent_sandboxes: String,
     pub(crate) max_team_members: String,
+    pub(crate) max_creates_per_minute: String,
+    pub(crate) max_creates_per_hour: String,
+    pub(crate) max_starts_per_minute: String,
 }
 
 impl PlanDefinitionView {
@@ -336,6 +339,9 @@ pub(crate) struct PlanLimitsUpdate {
     pub(crate) max_disk_gib: i32,
     pub(crate) max_concurrent_sandboxes: Option<i32>,
     pub(crate) max_team_members: Option<i32>,
+    pub(crate) max_creates_per_minute: Option<i32>,
+    pub(crate) max_creates_per_hour: Option<i32>,
+    pub(crate) max_starts_per_minute: Option<i32>,
 }
 
 /// What the Pricing page shows.
@@ -441,6 +447,9 @@ pub(crate) async fn update_plan_definition(
         max_memory_gib: limits.max_memory_gib,
         max_disk_gib: limits.max_disk_gib,
         max_team_members: limits.max_team_members,
+        max_creates_per_minute: limits.max_creates_per_minute,
+        max_creates_per_hour: limits.max_creates_per_hour,
+        max_starts_per_minute: limits.max_starts_per_minute,
         ..Default::default()
     };
     let expected = request.expected_updated_at.get_or_insert_default();
@@ -489,6 +498,9 @@ fn plan_view(plan: PlanDefinition) -> PlanDefinitionView {
             .max_team_members
             .map(|value| value.to_string())
             .unwrap_or_default(),
+        max_creates_per_minute: plan.max_creates_per_minute.to_string(),
+        max_creates_per_hour: plan.max_creates_per_hour.to_string(),
+        max_starts_per_minute: plan.max_starts_per_minute.to_string(),
     }
 }
 

@@ -287,6 +287,10 @@ fn admin_routes() -> Router<AppState> {
             "/admin/accounts/_actions/unsuspend",
             post(admin::unsuspend_account),
         )
+        .route(
+            "/admin/accounts/_actions/rate-limit/clear",
+            post(admin::rate_limits::clear_user_override_from_accounts),
+        )
         .route("/admin/organizations", get(slash_redirect))
         .route("/admin/organizations/", get(admin::organizations))
         .route(
@@ -346,6 +350,28 @@ fn admin_routes() -> Router<AppState> {
         .route(
             "/admin/pricing/_actions/update-plan",
             post(admin::pricing::update_plan),
+        )
+        .route("/admin/rate-limits", get(slash_redirect))
+        .route("/admin/rate-limits/", get(admin::rate_limits::page))
+        .route(
+            "/admin/rate-limits/_actions/global/set",
+            post(admin::rate_limits::set_global),
+        )
+        .route(
+            "/admin/rate-limits/_actions/global/clear",
+            post(admin::rate_limits::clear_global),
+        )
+        .route(
+            "/admin/rate-limits/_actions/override/set",
+            post(admin::rate_limits::set_user_override),
+        )
+        .route(
+            "/admin/rate-limits/_actions/override/clear",
+            post(admin::rate_limits::clear_user_override),
+        )
+        .route(
+            "/admin/rate-limits/_actions/plan/update",
+            post(admin::rate_limits::update_plan),
         )
         .route("/admin/billing", get(slash_redirect))
         .route("/admin/billing/", get(admin::billing))

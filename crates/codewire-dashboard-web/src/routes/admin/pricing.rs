@@ -378,6 +378,9 @@ pub(in crate::routes) async fn update_plan(
         max_disk_gib,
         max_concurrent_sandboxes,
         max_team_members,
+        max_creates_per_minute: None,
+        max_creates_per_hour: None,
+        max_starts_per_minute: None,
     };
     match pricing::update_plan_definition(
         &state,

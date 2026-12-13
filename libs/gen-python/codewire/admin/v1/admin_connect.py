@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -123,6 +123,21 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def complete_node_maintenance(self, request: CompleteNodeMaintenanceRequest, ctx: RequestContext[CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse]) -> CompleteNodeMaintenanceResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def get_rate_limits(self, request: GetRateLimitsRequest, ctx: RequestContext[GetRateLimitsRequest, GetRateLimitsResponse]) -> GetRateLimitsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_global_rate_limit(self, request: SetGlobalRateLimitRequest, ctx: RequestContext[SetGlobalRateLimitRequest, SetGlobalRateLimitResponse]) -> SetGlobalRateLimitResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def clear_global_rate_limit(self, request: ClearGlobalRateLimitRequest, ctx: RequestContext[ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse]) -> ClearGlobalRateLimitResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_user_rate_limit_override(self, request: SetUserRateLimitOverrideRequest, ctx: RequestContext[SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse]) -> SetUserRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def clear_user_rate_limit_override(self, request: ClearUserRateLimitOverrideRequest, ctx: RequestContext[ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse]) -> ClearUserRateLimitOverrideResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -438,6 +453,56 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.complete_node_maintenance,
+                ),
+                "/codewire.admin.v1.AdminService/GetRateLimits": Endpoint.unary(
+                    method=MethodInfo(
+                        name="GetRateLimits",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=GetRateLimitsRequest,
+                        output=GetRateLimitsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.get_rate_limits,
+                ),
+                "/codewire.admin.v1.AdminService/SetGlobalRateLimit": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetGlobalRateLimit",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetGlobalRateLimitRequest,
+                        output=SetGlobalRateLimitResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_global_rate_limit,
+                ),
+                "/codewire.admin.v1.AdminService/ClearGlobalRateLimit": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ClearGlobalRateLimit",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ClearGlobalRateLimitRequest,
+                        output=ClearGlobalRateLimitResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.clear_global_rate_limit,
+                ),
+                "/codewire.admin.v1.AdminService/SetUserRateLimitOverride": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetUserRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetUserRateLimitOverrideRequest,
+                        output=SetUserRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_user_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/ClearUserRateLimitOverride": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ClearUserRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ClearUserRateLimitOverrideRequest,
+                        output=ClearUserRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.clear_user_rate_limit_override,
                 ),
             },
             interceptors=interceptors,
@@ -1103,6 +1168,108 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def get_rate_limits(
+        self,
+        request: GetRateLimitsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetRateLimitsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetRateLimits",
+                service_name="codewire.admin.v1.AdminService",
+                input=GetRateLimitsRequest,
+                output=GetRateLimitsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def set_global_rate_limit(
+        self,
+        request: SetGlobalRateLimitRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetGlobalRateLimitResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetGlobalRateLimit",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetGlobalRateLimitRequest,
+                output=SetGlobalRateLimitResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def clear_global_rate_limit(
+        self,
+        request: ClearGlobalRateLimitRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ClearGlobalRateLimitResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ClearGlobalRateLimit",
+                service_name="codewire.admin.v1.AdminService",
+                input=ClearGlobalRateLimitRequest,
+                output=ClearGlobalRateLimitResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def set_user_rate_limit_override(
+        self,
+        request: SetUserRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetUserRateLimitOverrideResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetUserRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetUserRateLimitOverrideRequest,
+                output=SetUserRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def clear_user_rate_limit_override(
+        self,
+        request: ClearUserRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ClearUserRateLimitOverrideResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ClearUserRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=ClearUserRateLimitOverrideRequest,
+                output=ClearUserRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class AdminServiceSync(Protocol):
     def get_stats(self, request: GetStatsRequest, ctx: RequestContext[GetStatsRequest, GetStatsResponse]) -> GetStatsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -1192,6 +1359,21 @@ class AdminServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def complete_node_maintenance(self, request: CompleteNodeMaintenanceRequest, ctx: RequestContext[CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse]) -> CompleteNodeMaintenanceResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def get_rate_limits(self, request: GetRateLimitsRequest, ctx: RequestContext[GetRateLimitsRequest, GetRateLimitsResponse]) -> GetRateLimitsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def set_global_rate_limit(self, request: SetGlobalRateLimitRequest, ctx: RequestContext[SetGlobalRateLimitRequest, SetGlobalRateLimitResponse]) -> SetGlobalRateLimitResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def clear_global_rate_limit(self, request: ClearGlobalRateLimitRequest, ctx: RequestContext[ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse]) -> ClearGlobalRateLimitResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def set_user_rate_limit_override(self, request: SetUserRateLimitOverrideRequest, ctx: RequestContext[SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse]) -> SetUserRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def clear_user_rate_limit_override(self, request: ClearUserRateLimitOverrideRequest, ctx: RequestContext[ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse]) -> ClearUserRateLimitOverrideResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -1505,6 +1687,56 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.complete_node_maintenance,
+                ),
+                "/codewire.admin.v1.AdminService/GetRateLimits": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="GetRateLimits",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=GetRateLimitsRequest,
+                        output=GetRateLimitsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.get_rate_limits,
+                ),
+                "/codewire.admin.v1.AdminService/SetGlobalRateLimit": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetGlobalRateLimit",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetGlobalRateLimitRequest,
+                        output=SetGlobalRateLimitResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_global_rate_limit,
+                ),
+                "/codewire.admin.v1.AdminService/ClearGlobalRateLimit": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ClearGlobalRateLimit",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ClearGlobalRateLimitRequest,
+                        output=ClearGlobalRateLimitResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.clear_global_rate_limit,
+                ),
+                "/codewire.admin.v1.AdminService/SetUserRateLimitOverride": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetUserRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetUserRateLimitOverrideRequest,
+                        output=SetUserRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_user_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/ClearUserRateLimitOverride": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ClearUserRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ClearUserRateLimitOverrideRequest,
+                        output=ClearUserRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.clear_user_rate_limit_override,
                 ),
             },
             interceptors=interceptors,
@@ -2135,6 +2367,103 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=CompleteNodeMaintenanceRequest,
                 output=CompleteNodeMaintenanceResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def get_rate_limits(
+        self,
+        request: GetRateLimitsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetRateLimitsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetRateLimits",
+                service_name="codewire.admin.v1.AdminService",
+                input=GetRateLimitsRequest,
+                output=GetRateLimitsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def set_global_rate_limit(
+        self,
+        request: SetGlobalRateLimitRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetGlobalRateLimitResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetGlobalRateLimit",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetGlobalRateLimitRequest,
+                output=SetGlobalRateLimitResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def clear_global_rate_limit(
+        self,
+        request: ClearGlobalRateLimitRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ClearGlobalRateLimitResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ClearGlobalRateLimit",
+                service_name="codewire.admin.v1.AdminService",
+                input=ClearGlobalRateLimitRequest,
+                output=ClearGlobalRateLimitResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def set_user_rate_limit_override(
+        self,
+        request: SetUserRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetUserRateLimitOverrideResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetUserRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetUserRateLimitOverrideRequest,
+                output=SetUserRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def clear_user_rate_limit_override(
+        self,
+        request: ClearUserRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ClearUserRateLimitOverrideResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ClearUserRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=ClearUserRateLimitOverrideRequest,
+                output=ClearUserRateLimitOverrideResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

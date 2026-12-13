@@ -217,6 +217,34 @@ service AdminService {
   // leaves pre-existing user- or idle-hibernated Sandboxes untouched.
   rpc CompleteNodeMaintenance(CompleteNodeMaintenanceRequest)
       returns (CompleteNodeMaintenanceResponse);
+
+  // GetRateLimits returns every configurable named rate limit in
+  // rate_limit::LIMITS with any global override, per-user overrides (optionally
+  // filtered by user query), matching users when searching, and active
+  // non-expired rate_limit window counts.
+  rpc GetRateLimits(GetRateLimitsRequest) returns (GetRateLimitsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // SetGlobalRateLimit sets or replaces a global rate_limit_settings override
+  // for one named limit in rate_limit::LIMITS and writes an audit entry.
+  rpc SetGlobalRateLimit(SetGlobalRateLimitRequest) returns (SetGlobalRateLimitResponse);
+
+  // ClearGlobalRateLimit removes a global rate_limit_settings override so the
+  // code or plan default applies again, and writes an audit entry if a row was
+  // removed.
+  rpc ClearGlobalRateLimit(ClearGlobalRateLimitRequest) returns (ClearGlobalRateLimitResponse);
+
+  // SetUserRateLimitOverride sets or replaces one user's per-user
+  // rate_limit_overrides row for a per-user limit in rate_limit::LIMITS and
+  // writes an audit entry.
+  rpc SetUserRateLimitOverride(SetUserRateLimitOverrideRequest)
+      returns (SetUserRateLimitOverrideResponse);
+
+  // ClearUserRateLimitOverride removes one user's per-user
+  // rate_limit_overrides row and writes an audit entry if a row was removed.
+  rpc ClearUserRateLimitOverride(ClearUserRateLimitOverrideRequest)
+      returns (ClearUserRateLimitOverrideResponse);
 }
 
 message GetStatsRequest {}
@@ -834,4 +862,104 @@ message CompleteNodeMaintenanceRequest {
 
 message CompleteNodeMaintenanceResponse {
   NodeMaintenanceRun run = 1;
+}
+
+message GetRateLimitsRequest {
+  // Optional substring filter matching user email, name, or id for per-user
+  // overrides and matching_users.
+  string user_query = 1;
+  // Maximum active rate_limit windows to return. Zero selects the default of
+  // 100; values above 500 are capped at 500.
+  int32 active_window_limit = 2;
+}
+
+message GlobalRateLimit {
+  string name = 1;
+  string key_prefix = 2;
+  int64 window_secs = 3;
+  int32 default_max = 4;
+  optional int32 paid_default_max = 5;
+  bool per_user = 6;
+  // Unset when no global rate_limit_settings row exists.
+  optional int32 override_max = 7;
+  optional string updated_by = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+message UserRateLimitOverride {
+  string user_id = 1;
+  string user_email = 2;
+  string user_name = 3;
+  string name = 4;
+  int32 max_requests = 5;
+  string updated_by = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message RateLimitUserMatch {
+  string user_id = 1;
+  string email = 2;
+  string name = 3;
+}
+
+message ActiveRateLimitWindow {
+  string key = 1;
+  string limit_name = 2;
+  string subject = 3;
+  optional string user_id = 4;
+  optional string user_email = 5;
+  int32 count = 6;
+  // Effective cap in force for this window, when known.
+  optional int32 effective_cap = 7;
+  // Where effective_cap came from: "user_override", "global_setting",
+  // "plan_default", "unlimited", "default", "fixed", or "unknown".
+  string cap_source = 8;
+  int64 window_secs = 9;
+  google.protobuf.Timestamp resets_at = 10;
+}
+
+message GetRateLimitsResponse {
+  repeated GlobalRateLimit global_limits = 1;
+  repeated UserRateLimitOverride user_overrides = 2;
+  repeated ActiveRateLimitWindow active_windows = 3;
+  repeated RateLimitUserMatch matching_users = 4;
+}
+
+message SetGlobalRateLimitRequest {
+  string name = 1;
+  int32 max_requests = 2;
+}
+
+message SetGlobalRateLimitResponse {
+  GlobalRateLimit limit = 1;
+}
+
+message ClearGlobalRateLimitRequest {
+  string name = 1;
+}
+
+message ClearGlobalRateLimitResponse {
+  string name = 1;
+  bool cleared = 2;
+}
+
+message SetUserRateLimitOverrideRequest {
+  string user_id = 1;
+  string name = 2;
+  int32 max_requests = 3;
+}
+
+message SetUserRateLimitOverrideResponse {
+  UserRateLimitOverride user_override = 1;
+}
+
+message ClearUserRateLimitOverrideRequest {
+  string user_id = 1;
+  string name = 2;
+}
+
+message ClearUserRateLimitOverrideResponse {
+  string user_id = 1;
+  string name = 2;
+  bool cleared = 3;
 }

@@ -138,6 +138,13 @@ dl.cw-stat-grid { margin: 0; }
 /* The GitHub and Google identities that sign in to an account (#4062). */
 .cw-access-identities { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 
+/* Admin rate limits: inline override editor and compact numeric inputs (#7540). */
+.cw-rate-limit-inline { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.cw-rate-limit-inline form { display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; }
+.cw-rate-limit-input { width: var(--control-width-sm); }
+.cw-rate-limit-plan-form + .cw-rate-limit-plan-form { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); }
+.cw-rate-limit-plan-form h3 { margin: 0; font-size: var(--text-body); font-weight: var(--weight-medium); }
+
 @media (max-width: 48rem) {
   .cw-payment-method { grid-template-columns: minmax(0, 1fr); justify-items: start; }
   /* A saved card keeps its menu on the right, so the menu opens on screen. */

@@ -345,6 +345,113 @@ async fn configured_billing_wire_contract() {
             .await
             .expect_err("a non-admin cannot change plan definitions");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+
+        // Global admin reads and edits plan sandbox rate limits (#7540).
+        let listed = catalog
+            .list_plan_definitions(ListPlanDefinitionsRequest::default())
+            .await
+            .expect("admin lists plan definitions")
+            .into_owned();
+        let pro = listed
+            .plans
+            .iter()
+            .find(|p| p.plan_key == "pro")
+            .expect("pro plan present");
+        assert_eq!(
+            (
+                pro.max_creates_per_minute,
+                pro.max_creates_per_hour,
+                pro.max_starts_per_minute,
+            ),
+            (120, 1200, 120),
+            "ListPlanDefinitions returns live billing_plan_definitions rate limits"
+        );
+        let updated = catalog
+            .update_plan_definition(UpdatePlanDefinitionRequest {
+                plan_key: "pro".into(),
+                max_concurrent_sandboxes: pro.max_concurrent_sandboxes,
+                max_vcpu: pro.max_vcpu,
+                max_memory_gib: pro.max_memory_gib,
+                max_disk_gib: pro.max_disk_gib,
+                max_team_members: pro.max_team_members,
+                expected_updated_at: pro.updated_at.clone(),
+                max_creates_per_minute: Some(150),
+                max_creates_per_hour: Some(1500),
+                max_starts_per_minute: Some(140),
+                ..Default::default()
+            })
+            .await
+            .expect("admin updates plan rate limits")
+            .into_owned()
+            .plan
+            .into_option()
+            .expect("updated plan returned");
+        assert_eq!(
+            (
+                updated.max_creates_per_minute,
+                updated.max_creates_per_hour,
+                updated.max_starts_per_minute,
+            ),
+            (150, 1500, 140)
+        );
+        let invalid = catalog
+            .update_plan_definition(UpdatePlanDefinitionRequest {
+                plan_key: "pro".into(),
+                max_concurrent_sandboxes: updated.max_concurrent_sandboxes,
+                max_vcpu: updated.max_vcpu,
+                max_memory_gib: updated.max_memory_gib,
+                max_disk_gib: updated.max_disk_gib,
+                max_team_members: updated.max_team_members,
+                expected_updated_at: updated.updated_at.clone(),
+                max_creates_per_minute: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect_err("zero plan rate limit must be refused");
+        assert_eq!(invalid.code, ErrorCode::InvalidArgument);
+        // Omitting rate-limit fields preserves the stored rate limits.
+        let preserved = catalog
+            .update_plan_definition(UpdatePlanDefinitionRequest {
+                plan_key: "pro".into(),
+                max_concurrent_sandboxes: updated.max_concurrent_sandboxes,
+                max_vcpu: updated.max_vcpu,
+                max_memory_gib: updated.max_memory_gib,
+                max_disk_gib: updated.max_disk_gib + 10,
+                max_team_members: updated.max_team_members,
+                expected_updated_at: updated.updated_at.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("resource edit without rate limits preserves rate limits")
+            .into_owned()
+            .plan
+            .into_option()
+            .expect("preserved plan returned");
+        assert_eq!(
+            (
+                preserved.max_creates_per_minute,
+                preserved.max_creates_per_hour,
+                preserved.max_starts_per_minute,
+            ),
+            (150, 1500, 140)
+        );
+        // Restore canonical pro values.
+        catalog
+            .update_plan_definition(UpdatePlanDefinitionRequest {
+                plan_key: "pro".into(),
+                max_concurrent_sandboxes: pro.max_concurrent_sandboxes,
+                max_vcpu: pro.max_vcpu,
+                max_memory_gib: pro.max_memory_gib,
+                max_disk_gib: pro.max_disk_gib,
+                max_team_members: pro.max_team_members,
+                expected_updated_at: preserved.updated_at.clone(),
+                max_creates_per_minute: Some(120),
+                max_creates_per_hour: Some(1200),
+                max_starts_per_minute: Some(120),
+                ..Default::default()
+            })
+            .await
+            .expect("restore pro plan limits");
     }
 }
 
@@ -695,4 +802,212 @@ async fn without_a_credential_billing_answers_only_its_public_reads() {
         .expect("POST GetPublicRates");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[CACHE_CONTROL], "no-store, private");
+}
+
+#[tokio::test]
+async fn admin_plan_definition_rate_limits_list_update_and_audit() {
+    let Some(database_url) = env::var("DATABASE_URL").ok().filter(|url| !url.is_empty()) else {
+        eprintln!("DATABASE_URL unset; skipping admin plan rate-limits wire contract test");
+        return;
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .expect("connect billing test database");
+    let base_url = serve_billing(pool.clone()).await;
+
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(&pool)
+        .await
+        .expect("uuid suffix");
+    let admin_id = format!("u_plan_rl_admin_{suffix}");
+    let user_id = format!("u_plan_rl_user_{suffix}");
+    let admin_token = format!("tok_admin_{suffix}");
+    let user_token = format!("tok_user_{suffix}");
+    sqlx::query(
+        "INSERT INTO users (id, email, name, is_admin, email_verified, enabled) \
+         VALUES ($1, $1 || '@example.test', 'Admin', true, true, true), \
+                ($2, $2 || '@example.test', 'User', false, true, true)",
+    )
+    .bind(&admin_id)
+    .bind(&user_id)
+    .execute(&pool)
+    .await
+    .expect("seed admin and non-admin users");
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, updated_at) \
+         VALUES ('s_a_' || $1, $2, encode(sha256(convert_to($3, 'UTF8')), 'hex'), NOW() + interval '1 hour', NOW(), NOW()), \
+                ('s_u_' || $1, $4, encode(sha256(convert_to($5, 'UTF8')), 'hex'), NOW() + interval '1 hour', NOW(), NOW())",
+    )
+    .bind(&suffix)
+    .bind(&admin_id)
+    .bind(&admin_token)
+    .bind(&user_id)
+    .bind(&user_token)
+    .execute(&pool)
+    .await
+    .expect("seed sessions");
+
+    let admin_client = BillingCatalogServiceClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(base_url.parse().expect("base URI"))
+            .with_default_timeout(SERVICE_HANG_GUARD)
+            .with_default_header(
+                reqwest::header::COOKIE,
+                format!("codewire.session_token={admin_token}"),
+            ),
+    );
+    let user_client = BillingCatalogServiceClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(base_url.parse().expect("base URI"))
+            .with_default_timeout(SERVICE_HANG_GUARD)
+            .with_default_header(
+                reqwest::header::COOKIE,
+                format!("codewire.session_token={user_token}"),
+            ),
+    );
+
+    let err = user_client
+        .list_plan_definitions(ListPlanDefinitionsRequest::default())
+        .await
+        .expect_err("non-admin cannot list plan definitions");
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    let listed = admin_client
+        .list_plan_definitions(ListPlanDefinitionsRequest::default())
+        .await
+        .expect("admin lists plan definitions")
+        .into_owned();
+    let pro = listed
+        .plans
+        .iter()
+        .find(|p| p.plan_key == "pro")
+        .expect("pro plan seeded");
+    assert_eq!(
+        (
+            pro.max_creates_per_minute,
+            pro.max_creates_per_hour,
+            pro.max_starts_per_minute,
+        ),
+        (120, 1200, 120)
+    );
+
+    let updated = admin_client
+        .update_plan_definition(UpdatePlanDefinitionRequest {
+            plan_key: "pro".into(),
+            max_concurrent_sandboxes: pro.max_concurrent_sandboxes,
+            max_vcpu: pro.max_vcpu,
+            max_memory_gib: pro.max_memory_gib,
+            max_disk_gib: pro.max_disk_gib,
+            max_team_members: pro.max_team_members,
+            expected_updated_at: pro.updated_at.clone(),
+            max_creates_per_minute: Some(150),
+            max_creates_per_hour: Some(1500),
+            max_starts_per_minute: Some(140),
+            ..Default::default()
+        })
+        .await
+        .expect("admin updates plan rate limits")
+        .into_owned()
+        .plan
+        .into_option()
+        .expect("updated plan returned");
+    assert_eq!(
+        (
+            updated.max_creates_per_minute,
+            updated.max_creates_per_hour,
+            updated.max_starts_per_minute,
+        ),
+        (150, 1500, 140)
+    );
+
+    let invalid = admin_client
+        .update_plan_definition(UpdatePlanDefinitionRequest {
+            plan_key: "pro".into(),
+            max_concurrent_sandboxes: updated.max_concurrent_sandboxes,
+            max_vcpu: updated.max_vcpu,
+            max_memory_gib: updated.max_memory_gib,
+            max_disk_gib: updated.max_disk_gib,
+            max_team_members: updated.max_team_members,
+            expected_updated_at: updated.updated_at.clone(),
+            max_creates_per_minute: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect_err("zero rate limit refused");
+    assert_eq!(invalid.code, ErrorCode::InvalidArgument);
+
+    let preserved = admin_client
+        .update_plan_definition(UpdatePlanDefinitionRequest {
+            plan_key: "pro".into(),
+            max_concurrent_sandboxes: updated.max_concurrent_sandboxes,
+            max_vcpu: updated.max_vcpu,
+            max_memory_gib: updated.max_memory_gib,
+            max_disk_gib: updated.max_disk_gib + 10,
+            max_team_members: updated.max_team_members,
+            expected_updated_at: updated.updated_at.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("resource edit preserves rate limits")
+        .into_owned()
+        .plan
+        .into_option()
+        .expect("preserved plan returned");
+    assert_eq!(
+        (
+            preserved.max_creates_per_minute,
+            preserved.max_creates_per_hour,
+            preserved.max_starts_per_minute,
+        ),
+        (150, 1500, 140)
+    );
+
+    let audit_meta: serde_json::Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_logs \
+          WHERE user_id = $1 AND action = 'admin.billing.plan_definition_updated' \
+          ORDER BY timestamp ASC, id ASC LIMIT 1",
+    )
+    .bind(&admin_id)
+    .fetch_one(&pool)
+    .await
+    .expect("plan rate-limit audit entry written");
+    assert_eq!(audit_meta["plan_key"], "pro");
+    assert_eq!(
+        audit_meta["limits"]["max_creates_per_minute"]["previous_value"],
+        120
+    );
+    assert_eq!(audit_meta["limits"]["max_creates_per_minute"]["value"], 150);
+    assert_eq!(audit_meta["limits"]["max_creates_per_hour"]["value"], 1500);
+    assert_eq!(audit_meta["limits"]["max_starts_per_minute"]["value"], 140);
+
+    // Restore canonical pro values and clean up synthetic rows.
+    admin_client
+        .update_plan_definition(UpdatePlanDefinitionRequest {
+            plan_key: "pro".into(),
+            max_concurrent_sandboxes: pro.max_concurrent_sandboxes,
+            max_vcpu: pro.max_vcpu,
+            max_memory_gib: pro.max_memory_gib,
+            max_disk_gib: pro.max_disk_gib,
+            max_team_members: pro.max_team_members,
+            expected_updated_at: preserved.updated_at.clone(),
+            max_creates_per_minute: Some(120),
+            max_creates_per_hour: Some(1200),
+            max_starts_per_minute: Some(120),
+            ..Default::default()
+        })
+        .await
+        .expect("restore pro plan");
+    sqlx::query("DELETE FROM audit_logs WHERE user_id = $1")
+        .bind(&admin_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup audit_logs");
+    sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(&admin_id)
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup synthetic users");
 }

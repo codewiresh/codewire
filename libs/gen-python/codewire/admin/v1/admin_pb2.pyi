@@ -874,3 +874,159 @@ class CompleteNodeMaintenanceResponse(_message.Message):
     RUN_FIELD_NUMBER: _ClassVar[int]
     run: NodeMaintenanceRun
     def __init__(self, run: _Optional[_Union[NodeMaintenanceRun, _Mapping]] = ...) -> None: ...
+
+class GetRateLimitsRequest(_message.Message):
+    __slots__ = ("user_query", "active_window_limit")
+    USER_QUERY_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_WINDOW_LIMIT_FIELD_NUMBER: _ClassVar[int]
+    user_query: str
+    active_window_limit: int
+    def __init__(self, user_query: _Optional[str] = ..., active_window_limit: _Optional[int] = ...) -> None: ...
+
+class GlobalRateLimit(_message.Message):
+    __slots__ = ("name", "key_prefix", "window_secs", "default_max", "paid_default_max", "per_user", "override_max", "updated_by", "updated_at")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    KEY_PREFIX_FIELD_NUMBER: _ClassVar[int]
+    WINDOW_SECS_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_MAX_FIELD_NUMBER: _ClassVar[int]
+    PAID_DEFAULT_MAX_FIELD_NUMBER: _ClassVar[int]
+    PER_USER_FIELD_NUMBER: _ClassVar[int]
+    OVERRIDE_MAX_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_BY_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    key_prefix: str
+    window_secs: int
+    default_max: int
+    paid_default_max: int
+    per_user: bool
+    override_max: int
+    updated_by: str
+    updated_at: _timestamp_pb2.Timestamp
+    def __init__(self, name: _Optional[str] = ..., key_prefix: _Optional[str] = ..., window_secs: _Optional[int] = ..., default_max: _Optional[int] = ..., paid_default_max: _Optional[int] = ..., per_user: _Optional[bool] = ..., override_max: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class UserRateLimitOverride(_message.Message):
+    __slots__ = ("user_id", "user_email", "user_name", "name", "max_requests", "updated_by", "updated_at")
+    USER_ID_FIELD_NUMBER: _ClassVar[int]
+    USER_EMAIL_FIELD_NUMBER: _ClassVar[int]
+    USER_NAME_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MAX_REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_BY_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    user_id: str
+    user_email: str
+    user_name: str
+    name: str
+    max_requests: int
+    updated_by: str
+    updated_at: _timestamp_pb2.Timestamp
+    def __init__(self, user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., user_name: _Optional[str] = ..., name: _Optional[str] = ..., max_requests: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class RateLimitUserMatch(_message.Message):
+    __slots__ = ("user_id", "email", "name")
+    USER_ID_FIELD_NUMBER: _ClassVar[int]
+    EMAIL_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    user_id: str
+    email: str
+    name: str
+    def __init__(self, user_id: _Optional[str] = ..., email: _Optional[str] = ..., name: _Optional[str] = ...) -> None: ...
+
+class ActiveRateLimitWindow(_message.Message):
+    __slots__ = ("key", "limit_name", "subject", "user_id", "user_email", "count", "effective_cap", "cap_source", "window_secs", "resets_at")
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_NAME_FIELD_NUMBER: _ClassVar[int]
+    SUBJECT_FIELD_NUMBER: _ClassVar[int]
+    USER_ID_FIELD_NUMBER: _ClassVar[int]
+    USER_EMAIL_FIELD_NUMBER: _ClassVar[int]
+    COUNT_FIELD_NUMBER: _ClassVar[int]
+    EFFECTIVE_CAP_FIELD_NUMBER: _ClassVar[int]
+    CAP_SOURCE_FIELD_NUMBER: _ClassVar[int]
+    WINDOW_SECS_FIELD_NUMBER: _ClassVar[int]
+    RESETS_AT_FIELD_NUMBER: _ClassVar[int]
+    key: str
+    limit_name: str
+    subject: str
+    user_id: str
+    user_email: str
+    count: int
+    effective_cap: int
+    cap_source: str
+    window_secs: int
+    resets_at: _timestamp_pb2.Timestamp
+    def __init__(self, key: _Optional[str] = ..., limit_name: _Optional[str] = ..., subject: _Optional[str] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., count: _Optional[int] = ..., effective_cap: _Optional[int] = ..., cap_source: _Optional[str] = ..., window_secs: _Optional[int] = ..., resets_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class GetRateLimitsResponse(_message.Message):
+    __slots__ = ("global_limits", "user_overrides", "active_windows", "matching_users")
+    GLOBAL_LIMITS_FIELD_NUMBER: _ClassVar[int]
+    USER_OVERRIDES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_WINDOWS_FIELD_NUMBER: _ClassVar[int]
+    MATCHING_USERS_FIELD_NUMBER: _ClassVar[int]
+    global_limits: _containers.RepeatedCompositeFieldContainer[GlobalRateLimit]
+    user_overrides: _containers.RepeatedCompositeFieldContainer[UserRateLimitOverride]
+    active_windows: _containers.RepeatedCompositeFieldContainer[ActiveRateLimitWindow]
+    matching_users: _containers.RepeatedCompositeFieldContainer[RateLimitUserMatch]
+    def __init__(self, global_limits: _Optional[_Iterable[_Union[GlobalRateLimit, _Mapping]]] = ..., user_overrides: _Optional[_Iterable[_Union[UserRateLimitOverride, _Mapping]]] = ..., active_windows: _Optional[_Iterable[_Union[ActiveRateLimitWindow, _Mapping]]] = ..., matching_users: _Optional[_Iterable[_Union[RateLimitUserMatch, _Mapping]]] = ...) -> None: ...
+
+class SetGlobalRateLimitRequest(_message.Message):
+    __slots__ = ("name", "max_requests")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MAX_REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    max_requests: int
+    def __init__(self, name: _Optional[str] = ..., max_requests: _Optional[int] = ...) -> None: ...
+
+class SetGlobalRateLimitResponse(_message.Message):
+    __slots__ = ("limit",)
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    limit: GlobalRateLimit
+    def __init__(self, limit: _Optional[_Union[GlobalRateLimit, _Mapping]] = ...) -> None: ...
+
+class ClearGlobalRateLimitRequest(_message.Message):
+    __slots__ = ("name",)
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    def __init__(self, name: _Optional[str] = ...) -> None: ...
+
+class ClearGlobalRateLimitResponse(_message.Message):
+    __slots__ = ("name", "cleared")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    CLEARED_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    cleared: bool
+    def __init__(self, name: _Optional[str] = ..., cleared: _Optional[bool] = ...) -> None: ...
+
+class SetUserRateLimitOverrideRequest(_message.Message):
+    __slots__ = ("user_id", "name", "max_requests")
+    USER_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MAX_REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    user_id: str
+    name: str
+    max_requests: int
+    def __init__(self, user_id: _Optional[str] = ..., name: _Optional[str] = ..., max_requests: _Optional[int] = ...) -> None: ...
+
+class SetUserRateLimitOverrideResponse(_message.Message):
+    __slots__ = ("user_override",)
+    USER_OVERRIDE_FIELD_NUMBER: _ClassVar[int]
+    user_override: UserRateLimitOverride
+    def __init__(self, user_override: _Optional[_Union[UserRateLimitOverride, _Mapping]] = ...) -> None: ...
+
+class ClearUserRateLimitOverrideRequest(_message.Message):
+    __slots__ = ("user_id", "name")
+    USER_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    user_id: str
+    name: str
+    def __init__(self, user_id: _Optional[str] = ..., name: _Optional[str] = ...) -> None: ...
+
+class ClearUserRateLimitOverrideResponse(_message.Message):
+    __slots__ = ("user_id", "name", "cleared")
+    USER_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    CLEARED_FIELD_NUMBER: _ClassVar[int]
+    user_id: str
+    name: str
+    cleared: bool
+    def __init__(self, user_id: _Optional[str] = ..., name: _Optional[str] = ..., cleared: _Optional[bool] = ...) -> None: ...

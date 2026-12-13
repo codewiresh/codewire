@@ -876,6 +876,7 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
         ('href="/admin/feedback/"', 'href="#admin-feedback"'),
         ('href="/admin/billing/"', 'href="#admin-billing"'),
         ('href="/admin/pricing/"', 'href="admin-pricing.html"'),
+        ('href="/admin/rate-limits/"', 'href="admin-rate-limits.html"'),
     ):
         out = out.replace(prod_href, local_href)
 

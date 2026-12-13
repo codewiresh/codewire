@@ -11,6 +11,7 @@ use connectrpc::RequestContext;
 pub mod access_profiles;
 pub mod account;
 pub mod admin;
+mod admin_rate_limits;
 pub mod api_keys;
 pub mod assistant_channels;
 pub mod audit;

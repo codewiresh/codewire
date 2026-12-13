@@ -43,6 +43,7 @@ pub(super) mod feedback;
 pub(super) mod organization_delete;
 pub(super) mod organization_features;
 pub(super) mod pricing;
+pub(super) mod rate_limits;
 
 const ADMIN_PATH: &str = "/admin/";
 const ACCOUNTS_PATH: &str = "/admin/accounts/";
@@ -1247,6 +1248,7 @@ fn account_message(value: &str) -> &'static str {
         }
         "account-disabled" => "Account disabled.",
         "verification-sent" => "Verification email sent. The link works for 24 hours.",
+        "rate-limit-override-cleared" => "Per-user rate-limit override removed.",
         _ => account_suspension::message(value),
     }
 }
@@ -1265,6 +1267,7 @@ fn account_error(value: &str) -> &'static str {
         "email-bounced" => "Email to that address bounced.",
         "email-marked-as-spam" => "Email to that address was marked as spam.",
         "unavailable" => "Account access is temporarily unavailable.",
+        "rate-limit-invalid" => "That rate-limit override could not be changed.",
         _ => account_suspension::error(value),
     }
 }

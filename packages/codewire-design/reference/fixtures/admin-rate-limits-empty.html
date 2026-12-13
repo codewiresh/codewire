@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Admin, rate limits empty fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/billing-admin.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-route="admin" data-dashboard-app>
+<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>rate-limits</strong></div></header><div class="cw-main-inner"><div class="cw-page cw-admin-stack">
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Rate limits</h1><p>Inspect and adjust global limits, per-user overrides, plan defaults, and live active windows.</p></div></header>
+
+        <section class="cw-section" aria-labelledby="global-limits-heading">
+          <header class="cw-section-header"><div><h2 id="global-limits-heading" class="cw-section-title">Global limits</h2><p class="cw-section-description">Configurable limits in <code>rate_limit::LIMITS</code>. Setting 0 blocks the action; fixed security caps cannot be overridden.</p></div></header>
+          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Limit</th><th scope="col">Window</th><th scope="col">Code default</th><th scope="col">Global override</th><th scope="col">Updated</th><th scope="col">Actions</th></tr></thead><tbody>
+            <tr>
+              <td><code>sandbox_create</code> <span class="cw-badge">Per user</span></td>
+              <td>1 min</td>
+              <td>10 (paid: 120)</td>
+              <td><span class="cw-muted">Default</span></td>
+              <td><span class="cw-muted">—</span></td>
+              <td><div class="cw-rate-limit-inline"><form method="post" action="/admin/rate-limits/_actions/global/set"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="name" value="sandbox_create"><label class="cw-sr-only" for="global-limit-sandbox_create">Max requests for sandbox_create</label><input class="cw-input cw-input--small cw-rate-limit-input" id="global-limit-sandbox_create" name="max_requests" type="number" min="0" step="1" value="10" required><button class="cw-button cw-button--small" type="submit">Save</button></form></div></td>
+            </tr>
+          </tbody></table></div>
+        </section>
+
+        <section class="cw-section" aria-labelledby="user-overrides-heading">
+          <header class="cw-section-header"><div><h2 id="user-overrides-heading" class="cw-section-title">Per-user overrides</h2><p class="cw-section-description">Override per-user limits for an individual account to raise capacity or throttle abuse.</p></div></header>
+          <div class="cw-admin-section">
+            <form class="cw-filter-form" method="get" action="/admin/rate-limits/">
+              <div class="cw-field"><label class="cw-label" for="rate-limit-user-search">Filter or search user</label><input class="cw-input" id="rate-limit-user-search" name="q" type="search" value="" placeholder="Email, name, or user ID"></div>
+              <button class="cw-button cw-button--outline" type="submit">Search</button>
+            </form>
+            <p class="cw-muted">No active per-user overrides.</p>
+          </div>
+        </section>
+
+        <section class="cw-section" aria-labelledby="live-usage-heading">
+          <header class="cw-section-header"><div><h2 id="live-usage-heading" class="cw-section-title">Live active windows</h2><p class="cw-section-description">Active non-expired <code>rate_limit</code> counters ordered by utilization.</p></div></header>
+          <p class="cw-muted">No active rate-limit windows right now.</p>
+        </section>
+</div></div></main>
+</body>
+</html>

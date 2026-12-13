@@ -16,7 +16,8 @@ mod mesh_network;
 mod profile_delivery;
 
 pub(crate) use account_access::{
-    AccountAccessView, AccountDeletionOffer, AccountOrganizationView, LinkedIdentityView,
+    AccountAccessView, AccountDeletionOffer, AccountOrganizationView, AccountRateLimitOverrideView,
+    LinkedIdentityView,
 };
 pub(crate) use invitation::{
     InvitationOpenSubmission, InvitationPageView, InvitationState, InvitationView,

@@ -8,8 +8,10 @@ use crate::admin_connect::FeedbackRow;
 use crate::admin_connect::FeedbackSenderView;
 use crate::admin_connect::QuotaView;
 use crate::admin_connect::pricing::PricingPageView;
+use crate::admin_connect::rate_limits::RateLimitsPageView;
 use crate::admin_organization_deletion::AdminOrganizationDeletionView;
 use crate::view::AccountAccessView;
+use crate::view::AccountRateLimitOverrideView;
 use crate::view::AdminAccountDeletionView;
 use crate::view::DashboardView;
 use askama::Template;
@@ -54,6 +56,9 @@ pub(crate) struct AdminAccountsTemplate<'a> {
     pub(crate) accounts: &'a [AccountAccessView],
     /// Narrowed to one account, as from a feedback row.
     pub(crate) one_account: bool,
+    pub(crate) account_filter_id: &'a str,
+    pub(crate) rate_limit_overrides: &'a [AccountRateLimitOverrideView],
+    pub(crate) rate_limit_overrides_unavailable: bool,
     pub(crate) filter: &'a str,
     pub(crate) total_count: usize,
     pub(crate) waiting_count: usize,
@@ -116,4 +121,11 @@ pub(crate) struct AdminBillingTemplate<'a> {
 pub(crate) struct AdminPricingTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) page: &'a PricingPageView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-rate-limits.html")]
+pub(crate) struct AdminRateLimitsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a RateLimitsPageView,
 }

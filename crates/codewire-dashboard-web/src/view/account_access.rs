@@ -24,6 +24,7 @@ pub(crate) struct AccountAccessView {
     pub(crate) created_at: String,
     pub(crate) identities: Vec<LinkedIdentityView>,
     pub(crate) organizations: Vec<AccountOrganizationView>,
+    pub(crate) rate_limit_overrides: Vec<AccountRateLimitOverrideView>,
     pub(crate) deletion: AccountDeletionOffer,
 }
 
@@ -39,6 +40,19 @@ pub(crate) struct AccountOrganizationView {
     pub(crate) name: String,
     pub(crate) slug: String,
     pub(crate) billing_summary: String,
+}
+
+/// One active per-user rate-limit override surfaced on Admin → Accounts (#7540).
+#[derive(Debug, Clone)]
+pub(crate) struct AccountRateLimitOverrideView {
+    pub(crate) user_id: String,
+    pub(crate) user_email: String,
+    pub(crate) display_name: String,
+    pub(crate) name: String,
+    pub(crate) max_requests: i32,
+    pub(crate) updated_by: String,
+    pub(crate) updated_at_iso: String,
+    pub(crate) updated_display: String,
 }
 
 /// Whether an account row offers "Delete account" (#4541).

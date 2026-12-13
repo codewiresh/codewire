@@ -31,6 +31,7 @@ use crate::{
 
 mod billing_catalog;
 pub(crate) mod pricing;
+pub(crate) mod rate_limits;
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 

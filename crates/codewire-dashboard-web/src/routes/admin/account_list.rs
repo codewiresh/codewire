@@ -12,13 +12,17 @@ use super::{
     AdminQuery, account_error, account_message, admin_context,
 };
 use crate::{
+    admin_connect::rate_limits as admin_rate_limits,
     error::WebError,
     raw_auth::{append_session_cookies, get_json},
     response::{error_page, login_redirect, render_page},
     security::{csrf_cookie, new_csrf_token, page_csrf_token, with_csrf_cookie},
     state::AppState,
     templates::AdminAccountsTemplate,
-    view::{AccountAccessView, AccountDeletionOffer, AccountOrganizationView, LinkedIdentityView},
+    view::{
+        AccountAccessView, AccountDeletionOffer, AccountOrganizationView,
+        AccountRateLimitOverrideView, LinkedIdentityView,
+    },
 };
 
 pub(in crate::routes) async fn list(
@@ -42,7 +46,8 @@ pub(in crate::routes) async fn list(
         ),
         None => "/api/admin/accounts".to_owned(),
     };
-    let identity = match get_json::<AccountAccessListResponse>(&state, &path, cookie).await {
+    let identity = match get_json::<AccountAccessListResponse>(&state, &path, cookie.clone()).await
+    {
         Ok(identity) => identity,
         Err(()) => return error_page(WebError::IdentityUnavailable),
     };
@@ -83,7 +88,7 @@ pub(in crate::routes) async fn list(
     } else {
         normalize_filter(&query.filter)
     };
-    let accounts = all_accounts
+    let mut accounts = all_accounts
         .into_iter()
         .filter(|row| match filter {
             "waiting" => is_waiting_activation(row),
@@ -91,6 +96,49 @@ pub(in crate::routes) async fn list(
             _ => true,
         })
         .collect::<Vec<_>>();
+    let (rate_limit_overrides, rate_limit_overrides_unavailable) =
+        match admin_rate_limits::get_rate_limits(
+            &state,
+            cookie,
+            account.unwrap_or_default().to_owned(),
+            1,
+        )
+        .await
+        {
+            Ok(overview) => {
+                let visible_ids: std::collections::HashSet<&str> =
+                    accounts.iter().map(|row| row.id.as_str()).collect();
+                let mut by_user: std::collections::HashMap<
+                    String,
+                    Vec<AccountRateLimitOverrideView>,
+                > = std::collections::HashMap::new();
+                let mut visible_overrides = Vec::new();
+                for item in overview.user_overrides {
+                    if !visible_ids.contains(item.user_id.as_str()) {
+                        continue;
+                    }
+                    let view = AccountRateLimitOverrideView {
+                        user_id: item.user_id.clone(),
+                        user_email: item.user_email,
+                        display_name: item.display_name,
+                        name: item.name,
+                        max_requests: item.max_requests,
+                        updated_by: item.updated_by,
+                        updated_at_iso: item.updated_at_iso,
+                        updated_display: item.updated_display,
+                    };
+                    by_user.entry(item.user_id).or_default().push(view.clone());
+                    visible_overrides.push(view);
+                }
+                for row in &mut accounts {
+                    if let Some(list) = by_user.remove(&row.id) {
+                        row.rate_limit_overrides = list;
+                    }
+                }
+                (visible_overrides, false)
+            }
+            Err(_) => (Vec::new(), true),
+        };
     let message = deletion_started(&query, &accounts)
         .unwrap_or_else(|| account_message(&query.message).to_owned());
     // A session the IdP changed gets a new token, and the forms render with
@@ -105,6 +153,9 @@ pub(in crate::routes) async fn list(
             view: &dashboard,
             accounts: &accounts,
             one_account: account.is_some(),
+            account_filter_id: account.unwrap_or_default(),
+            rate_limit_overrides: &rate_limit_overrides,
+            rate_limit_overrides_unavailable,
             filter,
             total_count,
             waiting_count,
@@ -203,6 +254,7 @@ fn account_access_view(account: &AccountAccessResponse, own_id: &str) -> Account
                 billing_summary: account_org_billing_summary(org),
             })
             .collect(),
+        rate_limit_overrides: Vec::new(),
         deletion: if account.id == own_id {
             AccountDeletionOffer::OwnAccount
         } else if account.deleting {
@@ -297,6 +349,7 @@ mod tests {
                 created_at: String::new(),
                 identities: Vec::new(),
                 organizations: Vec::new(),
+                rate_limit_overrides: Vec::new(),
                 deletion: AccountDeletionOffer::Offered,
             };
         let mut rows = vec![

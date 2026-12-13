@@ -347,6 +347,42 @@ pub const LIMITS: &[Limit] = &[
     INVITATION_LOOKUP,
 ];
 
+/// Fixed security and operational limits that no admin setting or override may
+/// raise or disable. Listed only so live window inspection knows their window
+/// and fixed cap.
+pub const FIXED_LIMITS: &[Limit] = &[
+    ENVIRONMENT_RESTORE,
+    ADMIN_ACCOUNT_DELETE,
+    ADMIN_ORGANIZATION_DELETE,
+    USER_TOKEN_ISSUE,
+    CARD_SETUP_ORGANIZATION,
+    CARD_SETUP_USER,
+    OPERATOR_NOTICE,
+    OPERATOR_FEEDBACK_NOTICE,
+    OPERATOR_PURCHASE_NOTICE,
+    API_KEY_REFUSED_AUDIT,
+    AUDIT_GROUPED_READ,
+];
+
+/// Looks up one admin-configurable limit in [`LIMITS`] by its canonical name.
+/// Fixed security caps outside [`LIMITS`] always return `None`.
+pub fn configurable_limit(name: &str) -> Option<&'static Limit> {
+    LIMITS.iter().find(|limit| limit.name == name)
+}
+
+/// Looks up any known limit by its `rate_limit.key` prefix, returning the
+/// limit definition and whether it is admin-configurable (`true` for
+/// [`LIMITS`], `false` for [`FIXED_LIMITS`]).
+pub fn limit_by_key_prefix(key_prefix: &str) -> Option<(&'static Limit, bool)> {
+    if let Some(limit) = LIMITS.iter().find(|limit| limit.key_prefix == key_prefix) {
+        return Some((limit, true));
+    }
+    FIXED_LIMITS
+        .iter()
+        .find(|limit| limit.key_prefix == key_prefix)
+        .map(|limit| (limit, false))
+}
+
 /// What [`consume`] decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decision {
@@ -736,5 +772,24 @@ mod tests {
         assert_eq!(SANDBOX_START.default_max_for_tier(DefaultTier::Paid), 10);
         assert_eq!(SNAPSHOT_CREATE.default_max_for_tier(DefaultTier::Paid), 10);
         assert_eq!(ORG_CREATE.default_max_for_tier(DefaultTier::Paid), 5);
+    }
+
+    #[test]
+    fn configurable_limit_excludes_fixed_security_caps_while_prefix_lookup_resolves_both() {
+        for limit in LIMITS {
+            assert_eq!(configurable_limit(limit.name), Some(limit));
+            assert_eq!(limit_by_key_prefix(limit.key_prefix), Some((limit, true)));
+        }
+        for fixed in FIXED_LIMITS {
+            assert_eq!(
+                configurable_limit(fixed.name),
+                None,
+                "fixed limit {} must not be configurable",
+                fixed.name
+            );
+            assert_eq!(limit_by_key_prefix(fixed.key_prefix), Some((fixed, false)));
+        }
+        assert_eq!(configurable_limit("unknown_limit"), None);
+        assert_eq!(limit_by_key_prefix("unknown_prefix"), None);
     }
 }

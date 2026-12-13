@@ -122,6 +122,21 @@ const (
 	// AdminServiceCompleteNodeMaintenanceProcedure is the fully-qualified name of the AdminService's
 	// CompleteNodeMaintenance RPC.
 	AdminServiceCompleteNodeMaintenanceProcedure = "/codewire.admin.v1.AdminService/CompleteNodeMaintenance"
+	// AdminServiceGetRateLimitsProcedure is the fully-qualified name of the AdminService's
+	// GetRateLimits RPC.
+	AdminServiceGetRateLimitsProcedure = "/codewire.admin.v1.AdminService/GetRateLimits"
+	// AdminServiceSetGlobalRateLimitProcedure is the fully-qualified name of the AdminService's
+	// SetGlobalRateLimit RPC.
+	AdminServiceSetGlobalRateLimitProcedure = "/codewire.admin.v1.AdminService/SetGlobalRateLimit"
+	// AdminServiceClearGlobalRateLimitProcedure is the fully-qualified name of the AdminService's
+	// ClearGlobalRateLimit RPC.
+	AdminServiceClearGlobalRateLimitProcedure = "/codewire.admin.v1.AdminService/ClearGlobalRateLimit"
+	// AdminServiceSetUserRateLimitOverrideProcedure is the fully-qualified name of the AdminService's
+	// SetUserRateLimitOverride RPC.
+	AdminServiceSetUserRateLimitOverrideProcedure = "/codewire.admin.v1.AdminService/SetUserRateLimitOverride"
+	// AdminServiceClearUserRateLimitOverrideProcedure is the fully-qualified name of the AdminService's
+	// ClearUserRateLimitOverride RPC.
+	AdminServiceClearUserRateLimitOverrideProcedure = "/codewire.admin.v1.AdminService/ClearUserRateLimitOverride"
 )
 
 // AdminServiceClient is a client for the codewire.admin.v1.AdminService service.
@@ -254,6 +269,25 @@ type AdminServiceClient interface {
 	// maintenance run that is still hibernated with reason 'maintenance', and
 	// leaves pre-existing user- or idle-hibernated Sandboxes untouched.
 	CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error)
+	// GetRateLimits returns every configurable named rate limit in
+	// rate_limit::LIMITS with any global override, per-user overrides (optionally
+	// filtered by user query), matching users when searching, and active
+	// non-expired rate_limit window counts.
+	GetRateLimits(context.Context, *connect.Request[v1.GetRateLimitsRequest]) (*connect.Response[v1.GetRateLimitsResponse], error)
+	// SetGlobalRateLimit sets or replaces a global rate_limit_settings override
+	// for one named limit in rate_limit::LIMITS and writes an audit entry.
+	SetGlobalRateLimit(context.Context, *connect.Request[v1.SetGlobalRateLimitRequest]) (*connect.Response[v1.SetGlobalRateLimitResponse], error)
+	// ClearGlobalRateLimit removes a global rate_limit_settings override so the
+	// code or plan default applies again, and writes an audit entry if a row was
+	// removed.
+	ClearGlobalRateLimit(context.Context, *connect.Request[v1.ClearGlobalRateLimitRequest]) (*connect.Response[v1.ClearGlobalRateLimitResponse], error)
+	// SetUserRateLimitOverride sets or replaces one user's per-user
+	// rate_limit_overrides row for a per-user limit in rate_limit::LIMITS and
+	// writes an audit entry.
+	SetUserRateLimitOverride(context.Context, *connect.Request[v1.SetUserRateLimitOverrideRequest]) (*connect.Response[v1.SetUserRateLimitOverrideResponse], error)
+	// ClearUserRateLimitOverride removes one user's per-user
+	// rate_limit_overrides row and writes an audit entry if a row was removed.
+	ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error)
 }
 
 // NewAdminServiceClient constructs a client for the codewire.admin.v1.AdminService service. By
@@ -460,6 +494,37 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("CompleteNodeMaintenance")),
 			connect.WithClientOptions(opts...),
 		),
+		getRateLimits: connect.NewClient[v1.GetRateLimitsRequest, v1.GetRateLimitsResponse](
+			httpClient,
+			baseURL+AdminServiceGetRateLimitsProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("GetRateLimits")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		setGlobalRateLimit: connect.NewClient[v1.SetGlobalRateLimitRequest, v1.SetGlobalRateLimitResponse](
+			httpClient,
+			baseURL+AdminServiceSetGlobalRateLimitProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetGlobalRateLimit")),
+			connect.WithClientOptions(opts...),
+		),
+		clearGlobalRateLimit: connect.NewClient[v1.ClearGlobalRateLimitRequest, v1.ClearGlobalRateLimitResponse](
+			httpClient,
+			baseURL+AdminServiceClearGlobalRateLimitProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ClearGlobalRateLimit")),
+			connect.WithClientOptions(opts...),
+		),
+		setUserRateLimitOverride: connect.NewClient[v1.SetUserRateLimitOverrideRequest, v1.SetUserRateLimitOverrideResponse](
+			httpClient,
+			baseURL+AdminServiceSetUserRateLimitOverrideProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetUserRateLimitOverride")),
+			connect.WithClientOptions(opts...),
+		),
+		clearUserRateLimitOverride: connect.NewClient[v1.ClearUserRateLimitOverrideRequest, v1.ClearUserRateLimitOverrideResponse](
+			httpClient,
+			baseURL+AdminServiceClearUserRateLimitOverrideProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ClearUserRateLimitOverride")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -495,6 +560,11 @@ type adminServiceClient struct {
 	prepareNodeMaintenance            *connect.Client[v1.PrepareNodeMaintenanceRequest, v1.PrepareNodeMaintenanceResponse]
 	getNodeMaintenanceStatus          *connect.Client[v1.GetNodeMaintenanceStatusRequest, v1.GetNodeMaintenanceStatusResponse]
 	completeNodeMaintenance           *connect.Client[v1.CompleteNodeMaintenanceRequest, v1.CompleteNodeMaintenanceResponse]
+	getRateLimits                     *connect.Client[v1.GetRateLimitsRequest, v1.GetRateLimitsResponse]
+	setGlobalRateLimit                *connect.Client[v1.SetGlobalRateLimitRequest, v1.SetGlobalRateLimitResponse]
+	clearGlobalRateLimit              *connect.Client[v1.ClearGlobalRateLimitRequest, v1.ClearGlobalRateLimitResponse]
+	setUserRateLimitOverride          *connect.Client[v1.SetUserRateLimitOverrideRequest, v1.SetUserRateLimitOverrideResponse]
+	clearUserRateLimitOverride        *connect.Client[v1.ClearUserRateLimitOverrideRequest, v1.ClearUserRateLimitOverrideResponse]
 }
 
 // GetStats calls codewire.admin.v1.AdminService.GetStats.
@@ -659,6 +729,31 @@ func (c *adminServiceClient) CompleteNodeMaintenance(ctx context.Context, req *c
 	return c.completeNodeMaintenance.CallUnary(ctx, req)
 }
 
+// GetRateLimits calls codewire.admin.v1.AdminService.GetRateLimits.
+func (c *adminServiceClient) GetRateLimits(ctx context.Context, req *connect.Request[v1.GetRateLimitsRequest]) (*connect.Response[v1.GetRateLimitsResponse], error) {
+	return c.getRateLimits.CallUnary(ctx, req)
+}
+
+// SetGlobalRateLimit calls codewire.admin.v1.AdminService.SetGlobalRateLimit.
+func (c *adminServiceClient) SetGlobalRateLimit(ctx context.Context, req *connect.Request[v1.SetGlobalRateLimitRequest]) (*connect.Response[v1.SetGlobalRateLimitResponse], error) {
+	return c.setGlobalRateLimit.CallUnary(ctx, req)
+}
+
+// ClearGlobalRateLimit calls codewire.admin.v1.AdminService.ClearGlobalRateLimit.
+func (c *adminServiceClient) ClearGlobalRateLimit(ctx context.Context, req *connect.Request[v1.ClearGlobalRateLimitRequest]) (*connect.Response[v1.ClearGlobalRateLimitResponse], error) {
+	return c.clearGlobalRateLimit.CallUnary(ctx, req)
+}
+
+// SetUserRateLimitOverride calls codewire.admin.v1.AdminService.SetUserRateLimitOverride.
+func (c *adminServiceClient) SetUserRateLimitOverride(ctx context.Context, req *connect.Request[v1.SetUserRateLimitOverrideRequest]) (*connect.Response[v1.SetUserRateLimitOverrideResponse], error) {
+	return c.setUserRateLimitOverride.CallUnary(ctx, req)
+}
+
+// ClearUserRateLimitOverride calls codewire.admin.v1.AdminService.ClearUserRateLimitOverride.
+func (c *adminServiceClient) ClearUserRateLimitOverride(ctx context.Context, req *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error) {
+	return c.clearUserRateLimitOverride.CallUnary(ctx, req)
+}
+
 // AdminServiceHandler is an implementation of the codewire.admin.v1.AdminService service.
 type AdminServiceHandler interface {
 	// GetStats returns global environment counts and current-month usage totals.
@@ -789,6 +884,25 @@ type AdminServiceHandler interface {
 	// maintenance run that is still hibernated with reason 'maintenance', and
 	// leaves pre-existing user- or idle-hibernated Sandboxes untouched.
 	CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error)
+	// GetRateLimits returns every configurable named rate limit in
+	// rate_limit::LIMITS with any global override, per-user overrides (optionally
+	// filtered by user query), matching users when searching, and active
+	// non-expired rate_limit window counts.
+	GetRateLimits(context.Context, *connect.Request[v1.GetRateLimitsRequest]) (*connect.Response[v1.GetRateLimitsResponse], error)
+	// SetGlobalRateLimit sets or replaces a global rate_limit_settings override
+	// for one named limit in rate_limit::LIMITS and writes an audit entry.
+	SetGlobalRateLimit(context.Context, *connect.Request[v1.SetGlobalRateLimitRequest]) (*connect.Response[v1.SetGlobalRateLimitResponse], error)
+	// ClearGlobalRateLimit removes a global rate_limit_settings override so the
+	// code or plan default applies again, and writes an audit entry if a row was
+	// removed.
+	ClearGlobalRateLimit(context.Context, *connect.Request[v1.ClearGlobalRateLimitRequest]) (*connect.Response[v1.ClearGlobalRateLimitResponse], error)
+	// SetUserRateLimitOverride sets or replaces one user's per-user
+	// rate_limit_overrides row for a per-user limit in rate_limit::LIMITS and
+	// writes an audit entry.
+	SetUserRateLimitOverride(context.Context, *connect.Request[v1.SetUserRateLimitOverrideRequest]) (*connect.Response[v1.SetUserRateLimitOverrideResponse], error)
+	// ClearUserRateLimitOverride removes one user's per-user
+	// rate_limit_overrides row and writes an audit entry if a row was removed.
+	ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error)
 }
 
 // NewAdminServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -991,6 +1105,37 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("CompleteNodeMaintenance")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceGetRateLimitsHandler := connect.NewUnaryHandler(
+		AdminServiceGetRateLimitsProcedure,
+		svc.GetRateLimits,
+		connect.WithSchema(adminServiceMethods.ByName("GetRateLimits")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceSetGlobalRateLimitHandler := connect.NewUnaryHandler(
+		AdminServiceSetGlobalRateLimitProcedure,
+		svc.SetGlobalRateLimit,
+		connect.WithSchema(adminServiceMethods.ByName("SetGlobalRateLimit")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceClearGlobalRateLimitHandler := connect.NewUnaryHandler(
+		AdminServiceClearGlobalRateLimitProcedure,
+		svc.ClearGlobalRateLimit,
+		connect.WithSchema(adminServiceMethods.ByName("ClearGlobalRateLimit")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceSetUserRateLimitOverrideHandler := connect.NewUnaryHandler(
+		AdminServiceSetUserRateLimitOverrideProcedure,
+		svc.SetUserRateLimitOverride,
+		connect.WithSchema(adminServiceMethods.ByName("SetUserRateLimitOverride")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceClearUserRateLimitOverrideHandler := connect.NewUnaryHandler(
+		AdminServiceClearUserRateLimitOverrideProcedure,
+		svc.ClearUserRateLimitOverride,
+		connect.WithSchema(adminServiceMethods.ByName("ClearUserRateLimitOverride")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.admin.v1.AdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AdminServiceGetStatsProcedure:
@@ -1053,6 +1198,16 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceGetNodeMaintenanceStatusHandler.ServeHTTP(w, r)
 		case AdminServiceCompleteNodeMaintenanceProcedure:
 			adminServiceCompleteNodeMaintenanceHandler.ServeHTTP(w, r)
+		case AdminServiceGetRateLimitsProcedure:
+			adminServiceGetRateLimitsHandler.ServeHTTP(w, r)
+		case AdminServiceSetGlobalRateLimitProcedure:
+			adminServiceSetGlobalRateLimitHandler.ServeHTTP(w, r)
+		case AdminServiceClearGlobalRateLimitProcedure:
+			adminServiceClearGlobalRateLimitHandler.ServeHTTP(w, r)
+		case AdminServiceSetUserRateLimitOverrideProcedure:
+			adminServiceSetUserRateLimitOverrideHandler.ServeHTTP(w, r)
+		case AdminServiceClearUserRateLimitOverrideProcedure:
+			adminServiceClearUserRateLimitOverrideHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1180,4 +1335,24 @@ func (UnimplementedAdminServiceHandler) GetNodeMaintenanceStatus(context.Context
 
 func (UnimplementedAdminServiceHandler) CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.CompleteNodeMaintenance is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) GetRateLimits(context.Context, *connect.Request[v1.GetRateLimitsRequest]) (*connect.Response[v1.GetRateLimitsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.GetRateLimits is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetGlobalRateLimit(context.Context, *connect.Request[v1.SetGlobalRateLimitRequest]) (*connect.Response[v1.SetGlobalRateLimitResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetGlobalRateLimit is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ClearGlobalRateLimit(context.Context, *connect.Request[v1.ClearGlobalRateLimitRequest]) (*connect.Response[v1.ClearGlobalRateLimitResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ClearGlobalRateLimit is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetUserRateLimitOverride(context.Context, *connect.Request[v1.SetUserRateLimitOverrideRequest]) (*connect.Response[v1.SetUserRateLimitOverrideResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetUserRateLimitOverride is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ClearUserRateLimitOverride is not implemented"))
 }

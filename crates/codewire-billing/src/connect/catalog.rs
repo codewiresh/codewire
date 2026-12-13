@@ -664,6 +664,9 @@ impl BillingCatalogService for BillingCatalogConnectService {
                 max_memory_gib: request.max_memory_gib,
                 max_disk_gib: request.max_disk_gib,
                 max_team_members: request.max_team_members,
+                max_creates_per_minute: request.max_creates_per_minute,
+                max_creates_per_hour: request.max_creates_per_hour,
+                max_starts_per_minute: request.max_starts_per_minute,
             },
             expected_updated_at,
         )
@@ -890,6 +893,9 @@ fn proto_plan_definition(plan: catalog_admin::AdminPlanDefinition) -> ProtoPlanD
         max_memory_gib: plan.max_memory_gib,
         max_disk_gib: plan.max_disk_gib,
         max_team_members: plan.max_team_members,
+        max_creates_per_minute: plan.max_creates_per_minute,
+        max_creates_per_hour: plan.max_creates_per_hour,
+        max_starts_per_minute: plan.max_starts_per_minute,
         updated_at: Some(Timestamp::from_unix(
             plan.updated_at.timestamp(),
             plan.updated_at.timestamp_subsec_nanos() as i32,

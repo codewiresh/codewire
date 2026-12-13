@@ -39,6 +39,7 @@ mod gvisor_database_tests;
 pub mod node_maintenance;
 #[cfg(test)]
 mod quota_database_tests;
+pub mod rate_limits;
 pub mod sandbox_counts;
 #[cfg(test)]
 mod sandbox_counts_database_tests;

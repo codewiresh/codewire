@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Rate limits · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/billing-admin-v1.css">
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="admin">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = "admin" %}{% let crumb_page = "rate-limits" %}{% include "console-header.html" %}<div class="cw-main-inner"><div class="cw-page cw-admin-stack">
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Rate limits</h1><p>Inspect and adjust global limits, per-user overrides, plan defaults, and live active windows.</p></div></header>
+        {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
+        {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
+
+        {% if !page.rate_limits_unavailable %}
+        <section class="cw-section" aria-labelledby="global-limits-heading">
+          <header class="cw-section-header"><div><h2 id="global-limits-heading" class="cw-section-title">Global limits</h2><p class="cw-section-description">Configurable limits in <code>rate_limit::LIMITS</code>. Setting 0 blocks the action; fixed security caps cannot be overridden.</p></div></header>
+          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Limit</th><th scope="col">Window</th><th scope="col">Code default</th><th scope="col">Global override</th><th scope="col">Updated</th><th scope="col">Actions</th></tr></thead><tbody>
+            {% for limit in page.global_limits %}<tr>
+              <td><code>{{ limit.name }}</code> <span class="cw-badge">{{ limit.scope_label }}</span></td>
+              <td>{{ limit.window_label }}</td>
+              <td>{{ limit.default_summary }}</td>
+              <td>{% if limit.has_override %}<span class="cw-status cw-status--quiet" data-tone="warning">{{ limit.override_display }}</span>{% else %}<span class="cw-muted">Default</span>{% endif %}</td>
+              <td>{% if limit.has_override %}<time datetime="{{ limit.updated_at_iso }}">{{ limit.updated_display }}</time><span class="cw-access-email">{{ limit.updated_by }}</span>{% else %}<span class="cw-muted">—</span>{% endif %}</td>
+              <td><div class="cw-rate-limit-inline"><form method="post" action="/admin/rate-limits/_actions/global/set"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="name" value="{{ limit.name }}"><label class="cw-sr-only" for="global-limit-{{ limit.name }}">Max requests for {{ limit.name }}</label><input class="cw-input cw-input--small cw-rate-limit-input" id="global-limit-{{ limit.name }}" name="max_requests" type="number" min="0" step="1" value="{{ limit.input_value }}" required><button class="cw-button cw-button--small" type="submit">Save</button></form>{% if limit.has_override %}<form method="post" action="/admin/rate-limits/_actions/global/clear"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="name" value="{{ limit.name }}"><button class="cw-text-action cw-text-action--danger" type="submit"><span>Reset</span><span class="cw-sr-only"> {{ limit.name }}</span></button></form>{% endif %}</div></td>
+            </tr>{% endfor %}
+          </tbody></table></div>
+        </section>
+
+        <section class="cw-section" aria-labelledby="user-overrides-heading">
+          <header class="cw-section-header"><div><h2 id="user-overrides-heading" class="cw-section-title">Per-user overrides</h2><p class="cw-section-description">Override per-user limits for an individual account to raise capacity or throttle abuse.</p></div></header>
+          <div class="cw-admin-section">
+            <form class="cw-filter-form" method="get" action="/admin/rate-limits/">
+              <div class="cw-field"><label class="cw-label" for="rate-limit-user-search">Filter or search user</label><input class="cw-input" id="rate-limit-user-search" name="q" type="search" value="{{ page.user_query }}" placeholder="Email, name, or user ID"></div>
+              <button class="cw-button cw-button--outline" type="submit">Search</button>
+              {% if !page.user_query.is_empty() %}<a class="cw-button cw-button--outline" href="/admin/rate-limits/">Clear</a>{% endif %}
+            </form>
+
+            <form class="cw-form" method="post" action="/admin/rate-limits/_actions/override/set" data-user-override-form>
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="q" value="{{ page.user_query }}">
+              <div class="cw-form-grid">
+                <div class="cw-field">
+                  <label class="cw-label" for="override-user-id">Account</label>
+                  {% if !page.matching_users.is_empty() %}
+                  <select class="cw-select" id="override-user-id" name="user_id" required>{% for matched in page.matching_users %}<option value="{{ matched.user_id }}">{{ matched.label }}</option>{% endfor %}</select>
+                  {% else %}
+                  <input class="cw-input" id="override-user-id" name="user_id" type="text" value="{{ page.prefill_user_id }}" required placeholder="Search above or enter user ID">
+                  {% endif %}
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="override-limit-name">Limit</label>
+                  <select class="cw-select" id="override-limit-name" name="name" required>{% for name in page.per_user_limit_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}</select>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="override-max-requests">Max requests</label>
+                  <input class="cw-input" id="override-max-requests" name="max_requests" type="number" min="0" step="1" required placeholder="e.g. 250">
+                </div>
+              </div>
+              <button class="cw-button" type="submit">Save override</button>
+            </form>
+
+            {% if page.user_overrides.is_empty() %}
+            <p class="cw-muted">{% if page.user_query.is_empty() %}No active per-user overrides.{% else %}No active per-user overrides match “{{ page.user_query }}”.{% endif %}</p>
+            {% else %}
+            <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Account</th><th scope="col">Limit</th><th scope="col">Override</th><th scope="col">Updated</th><th scope="col">Action</th></tr></thead><tbody>
+              {% for ov in page.user_overrides %}<tr>
+                <td><a href="/admin/accounts/?account={{ ov.user_id }}"><strong>{{ ov.display_name }}</strong></a><span class="cw-access-email">{{ ov.user_email }}</span></td>
+                <td><code>{{ ov.name }}</code></td>
+                <td><span class="cw-status cw-status--quiet" data-tone="warning">{{ ov.max_requests }}</span></td>
+                <td><time datetime="{{ ov.updated_at_iso }}">{{ ov.updated_display }}</time><span class="cw-access-email">{{ ov.updated_by }}</span></td>
+                <td><form method="post" action="/admin/rate-limits/_actions/override/clear"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="user_id" value="{{ ov.user_id }}"><input type="hidden" name="name" value="{{ ov.name }}"><input type="hidden" name="q" value="{{ page.user_query }}"><button class="cw-text-action cw-text-action--danger" type="submit"><span>Remove</span><span class="cw-sr-only"> {{ ov.name }} for {{ ov.user_email }}</span></button></form></td>
+              </tr>{% endfor %}
+            </tbody></table></div>
+            {% endif %}
+          </div>
+        </section>
+        {% endif %}
+
+        {% if !page.plans_unavailable && !page.plans.is_empty() %}
+        <section class="cw-section" aria-labelledby="plan-defaults-heading">
+          <header class="cw-section-header"><div><h2 id="plan-defaults-heading" class="cw-section-title">Plan defaults</h2><p class="cw-section-description">Per-plan Sandbox create and start rate limits in <code>billing_plan_definitions</code>. Changes apply immediately to admission and <code>/pricing</code>.</p></div></header>
+          <div class="cw-admin-section">
+            {% for plan in page.plans %}
+            <form class="cw-form cw-rate-limit-plan-form" method="post" action="/admin/rate-limits/_actions/plan/update" data-plan-rate-limits-form="{{ plan.plan_key }}">
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="plan_key" value="{{ plan.plan_key }}"><input type="hidden" name="expected_updated_at" value="{{ plan.version_token() }}"><input type="hidden" name="max_vcpu" value="{{ plan.max_vcpu }}"><input type="hidden" name="max_memory_gib" value="{{ plan.max_memory_gib }}"><input type="hidden" name="max_disk_gib" value="{{ plan.max_disk_gib }}"><input type="hidden" name="max_concurrent_sandboxes" value="{{ plan.max_concurrent_sandboxes }}"><input type="hidden" name="max_team_members" value="{{ plan.max_team_members }}">
+              <h3>{{ plan.display_name }}</h3>
+              <p class="cw-section-description">{{ plan.summary }} · Updated <time datetime="{{ plan.updated_at() }}">{{ plan.updated() }}</time></p>
+              <div class="cw-form-grid">
+                <div class="cw-field"><label class="cw-label" for="plan-{{ plan.plan_key }}-creates-min">Creates per minute</label><input class="cw-input" id="plan-{{ plan.plan_key }}-creates-min" name="max_creates_per_minute" type="number" min="1" step="1" value="{{ plan.max_creates_per_minute }}" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-{{ plan.plan_key }}-creates-hr">Creates per hour</label><input class="cw-input" id="plan-{{ plan.plan_key }}-creates-hr" name="max_creates_per_hour" type="number" min="1" step="1" value="{{ plan.max_creates_per_hour }}" required></div>
+                <div class="cw-field"><label class="cw-label" for="plan-{{ plan.plan_key }}-starts-min">Starts per minute</label><input class="cw-input" id="plan-{{ plan.plan_key }}-starts-min" name="max_starts_per_minute" type="number" min="1" step="1" value="{{ plan.max_starts_per_minute }}" required></div>
+              </div>
+              <button class="cw-button" type="submit">Save {{ plan.display_name }} rate limits</button>
+            </form>
+            {% endfor %}
+          </div>
+        </section>
+        {% else if page.plans_unavailable && !page.rate_limits_unavailable %}
+        <section class="cw-section" aria-labelledby="plan-defaults-heading">
+          <header class="cw-section-header"><div><h2 id="plan-defaults-heading" class="cw-section-title">Plan defaults</h2></div></header>
+          <p class="cw-alert cw-alert--error" role="alert">Plan defaults can't be loaded right now.</p>
+        </section>
+        {% endif %}
+
+        {% if !page.rate_limits_unavailable %}
+        <section class="cw-section" aria-labelledby="live-usage-heading">
+          <header class="cw-section-header"><div><h2 id="live-usage-heading" class="cw-section-title">Live active windows</h2><p class="cw-section-description">Active non-expired <code>rate_limit</code> counters ordered by utilization.</p></div></header>
+          {% if page.active_windows.is_empty() %}
+          <p class="cw-muted">No active rate-limit windows right now.</p>
+          {% else %}
+          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Key</th><th scope="col">Limit</th><th scope="col">Account / Subject</th><th scope="col">Usage</th><th scope="col">Effective cap</th><th scope="col">Resets</th></tr></thead><tbody>
+            {% for window in page.active_windows %}<tr>
+              <td><code>{{ window.key }}</code></td>
+              <td><code>{{ window.limit_name }}</code></td>
+              <td>{% if window.has_user_link %}<a href="/admin/accounts/?account={{ window.user_id }}">{{ window.subject_display }}</a>{% else %}<code>{{ window.subject_display }}</code>{% endif %}</td>
+              <td><span class="cw-status cw-status--quiet" data-tone="{{ window.usage_tone }}">{{ window.usage_summary }}</span></td>
+              <td>{{ window.cap_display }} <span class="cw-badge" data-tone="{{ window.source_tone }}">{{ window.source_label }}</span></td>
+              <td><time datetime="{{ window.resets_at_iso }}">{{ window.resets_at_display }}</time></td>
+            </tr>{% endfor %}
+          </tbody></table></div>
+          {% endif %}
+        </section>
+        {% endif %}
+      </div></div></main>
+    </div>
+  </body>
+</html>
