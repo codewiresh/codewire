@@ -13,7 +13,7 @@ from pathlib import Path
 
 STAGED_DIRNAME = ".sdk-examples"
 
-# Every canonical Slice 1 SDK example file embedded in apps/docs/zola/content/reference/sdks.md.
+# Every canonical SDK example file embedded in Zola documentation pages.
 CANONICAL_SDK_EXAMPLES: tuple[tuple[str, str], ...] = (
     ("libs/sdk-examples/quickstart/go/main.go", "go"),
     ("libs/sdk-examples/quickstart/python/quickstart.py", "python"),
@@ -24,7 +24,16 @@ CANONICAL_SDK_EXAMPLES: tuple[tuple[str, str], ...] = (
     ("libs/sdk-examples/run-agent/typescript/run_agent.ts", "typescript"),
     ("crates/codewire/examples/run_agent.rs", "rust"),
     ("libs/sdk-examples/pi-durable/typescript/durable.ts", "typescript"),
+    ("libs/sdk-examples/anchor-browser/python/anchor_browser.py", "python"),
+    ("libs/sdk-examples/anchor-browser/typescript/anchor_browser.ts", "typescript"),
 )
+
+# Documentation route slug (under content/ and output/) that embeds each example;
+# defaults to "reference/sdks".
+SDK_EXAMPLE_PAGES: dict[str, str] = {
+    "libs/sdk-examples/anchor-browser/python/anchor_browser.py": "integrations/anchor-browser",
+    "libs/sdk-examples/anchor-browser/typescript/anchor_browser.ts": "integrations/anchor-browser",
+}
 
 ALLOWED_EXAMPLE_PATHS: frozenset[str] = frozenset(path for path, _ in CANONICAL_SDK_EXAMPLES)
 

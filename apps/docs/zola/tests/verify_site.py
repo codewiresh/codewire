@@ -15,11 +15,11 @@ from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from stage_sdk_examples import CANONICAL_SDK_EXAMPLES, read_example_source
+from stage_sdk_examples import CANONICAL_SDK_EXAMPLES, SDK_EXAMPLE_PAGES, read_example_source
 
 
 CANONICAL_ORIGIN = "https://codewire.sh"
-EXPECTED_ROUTE_COUNT = 58
+EXPECTED_ROUTE_COUNT = 59
 
 
 def fail(message: str) -> None:
@@ -317,27 +317,34 @@ class CodeBlockCollector(HTMLParser):
 
 
 def verify_sdk_examples(site_root: Path, output_root: Path) -> None:
-    """Every canonical Slice 1 SDK example is embedded directly with zero drift."""
-    sdks_source = (site_root / "content/reference/sdks.md").read_text(encoding="utf-8")
-    sdks_html = (output_root / "reference/sdks/index.html").read_text(encoding="utf-8")
-    sdks_markdown = (output_root / "reference/sdks.md").read_text(encoding="utf-8")
+    """Every canonical SDK example is embedded directly with zero drift."""
     llms_full = (output_root / "llms-full.txt").read_text(encoding="utf-8")
+    page_cache: dict[str, tuple[str, list[tuple[str, str]], str]] = {}
 
-    collector = CodeBlockCollector()
-    collector.feed(sdks_html)
-    rendered_blocks = [(lang, text.rstrip()) for lang, text in collector.blocks]
+    def load_page(page_slug: str) -> tuple[str, list[tuple[str, str]], str]:
+        if page_slug not in page_cache:
+            page_source = (site_root / f"content/{page_slug}.md").read_text(encoding="utf-8")
+            page_html = (output_root / f"{page_slug}/index.html").read_text(encoding="utf-8")
+            page_markdown = (output_root / f"{page_slug}.md").read_text(encoding="utf-8")
+            collector = CodeBlockCollector()
+            collector.feed(page_html)
+            rendered_blocks = [(lang, text.rstrip()) for lang, text in collector.blocks]
+            page_cache[page_slug] = (page_source, rendered_blocks, page_markdown)
+        return page_cache[page_slug]
 
     for relative_path, expected_lang in CANONICAL_SDK_EXAMPLES:
-        if f'"{relative_path}"' not in sdks_source:
-            fail(f"content/reference/sdks.md does not embed canonical SDK example {relative_path}")
+        page_slug = SDK_EXAMPLE_PAGES.get(relative_path, "reference/sdks")
+        page_source, rendered_blocks, page_markdown = load_page(page_slug)
+        if f'"{relative_path}"' not in page_source:
+            fail(f"content/{page_slug}.md does not embed canonical SDK example {relative_path}")
         expected_code = read_example_source(site_root, relative_path).rstrip()
         if (expected_lang, expected_code) not in rendered_blocks:
             fail(
-                f"rendered reference/sdks/index.html drifted from {relative_path} "
+                f"rendered {page_slug}/index.html drifted from {relative_path} "
                 f"(expected highlighted {expected_lang!r} code block)"
             )
-        if expected_code not in sdks_markdown:
-            fail(f"exported reference/sdks.md drifted from {relative_path}")
+        if expected_code not in page_markdown:
+            fail(f"exported {page_slug}.md drifted from {relative_path}")
         if expected_code not in llms_full:
             fail(f"exported llms-full.txt drifted from {relative_path}")
 

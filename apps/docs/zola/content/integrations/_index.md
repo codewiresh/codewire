@@ -20,6 +20,7 @@ gives each new workspace its own local VM or cloud sandbox.
 | run commands and attach to sessions from Rex's command palette | [Install the Rex plugin](@/integrations/rex.md#install-the-codewire-plugin) |
 | run Orca workspaces in environments, or connect Orca to one | [Install the Orca plugin](@/integrations/orca.md#install-the-codewire-plugin) |
 | open shells and agents in environments from herdr | [herdr](@/integrations/herdr.md) |
+| connect a locked sandbox to a managed Anchor cloud browser over CDP or MCP | [Anchor Browser](@/integrations/anchor-browser.md) |
 
 ## Agents and libraries
 

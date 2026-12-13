@@ -38,6 +38,7 @@ import {
   type ListEnvironmentsParams,
   type MkdirOptions,
   type ProjectResources,
+  type ProjectSecretBindings,
   type ProjectSpec,
   type UpdateEnvironmentLabelsRequest,
   type WrittenFile,
@@ -103,6 +104,15 @@ export interface SandboxCreateOptions extends SandboxClientOptions {
   /** Optional credential profile to bind (requires a user token and `confirmPersonalCredentials: true`). */
   profile?: string;
   confirmPersonalCredentials?: boolean;
+  /**
+   * Application-secret bindings to attach to the Sandbox: either a secret
+   * project selector (`"my-project"` or `"my-project/prod"`, optionally
+   * prefixed with `"platform:"`) or an explicit `ProjectSecretBindings`
+   * object (`{ project, environment, organization, user }`).
+   */
+  secrets?: string | ProjectSecretBindings;
+  /** Explicit confirmation required when `secrets.user` selects personal secrets. */
+  confirmPersonalSecrets?: boolean;
   isolationTier?: IsolationTier;
   visibility?: EnvironmentVisibility;
   network?: string;
@@ -345,6 +355,52 @@ function resolveProjectResources(resources?: SandboxResources): ProjectResources
   }
 
   return Object.keys(out).length === 0 ? undefined : out;
+}
+
+function resolveProjectSecrets(
+  secrets?: string | ProjectSecretBindings,
+): ProjectSecretBindings | undefined {
+  if (secrets === undefined) return undefined;
+  if (typeof secrets === "string") {
+    const trimmed = secrets.trim();
+    if (!trimmed || /\s/.test(trimmed)) {
+      throw new Error("codewire: secrets selector must be a non-empty string without whitespace");
+    }
+    if (trimmed.startsWith("local:")) {
+      throw new Error("codewire: cloud sandboxes cannot use local secrets");
+    }
+    const hasPlatform = trimmed.startsWith("platform:");
+    const selector = hasPlatform ? trimmed.slice("platform:".length) : trimmed;
+    if (!selector) {
+      throw new Error("codewire: secrets project selector must not be empty");
+    }
+    if (selector.includes("/")) {
+      const parts = selector.split("/");
+      if (parts.length !== 2 || !parts[0] || !parts[1] || parts[0].startsWith("local:") || parts[1].includes(":")) {
+        throw new Error("codewire: secrets selector must be 'project' or 'project/environment'");
+      }
+      return {
+        project: hasPlatform ? `platform:${parts[0]}` : parts[0],
+        environment: parts[1],
+      };
+    }
+    return { project: trimmed };
+  }
+  if (typeof secrets === "object" && secrets !== null && !Array.isArray(secrets)) {
+    if (secrets.user === "local" || secrets.project?.startsWith("local:") || secrets.environment?.startsWith("local:")) {
+      throw new Error("codewire: cloud sandboxes cannot use local secrets");
+    }
+    if (secrets.environment && !secrets.project) {
+      throw new Error("codewire: secrets.environment requires secrets.project");
+    }
+    const out: ProjectSecretBindings = {};
+    if (secrets.project !== undefined) out.project = secrets.project;
+    if (secrets.environment !== undefined) out.environment = secrets.environment;
+    if (secrets.organization !== undefined) out.organization = secrets.organization;
+    if (secrets.user !== undefined) out.user = secrets.user;
+    return Object.keys(out).length === 0 ? undefined : out;
+  }
+  throw new Error("codewire: secrets must be a string selector or ProjectSecretBindings object");
 }
 
 function fromProtoSessionState(state: EnvironmentSessionState): SandboxSessionState {
@@ -1259,6 +1315,8 @@ export class Sandboxes {
     if (opts.env !== undefined) projectSpec.environment = { ...opts.env };
     const resources = resolveProjectResources(opts.resources);
     if (resources !== undefined) projectSpec.resources = resources;
+    const resolvedSecrets = resolveProjectSecrets(opts.secrets);
+    if (resolvedSecrets !== undefined) projectSpec.secrets = resolvedSecrets;
 
     const request: CreateEnvironmentRequest = {
       project_spec: projectSpec,
@@ -1274,6 +1332,9 @@ export class Sandboxes {
     if (opts.profile !== undefined) request.profile = opts.profile;
     if (opts.confirmPersonalCredentials !== undefined) {
       request.confirm_personal_credentials = opts.confirmPersonalCredentials;
+    }
+    if (opts.confirmPersonalSecrets !== undefined) {
+      request.confirm_personal_secrets = opts.confirmPersonalSecrets;
     }
     if (opts.isolationTier !== undefined) request.isolation_tier = opts.isolationTier;
     if (opts.visibility !== undefined) request.visibility = opts.visibility;

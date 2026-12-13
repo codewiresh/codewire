@@ -192,6 +192,7 @@ def check_license_map(_args: argparse.Namespace) -> int:
         "integrations/rivet/package.json": "MIT",
         "integrations/vercel-ai/package.json": "MIT",
         "integrations/vibekit/package.json": "MIT",
+        "libs/sdk-examples/anchor-browser/typescript/package.json": "MIT",
         "libs/sdk-examples/pi-durable/typescript/package.json": "MIT",
         "libs/sdk-examples/quickstart/typescript/package.json": "MIT",
         "libs/sdk-examples/run-agent/typescript/package.json": "MIT",

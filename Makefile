@@ -636,7 +636,9 @@ test-sdk-examples-go:
 
 test-sdk-examples-python:
 	python3 -c 'import ast, sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]' \
-	  libs/sdk-examples/quickstart/python/quickstart.py libs/sdk-examples/run-agent/python/run_agent.py
+	  libs/sdk-examples/quickstart/python/quickstart.py \
+	  libs/sdk-examples/run-agent/python/run_agent.py \
+	  libs/sdk-examples/anchor-browser/python/anchor_browser.py
 
 test-sdk-examples-ts:
 	cd libs/sdk-ts && npm ci --silent --install-links --ignore-scripts && npm run build --silent
@@ -645,6 +647,8 @@ test-sdk-examples-ts:
 	cd libs/sdk-examples/pi-durable/typescript && npm ci --silent --install-links --ignore-scripts && \
 	  ./node_modules/.bin/tsc --noEmit -p .
 	cd libs/sdk-examples/run-agent/typescript && npm ci --silent --install-links --ignore-scripts && \
+	  ./node_modules/.bin/tsc --noEmit -p .
+	cd libs/sdk-examples/anchor-browser/typescript && npm ci --silent --install-links --ignore-scripts && \
 	  ./node_modules/.bin/tsc --noEmit -p .
 
 test-sdk-examples-rust:

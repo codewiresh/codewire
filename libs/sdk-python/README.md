@@ -65,6 +65,8 @@ env = client.environments.create(
 )
 ```
 
+On `Sandbox.create` / `client.sandboxes.create`, pass `secrets="my-project"` (or `"my-project/prod"`, or `{"project": ..., "environment": ..., "organization": True}`) with either an API key or a user token to attach application or host-bound secrets.
+
 It needs Python 3.10 or later. The [documentation](https://codewire.sh/docs) covers creating an API key, issuing user tokens, and every client.
 
 MIT licensed. The source is in [codewiresh/codewire](https://github.com/codewiresh/codewire/tree/main/libs/sdk-python).

@@ -77,8 +77,11 @@ const sandbox = await client.sandboxes.create({
   workingDirectory: "/workspace",
   profile: "work",
   confirmPersonalCredentials: true,
+  secrets: "my-project",
 });
 ```
+
+Pass `secrets` (`"my-project"`, `"my-project/prod"`, or `{ project, environment, organization }`) with either an API key or a user token to attach application or host-bound secrets.
 
 ## Settings
 

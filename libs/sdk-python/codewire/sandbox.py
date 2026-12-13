@@ -191,6 +191,65 @@ def _resolve_project_resources(resources: Mapping[str, Any] | None) -> dict[str,
     return out or None
 
 
+def _resolve_project_secrets(
+    secrets: str | Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if secrets is None:
+        return None
+    if isinstance(secrets, str):
+        trimmed = secrets.strip()
+        if not trimmed or any(ch.isspace() for ch in trimmed):
+            raise ValueError(
+                "codewire: secrets selector must be a non-empty string without whitespace"
+            )
+        if trimmed.startswith("local:"):
+            raise ValueError("codewire: cloud sandboxes cannot use local secrets")
+        has_platform = trimmed.startswith("platform:")
+        selector = trimmed.removeprefix("platform:")
+        if not selector:
+            raise ValueError("codewire: secrets project selector must not be empty")
+        if "/" in selector:
+            parts = selector.split("/")
+            if (
+                len(parts) != 2
+                or not parts[0]
+                or not parts[1]
+                or parts[0].startswith("local:")
+                or ":" in parts[1]
+            ):
+                raise ValueError(
+                    "codewire: secrets selector must be 'project' or 'project/environment'"
+                )
+            return {
+                "project": f"platform:{parts[0]}" if has_platform else parts[0],
+                "environment": parts[1],
+            }
+        return {"project": trimmed}
+    if isinstance(secrets, Mapping):
+        project = secrets.get("project")
+        environment = secrets.get("environment")
+        user = secrets.get("user")
+        if (
+            user == "local"
+            or (isinstance(project, str) and project.startswith("local:"))
+            or (isinstance(environment, str) and environment.startswith("local:"))
+        ):
+            raise ValueError("codewire: cloud sandboxes cannot use local secrets")
+        if environment and not project:
+            raise ValueError("codewire: secrets['environment'] requires secrets['project']")
+        out: dict[str, Any] = {}
+        for key in ("project", "environment", "organization", "user"):
+            if key in secrets and secrets[key] is not None:
+                out[key] = secrets[key]
+        unknown = set(secrets.keys()) - {"project", "environment", "organization", "user"}
+        if unknown:
+            raise ValueError(
+                f"codewire: unexpected secrets field(s): {', '.join(sorted(str(k) for k in unknown))}"
+            )
+        return out or None
+    raise TypeError("codewire: secrets must be a str selector or mapping")
+
+
 @dataclass(frozen=True)
 class CommandResult:
     """Output of a completed command."""
@@ -1061,6 +1120,8 @@ class Sandbox:
         working_directory: str = "/workspace",
         profile: str | None = None,
         confirm_personal_credentials: bool = False,
+        secrets: str | Mapping[str, Any] | None = None,
+        confirm_personal_secrets: bool = False,
         isolation_tier: str | None = None,
         visibility: str | None = None,
         network: str | None = None,
@@ -1098,6 +1159,8 @@ class Sandbox:
             working_directory=working_directory,
             profile=profile,
             confirm_personal_credentials=confirm_personal_credentials,
+            secrets=secrets,
+            confirm_personal_secrets=confirm_personal_secrets,
             isolation_tier=isolation_tier,
             visibility=visibility,
             network=network,
@@ -1324,6 +1387,8 @@ class Sandboxes:
         working_directory: str = "/workspace",
         profile: str | None = None,
         confirm_personal_credentials: bool = False,
+        secrets: str | Mapping[str, Any] | None = None,
+        confirm_personal_secrets: bool = False,
         isolation_tier: str | None = None,
         visibility: str | None = None,
         network: str | None = None,
@@ -1346,6 +1411,9 @@ class Sandboxes:
         resolved_resources = _resolve_project_resources(resources)
         if resolved_resources is not None:
             project_spec["resources"] = resolved_resources
+        resolved_secrets = _resolve_project_secrets(secrets)
+        if resolved_secrets is not None:
+            project_spec["secrets"] = resolved_secrets
 
         ttl_seconds = _validate_positive_int(timeout, "timeout") if timeout is not None else None
         environment = self._environments.create(
@@ -1357,6 +1425,7 @@ class Sandboxes:
             visibility=visibility,
             profile=profile,
             confirm_personal_credentials=confirm_personal_credentials,
+            confirm_personal_secrets=confirm_personal_secrets,
             network=network,
             source_snapshot_id=snapshot,
             network_policy=network_policy,

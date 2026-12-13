@@ -43,11 +43,17 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const nowTs = () => timestampFromDate(new Date("2026-12-06T12:00:00Z"));
 
+function canonicalizeSecretRef(raw: string | undefined, fallbackId: string): string {
+  if (!raw) return "";
+  return raw.startsWith("platform:id:") ? raw : `platform:id:${fallbackId}`;
+}
+
 function makeEnv(overrides: {
   id?: string;
   name?: string;
   state?: EnvironmentState;
   labels?: Record<string, string>;
+  sourceSelection?: any;
 } = {}) {
   return create(EnvironmentSchema, {
     id: overrides.id ?? "sb_1",
@@ -64,7 +70,7 @@ function makeEnv(overrides: {
     cpuMillicores: 2000,
     memoryMb: 4096,
     diskGb: 20,
-    sourceSelection: {},
+    sourceSelection: overrides.sourceSelection ?? {},
     labels: overrides.labels ?? {},
   });
 }
@@ -126,12 +132,30 @@ export async function runSandboxTests(): Promise<void> {
       async createEnvironment(req) {
         createRequestSeen = req;
         getEnvPolls = 0;
+        const reqSecrets = req.projectSpec?.secrets;
+        const sourceSelection = reqSecrets
+          ? {
+              secrets: {
+                project: canonicalizeSecretRef(
+                  reqSecrets.project,
+                  "11111111-1111-4111-8111-111111111111",
+                ),
+                environment: canonicalizeSecretRef(
+                  reqSecrets.environment,
+                  "22222222-2222-4222-8222-222222222222",
+                ),
+                organization: reqSecrets.organization,
+                user: reqSecrets.user,
+              },
+            }
+          : {};
         return {
           environment: makeEnv({
             id: "sb_1",
             name: req.name || "my-sandbox",
             state: EnvironmentState.STARTING,
             labels: { ...req.labels },
+            sourceSelection,
           }),
         };
       },
@@ -812,7 +836,62 @@ export async function runSandboxTests(): Promise<void> {
     await assert.rejects(sb.ports.url(0), /1 and 65535/);
     await assert.rejects(sb.setTimeout(-10), /positive integer/);
 
-    console.log("sandbox: ok (12 groups passed)");
+    // 13. Application-secret selection on Sandbox.create (string selector and ProjectSecretBindings)
+    await Sandbox.create({
+      client: cw,
+      image: "workspace",
+      secrets: "anchor",
+      networkPolicy: "anchor-only",
+      wait: false,
+    });
+    assert.equal(createRequestSeen.projectSpec.secrets.project, "anchor");
+    assert.equal(createRequestSeen.projectSpec.secrets.environment, "");
+    assert.equal(createRequestSeen.projectSpec.secrets.organization, false);
+    assert.equal(createRequestSeen.networkPolicy, "anchor-only");
+
+    await Sandbox.create({
+      client: cw,
+      image: "workspace",
+      secrets: "platform:anchor/prod",
+      wait: false,
+    });
+    assert.equal(createRequestSeen.projectSpec.secrets.project, "platform:anchor");
+    assert.equal(createRequestSeen.projectSpec.secrets.environment, "prod");
+
+    await Sandbox.create({
+      client: cw,
+      image: "workspace",
+      secrets: { project: "anchor", environment: "staging", organization: true, user: "platform" },
+      confirmPersonalSecrets: true,
+      wait: false,
+    });
+    assert.equal(createRequestSeen.projectSpec.secrets.project, "anchor");
+    assert.equal(createRequestSeen.projectSpec.secrets.environment, "staging");
+    assert.equal(createRequestSeen.projectSpec.secrets.organization, true);
+    assert.equal(createRequestSeen.confirmPersonalSecrets, true);
+
+    await assert.rejects(
+      Sandbox.create({ client: cw, secrets: "" }),
+      /secrets/,
+    );
+    await assert.rejects(
+      Sandbox.create({ client: cw, secrets: "local:anchor" }),
+      /local/,
+    );
+    await assert.rejects(
+      Sandbox.create({ client: cw, secrets: "anchor/" }),
+      /project\/environment/,
+    );
+    await assert.rejects(
+      Sandbox.create({ client: cw, secrets: "anchor/prod/extra" }),
+      /project\/environment/,
+    );
+    await assert.rejects(
+      Sandbox.create({ client: cw, secrets: { environment: "prod" } }),
+      /secrets\.project/,
+    );
+
+    console.log("sandbox: ok (13 groups passed)");
   } finally {
     cw.close();
     for (const session of http2Sessions) {

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import html
 import importlib.util
 import sys
 import tempfile
@@ -24,7 +25,7 @@ spec.loader.exec_module(verify_site)
 
 class SdkExampleEmbedTests(unittest.TestCase):
     def test_canonical_examples_exist_and_stage(self) -> None:
-        self.assertEqual(len(stage_sdk_examples.CANONICAL_SDK_EXAMPLES), 9)
+        self.assertEqual(len(stage_sdk_examples.CANONICAL_SDK_EXAMPLES), 11)
         for relative_path, _ in stage_sdk_examples.CANONICAL_SDK_EXAMPLES:
             text = stage_sdk_examples.read_example_source(SITE_ROOT, relative_path)
             self.assertTrue(text.strip(), f"empty example: {relative_path}")
@@ -64,6 +65,34 @@ class SdkExampleEmbedTests(unittest.TestCase):
             (output / "reference/sdks.md").write_text("", encoding="utf-8")
             (output / "llms-full.txt").write_text("", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "drifted from"):
+                verify_site.verify_sdk_examples(SITE_ROOT, output)
+
+    def test_verify_sdk_examples_catches_integration_page_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            sdks_blocks: list[str] = []
+            sdks_md: list[str] = []
+            llms_chunks: list[str] = []
+            for relative_path, lang in stage_sdk_examples.CANONICAL_SDK_EXAMPLES:
+                code = stage_sdk_examples.read_example_source(SITE_ROOT, relative_path)
+                llms_chunks.append(code)
+                if stage_sdk_examples.SDK_EXAMPLE_PAGES.get(relative_path, "reference/sdks") == "reference/sdks":
+                    sdks_blocks.append(f'<pre><code data-lang="{lang}">{html.escape(code)}</code></pre>')
+                    sdks_md.append(code)
+            (output / "reference/sdks").mkdir(parents=True)
+            (output / "reference/sdks/index.html").write_text("\n".join(sdks_blocks), encoding="utf-8")
+            (output / "reference/sdks.md").write_text("\n".join(sdks_md), encoding="utf-8")
+            (output / "integrations/anchor-browser").mkdir(parents=True)
+            (output / "integrations/anchor-browser/index.html").write_text(
+                '<pre><code data-lang="python">drifted</code></pre>',
+                encoding="utf-8",
+            )
+            (output / "integrations/anchor-browser.md").write_text("\n".join(llms_chunks), encoding="utf-8")
+            (output / "llms-full.txt").write_text("\n".join(llms_chunks), encoding="utf-8")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"rendered integrations/anchor-browser/index\.html drifted from libs/sdk-examples/anchor-browser/python/anchor_browser\.py",
+            ):
                 verify_site.verify_sdk_examples(SITE_ROOT, output)
 
 

@@ -768,6 +768,10 @@ export function environmentSourceSelectionAcknowledges(
       optionalString(actualSecrets.project),
       optionalString(requestedSecrets.project),
     ) ||
+    !resolvedReferenceAcknowledges(
+      optionalString(actualSecrets.environment),
+      optionalString(requestedSecrets.environment),
+    ) ||
     (actualSecrets.organization ?? false) !== (requestedSecrets.organization ?? false) ||
     actualSecrets.user !== requestedSecrets.user
   ) {

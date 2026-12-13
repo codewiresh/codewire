@@ -130,6 +130,12 @@
       "title": "Integrations",
       "description": "Use the Rex and Orca plugins, run coding agents in persistent sessions, and compose Codewire with your own developer tools."
     },
+    "/docs/integrations/anchor-browser": {
+      "file": "og/integrations-anchor-browser.d5b5b76d70.jpg",
+      "hash": "d5b5b76d70",
+      "title": "Anchor Browser",
+      "description": "Run agent and automation code in a locked Codewire cloud sandbox or local VM and drive an Anchor Browser cloud session over HTTPS and CDP, with your Anchor API key held outside the VM."
+    },
     "/docs/integrations/herdr": {
       "file": "og/integrations-herdr.2fe3bf8385.jpg",
       "hash": "2fe3bf8385",

@@ -714,6 +714,61 @@ class SandboxTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             stuck.set_timeout(-10)
 
+    def test_sandbox_create_secrets_selection(self) -> None:
+        Sandbox.create(
+            client=self.cw,
+            image="workspace",
+            secrets="anchor",
+            network_policy="anchor-only",
+            wait=False,
+        )
+        req = self.harness.create_request
+        self.assertEqual(req.project_spec.secrets.project, "anchor")
+        self.assertEqual(req.project_spec.secrets.environment, "")
+        self.assertFalse(req.project_spec.secrets.organization)
+        self.assertEqual(req.network_policy, "anchor-only")
+
+        Sandbox.create(
+            client=self.cw,
+            image="workspace",
+            secrets="platform:anchor/prod",
+            wait=False,
+        )
+        req = self.harness.create_request
+        self.assertEqual(req.project_spec.secrets.project, "platform:anchor")
+        self.assertEqual(req.project_spec.secrets.environment, "prod")
+
+        Sandbox.create(
+            client=self.cw,
+            image="workspace",
+            secrets={
+                "project": "anchor",
+                "environment": "staging",
+                "organization": True,
+                "user": "platform",
+            },
+            confirm_personal_secrets=True,
+            wait=False,
+        )
+        req = self.harness.create_request
+        self.assertEqual(req.project_spec.secrets.project, "anchor")
+        self.assertEqual(req.project_spec.secrets.environment, "staging")
+        self.assertTrue(req.project_spec.secrets.organization)
+        self.assertTrue(req.confirm_personal_secrets)
+
+        for invalid in (
+            "",
+            "   ",
+            "local:anchor",
+            "anchor/",
+            "/prod",
+            "anchor/prod/extra",
+            {"environment": "prod"},
+            {"user": "local"},
+        ):
+            with self.assertRaises(ValueError, msg=f"expected failure for {invalid!r}"):
+                Sandbox.create(client=self.cw, secrets=invalid, wait=False)
+
 
 if __name__ == "__main__":
     unittest.main()

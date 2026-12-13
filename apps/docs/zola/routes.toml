@@ -128,6 +128,12 @@ source = "content/integrations/_index.md"
 output = "integrations/index.html"
 
 [[routes]]
+canonical = "/docs/integrations/anchor-browser"
+redirect_from = "/docs/integrations/anchor-browser/"
+source = "content/integrations/anchor-browser.md"
+output = "integrations/anchor-browser/index.html"
+
+[[routes]]
 canonical = "/docs/integrations/herdr"
 redirect_from = "/docs/integrations/herdr/"
 source = "content/integrations/herdr.md"
