@@ -343,12 +343,17 @@ def cargo_environment(model, directory):
     # Only the established compiler-cache projection survives. Git overrides,
     # provider credentials, proxies, signing and publication variables do not.
     cache = {key: value for key, value in os.environ.items()
-             if key in {"RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_SERVER_UDS", "SCCACHE_BASEDIRS",
-                        "SCCACHE_DIRECT", "SCCACHE_BUCKET", "SCCACHE_ENDPOINT", "SCCACHE_REGION",
-                        "SCCACHE_S3_USE_SSL", "SCCACHE_S3_KEY_PREFIX", "SCCACHE_MULTILEVEL_CHAIN",
-                        "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY", "SCCACHE_IGNORE_SERVER_IO_ERROR",
-                        "AWS_SHARED_CREDENTIALS_FILE", "AWS_PROFILE", "AWS_EC2_METADATA_DISABLED"}}
+             if key in {"RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_SERVER_UDS",
+                        "SCCACHE_BASEDIRS", "SCCACHE_DIRECT", "SCCACHE_BUCKET", "SCCACHE_ENDPOINT",
+                        "SCCACHE_REGION", "SCCACHE_S3_USE_SSL", "SCCACHE_S3_KEY_PREFIX",
+                        "SCCACHE_MULTILEVEL_CHAIN", "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY",
+                        "SCCACHE_IGNORE_SERVER_IO_ERROR", "AWS_SHARED_CREDENTIALS_FILE",
+                        "AWS_PROFILE", "AWS_EC2_METADATA_DISABLED", "ZIG_GLOBAL_CACHE_DIR"}}
     source.require(cache.get("RUSTC_WRAPPER") in (None, "/usr/local/bin/sccache"), "compiler wrapper refused")
+    source.require(cache.get("ZIG_GLOBAL_CACHE_DIR") in (None, "/var/cache/zig"), "zig cache directory refused")
+    source.require(cache.get("SCCACHE_CACHE_SIZE") is None
+                   or re.fullmatch(r"[1-9][0-9]{0,4}[KMG]?", cache["SCCACHE_CACHE_SIZE"]) is not None,
+                   "sccache cache size refused")
     environment = {"PATH": "/usr/local/cargo/bin:/opt/zig:/opt/protoc/bin:/usr/bin:/bin",
                    "HOME": str(directory), "TMPDIR": str(directory), "CARGO_HOME": str(CARGO_HOME),
                    "RUSTUP_HOME": "/usr/local/rustup", "RUSTC": "/usr/local/cargo/bin/rustc",

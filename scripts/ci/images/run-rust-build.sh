@@ -46,6 +46,9 @@ case "$mode" in
     clear_remote_cache_env
     export RUSTC_WRAPPER=/usr/local/bin/sccache
     export SCCACHE_DIR="${SCCACHE_DIR:-/var/cache/sccache}"
+    # The default 10 GiB sccache disk cap fills on both the trusted amd64 and
+    # arm64 builders (320-400 GB cache disks) and evicts warm entries (#7840).
+    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
     ;;
   r2)
     : "${SCCACHE_BUCKET:?SCCACHE_BUCKET is required in r2 mode}"
@@ -80,6 +83,7 @@ case "$mode" in
     export AWS_EC2_METADATA_DISABLED=true
     export RUSTC_WRAPPER=/usr/local/bin/sccache
     export SCCACHE_DIR="${SCCACHE_DIR:-/var/cache/sccache}"
+    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
     export SCCACHE_REGION=auto
     export SCCACHE_S3_USE_SSL=true
     export SCCACHE_S3_KEY_PREFIX="$CODEWIRE_SCCACHE_PREFIX"
@@ -140,6 +144,55 @@ if [ "$mode" != disabled ]; then
     unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
     mode=unavailable
   fi
+fi
+
+prepare_cargo_target() {
+  local target_root="$1" target_triple="$2" src_root="$3" profile="$4"
+  local rustc_version stamp marker unit_root folder entry base
+  rustc_version="$(rustc --version)"
+  stamp="$(
+    {
+      printf '%s\0%s\0%s\0' "$rustc_version" "$profile" "$target_triple"
+      printf 'Cargo.lock\0'
+      cat -- "$src_root/Cargo.lock"
+      printf '\0rust-toolchain.toml\0'
+      cat -- "$src_root/rust-toolchain.toml"
+      printf '\0'
+    } | sha256sum | cut -d ' ' -f 1
+  )"
+  mkdir -p -- "$target_root"
+  chmod 0700 -- "$target_root"
+  marker="$target_root/.codewire-target-stamp"
+  if [ ! -f "$marker" ] || [ "$(cat -- "$marker")" != "$stamp" ]; then
+    find "$target_root" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    printf '%s' "$stamp" >"$marker"
+    printf 'codewire-rust-build: cold target folder (%s)\n' "$target_root" >&2
+    return 0
+  fi
+  for unit_root in "$target_root/$profile" "$target_root/$target_triple/$profile"; do
+    for folder in "$unit_root" "$unit_root/.fingerprint" "$unit_root/build" "$unit_root/deps"; do
+      [ -d "$folder" ] || continue
+      while IFS= read -r -d '' entry; do
+        base="${entry##*/}"
+        case "$base" in
+          codewire-*|codewire_*|libcodewire_*|cw-*|cw|cw.d)
+            rm -rf -- "$entry"
+            ;;
+        esac
+      done < <(find "$folder" -mindepth 1 -maxdepth 1 -print0)
+    done
+  done
+  printf 'codewire-rust-build: warm target folder (%s)\n' "$target_root" >&2
+}
+
+if [ -n "${CODEWIRE_PREPARE_CARGO_TARGET:-}" ]; then
+  : "${CODEWIRE_PREPARE_CARGO_TARGET_TRIPLE:?CODEWIRE_PREPARE_CARGO_TARGET_TRIPLE is required}"
+  : "${CODEWIRE_PREPARE_CARGO_TARGET_SRC:?CODEWIRE_PREPARE_CARGO_TARGET_SRC is required}"
+  prepare_cargo_target \
+    "$CODEWIRE_PREPARE_CARGO_TARGET" \
+    "$CODEWIRE_PREPARE_CARGO_TARGET_TRIPLE" \
+    "$CODEWIRE_PREPARE_CARGO_TARGET_SRC" \
+    "$build_profile"
 fi
 
 status=0

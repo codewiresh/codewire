@@ -56,6 +56,7 @@ done
 [[ "$AWS_EC2_METADATA_DISABLED" == true ]]
 [[ "$RUSTC_WRAPPER" == /usr/local/bin/sccache ]]
 [[ "$SCCACHE_DIR" == /var/cache/sccache ]]
+[[ "$SCCACHE_CACHE_SIZE" == 30G ]]
 [[ "$SCCACHE_DIRECT" == false ]]
 [[ "$SCCACHE_SERVER_UDS" == /tmp/codewire-sccache.sock ]]
 EOF
@@ -168,3 +169,63 @@ for bad in 0 -1 1x 1000 ' 4'; do
   grep -qF 'invalid CARGO_BUILD_JOBS' "$work/jobs.err" || { echo "Cargo job refusal was not attributable: $bad" >&2; exit 1; }
 done
 printf '[test-run-rust-build] an R2 startup failure falls back to the local cache\n'
+
+# Target-dir preparation keeps third-party outputs warm across builds with the
+# same toolchain, lockfile and profile, clears Codewire workspace outputs on
+# every warm build, and wipes the folder when any stamp input changes.
+cat >"$work/bin/rustc" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${FAKE_RUSTC_VERSION:-rustc 1.100.0 (test)}"
+EOF
+chmod +x "$work/bin/rustc"
+target_src="$work/target-src"
+target_dir="$work/cargo-target"
+mkdir -p "$target_src" "$target_dir"
+printf 'version = 4\n' >"$target_src/Cargo.lock"
+printf '[toolchain]\nchannel = "1.100.0"\n' >"$target_src/rust-toolchain.toml"
+touch "$target_dir/stale-entry"
+
+env PATH="$work/bin:$PATH" CODEWIRE_SCCACHE_MODE=disabled CODEWIRE_RUST_PROFILE=runtime \
+  CODEWIRE_PREPARE_CARGO_TARGET="$target_dir" \
+  CODEWIRE_PREPARE_CARGO_TARGET_TRIPLE=aarch64-unknown-linux-musl \
+  CODEWIRE_PREPARE_CARGO_TARGET_SRC="$target_src" \
+  "$RUNNER" true >"$work/target-cold.log" 2>&1
+grep -qF 'cold target folder' "$work/target-cold.log"
+[[ ! -e "$target_dir/stale-entry" && -f "$target_dir/.codewire-target-stamp" ]]
+
+mkdir -p \
+  "$target_dir/runtime/build/serde/abc" \
+  "$target_dir/runtime/build/codewire-cli/def" \
+  "$target_dir/aarch64-unknown-linux-musl/runtime/deps" \
+  "$target_dir/aarch64-unknown-linux-musl/runtime/build/serde/123" \
+  "$target_dir/aarch64-unknown-linux-musl/runtime/build/codewire-cli-bin/456"
+touch \
+  "$target_dir/aarch64-unknown-linux-musl/runtime/cw" \
+  "$target_dir/aarch64-unknown-linux-musl/runtime/cw.d" \
+  "$target_dir/aarch64-unknown-linux-musl/runtime/deps/libserde-123.rlib" \
+  "$target_dir/aarch64-unknown-linux-musl/runtime/deps/libcodewire_cli-456.rlib"
+
+env PATH="$work/bin:$PATH" CODEWIRE_SCCACHE_MODE=disabled CODEWIRE_RUST_PROFILE=runtime \
+  CODEWIRE_PREPARE_CARGO_TARGET="$target_dir" \
+  CODEWIRE_PREPARE_CARGO_TARGET_TRIPLE=aarch64-unknown-linux-musl \
+  CODEWIRE_PREPARE_CARGO_TARGET_SRC="$target_src" \
+  "$RUNNER" true >"$work/target-warm.log" 2>&1
+grep -qF 'warm target folder' "$work/target-warm.log"
+[[ -d "$target_dir/runtime/build/serde/abc" ]]
+[[ -d "$target_dir/aarch64-unknown-linux-musl/runtime/build/serde/123" ]]
+[[ -f "$target_dir/aarch64-unknown-linux-musl/runtime/deps/libserde-123.rlib" ]]
+[[ ! -e "$target_dir/runtime/build/codewire-cli" ]]
+[[ ! -e "$target_dir/aarch64-unknown-linux-musl/runtime/build/codewire-cli-bin" ]]
+[[ ! -e "$target_dir/aarch64-unknown-linux-musl/runtime/deps/libcodewire_cli-456.rlib" ]]
+[[ ! -e "$target_dir/aarch64-unknown-linux-musl/runtime/cw" ]]
+[[ ! -e "$target_dir/aarch64-unknown-linux-musl/runtime/cw.d" ]]
+
+printf 'version = 4\n# lock changed\n' >"$target_src/Cargo.lock"
+env PATH="$work/bin:$PATH" CODEWIRE_SCCACHE_MODE=disabled CODEWIRE_RUST_PROFILE=runtime \
+  CODEWIRE_PREPARE_CARGO_TARGET="$target_dir" \
+  CODEWIRE_PREPARE_CARGO_TARGET_TRIPLE=aarch64-unknown-linux-musl \
+  CODEWIRE_PREPARE_CARGO_TARGET_SRC="$target_src" \
+  "$RUNNER" true >"$work/target-lock-change.log" 2>&1
+grep -qF 'cold target folder' "$work/target-lock-change.log"
+[[ ! -e "$target_dir/runtime" && ! -e "$target_dir/aarch64-unknown-linux-musl" ]]
+printf '[test-run-rust-build] target-dir preparation keeps deps warm and clears workspace outputs\n'

@@ -133,7 +133,23 @@ class CachedTarget(unittest.TestCase):
         dockerfile = (ROOT / "images/cw-runtime/Dockerfile").read_text()
         self.assertEqual(dockerfile.count(
             "--mount=type=cache,id=codewire-cw-producer-target-v1,target=/tmp/cargo-target,sharing=locked"), 1)
+        self.assertEqual(dockerfile.count(
+            "--mount=type=cache,id=codewire-cw-producer-zig-cache-v1,target=/var/cache/zig,sharing=shared"), 1)
+        self.assertIn("ZIG_GLOBAL_CACHE_DIR=/var/cache/zig", dockerfile)
         self.assertEqual(str(finalizer.TARGET_ROOT), "/tmp/cargo-target")
+
+    def test_cargo_environment_admits_only_bounded_zig_and_sccache_size(self):
+        model = {"version": "0.1.0", "source": {"revision": "a" * 40, "source_tree_sha256": "b" * 64}}
+        with mock.patch.dict(os.environ, {"ZIG_GLOBAL_CACHE_DIR": "/var/cache/zig", "SCCACHE_CACHE_SIZE": "30G"}, clear=True):
+            env = finalizer.cargo_environment(model, Path("/tmp/home"))
+            self.assertEqual(env["ZIG_GLOBAL_CACHE_DIR"], "/var/cache/zig")
+            self.assertEqual(env["SCCACHE_CACHE_SIZE"], "30G")
+        with mock.patch.dict(os.environ, {"ZIG_GLOBAL_CACHE_DIR": "/tmp/evil"}, clear=True):
+            with self.assertRaises(finalizer.source.asset.Refused):
+                finalizer.cargo_environment(model, Path("/tmp/home"))
+        with mock.patch.dict(os.environ, {"SCCACHE_CACHE_SIZE": "30G;rm -rf /"}, clear=True):
+            with self.assertRaises(finalizer.source.asset.Refused):
+                finalizer.cargo_environment(model, Path("/tmp/home"))
 
 
 class Source(unittest.TestCase):

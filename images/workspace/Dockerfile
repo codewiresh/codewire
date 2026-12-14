@@ -189,17 +189,25 @@ ARG CODEWIRE_SCCACHE_PREFIX
 
 # The source tree stays read-only and is never copied into an image layer. Cargo
 # owns normal/build dependency closure; only the resulting cw binary crosses
-# into the final stage.
+# into the final stage. Persistent target and Zig cache mounts keep third-party
+# crates and Zig's musl sysroot warm across builds while codewire-rust-build
+# clears Codewire's own workspace outputs before every build (#7840).
 RUN --mount=type=bind,target=/src,readonly \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=codewire-workspace-sccache-v1,target=/var/cache/sccache,sharing=shared \
+    --mount=type=cache,id=codewire-workspace-arm64-target-v1,target=/tmp/cargo-target,sharing=locked \
+    --mount=type=cache,id=codewire-workspace-arm64-zig-cache-v1,target=/var/cache/zig,sharing=shared \
     --mount=type=secret,id=aws_shared_credentials \
-    SCCACHE_BASEDIRS=/src codewire-rust-build cargo zigbuild --manifest-path /src/Cargo.toml --locked --profile "$CODEWIRE_RUST_PROFILE" \
+    SCCACHE_BASEDIRS=/src \
+    ZIG_GLOBAL_CACHE_DIR=/var/cache/zig \
+    CODEWIRE_PREPARE_CARGO_TARGET=/tmp/cargo-target \
+    CODEWIRE_PREPARE_CARGO_TARGET_TRIPLE=aarch64-unknown-linux-musl \
+    CODEWIRE_PREPARE_CARGO_TARGET_SRC=/src \
+    codewire-rust-build cargo zigbuild --manifest-path /src/Cargo.toml --locked --profile "$CODEWIRE_RUST_PROFILE" \
       --target aarch64-unknown-linux-musl -p codewire-cli-bin --bin cw --target-dir /tmp/cargo-target && \
     mkdir -p /out/provenance && \
-    install -D -m 0755 "/tmp/cargo-target/aarch64-unknown-linux-musl/$CODEWIRE_RUST_PROFILE/cw" /out/cw && \
-    rm -rf /tmp/cargo-target
+    install -D -m 0755 "/tmp/cargo-target/aarch64-unknown-linux-musl/$CODEWIRE_RUST_PROFILE/cw" /out/cw
 
 FROM cw-builder-${TARGETARCH} AS cw-builder
 

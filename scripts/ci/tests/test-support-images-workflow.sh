@@ -257,6 +257,10 @@ compiler_inputs=(
 )
 # shellcheck disable=SC2016 # Match literal Dockerfile commands.
 builder_inputs=(
+  '--mount=type=cache,id=codewire-workspace-arm64-target-v1,target=/tmp/cargo-target,sharing=locked'
+  '--mount=type=cache,id=codewire-workspace-arm64-zig-cache-v1,target=/var/cache/zig,sharing=shared'
+  'ZIG_GLOBAL_CACHE_DIR=/var/cache/zig'
+  'CODEWIRE_PREPARE_CARGO_TARGET=/tmp/cargo-target'
   'codewire-rust-build cargo zigbuild --manifest-path /src/Cargo.toml --locked --profile "$CODEWIRE_RUST_PROFILE"'
   '--target aarch64-unknown-linux-musl -p codewire-cli-bin --bin cw'
   'install -D -m 0755 "/tmp/cargo-target/aarch64-unknown-linux-musl/$CODEWIRE_RUST_PROFILE/cw" /out/cw'
@@ -318,8 +322,11 @@ grep -qF -- '--manifest-path /src/Cargo.toml' <<<"$builder_stage" ||
 if grep -Eq '^COPY (Cargo|crates|proto|libs)' <<<"$builder_stage"; then
   fail 'workspace Rust builder still copies repository source into image layers'
 fi
-grep -qF 'rm -rf /tmp/cargo-target' <<<"$builder_stage" ||
+grep -qF -- '--mount=type=cache,id=codewire-workspace-arm64-target-v1,target=/tmp/cargo-target,sharing=locked' <<<"$builder_stage" ||
   fail 'workspace compiler exports disposable target artifacts to the layer cache'
+if grep -qF 'rm -rf /tmp/cargo-target' <<<"$builder_stage"; then
+  fail 'workspace compiler wipes its persistent target cache mount'
+fi
 [[ "$(grep -c '^RUN ' <<<"$builder_stage")" == 1 ]] ||
   fail 'workspace target cleanup must share the compile layer'
 base_tools_stage="$(sed -n '/^FROM ${BASE_IMAGE_REF} AS workspace-base-tools$/,/^FROM /p' "$WORKSPACE_DOCKERFILE")"
