@@ -955,6 +955,7 @@ pub async fn handle_environment_start(
                 runtime,
                 placement.clone(),
                 env_id.to_owned(),
+                None,
                 authority.clone(),
                 START_MUTATION_STATES,
             )

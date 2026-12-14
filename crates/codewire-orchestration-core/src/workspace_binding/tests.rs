@@ -2725,6 +2725,19 @@ async fn each_method_has_the_smallest_body_limit_that_fits_it() {
             .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
+    let attestation_receipt = serde_json::to_string(&json!({
+        "earToken": "e".repeat(8192),
+    }))
+    .unwrap();
+    assert!(attestation_receipt.len() > super::DEFAULT_BODY_BYTES);
+    assert!(attestation_receipt.len() <= super::RECORD_CONFIDENTIAL_ATTESTATION_BODY_BYTES);
+    assert_ne!(
+        call("RecordConfidentialAttestation", attestation_receipt)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
     for (method, limit) in [
         ("BindWorkspace", super::RECORD_HOST_KEY_BODY_BYTES),
         ("RefreshAccess", super::DEFAULT_BODY_BYTES),
@@ -2734,6 +2747,10 @@ async fn each_method_has_the_smallest_body_limit_that_fits_it() {
         (
             "ReportTailscaleStatus",
             super::REPORT_TAILSCALE_STATUS_BODY_BYTES,
+        ),
+        (
+            "RecordConfidentialAttestation",
+            super::RECORD_CONFIDENTIAL_ATTESTATION_BODY_BYTES,
         ),
     ] {
         let oversized = format!(r#"{{"x":"{}"}}"#, "a".repeat(limit));

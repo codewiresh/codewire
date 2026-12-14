@@ -325,7 +325,20 @@ pub(super) async fn create_or_resume_direct_cold(
 
     let gateway_started = std::time::Instant::now();
     let host_keys = RecordedHostKeys(&ctx.pool);
-    let proven_pod_uid = authority
+    let confidential_observer = (env.isolation_tier == "confidential")
+        .then(|| ctx.runtime.clone())
+        .flatten()
+        .map(|runtime| {
+            super::super::confidential_progress::spawn_confidential_boot_observer(
+                runtime,
+                placement.clone(),
+                env_id.to_owned(),
+                Some(active.slot_name.clone()),
+                authority.clone(),
+                CREATE_MUTATION_STATES,
+            )
+        });
+    let proven_pod_uid_res = authority
         .run_while_authoritative_for_states_after_commit(
             CREATE_MUTATION_STATES,
             readiness_wait(front_door_hosts::prove_access_fast(
@@ -337,7 +350,11 @@ pub(super) async fn create_or_resume_direct_cold(
                 Some(bound_pod_rx),
             )),
         )
-        .await?;
+        .await;
+    if let Some(observer) = confidential_observer {
+        observer.finish().await;
+    }
+    let proven_pod_uid = proven_pod_uid_res?;
     let gateway_elapsed = gateway_started.elapsed();
     let daemon_read = DaemonRead::spawn_at(ctx, ns, env_id, Some(&pod_ip));
     let accepted = since_accepted(&ctx.pool, env_id).await;

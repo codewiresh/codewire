@@ -142,6 +142,10 @@ pub const REPORT_TAILSCALE_STATUS_BODY_BYTES: usize = 2048;
 /// Largest valid `DeliverMeshReply` request: canonical UUID, terminal state,
 /// up to 64 KiB `reply_text`, up to 2 KiB `error_reason`, and framing (#7478).
 pub const DELIVER_MESH_REPLY_BODY_BYTES: usize = 72 * 1024;
+/// Largest valid `RecordConfidentialAttestation` request: up to 32 KiB Trustee
+/// EAR JWT (`MAX_EAR_TOKEN_BYTES`) plus sanitized SEV-SNP report metadata and
+/// Connect framing (#76, #2321).
+pub const RECORD_CONFIDENTIAL_ATTESTATION_BODY_BYTES: usize = 36 * 1024;
 
 const BIND_WORKSPACE_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/BindWorkspace";
 const RECORD_HOST_KEY_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/RecordHostKey";
@@ -153,6 +157,8 @@ const REPORT_TAILSCALE_STATUS_PATH: &str =
     "/codewire.internal.v1.WorkspaceBindingService/ReportTailscaleStatus";
 const DELIVER_MESH_REPLY_PATH: &str =
     "/codewire.internal.v1.WorkspaceBindingService/DeliverMeshReply";
+const RECORD_CONFIDENTIAL_ATTESTATION_PATH: &str =
+    "/codewire.internal.v1.WorkspaceBindingService/RecordConfidentialAttestation";
 
 /// The request body limit of the method at `path` (daemon-hosted access
 /// N5): the smallest that fits its largest valid request.
@@ -163,6 +169,7 @@ pub fn max_body_bytes(path: &str) -> usize {
         ISSUE_IDENTITY_TOKEN_PATH => ISSUE_IDENTITY_TOKEN_BODY_BYTES,
         REPORT_TAILSCALE_STATUS_PATH => REPORT_TAILSCALE_STATUS_BODY_BYTES,
         DELIVER_MESH_REPLY_PATH => DELIVER_MESH_REPLY_BODY_BYTES,
+        RECORD_CONFIDENTIAL_ATTESTATION_PATH => RECORD_CONFIDENTIAL_ATTESTATION_BODY_BYTES,
         _ => DEFAULT_BODY_BYTES,
     }
 }

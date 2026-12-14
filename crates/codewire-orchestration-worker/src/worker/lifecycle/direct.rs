@@ -1031,7 +1031,20 @@ pub(crate) async fn recreate_direct_pod_and_bind(
         notifications.notify(&pod_uid);
     }
 
-    await_or_cancel(
+    let confidential_observer = (env.isolation_tier == "confidential")
+        .then(|| ctx.runtime.clone())
+        .flatten()
+        .map(|runtime| {
+            super::super::confidential_progress::spawn_confidential_boot_observer(
+                runtime,
+                placement.clone(),
+                env_id.to_owned(),
+                Some(slot_name.to_owned()),
+                authority.clone(),
+                states,
+            )
+        });
+    let prove_res = await_or_cancel(
         activity_ctx,
         authority.run_while_authoritative_for_states(
             states,
@@ -1045,8 +1058,11 @@ pub(crate) async fn recreate_direct_pod_and_bind(
             ),
         ),
     )
-    .await
-    .map_err(|error| {
+    .await;
+    if let Some(observer) = confidential_observer {
+        observer.finish().await;
+    }
+    prove_res.map_err(|error| {
         if is_lifecycle_control_loss(&error) {
             error
         } else {

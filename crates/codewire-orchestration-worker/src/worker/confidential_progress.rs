@@ -113,12 +113,15 @@ pub fn spawn_confidential_boot_observer(
     runtime: Arc<dyn RuntimeDriver>,
     placement: Placement,
     env_id: String,
+    pod_name: Option<String>,
     authority: ActivityAuthority,
-    allowed_states: &'static [&'static str],
+    allowed_states: &[&str],
 ) -> ConfidentialBootObserverGuard {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
+    let allowed_states: Vec<String> = allowed_states.iter().map(|s| (*s).to_owned()).collect();
     let handle = tokio::spawn(async move {
+        let allowed_refs: Vec<&str> = allowed_states.iter().map(String::as_str).collect();
         let mut seen: HashSet<&'static str> = HashSet::new();
         let mut active: Option<(&'static str, Instant)> = None;
         let mut tick = tokio::time::interval(POLL_INTERVAL);
@@ -133,7 +136,7 @@ pub fn spawn_confidential_boot_observer(
                         });
                         let _ = emit_authoritative_environment_log_for_states(
                             &authority,
-                            allowed_states,
+                            &allowed_refs,
                             prev_stage,
                             "completed",
                             "",
@@ -144,13 +147,19 @@ pub fn spawn_confidential_boot_observer(
                     return;
                 }
                 _ = tick.tick() => {
-                    let Ok(Some(member)) = runtime.current_member(&placement, &env_id).await else {
-                        continue;
+                    let target_pod = match pod_name.as_deref() {
+                        Some(name) => name.to_owned(),
+                        None => {
+                            let Ok(Some(member)) = runtime.current_member(&placement, &env_id).await else {
+                                continue;
+                            };
+                            member.name
+                        }
                     };
                     let Ok(log_bytes) = runtime
                         .runtime_log_since(
                             &placement,
-                            &member.name,
+                            &target_pod,
                             LOG_READ_WINDOW,
                             LOG_READ_LIMIT_BYTES,
                         )
@@ -168,7 +177,7 @@ pub fn spawn_confidential_boot_observer(
                             });
                             let _ = emit_authoritative_environment_log_for_states(
                                 &authority,
-                                allowed_states,
+                                &allowed_refs,
                                 prev_stage,
                                 "completed",
                                 "",
@@ -178,7 +187,7 @@ pub fn spawn_confidential_boot_observer(
                         }
                         let _ = emit_authoritative_environment_log_for_states(
                             &authority,
-                            allowed_states,
+                            &allowed_refs,
                             event.stage,
                             "started",
                             "",
