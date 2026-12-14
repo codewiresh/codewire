@@ -148,7 +148,7 @@ impl SecretStore {
         }
     }
 
-    #[cfg(feature = "kind-e2e")]
+    #[cfg(any(test, feature = "test-support", feature = "kind-e2e"))]
     pub fn from_env_with_kube_and_kind_provider(
         pool: PgPool,
         kube: Option<kube::Client>,

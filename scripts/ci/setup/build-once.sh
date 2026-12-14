@@ -667,7 +667,6 @@ LEGS=(
   "local_vmm env:BUILD_ONCE_LOCAL_VMM"
   "features selected:rust"
   "database selected:database"
-  "services_runtime selected:service_orchestration"
 )
 
 # resolve_archive_scope: populate ARCHIVE_PACKAGE_ARGS and ARCHIVE_SCOPE_LABEL
@@ -740,6 +739,7 @@ resolve_archive_scope() {
   fi
   if [[ "$selection" == *'|service_orchestration|'* ]]; then
     add_archive_pkg codewire-cli-bin
+    add_archive_pkg codewire-orchestration
     add_archive_pkg codewire-server-core
   fi
 
@@ -818,6 +818,7 @@ emit_slim_default_archives() {
   fi
   if [[ "$selection" == *'|service_orchestration|'* ]]; then
     add_svc_pkg codewire-cli-bin
+    add_svc_pkg codewire-orchestration
     add_svc_pkg codewire-server-core
   fi
   if (( ${#svc_pkgs[@]} > 0 && ${#svc_pkgs[@]} < full_count )); then
@@ -911,20 +912,6 @@ leg_database() {
     CODEWIRE_CARGO_CI_TARGET_DIR="$work/targets/database" ARCHIVE_BUILD_DIR="$dir" \
     scripts/ci/verify/run-integration-verification.sh database-archives
   tar -cf "$out/database.tar" -C "$dir" .
-  rm -rf -- "$dir"
-}
-
-leg_services_runtime() {
-  # Only the kind-e2e orchestration wire-contract archive (which carries the
-  # kind-e2e orchestration and smoke binaries); every default-feature service
-  # crate and binary (including the whole control plane) runs from
-  # archive.tar.zst (infra#1534).
-  local out="$1" dir
-  dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/services-runtime-archives.XXXXXX")"
-  phase 'services runtime archives' env CARGO_TARGET_DIR="$work/targets/services_runtime" \
-    CODEWIRE_CARGO_CI_TARGET_DIR="$work/targets/services_runtime" ARCHIVE_BUILD_DIR="$dir" \
-    scripts/ci/verify/run-integration-verification.sh services-runtime-archives
-  tar -cf "$out/services_runtime.tar" -C "$dir" .
   rm -rf -- "$dir"
 }
 

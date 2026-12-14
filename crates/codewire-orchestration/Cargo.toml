@@ -39,7 +39,6 @@ required-features = ["kind-e2e"]
 [[bin]]
 name = "log-stream-smoke"
 path = "src/bin/log-stream-smoke.rs"
-required-features = ["kind-e2e"]
 
 [[bin]]
 name = "file-service-smoke"

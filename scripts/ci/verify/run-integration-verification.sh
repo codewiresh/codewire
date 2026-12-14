@@ -197,6 +197,7 @@ archive_cargo() {
       --features) features="$1"; cargo_args+=(--features "$1"); shift ;;
       --no-default-features) no_default=true; cargo_args+=("$arg") ;;
       --lib) binaries+=("binary_id($package)"); cargo_args+=("$arg") ;;
+      --bin) binaries+=("binary_id($package::bin/$1)"); cargo_args+=(--bin "$1"); shift ;;
       --test) binaries+=("binary_id($package::$1)"); cargo_args+=(--test "$1"); shift ;;
       --profile)
         if [ "${ARCHIVE_CARGO_PROFILE:-drop}" = keep ]; then
@@ -2266,12 +2267,13 @@ build_orchestration_cli() {
 
 build_orchestration_service() {
   if selected service_orchestration; then
-    # One build for the wire contract and the service: an integration test
-    # also builds every binary of its package, with the test's features, into
-    # the profile directory. A separate `cargo build` of the binaries resolves
-    # features without dev-dependencies and compiled the crate once more.
+    # One build for the wire contract, the test-provider orchestration server
+    # (`codewire-orchestration::bin/codewire-orchestration`), and the smoke
+    # binaries (`log-stream-smoke`, `temporal-smoke`), all under default
+    # features so CI serves them directly from `leg_archive` without a separate
+    # `kind-e2e` recompile of orchestration-core/worker/lib (#7840).
     cargo_ci test --locked --profile ci -p codewire-orchestration \
-      --features kind-e2e --test wire_contract --no-run
+      --bin codewire-orchestration --test wire_contract --no-run
     for binary in codewire-orchestration log-stream-smoke temporal-smoke; do
       [ -x "$CARGO_CI_DIR/$binary" ] || {
         echo "::error::the orchestration test build produced no $binary"
@@ -2280,6 +2282,39 @@ build_orchestration_service() {
     done
     # The wire contract's archive carries these binaries (extract_archives).
   fi
+}
+
+orchestration_server_bin() {
+  if [ -n "$RUST_ARCHIVES" ]; then
+    local key metadata target bpath resolved
+    for key in codewire-orchestration archive; do
+      metadata="$RUN_DIR/archives/$key/target/nextest/binaries-metadata.json"
+      [ -f "$metadata" ] || continue
+      target="$(jq -r '."rust-build-meta"."target-directory" // empty' "$metadata")"
+      bpath="$(jq -r '."rust-binaries"["codewire-orchestration::bin/codewire-orchestration"]["binary-path"] // empty' "$metadata")"
+      if [ -n "$target" ] && [ -n "$bpath" ]; then
+        resolved="$RUN_DIR/archives/$key/target/${bpath#"$target/"}"
+        if [ -x "$resolved" ]; then
+          printf '%s\n' "$resolved"
+          return 0
+        fi
+      fi
+    done
+    echo "::error::no extracted codewire-orchestration test server binary found in $RUN_DIR/archives" >&2
+    return 1
+  fi
+  local exe
+  exe="$(
+    cargo_ci test --locked --profile ci -p codewire-orchestration \
+      --bin codewire-orchestration --no-run --message-format=json \
+      | jq -r 'select(.reason == "compiler-artifact" and .target.name == "codewire-orchestration" and (.target.kind | index("bin")) and .profile.test == true) | .executable // empty' \
+      | tail -n 1
+  )"
+  if [ -z "$exe" ] || [ ! -x "$exe" ]; then
+    echo "::error::unable to locate codewire-orchestration test server binary" >&2
+    return 1
+  fi
+  printf '%s\n' "$exe"
 }
 
 # Building a service plane's archives (compile once, infra#1632): every test
@@ -2886,8 +2921,9 @@ PY
 }
 
 start_orchestration_process() {
-  local kube_mode="$1" kubeconfig
+  local kube_mode="$1" kubeconfig server_bin
   local -a daemon_endpoint_environment=()
+  server_bin="$(orchestration_server_bin)"
   case "$kube_mode" in
     configured)
       kubeconfig="$(write_orchestration_kubeconfig)"
@@ -2926,7 +2962,8 @@ start_orchestration_process() {
     ORCHESTRATION_PORT="$ORCHESTRATION_PORT" \
     TEMPORAL_HOST_PORT="$TEMPORAL_HOST_PORT" WORKER_CONSUMERS= WORKER_LOOPS= \
     "${daemon_endpoint_environment[@]}" \
-    CONNECT_TESTING_SURFACE=1 "$CARGO_CI_DIR/codewire-orchestration"
+    CONNECT_TESTING_SURFACE=1 "$server_bin" \
+    tests::serve_for_integration_test --ignored --exact --nocapture
 }
 
 start_orchestration() {
@@ -2975,7 +3012,7 @@ run_orchestration() {
         ORCHESTRATION_SEEDED=1 ORCHESTRATION_KUBE_MODE=configured \
         ORCHESTRATION_CONTRACT_SCOPE=complete TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
       cargo_ci test --locked --profile ci -p codewire-orchestration --test wire_contract \
-        --features kind-e2e configured_orchestration_wire_contract -- --ignored --exact \
+        configured_orchestration_wire_contract -- --ignored --exact \
         --nocapture
   )
   wire_status=$?
@@ -3002,7 +3039,7 @@ run_orchestration() {
       ORCHESTRATION_SEEDED=1 ORCHESTRATION_KUBE_MODE=unconfigured \
       ORCHESTRATION_CONTRACT_SCOPE=runtime -- \
     cargo_ci test --locked --profile ci -p codewire-orchestration --test wire_contract \
-      --features kind-e2e configured_orchestration_wire_contract -- --ignored --exact \
+      configured_orchestration_wire_contract -- --ignored --exact \
       --nocapture
 }
 
@@ -3274,11 +3311,8 @@ case "$MODE" in
     exit 0
     ;;
   services-runtime-archives)
-    # Every default-feature runtime crate and binary (coordinator, mesh, cw,
-    # codewire-db-migrate) comes from leg_archive's archive.tar.zst; this leg
-    # compiles only the kind-e2e orchestration wire-contract archive (which
-    # carries the kind-e2e orchestration and smoke binaries) in one warm
-    # target folder (infra#1534).
+    # Kept for direct invocations; ci.yaml serves the runtime plane directly
+    # from leg_archive's archive.tar.zst (infra#1534, #7840).
     mkdir -p "$ARCHIVE_BUILD_DIR"
     SELECTION="$(service_plane_selection runtime)"
     rm -rf -- "$CARGO_CI_TARGET_DIR"/batch-*

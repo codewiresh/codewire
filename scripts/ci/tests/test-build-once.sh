@@ -158,16 +158,16 @@ done
   fail 'unexpected legs for every family'
 grep -Eq '^  "[a-z0-9_]+ (always|selected:[a-z0-9_,-]+|env:[A-Z0-9_]+)"$' "$SCRIPT" ||
   fail 'the leg table is missing'
-for retired in compile feature_checks local_vmm_checks services_control; do
+for retired in compile feature_checks local_vmm_checks services_control services_runtime; do
   if grep -Eq "^leg_$retired\(\) \{" "$SCRIPT"; then fail "the $retired check is still a build-runner leg"; fi
 done
 if "$SCRIPT" legs tests >/dev/null 2>&1; then fail 'legs accepted a lane'; fi
 # A selected leg runs when any of its tokens is selected.
 all='|database|service_idp|service_coordinator|service_billing|service_connectcore|service_orchestration|service_nats|'
 [ "$(VERIFICATION_SELECTION="$all" "$SCRIPT" legs | tr '\n' ' ')" = \
-  'archive database services_runtime ' ] || fail 'unexpected legs with every family'
-[ "$(VERIFICATION_SELECTION='|service_orchestration|' "$SCRIPT" legs | tr '\n' ' ')" = 'archive services_runtime ' ] ||
-  fail 'service_orchestration alone must select the runtime plane leg only'
+  'archive database ' ] || fail 'unexpected legs with every family'
+[ "$(VERIFICATION_SELECTION='|service_orchestration|' "$SCRIPT" legs | tr '\n' ' ')" = 'archive ' ] ||
+  fail 'service_orchestration runs from the workspace archive without its own leg'
 [ "$(VERIFICATION_SELECTION='|service_nats|' "$SCRIPT" legs | tr '\n' ' ')" = 'archive ' ] ||
   fail 'service_nats alone runs from the workspace archive without its own leg'
 [ "$(VERIFICATION_SELECTION='|service_billing|service_temporal|' "$SCRIPT" legs | tr '\n' ' ')" = 'archive ' ] ||
@@ -200,7 +200,7 @@ archive_scope_case pr-database pull_request \
   '-p codewire-billing -p codewire-credential-service -p codewire-mesh -p codewire-orchestration -p codewire-orchestration-core -p codewire-orchestration-worker -p codewire-platform-credentials -p codewire-server-core'
 archive_scope_case pr-services pull_request \
   '|valid:v3|rust|rust_pkg_codewire_idp|service_idp|service_nats|service_orchestration|complete|' \
-  '-p codewire-cli-bin -p codewire-coordinator -p codewire-idp -p codewire-mesh -p codewire-server-core'
+  '-p codewire-cli-bin -p codewire-coordinator -p codewire-idp -p codewire-mesh -p codewire-orchestration -p codewire-server-core'
 archive_scope_case pr-workspace pull_request \
   '|valid:v3|rust|rust_workspace|rust_pkg_codewire_cli|complete|' \
   '--workspace'

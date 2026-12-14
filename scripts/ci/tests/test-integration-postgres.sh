@@ -1186,7 +1186,7 @@ if [ "$1" = build ]; then
   exit 0
 fi
 # The orchestration wire contract builds its package's binaries too.
-if [[ " $* " == *' --features kind-e2e --test wire_contract '* ]]; then
+if [[ " $* " == *' --bin codewire-orchestration --test wire_contract '* ]]; then
   mkdir -p "$CARGO_TARGET_DIR/debug"
   for binary in codewire-orchestration log-stream-smoke temporal-smoke; do
     printf '#!/bin/sh\n' > "$CARGO_TARGET_DIR/debug/$binary"
@@ -1291,14 +1291,14 @@ for binary in codewire-db-migrate codewire-idp codewire-coordinator codewire-bil
     { echo "the control-plane archive build did not keep $binary" >&2; exit 1; }
 done
 
-EXPECTED_SERVICES_RUNTIME_ARCHIVES='nextest archive --locked --timings -p codewire-orchestration --features kind-e2e --test wire_contract --archive-file OUT/codewire-orchestration--features-kind-e2e.tar.zst'
+EXPECTED_SERVICES_RUNTIME_ARCHIVES='nextest archive --locked --timings -p codewire-orchestration --bin codewire-orchestration --test wire_contract --archive-file OUT/codewire-orchestration.tar.zst'
 mkdir -p "$TMP/archive-build-runtime/build/targets/services_runtime/batch-cw/debug" \
   "$TMP/archive-build-runtime/build/targets/services_runtime/batch-orchestration/debug"
 archive_build_case runtime services-runtime-archives services_runtime 1 \
   '|valid:v3|service_orchestration|service_nats|service_temporal|complete|' ||
   { cat "$TMP/archive-build-runtime/log" >&2; echo 'the runtime-plane archive build failed' >&2; exit 1; }
 archive_build_check runtime "$EXPECTED_SERVICES_RUNTIME_ARCHIVES" 'services_runtime:
-  nextest archive --locked --timings -p codewire-orchestration --features kind-e2e --test wire_contract --archive-file OUT/codewire-orchestration--features-kind-e2e.tar.zst' 1
+  nextest archive --locked --timings -p codewire-orchestration --bin codewire-orchestration --test wire_contract --archive-file OUT/codewire-orchestration.tar.zst' 1
 [ ! -e "$TMP/archive-build-runtime/build/targets/services_runtime/batch-cw" ] &&
   [ ! -e "$TMP/archive-build-runtime/build/targets/services_runtime/batch-orchestration" ] ||
   { echo 'old runtime-plane batch folders from before were kept' >&2; exit 1; }

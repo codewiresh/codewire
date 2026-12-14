@@ -625,6 +625,10 @@ async fn main() -> anyhow::Result<()> {
     if codewire_orchestration::identity::rotate_requested(std::env::args().skip(1))? {
         return codewire_orchestration::identity::rotate_command().await;
     }
+    serve_orchestration().await
+}
+
+async fn serve_orchestration() -> anyhow::Result<()> {
     let cfg = ServiceConfig::from_env("orchestration")?;
     let tracing_guard = codewire_server_core::obs::init_with_traces(&cfg)?;
     // The abuse alerts must see the first refusal after a restart (#3297),
@@ -795,7 +799,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    #[cfg(feature = "kind-e2e")]
+    #[cfg(any(test, feature = "kind-e2e"))]
     let secrets = Arc::new(
         worker::secrets::SecretStore::from_env_with_kube_and_kind_provider(
             pool.clone(),
@@ -805,7 +809,7 @@ async fn main() -> anyhow::Result<()> {
             )),
         )?,
     );
-    #[cfg(not(feature = "kind-e2e"))]
+    #[cfg(not(any(test, feature = "kind-e2e")))]
     let secrets = Arc::new(worker::secrets::SecretStore::from_env_with_kube(
         pool.clone(),
         kube.clone(),
@@ -1358,6 +1362,12 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "run by services-runtime integration verification as the test-provider orchestration server"]
+    async fn serve_for_integration_test() -> anyhow::Result<()> {
+        serve_orchestration().await
+    }
 
     #[test]
     fn workspace_binding_listener_defaults_to_8087_on_the_public_bind_ip() {
