@@ -32,7 +32,7 @@ nothing yet (#4667), and no release has these. The contract is
 | `identity-audit` | #4663, #4664 | observed (2026-11-24) | not yet observed |
 | `identity-files` | #4664 | observed, except the dashboard's files view (2026-11-25) | not yet observed |
 | `identity-local-vm` | #6755 | partly observed on Linux local VM against Dev (`e48b1efaf2` / Dev `d7c330824f`, 2026-11-29: offline exit 2, signed-in ES256 mint, `--file` projection, unregistered audience refusal, org kill switch/resume; macOS, half-life file deletion on stop, OpenBao role, and DB row not walked) | not yet observed |
-| `identity-jit-groups` | #7467 | not yet observed | not yet observed |
+| `identity-jit-groups` | #7467 | observed (2026-12-14, Dev `f77e46c2dc`; non-admin refusal via DB test) | not yet observed |
 
 ## Before the walk
 
@@ -519,7 +519,13 @@ nothing yet (#4667), and no release has these. The contract is
      `expires_at`.
 - **Proof:** non-admin refusal, decoded JWT `groups` and `exp` before and after
   expiry and after early revocation, and the org audit entries.
-- **Observed:** not yet observed.
+- **Observed:** on Dev on 2026-12-14 (`f77e46c2dc71b343008c92bdf51f0cc149359fa9`, `deploy` commit `1ccfa893`, PR #7747) using scratch Sandbox `walk-7467-jit` (`89c92baf-8e1a-48fa-a96b-70fc290eaec0`) and scratch audiences (all cleaned up afterward):
+  - TTL bounds: `--ttl 30s` and `--ttl 25h` were refused (`TTL must be between 1 minute and 24 hours`).
+  - Driving 2 & 3 (grant + clamped mint): `cw identity grant walk-7467-jit --group k8s-dev-admin --ttl 2m` succeeded (`expires_at: 2026-12-14T12:53:40+00:00`, version 1) and listed who can run code in the Sandbox; `cw identity groups walk-7467-jit` showed the active expiry. A token minted inside `walk-7467-jit` (`jti: pnoRckaYd3zKQy5Ij5wwwg`) carried `$ORG:all` and `$ORG:k8s-dev-admin` with `exp: 1797252820` clamped exactly to `grant.expires_at` (`117s` vs the audience's `600s` lifetime).
+  - Driving 4 (automatic expiry): after `12:53:40Z` elapsed, `cw identity groups walk-7467-jit` returned empty and a fresh mint (`jti: EQ0nSZjGwrTpRph6GCv1yA`) carried only `$ORG:all` with unclamped `600s` lifetime.
+  - Driving 5 (early revocation): granting `k8s-dev-admin` with `--ttl 1h` (version 2) included it in a fresh mint (`jti: 9Pw6GyC61gTt_EekiVzFpA`); `cw identity revoke walk-7467-jit --group k8s-dev-admin` bumped version to 3 and a fresh mint immediately after (`jti: PMmFmA1MHAevLWYVHv1ulg`) carried only `$ORG:all`.
+  - Driving 6 (audit): `cw identity audit --env walk-7467-jit` returned all three `identity.groups.changed` entries with actor, `group`, `operation` (`grant`/`revoke`), `ttl_seconds`, `expires_at`, `before`/`after`, and monotonic `version` (`1`, `2`, `3`).
+  - Driving 1 (non-admin refusal) was not walked on Dev because the org used has only an owner member; it is proven by DB integration test `db_jit_group_grant_expiry_revocation_non_admin_refusal_and_org_audit`.
 
 ## The other steps
 
