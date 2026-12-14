@@ -798,7 +798,7 @@ async fn status(globals: &Globals, args: HostOutputArgs) -> anyhow::Result<()> {
                 "host": host_json(&host),
                 "agent": agent,
                 "service": service.to_string(),
-                "cw_version": CLI_VERSION,
+                "cw_version": cli_version(),
             }))?
         );
         return Ok(());
@@ -836,7 +836,7 @@ async fn status(globals: &Globals, args: HostOutputArgs) -> anyhow::Result<()> {
         None => println!("Agent:     not running (`cw host run`, or `cw host service install`)"),
     }
     println!("Service:   {service}");
-    println!("cw:        {}", CLI_VERSION);
+    println!("cw:        {}", cli_version());
     Ok(())
 }
 

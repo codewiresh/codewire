@@ -146,7 +146,7 @@ class DeliveryTest(unittest.TestCase):
                 release.make_identity(data, *args)
 
     def test_build_record_format_matches_the_rust_producer(self):
-        build = (ROOT / "crates/codewire-cli/build.rs").read_text()
+        build = (ROOT / "crates/codewire-cli-bin/build.rs").read_text()
         self.assertIn('const MAGIC: &[u8] = b"\\0codewire-cw-build-record-v1\\0";', build)
         self.assertEqual(release.BUILD_RECORD_MAGIC, b"\0codewire-cw-build-record-v1\0")
         keys = [key for key in sorted(release.BUILD_RECORD_FIELDS)]

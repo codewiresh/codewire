@@ -127,13 +127,13 @@ pub(crate) async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "current_version": crate::CLI_VERSION,
+                        "current_version": crate::cli_version(),
                         "latest_stable": latest,
                         "managed_store": false,
                     }))?
                 );
             } else {
-                println!("Current version: {}", crate::CLI_VERSION);
+                println!("Current version: {}", crate::cli_version());
                 match latest {
                     Some(version) => println!("Latest stable:   {version}"),
                     None => println!(
@@ -160,7 +160,7 @@ pub(crate) async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
             match target {
                 Some(version) => anyhow::bail!(
                     "in-place self-upgrade is not supported on Windows (current: {}, available: {version}); upgrade with `irm https://codewire.sh/install.ps1 | iex`, `winget upgrade Codewire.cw`, or `scoop update cw`",
-                    crate::CLI_VERSION
+                    crate::cli_version()
                 ),
                 None => anyhow::bail!(
                     "in-place self-upgrade is not supported on Windows; upgrade with `irm https://codewire.sh/install.ps1 | iex`, `winget upgrade Codewire.cw`, or `scoop update cw`"

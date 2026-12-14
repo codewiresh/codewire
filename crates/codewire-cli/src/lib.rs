@@ -128,7 +128,8 @@ use secret_client::{CreateSecretProjectRequest, SecretClient, SecretMetadata, Se
 
 // The effective compiled version: `CODEWIRE_VERSION` when the build set it,
 // otherwise the workspace version, read from this cw's embedded build record.
-use build_record::CLI_VERSION;
+use build_record::cli_version;
+pub use build_record::{EmbeddedBuildInfo, init_build_info};
 
 /// What `main` runs before anything else: a completion request is answered
 /// and exits, and `cw __hosted-daemon` takes its inherited listener before
@@ -230,7 +231,7 @@ const LOCAL_DERP_LOG_FILE: &str = "codewire-derp.log";
 #[derive(Debug, Parser)]
 #[command(
     name = "cw",
-    version = CLI_VERSION,
+    version = cli_version(),
     about = "Codewire CLI",
     disable_help_subcommand = true
 )]

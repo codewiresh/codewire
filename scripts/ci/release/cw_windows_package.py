@@ -13,7 +13,7 @@
              and optional OpenPGP signature)
 
 The executable is admitted only as an x86-64 Windows PE whose one embedded cw
-build record (crates/codewire-cli/build.rs) names this version and a Windows
+build record (crates/codewire-cli-bin/build.rs) names this version and a Windows
 target. The archive is served content-addressed like every release object,
 at cw/v1/blobs/sha256/<digest>, which is the URL both manifests name and the
 digest apps/cli/install.ps1 checks in cw/v1/releases/<version>/SHA256SUMS.windows.

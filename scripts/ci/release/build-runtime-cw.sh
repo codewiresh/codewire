@@ -23,7 +23,7 @@ its pinned tarball, and installs exactly the pinned cargo-zigbuild with
 
 The cw is built from this checkout's HEAD with the explicit VERSION and no
 CODEWIRE_LOCAL_RUNTIME: a blob the runtime document pins must never hold the
-cw that embeds that document (crates/codewire-cli/build.rs).
+cw that embeds that document (crates/codewire-cli-bin/build.rs).
 scripts/dev/linux-local-runtime.py check-cw-runtime then checks the pack: a
 static TARGET ELF whose build record names TARGET and HEAD, embedding no
 local runtime document.

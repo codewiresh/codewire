@@ -2449,8 +2449,8 @@ run_paths_case cw_host_build_tool pull_request refs/pull/2255/head false \
   'go_consumer_interop go_support policy release confidential_script_tests rust rust_pkg_codewire_cli rust_pkg_codewire_cli_bin security security_js' \
   scripts/dev/build-cw.py
 run_paths_case cw_build_record_producer pull_request refs/pull/2255/head false \
-  'ci_script_tests confidential_script_tests go_consumer_interop go_support policy release rust rust_pkg_codewire_cli security security_js' \
-  crates/codewire-cli/build.rs crates/codewire-cli/src/build_record.rs
+  'ci_script_tests confidential_script_tests go_consumer_interop go_support policy release rust rust_pkg_codewire_cli rust_pkg_codewire_cli_bin security security_js' \
+  crates/codewire-cli-bin/build.rs crates/codewire-cli/src/build_record.rs
 run_paths_case edge_harness pull_request refs/pull/153/head false \
   'policy security security_js' scripts/ci/verify/kind-e2e.sh
 run_paths_case edge_host_runtime pull_request refs/pull/1529/head true \

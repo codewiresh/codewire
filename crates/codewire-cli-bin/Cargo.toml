@@ -67,8 +67,12 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+codewire-cw-release = { workspace = true }
 codewire-workspace-hack.workspace = true
 codewire-workspace-image = { workspace = true }
+
+[build-dependencies]
+codewire-cw-release = { workspace = true }
 
 [lints]
 workspace = true

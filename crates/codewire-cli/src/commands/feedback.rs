@@ -335,7 +335,7 @@ fn request(
 ) -> SubmitFeedbackRequest {
     SubmitFeedbackRequest {
         message,
-        cli_version: CLI_VERSION.to_owned(),
+        cli_version: cli_version().to_owned(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         placement: placement.into(),
@@ -464,7 +464,7 @@ pub(crate) async fn handle_feedback_command(
 
     let config = sender
         .client_config()?
-        .with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?;
+        .with_user_agent(format!("codewire-cli/{}", cli_version()))?;
     let client = match &sender {
         Sender::SignedIn { platform, .. } => {
             FeedbackClient::signed_in(config, platform.token_provider()?)?
@@ -591,7 +591,7 @@ mod tests {
             &sender,
         );
         assert_eq!(request.org_id, None);
-        assert_eq!(request.cli_version, CLI_VERSION);
+        assert_eq!(request.cli_version, cli_version());
         let text = summary(&sender, &request);
         assert!(text.contains("at https://codewire.example\n"), "{text}");
         assert!(
@@ -600,7 +600,8 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "Attached  cw {CLI_VERSION}, {} {}, cloud, environment env-1\n",
+                "Attached  cw {}, {} {}, cloud, environment env-1\n",
+                cli_version(),
                 std::env::consts::OS,
                 std::env::consts::ARCH
             )),

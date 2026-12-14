@@ -14,7 +14,7 @@ use clap::{Arg, Command};
 use clap_complete::env::{Bash, EnvCompleter, Fish, Powershell, Zsh};
 use clap_complete::{ArgValueCompleter, CompleteEnv};
 
-use crate::build_record::CLI_VERSION;
+use crate::build_record::cli_version;
 use crate::commands::{CompletionShell, DoctorCheck, DoctorStatus, doctor_check};
 
 /// Not clap's default `COMPLETE`, which a user's environment may already set,
@@ -157,7 +157,7 @@ pub(crate) fn registration_script(shell: CompletionShell) -> std::io::Result<Vec
     // `cw` is found on PATH when the shell completes, so a moved or upgraded
     // binary keeps its script.
     engine.write_registration(COMPLETE_VAR, "cw", "cw", "cw", &mut glue)?;
-    let header = format!("{HEADER_PREFIX}{CLI_VERSION}\n").into_bytes();
+    let header = format!("{HEADER_PREFIX}{}\n", cli_version()).into_bytes();
     // zsh autoloads a completion file only when `#compdef` is its first line.
     let at = if glue.starts_with(b"#compdef") {
         glue.iter()
@@ -200,7 +200,7 @@ pub(crate) fn check_installed_files(
 ) -> DoctorCheck {
     if let Some((path, contents)) = files
         .iter()
-        .find(|(_, contents)| written_by(contents) == Some(CLI_VERSION))
+        .find(|(_, contents)| written_by(contents) == Some(cli_version()))
     {
         return file_check(shell, path, contents);
     }
@@ -242,13 +242,14 @@ pub(crate) fn file_check(shell: CompletionShell, path: &Path, installed: &str) -
                 path.display()
             ),
         ),
-        Some(version) if version != CLI_VERSION => doctor_check(
+        Some(version) if version != cli_version() => doctor_check(
             "completion",
             DoctorStatus::Warn,
             format!(
-                "{} at {} was written by cw {version}, this is cw {CLI_VERSION}; {reinstall}",
+                "{} at {} was written by cw {version}, this is cw {}; {reinstall}",
                 shell.name(),
-                path.display()
+                path.display(),
+                cli_version()
             ),
         ),
         Some(_) => doctor_check(

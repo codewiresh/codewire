@@ -2824,7 +2824,7 @@ if [ "$event_selected" = false ]; then
 
     case "$path" in
       scripts/dev/build-native-managed-agent.py|\
-      crates/codewire-cli/build.rs|crates/codewire-cli/src/build_record.rs)
+      crates/codewire-cli-bin/build.rs|crates/codewire-cli-bin/src/build_info.rs|crates/codewire-cli/src/build_record.rs)
         # Producers of the embedded cw build record and native identity that
         # the shared release identity producer admits.
         select_token release

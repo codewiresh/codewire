@@ -1,3 +1,4 @@
+mod build_info;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod front_door_role;
 #[cfg(target_os = "linux")]
@@ -6,6 +7,7 @@ mod hosted_egress_tun;
 mod local_mesh_helper;
 
 fn main() {
+    codewire_cli::init_build_info(build_info::embedded());
     codewire_cli::before_runtime();
     #[cfg(target_os = "linux")]
     if let Some(role) = std::env::args_os()

@@ -254,9 +254,10 @@ impl Image {
             return Err(Code::UnsupportedImage);
         }
         let before = Stamp::of(&file)?;
+        let record = crate::build_record::raw_record().map_err(|_| Code::UnsupportedImage)?;
         let identity = crate::build_record::executable_identity(
             decoded,
-            &crate::build_record::BUILD_RECORD,
+            record,
             Path::new("/proc/self/exe"),
             host()?,
         )

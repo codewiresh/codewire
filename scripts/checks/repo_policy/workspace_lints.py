@@ -71,11 +71,9 @@ DEBT: dict[str, tuple[str, ...]] = {
 # swept constructors, the test helpers and the off-macOS crate-root allow in
 # codewire-local-vmm's lib.rs, and the root allow of its Linux-only
 # integration test. In codewire-cli (#6242, #6797): the one exec plus the two
-# non-Unix Command::new constructors in process.rs, the credential authority's
-# `posix_spawn` with POSIX_SPAWN_CLOEXEC_DEFAULT, and the build script's run
-# of the compiler.
+# non-Unix Command::new constructors in process.rs, and the credential
+# authority's `posix_spawn` with POSIX_SPAWN_CLOEXEC_DEFAULT.
 DISALLOWED_METHOD_NAMES: dict[str, int] = {
-    "crates/codewire-cli/build.rs": 1,
     "crates/codewire-cli/src/commands/credential_authority/darwin.rs": 1,
     "crates/codewire-cli/src/process.rs": 3,
     "crates/codewire-local-vmm/src/lib.rs": 6,

@@ -2477,7 +2477,7 @@ fn restart_consent(
         "Restart {} local {noun} ({}) now to use cw {}? [y/N] ",
         names.len(),
         names.join(", "),
-        crate::update::release_name(crate::CLI_VERSION)
+        crate::update::release_name(crate::cli_version())
     );
     let mut response = String::new();
     if std::io::stderr().flush().is_err() || std::io::stdin().read_line(&mut response).is_err() {
@@ -2512,7 +2512,7 @@ async fn move_previous_environments(
     eprintln!(
         "Stopping {} to restart on cw {}.",
         names.join(", "),
-        crate::update::release_name(crate::CLI_VERSION)
+        crate::update::release_name(crate::cli_version())
     );
     codewire_local_vmm::supervisor_upgrade::stop_and_retire(config, previous, |name| {
         eprintln!("Stopped {name}.");

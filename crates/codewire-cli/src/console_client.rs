@@ -2,7 +2,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use codewire_client::{self as rpc, CodewireClient};
 use serde::{Deserialize, Serialize};
 
-use crate::CLI_VERSION;
+use crate::cli_version;
 use crate::config::ResolvedPlatformConfig;
 use crate::environment_client::display_client_error;
 
@@ -98,7 +98,7 @@ impl ConsoleClient {
     pub fn new(config: &ResolvedPlatformConfig) -> anyhow::Result<Self> {
         let client_config = config
             .client_config()?
-            .with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?;
+            .with_user_agent(format!("codewire-cli/{}", cli_version()))?;
         Ok(Self {
             inner: CodewireClient::with_token_provider(client_config, config.token_provider()?)?,
         })

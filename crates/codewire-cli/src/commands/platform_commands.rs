@@ -1370,7 +1370,7 @@ pub(crate) fn doctor_platform_client(
         .timeout(Duration::from_secs(5))
         .build()
         .context("build doctor HTTP client")?;
-    let config = config.with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?;
+    let config = config.with_user_agent(format!("codewire-cli/{}", cli_version()))?;
     CodewireClient::with_http_token_provider(config, platform.token_provider()?, http)
         .map_err(Into::into)
 }

@@ -108,8 +108,5 @@ codewire-workspace-hack.workspace = true
 # A refresh commit through a real authority, for the child store's staging.
 codewire-local-credentials = { workspace = true, features = ["test-support"] }
 
-[build-dependencies]
-codewire-cw-release = { workspace = true }
-
 [lints]
 workspace = true

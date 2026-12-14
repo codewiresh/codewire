@@ -2,7 +2,7 @@
 
 use clap::CommandFactory as _;
 
-use crate::build_record::CLI_VERSION;
+use crate::build_record::cli_version;
 use crate::{Cli, output};
 
 /// Help sections in display order. Each visible command belongs to exactly
@@ -122,7 +122,7 @@ pub(crate) fn cli_command() -> clap::Command {
 
 pub(crate) fn cli_command_with(all: bool) -> clap::Command {
     // The version heads the help, so bare `cw` says which cw this is.
-    let command = Cli::command().about(format!("Codewire CLI {CLI_VERSION}"));
+    let command = Cli::command().about(format!("Codewire CLI {}", cli_version()));
     let visible: Vec<(String, String, String)> = command
         .get_subcommands()
         .filter(|subcommand| !subcommand.is_hide_set())

@@ -23,7 +23,7 @@ use codewire_cw_release::store::{
 use rustix::fs::{self as rfs, Mode, OFlags};
 use serde::Serialize;
 
-use crate::build_record::{BUILD_RECORD, embedded, executable_identity};
+use crate::build_record::{embedded, executable_identity, raw_record};
 use crate::public_fetch;
 
 pub(crate) mod notice;
@@ -361,7 +361,9 @@ async fn ask_and_upgrade(options: SelectionArgs) -> anyhow::Result<()> {
     let (expected, current) = admit_public_selection(&store, options.expect_generation)?;
     let installed = current
         .as_ref()
-        .map_or(crate::CLI_VERSION, |record| record.package_version.as_str())
+        .map_or(crate::cli_version(), |record| {
+            record.package_version.as_str()
+        })
         .to_owned();
     eprintln!("Checking for a newer cw…");
     let fetched = public_fetch::fetch(public_fetch::Selection::Stable, host).await?;
@@ -732,7 +734,7 @@ async fn hand_off_local_vms(store: &Store, sha256: &str, options: &SelectionArgs
 /// Whether release `version` is older than this cw: a downgrade or a
 /// rollback. An unparseable version (a development build) is not.
 fn older_than_this_cw(version: &str) -> bool {
-    codewire_cw_release::release::compare_versions(version, crate::CLI_VERSION)
+    codewire_cw_release::release::compare_versions(version, crate::cli_version())
         == Some(std::cmp::Ordering::Less)
 }
 
@@ -799,7 +801,7 @@ pub(crate) fn install(args: InstallArgs) -> anyhow::Result<()> {
     // running bytes, before any store or entry change.
     let host = Platform::host().ok_or(StoreError::UnsupportedHost)?;
     let executable = running_executable()?;
-    let identity = executable_identity(&embedded()?, &BUILD_RECORD, &executable, host)
+    let identity = executable_identity(&embedded()?, raw_record()?, &executable, host)
         .context("admit this cw for managed installation")?;
     install_identified(args, executable, &identity)
 }

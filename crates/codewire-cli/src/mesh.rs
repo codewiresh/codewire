@@ -3,7 +3,7 @@ use chrono::{SecondsFormat, Utc};
 use codewire_client as rpc;
 use serde::Serialize;
 
-use crate::CLI_VERSION;
+use crate::cli_version;
 use crate::config::ResolvedMeshConfig;
 
 /// Thin CLI presentation adapter over the repository's one generated Rust
@@ -22,7 +22,7 @@ impl MeshClient {
     pub fn with_http(config: &ResolvedMeshConfig, http: reqwest::Client) -> anyhow::Result<Self> {
         let client_config = rpc::ClientConfig::new(&config.mesh_url)?
             .with_mesh_url(&config.mesh_url)?
-            .with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?;
+            .with_user_agent(format!("codewire-cli/{}", cli_version()))?;
         Ok(Self {
             inner: rpc::CodewireClient::with_http_token_provider(
                 client_config,
@@ -35,7 +35,7 @@ impl MeshClient {
     pub fn unauthenticated(base_url: &str) -> anyhow::Result<Self> {
         let client_config = rpc::ClientConfig::new(base_url)?
             .with_mesh_url(base_url)?
-            .with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?;
+            .with_user_agent(format!("codewire-cli/{}", cli_version()))?;
         Ok(Self {
             inner: rpc::CodewireClient::new(
                 client_config,

@@ -30,7 +30,7 @@ pub(super) async fn handle_platform_credentials(
     let client = CodewireClient::with_token_provider(
         platform
             .client_config()?
-            .with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?,
+            .with_user_agent(format!("codewire-cli/{}", cli_version()))?,
         platform.token_provider()?,
     )?;
     match operation {

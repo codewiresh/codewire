@@ -1638,6 +1638,7 @@ dependencies = [
  "codewire-cli",
  "codewire-client",
  "codewire-credential-bridge",
+ "codewire-cw-release",
  "codewire-daemon-proto",
  "codewire-derp",
  "codewire-egress-broker",

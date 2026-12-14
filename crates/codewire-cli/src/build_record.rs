@@ -1,12 +1,17 @@
 //! This cw's closed compile-time build record.
 //!
-//! `build.rs` embeds exactly one record: a unique marker, a little-endian
-//! length and canonical JSON naming the effective compiled version, the Cargo
-//! target, the compiler and, when the build supplied both, the source revision
-//! and source-tree digest. [`CLI_VERSION`] is borrowed from those bytes, so the
-//! version `cw --version` reports is the version producers admit from the
-//! executable. The record never holds a digest of its own executable; the
-//! identity's `sha256` and `size` are always computed from the bytes.
+//! `codewire-cli-bin/build.rs` embeds exactly one record: a unique marker, a
+//! little-endian length and canonical JSON naming the effective compiled
+//! version, the Cargo target, the compiler and, when the build supplied both,
+//! the source revision and source-tree digest. [`cli_version`] is borrowed
+//! from those bytes, so the version `cw --version` reports is the version
+//! producers admit from the executable. The record never holds a digest of its
+//! own executable; the identity's `sha256` and `size` are always computed from
+//! the bytes.
+//!
+//! Keeping the build script in `codewire-cli-bin` and registering its static
+//! slices at process entry ensures per-commit provenance env vars do not
+//! invalidate the `codewire-cli` library crate (#7840).
 
 #[cfg(unix)]
 use std::fs::{File, OpenOptions};
@@ -14,6 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt as _;
 #[cfg(unix)]
 use std::path::Path;
+use std::sync::OnceLock;
 
 #[cfg(unix)]
 use anyhow::Context as _;
@@ -21,30 +27,72 @@ use codewire_cw_release::build_record::{self as shared, BuildRecord};
 #[cfg(unix)]
 use codewire_cw_release::identity::{CwPayloadIdentity, Platform};
 
-include!(concat!(env!("OUT_DIR"), "/build_record.rs"));
-
-/// The effective compiled version, borrowed from [`BUILD_RECORD`] itself. A
-/// static, not a const: its value is a reference into another static.
-pub(crate) static CLI_VERSION: &str = record_text(PACKAGE_VERSION_TEXT.0, PACKAGE_VERSION_TEXT.1);
-
-const fn record_text(start: usize, end: usize) -> &'static str {
-    let (head, _) = BUILD_RECORD.split_at(end);
-    let (_, text) = head.split_at(start);
-    match std::str::from_utf8(text) {
-        Ok(text) => text,
-        Err(_) => panic!("build record version is not UTF-8"),
-    }
+/// Compile-time build record and optional pinned local VM runtime embedded by
+/// the `cw` binary crate (`codewire-cli-bin/build.rs`).
+#[derive(Clone, Copy, Debug)]
+pub struct EmbeddedBuildInfo {
+    /// Framed build record bytes (`MAGIC || u32_le(len) || canonical_json`).
+    pub build_record: &'static [u8],
+    /// Byte offset of the JSON payload within `build_record` (`MAGIC.len() + 4`).
+    pub build_record_json: usize,
+    /// Effective compiled version, borrowed directly from `build_record`.
+    pub cli_version: &'static str,
+    /// Optional pinned local VM runtime document bytes (empty for dev builds).
+    pub local_runtime: &'static [u8],
 }
 
-fn marker() -> &'static [u8] {
-    &BUILD_RECORD[..BUILD_RECORD_JSON - 4]
+static BUILD_INFO: OnceLock<EmbeddedBuildInfo> = OnceLock::new();
+
+/// Register the binary's embedded build record and pinned local runtime.
+/// Called once at the very start of `cw`'s `main()`.
+pub fn init_build_info(info: EmbeddedBuildInfo) {
+    let _ = BUILD_INFO.set(info);
+}
+
+#[cfg(test)]
+fn registered_info() -> Option<&'static EmbeddedBuildInfo> {
+    Some(BUILD_INFO.get_or_init(test_build_info))
+}
+
+#[cfg(not(test))]
+fn registered_info() -> Option<&'static EmbeddedBuildInfo> {
+    BUILD_INFO.get()
+}
+
+fn require_info() -> anyhow::Result<&'static EmbeddedBuildInfo> {
+    registered_info().ok_or_else(|| anyhow::anyhow!("cw build record was not initialized"))
+}
+
+/// The effective compiled version, borrowed from the binary's embedded build
+/// record when registered, or the workspace package version otherwise.
+pub(crate) fn cli_version() -> &'static str {
+    registered_info().map_or(env!("CARGO_PKG_VERSION"), |info| info.cli_version)
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn raw_record() -> anyhow::Result<&'static [u8]> {
+    Ok(require_info()?.build_record)
+}
+
+pub(crate) fn local_runtime_bytes() -> &'static [u8] {
+    registered_info().map_or(&[], |info| info.local_runtime)
+}
+
+fn marker() -> anyhow::Result<&'static [u8]> {
+    let info = require_info()?;
+    anyhow::ensure!(
+        info.build_record_json >= 4 && info.build_record_json <= info.build_record.len(),
+        "cw build record header is invalid"
+    );
+    Ok(&info.build_record[..info.build_record_json - 4])
 }
 
 /// This executable's own record and reported version share the same bytes.
 pub(crate) fn embedded() -> anyhow::Result<BuildRecord> {
-    let record = shared::BuildRecord::decode(&BUILD_RECORD, marker())?;
+    let info = require_info()?;
+    let record = shared::BuildRecord::decode(info.build_record, marker()?)?;
     anyhow::ensure!(
-        record.package_version == CLI_VERSION,
+        record.package_version == info.cli_version,
         "the build record version differs from the reported version"
     );
     Ok(record)
@@ -71,7 +119,7 @@ pub(crate) fn executable_identity(
         host.as_str()
     );
     anyhow::ensure!(
-        shared::BuildRecord::decode(record, marker())? == *decoded,
+        shared::BuildRecord::decode(record, marker()?)? == *decoded,
         "the decoded build record differs from its framed bytes"
     );
     let follow = cfg!(target_os = "linux") && path == Path::new("/proc/self/exe");
@@ -81,7 +129,7 @@ pub(crate) fn executable_identity(
         .custom_flags(flags)
         .open(path)
         .with_context(|| format!("open the running cw executable {}", path.display()))?;
-    shared::identify(&mut file, path, record, marker(), host)
+    shared::identify(&mut file, path, record, marker()?, host)
 }
 
 #[cfg(unix)]
@@ -91,16 +139,43 @@ pub(crate) fn admit_incoming(
     expected: &CwPayloadIdentity,
     host: Platform,
 ) -> anyhow::Result<()> {
-    shared::admit_incoming(file, path, expected, host, marker())
+    shared::admit_incoming(file, path, expected, host, marker()?)
+}
+
+#[cfg(test)]
+fn test_build_info() -> EmbeddedBuildInfo {
+    const MAGIC: &[u8] = b"\0codewire-cw-build-record-v1\0";
+    let version = env!("CARGO_PKG_VERSION");
+    let target = tests::host_target();
+    let json = tests::json(version, target, false);
+    let json_start = MAGIC.len() + 4;
+    let version_start = json_start + "{\"package_version\":\"".len();
+    let mut record = MAGIC.to_vec();
+    record.extend_from_slice(&u32::try_from(json.len()).expect("bounded").to_le_bytes());
+    record.extend_from_slice(json.as_bytes());
+    let record: &'static [u8] = Box::leak(record.into_boxed_slice());
+    let cli_version = std::str::from_utf8(&record[version_start..version_start + version.len()])
+        .expect("test build record version is UTF-8");
+    EmbeddedBuildInfo {
+        build_record: record,
+        build_record_json: json_start,
+        cli_version,
+        local_runtime: &[],
+    }
+}
+
+#[cfg(test)]
+fn build_record_json() -> usize {
+    require_info().unwrap().build_record_json
 }
 
 #[cfg(test)]
 fn decode(record: &[u8], json_start: usize) -> anyhow::Result<BuildRecord> {
     anyhow::ensure!(
-        json_start == BUILD_RECORD_JSON,
+        json_start == build_record_json(),
         "the build record has no length"
     );
-    BuildRecord::decode(record, marker())
+    BuildRecord::decode(record, marker()?)
 }
 
 #[cfg(test)]
@@ -119,14 +194,14 @@ pub(crate) mod tests {
 
     /// A record framed like the embedded one, reusing its marker.
     pub(crate) fn framed(json: &str) -> Vec<u8> {
-        let mut record = BUILD_RECORD[..BUILD_RECORD_JSON - 4].to_vec();
+        let mut record = marker().unwrap().to_vec();
         record.extend_from_slice(&(json.len() as u32).to_le_bytes());
         record.extend_from_slice(json.as_bytes());
         record
     }
 
     pub(crate) fn decoded(record: &[u8]) -> BuildRecord {
-        decode(record, BUILD_RECORD_JSON).unwrap()
+        decode(record, build_record_json()).unwrap()
     }
 
     pub(crate) fn json(version: &str, target: &str, source: bool) -> String {
@@ -205,24 +280,23 @@ pub(crate) mod tests {
     fn reported_version_is_borrowed_from_the_embedded_record() {
         use clap::CommandFactory as _;
         let record = embedded().unwrap();
-        assert_eq!(record.package_version, CLI_VERSION);
+        let version = cli_version();
+        assert_eq!(record.package_version, version);
         assert!(
-            BUILD_RECORD
+            raw_record()
+                .unwrap()
                 .as_ptr_range()
-                .contains(&CLI_VERSION.as_bytes().as_ptr())
+                .contains(&version.as_bytes().as_ptr())
         );
         assert_eq!(target_platform(&record.target), Platform::host());
-        assert_eq!(
-            record.package_version,
-            option_env!("CODEWIRE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
-        );
-        assert!(crate::Cli::command().render_version().contains(CLI_VERSION));
+        assert_eq!(record.package_version, env!("CARGO_PKG_VERSION"));
+        assert!(crate::Cli::command().render_version().contains(version));
     }
 
     #[test]
     fn decode_refuses_unknown_missing_duplicate_partial_and_noncanonical_records() {
         let valid = json("v1.2.3", host_target(), true);
-        let start = BUILD_RECORD_JSON;
+        let start = build_record_json();
         let decoded = decode(&framed(&valid), start).unwrap();
         assert_eq!(decoded.package_version, "v1.2.3");
         assert_eq!(decoded.source_revision.as_deref(), Some(REVISION));
@@ -263,7 +337,7 @@ pub(crate) mod tests {
     fn identity_binds_the_record_and_exact_bytes() {
         let directory = tempfile::tempdir().unwrap();
         let record = framed(&json("v1.2.30", host_target(), true));
-        let decoded = decode(&record, BUILD_RECORD_JSON).unwrap();
+        let decoded = decode(&record, build_record_json()).unwrap();
         // Incidental text naming another version does not change the record's.
         let bytes = executable(&[b"cw v1.2.3 compatibility note", &record]);
         let path = write(directory.path(), "cw", &bytes);
@@ -357,7 +431,7 @@ pub(crate) mod tests {
         let target = host().release_target().as_str();
         let record = framed(&json("v1.2.3", target, true));
         let other = framed(&json("v9.9.9", target, true));
-        let marker = &record[..BUILD_RECORD_JSON - 4];
+        let marker = &record[..build_record_json() - 4];
         for (index, mut bytes) in [
             release_executable(&[&record, &record]),
             release_executable(&[&record, &other]),
@@ -402,7 +476,7 @@ pub(crate) mod tests {
         let good = release_executable(&[&record]);
         let path = write(directory.path(), "candidate", &good);
         let expected = executable_identity(
-            &decode(&record, BUILD_RECORD_JSON).unwrap(),
+            &decode(&record, build_record_json()).unwrap(),
             &record,
             &path,
             host(),
@@ -455,7 +529,7 @@ pub(crate) mod tests {
     fn identity_refuses_any_additional_build_record() {
         let directory = tempfile::tempdir().unwrap();
         let record = framed(&json("v1.2.3", host_target(), true));
-        let decoded = decode(&record, BUILD_RECORD_JSON).unwrap();
+        let decoded = decode(&record, build_record_json()).unwrap();
         let other = framed(&json("v9.9.9", host_target(), true));
         let path = write(
             directory.path(),
@@ -473,8 +547,8 @@ pub(crate) mod tests {
     fn identity_refuses_trailing_build_record_marker() {
         let directory = tempfile::tempdir().unwrap();
         let record = framed(&json("v1.2.3", host_target(), true));
-        let decoded = decode(&record, BUILD_RECORD_JSON).unwrap();
-        let marker = &record[..BUILD_RECORD_JSON - 4];
+        let decoded = decode(&record, build_record_json()).unwrap();
+        let marker = &record[..build_record_json() - 4];
         let path = write(
             directory.path(),
             "candidate",
@@ -491,7 +565,7 @@ pub(crate) mod tests {
     fn identity_refuses_missing_corrupt_repeated_and_foreign_provenance() {
         let directory = tempfile::tempdir().unwrap();
         let record = framed(&json("v1.2.3", host_target(), true));
-        let decoded = decode(&record, BUILD_RECORD_JSON).unwrap();
+        let decoded = decode(&record, build_record_json()).unwrap();
         let refused = |bytes: Vec<u8>, decoded: &BuildRecord, expected: &str| {
             let path = write(directory.path(), "candidate", &bytes);
             let error = format!(

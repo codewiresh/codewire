@@ -26,7 +26,7 @@ RUSTC = "rustc 1.93.0 (synthetic fixture)"
 
 
 def build_record(version="0.1.0", revision="a" * 40, tree="b" * 64, target=None):
-    """The closed record crates/codewire-cli/build.rs embeds in every cw."""
+    """The closed record crates/codewire-cli-bin/build.rs embeds in every cw."""
     body = image.release.canonical({"package_version": version, "rustc": RUSTC, "source_revision": revision,
                                     "source_tree_sha256": tree, "target": target or image.TARGET})
     return image.release.BUILD_RECORD_MAGIC + struct.pack("<I", len(body)) + body

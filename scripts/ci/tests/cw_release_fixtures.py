@@ -42,7 +42,7 @@ def scratch(prefix):
 
 def build_record(version=VERSION, target="x86_64-unknown-linux-musl", revision=REVISION, tree=TREE,
                  rustc=RUSTC):
-    """The record crates/codewire-cli/build.rs embeds, framed identically."""
+    """The record crates/codewire-cli-bin/build.rs embeds, framed identically."""
     body = release.canonical({"package_version": version, "rustc": rustc, "source_revision": revision,
                               "source_tree_sha256": tree, "target": target})
     return release.BUILD_RECORD_MAGIC + struct.pack("<I", len(body)) + body

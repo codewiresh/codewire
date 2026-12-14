@@ -18,7 +18,7 @@ fn the_registration_script_names_the_cw_that_wrote_it_and_the_cw_variable() {
         CompletionShell::Fish,
     ] {
         let script = String::from_utf8(registration_script(shell).unwrap()).unwrap();
-        assert_eq!(written_by(&script), Some(CLI_VERSION), "{}", shell.name());
+        assert_eq!(written_by(&script), Some(cli_version()), "{}", shell.name());
         assert!(script.contains(COMPLETE_VAR), "{}", shell.name());
         assert!(
             !script.contains("COMPLETE=") || script.contains("CW_COMPLETE"),
@@ -32,7 +32,7 @@ fn the_registration_script_names_the_cw_that_wrote_it_and_the_cw_variable() {
 fn zsh_keeps_compdef_as_its_first_line() {
     let script = String::from_utf8(registration_script(CompletionShell::Zsh).unwrap()).unwrap();
     assert!(script.starts_with("#compdef cw\n"), "{script}");
-    assert_eq!(written_by(&script), Some(CLI_VERSION));
+    assert_eq!(written_by(&script), Some(cli_version()));
     assert!(
         script.contains("function _clap_dynamic_completer_cw()")
             && script.contains("if [[ \"${funcstack[1]:-}\" == \"_cw\" ]]; then"),
@@ -197,14 +197,16 @@ fn doctor_says_when_the_installed_completion_needs_a_reinstall() {
     );
 
     let older = current.replace(
-        &format!("written by cw {CLI_VERSION}"),
+        &format!("written by cw {}", cli_version()),
         "written by cw 0.0.1",
     );
     let stale = file_check(CompletionShell::Zsh, path, &older);
     assert_eq!(stale.status, DoctorStatus::Warn);
     assert!(
         stale.detail.contains("written by cw 0.0.1")
-            && stale.detail.contains(&format!("this is cw {CLI_VERSION}"))
+            && stale
+                .detail
+                .contains(&format!("this is cw {}", cli_version()))
             && stale.detail.contains("`cw completion --install`"),
         "{}",
         stale.detail

@@ -57,7 +57,7 @@ fn start(
     {
         return None;
     }
-    let current = crate::build_record::CLI_VERSION;
+    let current = crate::build_record::cli_version();
     if !current.starts_with('v') || !codewire_cw_release::release::valid_release_tag(current) {
         return None;
     }

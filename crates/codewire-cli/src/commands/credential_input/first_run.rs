@@ -6,8 +6,8 @@ use crate::commands::credentials::output::{
 };
 use crate::commands::storage_placement::{StoragePlacement, list_placements};
 use crate::commands::{
-    CLI_VERSION, CredentialProfileCommand, CredentialsCommand, EnvironmentPlacement, Globals,
-    NOT_SIGNED_IN, NOT_SIGNED_IN_NEXT, OsEnv, OutputFormat, ResolvePaths, inventory,
+    CredentialProfileCommand, CredentialsCommand, EnvironmentPlacement, Globals, NOT_SIGNED_IN,
+    NOT_SIGNED_IN_NEXT, OsEnv, OutputFormat, ResolvePaths, cli_version, inventory,
     platform_credentials, platform_profiles, resolve_platform, sentence,
 };
 use crate::output::{Capabilities, OutputMode, Role};
@@ -239,7 +239,7 @@ async fn read_cloud_snapshot(globals: &Globals) -> StoreSnapshot {
         Err(error) => return StoreSnapshot::Error(error),
     };
     let client_config = match platform.client_config() {
-        Ok(config) => match config.with_user_agent(format!("codewire-cli/{CLI_VERSION}")) {
+        Ok(config) => match config.with_user_agent(format!("codewire-cli/{}", cli_version())) {
             Ok(config) => config,
             Err(error) => return StoreSnapshot::Error(error.into()),
         },

@@ -4,7 +4,7 @@
 One identity producer describes each final executable: its effective compiled
 version, size, SHA-256, target, source revision, source digest and toolchain.
 The version, target, compiler and source come from the one closed build record
-crates/codewire-cli/build.rs embeds in the executable, and must equal what the
+crates/codewire-cli-bin/build.rs embeds in the executable, and must equal what the
 producer admitted; the digest and size are computed from the bytes. The same
 bytes back the raw release asset, the OCI image layer and the native runtime
 pack. A closed canonical release manifest binds every target identity and
@@ -120,7 +120,7 @@ NON_CLI_TARGET_ROOT_DIRS = ("src/bin/", "examples/", "tests/", "benches/")
 SOURCE_DIRECTORY_INPUTS = ("crates/codewire-server-core/migrations",)
 MAX_SOURCE_DIRECTORY_ENTRIES = 4096
 MAX_SOURCE_DIRECTORY_DEPTH = 16
-# The closed record crates/codewire-cli/build.rs embeds once in every cw.
+# The closed record crates/codewire-cli-bin/build.rs embeds once in every cw.
 BUILD_RECORD_MAGIC = b"\0codewire-cw-build-record-v1\0"
 BUILD_RECORD_FIELDS = {"package_version", "rustc", "source_revision", "source_tree_sha256", "target"}
 # Source files compiled only under a non-shipping Cargo feature, at least one per
@@ -668,7 +668,7 @@ def check_transports(executable_bytes, identity, oci_archive, image_receipt, pac
 
 
 # --- Local VM runtime (#2539) ---------------------------------------------------
-# The document a release's cw embeds (crates/codewire-cli/build.rs) and the
+# The document a release's cw embeds (crates/codewire-cli-bin/build.rs) and the
 # blobs it pins. Shared contract with crates/codewire-cw-release/src/
 # local_runtime.rs, whose decoder this mirrors. release.json never lists it:
 # older cw decode release.json strictly, and the runtime is trusted through the

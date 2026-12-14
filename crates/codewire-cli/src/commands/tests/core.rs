@@ -2455,7 +2455,7 @@ async fn logout_with_nothing_saved_has_nothing_to_remove() {
 fn every_way_of_asking_names_the_version() {
     use clap::CommandFactory as _;
     let version = crate::Cli::command().render_version();
-    assert_eq!(version, format!("cw {}\n", crate::CLI_VERSION));
+    assert_eq!(version, format!("cw {}\n", crate::cli_version()));
     for flag in ["-V", "--version"] {
         let error = Cli::try_parse_from(["cw", flag]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
@@ -2474,7 +2474,7 @@ fn every_way_of_asking_names_the_version() {
     for all in [false, true] {
         let help = crate::cli_command_with(all).render_help().to_string();
         assert!(
-            help.starts_with(&format!("Codewire CLI {}\n", crate::CLI_VERSION)),
+            help.starts_with(&format!("Codewire CLI {}\n", crate::cli_version())),
             "{help}"
         );
     }

@@ -16,12 +16,13 @@ use codewire_local_vmm::runtime_install::{
 const INSTALL_WAIT: Duration = Duration::from_secs(600);
 const INSTALL_POLL: Duration = Duration::from_secs(1);
 
-include!(concat!(env!("OUT_DIR"), "/local_runtime.rs"));
-
 /// This cw's pinned runtime, or `None` for a development build.
 pub(crate) fn embedded() -> anyhow::Result<Option<LocalRuntimeDocument>> {
     let revision = crate::build_record::embedded()?.source_revision;
-    decode(LOCAL_RUNTIME, revision.as_deref())
+    decode(
+        crate::build_record::local_runtime_bytes(),
+        revision.as_deref(),
+    )
 }
 
 fn decode(bytes: &[u8], revision: Option<&str>) -> anyhow::Result<Option<LocalRuntimeDocument>> {

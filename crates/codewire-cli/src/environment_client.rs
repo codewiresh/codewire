@@ -5,8 +5,8 @@ use codewire_client::environment_setup::{self as setup, LogStreamError, log_row_
 use codewire_client::{self as rpc, ClientError, CodewireClient, ErrorCode};
 use serde::{Deserialize, Serialize};
 
-use crate::CLI_VERSION;
 use crate::activation_refusal::{self, WaitingForActivation};
+use crate::cli_version;
 use crate::config::ResolvedPlatformConfig;
 use crate::credit_refusal::{self, CreditExhausted, RefusedOrganization};
 use crate::organization_client::preset_from_proto;
@@ -1188,7 +1188,7 @@ fn validate_created_environment(
 pub(crate) fn connect_client(config: &ResolvedPlatformConfig) -> anyhow::Result<CodewireClient> {
     let client_config = config
         .client_config()?
-        .with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?;
+        .with_user_agent(format!("codewire-cli/{}", cli_version()))?;
     CodewireClient::with_token_provider(client_config, config.token_provider()?).map_err(Into::into)
 }
 
