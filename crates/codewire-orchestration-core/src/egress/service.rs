@@ -943,6 +943,7 @@ struct Watch {
     caller: Caller,
     guest: GuestPod,
     image_pull: bool,
+    wakeup: Option<crate::workspace_binding::store::BindingSubscription>,
     sent: Option<Assignment>,
     next: Option<Assignment>,
     /// When the bound assignment now withheld was first refused.
@@ -967,7 +968,7 @@ impl Watch {
                 self.sent = Some(assignment);
                 return Some((Ok(message), self));
             }
-            tokio::time::sleep(WATCH_INTERVAL).await;
+            self.wait_for_recheck().await;
             if let Err(error) = self.recheck().await {
                 if error.code == connectrpc::ErrorCode::Unavailable
                     && self.read_failures < WATCH_READ_FAILURES
@@ -1017,6 +1018,22 @@ impl Watch {
         match &self.sent {
             Some(Assignment::Bound { environment_id, .. }) => Some(environment_id),
             Some(Assignment::Unbound | Assignment::ImagePull(_)) | None => None,
+        }
+    }
+
+    /// Sleeps up to [`WATCH_INTERVAL`], waking early when an unbound warm-pool
+    /// Pod receives a workspace-binding or interception notification so
+    /// `cw-egress` unlocks DNS/egress immediately on claim (#7566).
+    async fn wait_for_recheck(&self) {
+        if self.bound_to().is_none()
+            && let Some(wakeup) = &self.wakeup
+        {
+            let notified = wakeup.notified_future();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = tokio::time::timeout(WATCH_INTERVAL, notified).await;
+        } else {
+            tokio::time::sleep(WATCH_INTERVAL).await;
         }
     }
 
@@ -1281,11 +1298,17 @@ impl EgressService for EgressConnectService {
             .state
             .watched_assignment(&guest, None, request.image_pull)
             .await?;
+        let wakeup = self
+            .state
+            .interception_notifications
+            .as_ref()
+            .map(|hub| hub.subscribe(&guest.uid));
         let mut watch = Watch {
             state: Arc::clone(&self.state),
             caller,
             guest,
             image_pull: request.image_pull,
+            wakeup,
             sent: None,
             next: None,
             withheld_since: None,

@@ -269,19 +269,41 @@ async fn prewarm_browser_if_configured(
     prewarm_config: Option<codewire_daemon::Config>,
 ) -> Option<codewire_daemon::PrewarmedBrowser> {
     let prewarm_config = prewarm_config?;
-    match codewire_daemon::PrewarmedBrowser::start(&prewarm_config).await {
-        Ok(browser) => {
-            tracing::info!("pre-warmed headless Chromium before warm-pool pause");
-            Some(browser)
-        }
-        Err(error) => {
-            tracing::warn!(
-                code = ?error.code(),
-                "headless Chromium pre-warm failed; falling back to on-demand start"
-            );
-            None
+    for attempt in 1..=2u8 {
+        match codewire_daemon::PrewarmedBrowser::start(&prewarm_config).await {
+            Ok(browser) => {
+                tracing::info!(
+                    attempt,
+                    "pre-warmed headless Chromium before warm-pool pause"
+                );
+                return Some(browser);
+            }
+            Err(error) => {
+                let retryable = matches!(
+                    error.code(),
+                    tonic::Code::FailedPrecondition | tonic::Code::DeadlineExceeded
+                );
+                if attempt == 1 && retryable {
+                    tracing::warn!(
+                        attempt,
+                        code = ?error.code(),
+                        message = error.message(),
+                        "headless Chromium pre-warm attempt failed; retrying once"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    continue;
+                }
+                tracing::warn!(
+                    attempt,
+                    code = ?error.code(),
+                    message = error.message(),
+                    "headless Chromium pre-warm failed; falling back to on-demand start"
+                );
+                return None;
+            }
         }
     }
+    None
 }
 
 async fn submit_confidential_attestation_if_present(client: &hosted_binding::BindingClient) {

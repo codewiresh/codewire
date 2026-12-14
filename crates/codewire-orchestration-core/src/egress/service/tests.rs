@@ -1171,6 +1171,7 @@ fn watch(cluster: &Arc<Cluster>, expires_in: Duration) -> Watch {
             uid: GUEST_UID.into(),
         },
         image_pull: false,
+        wakeup: None,
         sent: None,
         next: None,
         withheld_since: None,
@@ -1820,6 +1821,10 @@ impl BindingStore for Claimable {
 
 /// The watch cw-egress opens for the guest once its stream is admitted.
 fn watch_of(state: EgressServiceState) -> Watch {
+    let wakeup = state
+        .interception_notifications
+        .as_ref()
+        .map(|hub| hub.subscribe(GUEST_UID));
     Watch {
         state: Arc::new(state),
         caller: Caller {
@@ -1835,6 +1840,7 @@ fn watch_of(state: EgressServiceState) -> Watch {
             uid: GUEST_UID.into(),
         },
         image_pull: false,
+        wakeup,
         sent: None,
         next: None,
         withheld_since: None,
@@ -2742,6 +2748,50 @@ async fn admit_waits_for_concurrent_first_bind_interception_decision_and_fails_c
         "wait should wake on notification, not poll/timeout"
     );
     assert!(svc.intercepts(resolved.as_ref()).unwrap());
+}
+
+/// #7566: an unbound warm-pool Pod's `WatchAssignment` stream wakes
+/// immediately when its binding notification fires instead of sleeping the
+/// full `WATCH_INTERVAL` (2 s), so fast (~400 ms) pre-warmed browser claims
+/// have DNS/egress unlocked before the client navigates.
+#[tokio::test]
+async fn unbound_watch_wakes_immediately_on_binding_notification() {
+    let cluster = bound_guest(Some(BOUND_ENVIRONMENT), Some(rendered_policy()));
+    let member = Arc::new(Claimable::default());
+    let hub = Arc::new(crate::workspace_binding::InterceptionNotifications::default());
+    let mut svc = state(&cluster, member.clone(), None);
+    svc.network_policies = false;
+    svc.interception_notifications = Some(hub.clone());
+    let guest = svc.named_guest(GUEST, GUEST_UID);
+    let first = svc.watched_assignment(&guest, None, false).await.unwrap();
+    let mut watch = watch_of(svc);
+    watch.take(first).await.unwrap();
+    let (first, watch) = watch.step().await.unwrap();
+    assert!(matches!(
+        first.unwrap().assignment.binding,
+        Some(Binding::Unbound(_))
+    ));
+
+    let member_writer = member.clone();
+    let hub_writer = hub.clone();
+    let claimer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        member_writer.claim();
+        hub_writer.notify_all(GUEST_UID);
+    });
+
+    let started = tokio::time::Instant::now();
+    let (next, _watch) = watch.step().await.unwrap();
+    claimer.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "unbound watch should wake on notification instead of waiting WATCH_INTERVAL (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(
+        matches!(next.unwrap().assignment.binding, Some(Binding::Bound(_))),
+        "woken watch must deliver the bound assignment"
+    );
 }
 
 #[tokio::test]

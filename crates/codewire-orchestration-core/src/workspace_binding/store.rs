@@ -1691,7 +1691,10 @@ async fn listen(
         let payload = notification.payload();
         if super::authorize::canonical_uid(payload) {
             match notification.channel() {
-                WORKSPACE_BINDINGS_CHANNEL => notifications.notify(payload),
+                WORKSPACE_BINDINGS_CHANNEL => {
+                    notifications.notify(payload);
+                    interception.notify_all(payload);
+                }
                 WORKSPACE_HOST_KEYS_CHANNEL => host_keys.notify(payload),
                 WORKSPACE_INTERCEPTION_CHANNEL => interception.notify_all(payload),
                 _ => {}
