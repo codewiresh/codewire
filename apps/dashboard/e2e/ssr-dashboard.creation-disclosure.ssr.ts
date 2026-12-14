@@ -1397,3 +1397,33 @@ test("draft restore dispatches codewire:drawer-replaced so sandbox-settings moun
   await page.locator("#environment-create-card").getByRole("button", { name: "Back to Sandbox settings", exact: true }).click();
   await expect(resourcesButton).toBeFocused();
 });
+
+test("automatic draft restore runs when a shell-first select such as region has no options yet", async ({ page }) => {
+  const url = fixtureUrl();
+  const emptyRegionSlot = '<div class="cw-field" data-create-region data-sandbox-primary hidden><label class="cw-label" for="environment-region">Region</label><select class="cw-select" id="environment-region" name="region" disabled></select></div>';
+  const withEmptyRegionSelect = (html: string) => html.replace(
+    '<input type="hidden" name="preset_id" value="">',
+    `<input type="hidden" name="preset_id" value="">${emptyRegionSlot}`,
+  );
+  const draft = selectionsDraft();
+  await page.addInitScript(([key, value]) => {
+    window.sessionStorage.setItem(key, value);
+  }, [keyForDraft(draft), JSON.stringify(draft)]);
+  let fixtureHtml = "";
+  await page.route(url, async (route) => {
+    const original = await route.fetch();
+    fixtureHtml = withEmptyRegionSelect(await original.text());
+    await route.fulfill({ response: original, body: fixtureHtml });
+  });
+  await page.route("**/fixture/_fragments/create-draft", async (route) => {
+    const card = hydratedCreateCard(fixtureHtml)
+      .replace('data-create-draft-fresh="true"', 'data-create-draft-fresh="false"')
+      .replace('data-create-draft-restored="false"', 'data-create-draft-restored="true"')
+      .replace('name="name"', 'name="name" value="restored-with-empty-region"');
+    await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: card });
+  });
+  await page.goto(url);
+  const form = page.locator("[data-environment-form]");
+  await expect(form).toHaveAttribute("data-create-draft-restored", "true");
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("restored-with-empty-region");
+});

@@ -156,6 +156,9 @@
     if (field.closest?.("[data-github-browser]")) return true;
     if (field instanceof HTMLSelectElement) {
       const options = Array.from(field.options);
+      // Shell-first placeholder selects (such as region before create-options
+      // hydrate) render with no options, where selectedIndex is -1.
+      if (!options.length) return field.selectedIndex === -1;
       const defaults = options.filter((option) => option.defaultSelected);
       return field.selectedIndex === (defaults.length ? options.indexOf(defaults.at(-1)) : 0);
     }
