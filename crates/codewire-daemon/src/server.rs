@@ -677,6 +677,12 @@ where
         result.map(|io| auth.bind_connection(ShutdownIo::new(io, Arc::clone(&incoming_shutdown))))
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    #[cfg(target_os = "linux")]
+    let local_env_file = local_identity.as_ref().and_then(|cfg| {
+        cfg.socket_path
+            .parent()
+            .map(|dir| (dir.join("env.sh"), cfg.owner))
+    });
     #[cfg(unix)]
     let _local_identity_tasks = match (local_identity, identity_bridge.as_ref()) {
         (Some(cfg), Some(bridge)) => {
@@ -729,6 +735,27 @@ where
                 shutdown_rx.clone(),
             )))
         });
+    #[cfg(target_os = "linux")]
+    let _env_sync = logins.as_ref().and_then(|logins| {
+        if hotsync_config.host.is_some() {
+            return None;
+        }
+        let (env_file_path, env_owner) = local_env_file.unwrap_or_else(|| {
+            (
+                std::path::PathBuf::from(codewire_daemon_proto::HOSTED_DAEMON_ENV_FILE),
+                logins.codex_home.owner(),
+            )
+        });
+        Some(AbortOnDropHandle::new(tokio::spawn(
+            crate::env_sync::prepare_env_sync(
+                hotsync_config.clone(),
+                env_file_path,
+                env_owner,
+                bridge_owner.shared_bridge(),
+                shutdown_rx.clone(),
+            ),
+        )))
+    });
     #[cfg(target_os = "linux")]
     let _login_hotsync = logins.and_then(|logins| {
         let gh_config = hotsync_config

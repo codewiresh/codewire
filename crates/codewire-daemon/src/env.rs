@@ -136,29 +136,115 @@ pub fn session_path_in(
         .map(Into::into)
 }
 
-fn build_managed_process_env_from(
+/// The managed projected sandbox environment variables for `config` (#7833):
+/// managed credential client placeholders, host-bound credential/Git variables,
+/// egress-trust CA variables, `CARGO_NET_GIT_FETCH_WITH_CLI`, loopback
+/// `NO_PROXY`/`no_proxy`, and `CODEWIRE_SANDBOX_SERVER_URL`.
+///
+/// Never includes internal daemon secrets (`CODEWIRE_DAEMON_AUTH_TOKEN`, etc.),
+/// generic shell defaults (`HOME`, `PATH`, `USER`, `SHELL`, `TERM`), or
+/// per-command overrides.
+pub fn projected_sandbox_env(config: &Config) -> io::Result<BTreeMap<String, String>> {
+    projected_sandbox_env_in(config, std::env::vars())
+}
+
+/// [`projected_sandbox_env`] over an explicit daemon environment instead of
+/// this process's own, for deterministic unit tests.
+pub fn projected_sandbox_env_in(
     config: &Config,
-    persisted: Vec<String>,
-    extra: &[String],
-    term: &str,
-    inherited: impl IntoIterator<Item = (String, String)>,
-    fallback_shell: &str,
-) -> io::Result<ProcessEnvironment> {
-    if protects_native_codex_home(config)
-        && environment_names(&persisted)
-            .chain(environment_names(extra))
-            .any(|name| name == "CODEX_HOME")
-    {
-        return Err(managed_environment_collision());
+    daemon_environment: impl IntoIterator<Item = (String, String)>,
+) -> io::Result<BTreeMap<String, String>> {
+    let persisted = load_persisted_environment(config);
+    let inherited: Vec<(String, String)> = config
+        .process_execution
+        .base_environment(daemon_environment)
+        .into_iter()
+        .collect();
+    let mut projected = resolve_managed_credential_env(config)?;
+    if let Some(origin) = &config.sandbox_server_url {
+        projected.insert(SANDBOX_SERVER_URL_ENV.to_owned(), origin.clone());
     }
-    config
-        .managed_credential_clients
-        .check_collisions(environment_names(&persisted))
-        .map_err(|_| managed_environment_collision())?;
-    config
-        .managed_credential_clients
-        .check_collisions(environment_names(extra))
-        .map_err(|_| managed_environment_collision())?;
+    let is_already_set = |name: &str| {
+        inherited.iter().any(|(key, _)| key == name)
+            || environment_names(&persisted).any(|key| key == name)
+    };
+    if config
+        .interception
+        .as_ref()
+        .is_some_and(codewire_access::Interception::hosted_ca_installed)
+    {
+        for (name, value) in hosted_egress_ca_defaults(config) {
+            if !is_already_set(name) {
+                projected.insert(name.to_owned(), value);
+            }
+        }
+    } else if config
+        .credential_bridge
+        .as_ref()
+        .is_some_and(|identity| identity.transport == CredentialBridgeTransport::Local)
+    {
+        if has_intercepted_git(config.interception.as_ref())
+            && !is_already_set("CARGO_NET_GIT_FETCH_WITH_CLI")
+        {
+            projected.insert("CARGO_NET_GIT_FETCH_WITH_CLI".to_owned(), "true".to_owned());
+        }
+        // Local VMs bake guest-init trust CA paths into `RuncExecution.base_environment`
+        // under `/run/codewire-host/`. Carry them into the projected env so
+        // `systemd --user` services and login shells inherit them too.
+        if let crate::execution::ProcessExecution::Runc(runc) = &config.process_execution {
+            let wants_codex_ca = config
+                .managed_credential_clients
+                .contains(ManagedCredentialClient::Codex)
+                || config
+                    .managed_credential_clients
+                    .contains(ManagedCredentialClient::OpenAi);
+            for entry in &runc.base_environment {
+                let Some((name, value)) = entry.split_once('=') else {
+                    continue;
+                };
+                let is_local_trust = matches!(
+                    name,
+                    "NODE_EXTRA_CA_CERTS" | "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE"
+                ) || (name == "CODEX_CA_CERTIFICATE" && wants_codex_ca);
+                if is_local_trust
+                    && value.starts_with("/run/codewire-host/")
+                    && !environment_names(&persisted).any(|key| key == name)
+                {
+                    projected
+                        .entry(name.to_owned())
+                        .or_insert_with(|| value.to_owned());
+                }
+            }
+        }
+    }
+    if config.managed_credential_clients.uses_loopback_http() {
+        for name in codewire_access::NO_PROXY_NAMES {
+            let current = persisted
+                .iter()
+                .rev()
+                .find_map(|entry| {
+                    entry
+                        .split_once('=')
+                        .filter(|(k, _)| *k == name)
+                        .map(|(_, v)| v)
+                })
+                .or_else(|| {
+                    inherited
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.as_str())
+                });
+            if let Some(value) = config.managed_credential_clients.no_proxy(current) {
+                projected.insert(name.to_owned(), value);
+            }
+        }
+    }
+    projected.retain(|name, _| !is_non_overridable_environment_name(name));
+    Ok(projected)
+}
+
+fn resolve_managed_credential_env(config: &Config) -> io::Result<BTreeMap<String, String>> {
     if config.managed_credential_clients != Default::default()
         && (config.credential_bridge.is_none() || config.launch_projection.is_none())
     {
@@ -208,7 +294,34 @@ fn build_managed_process_env_from(
         }
         _ => managed,
     };
-    let managed_names = managed.environment.keys().cloned().collect::<BTreeSet<_>>();
+    Ok(managed.environment)
+}
+
+fn build_managed_process_env_from(
+    config: &Config,
+    persisted: Vec<String>,
+    extra: &[String],
+    term: &str,
+    inherited: impl IntoIterator<Item = (String, String)>,
+    fallback_shell: &str,
+) -> io::Result<ProcessEnvironment> {
+    if protects_native_codex_home(config)
+        && environment_names(&persisted)
+            .chain(environment_names(extra))
+            .any(|name| name == "CODEX_HOME")
+    {
+        return Err(managed_environment_collision());
+    }
+    config
+        .managed_credential_clients
+        .check_collisions(environment_names(&persisted))
+        .map_err(|_| managed_environment_collision())?;
+    config
+        .managed_credential_clients
+        .check_collisions(environment_names(extra))
+        .map_err(|_| managed_environment_collision())?;
+    let managed_environment = resolve_managed_credential_env(config)?;
+    let managed_names = managed_environment.keys().cloned().collect::<BTreeSet<_>>();
     let selected_reserved = config
         .managed_credential_clients
         .reserved_environment_keys();
@@ -219,7 +332,7 @@ fn build_managed_process_env_from(
     inherited.retain(|(name, _)| {
         !managed_names.contains(name) && !selected_reserved.contains(name.as_str())
     });
-    inherited.extend(managed.environment);
+    inherited.extend(managed_environment);
     // A managed client variable is Codewire's while its client is selected.
     // Most are reserved, so a declared one was refused above or at
     // admission. The rest (the `gh` names) cannot be reserved without
@@ -329,11 +442,7 @@ fn bypass_proxy_for_loopback(
 /// project already sets is kept, and that tool then does not trust the front
 /// door; a kept `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`, and a `GIT_SSL_CAINFO`
 /// that overrides Git's setting, are logged, as a local guest logs them.
-fn name_hosted_egress_ca(
-    config: &Config,
-    persisted: &[String],
-    inherited: &mut Vec<(String, String)>,
-) {
+fn hosted_egress_ca_defaults(config: &Config) -> Vec<(&'static str, String)> {
     let mut trust = vec![
         (
             "NODE_EXTRA_CA_CERTS",
@@ -357,14 +466,22 @@ fn name_hosted_egress_ca(
             HOSTED_EGRESS_TRUST_BUNDLE_PATH.to_owned(),
         ));
     }
+    if has_intercepted_git(config.interception.as_ref()) {
+        trust.push(("CARGO_NET_GIT_FETCH_WITH_CLI", "true".to_owned()));
+    }
+    trust
+}
+
+fn name_hosted_egress_ca(
+    config: &Config,
+    persisted: &[String],
+    inherited: &mut Vec<(String, String)>,
+) {
     let github = config
         .interception
         .as_ref()
         .is_some_and(|interception| interception.github().is_some());
-    if has_intercepted_git(config.interception.as_ref()) {
-        trust.push(("CARGO_NET_GIT_FETCH_WITH_CLI", "true".to_owned()));
-    }
-    for (name, path) in trust {
+    for (name, path) in hosted_egress_ca_defaults(config) {
         if !default_env_var(name, &path, persisted, inherited)
             && matches!(name, "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE")
         {

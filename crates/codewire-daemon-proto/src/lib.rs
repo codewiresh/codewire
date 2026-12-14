@@ -282,6 +282,10 @@ pub const SANDBOX_API_SELF_PATH: &str = "/_codewire/sandbox/self";
 /// the Pod's memory-backed `/codewire/run` (`docs/dev/SANDBOX-IDENTITY.md`,
 /// "In the Sandbox", Files).
 pub const HOSTED_DAEMON_IDENTITY_FILES_DIRECTORY: &str = "/codewire/run/identity";
+/// Atomic POSIX shell snippet of the sandbox's managed projected environment
+/// variables (`export KEY='...'` / `unset KEY`), mode 0600, owned by the
+/// sandbox user on tmpfs `/codewire/run` (#7833).
+pub const HOSTED_DAEMON_ENV_FILE: &str = "/codewire/run/env.sh";
 /// The longest `resource` an identity token request names, in bytes: the
 /// daemon refuses a longer one, and orchestration's body limit for the
 /// method fits one this long.

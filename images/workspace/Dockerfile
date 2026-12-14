@@ -415,6 +415,20 @@ USER root
 # The home is a persistent mount, so interactive shell settings live in the image.
 RUN printf '\n%s\nset +h\n' \
       '# Find commands on PATH every time, so an agent CLI updated in this shell runs at once.' \
+      >>/etc/bash.bashrc && \
+    install -d -m 0755 /etc/profile.d && \
+    printf '%s\n' \
+      '# Source Codewire projected sandbox environment when present.' \
+      'if [ -r /codewire/run/env.sh ]; then' \
+      '  . /codewire/run/env.sh' \
+      'fi' \
+      >/etc/profile.d/90-codewire-env.sh && \
+    chmod 0644 /etc/profile.d/90-codewire-env.sh && \
+    printf '\n%s\n%s\n%s\n%s\n' \
+      '# Source Codewire projected sandbox environment when present.' \
+      'if [ -r /codewire/run/env.sh ]; then' \
+      '  . /codewire/run/env.sh' \
+      'fi' \
       >>/etc/bash.bashrc
 # The shipped agents are image content outside the persistent home. Keep them
 # read-only, so no self-updater writes a copy that the next restart discards.

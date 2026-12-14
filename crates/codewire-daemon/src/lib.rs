@@ -28,6 +28,8 @@ mod desktop;
 pub mod docker_config;
 mod durable_session;
 pub mod env;
+#[cfg(target_os = "linux")]
+pub(crate) mod env_sync;
 pub mod execution;
 pub mod files;
 mod forward;

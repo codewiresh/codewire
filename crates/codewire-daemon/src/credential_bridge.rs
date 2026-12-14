@@ -28,7 +28,7 @@ mod hosted;
 pub(crate) use hosted::WORKSPACE_AUTHORIZATION;
 mod hotsync;
 #[cfg(target_os = "linux")]
-pub(crate) use hotsync::apply_epoch_interception;
+pub(crate) use hotsync::{apply_epoch_interception, apply_epoch_projection};
 mod ssh_ingress;
 use ssh_ingress::SshIngress;
 

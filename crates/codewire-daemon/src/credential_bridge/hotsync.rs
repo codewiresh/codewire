@@ -179,7 +179,7 @@ pub(super) fn parse_open_projection(
 
 /// Apply an active epoch's hot-synced projection config onto a base launch
 /// `Config` (#6736).
-pub(super) fn apply_epoch_projection(
+pub(crate) fn apply_epoch_projection(
     config: &crate::Config,
     projection: &EpochProjection,
 ) -> crate::Config {
