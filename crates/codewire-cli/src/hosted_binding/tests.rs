@@ -694,7 +694,7 @@ fn attempt_outcomes_are_value_blind_and_only_not_found_is_immediate() {
     assert_eq!(BindTiming::default().deadline(), Duration::from_secs(30));
     assert_eq!(
         BindTiming::default().initial_backoff,
-        Duration::from_millis(500)
+        Duration::from_millis(150)
     );
     assert_eq!(BindTiming::default().max_backoff, Duration::from_secs(10));
 }

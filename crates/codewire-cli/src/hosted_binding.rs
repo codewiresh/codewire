@@ -70,7 +70,7 @@ impl Default for BindTiming {
         Self {
             wait_seconds: codewire_daemon::config::WORKSPACE_BINDING_WAIT_SECONDS,
             deadline_margin: Duration::from_secs(10),
-            initial_backoff: Duration::from_millis(500),
+            initial_backoff: Duration::from_millis(150),
             max_backoff: Duration::from_secs(10),
             minimum_attempt: Duration::from_secs(1),
         }

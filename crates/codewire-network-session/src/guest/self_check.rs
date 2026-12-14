@@ -41,7 +41,9 @@ pub const DEFAULT_POD_INTERFACE: &str = "eth0";
 /// as blocked, which is the wanted result: a lockdown that drops the probe
 /// answers nothing. The two probes run together, so both are over within
 /// about one timeout, and the host's bound on the result must cover it.
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 500ms leaves a >25x margin over an unblocked TCP SYN to `1.1.1.1:443` or
+/// in-cluster DNS query while trimming 1.5s from every cold/restore Pod start.
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The name the DNS probe asks for. Any answer, even a refusal, means the
 /// query reached the resolver.
