@@ -159,7 +159,7 @@ OPENBAO_ROLE=codewire-source-support-publisher FAKE_EXPECTED_ROLE=codewire-sourc
 grep -Fq 'audience=openbao-codewire-source-support-publisher' "$FAKE_CURL_CALLS" ||
   fail 'the support publisher did not request its own audience'
 grep -Fq 'sccache-r2/protected ' "$FAKE_CURL_CALLS" || fail 'the support publisher read another document'
-for role in codewire-source-prod-publisher codewire-source-ci-sccache-r2-pr ''; do
+for role in codewire-source-prod-publisher codewire-source-ci-sccache-r2-pr codewire-source-ci-sccache-r2-mq ''; do
   export ACTIONS_ID_TOKEN_REQUEST_TOKEN='synthetic-request-token'
   : >"$FAKE_CURL_CALLS"
   if OPENBAO_ROLE="$role" "$FETCHER" "$work/output/refused-role" >/dev/null 2>&1; then

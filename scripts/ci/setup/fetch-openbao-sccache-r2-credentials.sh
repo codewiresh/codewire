@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Exchange this exact Codewire CI job's Forgejo OIDC token for its R2 cache
 # credential and write it as a private AWS credentials file. A canonical-main
-# push receives the main bucket's read-write token. A pull request receives the
-# main bucket's read-only token: it can read main's caches and never write them.
+# push receives the main bucket's read-write token. A pull request or
+# merge-queue batch push receives the main bucket's read-only token: it can
+# read main's caches and never write them.
 set -euo pipefail
 
 fail() {
@@ -28,6 +29,16 @@ case "$GITHUB_EVENT_NAME|$GITHUB_REF" in
     case "${CODEWIRE_R2_CACHE_TRUST:-protected-read}" in
       protected-read) readonly trust=protected-read ;;
       *) fail 'a pull request may use only the protected-read cache' ;;
+    esac
+    ;;
+  push\|refs/heads/mq/*)
+    [[ "$GITHUB_REF" =~ ^refs/heads/mq/[0-9A-Za-z._-]+$ ]] ||
+      fail 'event and ref are not approved for a CI R2 cache'
+    readonly openbao_role='codewire-source-ci-sccache-r2-mq'
+    readonly openbao_audience='openbao-codewire-source-ci-sccache-r2-mq'
+    case "${CODEWIRE_R2_CACHE_TRUST:-protected-read}" in
+      protected-read) readonly trust=protected-read ;;
+      *) fail 'a merge-queue push may use only the protected-read cache' ;;
     esac
     ;;
   push\|refs/heads/main)

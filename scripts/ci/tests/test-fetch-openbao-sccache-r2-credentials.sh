@@ -41,6 +41,9 @@ case "$url" in
   https://git.example.invalid/*audience=openbao-codewire-source-ci-sccache-r2-pr)
     jq -n --arg value "${FAKE_FORGEJO_JWT:?}" '{value:$value}' >"$output"
     ;;
+  https://git.example.invalid/*audience=openbao-codewire-source-ci-sccache-r2-mq)
+    jq -n --arg value "${FAKE_FORGEJO_JWT:?}" '{value:$value}' >"$output"
+    ;;
   https://git.example.invalid/*audience=openbao-codewire-source-ci-sccache-r2-main)
     jq -n --arg value "${FAKE_FORGEJO_JWT:?}" '{value:$value}' >"$output"
     ;;
@@ -108,6 +111,46 @@ for refused in untrusted main other; do
   fi
   [[ ! -s "$FAKE_CURL_CALLS" && ! -e "$work/output/refused-$refused" ]] ||
     fail "a refused pull-request cache request reached an external request"
+done
+
+# A merge-queue batch push (push|refs/heads/mq/*) reads main's caches through
+# the read-only document via the dedicated merge-queue role, never main trust.
+export ACTIONS_ID_TOKEN_REQUEST_TOKEN='synthetic-request-token'
+export GITHUB_EVENT_NAME=push
+export GITHUB_REF=refs/heads/mq/1796317020972
+export FAKE_EXPECTED_ROLE=codewire-source-ci-sccache-r2-mq
+mq_credentials_file="$work/output/mq-aws-credentials"
+: >"$FAKE_CURL_CALLS"
+"$FETCHER" "$mq_credentials_file" >"$work/mq.out"
+[[ "$(stat -c '%a' "$mq_credentials_file")" == 600 ]] || fail 'mq credential mode is not 0600'
+grep -Fxq "aws_access_key_id = $FAKE_ACCESS_KEY_ID" "$mq_credentials_file" ||
+  fail 'mq role wrote a different AWS credential'
+grep -Fq 'audience=openbao-codewire-source-ci-sccache-r2-mq' "$FAKE_CURL_CALLS" ||
+  fail 'mq push did not request the merge-queue OIDC audience'
+grep -Fq 'sccache-r2/protected-read ' "$FAKE_CURL_CALLS" && ! grep -Eq 'sccache-r2/(untrusted|protected |main )' "$FAKE_CURL_CALLS" ||
+  fail 'a merge-queue push must read only the protected-read cache document'
+[[ "$(grep -c 'sccache-r2/' "$FAKE_CURL_CALLS")" == 1 ]] ||
+  fail 'a merge-queue push read more than one cache document'
+grep -Fq 'wrote one private protected-read-cache credential file' "$work/mq.out" ||
+  fail 'merge-queue push did not report its protected-read cache credential'
+for refused in untrusted main other; do
+  export ACTIONS_ID_TOKEN_REQUEST_TOKEN='synthetic-request-token'
+  : >"$FAKE_CURL_CALLS"
+  if CODEWIRE_R2_CACHE_TRUST="$refused" "$FETCHER" "$work/output/mq-refused-$refused" >/dev/null 2>&1; then
+    fail "a merge-queue push obtained the $refused cache"
+  fi
+  [[ ! -s "$FAKE_CURL_CALLS" && ! -e "$work/output/mq-refused-$refused" ]] ||
+    fail "a refused merge-queue cache request reached an external request"
+done
+for bad_ref in refs/heads/mq/ refs/heads/mq/bad/branch refs/heads/feature; do
+  export ACTIONS_ID_TOKEN_REQUEST_TOKEN='synthetic-request-token'
+  : >"$FAKE_CURL_CALLS"
+  if GITHUB_EVENT_NAME=push GITHUB_REF="$bad_ref" \
+      "$FETCHER" "$work/output/mq-bad-ref" >/dev/null 2>&1; then
+    fail "malformed or unapproved push ref $bad_ref was accepted"
+  fi
+  [[ ! -s "$FAKE_CURL_CALLS" && ! -e "$work/output/mq-bad-ref" ]] ||
+    fail "malformed or unapproved push ref $bad_ref reached an external request"
 done
 
 # A canonical-main push reads only the main bucket's document, never the
