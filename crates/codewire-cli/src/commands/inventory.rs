@@ -309,6 +309,16 @@ pub(crate) async fn environment_inventory(
                     Location::Cloud,
                     LocationStatus::NotConfigured(super::NO_ORGANIZATION.to_owned()),
                 ),
+                Err(error) if error.downcast_ref::<SandboxLsRefusal>().is_some() => {
+                    if inventory.entries.is_empty() {
+                        return Err(error);
+                    }
+                    inventory.report_failure(
+                        Location::Cloud,
+                        Some((error.to_string(), SANDBOX_LS_NEXT_STEP.to_owned())),
+                        &error,
+                    );
+                }
                 Err(error) => {
                     let recovery = crate::error_report::refused_recovery(&error);
                     inventory.report_failure(Location::Cloud, recovery, &error);
@@ -437,12 +447,35 @@ impl CloudListing {
     }
 }
 
+const SANDBOX_LS_NEXT_STEP: &str =
+    "Use `cw network nodes`, `cw msg`, `cw inbox`, `cw info`, or `cw whoami` inside a sandbox";
+
+const SANDBOX_LS_REFUSAL: &str = "cannot list environments from inside a sandbox without a user/org token or sandbox:spawn capability; inside a sandbox, use `cw network nodes`, `cw msg`, `cw inbox`, `cw info`, or `cw whoami`";
+
+#[derive(Debug)]
+struct SandboxLsRefusal(&'static str);
+
+impl std::fmt::Display for SandboxLsRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SandboxLsRefusal {}
+
 pub(crate) async fn cloud_listing(
     platform: &config::ResolvedPlatformConfig,
     options: &InventoryOptions,
 ) -> anyhow::Result<CloudListing> {
-    let environment_client = EnvironmentClient::new(platform)?;
     let organization_id = if let Some(socket) = platform.sandbox_api_socket.as_deref() {
+        let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
+        if !self_ctx
+            .capabilities
+            .iter()
+            .any(|cap| cap == "sandbox:spawn")
+        {
+            return Err(SandboxLsRefusal(SANDBOX_LS_REFUSAL).into());
+        }
         match platform
             .default_org
             .as_deref()
@@ -450,12 +483,10 @@ pub(crate) async fn cloud_listing(
             .filter(|s| !s.is_empty())
         {
             Some(explicit) => explicit.to_owned(),
-            None => {
-                crate::sandbox_api_client::fetch_sandbox_self_context(socket)
-                    .await?
-                    .org_id
-            }
+            None => self_ctx.org_id,
         }
+    } else if platform.session_token.trim().starts_with("cwsb_") {
+        return Err(SandboxLsRefusal(SANDBOX_LS_REFUSAL).into());
     } else {
         let orgs = organization_client(platform)?
             .list_orgs()
@@ -463,6 +494,7 @@ pub(crate) async fn cloud_listing(
             .context("list orgs")?;
         current_org_id(platform, &orgs)?
     };
+    let environment_client = EnvironmentClient::new(platform)?;
     let environments = environment_client
         .list_filtered(
             &organization_id,
@@ -2736,6 +2768,107 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloud_listing_over_sandbox_socket_without_spawn_refuses_cleanly() {
+        use axum::Router;
+        use axum::routing::get;
+        use tokio::net::UnixListener;
+
+        use crate::sandbox_api_client::SandboxSelfContext;
+
+        // Intentionally do NOT mount ListOrganizations or ListEnvironments.
+        let app = Router::new().route(
+            codewire_daemon_proto::SANDBOX_API_SELF_PATH,
+            get(|| async {
+                axum::Json(SandboxSelfContext {
+                    environment_id: "11111111-1111-4111-8111-111111111111".into(),
+                    environment_name: Some("mesh-agent".into()),
+                    org_id: "org-mesh-1".into(),
+                    server_url: "https://codewire.sh".into(),
+                    capabilities: vec!["self-read".into(), "mesh-message".into()],
+                })
+            }),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("cw-api.sock");
+        let listener = UnixListener::bind(&sock).expect("bind sock");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let platform = config::ResolvedPlatformConfig::static_token(
+            "http://localhost",
+            String::new(),
+            false,
+            None,
+        )
+        .with_sandbox_api_socket(Some(sock));
+        let args = EnvListArgs {
+            environment_type: None,
+            state: None,
+            labels: Default::default(),
+            region: None,
+            all: false,
+            output: OutputFormat::Text,
+        };
+        let err = cloud_listing(&platform, &InventoryOptions::listing(&args))
+            .await
+            .expect_err("sandbox without sandbox:spawn should refuse cw ls cleanly");
+        let rendered = crate::error_report::render(
+            &err,
+            crate::output::Style::new(false, crate::output::Charset::Unicode),
+        );
+        assert!(
+            !rendered.contains("404") && !rendered.contains("List orgs"),
+            "unexpected raw 404/list-orgs error: {rendered}"
+        );
+        for expected in ["cw network nodes", "cw msg", "cw inbox"] {
+            assert!(
+                rendered.contains(expected),
+                "expected `{expected}` hint in refusal: {rendered}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_listing_with_cwsb_token_refuses_cleanly_without_list_orgs() {
+        let platform = config::ResolvedPlatformConfig::static_token(
+            "http://127.0.0.1:1",
+            "cwsb_test_token_payload.sig".to_owned(),
+            false,
+            None,
+        );
+        let args = EnvListArgs {
+            environment_type: None,
+            state: None,
+            labels: Default::default(),
+            region: None,
+            all: false,
+            output: OutputFormat::Text,
+        };
+        let err = cloud_listing(&platform, &InventoryOptions::listing(&args))
+            .await
+            .expect_err("cwsb_ token should refuse cw ls before contacting ListOrganizations");
+        let rendered = crate::error_report::render(
+            &err,
+            crate::output::Style::new(false, crate::output::Charset::Unicode),
+        );
+        assert!(
+            !rendered.contains("404") && !rendered.contains("List orgs"),
+            "unexpected raw 404/list-orgs error: {rendered}"
+        );
+        for expected in ["cw network nodes", "cw msg", "cw inbox"] {
+            assert!(
+                rendered.contains(expected),
+                "expected `{expected}` hint in refusal: {rendered}"
+            );
+        }
     }
 
     #[test]

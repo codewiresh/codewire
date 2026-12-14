@@ -117,9 +117,19 @@ pub(super) fn select_host_managed_session<'a>(
             "no running managed conversation on target peer".into(),
         )),
         [only] => Ok(only),
-        _ => Err(AppError::BadRequest(
-            "multiple managed conversations on target peer; specify target_session".into(),
-        )),
+        many => {
+            let names = many
+                .iter()
+                .map(|s| super::session_display_label(&s.session_name, &s.session_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(AppError::BadRequest(
+                format!(
+                    "multiple running managed conversations on target peer ({names}); specify target_session"
+                )
+                .into(),
+            ))
+        }
     }
 }
 

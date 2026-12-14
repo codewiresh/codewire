@@ -46,9 +46,23 @@ fn select_host_managed_conversation<'a>(
             "no running managed conversation on target peer".into(),
         )),
         [only] => Ok(only),
-        _ => Err(LocalMeshGuestError::BadRequest(
-            "multiple managed conversations on target peer; specify target_session".into(),
-        )),
+        many => {
+            let names = many
+                .iter()
+                .map(|c| {
+                    let name = c.session.name.trim();
+                    if name.is_empty() {
+                        c.session.session_id.as_str()
+                    } else {
+                        name
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(LocalMeshGuestError::BadRequest(format!(
+                "multiple running managed conversations on target peer ({names}); specify target_session"
+            )))
+        }
     }
 }
 

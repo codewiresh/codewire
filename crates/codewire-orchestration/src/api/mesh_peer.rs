@@ -297,28 +297,83 @@ pub(super) fn managed_driver_id(session_id: &str) -> String {
         .to_owned()
 }
 
+fn is_environment_session_running(session: &proto::EnvironmentSession) -> bool {
+    matches!(
+        session.state.as_known(),
+        Some(proto::EnvironmentSessionState::Running | proto::EnvironmentSessionState::Starting)
+    )
+}
+
+pub(super) fn session_display_label<'a>(name: &'a str, session_id: &'a str) -> &'a str {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        session_id
+    } else {
+        trimmed
+    }
+}
+
 pub(super) fn select_managed_session<'a>(
     sessions: &'a [proto::EnvironmentSession],
     target_session: &str,
 ) -> AppResult<&'a proto::EnvironmentSession> {
-    if !target_session.is_empty() {
+    let trimmed = target_session.trim();
+    if !trimmed.is_empty() {
+        // Prefer a running session when a restarted conversation shares a name
+        // with an older stopped one.
+        if let Some(running) = sessions
+            .iter()
+            .filter(|s| is_environment_session_running(s))
+            .find(|s| s.session_id == trimmed || s.name == trimmed)
+        {
+            return Ok(running);
+        }
         return sessions
             .iter()
-            .find(|s| s.session_id == target_session || s.name == target_session)
+            .find(|s| s.session_id == trimmed || s.name == trimmed)
             .ok_or_else(|| {
                 AppError::NotFound(
-                    format!("managed session '{target_session}' not found on target peer").into(),
+                    format!("managed session '{trimmed}' not found on target peer").into(),
                 )
             });
     }
-    match sessions {
-        [] => Err(AppError::Precondition(
+    let mut running = Vec::new();
+    let mut stopped = Vec::new();
+    for session in sessions {
+        if is_environment_session_running(session) {
+            running.push(session);
+        } else {
+            stopped.push(session);
+        }
+    }
+    match running.as_slice() {
+        [] if stopped.is_empty() => Err(AppError::Precondition(
             "no running managed conversation on target peer".into(),
         )),
-        [only] => Ok(only),
-        _ => Err(AppError::BadRequest(
-            "multiple managed conversations on target peer; specify target_session".into(),
-        )),
+        [] => {
+            let names = stopped
+                .iter()
+                .map(|s| session_display_label(&s.name, &s.session_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(AppError::Precondition(
+                format!("no running managed conversation on target peer (stopped: {names})").into(),
+            ))
+        }
+        [only] => Ok(*only),
+        many => {
+            let names = many
+                .iter()
+                .map(|s| session_display_label(&s.name, &s.session_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(AppError::BadRequest(
+                format!(
+                    "multiple running managed conversations on target peer ({names}); specify target_session"
+                )
+                .into(),
+            ))
+        }
     }
 }
 

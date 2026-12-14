@@ -301,10 +301,15 @@ fn select_host_managed_session_defaults_to_sole_session_and_refuses_ambiguous() 
         "lead"
     );
     let both = [s1, s2];
-    assert!(matches!(
-        select_host_managed_session(&both, ""),
-        Err(AppError::BadRequest(_))
-    ));
+    match select_host_managed_session(&both, "") {
+        Err(AppError::BadRequest(msg)) => {
+            assert!(
+                msg.contains("lead") && msg.contains("reviewer"),
+                "expected clashing running session names in error, got: {msg}"
+            );
+        }
+        other => panic!("expected BadRequest for ambiguous host sessions, got: {other:?}"),
+    }
     assert_eq!(
         select_host_managed_session(&both, "reviewer")
             .unwrap()
@@ -314,5 +319,103 @@ fn select_host_managed_session_defaults_to_sole_session_and_refuses_ambiguous() 
     assert!(matches!(
         select_host_managed_session(&both, "missing"),
         Err(AppError::NotFound(_))
+    ));
+}
+
+#[test]
+fn select_managed_session_picks_sole_running_ignoring_stopped() {
+    let mk =
+        |sid: &str, name: &str, state: proto::EnvironmentSessionState| proto::EnvironmentSession {
+            session_id: sid.into(),
+            name: name.into(),
+            state: state.into(),
+            ..Default::default()
+        };
+
+    // 1 running + >=1 stopped -> picks the single running conversation.
+    let restarted = [
+        mk(
+            "session-old-1",
+            "lead",
+            proto::EnvironmentSessionState::Stopped,
+        ),
+        mk(
+            "session-old-2",
+            "lead-prev",
+            proto::EnvironmentSessionState::Exited,
+        ),
+        mk(
+            "session-live",
+            "lead",
+            proto::EnvironmentSessionState::Running,
+        ),
+        mk(
+            "session-old-3",
+            "helper",
+            proto::EnvironmentSessionState::Failed,
+        ),
+    ];
+    let picked = select_managed_session(&restarted, "").expect("sole running should be selected");
+    assert_eq!(picked.session_id, "session-live");
+
+    // Explicit target_session with shared name prefers the running session over stopped.
+    let explicit = select_managed_session(&restarted, "lead").expect("named target");
+    assert_eq!(explicit.session_id, "session-live");
+
+    // 2 running + 1 stopped -> BadRequest naming only the clashing running sessions.
+    let ambiguous = [
+        mk(
+            "session-old",
+            "archived",
+            proto::EnvironmentSessionState::Stopped,
+        ),
+        mk("session-1", "lead", proto::EnvironmentSessionState::Running),
+        mk(
+            "session-2",
+            "reviewer",
+            proto::EnvironmentSessionState::Starting,
+        ),
+    ];
+    match select_managed_session(&ambiguous, "") {
+        Err(AppError::BadRequest(msg)) => {
+            assert!(
+                msg.contains("lead") && msg.contains("reviewer"),
+                "expected clashing running session names in error, got: {msg}"
+            );
+            assert!(
+                !msg.contains("archived"),
+                "stopped session should not be listed as clashing running: {msg}"
+            );
+        }
+        other => panic!("expected BadRequest for multiple running sessions, got: {other:?}"),
+    }
+
+    // 0 running + >=1 stopped -> Precondition stating no running conversation and noting stopped.
+    let only_stopped = [
+        mk(
+            "session-old-1",
+            "lead",
+            proto::EnvironmentSessionState::Stopped,
+        ),
+        mk("session-old-2", "", proto::EnvironmentSessionState::Exited),
+    ];
+    match select_managed_session(&only_stopped, "") {
+        Err(AppError::Precondition(msg)) => {
+            assert!(
+                msg.contains("no running managed conversation"),
+                "expected no running message, got: {msg}"
+            );
+            assert!(
+                msg.contains("lead") && msg.contains("session-old-2"),
+                "expected stopped session names/ids in error, got: {msg}"
+            );
+        }
+        other => panic!("expected Precondition when only stopped sessions exist, got: {other:?}"),
+    }
+
+    // 0 sessions -> Precondition stating no running conversation.
+    assert!(matches!(
+        select_managed_session(&[], ""),
+        Err(AppError::Precondition(_))
     ));
 }
