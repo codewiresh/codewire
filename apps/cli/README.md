@@ -101,6 +101,17 @@ refused.
 - `cw host enroll` gives the host agent its own copy.
 - Logging in again without `--ca-file` removes the pin, and so does `cw logout`.
 
+To stay signed in to multiple Codewire servers concurrently without juggling
+`CW_CONFIG_DIR`, pass `-s` (`--server`) and optional `--as`:
+
+```bash
+cw login -s https://codewire.sh --as prod
+cw login -s https://staging.example.com --as staging
+cw server list
+cw server use prod
+cw -s staging ls
+```
+
 ## Durable sessions
 
 ```bash

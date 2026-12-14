@@ -233,10 +233,10 @@
       "description": "network, mesh, control and member, and the global --member option for driving an enrolled trusted host."
     },
     "/docs/reference/cli/organizations": {
-      "file": "og/reference-cli-organizations.8d912e00f2.jpg",
-      "hash": "8d912e00f2",
+      "file": "og/reference-cli-organizations.158a91ce91.jpg",
+      "hash": "158a91ce91",
       "title": "Organizations",
-      "description": "setup, login, logout, whoami, auth token, org, api-keys and cost."
+      "description": "setup, login, logout, whoami, server, auth token, org, api-keys and cost."
     },
     "/docs/reference/cli/secrets-and-credentials": {
       "file": "og/reference-cli-secrets-and-credentials.e248103a69.jpg",

@@ -13,6 +13,7 @@ Every `cw` command works across cloud sandboxes (`--cloud`), local VMs (`--local
 | Command | What it does |
 | --- | --- |
 | `cw setup` / `cw setup --local` | Sign in (cloud) or install the local VM runtime + SSH config |
+| `cw server list` / `cw server use NAME` | List or switch saved Codewire servers (`-s NAME` targets one command) |
 | `cw create --name app --image workspace` | Create a cloud sandbox (`--local --path .` for a local VM) |
 | `cw ls` / `cw ls ENV` | List environments, or list sessions inside `ENV` |
 | `cw info ENV` / `cw use ENV` | Inspect an environment, or set it as default |

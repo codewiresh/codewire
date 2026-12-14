@@ -1,7 +1,7 @@
 ---
 title: Organizations
-description: setup, login, logout, whoami, auth token, org, api-keys and cost.
-updated: 2026-12-11
+description: setup, login, logout, whoami, server, auth token, org, api-keys and cost.
+updated: 2026-12-14
 weight: 7
 aliases: ["/cli/account"]
 ---
@@ -9,11 +9,11 @@ aliases: ["/cli/account"]
 ## cw setup
 
 ```sh
-cw setup [--org ID_OR_SLUG | --create-org NAME [--org-slug SLUG]] [--skip-ssh]
+cw setup [-s NAME_OR_URL] [--as NAME] [--org ID_OR_SLUG | --create-org NAME [--org-slug SLUG]] [--skip-ssh]
 cw setup --local [--from DIR] [--replace]
 ```
 
-The hosted wizard: choose the server (`--server`, `CODEWIRE_API_URL`, `CODEWIRE_SERVER_URL`, the
+The hosted wizard: choose the server (`--server`, `CODEWIRE_API_URL`, `CODEWIRE_SERVER_URL`, `CODEWIRE_SERVER`, the
 saved configuration, or `https://codewire.sh`), sign in through the browser
 (the URL and code are printed), save credentials, choose or create the default
 organization, and write the OpenSSH integration (as `cw setup ssh` does)
@@ -39,19 +39,60 @@ Local VM runtime installed (e818b56a224a).
 ## cw login, logout, whoami
 
 ```sh
-cw login [--org ID_OR_SLUG]
+cw login [-s NAME_OR_URL] [--as NAME] [--org ID_OR_SLUG]
 cw logout
 cw whoami [--output json]
 ```
 
-`login` needs a configured server (run `setup` once, or pass `--server`).
-`logout` asks the server to end the sign-in, then removes it and the saved
-configuration from this machine. It says "Logged out" only when the server
-confirmed the sign-in ended. When it could not confirm (the server was
-unreachable or refused), the sign-in is still removed from this machine, but
-`logout` exits non-zero, names the reason, and says until when the sign-in's
-access token stays valid. `logout` never ends an API key: with
-`CODEWIRE_API_KEY` set it says so; delete the key with `cw api-keys delete`.
+`login` signs in to a server and activates it without overwriting other saved
+server logins. Pass `-s <URL>` (or `-s <NAME>` for an existing alias) and
+optionally `--as <NAME>` to save the sign-in under a short alias; when `--as`
+is omitted, the alias defaults to the normalized hostname (or `host-port` for a
+non-default port). Existing single-server configs in `$CW_CONFIG_DIR` stay in
+place; additional server logins are stored under `$CW_CONFIG_DIR/servers/<id>/`
+and indexed by `$CW_CONFIG_DIR/servers.json`.
+
+`logout` (including `cw -s NAME logout`) asks the targeted server to end the
+sign-in, then removes only that server's saved sign-in and configuration from
+this machine. It says "Logged out" only when the server confirmed the sign-in
+ended. When it could not confirm (the server was unreachable or refused), the
+sign-in is still removed from this machine, but `logout` exits non-zero, names
+the reason, and says until when the sign-in's access token stays valid. `logout`
+never ends an API key: with `CODEWIRE_API_KEY` set it says so; delete the key
+with `cw api-keys delete`.
+
+`whoami` prints the signed-in user, server URL (with its saved alias when
+present), and active organization.
+
+## cw server
+
+Alias: `cw servers`. Manage multiple saved Codewire server sign-ins without
+juggling `CW_CONFIG_DIR`:
+
+```sh
+cw server [list] [--output json]       # alias: ls; default subcommand
+cw server use [SERVER]                 # switch active server; picker when omitted at a terminal
+cw server current [--short] [--output json]   # offline active server check
+cw server rename SERVER NEW_NAME       # rename a saved alias in place
+cw server rm SERVER [--yes]            # alias: remove; revoke and remove a saved server
+```
+
+Target a saved server for one command with `-s NAME` (`--server NAME`) or
+`CODEWIRE_SERVER=NAME` without changing the active server:
+
+```sh
+cw login -s https://codewire.sh --as prod
+cw login -s https://staging.example.com --as staging
+cw server list
+cw server use prod
+cw -s staging ls
+```
+
+When more than one server is saved, cloud `cw create`, terminal `cw ls`, and
+destructive prompts (`cw rm`, `cw nuke`, `cw prune`, `cw org delete`, and cloud
+credential/host/profile removals) name the target server. Cloud `cw use`
+selections record their server URL and fail closed if you switch to a different
+server.
 
 ## cw auth token
 
