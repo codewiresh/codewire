@@ -456,7 +456,11 @@ fn render_wanted_pools(
 ) -> anyhow::Result<Vec<RenderedDirectPool>> {
     let mut out = Vec::with_capacity(wanted.pools.len());
     for entry in &wanted.pools {
-        let opts = render_cfg.pool_for_profile(entry.configured.shape, entry.profile.as_deref())?;
+        let opts = render_cfg.pool_for_profile_and_preload(
+            entry.configured.shape,
+            entry.profile.as_deref(),
+            entry.prewarm_browser,
+        )?;
         let profile = opts.runtime_profile_spec().profile;
         let desired = warm_pools::render_pool_from(namespace, &opts, entry)?;
         let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
@@ -1225,5 +1229,117 @@ mod tests {
         let failed = make_pod(&[(LABEL_ENV_ID, "env-999")], Some("Failed"));
         assert!(!is_non_pool_occupancy_pod(&succeeded));
         assert!(!is_non_pool_occupancy_pod(&failed));
+    }
+
+    #[test]
+    fn render_wanted_pools_propagates_browser_preload_and_matches_claim_target() {
+        use codewire_daemon_proto::PREWARM_BROWSER_ENV;
+
+        use crate::egress::own_mode::HostedEgress;
+        use crate::runtime::WantedPool;
+        use crate::sandbox::canonical_workspace_runtime_image;
+        use crate::sandbox::template::{GatewayPeer, HostedEgressTemplate, StandardRuntime};
+        use crate::sandbox::warm_pool::{ConfiguredShape, WorkspaceShape};
+
+        crate::egress::gateway_check::assume_verified();
+        let canonical = canonical_workspace_runtime_image();
+        let standard_runtime = StandardRuntime::parse(
+            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+                 3333333333333333333333333333333333333333333333333333333333333333 \
+                 44444444444444444444444444444444 \
+                 {canonical}"
+            ),
+        )
+        .unwrap();
+        let hosted_egress = HostedEgress::on(HostedEgressTemplate {
+            stream_addr: "10.44.0.89:8089".into(),
+            binding_addr: "10.44.0.87:8087".into(),
+            fence_revision: "4".into(),
+            gateway: GatewayPeer {
+                namespace: "gateway-proxies".into(),
+                gateway_name: "public".into(),
+                gateway_namespace: "gateway".into(),
+                port: 10443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.44.0.43:443".into(),
+            derp_addr: "derp.example.invalid=10.44.0.84:8443".into(),
+            cluster_dns_ip: "10.44.0.10".into(),
+            udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
+        });
+        let render_cfg = KubernetesRenderConfig {
+            runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+            server_namespace: "dev".into(),
+            workspace_binding_url: "https://binding.dev.svc.cluster.local:8443".into(),
+            workspace_storage_class: "linstor-thin".into(),
+            hosted_egress,
+            standard_runtime,
+            ..Default::default()
+        };
+        let shape = WorkspaceShape {
+            cpu_millicores: 4000,
+            memory_mib: 4096,
+            disk_gib: 120,
+        };
+        let shared_entry = WantedPool {
+            configured: ConfiguredShape { shape, members: 1 },
+            profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+            prewarm_browser: false,
+            allow_unpinned_images: false,
+        };
+        let prewarm_entry = WantedPool {
+            configured: ConfiguredShape { shape, members: 2 },
+            profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+            prewarm_browser: true,
+            allow_unpinned_images: false,
+        };
+        let wanted = WantedPools {
+            max_host_percent: 84,
+            image_cache_namespace: None,
+            draining: false,
+            pools: vec![shared_entry, prewarm_entry.clone()],
+        };
+
+        let rendered = render_wanted_pools(&render_cfg, "dev-sandboxes", &wanted).unwrap();
+        assert_eq!(rendered.len(), 2);
+        let shared = &rendered[0];
+        let prewarm = &rendered[1];
+
+        let has_prewarm_env = |pool: &RenderedDirectPool| {
+            pool.desired.objects.template["spec"]["podTemplate"]["spec"]["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "workspace")
+                .unwrap()["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == PREWARM_BROWSER_ENV && e["value"] == "true")
+        };
+
+        assert!(!shared.opts.prewarm_browser);
+        assert!(!has_prewarm_env(shared));
+
+        assert!(prewarm.opts.prewarm_browser);
+        assert!(has_prewarm_env(prewarm));
+
+        // Reconciled pool_name and pool_revision must match warm_pools::render_pool
+        // (used by configured_browser_prewarm_pool / CreateBrowserSession).
+        let claim_target =
+            warm_pools::render_pool(&render_cfg, "dev-sandboxes", &prewarm_entry).unwrap();
+        assert_eq!(prewarm.desired.objects.name, claim_target.objects.name);
+        assert_eq!(
+            prewarm.desired.objects.revision,
+            claim_target.objects.revision
+        );
+        assert_ne!(prewarm.desired.objects.name, shared.desired.objects.name);
+        assert_ne!(
+            prewarm.desired.objects.revision,
+            shared.desired.objects.revision
+        );
     }
 }
