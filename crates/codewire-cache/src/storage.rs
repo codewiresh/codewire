@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
-use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings, sign,
+};
 use aws_sigv4::sign::v4;
 use bytes::Bytes;
 use thiserror::Error;
@@ -121,12 +123,19 @@ impl S3ObjectStore {
             "codewire-cache",
         )
         .into();
+        let mut settings = SigningSettings::default();
+        // S3 and Cloudflare R2 require `x-amz-content-sha256` and single URI
+        // percent-encoding; aws-sigv4 defaults omit the checksum header and
+        // double-encode paths.
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+
         let signing_params = v4::SigningParams::builder()
             .identity(&identity)
             .region(&self.config.region)
             .name("s3")
             .time(SystemTime::now())
-            .settings(SigningSettings::default())
+            .settings(settings)
             .build()
             .map_err(|e| StorageError::Backend(e.to_string()))?
             .into();
@@ -229,5 +238,44 @@ impl ObjectStore for S3ObjectStore {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_request_sets_x_amz_content_sha256_for_r2() {
+        let store = S3ObjectStore::new(S3Config {
+            endpoint: "https://example.r2.cloudflarestorage.com".to_owned(),
+            bucket: "cache-dev".to_owned(),
+            region: "auto".to_owned(),
+            access_key_id: "AKIAEXAMPLE0000000000".to_owned(),
+            secret_access_key: "secret-example-key-for-sigv4-unit-test".to_owned(),
+        })
+        .expect("build s3 store");
+
+        let headers = store
+            .sign_request(
+                "PUT",
+                "https://example.r2.cloudflarestorage.com/cache-dev/orgs/o1/scopes/main/webdav/a",
+                b"hello",
+            )
+            .expect("sign request");
+
+        let sha = headers
+            .get("x-amz-content-sha256")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-amz-content-sha256 header present");
+        assert_eq!(
+            sha,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        let auth = headers
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("authorization header present");
+        assert!(auth.contains("x-amz-content-sha256"));
     }
 }
