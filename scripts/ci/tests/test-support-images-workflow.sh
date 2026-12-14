@@ -538,8 +538,12 @@ if grep -Eq 'enable-openid-connect|OPENBAO_|fetch-openbao|DOCKER_CONFIG|secrets\
 fi
 [[ "$(grep -Fc 'scripts/ci/images/scan-runtime-image-os.sh' <<<"$scan_job")" -eq 3 ]] ||
   fail 'the support image scan does not scan base, workspace and the confidential probe'
-[[ "$(grep -Fxc '        continue-on-error: true' <<<"$scan_job")" -eq 4 ]] ||
-  fail 'expected continue-on-error: true on the 3 individual scans and findings upload so all images scan before the blocking gate'
+[[ "$(grep -Fxc '        continue-on-error: true' <<<"$scan_job")" -eq 2 ]] ||
+  fail 'expected continue-on-error: true on the parallel scan step and findings upload so all images scan before the blocking gate'
+grep -Fq 'scripts/ci/images/install-image-scan-tools.sh' <<<"$scan_job" ||
+  fail 'the support image parallel scan does not bootstrap syft/grype once before fanning out'
+grep -Fq 'IMAGE_SCAN_PREWARMED_GRYPE_DB=' <<<"$scan_job" ||
+  fail 'the support image parallel scan does not share a pre-warmed disk-backed Grype DB'
 grep -Fq 'name: support-os-scan-findings-' <<<"$scan_job" ||
   fail 'the support image scan does not upload findings JSON/SBOM artifacts'
 grep -Fq 'name: Enforce support image OS-package vulnerability gate' <<<"$scan_job" ||
@@ -549,7 +553,7 @@ if grep -Fq 'continue-on-error: true' <<<"$support_gate_block"; then
   fail 'the support image blocking OS-package vulnerability gate continues on error'
 fi
 while read -r scan; do
-  [[ "$scan" =~ ^run:\ scripts/ci/images/scan-runtime-image-os\.sh\ ([a-z-]+)\ \"ghcr\.io/codewiresh/([a-z-]+)@\$\{HARBOR_REF##\*@\}\"$ \
+  [[ "$scan" =~ ^scripts/ci/images/scan-runtime-image-os\.sh\ ([a-z-]+)\ \"ghcr\.io/codewiresh/([a-z-]+)@\$\{[A-Z_]*HARBOR_REF##\*@\}\"(\ \\)?$ \
     && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] ||
     fail "a support image scan reads something other than its GHCR copy by digest: $scan"
 done < <(grep -F 'scan-runtime-image-os.sh' <<<"$scan_job" | sed 's/^ *//')

@@ -509,11 +509,13 @@ jobs:
     # The OS-package scan gate for published support images (codewire#5402).
     # It reads the public GHCR copy by the digest Harbor published, the same
     # manifest, anonymously: this job requests no OIDC and holds no credential,
-    # so it can reach nothing the publishers hold. Individual image scans
-    # continue on error so every published image is scanned and its findings
-    # JSON/SBOM artifacts are uploaded before the final gate step fails the job
-    # on any unexcepted fixable High or Critical finding. Nothing waits for it,
-    # so Dev and pin delivery are never delayed.
+    # so it can reach nothing the publishers hold. Published images scan in
+    # parallel with a single syft/grype install and shared pre-warmed
+    # disk-backed Grype DB (codewire#7840), continuing on error so every
+    # published image is scanned and its findings JSON/SBOM artifacts are
+    # uploaded before the final gate step fails the job on any unexcepted
+    # fixable High or Critical finding. Nothing waits for it, so Dev and pin
+    # delivery are never delayed.
     name: Scan the published support images' OS packages
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     timeout-minutes: 45
@@ -522,29 +524,94 @@ jobs:
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Scan the base image's OS packages
-        id: scan-base
-        if: ${{ needs.publish-support-images.outputs.workspace_mirrored == 'true' }}
+      - name: Scan the published support images in parallel for OS packages
+        id: scan-images
         continue-on-error: true
         env:
-          HARBOR_REF: ${{ needs.publish-support-images.outputs.base_harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh base "ghcr.io/codewiresh/base@${HARBOR_REF##*@}"
+          WORKSPACE_MIRRORED: ${{ needs.publish-support-images.outputs.workspace_mirrored }}
+          BASE_HARBOR_REF: ${{ needs.publish-support-images.outputs.base_harbor_ref }}
+          WORKSPACE_HARBOR_REF: ${{ needs.publish-support-images.outputs.workspace_harbor_ref }}
+          PROBE_MIRRORED: ${{ needs.publish-confidential-probe.outputs.mirrored }}
+          PROBE_HARBOR_REF: ${{ needs.publish-confidential-probe.outputs.harbor_ref }}
+        run: |
+          set -euo pipefail
+          # Bootstrap syft/grype once before fanning out so parallel scans
+          # never race on the shared tools directory (codewire#7840).
+          if ! command -v syft >/dev/null 2>&1 || ! command -v grype >/dev/null 2>&1; then
+            tools_dir="${RUNNER_TEMP:?}/os-scan-tools"
+            scripts/ci/images/install-image-scan-tools.sh "$tools_dir"
+            export PATH="$tools_dir:$PATH"
+          fi
+          # Warm the shared disk-backed Grype vulnerability database once before
+          # parallel scans so scanners do not race on concurrent DB downloads.
+          scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
+          mkdir -p "$scratch_root/os-scan-grype-db"
+          prewarmed=false
+          if GRYPE_CHECK_FOR_APP_UPDATE=false \
+            GRYPE_DB_CACHE_DIR="$scratch_root/os-scan-grype-db" \
+            GRYPE_DB_AUTO_UPDATE=true \
+            GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
+            grype db update >/dev/null 2>&1; then
+            prewarmed=true
+          fi
 
-      - name: Scan the workspace image's OS packages
-        id: scan-workspace
-        if: ${{ needs.publish-support-images.outputs.workspace_mirrored == 'true' }}
-        continue-on-error: true
-        env:
-          HARBOR_REF: ${{ needs.publish-support-images.outputs.workspace_harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh workspace "ghcr.io/codewiresh/workspace@${HARBOR_REF##*@}"
-
-      - name: Scan the confidential probe's OS packages
-        id: scan-confidential-probe
-        if: ${{ needs.publish-confidential-probe.outputs.mirrored == 'true' }}
-        continue-on-error: true
-        env:
-          HARBOR_REF: ${{ needs.publish-confidential-probe.outputs.harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh confidential-probe "ghcr.io/codewiresh/confidential-probe@${HARBOR_REF##*@}"
+          scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
+          trap 'rm -rf -- "$scan_work"' EXIT
+          families=()
+          pids=()
+          if [[ "${WORKSPACE_MIRRORED:-}" == true ]]; then
+            families+=(base workspace)
+            (
+              rc=0
+              IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                GITHUB_STEP_SUMMARY="$scan_work/base.summary.md" \
+                scripts/ci/images/scan-runtime-image-os.sh base "ghcr.io/codewiresh/base@${BASE_HARBOR_REF##*@}" \
+                >"$scan_work/base.log" 2>&1 || rc=$?
+              printf '%s\n' "$rc" >"$scan_work/base.rc"
+            ) &
+            pids+=("$!")
+            (
+              rc=0
+              IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                GITHUB_STEP_SUMMARY="$scan_work/workspace.summary.md" \
+                scripts/ci/images/scan-runtime-image-os.sh workspace "ghcr.io/codewiresh/workspace@${WORKSPACE_HARBOR_REF##*@}" \
+                >"$scan_work/workspace.log" 2>&1 || rc=$?
+              printf '%s\n' "$rc" >"$scan_work/workspace.rc"
+            ) &
+            pids+=("$!")
+          fi
+          if [[ "${PROBE_MIRRORED:-}" == true ]]; then
+            families+=(confidential-probe)
+            (
+              rc=0
+              IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                GITHUB_STEP_SUMMARY="$scan_work/confidential-probe.summary.md" \
+                scripts/ci/images/scan-runtime-image-os.sh confidential-probe "ghcr.io/codewiresh/confidential-probe@${PROBE_HARBOR_REF##*@}" \
+                >"$scan_work/confidential-probe.log" 2>&1 || rc=$?
+              printf '%s\n' "$rc" >"$scan_work/confidential-probe.rc"
+            ) &
+            pids+=("$!")
+          fi
+          for pid in "${pids[@]}"; do
+            wait "$pid" || true
+          done
+          overall_rc=0
+          for fam in "${families[@]}"; do
+            echo "=== OS-package scan: $fam ==="
+            cat "$scan_work/$fam.log" || true
+            if [[ -s "$scan_work/$fam.summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              cat "$scan_work/$fam.summary.md" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            fam_rc="$(cat "$scan_work/$fam.rc" 2>/dev/null || echo 1)"
+            out_key="${fam//-/_}_outcome"
+            if [[ "$fam_rc" == 0 ]]; then
+              printf '%s=success\n' "$out_key" >>"$GITHUB_OUTPUT"
+            else
+              printf '%s=failure\n' "$out_key" >>"$GITHUB_OUTPUT"
+              overall_rc=1
+            fi
+          done
+          exit "$overall_rc"
 
       - name: Upload the support image scan findings
         if: ${{ always() }}
@@ -561,9 +628,10 @@ jobs:
       - name: Enforce support image OS-package vulnerability gate
         if: ${{ always() }}
         env:
-          SCAN_BASE_OUTCOME: ${{ steps.scan-base.outcome }}
-          SCAN_WORKSPACE_OUTCOME: ${{ steps.scan-workspace.outcome }}
-          SCAN_PROBE_OUTCOME: ${{ steps.scan-confidential-probe.outcome }}
+          SCAN_STEP_OUTCOME: ${{ steps.scan-images.outcome }}
+          SCAN_BASE_OUTCOME: ${{ steps.scan-images.outputs.base_outcome }}
+          SCAN_WORKSPACE_OUTCOME: ${{ steps.scan-images.outputs.workspace_outcome }}
+          SCAN_PROBE_OUTCOME: ${{ steps.scan-images.outputs.confidential_probe_outcome }}
         run: |
           set -euo pipefail
           failed=()
@@ -579,6 +647,10 @@ jobs:
           done
           if [[ "${#failed[@]}" -gt 0 ]]; then
             printf '::error::support image OS-package vulnerability gate failed for: %s\n' "${failed[*]}" >&2
+            exit 1
+          fi
+          if [[ "$SCAN_STEP_OUTCOME" != success ]]; then
+            printf '::error::support image OS-package scan step did not succeed (outcome=%s)\n' "${SCAN_STEP_OUTCOME:-unknown}" >&2
             exit 1
           fi
 
