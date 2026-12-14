@@ -87,6 +87,7 @@ async fn start_mesh_fixture() -> MeshFixture {
         bind_addr: address,
         base_url: format!("http://{address}"),
         derp_url: Some("http://127.0.0.1:9".to_owned()),
+        derp_regions: Vec::new(),
         stun_servers: Vec::new(),
         database_url: None,
         mesh_authorization: None,

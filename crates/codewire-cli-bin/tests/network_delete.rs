@@ -74,6 +74,7 @@ fn mesh_router(organization: &str, key: &str, address: std::net::SocketAddr) -> 
         bind_addr: address,
         base_url: mesh_url.clone(),
         derp_url: Some("http://127.0.0.1:9".into()),
+        derp_regions: Vec::new(),
         stun_servers: Vec::new(),
         database_url: None,
         mesh_authorization: None,

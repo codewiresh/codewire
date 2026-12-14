@@ -15,9 +15,14 @@
 
 mod admission;
 mod certificates;
+mod mesh_tls;
 mod runner;
 pub use admission::{
     CHECK_NODE_KEY_PATH, HttpKeyVerifier, KeyVerifier, Verdict, check_node_key_body,
+};
+pub use mesh_tls::{
+    DEFAULT_MESH_TLS_PORT, MeshPeer, MeshTlsFiles, connect_mesh_tls, parse_mesh_peers,
+    serve_mesh_discovery_tls, serve_mesh_tls,
 };
 pub use runner::run_from_env;
 
@@ -162,9 +167,18 @@ pub struct Relay {
     private: NodePrivate,
     public: NodePublic,
     mesh_key: Option<MeshKey>,
+    mesh_mtls_only: bool,
     inner: Arc<RelayInner>,
     connections: Arc<Semaphore>,
     admission: Option<Arc<ClientAdmission>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeshPolicy {
+    /// Public/standard listener: honors `mesh_key` only when `mesh_mtls_only` is off.
+    Default,
+    /// Dedicated mTLS mesh listener: requires a valid `mesh_key`.
+    RequireMesh,
 }
 
 #[derive(Default)]
@@ -210,6 +224,7 @@ impl Relay {
             private,
             public,
             mesh_key: None,
+            mesh_mtls_only: false,
             inner: Arc::new(RelayInner::default()),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             admission: None,
@@ -222,10 +237,18 @@ impl Relay {
             private,
             public,
             mesh_key: Some(mesh_key),
+            mesh_mtls_only: false,
             inner: Arc::new(RelayInner::default()),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             admission: None,
         }
+    }
+
+    /// Restricts mesh peering to the dedicated mTLS mesh listener so public
+    /// listeners never accept `DERP_MESH_KEY` or bypass client admission.
+    pub fn with_mesh_mtls_only(mut self) -> Self {
+        self.mesh_mtls_only = true;
+        self
     }
 
     /// Serve only clients whose node key `verifier` knows (#2844). Mesh
@@ -249,14 +272,28 @@ impl Relay {
         slot
     }
 
-    pub async fn accept<S>(&self, mut stream: S) -> Result<()>
+    pub async fn accept<S>(&self, stream: S) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.accept_with_policy(stream, MeshPolicy::Default).await
+    }
+
+    async fn accept_with_policy<S>(&self, mut stream: S, policy: MeshPolicy) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-        let handshake = tokio::time::timeout_at(deadline, self.handshake(&mut stream))
+        let allow_mesh = match policy {
+            MeshPolicy::Default => !self.mesh_mtls_only,
+            MeshPolicy::RequireMesh => true,
+        };
+        let handshake = tokio::time::timeout_at(deadline, self.handshake(&mut stream, allow_mesh))
             .await
             .map_err(|_| Error::Limit("derp handshake timed out"))??;
+        if policy == MeshPolicy::RequireMesh && !handshake.is_mesh {
+            return Err(Error::Mesh("mesh key required on mesh listener"));
+        }
         // Hold an unverified client before it is routable or sees ServerInfo.
         if let (false, Some(admission)) = (handshake.is_mesh, self.admission.as_ref()) {
             admission
@@ -294,7 +331,7 @@ impl Relay {
         read_result
     }
 
-    async fn handshake<S>(&self, stream: &mut S) -> Result<Handshake>
+    async fn handshake<S>(&self, stream: &mut S, allow_mesh: bool) -> Result<Handshake>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -317,9 +354,13 @@ impl Relay {
         if info.version < frame::PROTOCOL_VERSION {
             return Err(Error::Protocol("unsupported protocol version"));
         }
-        let is_mesh = match (info.mesh_key.as_deref(), self.mesh_key) {
-            (Some(raw), Some(expected)) => MeshKey::parse(raw)?.constant_time_eq(expected),
-            _ => false,
+        let is_mesh = if allow_mesh {
+            match (info.mesh_key.as_deref(), self.mesh_key) {
+                (Some(raw), Some(expected)) => MeshKey::parse(raw)?.constant_time_eq(expected),
+                _ => false,
+            }
+        } else {
+            false
         };
 
         let server_info = self.private.seal_to(
@@ -840,6 +881,34 @@ where
             Ok(())
         }
     }
+}
+
+async fn accept_mesh_http_io<S>(relay: Relay, mut stream: S, peer_addr: SocketAddr) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let head = read_http_head(&mut stream).await?;
+    if head.method != "GET" {
+        write_http_response(&mut stream, 405, "Method Not Allowed").await?;
+        return Ok(());
+    }
+    if head.path == "/derp" && head.is_derp_upgrade() {
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\n\
+                  Connection: Upgrade\r\n\
+                  Upgrade: DERP\r\n\
+                  \r\n",
+            )
+            .await?;
+        stream.flush().await?;
+        tracing::debug!(%peer_addr, "accepted derp mesh tls upgrade");
+        return relay
+            .accept_with_policy(stream, MeshPolicy::RequireMesh)
+            .await;
+    }
+    write_http_response(&mut stream, 426, "Upgrade Required").await?;
+    Ok(())
 }
 
 async fn write_http_upgrade<S>(stream: &mut S, host: &str) -> Result<()>

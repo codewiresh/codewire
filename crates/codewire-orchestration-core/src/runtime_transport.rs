@@ -26,6 +26,8 @@ pub struct RuntimeTransportZone {
     pub name: String,
     pub runtime_region: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_relay: Option<PeerRelayTransport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_udp: Option<DirectUdpTransport>,
@@ -106,6 +108,12 @@ impl RuntimeTransportZone {
             !self.runtime_region.trim().is_empty(),
             "runtime transport zone {name} requires runtime_region"
         );
+        if let Some(cell_id) = self.cell_id.as_deref() {
+            anyhow::ensure!(
+                !cell_id.trim().is_empty(),
+                "runtime transport zone {name} cell_id must not be empty"
+            );
+        }
 
         if let Some(peer_relay) = &self.peer_relay {
             for endpoint in &peer_relay.public_endpoints {
@@ -264,6 +272,7 @@ pub async fn load_enabled_zone(
             let zone = RuntimeTransportZone {
                 name,
                 runtime_region,
+                cell_id: None,
                 peer_relay: serde_json::from_value(peer_relay)
                     .context("decode runtime transport peer_relay")?,
                 direct_udp: serde_json::from_value(direct_udp)

@@ -18,7 +18,7 @@ use bytes::Bytes;
 use codewire_server_core::auth::{AuthState, AuthUser, Authentication};
 use codewire_tailnet::node::Node;
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -601,10 +601,12 @@ fn spawn_remove_subscription(
     });
 }
 
-/// The DERP map every peer session is sent first: one region with the
-/// deployment's DERP relay and any STUN servers. Built once at startup.
+/// The DERP map every peer session is sent first: one or more regions with each
+/// region's DERP relay and any STUN servers. Built once at startup.
 #[derive(Clone, Debug)]
 pub struct DerpMap(Arc<serde_json::Value>);
+
+const MAX_DERP_REGIONS: usize = 64;
 
 /// Why the coordinator could not build its DERP map.
 #[derive(Debug, thiserror::Error)]
@@ -612,14 +614,18 @@ pub enum DerpMapConfigError {
     /// There is no default relay: one would send every peer of this
     /// deployment through another operator's relay.
     #[error(
-        "DERP_HOST is required: the DERP relay the coordinator advertises to every peer (docs/CONFIGURATION.md)"
+        "DERP_HOST or DERP_REGIONS_JSON is required: the DERP relay(s) the coordinator advertises to every peer (docs/CONFIGURATION.md)"
     )]
     MissingHost,
+    /// `DERP_REGIONS_JSON` was set but failed JSON parsing or validation.
+    #[error("DERP_REGIONS_JSON is invalid: {0}")]
+    InvalidRegions(String),
 }
 
 impl DerpMap {
-    /// Read `DERP_HOST`, `DERP_PORT`, `DERP_INSECURE`, `STUN_HOST`,
-    /// `STUN_PORT` and `STUN_SERVERS` from the environment.
+    /// Read `DERP_REGIONS_JSON` or the single-region `DERP_HOST`, `DERP_PORT`,
+    /// `DERP_INSECURE`, `STUN_HOST`, `STUN_PORT` and `STUN_SERVERS` settings
+    /// from the environment.
     pub fn from_env() -> Result<Self, DerpMapConfigError> {
         DerpMapConfig::from_lookup(|name| env::var(name).ok()).map(Self::from_config)
     }
@@ -633,14 +639,37 @@ impl DerpMap {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DerpMapConfig {
+    regions: Vec<DerpRegionConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DerpRegionConfig {
+    region_id: u16,
+    region_code: String,
+    region_name: String,
     derp_host: String,
     derp_port: u16,
     derp_insecure: bool,
     #[cfg(feature = "kind-e2e")]
     kind_derp_broker_host: Option<String>,
     stun_servers: Vec<StunServerConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DerpRegionJson {
+    region_id: u16,
+    region_code: String,
+    #[serde(default)]
+    region_name: Option<String>,
+    host: String,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    insecure: bool,
+    #[serde(default)]
+    stun_servers: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -652,6 +681,11 @@ struct StunServerConfig {
 impl DerpMapConfig {
     /// Read the settings through `lookup`, the environment outside tests.
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, DerpMapConfigError> {
+        if let Some(raw_regions) = setting(&lookup, "DERP_REGIONS_JSON") {
+            let regions = parse_derp_regions_json(&raw_regions)?;
+            return Ok(DerpMapConfig { regions });
+        }
+
         let stun_port = port_setting(&lookup, "STUN_PORT", 3478);
         let mut stun_servers = Vec::new();
         if let Some(host) = setting(&lookup, "STUN_HOST") {
@@ -676,14 +710,117 @@ impl DerpMapConfig {
         }
 
         Ok(DerpMapConfig {
-            derp_host: setting(&lookup, "DERP_HOST").ok_or(DerpMapConfigError::MissingHost)?,
-            derp_port: port_setting(&lookup, "DERP_PORT", 443),
-            derp_insecure: bool_setting(&lookup, "DERP_INSECURE"),
-            #[cfg(feature = "kind-e2e")]
-            kind_derp_broker_host: setting(&lookup, "KIND_DERP_BROKER_HOST"),
-            stun_servers,
+            regions: vec![DerpRegionConfig {
+                region_id: 1,
+                region_code: "cw".into(),
+                region_name: "Codewire Embedded".into(),
+                derp_host: setting(&lookup, "DERP_HOST").ok_or(DerpMapConfigError::MissingHost)?,
+                derp_port: port_setting(&lookup, "DERP_PORT", 443),
+                derp_insecure: bool_setting(&lookup, "DERP_INSECURE"),
+                #[cfg(feature = "kind-e2e")]
+                kind_derp_broker_host: setting(&lookup, "KIND_DERP_BROKER_HOST"),
+                stun_servers,
+            }],
         })
     }
+}
+
+fn parse_derp_regions_json(raw: &str) -> Result<Vec<DerpRegionConfig>, DerpMapConfigError> {
+    let entries: Vec<DerpRegionJson> = serde_json::from_str(raw)
+        .map_err(|err| DerpMapConfigError::InvalidRegions(err.to_string()))?;
+    if entries.is_empty() {
+        return Err(DerpMapConfigError::InvalidRegions(
+            "must declare at least one DERP region".into(),
+        ));
+    }
+    if entries.len() > MAX_DERP_REGIONS {
+        return Err(DerpMapConfigError::InvalidRegions(format!(
+            "at most {MAX_DERP_REGIONS} DERP regions are allowed, found {}",
+            entries.len()
+        )));
+    }
+
+    let mut regions: Vec<DerpRegionConfig> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.region_id == 0 {
+            return Err(DerpMapConfigError::InvalidRegions(
+                "region_id must be >= 1".into(),
+            ));
+        }
+        let region_code = entry.region_code.trim().to_owned();
+        if region_code.is_empty() {
+            return Err(DerpMapConfigError::InvalidRegions(format!(
+                "region {} requires a non-empty region_code",
+                entry.region_id
+            )));
+        }
+        let region_name = entry
+            .region_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| region_code.clone());
+        let derp_host = entry.host.trim().to_owned();
+        if derp_host.is_empty() {
+            return Err(DerpMapConfigError::InvalidRegions(format!(
+                "region {} ({region_code}) requires a non-empty host",
+                entry.region_id
+            )));
+        }
+        let derp_port = match entry.port {
+            Some(0) => {
+                return Err(DerpMapConfigError::InvalidRegions(format!(
+                    "region {} ({region_code}) port must be non-zero",
+                    entry.region_id
+                )));
+            }
+            Some(port) => port,
+            None => 443,
+        };
+        if regions
+            .iter()
+            .any(|existing| existing.region_id == entry.region_id)
+        {
+            return Err(DerpMapConfigError::InvalidRegions(format!(
+                "duplicate region_id {}",
+                entry.region_id
+            )));
+        }
+        if regions
+            .iter()
+            .any(|existing| existing.region_code.eq_ignore_ascii_case(&region_code))
+        {
+            return Err(DerpMapConfigError::InvalidRegions(format!(
+                "duplicate region_code {region_code:?}"
+            )));
+        }
+
+        let mut stun_servers = Vec::new();
+        for raw_stun in &entry.stun_servers {
+            let server = parse_stun_server_entry(raw_stun, 3478).ok_or_else(|| {
+                DerpMapConfigError::InvalidRegions(format!(
+                    "region {} ({region_code}) has invalid stun_servers entry {raw_stun:?}",
+                    entry.region_id
+                ))
+            })?;
+            push_stun_server(&mut stun_servers, server);
+        }
+
+        regions.push(DerpRegionConfig {
+            region_id: entry.region_id,
+            region_code,
+            region_name,
+            derp_host,
+            derp_port,
+            derp_insecure: entry.insecure,
+            #[cfg(feature = "kind-e2e")]
+            kind_derp_broker_host: None,
+            stun_servers,
+        });
+    }
+
+    Ok(regions)
 }
 
 fn push_stun_server(servers: &mut Vec<StunServerConfig>, server: StunServerConfig) {
@@ -768,59 +905,73 @@ pub(crate) fn test_revocations() -> session::Revocations {
 #[cfg(test)]
 pub(crate) fn test_derp_map() -> DerpMap {
     DerpMap::from_config(DerpMapConfig {
-        derp_host: "derp.example.invalid".into(),
-        derp_port: 443,
-        derp_insecure: false,
-        #[cfg(feature = "kind-e2e")]
-        kind_derp_broker_host: None,
-        stun_servers: Vec::new(),
+        regions: vec![DerpRegionConfig {
+            region_id: 1,
+            region_code: "cw".into(),
+            region_name: "Codewire Embedded".into(),
+            derp_host: "derp.example.invalid".into(),
+            derp_port: 443,
+            derp_insecure: false,
+            #[cfg(feature = "kind-e2e")]
+            kind_derp_broker_host: None,
+            stun_servers: Vec::new(),
+        }],
     })
 }
 
 fn build_derp_map(cfg: DerpMapConfig) -> serde_json::Value {
-    let mut nodes = vec![json!({
-        "Name": "1a",
-        "RegionID": 1,
-        "HostName": cfg.derp_host,
-        "DERPPort": cfg.derp_port,
-        "STUNPort": -1,
-        "InsecureForTests": cfg.derp_insecure,
-    })];
-
-    #[cfg(feature = "kind-e2e")]
-    if let Some(broker_host) = cfg.kind_derp_broker_host {
-        // Broker-mode Sandboxes refuse InsecureForTests and look up their own
-        // DERP_HOST by name, while host clients take the first node (#6387).
-        nodes.push(json!({
-            "Name": "1b",
-            "RegionID": 1,
-            "HostName": broker_host,
-            "DERPPort": 443,
+    let mut regions = serde_json::Map::with_capacity(cfg.regions.len());
+    for region in cfg.regions {
+        let id = region.region_id;
+        let mut nodes = vec![json!({
+            "Name": format!("{id}a"),
+            "RegionID": id,
+            "HostName": region.derp_host,
+            "DERPPort": region.derp_port,
             "STUNPort": -1,
-            "InsecureForTests": false,
-        }));
-    }
+            "InsecureForTests": region.derp_insecure,
+        })];
 
-    for (idx, server) in cfg.stun_servers.iter().enumerate() {
-        nodes.push(json!({
-            "Name": if idx == 0 { "1s".to_string() } else { format!("1s{}", idx + 1) },
-            "RegionID": 1,
-            "HostName": server.host,
-            "STUNOnly": true,
-            "STUNPort": server.port,
-        }));
-    }
-
-    json!({
-        "Regions": {
-            "1": {
-                "RegionID": 1,
-                "RegionCode": "cw",
-                "RegionName": "Codewire Embedded",
-                "Nodes": nodes,
-            }
+        #[cfg(feature = "kind-e2e")]
+        if let Some(broker_host) = region.kind_derp_broker_host {
+            // Broker-mode Sandboxes refuse InsecureForTests and look up their own
+            // DERP_HOST by name, while host clients take the first node (#6387).
+            nodes.push(json!({
+                "Name": format!("{id}b"),
+                "RegionID": id,
+                "HostName": broker_host,
+                "DERPPort": 443,
+                "STUNPort": -1,
+                "InsecureForTests": false,
+            }));
         }
-    })
+
+        for (idx, server) in region.stun_servers.iter().enumerate() {
+            nodes.push(json!({
+                "Name": if idx == 0 {
+                    format!("{id}s")
+                } else {
+                    format!("{id}s{}", idx + 1)
+                },
+                "RegionID": id,
+                "HostName": server.host,
+                "STUNOnly": true,
+                "STUNPort": server.port,
+            }));
+        }
+
+        regions.insert(
+            id.to_string(),
+            json!({
+                "RegionID": id,
+                "RegionCode": region.region_code,
+                "RegionName": region.region_name,
+                "Nodes": nodes,
+            }),
+        );
+    }
+
+    json!({ "Regions": regions })
 }
 
 #[derive(Clone, Debug)]
@@ -1131,16 +1282,35 @@ mod tests {
         }
     }
 
+    fn single_region_config(
+        derp_host: &str,
+        derp_port: u16,
+        derp_insecure: bool,
+        stun_servers: Vec<StunServerConfig>,
+    ) -> DerpMapConfig {
+        DerpMapConfig {
+            regions: vec![DerpRegionConfig {
+                region_id: 1,
+                region_code: "cw".into(),
+                region_name: "Codewire Embedded".into(),
+                derp_host: derp_host.into(),
+                derp_port,
+                derp_insecure,
+                #[cfg(feature = "kind-e2e")]
+                kind_derp_broker_host: None,
+                stun_servers,
+            }],
+        }
+    }
+
     #[test]
     fn derp_map_contains_relay_region_for_go_tailcfg() {
-        let derp_map = build_derp_map(DerpMapConfig {
-            derp_host: "derp.example.com".into(),
-            derp_port: 443,
-            derp_insecure: false,
-            #[cfg(feature = "kind-e2e")]
-            kind_derp_broker_host: None,
-            stun_servers: Vec::new(),
-        });
+        let derp_map = build_derp_map(single_region_config(
+            "derp.example.com",
+            443,
+            false,
+            Vec::new(),
+        ));
 
         let relay = &derp_map["Regions"]["1"]["Nodes"][0];
         assert_eq!(relay["Name"], "1a");
@@ -1211,11 +1381,15 @@ mod tests {
             ("STUN_HOST", "stun.example.com"),
         ]))
         .unwrap();
-        assert_eq!(config.derp_host, "derp.example.com");
-        assert_eq!(config.derp_port, 443);
-        assert!(!config.derp_insecure);
+        assert_eq!(config.regions.len(), 1);
+        let region = &config.regions[0];
+        assert_eq!(region.region_id, 1);
+        assert_eq!(region.region_code, "cw");
+        assert_eq!(region.derp_host, "derp.example.com");
+        assert_eq!(region.derp_port, 443);
+        assert!(!region.derp_insecure);
         assert_eq!(
-            config.stun_servers,
+            region.stun_servers,
             vec![StunServerConfig {
                 host: "stun.example.com".into(),
                 port: 3478,
@@ -1225,17 +1399,15 @@ mod tests {
 
     #[test]
     fn derp_map_adds_stun_node_when_configured() {
-        let derp_map = build_derp_map(DerpMapConfig {
-            derp_host: "derp.example.com".into(),
-            derp_port: 8443,
-            derp_insecure: true,
-            #[cfg(feature = "kind-e2e")]
-            kind_derp_broker_host: None,
-            stun_servers: vec![StunServerConfig {
+        let derp_map = build_derp_map(single_region_config(
+            "derp.example.com",
+            8443,
+            true,
+            vec![StunServerConfig {
                 host: "stun.example.com".into(),
                 port: 3478,
             }],
-        });
+        ));
 
         let nodes = derp_map["Regions"]["1"]["Nodes"].as_array().unwrap();
         assert_eq!(nodes.len(), 2);
@@ -1250,13 +1422,11 @@ mod tests {
 
     #[test]
     fn derp_map_adds_multiple_stun_nodes_when_configured() {
-        let derp_map = build_derp_map(DerpMapConfig {
-            derp_host: "derp.example.com".into(),
-            derp_port: 443,
-            derp_insecure: false,
-            #[cfg(feature = "kind-e2e")]
-            kind_derp_broker_host: None,
-            stun_servers: vec![
+        let derp_map = build_derp_map(single_region_config(
+            "derp.example.com",
+            443,
+            false,
+            vec![
                 StunServerConfig {
                     host: "stun.codewire-dev.sh".into(),
                     port: 3478,
@@ -1266,7 +1436,7 @@ mod tests {
                     port: 19302,
                 },
             ],
-        });
+        ));
 
         let nodes = derp_map["Regions"]["1"]["Nodes"].as_array().unwrap();
         assert_eq!(nodes.len(), 3);
@@ -1276,6 +1446,94 @@ mod tests {
         assert_eq!(nodes[2]["Name"], "1s2");
         assert_eq!(nodes[2]["HostName"], "stun.l.google.com");
         assert_eq!(nodes[2]["STUNPort"], 19302);
+    }
+
+    #[test]
+    fn derp_map_config_parses_multi_region_eu_and_us_json() {
+        let raw = r#"[
+            {
+                "region_id": 1,
+                "region_code": "eu",
+                "region_name": "Europe",
+                "host": "derp.codewire.sh",
+                "stun_servers": ["stun.codewire.sh:3478", "stun.codewire.sh:3478"]
+            },
+            {
+                "region_id": 2,
+                "region_code": "us",
+                "region_name": "US East",
+                "host": "derp-us.codewire.sh",
+                "port": 443,
+                "stun_servers": ["stun-us.codewire.sh:3478", "stun.example.net:19302"]
+            }
+        ]"#;
+        let config = DerpMapConfig::from_lookup(lookup(&[("DERP_REGIONS_JSON", raw)])).unwrap();
+        let derp_map = build_derp_map(config);
+
+        let regions = derp_map["Regions"].as_object().unwrap();
+        assert_eq!(regions.len(), 2);
+
+        let eu = &regions["1"];
+        assert_eq!(eu["RegionID"], 1);
+        assert_eq!(eu["RegionCode"], "eu");
+        assert_eq!(eu["RegionName"], "Europe");
+        let eu_nodes = eu["Nodes"].as_array().unwrap();
+        assert_eq!(eu_nodes.len(), 2);
+        assert_eq!(eu_nodes[0]["Name"], "1a");
+        assert_eq!(eu_nodes[0]["RegionID"], 1);
+        assert_eq!(eu_nodes[0]["HostName"], "derp.codewire.sh");
+        assert_eq!(eu_nodes[0]["DERPPort"], 443);
+        assert_eq!(eu_nodes[0]["STUNPort"], -1);
+        assert_eq!(eu_nodes[0]["InsecureForTests"], false);
+        assert_eq!(eu_nodes[1]["Name"], "1s");
+        assert_eq!(eu_nodes[1]["RegionID"], 1);
+        assert_eq!(eu_nodes[1]["HostName"], "stun.codewire.sh");
+        assert_eq!(eu_nodes[1]["STUNOnly"], true);
+        assert_eq!(eu_nodes[1]["STUNPort"], 3478);
+
+        let us = &regions["2"];
+        assert_eq!(us["RegionID"], 2);
+        assert_eq!(us["RegionCode"], "us");
+        assert_eq!(us["RegionName"], "US East");
+        let us_nodes = us["Nodes"].as_array().unwrap();
+        assert_eq!(us_nodes.len(), 3);
+        assert_eq!(us_nodes[0]["Name"], "2a");
+        assert_eq!(us_nodes[0]["RegionID"], 2);
+        assert_eq!(us_nodes[0]["HostName"], "derp-us.codewire.sh");
+        assert_eq!(us_nodes[0]["DERPPort"], 443);
+        assert_eq!(us_nodes[0]["STUNPort"], -1);
+        assert_eq!(us_nodes[0]["InsecureForTests"], false);
+        assert_eq!(us_nodes[1]["Name"], "2s");
+        assert_eq!(us_nodes[1]["RegionID"], 2);
+        assert_eq!(us_nodes[1]["HostName"], "stun-us.codewire.sh");
+        assert_eq!(us_nodes[1]["STUNPort"], 3478);
+        assert_eq!(us_nodes[2]["Name"], "2s2");
+        assert_eq!(us_nodes[2]["RegionID"], 2);
+        assert_eq!(us_nodes[2]["HostName"], "stun.example.net");
+        assert_eq!(us_nodes[2]["STUNPort"], 19302);
+    }
+
+    #[test]
+    fn derp_map_config_rejects_invalid_multi_region_json() {
+        for bad in [
+            "not json",
+            "[]",
+            r#"[{"region_id":0,"region_code":"eu","host":"derp.example.test"}]"#,
+            r#"[{"region_id":1,"region_code":" ","host":"derp.example.test"}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":" "}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":"derp.example.test","port":0}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":"a"},{"region_id":1,"region_code":"us","host":"b"}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":"a"},{"region_id":2,"region_code":"EU","host":"b"}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":"a","stun_servers":[""]}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":"a","stun_servers":["stun.example.test:0"]}]"#,
+        ] {
+            let err =
+                DerpMapConfig::from_lookup(lookup(&[("DERP_REGIONS_JSON", bad)])).expect_err(bad);
+            assert!(
+                matches!(err, DerpMapConfigError::InvalidRegions(_)),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

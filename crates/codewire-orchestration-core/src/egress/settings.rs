@@ -248,22 +248,54 @@ fn oci_mirror_addr_from(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result
 
 /// Optional literal `IPv4:port` tailnet UDP relay endpoints for `standard`
 /// Pods (`CODEWIRE_POD_UDP_PEERS`, #6637), read from the runtime transport
-/// zones registry (`peer_relay.public_endpoints`) or fallback
+/// zones registry (`peer_relay.public_endpoints`) scoped to the active cell /
+/// runtime region (`CODEWIRE_CELL_ID`, `CODEWIRE_RUNTIME_REGION`), or fallback
 /// `CODEWIRE_UDP_RELAY_ADVERTISE_ADDRS`. Empty when neither is configured.
 fn udp_relay_peers_from(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Vec<String>> {
     const TRANSPORT_ZONES_KEY: &str = "CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON";
     const ADVERTISE_ADDRS_KEY: &str = "CODEWIRE_UDP_RELAY_ADVERTISE_ADDRS";
+    const CELL_ID_KEY: &str = "CODEWIRE_CELL_ID";
+    const RUNTIME_REGION_KEY: &str = "CODEWIRE_RUNTIME_REGION";
     const MAX_UDP_RELAY_PEERS: usize = 8;
 
     let raw_peers: Vec<String> = if let Some(zones_json) = set(get, TRANSPORT_ZONES_KEY) {
         let catalog = crate::runtime_transport::parse_catalog(&zones_json)
             .map_err(|error| anyhow::anyhow!("{TRANSPORT_ZONES_KEY} is invalid: {error}"))?;
-        catalog
+        let cell_id = set(get, CELL_ID_KEY);
+        let runtime_region = set(get, RUNTIME_REGION_KEY);
+        let catalog_has_cell_ids = catalog.zones.iter().any(|zone| zone.cell_id.is_some());
+        let filter_by_cell = cell_id.is_some() && catalog_has_cell_ids;
+
+        let matched: Vec<_> = catalog
             .zones
-            .into_iter()
+            .iter()
             .filter(|zone| zone.enabled)
-            .filter_map(|zone| zone.peer_relay)
-            .flat_map(|relay| relay.public_endpoints)
+            .filter(|zone| {
+                if !filter_by_cell {
+                    return true;
+                }
+                zone.cell_id.as_deref().map(str::trim) == cell_id.as_deref()
+            })
+            .filter(|zone| {
+                runtime_region
+                    .as_deref()
+                    .is_none_or(|region| zone.runtime_region.trim() == region)
+            })
+            .collect();
+
+        if !catalog.zones.is_empty()
+            && (filter_by_cell || runtime_region.is_some())
+            && matched.is_empty()
+        {
+            anyhow::bail!(
+                "{TRANSPORT_ZONES_KEY} has no enabled zone matching {CELL_ID_KEY}={cell_id:?}, {RUNTIME_REGION_KEY}={runtime_region:?}"
+            );
+        }
+
+        matched
+            .into_iter()
+            .filter_map(|zone| zone.peer_relay.as_ref())
+            .flat_map(|relay| relay.public_endpoints.iter().cloned())
             .collect()
     } else if let Some(advertise) = set(get, ADVERTISE_ADDRS_KEY) {
         advertise
@@ -491,6 +523,103 @@ mod tests {
             "relay.example.invalid:41641",
         );
         assert!(read(&bad_hostname).is_err());
+    }
+
+    #[test]
+    fn udp_relay_peers_scopes_per_cell_and_runtime_region_without_cross_region_flattening() {
+        // 6 EU peers + 6 US peers = 12 total (> MAX_UDP_RELAY_PEERS = 8).
+        // Scoping per cell or runtime_region keeps each cell within its own budget.
+        let multi_region_with_cells = r#"{"version":1,"zones":[
+            {"name":"eu-a","runtime_region":"prod-eu","cell_id":"eu-1","peer_relay":{"public_endpoints":["198.51.100.1:41641","198.51.100.2:41641","198.51.100.3:41641"]}},
+            {"name":"eu-b","runtime_region":"prod-eu","cell_id":"eu-1","peer_relay":{"public_endpoints":["198.51.100.4:41641","198.51.100.5:41641","198.51.100.6:41641"]}},
+            {"name":"us-a","runtime_region":"prod-us","cell_id":"us-1","peer_relay":{"public_endpoints":["203.0.113.1:41641","203.0.113.2:41641","203.0.113.3:41641"]}},
+            {"name":"us-b","runtime_region":"prod-us","cell_id":"us-1","peer_relay":{"public_endpoints":["203.0.113.4:41641","203.0.113.5:41641","203.0.113.6:41641"]}}
+        ]}"#;
+
+        let mut eu_cell = on();
+        eu_cell.insert(
+            "CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON",
+            multi_region_with_cells,
+        );
+        eu_cell.insert("CODEWIRE_CELL_ID", "eu-1");
+        assert_eq!(
+            read(&eu_cell).unwrap().unwrap().udp_relay_peers,
+            vec![
+                "198.51.100.1:41641",
+                "198.51.100.2:41641",
+                "198.51.100.3:41641",
+                "198.51.100.4:41641",
+                "198.51.100.5:41641",
+                "198.51.100.6:41641",
+            ]
+        );
+
+        let mut us_cell = on();
+        us_cell.insert(
+            "CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON",
+            multi_region_with_cells,
+        );
+        us_cell.insert("CODEWIRE_CELL_ID", "us-1");
+        assert_eq!(
+            read(&us_cell).unwrap().unwrap().udp_relay_peers,
+            vec![
+                "203.0.113.1:41641",
+                "203.0.113.2:41641",
+                "203.0.113.3:41641",
+                "203.0.113.4:41641",
+                "203.0.113.5:41641",
+                "203.0.113.6:41641",
+            ]
+        );
+
+        // Scoping by CODEWIRE_RUNTIME_REGION also isolates US without cell_id on zones.
+        let multi_region_no_cell_ids = r#"{"version":1,"zones":[
+            {"name":"eu-a","runtime_region":"prod-eu","peer_relay":{"public_endpoints":["198.51.100.1:41641","198.51.100.2:41641","198.51.100.3:41641","198.51.100.4:41641","198.51.100.5:41641"]}},
+            {"name":"us-a","runtime_region":"prod-us","peer_relay":{"public_endpoints":["203.0.113.1:41641","203.0.113.2:41641","203.0.113.3:41641","203.0.113.4:41641","203.0.113.5:41641"]}}
+        ]}"#;
+        let mut us_region = on();
+        us_region.insert(
+            "CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON",
+            multi_region_no_cell_ids,
+        );
+        us_region.insert("CODEWIRE_RUNTIME_REGION", "prod-us");
+        assert_eq!(
+            read(&us_region).unwrap().unwrap().udp_relay_peers,
+            vec![
+                "203.0.113.1:41641",
+                "203.0.113.2:41641",
+                "203.0.113.3:41641",
+                "203.0.113.4:41641",
+                "203.0.113.5:41641",
+            ]
+        );
+
+        // Unknown cell or runtime_region fails closed.
+        let mut unknown_cell = on();
+        unknown_cell.insert(
+            "CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON",
+            multi_region_with_cells,
+        );
+        unknown_cell.insert("CODEWIRE_CELL_ID", "ap-1");
+        assert!(read(&unknown_cell).is_err());
+
+        let mut unknown_region = on();
+        unknown_region.insert(
+            "CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON",
+            multi_region_no_cell_ids,
+        );
+        unknown_region.insert("CODEWIRE_RUNTIME_REGION", "prod-ap");
+        assert!(read(&unknown_region).is_err());
+
+        // Legacy single-region catalog without cell_id remains compatible when CODEWIRE_CELL_ID is set.
+        let legacy_single = r#"{"version":1,"zones":[{"name":"z1","runtime_region":"dev-eu","peer_relay":{"public_endpoints":["198.51.100.35:41641"]}}]}"#;
+        let mut legacy = on();
+        legacy.insert("CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON", legacy_single);
+        legacy.insert("CODEWIRE_CELL_ID", "eu-1");
+        assert_eq!(
+            read(&legacy).unwrap().unwrap().udp_relay_peers,
+            vec!["198.51.100.35:41641"]
+        );
     }
 
     #[test]

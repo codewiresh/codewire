@@ -159,6 +159,7 @@ async fn start_fixture(with_stun: bool) -> Fixture {
         // The map's test-only marker selects TLS with certificate validation
         // disabled. The actual relay listener above still uses encrypted TLS.
         derp_url: Some(format!("http://{derp_address}")),
+        derp_regions: Vec::new(),
         stun_servers: stun_address
             .map(|address| {
                 vec![StunServerConfig {

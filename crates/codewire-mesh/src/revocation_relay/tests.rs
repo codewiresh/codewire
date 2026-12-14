@@ -399,6 +399,7 @@ async fn live_dial_session_ends_on_relayed_revocation_and_survives_other_user_or
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         base_url: "http://mesh.test".to_owned(),
         derp_url: None,
+        derp_regions: Vec::new(),
         stun_servers: Vec::new(),
         database_url: None,
         mesh_authorization: Some(auth_cfg.clone()),

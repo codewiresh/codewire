@@ -242,8 +242,35 @@ either way; admission stops strangers using the relay as free bandwidth.
 - When no verifier answers, new keys are refused and live sessions keep
   relaying: admission happens once per connection. Mesh peers, which prove
   `DERP_MESH_KEY`, are never looked up.
+- **Multi-region partition contract:** Regional DERP relays (for example US
+  `derp-us.codewire.sh`) verify new client keys against the EU coordinator
+  (`CheckNodeKey`, 2 s per-request timeout, 30 s positive cache for confirmed
+  keys). During a transatlantic cut or EU coordinator outage, existing
+  US↔US DERP sessions continue relaying with zero interruption, while new
+  uncached DERP admissions fail closed (`Verdict::Unavailable`) until the EU
+  coordinator is reachable again.
 - Without `DERP_VERIFY_CLIENT_URLS` the relay serves every client, as a local
   or self-hosted relay does.
+
+## Cross-region mTLS DERP mesh
+
+Multi-region deployments advertise a multi-region `DerpMap` via
+`DERP_REGIONS_JSON` (coordinator) and `CODEWIRE_MESH_DERP_REGIONS_JSON` (Mesh),
+while regional DERP relays peer with each other over a dedicated mutual-TLS
+listener (`DERP_MESH_TLS_LISTEN_ADDR` / `DERP_MESH_TLS_PORT`, default `8444`):
+
+- **Dual authentication:** Every cross-region mesh peer must present a client
+  certificate signed by `DERP_MESH_TLS_CA_FILE` (verified at the TLS handshake
+  before any DERP frame is read) and prove `DERP_MESH_KEY` in `ClientInfo`.
+  When the mTLS mesh listener is enabled, the public HTTP and TLS listeners
+  never honor `DERP_MESH_KEY` and never bypass client admission.
+- **Multi-peer discovery:** `DERP_MESH_PEERS` accepts a comma-separated list of
+  `host[:port]` targets (for example local headless service plus remote regional
+  mesh endpoints). The relay resolves all targets every 30 s, skips `MY_POD_IP`,
+  and maintains outbound mTLS mesh sessions to each peer.
+- **Network fencing:** Because mesh peers bypass client admission, the mTLS mesh
+  port is fenced by DERP-pod-only CiliumNetworkPolicies so only DERP pods can
+  reach it.
 
 `cargo run -p codewire-derp --example derp_probe -- derp.example.com:443`
 connects with a fresh, unregistered key and reports `admitted` or `refused`.
@@ -499,10 +526,15 @@ already answered rejects it as a replay, so a slow response stays valid.
 | `STUN_SERVERS` | server configmap | optional comma-separated `host[:port]` list | Extra STUN candidates in the DERPMap |
 | `CODEWIRE_UDP_RELAY_ADVERTISE_ADDRS` | server configmap | dev: the peer relay VIP, such as `203.0.113.35:41641` | Public shared UDP peer-relay endpoint advertised in allocated relay descriptors |
 | `CODEWIRE_UDP_RELAY_ALLOCATOR_URL` | server configmap | empty | Predates the transport-zone catalog: without one, a value only opens the workspace's relay data egress, and nothing calls it. `AllocatePeerRelay` uses the zone's `https` `peer_relay.allocator_url` |
-| `DERP_HOST` | server configmap | `derp.codewire.sh` | DERP relay hostname the coordinator advertises. Required, with no default: unset or empty, the coordinator refuses to start |
-| `DERP_PORT` | server configmap | unset (443) | The relay's HTTPS port in the DERPMap |
+| `DERP_HOST` | server configmap | `derp.codewire.sh` | Single-region DERP relay hostname the coordinator advertises. Required when `DERP_REGIONS_JSON` is unset |
+| `DERP_REGIONS_JSON` | server configmap | optional JSON array of region objects | Multi-region `DerpMap` configuration (`region_id`, `region_code`, `region_name`, `host`, `port`, `insecure`, `stun_servers`). Supersedes `DERP_HOST` when set |
+| `CODEWIRE_MESH_DERP_REGIONS_JSON` | Mesh config | optional JSON array of region objects | Multi-region `DerpMap` configuration for Mesh (same schema as `DERP_REGIONS_JSON`) |
+| `DERP_PORT` | server configmap | unset (443) | The relay's HTTPS port in the single-region DERPMap |
 | `DERP_INSECURE` | Kind only | `true` | Tells clients to skip the relay's certificate check; never set on a real deployment |
-| `DERP_MESH_KEY` | secret | 64-char hex | Shared key for multi-replica DERP mesh |
+| `DERP_MESH_KEY` | secret | 64-char hex | Shared key for multi-replica / cross-region DERP mesh |
+| `DERP_MESH_PEERS` | DERP deployment | comma-separated `host[:port]` | Multi-peer mTLS mesh discovery targets (requires `DERP_MESH_KEY` and `DERP_MESH_TLS_*`) |
+| `DERP_MESH_TLS_LISTEN_ADDR`, `DERP_MESH_TLS_PORT` | DERP deployment | e.g. `8444` | Dedicated inbound mTLS DERP mesh listener; disables `DERP_MESH_KEY` on public listeners |
+| `DERP_MESH_TLS_CA_FILE`, `DERP_MESH_TLS_CERT_FILE`, `DERP_MESH_TLS_KEY_FILE` | DERP deployment | PEM paths | Mutual-TLS CA bundle, leaf certificate chain, and private key for DERP mesh peering (all three or none) |
 | `DERP_VERIFY_CLIENT_URLS` | DERP deployment | comma-separated `http://host:port` | Coordinator and Mesh node-key lookups; unset serves every client |
 | `TLS_HOSTS` | DERP deployment | comma-separated in-cluster names | Names of the TLS listener's self-signed certificate |
 | `TLS_PUBLIC_HOSTNAME` | DERP deployment | the `DERP_HOST` value | With the two files below: the name the listener serves its public certificate for ("The relay's TLS listener") |

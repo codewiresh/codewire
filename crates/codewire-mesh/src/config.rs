@@ -10,6 +10,8 @@ pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
 pub const MESH_URL_ENV: &str = "CODEWIRE_MESH_URL";
 pub const LISTEN_ADDR_ENV: &str = "CODEWIRE_MESH_LISTEN_ADDR";
 pub const DERP_URL_ENV: &str = "CODEWIRE_MESH_DERP_URL";
+/// Optional JSON array of multi-region DERP relays and per-region STUN servers.
+pub const DERP_REGIONS_JSON_ENV: &str = "CODEWIRE_MESH_DERP_REGIONS_JSON";
 /// The internal listener DERP asks whether a node key belongs to a
 /// registered Mesh node (#2844). Unset serves no lookup.
 pub const DERP_VERIFY_ADDR_ENV: &str = "CODEWIRE_MESH_DERP_VERIFY_ADDR";
@@ -34,6 +36,7 @@ pub const NATS_KV_REPLICAS_ENV: &str = "NATS_KV_REPLICAS";
 const DEFAULT_STUN_PORT: u16 = 3478;
 const MAX_STUN_SERVERS: usize = 8;
 const MAX_STUN_HOST_BYTES: usize = 253;
+const MAX_DERP_REGIONS: usize = 64;
 
 /// Configuration for the one cluster-local Mesh-to-primary authorization hop.
 ///
@@ -150,11 +153,24 @@ pub struct StunServerConfig {
     pub port: u16,
 }
 
+/// One DERP region advertised in a multi-region `DerpMap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerpRegionConfig {
+    pub region_id: u16,
+    pub region_code: String,
+    pub region_name: String,
+    pub host: String,
+    pub port: u16,
+    pub insecure: bool,
+    pub stun_servers: Vec<StunServerConfig>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub base_url: String,
     pub derp_url: Option<String>,
+    pub derp_regions: Vec<DerpRegionConfig>,
     pub stun_servers: Vec<StunServerConfig>,
     /// The DERP client admission lookup listener (#2844); no ingress routes
     /// to it.
@@ -178,6 +194,7 @@ impl fmt::Debug for Config {
             .field("bind_addr", &self.bind_addr)
             .field("base_url", &self.base_url)
             .field("derp_url", &self.derp_url)
+            .field("derp_regions", &self.derp_regions)
             .field("stun_servers", &self.stun_servers)
             .field("derp_verify_addr", &self.derp_verify_addr)
             .field(
@@ -219,6 +236,11 @@ impl Config {
         if let Some(url) = derp_url.as_deref() {
             validate_base_url(url)?;
         }
+        let derp_regions =
+            match first_non_empty([args.derp_regions_json, getenv(DERP_REGIONS_JSON_ENV)]) {
+                Some(raw) => parse_derp_regions_json(&raw)?,
+                None => Vec::new(),
+            };
         let stun_servers = stun_server_config(args.stun_servers, getenv(STUN_SERVERS_ENV))?;
         let derp_verify_addr = trim(getenv(DERP_VERIFY_ADDR_ENV))
             .map(|raw| parse_listen_addr("DERP verify", &raw))
@@ -264,6 +286,7 @@ impl Config {
             bind_addr,
             base_url,
             derp_url,
+            derp_regions,
             stun_servers,
             derp_verify_addr,
             database_url,
@@ -292,6 +315,8 @@ pub enum ConfigError {
     InvalidStunServer(String),
     #[error("at most {MAX_STUN_SERVERS} STUN servers may be configured")]
     TooManyStunServers,
+    #[error("{DERP_REGIONS_JSON_ENV} is invalid: {0}")]
+    InvalidDerpRegions(String),
     #[error(
         "{MESH_AUTHORIZATION_URL_ENV} and {MESH_AUTHORIZATION_HMAC_SECRET_ENV} must be set together"
     )]
@@ -319,6 +344,7 @@ struct Args {
     base_url: Option<String>,
     listen: Option<String>,
     derp_url: Option<String>,
+    derp_regions_json: Option<String>,
     stun_servers: Vec<String>,
 }
 
@@ -348,6 +374,13 @@ impl Args {
             match flag_value(&arg, "--derp-url", &mut iter)? {
                 FlagValue::Matched(value) => {
                     parsed.derp_url = Some(value);
+                    continue;
+                }
+                FlagValue::NotMatched => {}
+            }
+            match flag_value(&arg, "--derp-regions-json", &mut iter)? {
+                FlagValue::Matched(value) => {
+                    parsed.derp_regions_json = Some(value);
                     continue;
                 }
                 FlagValue::NotMatched => {}
@@ -461,6 +494,121 @@ fn stun_server_config(
         servers.push(server);
     }
     Ok(servers)
+}
+
+#[derive(serde::Deserialize)]
+struct DerpRegionJson {
+    region_id: u16,
+    region_code: String,
+    #[serde(default)]
+    region_name: Option<String>,
+    host: String,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    insecure: bool,
+    #[serde(default)]
+    stun_servers: Vec<String>,
+}
+
+fn parse_derp_regions_json(raw: &str) -> Result<Vec<DerpRegionConfig>, ConfigError> {
+    let entries: Vec<DerpRegionJson> = serde_json::from_str(raw)
+        .map_err(|err| ConfigError::InvalidDerpRegions(err.to_string()))?;
+    if entries.is_empty() {
+        return Err(ConfigError::InvalidDerpRegions(
+            "must declare at least one DERP region".into(),
+        ));
+    }
+    if entries.len() > MAX_DERP_REGIONS {
+        return Err(ConfigError::InvalidDerpRegions(format!(
+            "at most {MAX_DERP_REGIONS} DERP regions are allowed, found {}",
+            entries.len()
+        )));
+    }
+    let mut regions: Vec<DerpRegionConfig> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.region_id == 0 {
+            return Err(ConfigError::InvalidDerpRegions(
+                "region_id must be >= 1".into(),
+            ));
+        }
+        let region_code = entry.region_code.trim().to_owned();
+        if region_code.is_empty() {
+            return Err(ConfigError::InvalidDerpRegions(format!(
+                "region {} requires a non-empty region_code",
+                entry.region_id
+            )));
+        }
+        let region_name = entry
+            .region_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| region_code.clone());
+        let host = entry.host.trim().to_owned();
+        if host.is_empty() {
+            return Err(ConfigError::InvalidDerpRegions(format!(
+                "region {} ({region_code}) requires a non-empty host",
+                entry.region_id
+            )));
+        }
+        let port = match entry.port {
+            Some(0) => {
+                return Err(ConfigError::InvalidDerpRegions(format!(
+                    "region {} ({region_code}) port must be non-zero",
+                    entry.region_id
+                )));
+            }
+            Some(port) => port,
+            None => 443,
+        };
+        if regions
+            .iter()
+            .any(|existing| existing.region_id == entry.region_id)
+        {
+            return Err(ConfigError::InvalidDerpRegions(format!(
+                "duplicate region_id {}",
+                entry.region_id
+            )));
+        }
+        if regions
+            .iter()
+            .any(|existing| existing.region_code.eq_ignore_ascii_case(&region_code))
+        {
+            return Err(ConfigError::InvalidDerpRegions(format!(
+                "duplicate region_code {region_code:?}"
+            )));
+        }
+        let mut stun_servers = Vec::new();
+        for raw_stun in &entry.stun_servers {
+            let server = parse_stun_server(raw_stun).map_err(|err| {
+                ConfigError::InvalidDerpRegions(format!(
+                    "region {} ({region_code}): {err}",
+                    entry.region_id
+                ))
+            })?;
+            if stun_servers.iter().any(|existing: &StunServerConfig| {
+                existing.host == server.host && existing.port == server.port
+            }) {
+                continue;
+            }
+            if stun_servers.len() >= MAX_STUN_SERVERS {
+                return Err(ConfigError::TooManyStunServers);
+            }
+            stun_servers.push(server);
+        }
+        regions.push(DerpRegionConfig {
+            region_id: entry.region_id,
+            region_code,
+            region_name,
+            host,
+            port,
+            insecure: entry.insecure,
+            stun_servers,
+        });
+    }
+    Ok(regions)
 }
 
 fn parse_stun_server(value: &str) -> Result<StunServerConfig, ConfigError> {
@@ -896,5 +1044,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.bind_addr, "0.0.0.0:9090".parse().unwrap());
+    }
+
+    #[test]
+    fn derp_regions_json_parses_multi_region_config_and_rejects_invalid() {
+        let raw = r#"[
+            {
+                "region_id": 1,
+                "region_code": "eu",
+                "region_name": "Europe",
+                "host": "derp.codewire.sh",
+                "stun_servers": ["stun.codewire.sh:3478"]
+            },
+            {
+                "region_id": 2,
+                "region_code": "us",
+                "region_name": "US East",
+                "host": "derp-us.codewire.sh",
+                "port": 443,
+                "stun_servers": ["stun-us.codewire.sh:3478"]
+            }
+        ]"#;
+        let cfg = Config::from_sources(
+            Vec::<String>::new(),
+            env(&[
+                (MESH_URL_ENV, "https://mesh.codewire.sh"),
+                (DERP_REGIONS_JSON_ENV, raw),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(cfg.derp_regions.len(), 2);
+        assert_eq!(cfg.derp_regions[0].region_id, 1);
+        assert_eq!(cfg.derp_regions[0].region_code, "eu");
+        assert_eq!(cfg.derp_regions[0].host, "derp.codewire.sh");
+        assert_eq!(cfg.derp_regions[0].port, 443);
+        assert_eq!(cfg.derp_regions[1].region_id, 2);
+        assert_eq!(cfg.derp_regions[1].region_code, "us");
+        assert_eq!(cfg.derp_regions[1].host, "derp-us.codewire.sh");
+
+        for bad in [
+            "not-json",
+            "[]",
+            r#"[{"region_id":0,"region_code":"eu","host":"derp.example.test"}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":"a"},{"region_id":1,"region_code":"us","host":"b"}]"#,
+            r#"[{"region_id":1,"region_code":"eu","host":"a","port":0}]"#,
+        ] {
+            let err = Config::from_sources(
+                Vec::<String>::new(),
+                env(&[
+                    (MESH_URL_ENV, "https://mesh.codewire.sh"),
+                    (DERP_REGIONS_JSON_ENV, bad),
+                ]),
+            )
+            .expect_err(bad);
+            assert!(
+                matches!(err, ConfigError::InvalidDerpRegions(_)),
+                "{bad}: {err}"
+            );
+        }
     }
 }

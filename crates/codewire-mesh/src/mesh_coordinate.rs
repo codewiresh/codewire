@@ -78,15 +78,7 @@ impl MeshCoordinatorService for MeshCoordinateService {
         let (peer, revocation_watch) = authorize(&self.state, &ctx, hello)
             .await
             .map_err(|error| rpc_app_error(&error, &ctx))?;
-        let derp_map = derp_map_from_base_url(
-            self.state
-                .config
-                .derp_url
-                .as_deref()
-                .unwrap_or(&self.state.config.base_url),
-            &self.state.config.stun_servers,
-        )
-        .map_err(ConnectError::internal)?;
+        let derp_map = derp_map_from_config(&self.state.config).map_err(ConnectError::internal)?;
 
         let (responses_tx, responses_rx) = mpsc::channel(32);
         let state = self.state.mesh_coordinate.clone();
@@ -1123,6 +1115,60 @@ pub(crate) fn tailnet_node_to_proto(node: Node) -> Result<CoordinateNode, Connec
     .map_err(|_| ConnectError::internal("encode node"))
 }
 
+fn derp_map_from_config(config: &crate::config::Config) -> Result<JsonValue, String> {
+    if !config.derp_regions.is_empty() {
+        return Ok(derp_map_from_regions(&config.derp_regions));
+    }
+    derp_map_from_base_url(
+        config.derp_url.as_deref().unwrap_or(&config.base_url),
+        &config.stun_servers,
+    )
+}
+
+fn derp_map_from_regions(regions: &[crate::config::DerpRegionConfig]) -> JsonValue {
+    let mut map = JsonMap::with_capacity(regions.len());
+    for region in regions {
+        let id = region.region_id;
+        let mut node = JsonMap::new();
+        node.insert("Name".to_owned(), JsonValue::String(format!("{id}a")));
+        node.insert("RegionID".to_owned(), JsonValue::from(id));
+        node.insert(
+            "HostName".to_owned(),
+            JsonValue::String(region.host.clone()),
+        );
+        node.insert("DERPPort".to_owned(), JsonValue::from(region.port));
+        node.insert("STUNPort".to_owned(), JsonValue::from(-1));
+        node.insert(
+            "InsecureForTests".to_owned(),
+            JsonValue::Bool(region.insecure),
+        );
+        let mut nodes = vec![JsonValue::Object(node)];
+        for (index, server) in region.stun_servers.iter().enumerate() {
+            nodes.push(serde_json::json!({
+                "Name": if index == 0 {
+                    format!("{id}s")
+                } else {
+                    format!("{id}s{}", index + 1)
+                },
+                "RegionID": id,
+                "HostName": server.host,
+                "STUNOnly": true,
+                "STUNPort": server.port,
+            }));
+        }
+        map.insert(
+            id.to_string(),
+            serde_json::json!({
+                "RegionID": id,
+                "RegionCode": region.region_code,
+                "RegionName": region.region_name,
+                "Nodes": nodes,
+            }),
+        );
+    }
+    serde_json::json!({ "Regions": map })
+}
+
 fn derp_map_from_base_url(
     base_url: &str,
     stun_servers: &[crate::config::StunServerConfig],
@@ -1200,6 +1246,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             base_url: "http://mesh.test".to_owned(),
             derp_url: None,
+            derp_regions: Vec::new(),
             stun_servers: Vec::new(),
             database_url: None,
             mesh_authorization: None,
@@ -2242,5 +2289,52 @@ mod tests {
             ))
         ));
         server.abort();
+    }
+
+    #[test]
+    fn derp_map_from_config_emits_multi_region_eu_and_us_map() {
+        let mut cfg = config();
+        cfg.derp_regions = vec![
+            crate::config::DerpRegionConfig {
+                region_id: 1,
+                region_code: "eu".to_owned(),
+                region_name: "Europe".to_owned(),
+                host: "derp.codewire.sh".to_owned(),
+                port: 443,
+                insecure: false,
+                stun_servers: vec![crate::config::StunServerConfig {
+                    host: "stun.codewire.sh".to_owned(),
+                    port: 3478,
+                }],
+            },
+            crate::config::DerpRegionConfig {
+                region_id: 2,
+                region_code: "us".to_owned(),
+                region_name: "US East".to_owned(),
+                host: "derp-us.codewire.sh".to_owned(),
+                port: 443,
+                insecure: false,
+                stun_servers: vec![crate::config::StunServerConfig {
+                    host: "stun-us.codewire.sh".to_owned(),
+                    port: 3478,
+                }],
+            },
+        ];
+
+        let map = derp_map_from_config(&cfg).unwrap();
+        let regions = map["Regions"].as_object().unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions["1"]["RegionID"], 1);
+        assert_eq!(regions["1"]["RegionCode"], "eu");
+        assert_eq!(regions["1"]["Nodes"][0]["Name"], "1a");
+        assert_eq!(regions["1"]["Nodes"][0]["HostName"], "derp.codewire.sh");
+        assert_eq!(regions["1"]["Nodes"][1]["Name"], "1s");
+        assert_eq!(regions["1"]["Nodes"][1]["HostName"], "stun.codewire.sh");
+        assert_eq!(regions["2"]["RegionID"], 2);
+        assert_eq!(regions["2"]["RegionCode"], "us");
+        assert_eq!(regions["2"]["Nodes"][0]["Name"], "2a");
+        assert_eq!(regions["2"]["Nodes"][0]["HostName"], "derp-us.codewire.sh");
+        assert_eq!(regions["2"]["Nodes"][1]["Name"], "2s");
+        assert_eq!(regions["2"]["Nodes"][1]["HostName"], "stun-us.codewire.sh");
     }
 }

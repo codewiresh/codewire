@@ -4,8 +4,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::{
-    Certificates, HttpKeyVerifier, MeshKey, PublicCertificate, RELOAD_INTERVAL, Relay, Reload,
-    serve_mesh_discovery, serve_plain, serve_stun, serve_tls, tls_config,
+    Certificates, DEFAULT_MESH_TLS_PORT, HttpKeyVerifier, MeshKey, MeshPeer, MeshTlsFiles,
+    PublicCertificate, RELOAD_INTERVAL, Relay, Reload, parse_mesh_peers, serve_mesh_discovery,
+    serve_mesh_discovery_tls, serve_mesh_tls, serve_plain, serve_stun, serve_tls, tls_config,
 };
 use codewire_tailnet::derp::NodePrivate;
 use rand::rngs::OsRng;
@@ -17,14 +18,34 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Syn
     let plain_addr = plain_listen_addr()?;
     let tls_addr = tls_listen_addr()?;
     let stun_addr = stun_listen_addr()?;
-    if plain_addr.is_none() && tls_addr.is_none() && stun_addr.is_none() {
-        return Err("no DERP HTTP, TLS, or STUN listeners enabled".into());
+    let mesh_tls_addr = mesh_tls_listen_addr()?;
+    if plain_addr.is_none() && tls_addr.is_none() && stun_addr.is_none() && mesh_tls_addr.is_none()
+    {
+        return Err("no DERP HTTP, TLS, mTLS mesh, or STUN listeners enabled".into());
     }
 
     let mesh_key = mesh_key()?;
+    let mesh_tls_files = mesh_tls_files()?;
+    let mesh_peers = mesh_peers(
+        mesh_tls_addr
+            .map(|addr| addr.port())
+            .unwrap_or(DEFAULT_MESH_TLS_PORT),
+    )?;
+    validate_mesh_tls_settings(
+        mesh_key.is_some(),
+        mesh_tls_addr.is_some(),
+        mesh_tls_files.is_some(),
+        !mesh_peers.is_empty(),
+    )?;
+
     let relay = match mesh_key {
         Some(mesh_key) => Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key),
         None => Relay::new(NodePrivate::generate(&mut OsRng)),
+    };
+    let relay = if mesh_tls_addr.is_some() {
+        relay.with_mesh_mtls_only()
+    } else {
+        relay
     };
     let relay = match client_verifier()? {
         Some(verifier) => {
@@ -35,7 +56,33 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Syn
     };
     let mut tasks = tokio::task::JoinSet::new();
 
-    if let (Some(_), Some(hostname)) = (mesh_key, mesh_hostname()?) {
+    if let Some(addr) = mesh_tls_addr {
+        let files = mesh_tls_files
+            .as_ref()
+            .ok_or("DERP_MESH_TLS_* files required for mTLS mesh listener")?;
+        let server_config = files.server_config()?;
+        let listener = TcpListener::bind(addr).await?;
+        let relay = relay.clone();
+        tracing::info!(
+            listen_addr = %addr,
+            public_key = ?relay.public_key(),
+            "codewire derp mTLS mesh listener started"
+        );
+        tasks.spawn(serve_mesh_tls(listener, relay, server_config));
+    }
+
+    if !mesh_peers.is_empty() {
+        let files = mesh_tls_files
+            .clone()
+            .ok_or("DERP_MESH_TLS_* files required for DERP_MESH_PEERS")?;
+        let relay = relay.clone();
+        let self_ip = self_ip()?;
+        tracing::info!(
+            peer_count = mesh_peers.len(),
+            "codewire derp mTLS mesh discovery started"
+        );
+        tasks.spawn(serve_mesh_discovery_tls(relay, mesh_peers, files, self_ip));
+    } else if let (Some(_), Some(hostname)) = (mesh_key, mesh_hostname()?) {
         let relay = relay.clone();
         let self_ip = self_ip()?;
         tracing::info!(%hostname, "codewire derp mesh discovery started");
@@ -220,6 +267,93 @@ fn mesh_hostname() -> Result<Option<String>, Box<dyn std::error::Error + Send + 
     Ok(Some(host.to_string()))
 }
 
+fn mesh_tls_listen_addr() -> Result<Option<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    mesh_tls_listen_addr_from(|name| env::var(name).ok())
+}
+
+fn mesh_tls_listen_addr_from(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(raw) = get("DERP_MESH_TLS_LISTEN_ADDR") {
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "-1" {
+            return Ok(None);
+        }
+        return Ok(Some(raw.parse()?));
+    }
+    let Some(port) = get("DERP_MESH_TLS_PORT") else {
+        return Ok(None);
+    };
+    let port = port.trim();
+    if port.is_empty() || port == "-1" {
+        return Ok(None);
+    }
+    Ok(Some(format!("0.0.0.0:{port}").parse()?))
+}
+
+fn mesh_tls_files() -> Result<Option<MeshTlsFiles>, Box<dyn std::error::Error + Send + Sync>> {
+    mesh_tls_files_from(|name| env::var(name).ok())
+}
+
+fn mesh_tls_files_from(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<MeshTlsFiles>, Box<dyn std::error::Error + Send + Sync>> {
+    let setting = |name: &str| get(name).filter(|value| !value.trim().is_empty());
+    match (
+        setting("DERP_MESH_TLS_CA_FILE"),
+        setting("DERP_MESH_TLS_CERT_FILE"),
+        setting("DERP_MESH_TLS_KEY_FILE"),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(ca_file), Some(cert_file), Some(key_file)) => Ok(Some(MeshTlsFiles {
+            ca_file: ca_file.trim().into(),
+            cert_file: cert_file.trim().into(),
+            key_file: key_file.trim().into(),
+        })),
+        _ => Err(
+            "DERP_MESH_TLS_CA_FILE, DERP_MESH_TLS_CERT_FILE and DERP_MESH_TLS_KEY_FILE are set together or not at all"
+                .into(),
+        ),
+    }
+}
+
+fn mesh_peers(
+    default_port: u16,
+) -> Result<Vec<MeshPeer>, Box<dyn std::error::Error + Send + Sync>> {
+    mesh_peers_from(|name| env::var(name).ok(), default_port)
+}
+
+fn mesh_peers_from(
+    get: impl Fn(&str) -> Option<String>,
+    default_port: u16,
+) -> Result<Vec<MeshPeer>, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(raw) = get("DERP_MESH_PEERS") else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_mesh_peers(&raw, default_port)?)
+}
+
+fn validate_mesh_tls_settings(
+    has_mesh_key: bool,
+    has_mesh_tls_listener: bool,
+    has_mesh_tls_files: bool,
+    has_mesh_peers: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if (has_mesh_tls_listener || has_mesh_peers) && !has_mesh_key {
+        return Err("DERP_MESH_KEY is required when mTLS DERP mesh is configured".into());
+    }
+    if (has_mesh_tls_listener || has_mesh_peers) && !has_mesh_tls_files {
+        return Err(
+            "DERP_MESH_TLS_CA_FILE, DERP_MESH_TLS_CERT_FILE and DERP_MESH_TLS_KEY_FILE are required when mTLS DERP mesh is configured"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn self_ip() -> Result<Option<IpAddr>, Box<dyn std::error::Error + Send + Sync>> {
     let Ok(raw) = env::var("MY_POD_IP") else {
         return Ok(None);
@@ -310,5 +444,74 @@ mod tests {
                 "{partial:?}"
             );
         }
+    }
+
+    #[test]
+    fn mesh_tls_settings_require_all_files_and_mesh_key() {
+        assert_eq!(mesh_tls_files_from(settings(&[])).unwrap(), None);
+        assert_eq!(
+            mesh_tls_files_from(settings(&[
+                ("DERP_MESH_TLS_CA_FILE", "/mesh/ca.crt"),
+                ("DERP_MESH_TLS_CERT_FILE", "/mesh/tls.crt"),
+                ("DERP_MESH_TLS_KEY_FILE", "/mesh/tls.key"),
+            ]))
+            .unwrap(),
+            Some(MeshTlsFiles {
+                ca_file: "/mesh/ca.crt".into(),
+                cert_file: "/mesh/tls.crt".into(),
+                key_file: "/mesh/tls.key".into(),
+            })
+        );
+        for partial in [
+            &[("DERP_MESH_TLS_CA_FILE", "/mesh/ca.crt")][..],
+            &[
+                ("DERP_MESH_TLS_CA_FILE", "/mesh/ca.crt"),
+                ("DERP_MESH_TLS_CERT_FILE", "/mesh/tls.crt"),
+            ][..],
+        ] {
+            assert!(
+                mesh_tls_files_from(settings(partial)).is_err(),
+                "{partial:?}"
+            );
+        }
+
+        assert!(validate_mesh_tls_settings(false, false, false, false).is_ok());
+        assert!(validate_mesh_tls_settings(true, true, true, true).is_ok());
+        assert!(validate_mesh_tls_settings(false, true, true, false).is_err());
+        assert!(validate_mesh_tls_settings(false, false, true, true).is_err());
+        assert!(validate_mesh_tls_settings(true, true, false, false).is_err());
+        assert!(validate_mesh_tls_settings(true, false, false, true).is_err());
+    }
+
+    #[test]
+    fn mesh_peers_parses_multiple_hosts_and_ports() {
+        let peers = mesh_peers_from(
+            settings(&[(
+                "DERP_MESH_PEERS",
+                "derp-eu.internal:8444, derp-us.internal, [::1]:9444, derp-eu.internal:8444",
+            )]),
+            DEFAULT_MESH_TLS_PORT,
+        )
+        .unwrap();
+        assert_eq!(
+            peers,
+            vec![
+                MeshPeer {
+                    host: "derp-eu.internal".into(),
+                    port: 8444,
+                },
+                MeshPeer {
+                    host: "derp-us.internal".into(),
+                    port: 8444,
+                },
+                MeshPeer {
+                    host: "::1".into(),
+                    port: 9444,
+                },
+            ]
+        );
+        assert!(
+            mesh_peers_from(settings(&[("DERP_MESH_PEERS", "derp-us.internal:0")]), 8444).is_err()
+        );
     }
 }

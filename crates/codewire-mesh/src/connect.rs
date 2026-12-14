@@ -959,6 +959,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             base_url: "https://mesh.codewire.sh".to_string(),
             derp_url: None,
+            derp_regions: Vec::new(),
             stun_servers: Vec::new(),
             database_url: None,
             mesh_authorization: None,
