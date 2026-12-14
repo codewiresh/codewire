@@ -1,12 +1,12 @@
 use super::*;
 
-/// A delete's revoke (#6128, #7263) is refused before any change while a VM
-/// bound to any revision selects the credential. Once no VM is bound to a
-/// revision selecting it, unbound profiles are detached atomically, the
-/// credential is revoked and moved out of `ready`, the provider's read sees
-/// that generation, and delete finishes it, as a retry after a failure would.
+/// A delete's revoke (#6128, #7263, #7819) succeeds even while a local VM is
+/// bound to a profile revision selecting the credential: current profiles are
+/// detached atomically, the credential is revoked and moved out of `ready`,
+/// the provider's read sees that generation, the bound VM immediately stops
+/// receiving the deleted credential without crashing, and delete finishes it.
 #[test]
-fn a_revoke_for_delete_refuses_a_credential_in_use_and_marks_a_free_one() {
+fn a_revoke_for_delete_detaches_profiles_and_revokes_even_when_vm_is_bound() {
     let temp = TempDir::new().expect("temporary directory");
     let store = TestProtectedStore::new(ProtectedStorePersistence::OperatingSystem);
     let authority = LocalCredentialAuthority::open(&authority_root(&temp), store, catalog())
@@ -23,21 +23,8 @@ fn a_revoke_for_delete_refuses_a_credential_in_use_and_marks_a_free_one() {
             profile_entries(&first.metadata.id),
         )
         .expect("create profile");
-    let unchanged = |authority: &LocalCredentialAuthority<TestProtectedStore>| {
-        let record = authority
-            .get_credential(&first.metadata.id)
-            .expect("credential");
-        assert_eq!(record.metadata.status, CredentialStatus::Active);
-        assert_eq!(
-            authority
-                .executor_lease_material(&first.metadata.id, 1, CredentialStatus::Active)
-                .expect("ready material")
-                .expose_secret(),
-            b"first-token"
-        );
-    };
 
-    // Binding a VM to revision 1 holds `first` in use: refused before any change.
+    // Bind a VM to revision 1 selecting `first`.
     let environment_id = environment("env-one");
     authority
         .create_environment_access_binding(EnvironmentAccessBinding {
@@ -46,71 +33,45 @@ fn a_revoke_for_delete_refuses_a_credential_in_use_and_marks_a_free_one() {
             profile_revision: profile.profile.revision,
         })
         .expect("create binding");
-    assert_eq!(
-        authority.revoke_for_delete(&first.metadata.id).map(|_| ()),
-        Err(LocalCredentialError::CredentialInUse)
-    );
-    unchanged(&authority);
 
-    // Updating the local profile advances existing bindings to the new revision (#6736),
-    // while an explicit pin to an earlier revision still blocks deletion until replaced.
-    let updated = authority
-        .update_profile(
-            &profile.profile.id,
-            profile.profile.revision,
-            profile_entries(&second.metadata.id),
-        )
-        .expect("update profile");
-    assert_eq!(
-        authority
-            .get_environment_access_binding(&environment_id)
-            .expect("advanced binding")
-            .binding
-            .profile_revision,
-        updated.profile.revision
-    );
-    // Explicitly pinning back to revision 1 still guards `first` from deletion.
-    authority
-        .replace_environment_access_binding(
-            &environment_id,
-            &profile.profile.id,
-            updated.profile.revision,
-            profile.profile.id.clone(),
-            profile.profile.revision,
-        )
-        .expect("pin earlier revision");
-    assert_eq!(
-        authority.revoke_for_delete(&first.metadata.id).map(|_| ()),
-        Err(LocalCredentialError::CredentialInUse)
-    );
-    unchanged(&authority);
-
-    // Moved to the profile as it is now, the VM frees `first`.
-    authority
-        .replace_environment_access_binding(
-            &environment_id,
-            &profile.profile.id,
-            profile.profile.revision,
-            profile.profile.id.clone(),
-            updated.profile.revision,
-        )
-        .expect("replace binding");
+    // Deleting `first` succeeds immediately while the VM is bound, detaching
+    // `work`'s current revision and revoking `first`.
     let (record, generation, was_active) = authority
         .revoke_for_delete(&first.metadata.id)
-        .expect("revoke for delete");
+        .expect("revoke for delete while bound");
     assert_eq!(record.metadata.status, CredentialStatus::Revoked);
     assert!(was_active);
     assert_eq!(generation, Some(1));
+    let detached = authority
+        .get_profile(&profile.profile.id)
+        .expect("profile survives");
+    assert_eq!(detached.profile.revision, 2);
+    assert!(detached.profile.entries.is_empty());
+    // The bound VM immediately receives no grant for the deleted credential
+    // without failing runtime evaluation (#7819).
+    let grants = authority
+        .evaluate_environment_grants(&environment_id, 1)
+        .expect("evaluate grants after bound credential delete");
+    assert!(grants.is_empty());
     // No profile can take it up now.
     assert!(
         authority
             .update_profile(
                 &profile.profile.id,
-                updated.profile.revision,
+                detached.profile.revision,
                 profile_entries(&first.metadata.id),
             )
             .is_err()
     );
+    // Re-updating the profile with `second` still works.
+    let updated = authority
+        .update_profile(
+            &profile.profile.id,
+            detached.profile.revision,
+            profile_entries(&second.metadata.id),
+        )
+        .expect("update profile with second");
+    assert_eq!(updated.profile.revision, 3);
     // The provider's read sees the delete's generation, and only that.
     assert_eq!(
         authority
@@ -230,20 +191,18 @@ fn concurrent_binding_and_delete_never_commit_dangling_credential_binding() {
         let bind_result = bind_thread.join().expect("bind thread");
         let del_result = del_thread.join().expect("delete thread");
 
-        // Invariant: binding and deletion cannot both succeed for the same revision.
-        assert!(
-            !(bind_result.is_ok() && del_result.is_ok()),
-            "round {round}: both bind and delete succeeded"
-        );
+        // Invariant (#7819): delete always succeeds regardless of concurrent
+        // binding; if binding won first, the VM evaluates cleanly with no
+        // grant for the deleted credential; if delete won first, binding fails
+        // because the credential is no longer ready.
+        del_result.expect("delete thread must succeed");
+        assert!(authority.get_credential(&cred.metadata.id).is_err());
         if bind_result.is_ok() {
-            // Credential must still exist and remain bound.
-            assert!(authority.get_credential(&cred.metadata.id).is_ok());
-            assert!(matches!(
-                del_result,
-                Err(LocalCredentialError::CredentialInUse)
-            ));
-        } else if del_result.is_ok() {
-            // Binding must not exist after delete succeeded.
+            let grants = authority
+                .evaluate_environment_grants(&env_id, 1)
+                .expect("bound VM evaluates cleanly after delete");
+            assert!(grants.is_empty());
+        } else {
             assert!(authority.get_environment_access_binding(&env_id).is_err());
         }
     }

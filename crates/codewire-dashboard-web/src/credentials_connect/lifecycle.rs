@@ -69,8 +69,8 @@ impl From<ConnectError> for DeleteError {
 /// Deletes an active or revoked credential, or disconnects GitHub.
 ///
 /// For non-GitHub credentials, one `DeleteCredential` RPC (`revoke_first` when
-/// active) atomically revokes if needed, detaches unbound profiles, and deletes
-/// the record — or refuses unchanged if a bound Sandbox still uses it (#7263).
+/// active) atomically revokes if needed, detaches current profile revisions,
+/// and deletes the record even when Sandboxes reference it (#7263, #7819).
 /// For an active GitHub connection, revokes first so GitHub's revocation answer
 /// and partial-delete recovery stay explicit (#4717 C6).
 pub(crate) async fn delete_credential(

@@ -378,7 +378,6 @@ async fn active_and_revoked_non_github_credentials_delete_in_one_step() {
 #[tokio::test]
 async fn delete_failed_precondition_classifies_error_info_reason() {
     for (reason, expected_error) in [
-        (Some("CREDENTIAL_IN_USE"), "error=credential-in-use"),
         (
             Some("CREDENTIAL_REVISION_CHANGED"),
             "error=credential-conflict",
@@ -402,7 +401,4 @@ async fn delete_failed_precondition_classifies_error_info_reason() {
             "{reason:?}: {location}"
         );
     }
-    let copy = super::super::approved_error("credential-in-use");
-    assert!(copy.contains("Sandbox"), "{copy}");
-    assert!(!copy.contains("profile"), "{copy}");
 }

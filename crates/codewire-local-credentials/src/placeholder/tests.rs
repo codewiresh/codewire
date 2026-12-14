@@ -1500,7 +1500,14 @@ fn a_withheld_placeholder_is_refused_wherever_the_selection_is() {
             [missing.anthropic.as_str()],
         )
         .unwrap();
-    assert!(missing.seed(7, &[CapabilitySlot::anthropic()]).is_err());
+    // A credential pending delete is omitted cleanly rather than crashing seed
+    // generation for the VM (#7819).
+    assert!(
+        missing
+            .seed(7, &[CapabilitySlot::anthropic()])
+            .unwrap()
+            .is_empty()
+    );
 
     let ssh_key = fixture
         .authority

@@ -693,9 +693,9 @@ async fn apply(
                 // revoke step. Revoke and forget it in this same fenced
                 // transaction; profiles are unchanged and include it again on reconnect.
                 // Any other credential is revoked here only when asked to
-                // (#6211). Deleting detaches it from unbound profiles
-                // atomically, while refusing a credential a bound Sandbox still
-                // selects and rolling the revoke back with the transaction.
+                // (#6211). Deleting detaches it from current profile revisions
+                // atomically, even when Sandboxes still reference an earlier
+                // revision (#7263, #7819).
                 check_fence(shared, tx, &id, fence.as_ref()).await?;
                 shared
                     .store

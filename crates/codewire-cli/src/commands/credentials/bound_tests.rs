@@ -238,8 +238,8 @@ async fn local_add_bound_profile_set_unset_and_delete_gate_work_end_to_end() {
         Some(&["dev".to_owned()][..])
     );
 
-    // 4. `delete` refuses while a local VM is bound to the profile revision
-    //    selecting `forge-api`, naming the VM without a dead-end update hint (#5043, #7263).
+    // 4. Bind a local VM to the profile revision selecting `forge-api`,
+    //    `forge-git`, and `openai`.
     let vm_env = codewire_access::EnvironmentId::parse("bound-test-vm").unwrap();
     client
         .create_environment_access_binding(&codewire_access::EnvironmentAccessBinding {
@@ -249,22 +249,6 @@ async fn local_add_bound_profile_set_unset_and_delete_gate_work_end_to_end() {
         })
         .await
         .expect("bind local vm");
-    let delete_err = delete::delete_credential_naming_vms(
-        &mut client,
-        CredentialDeleteArgs {
-            credential: Some("forge-api".into()),
-            yes: true,
-        },
-        || async { std::collections::BTreeMap::from([("bound-test-vm".into(), "dev-vm".into())]) },
-    )
-    .await
-    .unwrap_err();
-    let msg = format!("{delete_err:#}");
-    assert!(
-        msg.contains("local VM dev-vm (profile \"dev\")")
-            && !msg.contains("cw update dev-vm --profile local:dev"),
-        "delete refusal should name bound VM without dead-end update hint, got: {msg}"
-    );
 
     // 5. `unset bound` without a name refuses when multiple bound entries exist.
     let ambiguous_unset = local_profiles::unset_profile_entry(
@@ -345,15 +329,14 @@ async fn local_add_bound_profile_set_unset_and_delete_gate_work_end_to_end() {
         .is_ok()
     );
 
-    // 10. Deleting the now-unset bound credential succeeds.
-    delete::delete_credential_naming_vms(
+    // 10. Deleting a bound credential succeeds even while a local VM references it (#7819).
+    delete::delete_credential(
         &mut client,
         CredentialDeleteArgs {
             credential: Some("forge-api".into()),
             yes: true,
         },
-        || async { std::collections::BTreeMap::new() },
     )
     .await
-    .expect("delete unset bound credential");
+    .expect("delete bound credential");
 }

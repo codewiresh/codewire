@@ -279,21 +279,16 @@ async fn restricted_broker_enrolls_refreshes_and_uses_exact_bound_grants() -> Re
                     }
                 )])
         );
-        ensure!(
-            broker
-                .delete_revoked(&user, &initial.metadata.id, revoked.version)
-                .await
-                == Err(CredentialError::CredentialInUse)
-        );
-        // Only the metadata authority may remove the binding. Historical,
-        // unbound references do not prevent the enrollment authority's deletion.
-        manager
-            .delete_binding(&context, &binding(&context, &profile))
-            .await?;
+        // Deleting a revoked credential succeeds even while bound to a Sandbox
+        // (#7819); runtime evaluation immediately omits it cleanly.
         broker
             .delete_revoked(&user, &initial.metadata.id, revoked.version)
             .await?;
         ensure!(broker.record(&user, &initial.metadata.id).await == Err(CredentialError::NotFound));
+        ensure!(runtime.evaluate_grants(&context).await?.grants.is_empty());
+        manager
+            .delete_binding(&context, &binding(&context, &profile))
+            .await?;
         // Organization-owned enrollment uses the same restricted authority.
         let shared = broker
             .create(
@@ -1373,25 +1368,17 @@ async fn bound_profile_and_credential_reads_decide_each_condition_alone() -> Res
         );
         manager.create_binding(&context, bound.clone(), &PersonalConfirmation::SignIn(context.user_id.clone())).await?;
         ensure!(slots(&runtime.evaluate_grants(&context).await?) == all);
-        // The credential locks run in ID order. When the first is no longer
-        // the owner's, the second is never locked, so a writer holding it does
-        // not delay the denial. With the first restored, the same writer does.
-        let (first, second) = if codex.metadata.id < api_key.metadata.id {
+        // The credential locks run in ID order. Even when the first credential
+        // is missing/unavailable (deleted or another owner), evaluation skips
+        // it and still locks the second credential in ID order (#7819).
+        let (_first, second) = if codex.metadata.id < api_key.metadata.id {
             (&codex.metadata.id, &api_key.metadata.id)
         } else {
             (&api_key.metadata.id, &codex.metadata.id)
         };
         let (reader, waiter) = single_backend(&pool).await?;
         let lock_credential = "SELECT id FROM platform_credentials WHERE id=$1 FOR UPDATE";
-        sqlx::query("UPDATE platform_credentials SET user_id='bound-stranger' WHERE id=$1")
-            .bind(first.as_str()).execute(&db.pool).await?;
         let (holder, holder_pid) = hold(&db, lock_credential, second.as_str()).await?;
-        let denied = tokio::time::timeout(Duration::from_secs(2), profiles(&reader).evaluate_grants(&context))
-            .await
-            .context("a missing first credential waited for the second one's lock")?;
-        ensure!(denied == Err(ProfileError::NotFound));
-        sqlx::query("UPDATE platform_credentials SET user_id='bound-user' WHERE id=$1")
-            .bind(first.as_str()).execute(&db.pool).await?;
         let waiting_context = context.clone();
         let waiting_runtime = profiles(&reader);
         let waiting =

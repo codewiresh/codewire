@@ -241,14 +241,14 @@ only what differs.
    Credentials → row menu → **Delete** (#7263: observed on Dev, 2026-12-07,
    Dev source `a2bc4cd89f`, `promote-dev` #100698; local VM and live
    bound-Sandbox refusal not yet observed).
-   - A credential selected by one or more profiles (with no Sandbox or local VM
-     bound to a revision selecting it) is detached from those profiles
-     automatically (each affected profile advances to a new revision without it)
-     and deleted in one step, whether active or already revoked.
-   - A credential still held by a bound Sandbox or local VM (including `#5043`
-     host-bound credentials whose hosts must remain intercepted while the
-     Sandbox is bound) is refused unchanged, naming the Sandbox or VM rather
-     than blaming a profile.
+   - A credential selected by one or more profiles — including while one or more
+     Sandboxes or local VMs are bound to a current or earlier revision selecting
+     it — is detached from current profile revisions automatically (each
+     affected profile advances to a new revision without it) and deleted in one
+     step, whether active or already revoked (#7263, #7819). Bound Sandboxes and
+     local VMs immediately stop receiving the deleted credential without
+     crashing or losing other credentials in the same profile (not yet observed
+     on Dev for bound Sandboxes).
    - In the CLI, `cw` asks once ("Revoke and delete local credential "NAME"?"
      for an active one, naming any profiles it will be removed from). `--yes`
      goes ahead without asking. With no terminal, it refuses and names `--yes`.

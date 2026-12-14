@@ -1339,7 +1339,7 @@ fn derive_bound_credential_grants_keeps_withheld_bindings_and_hosts_for_revoked_
         CredentialStatus::Active,
         Some(1_700_000_000),
     );
-    let credentials = BTreeMap::from([
+    let mut credentials = BTreeMap::from([
         (active.id.clone(), active.clone()),
         (revoked.id.clone(), revoked.clone()),
         (expired.id.clone(), expired.clone()),
@@ -1403,4 +1403,84 @@ fn derive_bound_credential_grants_keeps_withheld_bindings_and_hosts_for_revoked_
             "expired.vendor.example.com",
         ])
     );
+
+    // Deleting a bound credential removes it from `credentials`; runtime
+    // derivation omits it cleanly while preserving remaining grants (#7819).
+    credentials.remove(&revoked.id);
+    let after_delete = derive_bound_credential_grants(
+        &grant_context,
+        &binding(&work),
+        &work,
+        &credentials,
+        &catalog,
+        &ReservedHosts::default(),
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(after_delete.grants.len(), 1);
+    assert_eq!(after_delete.grants[0].credential_id, active.id);
+    assert_eq!(after_delete.withheld.len(), 1);
+    assert!(
+        after_delete
+            .withheld
+            .contains_key(&BoundCredentialSlot::new(expired.id.clone()))
+    );
+}
+
+#[test]
+fn derive_available_grants_omits_deleted_credentials_while_validate_stays_strict() {
+    let catalog = builtin_provider_catalog();
+    let mut kept = credential("cred-kept", Owner::User(owner_id("user-one")));
+    kept.authentication_kind = CredentialAuthKind::ApiKey;
+    let deleted_id = CredentialId::parse("cred-deleted").unwrap();
+    let credentials = BTreeMap::from([(kept.id.clone(), kept.clone())]);
+    let work = AccessProfile {
+        id: AccessProfileId::parse("profile-work").unwrap(),
+        placement: Placement::Local,
+        owner: Owner::User(owner_id("user-one")),
+        name: AccessProfileName::parse("work").unwrap(),
+        revision: 1,
+        entries: BTreeMap::from([
+            (CapabilitySlot::openai(), kept.id.clone()),
+            (CapabilitySlot::anthropic(), deleted_id.clone()),
+        ]),
+        bound_entries: BTreeMap::new(),
+    };
+    let grant_context = context([kept.id.clone(), deleted_id.clone()]);
+
+    // Edit-time validation and strict `derive_grants` still reject missing credentials.
+    assert_eq!(
+        validate_profile_entries(&work, &credentials, &catalog),
+        Err(AccessError::CredentialMissing {
+            credential: deleted_id.clone(),
+        })
+    );
+    assert_eq!(
+        derive_grants(
+            &grant_context,
+            &binding(&work),
+            &work,
+            &credentials,
+            &catalog,
+            1_800_000_000,
+        ),
+        Err(AccessError::CredentialMissing {
+            credential: deleted_id,
+        })
+    );
+
+    // Runtime `derive_available_grants` omits the deleted credential and keeps
+    // the remaining active credential working (#7819).
+    let available = derive_available_grants(
+        &grant_context,
+        &binding(&work),
+        &work,
+        &credentials,
+        &catalog,
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(available.grants.len(), 1);
+    assert_eq!(available.grants[0].credential_id, kept.id);
+    assert!(available.reconnect_required.is_empty());
 }

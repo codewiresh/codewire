@@ -1905,10 +1905,6 @@ fn environment_bindings_pin_revisions_survive_restart_and_guard_deletion() {
         )
         .expect("explicitly pin earlier revision");
     assert_eq!(
-        authority.delete_credential(&first.metadata.id),
-        Err(LocalCredentialError::CredentialInUse)
-    );
-    assert_eq!(
         authority.delete_profile(&profile.profile.id),
         Err(LocalCredentialError::ProfileInUse)
     );

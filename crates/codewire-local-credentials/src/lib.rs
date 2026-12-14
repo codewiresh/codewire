@@ -1288,9 +1288,6 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         // metadata connection is held (#5413).
         let connection = self.material_connection()?;
         let store = MaterialStore::new(&connection, &self.protected_store);
-        if revocation::binding_references_credential(&connection, id)? {
-            return Err(LocalCredentialError::CredentialInUse);
-        }
         let mut record = load_internal_credential(&connection, id, None)?;
         if record.material_state == MaterialState::PendingWrite {
             return Err(LocalCredentialError::CredentialUnavailable);
@@ -1301,13 +1298,10 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         }
         let journal = load_validated_protected_entry_journal(&connection, &record)?;
         if record.material_state == MaterialState::Ready {
-            // Checked again with the move out of `ready`, in one transaction,
-            // so a profile made meanwhile on the metadata connection cannot
-            // come between them. Its material is deleted only after that.
+            // Detach any current profile references and move out of `ready` in
+            // one transaction so no profile or binding can take it up before
+            // its material is deleted (#7263, #7819).
             let transaction = immediate(&connection)?;
-            if revocation::binding_references_credential(&transaction, id)? {
-                return Err(LocalCredentialError::CredentialInUse);
-            }
             let now =
                 i64::try_from(unix_millis()?).map_err(|_| LocalCredentialError::InvalidTime)?;
             revocation::detach_credential_from_profiles(&transaction, id, now)?;
@@ -1784,6 +1778,11 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         if environment_binding_exists(&transaction, &binding.environment_id)? {
             return Err(LocalCredentialError::EnvironmentBindingAlreadyExists);
         }
+        let profile =
+            load_profile_revision(&transaction, &binding.profile_id, binding.profile_revision)?
+                .profile;
+        let credentials = load_ready_credential_metadata(&transaction)?;
+        validate_profile_entries(&profile, &credentials, &self.catalog)?;
         derive_local_environment_grants(&transaction, &binding, 1, &self.owner_id, &self.catalog)?;
         let now = unix_millis()?;
         let changed = transaction
@@ -1831,6 +1830,14 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         {
             return Err(LocalCredentialError::StaleEnvironmentBinding);
         }
+        let profile = load_profile_revision(
+            &transaction,
+            &replacement.profile_id,
+            replacement.profile_revision,
+        )?
+        .profile;
+        let credentials = load_ready_credential_metadata(&transaction)?;
+        validate_profile_entries(&profile, &credentials, &self.catalog)?;
         derive_local_environment_grants(
             &transaction,
             &replacement,

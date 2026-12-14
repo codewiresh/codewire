@@ -44,14 +44,13 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         ))
     }
 
-    /// Revokes `id` for its delete (#6128, #7263), refused before any change
-    /// while a local VM binding selects it. One immediate transaction checks
-    /// the bound-environment rule, detaches `id` from any unbound profiles
-    /// (advancing each to a new revision without it), revokes `id`, and moves
-    /// its material out of `ready`, so no profile or binding can take it up
-    /// before [`Self::delete_credential`] finishes. Anything that fails after
-    /// that leaves it revoked and pending delete, and a delete finishes it.
-    /// Answers as [`Self::revoke_for_provider`].
+    /// Revokes `id` for its delete (#6128, #7263, #7819). One immediate
+    /// transaction detaches `id` from any profiles whose `current_revision`
+    /// selects it (advancing each to a new revision without it), revokes `id`,
+    /// and moves its material out of `ready`, so no profile or binding can take
+    /// it up before [`Self::delete_credential`] finishes. Anything that fails
+    /// after that leaves it revoked and pending delete, and a delete finishes
+    /// it. Answers as [`Self::revoke_for_provider`].
     pub(crate) fn revoke_for_delete(
         &self,
         id: &CredentialId,
@@ -66,9 +65,6 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         }
         let connection = self.material_connection()?;
         let transaction = immediate(&connection)?;
-        if binding_references_credential(&transaction, id)? {
-            return Err(LocalCredentialError::CredentialInUse);
-        }
         let current = load_internal_credential(&transaction, id, Some(MaterialState::Ready))?;
         let was_active = current.public.metadata.status == CredentialStatus::Active;
         let unrotated = matches!(
@@ -132,24 +128,6 @@ fn revoke_on(
         return Err(LocalCredentialError::CorruptMetadata);
     }
     load_internal_credential(connection, id, Some(MaterialState::Ready)).map(|record| record.public)
-}
-
-pub(crate) fn binding_references_credential(
-    connection: &Connection,
-    id: &CredentialId,
-) -> Result<bool, LocalCredentialError> {
-    connection
-        .query_row(
-            "SELECT EXISTS(
-               SELECT 1 FROM environment_access_bindings b
-               JOIN profile_entries e
-                 ON e.profile_id = b.profile_id AND e.revision = b.profile_revision
-               WHERE e.credential_id = ?1
-             )",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .map_err(database_error)
 }
 
 /// Atomically advance every profile whose `current_revision` selects `id` to

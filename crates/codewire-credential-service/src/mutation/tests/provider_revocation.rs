@@ -776,8 +776,8 @@ fn only_a_publication_that_did_not_happen_revokes_its_sign_in() {
     );
 }
 
-/// A revoke-first delete (#6211): the same worker and fence as a revoke,
-/// with the in-use check, the revoke and the delete in one transaction.
+/// A revoke-first delete (#6211, #7819): the same worker and fence as a revoke,
+/// with the revoke, profile detach, and delete in one transaction.
 async fn delete_revoking(h: &Harness, record: &CredentialRecord) -> Result<(StatusCode, Value)> {
     h.rpc
         .delete_revoking(
@@ -786,53 +786,6 @@ async fn delete_revoking(h: &Harness, record: &CredentialRecord) -> Result<(Stat
             record.metadata.revocation_generation,
         )
         .await
-}
-
-/// Nothing about a refused delete changed: the credential is active at its
-/// revision with its material, the provider wasn't asked, and the fence the
-/// delete took no longer holds refreshes off.
-async fn unchanged(
-    h: &Harness,
-    provider: &RevocationProvider,
-    record: &CredentialRecord,
-) -> Result<()> {
-    let current = h.store.record(&alice()?, &record.metadata.id).await?;
-    ensure!(current.metadata.status == CredentialStatus::Active);
-    ensure!(current.version == record.version, "{:?}", current.version);
-    ensure!(material_count(&h.db.pool, record.metadata.id.as_str()).await? == 1);
-    ensure!(provider.sent().is_empty(), "the provider was asked");
-    let mut state = attempt_state(h, record).await?;
-    for _ in 0..100 {
-        if state.as_deref() == Some("cancelled") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        state = attempt_state(h, record).await?;
-    }
-    ensure!(
-        state.as_deref() == Some("cancelled"),
-        "fence left {state:?}"
-    );
-    Ok(())
-}
-
-fn refused_in_use(status: StatusCode, value: &Value) -> Result<()> {
-    ensure!(
-        !status.is_success() && value["code"] == "failed_precondition",
-        "{value}"
-    );
-    ensure!(
-        value["message"] == "credential is still referenced by a bound Sandbox",
-        "{value}"
-    );
-    let detail = value["details"][0]["value"].as_str().unwrap_or_default();
-    let info = base64::engine::general_purpose::STANDARD_NO_PAD.decode(detail)?;
-    ensure!(
-        info.windows(17)
-            .any(|reason| reason == b"CREDENTIAL_IN_USE"),
-        "no closed reason: {value}"
-    );
-    Ok(())
 }
 
 /// Alice's default profile, then "daily" selecting `credential` as codex.
@@ -915,9 +868,10 @@ async fn a_revoke_first_delete_detaches_unbound_profiles_and_asks_the_provider()
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL, executable TMPDIR and owned Linux tmpfs"]
-async fn a_revoke_first_delete_a_sandbox_holds_on_an_earlier_revision_is_refused() -> Result<()> {
-    // #6211: after `unset`, a Sandbox bound to the earlier revision still
-    // uses the credential; the delete changes nothing, revoke included.
+async fn a_revoke_first_delete_succeeds_even_when_a_sandbox_references_it() -> Result<()> {
+    // #7819: deleting a credential succeeds immediately even when a Sandbox is
+    // bound to a profile revision (current or earlier) selecting it; the
+    // provider is asked and the Sandbox immediately stops receiving a grant.
     let (h, provider) = Harness::with_provider_revocation(http::StatusCode::OK).await?;
     let result = async {
         let record = codex(&h).await?;
@@ -943,12 +897,6 @@ async fn a_revoke_first_delete_a_sandbox_holds_on_an_earlier_revision_is_refused
             profile_id: profile.id.clone(),
             profile_revision: profile.revision,
         };
-        // `unset`: the profile as it is now no longer selects it, while a
-        // Sandbox still pinned to the earlier revision (e.g., before rebind or
-        // when live capture could not advance) continues to fence delete (#6211).
-        manager
-            .update(&alice()?, &profile.id, profile.revision, BTreeMap::new())
-            .await?;
         manager
             .create_binding(
                 &context,
@@ -959,13 +907,13 @@ async fn a_revoke_first_delete_a_sandbox_holds_on_an_earlier_revision_is_refused
             )
             .await?;
         let (status, value) = delete_revoking(&h, &record).await?;
-        refused_in_use(status, &value)?;
-        unchanged(&h, &provider, &record).await?;
-        // Once the Sandbox lets go, the same delete goes through.
-        manager.delete_binding(&context, &binding).await?;
-        let (status, value) = delete_revoking(&h, &record).await?;
         ensure!(status.is_success(), "{value}");
+        ensure!(h.count().await? == 0);
         ensure!(provider.sent().len() == 1);
+        let detached = manager.get(&alice()?, &profile.id).await?;
+        ensure!(detached.revision == 2 && detached.entries.is_empty());
+        let admitted = manager.evaluate_grants(&context).await?;
+        ensure!(admitted.grants.is_empty());
         Ok(())
     }
     .await;

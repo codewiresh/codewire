@@ -832,25 +832,12 @@ impl PlatformCredentialStore {
             return Err(Error::Inactive);
         }
         // Profile and binding writes hold credential SHARE while selecting
-        // references. This UPDATE lock makes deletion and bound-Sandbox checks
-        // atomic: any Sandbox still bound to a profile revision selecting this
-        // credential refuses deletion (preserving runtime admission and
-        // #5043/#7251 host-bound interception), while unbound profiles are
-        // detached atomically by the BEFORE DELETE trigger into a new revision
-        // and historical unbound revisions stay metadata-only.
-        let bound: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM platform_access_profile_entries e \
-             WHERE e.credential_id=$1 AND EXISTS ( \
-               SELECT 1 FROM platform_environment_access_bindings b \
-               WHERE b.profile_id=e.profile_id AND b.profile_revision=e.revision))",
-        )
-        .bind(id.as_str())
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(database_error)?;
-        if bound {
-            return Err(Error::CredentialInUse);
-        }
+        // references. This UPDATE lock makes deletion and profile-detach
+        // atomic: every profile whose `current_revision` selects this
+        // credential is detached by the BEFORE DELETE trigger into a new
+        // revision, while historical revisions (including any still bound to
+        // a Sandbox) stay immutable and runtime admission omits deleted
+        // credentials cleanly (#7263, #7819).
         sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
             .bind(id.as_str())
             .execute(&mut **tx)
@@ -1143,6 +1130,10 @@ pub struct OwnedCredentials {
     pub github: Result<Option<CredentialId>, Error>,
     /// The requested IDs and the connection that belong to `owner`.
     pub owned: BTreeSet<String>,
+    /// True when any requested ID exists in `platform_credentials` under a
+    /// different owner (must fail closed rather than being treated as deleted,
+    /// #7819).
+    pub has_other_owner: bool,
 }
 
 /// One statement for two reads that runtime authority makes back to back:
@@ -1168,7 +1159,7 @@ pub async fn owned_credentials_and_github_connection<'e, E: Executor<'e, Databas
         Owner::User(id) => (Some(id.as_str()), None),
         Owner::Organization(id) => (None, Some(id.as_str())),
     };
-    let (connection, owned): (Vec<String>, Vec<String>) =
+    let (connection, owned, has_other_owner): (Vec<String>, Vec<String>, bool) =
         sqlx::query_as(OWNED_WITH_GITHUB_CONNECTION)
             .bind(user_id.filter(|_| github))
             .bind(user_id)
@@ -1180,6 +1171,7 @@ pub async fn owned_credentials_and_github_connection<'e, E: Executor<'e, Databas
     Ok(OwnedCredentials {
         github: github_connection(connection),
         owned: owned.into_iter().collect(),
+        has_other_owner,
     })
 }
 
@@ -1189,7 +1181,10 @@ const OWNED_WITH_GITHUB_CONNECTION: &str = concat!(
     ") SELECT ARRAY(SELECT id FROM github ORDER BY id) AS github, \
      ARRAY(SELECT id FROM public.platform_credentials WHERE \
      ((user_id=$2 AND organization_id IS NULL) OR (organization_id=$3 AND user_id IS NULL)) \
-     AND (id=ANY($4) OR id IN (SELECT id FROM github))) AS owned"
+     AND (id=ANY($4) OR id IN (SELECT id FROM github))) AS owned, \
+     EXISTS (SELECT 1 FROM public.platform_credentials WHERE id=ANY($4) AND NOT \
+     ((user_id=$2 AND organization_id IS NULL) OR (organization_id=$3 AND user_id IS NULL))) \
+     AS has_other_owner"
 );
 
 pub(crate) async fn load_record<'e, E: Executor<'e, Database = Postgres>>(

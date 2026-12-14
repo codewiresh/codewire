@@ -110,18 +110,31 @@ pub fn validate_profile_entries(
     credentials: &BTreeMap<CredentialId, CredentialMetadata>,
     catalog: &ProviderCatalog,
 ) -> Result<(), AccessError> {
+    validate_profile_entries_inner(profile, credentials, catalog, false)
+}
+
+/// Validates profile entries, optionally skipping credentials that have been
+/// deleted since an immutable profile revision was bound (#7819).
+fn validate_profile_entries_inner(
+    profile: &AccessProfile,
+    credentials: &BTreeMap<CredentialId, CredentialMetadata>,
+    catalog: &ProviderCatalog,
+    allow_missing: bool,
+) -> Result<(), AccessError> {
     profile.validate()?;
     if profile.placement == Placement::Local && profile.owner.is_organization() {
         return Err(AccessError::LocalOrganizationUnsupported);
     }
 
     for (slot, credential_id) in &profile.entries {
-        let credential =
-            credentials
-                .get(credential_id)
-                .ok_or_else(|| AccessError::CredentialMissing {
-                    credential: credential_id.clone(),
-                })?;
+        let Some(credential) = credentials.get(credential_id) else {
+            if allow_missing {
+                continue;
+            }
+            return Err(AccessError::CredentialMissing {
+                credential: credential_id.clone(),
+            });
+        };
         if &credential.id != credential_id {
             return Err(AccessError::CredentialIdentityMismatch {
                 credential: credential_id.clone(),
@@ -170,12 +183,14 @@ pub fn validate_profile_entries(
                 credential: credential_id.clone(),
             });
         }
-        let credential =
-            credentials
-                .get(credential_id)
-                .ok_or_else(|| AccessError::CredentialMissing {
-                    credential: credential_id.clone(),
-                })?;
+        let Some(credential) = credentials.get(credential_id) else {
+            if allow_missing {
+                continue;
+            }
+            return Err(AccessError::CredentialMissing {
+                credential: credential_id.clone(),
+            });
+        };
         if &credential.id != credential_id {
             return Err(AccessError::CredentialIdentityMismatch {
                 credential: credential_id.clone(),
@@ -271,7 +286,7 @@ pub fn derive_registry_grants(
 ) -> Result<AvailableRegistryGrants, AccessError> {
     context.validate()?;
     binding.validate()?;
-    validate_profile_entries(profile, credentials, catalog)?;
+    validate_profile_entries_inner(profile, credentials, catalog, true)?;
     if binding.environment_id != context.environment_id
         || binding.profile_id != profile.id
         || binding.profile_revision != profile.revision
@@ -288,17 +303,14 @@ pub fn derive_registry_grants(
     let mut grants = Vec::with_capacity(profile.bound_entries.len());
     let mut withheld = BTreeMap::new();
     for (slot, credential_id) in &profile.bound_entries {
+        let Some(credential) = credentials.get(credential_id) else {
+            continue;
+        };
         if !context.authorized_credentials.contains(credential_id) {
             return Err(AccessError::CredentialNotAuthorized {
                 credential: credential_id.clone(),
             });
         }
-        let credential =
-            credentials
-                .get(credential_id)
-                .ok_or_else(|| AccessError::CredentialMissing {
-                    credential: credential_id.clone(),
-                })?;
         if credential.provider.as_str() != "registry" {
             continue;
         }
@@ -445,7 +457,7 @@ pub fn derive_bound_credential_grants(
 ) -> Result<AvailableBoundCredentialGrants, AccessError> {
     context.validate()?;
     binding.validate()?;
-    validate_profile_entries(profile, credentials, catalog)?;
+    validate_profile_entries_inner(profile, credentials, catalog, true)?;
     if binding.environment_id != context.environment_id
         || binding.profile_id != profile.id
         || binding.profile_revision != profile.revision
@@ -463,17 +475,14 @@ pub fn derive_bound_credential_grants(
     let mut withheld = BTreeMap::new();
     let mut withheld_bindings = Vec::new();
     for (slot, credential_id) in &profile.bound_entries {
+        let Some(credential) = credentials.get(credential_id) else {
+            continue;
+        };
         if !context.authorized_credentials.contains(credential_id) {
             return Err(AccessError::CredentialNotAuthorized {
                 credential: credential_id.clone(),
             });
         }
-        let credential =
-            credentials
-                .get(credential_id)
-                .ok_or_else(|| AccessError::CredentialMissing {
-                    credential: credential_id.clone(),
-                })?;
         if credential.provider.as_str() != "bound" {
             continue;
         }
@@ -660,7 +669,8 @@ fn derive_profile_grants(
 ) -> Result<Vec<DerivedGrant>, AccessError> {
     context.validate()?;
     binding.validate()?;
-    validate_profile_entries(profile, credentials, catalog)?;
+    let allow_missing = reconnect_required.is_some();
+    validate_profile_entries_inner(profile, credentials, catalog, allow_missing)?;
 
     if binding.environment_id != context.environment_id
         || binding.profile_id != profile.id
@@ -713,6 +723,9 @@ fn derive_profile_grants(
         }
     }
     for (slot, credential_id) in &profile.entries {
+        if allow_missing && !credentials.contains_key(credential_id) {
+            continue;
+        }
         match profile_entry_grant(
             context,
             profile,

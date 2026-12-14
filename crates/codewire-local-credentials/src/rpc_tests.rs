@@ -1003,27 +1003,56 @@ async fn owner_only_rpc_keeps_material_out_of_metadata_and_recovers_process_loss
     );
     assert!(!incompatible.message().contains("synthetic"));
 
+    // Deleting a credential bound to a local VM succeeds immediately over RPC,
+    // detaching it from the profile without failing with FailedPrecondition (#7819).
+    let disposable = client
+        .add_credential(
+            NewCredential {
+                provider: provider("openai"),
+                authentication_kind: CredentialAuthKind::OAuth,
+                display_name: "disposable-bound".into(),
+                account_hint: None,
+                expires_at_unix: None,
+            },
+            ProtectedValue::from_slice(b"synthetic-disposable-token").unwrap(),
+        )
+        .await
+        .unwrap();
+    let disposable_profile = client
+        .create_profile(
+            &AccessProfileName::parse("disposable-bound-profile").unwrap(),
+            &BTreeMap::from([(CapabilitySlot::codex(), disposable.metadata.id.clone())]),
+        )
+        .await
+        .unwrap();
     let bound_env = EnvironmentId::parse("rpc-delete-in-use-env").unwrap();
     client
         .create_environment_access_binding(&EnvironmentAccessBinding {
             environment_id: bound_env.clone(),
-            profile_id: profile.profile.id.clone(),
-            profile_revision: profile.profile.revision,
+            profile_id: disposable_profile.profile.id.clone(),
+            profile_revision: disposable_profile.profile.revision,
         })
         .await
         .unwrap();
-    let in_use = client
-        .delete_credential(&credential.metadata.id)
+    client
+        .delete_credential(&disposable.metadata.id)
         .await
-        .unwrap_err();
-    assert_eq!(in_use.code(), Code::FailedPrecondition);
-    assert!(!in_use.message().contains("synthetic"));
+        .unwrap();
     client
         .delete_environment_access_binding(
             &bound_env,
-            &profile.profile.id,
-            profile.profile.revision,
+            &disposable_profile.profile.id,
+            disposable_profile.profile.revision,
         )
+        .await
+        .unwrap();
+    let detached = client
+        .get_profile(&disposable_profile.profile.id)
+        .await
+        .unwrap();
+    assert!(detached.profile.entries.is_empty());
+    client
+        .delete_profile(&disposable_profile.profile.id)
         .await
         .unwrap();
 

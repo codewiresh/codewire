@@ -1,13 +1,8 @@
-//! `cw credentials --local delete` (#4717 C6, #7263). An active credential is
-//! asked about once, then revoked and deleted as one step the store refuses
-//! before any change while a local VM's profile revision selects it (#6128);
-//! unbound profiles are detached automatically. `cw` names what holds it and
-//! what frees it, read before the question in the common case, so nobody is
-//! asked first. What its provider still holds is said after, in the sentences
-//! the cloud's delete uses too.
-
-use std::collections::BTreeMap;
-use std::future::Future;
+//! `cw credentials --local delete` (#4717 C6, #7263, #7819). An active
+//! credential is asked about once, then revoked and deleted as one step;
+//! profiles whose current revision selects it are detached automatically, even
+//! when local VMs still reference an earlier revision. What its provider still
+//! holds is said after, in the sentences the cloud's delete uses too.
 
 use anyhow::Context as _;
 use codewire_access::{CredentialId, CredentialStatus};
@@ -18,27 +13,13 @@ use codewire_local_credentials::{
 
 use super::super::{CredentialDeleteArgs, OutputFormat};
 use super::confirm::{self, Change};
-use super::output::{self, BoundHolder, BoundRevision, ProviderAnswer, refusal};
+use super::output::{self, ProviderAnswer, refusal};
 use super::resolve_credential;
 
 pub(super) async fn delete_credential(
     client: &mut LocalCredentialClient,
     args: CredentialDeleteArgs,
 ) -> anyhow::Result<()> {
-    delete_credential_naming_vms(client, args, local_vm_names).await
-}
-
-/// [`delete_credential`], with where the local VMs' names come from: a
-/// test names its own, never the computer's.
-pub(super) async fn delete_credential_naming_vms<N, F>(
-    client: &mut LocalCredentialClient,
-    args: CredentialDeleteArgs,
-    vm_names: N,
-) -> anyhow::Result<()>
-where
-    N: Fn() -> F,
-    F: Future<Output = BTreeMap<String, String>>,
-{
     let record = resolve_credential(
         client,
         args.credential
@@ -53,17 +34,13 @@ where
     if active && !gate.served_by(client.info().protocol_version) {
         *client = super::super::connect_local_credential_authority_serving(
             gate,
-            "check that nothing uses a credential before it revokes it for a delete",
+            "revoke and delete a credential in one step",
         )
         .await?;
     }
-    // Read only, so the common case is refused before the question; the
-    // store's gate below stays the guarantee. Profiles with no bound VM are
-    // detached automatically (#7263).
-    let (profiles, refusal) = inspect_holders(client, &record, &vm_names).await;
-    if let Some(refusal) = refusal {
-        return Err(refusal);
-    }
+    let profiles = selected_profiles(client, &record.metadata.id)
+        .await
+        .unwrap_or_default();
     let change = Change::Delete {
         active,
         profiles: &profiles,
@@ -84,7 +61,7 @@ where
     };
     let answer = match deleted {
         Ok(answer) => answer,
-        Err(status) => return Err(refused(client, &record, status, &vm_names).await),
+        Err(status) => return Err(failed_delete(client, &record, status).await),
     };
     output::print_done(&output::deleted("local", name));
     if let Some(line) = output::after_deleted(
@@ -97,21 +74,14 @@ where
     Ok(())
 }
 
-/// What a failed delete says. The store refused before any change while
-/// something holds the credential, which [`held`] names. A credential
-/// the delete revoked and still lists is finished by running it again; one
-/// it no longer lists is pending delete, which the store finishes when it
-/// next starts.
-async fn refused<N, F>(
+/// What a failed delete says. A credential the delete revoked and still lists
+/// is finished by running it again; one it no longer lists is pending delete,
+/// which the store finishes when it next starts.
+async fn failed_delete(
     client: &mut LocalCredentialClient,
     record: &CredentialRecord,
     status: tonic::Status,
-    vm_names: &N,
-) -> anyhow::Error
-where
-    N: Fn() -> F,
-    F: Future<Output = BTreeMap<String, String>>,
-{
+) -> anyhow::Error {
     let name = &record.metadata.display_name;
     let failed = anyhow::Error::from(status);
     if record.metadata.status != CredentialStatus::Revoked
@@ -132,77 +102,17 @@ where
             Some(_) => {}
         }
     }
-    held(client, record, vm_names)
-        .await
-        .unwrap_or_else(|| failed.context("delete local credential"))
+    failed.context("delete local credential")
 }
 
-/// Profiles that currently select `record` (which delete detaches
-/// automatically) plus a refusal naming any bound local VMs that hold it.
-async fn inspect_holders<N, F>(
-    client: &mut LocalCredentialClient,
-    record: &CredentialRecord,
-    vm_names: &N,
-) -> (Vec<String>, Option<anyhow::Error>)
-where
-    N: Fn() -> F,
-    F: Future<Output = BTreeMap<String, String>>,
-{
-    let name = &record.metadata.display_name;
-    match holders(client, &record.metadata.id).await {
-        Ok(Holders { profiles, vms }) if !vms.is_empty() => {
-            let names = vm_names().await;
-            let vms: Vec<BoundHolder> = vms
-                .into_iter()
-                .map(|mut holder| {
-                    if let Some(display) = names.get(&holder.environment) {
-                        holder.environment = display.clone();
-                    }
-                    holder
-                })
-                .collect();
-            (
-                profiles,
-                Some(anyhow::anyhow!(refusal::held_by_vms("local", name, &vms))),
-            )
-        }
-        Ok(Holders { profiles, .. }) => (profiles, None),
-        Err(_) => (Vec::new(), None),
-    }
-}
-
-/// The refusal naming local VMs bound to a profile revision that selects the
-/// credential. None when no VM holds it or holders can't be read.
-async fn held<N, F>(
-    client: &mut LocalCredentialClient,
-    record: &CredentialRecord,
-    vm_names: &N,
-) -> Option<anyhow::Error>
-where
-    N: Fn() -> F,
-    F: Future<Output = BTreeMap<String, String>>,
-{
-    inspect_holders(client, record, vm_names).await.1
-}
-
-/// What references a credential: profiles whose current revision selects it
-/// (detached automatically on delete) and local VMs bound to a profile revision
-/// that selects it (which block delete until updated or removed, #6128, #7263).
-#[derive(Default)]
-struct Holders {
-    /// Profiles whose current revision selects the credential (sorted, unique).
-    profiles: Vec<String>,
-    /// Each local VM holding this credential, its profile name, and whether
-    /// that profile's current revision still selects the credential.
-    vms: Vec<BoundHolder>,
-}
-
-async fn holders(
+/// Profiles whose current revision selects `id` (sorted, unique), detached
+/// automatically on delete (#7263).
+async fn selected_profiles(
     client: &mut LocalCredentialClient,
     id: &CredentialId,
-) -> Result<Holders, tonic::Status> {
+) -> Result<Vec<String>, tonic::Status> {
     let profiles = client.list_profiles().await?;
-    let mut selected_profiles: Vec<String> = profiles
+    let mut selected: Vec<String> = profiles
         .iter()
         .filter(|profile| {
             profile
@@ -212,71 +122,9 @@ async fn holders(
         })
         .map(|profile| profile.profile.name.to_string())
         .collect();
-    selected_profiles.sort();
-    selected_profiles.dedup();
-    let mut found = Holders {
-        profiles: selected_profiles,
-        ..Holders::default()
-    };
-    for record in client.list_environment_access_bindings().await? {
-        let binding = record.binding;
-        let revisions = client.list_profile_revisions(&binding.profile_id).await?;
-        let selects = revisions.iter().any(|revision| {
-            revision.profile.revision == binding.profile_revision
-                && revision
-                    .profile
-                    .all_credential_ids()
-                    .any(|selected| selected == id)
-        });
-        if selects {
-            let current_profile = profiles
-                .iter()
-                .find(|profile| profile.profile.id == binding.profile_id);
-            let profile = current_profile
-                .map(|profile| profile.profile.name.to_string())
-                .unwrap_or_default();
-            let current_selects = current_profile.is_some_and(|profile| {
-                profile
-                    .profile
-                    .all_credential_ids()
-                    .any(|selected| selected == id)
-            });
-            found.vms.push(BoundHolder {
-                environment: binding.environment_id.to_string(),
-                profile,
-                revision: if current_selects {
-                    BoundRevision::Current
-                } else {
-                    BoundRevision::Earlier
-                },
-            });
-        }
-    }
-    Ok(found)
-}
-
-/// The local VMs' names by environment ID; none when the local VM runtime
-/// was never set up or can't be read.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn local_vm_names() -> BTreeMap<String, String> {
-    use super::super::native::{native_environments, native_state_exists};
-    let listed = async {
-        if !native_state_exists()? {
-            return anyhow::Ok(Vec::new());
-        }
-        native_environments().await
-    }
-    .await;
-    listed
-        .unwrap_or_default()
-        .into_iter()
-        .map(|environment| (environment.id, environment.name))
-        .collect()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-async fn local_vm_names() -> BTreeMap<String, String> {
-    BTreeMap::new()
+    selected.sort();
+    selected.dedup();
+    Ok(selected)
 }
 
 /// Whether an authority at `protocol_version` asks the provider. One from

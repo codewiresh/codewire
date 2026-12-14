@@ -467,88 +467,10 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
         credential: Some(credential.into()),
         yes: true,
     };
-    // Without `--yes` and with no terminal, the question itself would refuse:
-    // a holder named instead shows it was read before anyone was asked.
-    let unasked = |credential: &str| crate::commands::CredentialDeleteArgs {
-        credential: Some(credential.into()),
-        yes: false,
-    };
-    let before = client.list_credentials().await.unwrap();
-
-    // The VM bound to revision 1 (still current) holds it: refused before the
-    // question, naming the VM and avoiding a dead-end same-profile update hint (#7263).
-    let refusal = delete::delete_credential_naming_vms(&mut client, unasked("openai/walk"), names)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        format!("{refusal:#}"),
-        "local credential \"walk\" is still used by local VM same-vm (profile \"same\"); remove it from profile \"same\", move it to another profile with `cw update same-vm --profile local:OTHER_PROFILE`, or remove it with `cw rm same-vm`"
-    );
-    assert_eq!(client.list_credentials().await.unwrap(), before);
-
-    unset_profile_entry(
-        &mut client,
-        crate::commands::CredentialProfileSlotArgs {
-            profile: "same".into(),
-            slot: "openai".into(),
-            credential: None,
-        },
-    )
-    .await
-    .unwrap();
-    // Updating the local profile automatically advanced the VM to the new revision (#6736).
-    let now = client.list_profiles().await.unwrap().remove(0).profile;
-    assert_eq!(
-        client
-            .get_environment_access_binding(&vm)
-            .await
-            .unwrap()
-            .binding
-            .profile_revision,
-        now.revision
-    );
-    // Explicitly pinning the VM back to the earlier revision still blocks deletion before the question.
-    client
-        .replace_environment_access_binding(
-            &vm,
-            &now.id,
-            now.revision,
-            &made_with.id,
-            made_with.revision,
-        )
-        .await
-        .unwrap();
-    // The VM's revision still selects it: refused before the question.
-    let refusal = delete::delete_credential_naming_vms(&mut client, unasked("openai/walk"), names)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        format!("{refusal:#}"),
-        "local credential \"walk\" is still used by local VM same-vm (earlier revision of profile \"same\"); update it with `cw update same-vm --profile local:same` or remove it with `cw rm same-vm`"
-    );
-    assert_eq!(client.list_credentials().await.unwrap(), before);
-    assert_eq!(
-        client
-            .get_credential(&walk.metadata.id)
-            .await
-            .unwrap()
-            .metadata
-            .status,
-        codewire_access::CredentialStatus::Active
-    );
-
-    // `cw update` moves the VM to the profile as it is now; the delete goes.
-    client
-        .replace_environment_access_binding(
-            &vm,
-            &made_with.id,
-            made_with.revision,
-            &now.id,
-            now.revision,
-        )
-        .await
-        .unwrap();
-    delete::delete_credential_naming_vms(&mut client, args("openai/walk"), names)
+    // Deleting a credential succeeds immediately even while a local VM is bound
+    // to a profile revision selecting it, detaching it from the profile (#7819).
+    let _ = names;
+    delete::delete_credential(&mut client, args("openai/walk"))
         .await
         .unwrap();
     assert!(
@@ -559,6 +481,8 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
             .iter()
             .all(|record| record.metadata.id != walk.metadata.id)
     );
+    let detached = client.list_profiles().await.unwrap().remove(0).profile;
+    assert!(detached.entries.is_empty());
 }
 
 /// #6820: `claude` is a local CLI alias for the canonical `anthropic` profile

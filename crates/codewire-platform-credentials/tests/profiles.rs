@@ -563,28 +563,19 @@ async fn binding_cas_and_each_runtime_admission_recheck_credentials_and_catalog(
         sqlx::query("UPDATE platform_credentials SET status='active',expires_at_unix=NULL,revocation_generation=2 WHERE id=$1")
             .bind(credential.metadata.id.as_str()).execute(&db.pool).await?;
         ensure!(profiles.evaluate_grants(&context).await?.grants[0].credential_revocation_generation == 2);
-        // The DB trigger refuses deleting a credential a bound environment still selects (#7263).
-        let refused = sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
+        // Deleting a bound credential succeeds immediately, detaching the
+        // profile's current revision while runtime evaluation omits the deleted
+        // credential cleanly without crashing the bound Sandbox (#7819).
+        sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
             .bind(credential.metadata.id.as_str())
             .execute(&db.pool)
-            .await
-            .expect_err("bound credential delete must be refused by trigger");
-        ensure!(
-            refused
-                .as_database_error()
-                .and_then(|err| err.code())
-                .as_deref()
-                == Some("23503")
-        );
-        // Simulate corruption outside the trigger/authority API: reads still fail closed.
-        sqlx::query("ALTER TABLE platform_credentials DISABLE TRIGGER codewire_detach_deleted_credential_from_profiles")
-            .execute(&db.pool).await?;
-        sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
-            .bind(credential.metadata.id.as_str()).execute(&db.pool).await?;
-        sqlx::query("ALTER TABLE platform_credentials ENABLE TRIGGER codewire_detach_deleted_credential_from_profiles")
-            .execute(&db.pool).await?;
-        ensure!(profiles.evaluate_grants(&context).await == Err(Error::NotFound));
+            .await?;
+        let admitted = profiles.evaluate_grants(&context).await?;
+        ensure!(admitted.grants.is_empty());
+        ensure!(admitted.reconnect_required.is_empty());
         ensure!(profiles.get_revision(&org, &profile.id, 1).await? == profile);
+        let current = profiles.get(&org, &profile.id).await?;
+        ensure!(current.revision == 2 && current.entries.is_empty());
         Ok(())
     }.await;
     db.finish(result).await
@@ -630,27 +621,19 @@ async fn credential_deletion_fences_current_and_bound_revisions_but_not_unused_h
         let revoked = store
             .revoke(&org, &credential.metadata.id, credential.version)
             .await?;
-        ensure!(
-            store
-                .delete_revoked(&org, &credential.metadata.id, revoked.version)
-                .await
-                == Err(CredentialError::CredentialInUse)
-        );
-        let empty = profiles
-            .update(&org, &profile.id, 1, BTreeMap::new())
-            .await?;
-        ensure!(
-            store
-                .delete_revoked(&org, &credential.metadata.id, revoked.version)
-                .await
-                == Err(CredentialError::CredentialInUse)
-        );
-        ensure!(profiles.delete(&org, &profile.id, 1).await == Err(Error::StaleRevision));
-        ensure!(profiles.delete(&org, &profile.id, 2).await == Err(Error::ProfileInUse));
-        profiles.delete_binding(&context, &selected).await?;
+        // Deleting a credential succeeds even while a Sandbox is bound to a
+        // profile revision selecting it (#7819). The profile advances to rev 2
+        // without the deleted credential, and the bound Sandbox evaluates
+        // cleanly with no grant for it.
         store
             .delete_revoked(&org, &credential.metadata.id, revoked.version)
             .await?;
+        let empty = profiles.get(&org, &profile.id).await?;
+        ensure!(empty.revision == 2 && empty.entries.is_empty());
+        ensure!(profiles.evaluate_grants(&context).await?.grants.is_empty());
+        ensure!(profiles.delete(&org, &profile.id, 1).await == Err(Error::StaleRevision));
+        ensure!(profiles.delete(&org, &profile.id, 2).await == Err(Error::ProfileInUse));
+        profiles.delete_binding(&context, &selected).await?;
         ensure!(profiles.get_revision(&org, &profile.id, 1).await? == profile);
         ensure!(
             profiles
@@ -1812,27 +1795,23 @@ async fn bound_credential_bindings_keeps_hosts_after_revoke_and_expiry() -> Resu
         );
 
         // Deleting a revoked host-bound credential while a Sandbox is bound to
-        // a profile revision selecting it is refused with CredentialInUse so
-        // front-door host interception stays active (#5043, #7251, #7263).
-        ensure!(
-            store
-                .delete_revoked(&user, &revoked_cred.metadata.id, revoked_record.version)
-                .await
-                == Err(CredentialError::CredentialInUse)
-        );
-        let still_intercepted = profiles
-            .bound_credential_bindings(&ctx.environment_id)
-            .await?;
-        ensure!(still_intercepted.len() == 2);
-
-        // Once no Sandbox is bound to a revision selecting it, deleting the
-        // credential detaches its bound slot from the profile automatically.
-        profiles
-            .delete_binding(&ctx, &binding(&ctx, &profile))
-            .await?;
+        // a profile revision selecting it succeeds immediately (#7819),
+        // detaching its bound slot from the profile's current revision while
+        // runtime evaluation omits the deleted credential and keeps remaining
+        // bound credentials intact.
         store
             .delete_revoked(&user, &revoked_cred.metadata.id, revoked_record.version)
             .await?;
+        let remaining_intercepted = profiles
+            .bound_credential_bindings(&ctx.environment_id)
+            .await?;
+        ensure!(remaining_intercepted.len() == 1);
+        let evaluated_after = profiles
+            .evaluate_bound_credential_grants(&ctx, &codewire_access::ReservedHosts::default())
+            .await?;
+        ensure!(evaluated_after.grants.is_empty());
+        ensure!(evaluated_after.withheld.len() == 1);
+        ensure!(evaluated_after.withheld_bindings.len() == 1);
         let updated = profiles.get(&user, &profile.id).await?;
         ensure!(updated.revision == 2);
         ensure!(

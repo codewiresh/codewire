@@ -5,8 +5,6 @@ mod delete;
 mod registry;
 
 pub(super) use bound::{complete_guided_bound, resolve_bound_input};
-#[cfg(test)]
-use delete::CREDENTIAL_IN_USE;
 use delete::delete_credential;
 pub(super) use registry::complete_guided_registry;
 
@@ -1629,61 +1627,7 @@ mod tests {
         .await;
     }
 
-    /// One organization whose Sandboxes are `environments`.
-    async fn expect_sandboxes(server: &MockServer, environments: Vec<rpc::Environment>) {
-        unary(
-            server,
-            "OrganizationService",
-            "ListOrganizations",
-            rpc::ListOrganizationsRequest::default(),
-            rpc::ListOrganizationsResponse {
-                organizations: vec![rpc::OrganizationMembership {
-                    organization: Some(rpc::Organization {
-                        id: "org-synthetic".into(),
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-        )
-        .await;
-        unary(
-            server,
-            "EnvironmentService",
-            "ListEnvironments",
-            rpc::ListEnvironmentsRequest {
-                org_id: "org-synthetic".into(),
-                ..Default::default()
-            },
-            rpc::ListEnvironmentsResponse {
-                environments,
-                ..Default::default()
-            },
-        )
-        .await;
-    }
-
     const PROFILE: &str = "22222222-2222-4222-8222-222222222222";
-
-    /// A Sandbox bound to `revision` of the profile [`PROFILE`].
-    fn sandbox(name: &str, revision: u64) -> rpc::Environment {
-        rpc::Environment {
-            name: name.into(),
-            source_selection: Some(rpc::EnvironmentSourceSelection {
-                credentials: Some(rpc::ProjectCredentialBinding {
-                    profile: format!("platform:id:{PROFILE}"),
-                    ..Default::default()
-                })
-                .into(),
-                profile_revision: Some(revision),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        }
-    }
 
     /// Profile [`PROFILE`], named "daily", at `revision` selecting `entries`.
     fn daily(revision: u64, entries: &[&str]) -> rpc::AccessProfile {
@@ -1751,7 +1695,6 @@ mod tests {
         )
         .await;
         expect_profiles(&server, Vec::new()).await;
-        expect_sandboxes(&server, Vec::new()).await;
         unary(
             &server,
             "CredentialMutationService",
@@ -1784,7 +1727,6 @@ mod tests {
         )
         .await;
         expect_profiles(&server, Vec::new()).await;
-        expect_sandboxes(&server, Vec::new()).await;
         unary(
             &server,
             "CredentialMutationService",
@@ -1813,7 +1755,6 @@ mod tests {
             )
             .await;
             expect_profiles(&server, profiles).await;
-            expect_sandboxes(&server, Vec::new()).await;
             delete_answer(
                 &server,
                 rpc::DeleteCredentialRequest {
@@ -1833,94 +1774,16 @@ mod tests {
             server.verify().await;
             assert_eq!(
                 server.received_requests().await.unwrap().len(),
-                5,
+                3,
                 "no RevokeCredential fallback follows MustBeRevoked from an older service"
             );
         }
     }
 
     #[tokio::test]
-    async fn platform_delete_held_by_a_sandbox_on_an_earlier_revision_names_it_and_changes_nothing()
-    {
-        let server = MockServer::start().await;
-        expect_metadata(
-            &server,
-            rpc::get_credential_request::Selector::Name("work".into()),
-            rpc::CredentialStatus::Active,
-        )
-        .await;
-        // Revision 2 is after `unset`; the Sandbox stays on revision 1, and
-        // another on revision 2 doesn't hold it.
-        expect_profiles(&server, vec![daily(2, &[])]).await;
-        expect_sandboxes(&server, vec![sandbox("dev", 1), sandbox("web", 2)]).await;
-        unary(
-            &server,
-            "AccessProfileService",
-            "ListAccessProfileRevisions",
-            rpc::ListAccessProfileRevisionsRequest {
-                access_profile_id: PROFILE.into(),
-                page_size: 100,
-                ..Default::default()
-            },
-            rpc::ListAccessProfileRevisionsResponse {
-                revisions: [daily(2, &[]), daily(1, &[ID])]
-                    .into_iter()
-                    .map(|profile| rpc::AccessProfileRevision {
-                        access_profile: Some(profile).into(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            },
-        )
-        .await;
-        let error = execute(&client(&server), delete("work")).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "cloud credential \"work\" is still used by Sandbox dev (earlier revision of profile \"daily\"); update it with `cw update dev --profile platform:daily` or remove it with `cw rm dev`"
-        );
-        // Checked before the question: no revoke and no delete.
-        server.verify().await;
-        assert_eq!(server.received_requests().await.unwrap().len(), 5);
-    }
-
-    #[tokio::test]
-    async fn platform_delete_the_service_finds_in_use_is_refused_unrevoked() {
-        let server = MockServer::start().await;
-        expect_metadata(
-            &server,
-            rpc::get_credential_request::Selector::Name("work".into()),
-            rpc::CredentialStatus::Active,
-        )
-        .await;
-        expect_profiles(&server, Vec::new()).await;
-        expect_sandboxes(&server, Vec::new()).await;
-        delete_answer(
-            &server,
-            rpc::DeleteCredentialRequest {
-                credential_id: ID.into(),
-                expected_revocation_generation: REVISION,
-                revoke_first: true,
-                ..Default::default()
-            },
-            refusal(400, "failed_precondition", Some((CREDENTIAL_IN_USE, None))),
-        )
-        .await;
-        let error = execute(&client(&server), delete("work")).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "cloud credential \"work\" was not deleted: a Sandbox still uses it, and it was not revoked; update or remove it, then delete the credential again"
-        );
-        // No revoke follows the refusal.
-        server.verify().await;
-        assert_eq!(server.received_requests().await.unwrap().len(), 5);
-    }
-
-    #[tokio::test]
-    async fn platform_delete_of_a_selected_credential_with_no_sandbox_proceeds_and_with_sandbox_refuses()
-     {
-        // Selected by an unbound profile: proceeds to DeleteCredential (which
-        // detaches the profile atomically, #7263).
+    async fn platform_delete_of_a_selected_credential_proceeds_without_listing_sandboxes() {
+        // Selected by a profile: proceeds directly to DeleteCredential without
+        // blocking on Sandbox references (#7263, #7819).
         let server = MockServer::start().await;
         let client = client(&server);
         expect_metadata(
@@ -1930,7 +1793,6 @@ mod tests {
         )
         .await;
         expect_profiles(&server, vec![daily(1, &[ID])]).await;
-        expect_sandboxes(&server, Vec::new()).await;
         unary(
             &server,
             "CredentialMutationService",
@@ -1954,37 +1816,6 @@ mod tests {
         .await
         .unwrap();
         server.verify().await;
-
-        // Selected by a profile with a Sandbox bound to its current revision:
-        // refused before asking, naming the Sandbox, without calling delete.
-        let server = MockServer::start().await;
-        let bound_client = self::client(&server);
-        expect_metadata(
-            &server,
-            rpc::get_credential_request::Selector::Name("work".into()),
-            rpc::CredentialStatus::Active,
-        )
-        .await;
-        expect_profiles(&server, vec![daily(1, &[ID])]).await;
-        expect_sandboxes(&server, vec![sandbox("dev", 1)]).await;
-        let error = execute(
-            &bound_client,
-            CredentialsCommand::Delete(CredentialDeleteArgs {
-                credential: Some("work".into()),
-                yes: false,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "cloud credential \"work\" is still used by Sandbox dev (profile \"daily\"); remove it from profile \"daily\", move it to another profile with `cw update dev --profile platform:OTHER_PROFILE`, or remove it with `cw rm dev`"
-        );
-        assert_eq!(
-            server.received_requests().await.unwrap().len(),
-            4,
-            "no revoke, no delete, and no list_revisions needed for current revision"
-        );
     }
 
     #[test]

@@ -459,13 +459,17 @@ pub(crate) async fn resolve(
         )
         .await
         .map_err(|_| Error::Unavailable)?;
-        if let Some(github) = found.github.map_err(|_| Error::Unavailable)? {
-            authorized.insert(github);
+        let github = found.github.map_err(|_| Error::Unavailable)?;
+        if let Some(ref github_id) = github {
+            if !found.owned.contains(github_id.as_str()) {
+                return Err(Error::Denied);
+            }
+            authorized.insert(github_id.clone());
         }
-        let ids: BTreeSet<String> = authorized.iter().map(ToString::to_string).collect();
-        if found.owned != ids {
+        if found.has_other_owner {
             return Err(Error::Denied);
         }
+        authorized.retain(|id| found.owned.contains(id.as_str()));
         context.authorized_credentials = authorized;
         (Some(binding), Some(profile))
     } else {

@@ -287,7 +287,7 @@ pub(in crate::commands) fn deleted(placement: &str, name: &str) -> String {
 
 #[cfg(test)]
 pub(in crate::commands) use delete_refusal::delete_question;
-pub(in crate::commands) use delete_refusal::{BoundHolder, BoundRevision, delete_question_on};
+pub(in crate::commands) use delete_refusal::delete_question_on;
 
 /// The question before `revoke`, the same in both placements.
 #[cfg(test)]
@@ -641,7 +641,7 @@ pub(in crate::commands) mod refusal {
     pub(in crate::commands) const ROTATE_CONNECTED: &str = "this credential comes from a provider sign-in, so it isn't pasted; reconnect it with `cw credentials connect` and its --name";
 
     pub(in crate::commands) use super::delete_refusal::{
-        held_by_vms, revoked_not_deleted, revoked_pending_removal, server_too_old, still_in_use,
+        revoked_not_deleted, revoked_pending_removal, server_too_old,
     };
 
     /// `revoke`, `delete`, or a sign-in profile `set` with nobody to ask and no
@@ -1812,54 +1812,6 @@ mod delete_tests {
                 &["default".to_owned(), "work".to_owned()]
             ),
             "Delete local credential \"work\"? It will also be removed from profiles \"default\", \"work\"."
-        );
-        // A VM or Sandbox holding a credential (#6128, #6211, #7263): earlier
-        // revision vs current revision, plus mixed.
-        let earlier = |vm: &str, profile: &str| BoundHolder {
-            environment: vm.to_owned(),
-            profile: profile.to_owned(),
-            revision: BoundRevision::Earlier,
-        };
-        let current = |vm: &str, profile: &str| BoundHolder {
-            environment: vm.to_owned(),
-            profile: profile.to_owned(),
-            revision: BoundRevision::Current,
-        };
-        assert_eq!(
-            refusal::held_by_vms("local", "work", &[earlier("dev", "daily")]),
-            "local credential \"work\" is still used by local VM dev (earlier revision of profile \"daily\"); update it with `cw update dev --profile local:daily` or remove it with `cw rm dev`"
-        );
-        assert_eq!(
-            refusal::held_by_vms(
-                "local",
-                "work",
-                &[earlier("dev", "daily"), earlier("web", "daily")]
-            ),
-            "local credential \"work\" is still used by local VMs dev, web (earlier revision of profile \"daily\"); update each with `cw update NAME --profile local:daily` or remove each with `cw rm NAME`"
-        );
-        assert_eq!(
-            refusal::held_by_vms(
-                "local",
-                "work",
-                &[earlier("dev", "same"), earlier("web", "daily")]
-            ),
-            "local credential \"work\" is still used by local VMs dev, web (earlier revision of profiles \"daily\", \"same\"); update each with `cw update NAME --profile local:PROFILE` or remove each with `cw rm NAME`"
-        );
-        assert_eq!(
-            refusal::held_by_vms("cloud", "work", &[earlier("dev", "daily")]),
-            "cloud credential \"work\" is still used by Sandbox dev (earlier revision of profile \"daily\"); update it with `cw update dev --profile platform:daily` or remove it with `cw rm dev`"
-        );
-        assert_eq!(
-            refusal::held_by_vms("cloud", "work", &[current("dev", "daily")]),
-            "cloud credential \"work\" is still used by Sandbox dev (profile \"daily\"); remove it from profile \"daily\", move it to another profile with `cw update dev --profile platform:OTHER_PROFILE`, or remove it with `cw rm dev`"
-        );
-        assert_eq!(
-            refusal::held_by_vms(
-                "cloud",
-                "work",
-                &[current("dev", "daily"), earlier("web", "daily")]
-            ),
-            "cloud credential \"work\" is still used by Sandboxes dev, web (profile \"daily\"); remove it from any current profile that still selects it, update each to a profile revision without it, or remove each with `cw rm NAME`"
         );
         assert_eq!(
             revoke_question("cloud", "work"),

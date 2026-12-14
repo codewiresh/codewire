@@ -114,7 +114,7 @@ pub(super) fn credential_mutation_error(
 pub(super) fn credential_error_code(
     code: ErrorCode,
     reason: Option<&str>,
-    delete: bool,
+    _delete: bool,
 ) -> &'static str {
     if matches!(
         code,
@@ -122,9 +122,6 @@ pub(super) fn credential_error_code(
     ) || (code == ErrorCode::FailedPrecondition && reason == Some("CREDENTIAL_REVISION_CHANGED"))
     {
         "credential-conflict"
-    } else if delete && code == ErrorCode::FailedPrecondition && reason == Some("CREDENTIAL_IN_USE")
-    {
-        "credential-in-use"
     } else if matches!(
         code,
         ErrorCode::InvalidArgument | ErrorCode::FailedPrecondition | ErrorCode::PermissionDenied

@@ -394,50 +394,59 @@ fn bound_profile_entries_support_forge_pair_reject_conflicts_and_gate_deletion()
         b"synthetic-forge-api-token-v2"
     );
 
-    // Delete gate refuses deleting a bound credential while a local VM is
-    // bound to a profile revision selecting it (#5043, #7263).
+    // Deleting a bound credential succeeds even while a local VM is bound to a
+    // profile revision selecting it, detaching it from the profile's current
+    // revision while keeping remaining credentials working on the bound VM (#7819).
     let vm_env = EnvironmentId::parse("local-bound-vm-env").expect("env id");
+    let vm_binding = EnvironmentAccessBinding {
+        environment_id: vm_env.clone(),
+        profile_id: profile.profile.id.clone(),
+        profile_revision: 1,
+    };
     authority
-        .create_environment_access_binding(EnvironmentAccessBinding {
-            environment_id: vm_env.clone(),
-            profile_id: profile.profile.id.clone(),
-            profile_revision: 1,
-        })
+        .create_environment_access_binding(vm_binding.clone())
         .expect("bind local vm");
-    assert_eq!(
-        authority.delete_credential(&forge_api.metadata.id),
-        Err(LocalCredentialError::CredentialInUse)
-    );
-
-    // Unsetting forge_api leaves forge_git and openai intact and advances the
-    // bound VM to revision 2, then delete succeeds.
-    let only_git = BTreeMap::from([(
-        BoundCredentialSlot::new(forge_git.metadata.id.clone()),
-        forge_git.metadata.id.clone(),
-    )]);
-    let updated = authority
-        .update_profile_with_bound(&profile.profile.id, 1, fixed.clone(), only_git.clone())
-        .expect("unset one bound entry");
-    assert_eq!(updated.profile.revision, 2);
-    assert_eq!(updated.profile.entries, fixed);
-    assert_eq!(updated.profile.bound_entries, only_git);
-
     authority
         .delete_credential(&forge_api.metadata.id)
-        .expect("delete unset bound credential");
+        .expect("delete bound credential while VM is bound");
     assert_eq!(
         authority.get_credential(&forge_api.metadata.id),
         Err(LocalCredentialError::CredentialNotFound)
     );
+    let only_git = BTreeMap::from([(
+        BoundCredentialSlot::new(forge_git.metadata.id.clone()),
+        forge_git.metadata.id.clone(),
+    )]);
+    let after_first_delete = authority
+        .get_profile(&profile.profile.id)
+        .expect("profile survives");
+    assert_eq!(after_first_delete.profile.revision, 2);
+    assert_eq!(after_first_delete.profile.entries, fixed);
+    assert_eq!(after_first_delete.profile.bound_entries, only_git);
+    // Bound VM on revision 1 still evaluates cleanly: forge_git and openai stay
+    // granted, while deleted forge_api is omitted and refused at lease time.
+    let available = authority
+        .evaluate_selected_bound_credential_grants(&vm_env, 1, Some(&vm_binding))
+        .expect("evaluate bound grants after delete");
+    assert_eq!(available.grants.len(), 1);
+    assert_eq!(available.grants[0].credential_id, forge_git.metadata.id);
+    assert_eq!(
+        authority
+            .admit_bound_credential_lease(
+                &vm_env,
+                Some(&vm_binding),
+                &forge_api.metadata.id,
+                "api.forge.example.com",
+            )
+            .expect("lease admission check"),
+        Err(crate::BoundCredentialLeaseRefusal::Revoked)
+    );
 
-    // Once no VM is bound to the profile, deleting forge_git automatically
-    // detaches its bound entry into revision 3 while keeping fixed slots (#7263).
-    authority
-        .delete_environment_access_binding(&vm_env, &profile.profile.id, 2)
-        .expect("unbind local vm");
+    // Deleting forge_git also succeeds while the VM is still bound, detaching
+    // its bound entry into revision 3 while keeping fixed slots (#7263, #7819).
     authority
         .delete_credential(&forge_git.metadata.id)
-        .expect("delete unbound bound credential");
+        .expect("delete second bound credential while VM is bound");
     let detached = authority
         .get_profile(&profile.profile.id)
         .expect("profile survives");

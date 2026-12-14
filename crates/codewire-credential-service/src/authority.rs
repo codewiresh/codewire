@@ -943,18 +943,21 @@ impl AuthoritySource {
             .map_err(|_| Error::Unavailable)?;
             // Every personal profile includes the account's current GitHub
             // connection. When it is missing, GitHub is omitted, not fabricated.
-            if let Some(github) = found.github.map_err(|_| Error::Unavailable)? {
-                authorized.insert(github);
+            let github = found.github.map_err(|_| Error::Unavailable)?;
+            if let Some(ref github_id) = github {
+                if !found.owned.contains(github_id.as_str()) {
+                    return Err(Error::Denied);
+                }
+                authorized.insert(github_id.clone());
             }
-            // Every selected credential must still exist and belong to the
-            // profile owner, or nothing is admitted. Its lifecycle is not an
-            // environment fence: one that needs Reconnect (refresh failed,
-            // revoked or expired) withholds only its own capability, at each
-            // broker admission, so sessions and the projection still launch.
-            let ids: BTreeSet<String> = authorized.iter().map(ToString::to_string).collect();
-            if found.owned != ids {
+            // Any selected credential belonging to another owner fails closed.
+            // Credentials deleted since this profile revision was bound are
+            // omitted from `authorized` so remaining capabilities and the
+            // Sandbox keep running (#7819).
+            if found.has_other_owner {
                 return Err(Error::Denied);
             }
+            authorized.retain(|id| found.owned.contains(id.as_str()));
             context.authorized_credentials = authorized;
             (Some(binding), Some(profile))
         } else {

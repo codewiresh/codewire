@@ -1559,17 +1559,22 @@ struct EnvironmentFenceRow {
 const LOCK_CREDENTIALS_IN_ORDER: &str = "WITH RECURSIVE locked AS ( \
     SELECT 1 AS ordinal, l.provider, l.authentication_kind, l.display_name, l.account_hint, \
         l.status, l.expires_at_unix, l.revocation_generation \
-    FROM (SELECT f.* FROM public.codewire_platform_lock_credential( \
-        ($1::text[])[1], $2::text, $3::text) AS f LIMIT 1) AS l \
+    FROM (SELECT 1 AS seed) AS s \
+    LEFT JOIN LATERAL (SELECT f.* FROM public.codewire_platform_lock_credential( \
+        ($1::text[])[1], $2::text, $3::text) AS f LIMIT 1) AS l ON true \
     UNION ALL \
     SELECT previous.ordinal + 1, l.provider, l.authentication_kind, l.display_name, \
         l.account_hint, l.status, l.expires_at_unix, l.revocation_generation \
     FROM locked AS previous \
-    CROSS JOIN LATERAL (SELECT f.* FROM public.codewire_platform_lock_credential( \
-        ($1::text[])[previous.ordinal + 1], $2::text, $3::text) AS f LIMIT 1) AS l \
+    LEFT JOIN LATERAL (SELECT f.* FROM public.codewire_platform_lock_credential( \
+        ($1::text[])[previous.ordinal + 1], $2::text, $3::text) AS f LIMIT 1) AS l ON true \
     WHERE previous.ordinal < cardinality($1::text[])) \
     SELECT locked.*, k.found AS public_key_found, k.ssh_public_key, k.ssh_fingerprint, \
-        k.registry_binding, k.bound_binding \
+        k.registry_binding, k.bound_binding, \
+        CASE WHEN locked.provider IS NULL THEN EXISTS ( \
+            SELECT 1 FROM public.platform_credentials AS any_owner \
+            WHERE any_owner.id=($1::text[])[locked.ordinal] \
+        ) ELSE false END AS exists_for_other_owner \
     FROM locked \
     LEFT JOIN LATERAL (SELECT true AS found, c.ssh_public_key, c.ssh_fingerprint, \
         c.registry_binding::text AS registry_binding, \
@@ -1594,6 +1599,7 @@ struct LockedCredentialRow {
     ssh_fingerprint: Option<String>,
     registry_binding: Option<String>,
     bound_binding: Option<String>,
+    exists_for_other_owner: bool,
 }
 
 impl LockedCredentialRow {
@@ -1704,12 +1710,21 @@ async fn lock_credentials_in_order(
     let mut rows = rows.into_iter();
     let mut locked = Vec::with_capacity(ids.len());
     for (index, id) in ids.iter().enumerate() {
-        // The recursion stops at the first ID it does not find.
         let Some(row) = rows.next() else {
-            return Err(Error::NotFound);
+            return Err(Error::DatabaseUnavailable);
         };
         if usize::try_from(row.ordinal).ok() != Some(index + 1) {
             return Err(Error::DatabaseUnavailable);
+        }
+        // Distinguish a cross-owner credential (fail closed with NotFound) from
+        // a credential deleted after this profile revision was bound (omit so
+        // runtime grant evaluation denies only that slot without failing other
+        // credentials on the same Sandbox, #7819).
+        if row.credential.exists_for_other_owner {
+            return Err(Error::NotFound);
+        }
+        if row.credential.provider.is_none() || row.credential.public_key_found != Some(true) {
+            continue;
         }
         locked.push(((*id).clone(), row.credential.metadata(owner, id)?));
     }

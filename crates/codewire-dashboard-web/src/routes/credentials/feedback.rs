@@ -153,9 +153,6 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
             "That doesn't look like a Claude token. Run claude setup-token and paste the whole token."
         }
         "credential-conflict" => "The credential changed. Reload and try again.",
-        "credential-in-use" => {
-            "A Sandbox is still using this credential. Update or delete that Sandbox before deleting it."
-        }
         "credential-uncertain" => {
             "The credential operation may have completed. Reload and inspect it before retrying."
         }
