@@ -4,6 +4,11 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd as _;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt as _;
+
+#[cfg(target_os = "linux")]
+const ZERO_FALLBACK_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Deallocate `bytes` of `image` from `offset`.
 pub(crate) fn punch_hole(image: &File, offset: u64, bytes: u64) -> io::Result<()> {
@@ -30,10 +35,43 @@ fn punch(image: &File, offset: libc::off_t, bytes: libc::off_t) -> io::Result<()
         )
     };
     if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(());
     }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+        // Sandboxed filesystems such as gVisor's gofer do not implement
+        // `FALLOC_FL_PUNCH_HOLE`. Fall back to overwriting only non-zero
+        // chunks so unreadable data is wiped without allocating blocks over
+        // already-sparse holes.
+        let offset = u64::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative offset"))?;
+        let bytes = u64::try_from(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative length"))?;
+        return zero_non_zero_chunks(image, offset, bytes);
+    }
+    Err(error)
+}
+
+/// Overwrite every non-zero chunk in `[offset, offset + bytes)` with zeros,
+/// skipping chunks that already read as all zeros to preserve file sparsity.
+#[cfg(target_os = "linux")]
+fn zero_non_zero_chunks(image: &File, mut offset: u64, mut remaining: u64) -> io::Result<()> {
+    let chunk_cap = usize::try_from(remaining.min(ZERO_FALLBACK_CHUNK_BYTES as u64))
+        .unwrap_or(ZERO_FALLBACK_CHUNK_BYTES);
+    let mut buf = vec![0_u8; chunk_cap];
+    let zeros = vec![0_u8; chunk_cap];
+    while remaining > 0 {
+        let len = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        image.read_exact_at(&mut buf[..len], offset)?;
+        if buf[..len].iter().any(|&byte| byte != 0) {
+            image.write_all_at(&zeros[..len], offset)?;
+        }
+        offset = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+        remaining -= len as u64;
+    }
+    Ok(())
 }
 
 /// APFS punches only whole blocks of its own size, and keeps the file's
@@ -113,6 +151,35 @@ mod tests {
         assert!(bytes[..BLOCK].iter().all(|byte| *byte == 0xa5));
         assert!(bytes[BLOCK..3 * BLOCK].iter().all(|byte| *byte == 0));
         assert!(bytes[3 * BLOCK..].iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zero_fallback_clears_non_zero_chunks_and_preserves_length_and_neighbors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sparse");
+        let total = ZERO_FALLBACK_CHUNK_BYTES * 2 + 2 * BLOCK;
+        let mut initial = vec![0_u8; total];
+        initial[..BLOCK].fill(0xa5);
+        initial[BLOCK..BLOCK + 128].fill(0x5a);
+        // Second chunk is left all zeros; final partial chunk has non-zero tail.
+        initial[ZERO_FALLBACK_CHUNK_BYTES + BLOCK + 512..total - BLOCK].fill(0x3c);
+        initial[total - BLOCK..].fill(0xa5);
+        std::fs::write(&path, &initial).unwrap();
+
+        let image = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        zero_non_zero_chunks(&image, BLOCK as u64, (total - 2 * BLOCK) as u64).unwrap();
+        image.sync_all().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), total);
+        assert!(bytes[..BLOCK].iter().all(|byte| *byte == 0xa5));
+        assert!(bytes[BLOCK..total - BLOCK].iter().all(|byte| *byte == 0));
+        assert!(bytes[total - BLOCK..].iter().all(|byte| *byte == 0xa5));
     }
 
     /// Refused by this check, not by APFS, which would return EINVAL itself.
