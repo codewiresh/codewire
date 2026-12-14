@@ -845,6 +845,7 @@ async fn wait_record(
 pub(super) async fn wait(
     globals: &Globals,
     message_id: &str,
+    expected_environment: Option<&str>,
     timeout: Duration,
     output: OutputFormat,
 ) -> anyhow::Result<bool> {
@@ -861,8 +862,8 @@ pub(super) async fn wait(
     canonical_uuid(&location.environment_id)?;
     canonical_uuid(&location.driver_id)?;
     let located = globals_for_message_placement(globals, EnvironmentPlacement::Local);
-    let target =
-        resolve_environment_session_target(&located, Some(&location.environment_id)).await?;
+    let target_ref = expected_environment.unwrap_or(&location.environment_id);
+    let target = resolve_environment_session_target(&located, Some(target_ref)).await?;
     let guest = Guest::admit_retained(target, location.executable).await?;
     if guest.id != location.environment_id {
         anyhow::bail!("the managed message environment was replaced");
@@ -982,7 +983,7 @@ pub(super) async fn recover_and_wait(
             message_id,
             Some(&binding.session_id),
         )?;
-        return wait(globals, message_id, timeout, output).await;
+        return wait(globals, message_id, None, timeout, output).await;
     }
     Ok(false)
 }

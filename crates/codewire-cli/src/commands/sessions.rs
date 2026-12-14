@@ -836,12 +836,16 @@ pub(crate) fn send_request(args: &SendArgs) -> anyhow::Result<SendRequest> {
 pub(crate) fn wait_selection(args: &WaitArgs) -> anyhow::Result<Option<SessionSelector>> {
     if let Some(message) = &args.message {
         anyhow::ensure!(
-            args.environment.is_none()
-                && args.in_environment.is_none()
-                && args.session.is_none()
-                && args.retired_session.is_empty(),
-            "a message ID already names its session; run `cw wait --message {message}` without ENV or SESSION"
+            args.session.is_none() && args.retired_session.is_empty(),
+            "a message ID already names its session; run `cw wait --message {message}` without --session"
         );
+        // Validate that positional ENV and --in ENV are not both specified.
+        let _ = flat::select_environment(
+            "wait",
+            args.environment.clone(),
+            args.in_environment.clone(),
+            &[],
+        )?;
         return Ok(None);
     }
     select_session(
@@ -1089,23 +1093,32 @@ pub(crate) async fn handle_restart_command(
 
 pub(crate) async fn handle_wait_command(globals: &Globals, args: WaitArgs) -> anyhow::Result<()> {
     let selection = wait_selection(&args)?;
-    if let Some(message) = &args.message
-        && globals.placement.is_some()
-    {
-        anyhow::bail!(
-            "a message ID already names its session and environment; run `cw wait --message {message}` without --local or --cloud"
-        );
-    }
     let timeout = tailnet_ssh::parse_duration(&args.timeout)
         .map_err(|e| anyhow::anyhow!("invalid wait timeout: {e}"))?;
     if timeout.is_zero() {
         anyhow::bail!("wait timeout must be greater than zero");
     }
     if let Some(message) = args.message {
+        let expected_environment = flat::select_environment(
+            "wait",
+            args.environment.clone(),
+            args.in_environment.clone(),
+            &[],
+        )?;
         #[cfg(unix)]
-        return agents::wait_agent_message(globals, &message, timeout, args.output).await;
+        return agents::wait_agent_message(
+            globals,
+            &message,
+            expected_environment.as_deref(),
+            timeout,
+            args.output,
+        )
+        .await;
         #[cfg(not(unix))]
-        anyhow::bail!("managed message waiting currently requires Linux or macOS");
+        {
+            let _ = expected_environment;
+            anyhow::bail!("managed message waiting currently requires Linux or macOS");
+        }
     }
     let selection = selection.context("wait needs --session or --message")?;
     let (target, initial) = resolve_selected_session(globals, &selection.values()).await?;
@@ -1182,7 +1195,7 @@ async fn attach_host_environment_session(
     mode: attach_mode::TerminalMode,
     plain: bool,
     raw_output: bool,
-    ansi: &mut LogsAnsiFilter,
+    filter: &mut LogsOutputFilter,
     screen: &mut SessionScreen,
     lost_output: &mut u64,
 ) -> anyhow::Result<AttachExit> {
@@ -1223,7 +1236,10 @@ async fn attach_host_environment_session(
                             }
                             write_session_output(&mut std::io::stdout(), &chunk.data, true)?;
                         } else {
-                            write_session_output(&mut std::io::stdout(), &ansi.strip(&chunk.data), true)?;
+                            let filtered = filter.process(&chunk.data);
+                            if !filtered.is_empty() {
+                                write_session_output(&mut std::io::stdout(), &filtered, true)?;
+                            }
                         }
                         cursor=chunk.next_offset;
                     }
@@ -1231,7 +1247,7 @@ async fn attach_host_environment_session(
                         eprintln!("[cw] older output unavailable; showing retained output");
                         *lost_output += gap.retained_start_offset.saturating_sub(cursor);
                         cursor=gap.retained_start_offset;
-                        *ansi=LogsAnsiFilter::default();
+                        *filter=LogsOutputFilter::default();
                     }
                     Some(Payload::Status(status)) if (4..=7).contains(&status.state)=>return Ok(AttachExit::Terminal),
                     _=>{},
@@ -2223,7 +2239,7 @@ async fn attach_session_until_detached(
                     attach_mode::TerminalMode::for_session(&session, kind),
                     kind.plain(),
                     true,
-                    &mut LogsAnsiFilter::default(),
+                    &mut LogsOutputFilter::default(),
                     &mut screen,
                     lost_output,
                 )
@@ -2737,7 +2753,7 @@ pub(crate) async fn handle_logs_command(
     let mut replay_bytes = 0usize;
     let mut drained = false;
     let mut tail_buffer = args.tail.map(|_| Vec::new());
-    let mut ansi = LogsAnsiFilter::default();
+    let mut filter = LogsOutputFilter::default();
     let mut stdout = std::io::stdout();
     for _ in 0..MAX_REPLAY_PAGES {
         let output = target
@@ -2753,7 +2769,7 @@ pub(crate) async fn handle_logs_command(
             if let Some(buffer) = &mut tail_buffer {
                 buffer.clear();
             }
-            ansi = LogsAnsiFilter::default();
+            filter = LogsOutputFilter::default();
         }
         for chunk in output.chunks {
             replay_bytes = replay_bytes
@@ -2772,7 +2788,10 @@ pub(crate) async fn handle_logs_command(
             } else if args.raw {
                 write_session_output(&mut stdout, &chunk, true)?;
             } else {
-                write_session_output(&mut stdout, &ansi.strip(&chunk), true)?;
+                let filtered = filter.process(&chunk);
+                if !filtered.is_empty() {
+                    write_session_output(&mut stdout, &filtered, true)?;
+                }
             }
         }
         anyhow::ensure!(
@@ -2795,11 +2814,22 @@ pub(crate) async fn handle_logs_command(
         if args.raw {
             write_session_output(&mut stdout, &buffer, true)?;
         } else {
-            write_session_output(&mut stdout, &ansi.strip(&buffer), true)?;
+            let mut filtered = filter.process(&buffer);
+            if !(args.follow && !session_is_terminal(&session)) {
+                filtered.extend_from_slice(&filter.finish());
+            }
+            if !filtered.is_empty() {
+                write_session_output(&mut stdout, &filtered, true)?;
+            }
+        }
+    } else if !args.raw && !(args.follow && !session_is_terminal(&session)) {
+        let trailing = filter.finish();
+        if !trailing.is_empty() {
+            write_session_output(&mut stdout, &trailing, true)?;
         }
     }
     if args.follow && !session_is_terminal(&session) {
-        follow_session_output(&target, &session, output_offset, args.raw, ansi).await?;
+        follow_session_output(&target, &session, output_offset, args.raw, filter).await?;
     }
     Ok(())
 }
@@ -2842,23 +2872,196 @@ pub(super) struct LogsAnsiFilter {
 }
 
 impl LogsAnsiFilter {
-    pub(super) fn strip(&mut self, data: &[u8]) -> Vec<u8> {
-        let mut output = Vec::with_capacity(data.len());
+    fn push_byte(&mut self, byte: u8, output: &mut Vec<u8>) {
+        if self.csi {
+            if (0x40..=0x7e).contains(&byte) {
+                self.csi = false;
+            }
+        } else if self.escape {
+            self.escape = false;
+            self.csi = byte == b'[';
+        } else if byte == 0x1b {
+            self.escape = true;
+        } else {
+            output.push(byte);
+        }
+    }
+}
+
+const AGENT_STREAM_EVENT_PREFIX: &[u8] = b"\x1eCW_AGENT_V1 ";
+const MAX_AGENT_EVENT_LINE_BYTES: usize = 64 * 1024;
+
+/// Human-mode output filter for `cw logs` and `cw logs --follow`: strips ANSI
+/// escape sequences and renders managed-agent `\x1eCW_AGENT_V1 {...}` event
+/// lines cleanly while passing normal output through without line-buffering
+/// delay. `--raw` bypasses this filter completely.
+pub(super) struct LogsOutputFilter {
+    ansi: LogsAnsiFilter,
+    pending: Vec<u8>,
+    at_line_start: bool,
+    in_delta: bool,
+}
+
+impl Default for LogsOutputFilter {
+    fn default() -> Self {
+        Self {
+            ansi: LogsAnsiFilter::default(),
+            pending: Vec::new(),
+            at_line_start: true,
+            in_delta: false,
+        }
+    }
+}
+
+impl LogsOutputFilter {
+    pub(super) fn process(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
         for &byte in data {
-            if self.csi {
-                if (0x40..=0x7e).contains(&byte) {
-                    self.csi = false;
+            if !self.pending.is_empty() {
+                self.pending.push(byte);
+                if self.pending.len() <= AGENT_STREAM_EVENT_PREFIX.len() {
+                    if !AGENT_STREAM_EVENT_PREFIX.starts_with(&self.pending) {
+                        let buffered = std::mem::take(&mut self.pending);
+                        self.flush_plain_bytes(&buffered, &mut out);
+                    }
+                } else if byte == b'\n' || self.pending.len() >= MAX_AGENT_EVENT_LINE_BYTES {
+                    let buffered = std::mem::take(&mut self.pending);
+                    render_agent_stream_event(&buffered, &mut self.in_delta, &mut out);
+                    self.at_line_start = byte == b'\n';
                 }
-            } else if self.escape {
-                self.escape = false;
-                self.csi = byte == b'[';
-            } else if byte == 0x1b {
-                self.escape = true;
+            } else if self.at_line_start && byte == AGENT_STREAM_EVENT_PREFIX[0] {
+                self.pending.push(byte);
+                self.at_line_start = false;
             } else {
-                output.push(byte);
+                if self.in_delta && self.at_line_start && byte != b'\n' && byte != b'\r' {
+                    out.push(b'\n');
+                    self.in_delta = false;
+                }
+                self.ansi.push_byte(byte, &mut out);
+                self.at_line_start = byte == b'\n';
             }
         }
-        output
+        out
+    }
+
+    pub(super) fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.pending.is_empty() {
+            let buffered = std::mem::take(&mut self.pending);
+            if buffered.starts_with(AGENT_STREAM_EVENT_PREFIX) {
+                render_agent_stream_event(&buffered, &mut self.in_delta, &mut out);
+            } else {
+                self.flush_plain_bytes(&buffered, &mut out);
+            }
+        }
+        if self.in_delta {
+            out.push(b'\n');
+            self.in_delta = false;
+        }
+        out
+    }
+
+    fn flush_plain_bytes(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        if self.in_delta {
+            out.push(b'\n');
+            self.in_delta = false;
+        }
+        for &byte in bytes {
+            self.ansi.push_byte(byte, out);
+            self.at_line_start = byte == b'\n';
+        }
+    }
+}
+
+fn render_agent_stream_event(line: &[u8], in_delta: &mut bool, out: &mut Vec<u8>) {
+    let Some(rest) = line.strip_prefix(AGENT_STREAM_EVENT_PREFIX) else {
+        return;
+    };
+    let trimmed = rest.trim_ascii_end();
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+        return;
+    };
+    match payload.get("t").and_then(serde_json::Value::as_str) {
+        Some("delta") => {
+            if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+            {
+                out.extend_from_slice(text.as_bytes());
+                *in_delta = !text.ends_with('\n');
+            }
+        }
+        Some("tool_start") => {
+            let label = payload
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let kind = payload
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(display) = label.or(kind) {
+                if *in_delta {
+                    out.push(b'\n');
+                    *in_delta = false;
+                }
+                out.extend_from_slice(format!("[tool] {display}\n").as_bytes());
+            }
+        }
+        Some("tool_end") => {
+            let ok = payload
+                .get("ok")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if !ok {
+                let label = payload
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let summary = payload
+                    .get("summary")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if *in_delta {
+                    out.push(b'\n');
+                    *in_delta = false;
+                }
+                match (label, summary) {
+                    (Some(label), Some(summary)) => {
+                        out.extend_from_slice(
+                            format!("[tool error] {label}: {summary}\n").as_bytes(),
+                        );
+                    }
+                    (Some(detail), None) | (None, Some(detail)) => {
+                        out.extend_from_slice(format!("[tool error] {detail}\n").as_bytes());
+                    }
+                    (None, None) => {
+                        out.extend_from_slice(b"[tool error]\n");
+                    }
+                }
+            }
+        }
+        Some("turn_end") => {
+            let error = payload
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(error) = error {
+                if *in_delta {
+                    out.push(b'\n');
+                    *in_delta = false;
+                }
+                out.extend_from_slice(format!("[turn error] {error}\n").as_bytes());
+            } else if *in_delta {
+                out.push(b'\n');
+                *in_delta = false;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2891,12 +3094,12 @@ async fn follow_session_output(
     session: &EnvironmentSessionView,
     mut output_offset: u64,
     raw_output: bool,
-    ansi: LogsAnsiFilter,
+    filter: LogsOutputFilter,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
-    let mut ansi = ansi;
+    let mut filter = filter;
     #[cfg(not(unix))]
-    let _ = ansi;
+    let _ = filter;
     let mut reconnect_budget = AttachmentReconnectBudget::default();
     let mut pacing = super::tailnet_shell::ReconnectPacing::default();
     let mut input_stream = InputStream::default();
@@ -2912,7 +3115,7 @@ async fn follow_session_output(
                     attach_mode::TerminalMode::OutputOnly,
                     false,
                     raw_output,
-                    &mut ansi,
+                    &mut filter,
                     &mut SessionScreen::new(false),
                     &mut lost_output,
                 )

@@ -448,11 +448,11 @@ async fn session_commands_refuse_missing_contradictory_or_retired_selectors_befo
         ),
         (
             vec!["cw", "wait", "--in", "app", "--session", "coding", "--message", "task-id"],
-            "a message ID already names its session; run `cw wait --message task-id` without ENV or SESSION",
+            "a message ID already names its session; run `cw wait --message task-id` without --session",
         ),
         (
-            vec!["cw", "--cloud", "wait", "--message", "task-id"],
-            "a message ID already names its session and environment; run `cw wait --message task-id` without --local or --cloud",
+            vec!["cw", "wait", "app", "--in", "app", "--message", "task-id"],
+            "name the environment once: `cw wait ENV` or `cw wait --in ENV`, not both",
         ),
         (
             vec!["cw", "shell", "app", "--in", "app"],
@@ -838,7 +838,62 @@ async fn wait_for_a_message_explains_that_its_id_names_the_session() {
     let error = handle_wait_command(&no_placement(), args).await.unwrap_err();
     assert_eq!(
         error.to_string(),
-        "a message ID already names its session; run `cw wait --message task-id` without ENV or SESSION"
+        "a message ID already names its session; run `cw wait --message task-id` without --session"
+    );
+}
+
+#[tokio::test]
+async fn wait_for_a_message_accepts_cloud_placement_and_optional_env() {
+    for argv in [
+        vec!["cw", "--cloud", "wait", "--message", "not-a-uuid"],
+        vec!["cw", "--local", "wait", "--message", "not-a-uuid"],
+        vec!["cw", "wait", "builder", "--message", "not-a-uuid"],
+        vec!["cw", "--cloud", "wait", "builder", "--message", "not-a-uuid"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        let globals = Globals {
+            placement: cli.placement().unwrap(),
+            ..no_placement()
+        };
+        let Command::Wait(args) = cli.command else {
+            panic!("wait expected for {argv:?}");
+        };
+        assert!(
+            wait_selection(&args).unwrap().is_none(),
+            "wait_selection should accept {argv:?}"
+        );
+        let error = handle_wait_command(&globals, args).await.unwrap_err();
+        assert!(
+            error.to_string().contains("managed message \"not-a-uuid\" not found"),
+            "expected flag validation to pass and reach message lookup for {argv:?}, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn logs_output_filter_renders_managed_agent_events_across_chunks_and_strips_ansi() {
+    let mut filter = crate::commands::sessions::LogsOutputFilter::default();
+    let mut rendered = Vec::new();
+    let chunks: &[&[u8]] = &[
+        b"\x1b[32mcw agent driver: ready\x1b[0m\n",
+        b"\x1eCW_AG",
+        b"ENT_V1 {\"v\":1,\"t\":\"turn_start\",\"msg\":\"m1\"}\n",
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"usage\",\"used\":100,\"size\":2000}\n",
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"m1\",\"text\":\"Hello \"}\n",
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"m1\",\"text\":\"world\"}\r\n",
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"tool_start\",\"msg\":\"m1\",\"id\":\"t1\",\"kind\":\"run\",\"label\":\"Ran cargo test\"}\n",
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"tool_end\",\"msg\":\"m1\",\"id\":\"t1\",\"ok\":true,\"summary\":\"ok\"}\n",
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"tool_end\",\"msg\":\"m1\",\"id\":\"t2\",\"label\":\"Ran build\",\"ok\":false,\"summary\":\"exit 1\"}\n",
+        b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"turn_end\",\"msg\":\"m1\",\"state\":\"completed\"}\n",
+    ];
+    for chunk in chunks {
+        rendered.extend_from_slice(&filter.process(chunk));
+    }
+    rendered.extend_from_slice(&filter.finish());
+    let text = String::from_utf8(rendered).expect("utf-8");
+    assert_eq!(
+        text,
+        "cw agent driver: ready\nHello world\n[tool] Ran cargo test\n[tool error] Ran build: exit 1\n"
     );
 }
 

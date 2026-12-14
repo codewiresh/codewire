@@ -1124,19 +1124,23 @@ async fn moved(
 pub(super) async fn wait(
     globals: &Globals,
     message: &str,
+    expected_environment: Option<&str>,
     timeout: Duration,
     output: OutputFormat,
 ) -> anyhow::Result<bool> {
+    if globals.placement == Some(EnvironmentPlacement::Local) {
+        return Ok(false);
+    }
     let Some(location) = read_optional::<MessageLocation>(&location_path(message)?)? else {
         return Ok(false);
     };
     let located = globals_for_message_placement(globals, EnvironmentPlacement::Platform);
-    let target =
-        resolve_environment_session_target(&located, Some(&location.environment_id)).await?;
+    let target_ref = expected_environment.unwrap_or(&location.environment_id);
+    let target = resolve_environment_session_target(&located, Some(target_ref)).await?;
     let (org, env, client) = platform(&target)?;
     anyhow::ensure!(
         org == location.org_id && env == location.environment_id,
-        "selected platform differs from saved managed message"
+        "selected platform or environment differs from saved managed message"
     );
     wait_location(location, client, timeout, output).await?;
     Ok(true)

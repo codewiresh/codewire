@@ -1963,15 +1963,19 @@ fn format_managed_attention(entry: &ManagedAttention) -> String {
 pub(crate) async fn wait_agent_message(
     globals: &Globals,
     message_id: &str,
+    expected_environment: Option<&str>,
     timeout: Duration,
     output: OutputFormat,
 ) -> anyhow::Result<()> {
     let message_id = canonical_uuid(message_id).map_err(|_| not_a_managed_message(message_id))?;
-    if platform_host::wait(globals, &message_id, timeout, output).await? {
+    if platform_host::wait(globals, &message_id, expected_environment, timeout, output).await? {
         return Ok(());
     }
-    if native_host::wait(globals, &message_id, timeout, output).await? {
+    if native_host::wait(globals, &message_id, expected_environment, timeout, output).await? {
         return Ok(());
+    }
+    if globals.placement == Some(EnvironmentPlacement::Platform) {
+        return Err(not_a_managed_message(&message_id));
     }
     let Some((environment, dir)) = find_message(&message_id)? else {
         if native_host::recover_and_wait(globals, &message_id, timeout, output).await? {

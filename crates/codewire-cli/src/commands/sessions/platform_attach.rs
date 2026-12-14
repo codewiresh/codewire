@@ -225,6 +225,7 @@ struct AttachLoop {
     mode: TerminalMode,
     kind: AttachKind,
     raw_output: bool,
+    filter: LogsOutputFilter,
     decoder: AttachNavigationDecoder,
     output_offset: u64,
     stdin_closed: bool,
@@ -246,6 +247,7 @@ impl AttachLoop {
             mode,
             kind,
             raw_output,
+            filter: LogsOutputFilter::default(),
             decoder: AttachNavigationDecoder::new(kind.plain()),
             output_offset: start_offset,
             stdin_closed: !mode.takes_terminal(),
@@ -264,6 +266,12 @@ impl AttachLoop {
         let event = match event {
             Ok(Some(event)) => event,
             Ok(None) => {
+                if !self.raw_output {
+                    let trailing = self.filter.finish();
+                    if !trailing.is_empty() {
+                        write_session_output(io.stdout, &trailing, true)?;
+                    }
+                }
                 if self.terminal && self.mode.takes_terminal() {
                     self.output_open = false;
                     return Ok(None);
@@ -291,13 +299,21 @@ impl AttachLoop {
                 let _ = io.stderr.flush();
                 *io.lost_output += gap.retained_start_offset.saturating_sub(self.output_offset);
                 self.output_offset = gap.retained_start_offset;
+                self.filter = LogsOutputFilter::default();
             }
             Some(codewire_client::attach_session_response::Event::Output(output)) => {
                 if self.raw_output && self.mode.takes_terminal() {
                     io.screen.observe(&output.data);
                 }
                 sizes.output(output.next_offset);
-                write_session_output(io.stdout, &output.data, self.raw_output)?;
+                if self.raw_output {
+                    write_session_output(io.stdout, &output.data, true)?;
+                } else {
+                    let filtered = self.filter.process(&output.data);
+                    if !filtered.is_empty() {
+                        write_session_output(io.stdout, &filtered, true)?;
+                    }
+                }
                 self.output_offset = output.next_offset;
             }
             Some(codewire_client::attach_session_response::Event::Status(status))
@@ -308,6 +324,12 @@ impl AttachLoop {
             {
                 send_stream_status(input, io.input_stream, &status, io.stderr).await;
                 self.terminal = true;
+                if !self.raw_output {
+                    let trailing = self.filter.finish();
+                    if !trailing.is_empty() {
+                        write_session_output(io.stdout, &trailing, true)?;
+                    }
+                }
                 // A shell or foreground run ends with its program, as `ssh`
                 // does; only `cw attach` at a terminal offers a restart.
                 if self.kind.ends_with_program(self.mode.takes_terminal()) {
