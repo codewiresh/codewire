@@ -841,7 +841,7 @@
         startRow.label.textContent = WAKING;
       }
     }
-    if ((detail.starting === true || detail.waking === true) && (ended || !startRow) && !section.hidden && !retrying) {
+    if ((detail.starting === true || detail.waking === true) && (ended || (!startRow && !isColdStart)) && !section.hidden && !retrying) {
       activateStart(detail.waking === true);
       return;
     }
