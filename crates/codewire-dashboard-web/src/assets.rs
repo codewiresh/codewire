@@ -56,6 +56,7 @@ pub(crate) const UMAMI_TRACKER_SCRIPT_PATH: &str = "/assets/codewire/umami-track
 pub(crate) const THEME_SCRIPT_PATH: &str = "/assets/codewire/theme-v1.js";
 pub(crate) const ORGANIZATIONS_SCRIPT_PATH: &str = "/assets/codewire/organizations-v1.js";
 pub(crate) const ENVIRONMENTS_SCRIPT_PATH: &str = "/assets/codewire/environments-v2.js";
+pub(crate) const SANDBOX_SETTINGS_SCRIPT_PATH: &str = "/assets/codewire/sandbox-settings-v2.js";
 pub(crate) const TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/terminal-v1.js";
 pub(crate) const DURABLE_TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/durable-terminal-v3.js";
 pub(crate) const TERMINAL_PROTOCOL_SCRIPT_PATH: &str = "/assets/codewire/terminal-protocol-v1.js";
@@ -300,7 +301,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ),
     (ENVIRONMENTS_SCRIPT_PATH, JS, ENVIRONMENTS_SCRIPT.as_bytes()),
     (
-        "/assets/codewire/sandbox-settings-v1.js",
+        SANDBOX_SETTINGS_SCRIPT_PATH,
         JS,
         SANDBOX_SETTINGS_SCRIPT.as_bytes(),
     ),
@@ -1535,5 +1536,36 @@ mod tests {
                 "suspend-screen.js missing {marker}"
             );
         }
+    }
+
+    #[test]
+    fn sandbox_settings_script_uses_bumped_asset_path_and_waits_for_htmx_init() {
+        let terminal_html = include_str!("../templates/terminal.html");
+        let environments_html = include_str!("../templates/organization-environments.html");
+        assert_eq!(
+            SANDBOX_SETTINGS_SCRIPT_PATH,
+            "/assets/codewire/sandbox-settings-v2.js"
+        );
+        for (name, html) in [
+            ("terminal.html", terminal_html),
+            ("organization-environments.html", environments_html),
+        ] {
+            assert!(
+                html.contains(&format!(r#"src="{SANDBOX_SETTINGS_SCRIPT_PATH}""#)),
+                "{name} must reference SANDBOX_SETTINGS_SCRIPT_PATH"
+            );
+            assert!(
+                !html.contains("/assets/codewire/sandbox-settings-v1.js"),
+                "{name} must not reference stale immutable sandbox-settings-v1.js"
+            );
+        }
+        assert!(
+            SANDBOX_SETTINGS_SCRIPT.contains("document.addEventListener(\"DOMContentLoaded\""),
+            "sandbox-settings.js must wait for DOMContentLoaded before opening ?edit=1"
+        );
+        assert!(
+            SANDBOX_SETTINGS_SCRIPT.contains("window.htmx?.process(dialog);"),
+            "sandbox-settings.js must ensure htmx processed #sandbox-ports before opening"
+        );
     }
 }

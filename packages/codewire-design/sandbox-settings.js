@@ -747,9 +747,20 @@
       params.delete("edit");
       const query = params.toString();
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
-      window.requestAnimationFrame(() => {
+      const openEditDialog = () => {
+        window.htmx?.process(dialog);
         document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog } }));
-      });
+      };
+      // htmx parses its config and processes the DOM on DOMContentLoaded.
+      // Deferring until DOMContentLoaded guarantees codewire:dialog-open
+      // fires after htmx has bound the dialog's hx-get trigger.
+      if (document.readyState === "complete") {
+        window.requestAnimationFrame(openEditDialog);
+      } else {
+        document.addEventListener("DOMContentLoaded", () => {
+          window.requestAnimationFrame(openEditDialog);
+        }, { once: true });
+      }
     }
   }
 })();

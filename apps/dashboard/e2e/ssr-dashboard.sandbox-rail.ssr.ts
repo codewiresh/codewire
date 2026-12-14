@@ -1459,3 +1459,102 @@ test("sidebar rail SWR cache evicts stale entry when rail transitions to empty s
 
   expect(await page.evaluate((k) => window.sessionStorage.getItem(k), key)).toBeNull();
 });
+
+test("sidebar more menu Edit Sandbox loads settings cleanly for both active and non-active Sandboxes (#7832)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const dashboardJs = readFileSync(new URL("../../../packages/codewire-design/dashboard.js", import.meta.url), "utf8");
+  const sandboxSettingsJs = readFileSync(new URL("../../../packages/codewire-design/sandbox-settings.js", import.meta.url), "utf8");
+  const activeId = "00000000-0000-0000-0000-000000000001";
+  const otherId = "00000000-0000-0000-0000-000000000002";
+  const settingsRequests: string[] = [];
+
+  const renderDetailPage = (envId: string) => `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+    <script src="${origin}/__test__/htmx.js" defer></script>
+    <script src="${origin}/__test__/dashboard.js" defer></script>
+    <script src="${origin}/__test__/sandbox-settings.js" defer></script>
+    <script type="module" src="${origin}/__test__/slow-module.js"></script>
+  </head>
+  <body data-route="sandbox-detail">
+    <div data-dashboard-app>
+      <nav>
+        <section class="cw-console-sandboxes" data-rail-slug="example-org">
+          <div data-sandbox-rail>
+            <ul class="cw-rail-list">
+              <li class="cw-rail-item" data-rail-sandbox-id="${activeId}" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-can-stop="true">
+                <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for quiet-mesa">...</button>
+              </li>
+              <li class="cw-rail-item" data-rail-sandbox-id="${otherId}" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-can-stop="true">
+                <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for amber-loop">...</button>
+              </li>
+            </ul>
+          </div>
+        </section>
+      </nav>
+      <dialog data-dialog id="sandbox-ports" hx-get="/example-org/${envId}/_fragments/sandbox-settings" hx-trigger="codewire:dialog-open" hx-target="#sandbox-settings-content">
+        <header class="cw-dialog-header">
+          <h2 id="sandbox-ports-title" tabindex="-1" data-workspace-settings-title>Edit Sandbox</h2>
+          <button type="button" data-dialog-close aria-label="Close">Close</button>
+        </header>
+        <div id="sandbox-settings-content"><p>Loading Sandbox settings…</p></div>
+      </dialog>
+    </div>
+  </body>
+</html>`;
+
+  await page.route(`${origin}/__test__/htmx.js`, (route) =>
+    route.fulfill({ status: 200, contentType: "application/javascript", body: HTMX_SCRIPT }));
+  await page.route(`${origin}/__test__/dashboard.js`, (route) =>
+    route.fulfill({ status: 200, contentType: "application/javascript", body: dashboardJs }));
+  await page.route(`${origin}/__test__/sandbox-settings.js`, (route) =>
+    route.fulfill({ status: 200, contentType: "application/javascript", body: sandboxSettingsJs }));
+  await page.route(`${origin}/__test__/slow-module.js`, async (route) => {
+    // Mirrors terminal.html's deferred ES module (novnc) so DOMContentLoaded
+    // completes after the first animation frame.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await route.fulfill({ status: 200, contentType: "application/javascript", body: "export const ready = true;" });
+  });
+  await page.route(`${origin}/example-org/*/_fragments/sandbox-settings`, (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    settingsRequests.push(pathname);
+    const id = pathname.split("/")[2];
+    return route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<div data-workspace-settings-overview>Loaded settings for ${id}</div>`,
+    });
+  });
+  await page.route(`${origin}/example-org/${activeId}/*`, (route) => {
+    if (route.request().url().includes("_fragments")) return route.fallback();
+    return route.fulfill({ status: 200, contentType: "text/html", body: renderDetailPage(activeId) });
+  });
+  await page.route(`${origin}/example-org/${otherId}/*`, (route) => {
+    if (route.request().url().includes("_fragments")) return route.fallback();
+    return route.fulfill({ status: 200, contentType: "text/html", body: renderDetailPage(otherId) });
+  });
+
+  // 1. Active Sandbox: sidebar ... -> Edit opens #sandbox-ports and loads settings.
+  await page.goto(`${origin}/example-org/${activeId}/`, { waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: "More actions for quiet-mesa" }).click();
+  await page.locator("#rail-menu-popover").getByRole("menuitem", { name: /^Edit/ }).click();
+  await expect(page.locator("#sandbox-ports")).toBeVisible();
+  await expect(page.locator("#sandbox-settings-content")).toContainText(`Loaded settings for ${activeId}`);
+  await page.locator("#sandbox-ports [data-dialog-close]").click();
+  await expect(page.locator("#sandbox-ports")).toBeHidden();
+
+  // 2. Non-active Sandbox: sidebar ... -> Edit navigates to ?edit=1 and waits
+  // for DOMContentLoaded (after htmx initializes) before opening #sandbox-ports.
+  await page.getByRole("button", { name: "More actions for amber-loop" }).click();
+  await page.locator("#rail-menu-popover").getByRole("menuitem", { name: /^Edit/ }).click();
+  await page.waitForURL(`${origin}/example-org/${otherId}/`);
+  await expect(page.locator("#sandbox-ports")).toBeVisible();
+  await expect(page.locator("#sandbox-settings-content")).toContainText(`Loaded settings for ${otherId}`);
+  expect(settingsRequests).toEqual([
+    `/example-org/${activeId}/_fragments/sandbox-settings`,
+    `/example-org/${otherId}/_fragments/sandbox-settings`,
+  ]);
+});
