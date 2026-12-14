@@ -144,6 +144,13 @@ def is_not_found_error(exc: BaseException) -> bool:
     return isinstance(exc, NotFoundError)
 
 
+def is_idempotent_delete_error(exc: BaseException) -> bool:
+    """Return True for 404 (already gone) or 409 (destroying in progress)."""
+    if getattr(exc, "status", None) == 409:
+        return True
+    return is_not_found_error(exc)
+
+
 def is_timeout_error(exc: BaseException) -> bool:
     """Return True when ``exc`` represents a Codewire timeout error."""
     if isinstance(exc, TimeoutError):

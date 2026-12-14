@@ -5,9 +5,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib
+import io
 import os
 import posixpath
+import shlex
+import stat
 import sys
+import tarfile
 import tempfile
 import types
 import unittest
@@ -30,8 +34,8 @@ class FakeCodewireError(Exception):
 @dataclass
 class FakeCommandResult:
     exit_code: int
-    stdout: str
-    stderr: str
+    stdout: str = ""
+    stderr: str = ""
 
 
 @dataclass
@@ -53,11 +57,17 @@ class FakeTaskEnvConfig:
 
 
 class FakeSandboxCommands:
+    """In-memory command runner supporting staged file/tar transfer commands."""
+
     def __init__(self, sandbox: FakeSandbox) -> None:
         self._sandbox = sandbox
         self.calls: list[dict[str, Any]] = []
-        self.next_result: FakeCommandResult = FakeCommandResult(0, "ok\n", "")
+        self.next_result: FakeCommandResult | None = None
         self.next_error: BaseException | None = None
+
+    def _host_path(self, remote_path: str) -> Path:
+        norm = posixpath.normpath(remote_path)
+        return self._sandbox.fs_root / norm.lstrip("/")
 
     def run(
         self,
@@ -73,104 +83,136 @@ class FakeSandboxCommands:
             err = self.next_error
             self.next_error = None
             raise err
-        return self.next_result
+        if self.next_result is not None:
+            res = self.next_result
+            self.next_result = None
+            return res
+
+        if isinstance(cmd, str):
+            if "mv -f -- " in cmd:
+                parts = shlex.split(cmd.split("mv -f -- ", 1)[1])
+                src = self._host_path(parts[0])
+                dst = self._host_path(parts[1])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.replace(dst)
+                return FakeCommandResult(0)
+
+            if cmd.startswith("cp -f -- "):
+                parts = shlex.split(cmd[len("cp -f -- ") :])
+                src = self._host_path(parts[0])
+                dst = self._host_path(parts[1])
+                if not src.is_file():
+                    return FakeCommandResult(1, stderr=f"cp: cannot stat '{parts[0]}': No such file")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+                return FakeCommandResult(0)
+
+            if "tar -xzf " in cmd:
+                tokens = shlex.split(cmd.split("tar -xzf ", 1)[1])
+                archive_host = self._host_path(tokens[0])
+                target_host = self._host_path(tokens[tokens.index("-C") + 1])
+                target_host.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(archive_host, "r:gz") as tf:
+                    tf.extractall(path=target_host, filter="data")
+                return FakeCommandResult(0)
+
+            if cmd.startswith("tar -czf "):
+                tokens = shlex.split(cmd[len("tar -czf ") :])
+                archive_host = self._host_path(tokens[0])
+                source_host = self._host_path(tokens[tokens.index("-C") + 1])
+                if not source_host.is_dir():
+                    return FakeCommandResult(2, stderr=f"tar: {source_host}: No such file or directory")
+                archive_host.parent.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(archive_host, "w:gz") as tf:
+                    tf.add(source_host, arcname=".")
+                return FakeCommandResult(0)
+
+            if cmd.startswith("rm -f -- "):
+                parts = shlex.split(cmd[len("rm -f -- ") :])
+                for p in parts:
+                    hp = self._host_path(p)
+                    if hp.exists() or hp.is_symlink():
+                        hp.unlink()
+                return FakeCommandResult(0)
+
+        return FakeCommandResult(0, "ok\n", "")
 
 
 class FakeSandboxFiles:
-    def __init__(self) -> None:
-        self.files: dict[str, bytes] = {}
-        self.dirs: set[str] = {"/", "/workspace"}
-        self.symlinks: set[str] = set()
-        self.write_many_calls: list[list[tuple[str, bytes]]] = []
-        self.write_calls: list[tuple[str, bytes]] = []
-        self.extra_list_entries: dict[str, list[dict[str, Any]]] = {}
+    """In-memory FileService confined to /workspace (matching Codewire server behavior)."""
 
-    def make_dir(self, path: str) -> None:
-        norm = posixpath.normpath(path)
-        self.dirs.add(norm)
-        parent = posixpath.dirname(norm)
-        while parent and parent not in self.dirs:
-            self.dirs.add(parent)
-            parent = posixpath.dirname(parent)
+    def __init__(self, fs_root: Path) -> None:
+        self._fs_root = fs_root
+        (fs_root / "workspace").mkdir(parents=True, exist_ok=True)
+        self.write_calls: list[tuple[str, bytes]] = []
+        self.read_calls: list[str] = []
+        self.remove_calls: list[str] = []
+
+    def _resolve_workspace_path(self, remote_path: str) -> Path:
+        norm = posixpath.normpath(remote_path)
+        if norm != "/workspace" and not norm.startswith("/workspace/"):
+            raise FakeCodewireError(
+                403,
+                f"path outside /workspace is refused: {remote_path}",
+                reason="PATH_OUTSIDE_WORKSPACE",
+            )
+        return self._fs_root / norm.lstrip("/")
 
     def write(self, path: str, data: str | bytes) -> None:
+        target = self._resolve_workspace_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
         raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-        norm = posixpath.normpath(path)
-        self.make_dir(posixpath.dirname(norm))
-        self.files[norm] = raw
-        self.write_calls.append((norm, raw))
-
-    def write_many(self, pairs: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
-        self.write_many_calls.append(list(pairs))
-        out = []
-        for path, data in pairs:
-            norm = posixpath.normpath(path)
-            self.make_dir(posixpath.dirname(norm))
-            self.files[norm] = bytes(data)
-            out.append({"path": norm, "size": len(data)})
-        return out
+        target.write_bytes(raw)
+        self.write_calls.append((posixpath.normpath(path), raw))
 
     def read_bytes(self, path: str) -> bytes:
-        norm = posixpath.normpath(path)
-        if norm not in self.files:
-            raise FakeCodewireError(404, f"missing: {norm}", reason="FILE_NOT_FOUND")
-        return self.files[norm]
+        target = self._resolve_workspace_path(path)
+        if not target.is_file():
+            raise FakeCodewireError(404, f"missing: {path}", reason="FILE_NOT_FOUND")
+        self.read_calls.append(posixpath.normpath(path))
+        return target.read_bytes()
 
-    def list(self, path: str = "/") -> list[dict[str, Any]]:
-        norm = posixpath.normpath(path)
-        if norm in self.extra_list_entries:
-            return list(self.extra_list_entries[norm])
-        entries: dict[str, dict[str, Any]] = {}
-        prefix = "/" if norm == "/" else norm + "/"
-        for d in sorted(self.dirs):
-            if d.startswith(prefix) and d != norm:
-                rest = d[len(prefix) :]
-                child = rest.split("/", 1)[0]
-                if child and child not in entries:
-                    entries[child] = {
-                        "name": child,
-                        "size": 0,
-                        "is_dir": True,
-                        "is_symlink": False,
-                    }
-        for f, content in sorted(self.files.items()):
-            if f.startswith(prefix):
-                rest = f[len(prefix) :]
-                if "/" not in rest:
-                    entries[rest] = {
-                        "name": rest,
-                        "size": len(content),
-                        "is_dir": False,
-                        "is_symlink": f in self.symlinks,
-                    }
-        return list(entries.values())
+    def remove(self, path: str, *, recursive: bool = True, force: bool = True) -> None:
+        target = self._resolve_workspace_path(path)
+        self.remove_calls.append(posixpath.normpath(path))
+        if target.is_file() or target.is_symlink():
+            target.unlink()
+        elif not force and not target.exists():
+            raise FakeCodewireError(404, f"missing: {path}", reason="FILE_NOT_FOUND")
 
 
 class FakeSandbox:
     created_calls: list[dict[str, Any]] = []
     instances: list[FakeSandbox] = []
     next_delete_error: BaseException | None = None
+    fs_base_dir: Path | None = None
 
-    def __init__(self, sandbox_id: str, create_kwargs: dict[str, Any]) -> None:
+    def __init__(self, sandbox_id: str, create_kwargs: dict[str, Any], fs_root: Path) -> None:
         self.id = sandbox_id
         self.create_kwargs = create_kwargs
+        self.fs_root = fs_root
         self.commands = FakeSandboxCommands(self)
-        self.files = FakeSandboxFiles()
+        self.files = FakeSandboxFiles(fs_root)
         self.deleted = False
         self.stopped = False
         self.closed = False
         self.snapshots: list[str | None] = []
 
     @classmethod
-    def reset(cls) -> None:
+    def reset(cls, fs_base_dir: Path) -> None:
         cls.created_calls = []
         cls.instances = []
         cls.next_delete_error = None
+        cls.fs_base_dir = fs_base_dir
 
     @classmethod
     def create(cls, **kwargs: Any) -> FakeSandbox:
         cls.created_calls.append(dict(kwargs))
-        instance = cls(f"sb_{len(cls.instances) + 1}", dict(kwargs))
+        idx = len(cls.instances) + 1
+        assert cls.fs_base_dir is not None
+        fs_root = cls.fs_base_dir / f"sb_{idx}"
+        fs_root.mkdir(parents=True, exist_ok=True)
+        instance = cls(f"sb_{idx}", dict(kwargs), fs_root)
         cls.instances.append(instance)
         return instance
 
@@ -271,9 +313,9 @@ class ConfigTests(unittest.TestCase):
 
 class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        FakeSandbox.reset()
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name)
+        FakeSandbox.reset(self.tmp_path / "fake_sandboxes")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -377,13 +419,24 @@ class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sandbox.deleted)
         self.assertTrue(sandbox.closed)
 
-    async def test_stop_delete_ignores_not_found(self) -> None:
+    async def test_stop_delete_ignores_404_and_409_destroying(self) -> None:
+        for status in (404, 409):
+            env = self._make_env()
+            await env.start()
+            sandbox = FakeSandbox.instances[-1]
+            FakeSandbox.next_delete_error = FakeCodewireError(status, "already gone or destroying")
+
+            await env.stop(delete=True)
+            self.assertTrue(sandbox.closed)
+
+    async def test_stop_delete_reraises_500_and_closes(self) -> None:
         env = self._make_env()
         await env.start()
         sandbox = FakeSandbox.instances[0]
-        FakeSandbox.next_delete_error = FakeCodewireError(404, "already gone")
+        FakeSandbox.next_delete_error = FakeCodewireError(500, "internal error")
 
-        await env.stop(delete=True)
+        with self.assertRaises(FakeCodewireError):
+            await env.stop(delete=True)
         self.assertTrue(sandbox.closed)
 
     async def test_exec_requires_running_sandbox_and_maps_timeouts(self) -> None:
@@ -397,63 +450,118 @@ class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await env.exec("sleep 999", timeout_sec=1)
 
-    async def test_upload_and_download_single_file(self) -> None:
+    async def test_upload_and_download_single_file_inside_and_outside_workspace(self) -> None:
         env = self._make_env()
         await env.start()
+        sandbox = FakeSandbox.instances[0]
+
+        # Inside /workspace uses direct FileService RPC without exec.
         src = self.tmp_path / "input.txt"
         src.write_bytes(b"payload-bytes")
-
         await env.upload_file(src, "/workspace/data/input.txt")
-        self.assertEqual(FakeSandbox.instances[0].files.files["/workspace/data/input.txt"], b"payload-bytes")
+        self.assertEqual(len(sandbox.commands.calls), 0)
+        self.assertEqual(
+            (sandbox.fs_root / "workspace" / "data" / "input.txt").read_bytes(),
+            b"payload-bytes",
+        )
 
         dst = self.tmp_path / "nested" / "output.txt"
         await env.download_file("/workspace/data/input.txt", dst)
         self.assertEqual(dst.read_bytes(), b"payload-bytes")
+        self.assertEqual(len(sandbox.commands.calls), 0)
 
-    async def test_upload_dir_batches_files_creates_empty_dirs_and_blocks_symlink_escape(self) -> None:
+        # Outside /workspace (/tmp and /logs/verifier) stages via /workspace + exec.
+        probe_src = self.tmp_path / "probe.txt"
+        probe_src.write_bytes(b"outside-ws")
+        await env.upload_file(probe_src, "/tmp/probe.txt")
+        self.assertEqual((sandbox.fs_root / "tmp" / "probe.txt").read_bytes(), b"outside-ws")
+
+        reward_file = sandbox.fs_root / "logs" / "verifier" / "reward.txt"
+        reward_file.parent.mkdir(parents=True, exist_ok=True)
+        reward_file.write_bytes(b"1\n")
+        reward_dst = self.tmp_path / "dl" / "reward.txt"
+        await env.download_file("/logs/verifier/reward.txt", reward_dst)
+        self.assertEqual(reward_dst.read_bytes(), b"1\n")
+
+        leftover = list((sandbox.fs_root / "workspace").glob(".harbor-transfer-*"))
+        self.assertEqual(leftover, [])
+
+    async def test_upload_dir_preserves_permissions_supports_non_workspace_and_blocks_symlink_escape(self) -> None:
         env = self._make_env()
         await env.start()
+        sandbox = FakeSandbox.instances[0]
+
         src_dir = self.tmp_path / "upload_src"
         (src_dir / "a").mkdir(parents=True)
         (src_dir / "empty_sub").mkdir(parents=True)
         (src_dir / "a" / "one.txt").write_bytes(b"111")
-        (src_dir / "root.txt").write_bytes(b"000")
+        script = src_dir / "test.sh"
+        script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        script.chmod(0o755)
+
+        # Upload into /tests (outside /workspace) and /workspace/task.
+        await env.upload_dir(src_dir, "/tests")
+        remote_script = sandbox.fs_root / "tests" / "test.sh"
+        self.assertTrue(remote_script.is_file())
+        self.assertTrue(bool(remote_script.stat().st_mode & stat.S_IXUSR))
+        self.assertEqual((sandbox.fs_root / "tests" / "a" / "one.txt").read_bytes(), b"111")
+        self.assertTrue((sandbox.fs_root / "tests" / "empty_sub").is_dir())
 
         await env.upload_dir(src_dir, "/workspace/task")
-        files = FakeSandbox.instances[0].files
-        self.assertEqual(len(files.write_many_calls), 1)
-        self.assertEqual(files.files["/workspace/task/a/one.txt"], b"111")
-        self.assertEqual(files.files["/workspace/task/root.txt"], b"000")
-        self.assertIn("/workspace/task/empty_sub", files.dirs)
+        self.assertEqual((sandbox.fs_root / "workspace" / "task" / "a" / "one.txt").read_bytes(), b"111")
 
         # Escaping symlink is refused.
         outside = self.tmp_path / "outside.txt"
         outside.write_text("secret", encoding="utf-8")
         (src_dir / "escape.txt").symlink_to(outside)
         with self.assertRaisesRegex(ValueError, "symlink escaping"):
-            await env.upload_dir(src_dir, "/workspace/task")
+            await env.upload_dir(src_dir, "/tests")
 
-    async def test_download_dir_recursively_copies_and_blocks_traversal(self) -> None:
+        leftover = list((sandbox.fs_root / "workspace").glob(".harbor-transfer-*"))
+        self.assertEqual(leftover, [])
+
+    async def test_download_dir_recursively_copies_non_workspace_and_blocks_traversal(self) -> None:
         env = self._make_env()
         await env.start()
-        files = FakeSandbox.instances[0].files
-        files.write("/workspace/out/a.txt", b"alpha")
-        files.write("/workspace/out/sub/b.txt", b"beta")
-        files.write("/workspace/out/link.txt", b"ignored")
-        files.symlinks.add("/workspace/out/link.txt")
+        sandbox = FakeSandbox.instances[0]
+
+        remote_out = sandbox.fs_root / "logs" / "verifier"
+        (remote_out / "sub").mkdir(parents=True)
+        (remote_out / "reward.txt").write_bytes(b"1\n")
+        (remote_out / "sub" / "details.json").write_bytes(b'{"ok":true}')
 
         dst = self.tmp_path / "downloaded"
-        await env.download_dir("/workspace/out", dst)
-        self.assertEqual((dst / "a.txt").read_bytes(), b"alpha")
-        self.assertEqual((dst / "sub" / "b.txt").read_bytes(), b"beta")
-        self.assertFalse((dst / "link.txt").exists())
+        await env.download_dir("/logs/verifier", dst)
+        self.assertEqual((dst / "reward.txt").read_bytes(), b"1\n")
+        self.assertEqual((dst / "sub" / "details.json").read_bytes(), b'{"ok":true}')
 
-        # Malicious remote entry name attempting directory traversal is refused.
-        files.extra_list_entries["/workspace/evil"] = [
-            {"name": "../pwned.txt", "size": 3, "is_dir": False, "is_symlink": False}
-        ]
-        with self.assertRaisesRegex(ValueError, "Unsafe remote entry name"):
-            await env.download_dir("/workspace/evil", self.tmp_path / "safe_dst")
+        # Malicious tar archive attempting directory traversal is refused by filter="data".
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            evil = tarfile.TarInfo(name="../pwned.txt")
+            evil_data = b"bad"
+            evil.size = len(evil_data)
+            tf.addfile(evil, io.BytesIO(evil_data))
+
+            good = tarfile.TarInfo(name="safe.txt")
+            good_data = b"ok"
+            good.size = len(good_data)
+            tf.addfile(good, io.BytesIO(good_data))
+        malicious_bytes = buf.getvalue()
+
+        def _fake_pack(cmd: Any, **kwargs: Any) -> FakeCommandResult:
+            tokens = shlex.split(cmd[len("tar -czf ") :])
+            sandbox.files.write(tokens[0], malicious_bytes)
+            return FakeCommandResult(0)
+
+        sandbox.commands.run = _fake_pack  # type: ignore[method-assign]
+        safe_dst = self.tmp_path / "safe_container" / "out"
+        await env.download_dir("/logs/verifier", safe_dst)
+        self.assertEqual((safe_dst / "safe.txt").read_bytes(), b"ok")
+        self.assertFalse((self.tmp_path / "safe_container" / "pwned.txt").exists())
+
+        leftover = list((sandbox.fs_root / "workspace").glob(".harbor-transfer-*"))
+        self.assertEqual(leftover, [])
 
     async def test_concurrent_trials_run_in_parallel(self) -> None:
         envs = [
@@ -522,7 +630,6 @@ class RealHarborCompatTests(unittest.TestCase):
                 self.assertIs(compat.ExecResult, StubExecResult)
                 self.assertIs(compat.EnvironmentCapabilities, StubCapabilities)
             finally:
-                # Restore fallback modules after removing injected stub harbor package.
                 pass
 
         import codewire_harbor._compat as compat

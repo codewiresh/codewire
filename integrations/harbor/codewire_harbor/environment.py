@@ -3,41 +3,100 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import posixpath
+import shlex
+import tarfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from codewire_harbor._compat import (
     BaseEnvironment,
     EnvironmentCapabilities,
     ExecResult,
-    is_not_found_error,
+    is_idempotent_delete_error,
     is_timeout_error,
     load_codewire_sandbox_cls,
 )
 from codewire_harbor.config import CodewireEnvironmentConfig
 
-# Stay comfortably under Codewire FileService.WriteFiles limits (1,000 files / 16 MiB).
-_WRITE_MANY_MAX_FILES = 500
-_WRITE_MANY_MAX_BYTES = 12 * 1024 * 1024
+_WORKSPACE_ROOT = "/workspace"
+_TRANSFER_TIMEOUT_SEC = 600
 
 
-def _join_remote_path(base: str, rel_posix: str) -> str:
-    clean_base = base.rstrip("/") or "/"
-    clean_rel = rel_posix.lstrip("/")
-    if not clean_rel or clean_rel == ".":
-        return clean_base
-    return posixpath.join(clean_base, clean_rel)
+def _tar_pack_succeeded(
+    return_code: int | None,
+    *,
+    stdout: str | None = None,
+    stderr: str | None = None,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Accept exit 0 or GNU tar exit 1 when only changed-file warnings occurred."""
+    if return_code == 0:
+        return True
+    lines = [
+        line.strip()
+        for output in (stdout, stderr)
+        for line in (output or "").splitlines()
+        if line.strip()
+    ]
+    accepted = (
+        return_code == 1
+        and bool(lines)
+        and all(line.endswith("file changed as we read it") for line in lines)
+    )
+    if accepted and logger is not None:
+        logger.warning(
+            "tar reported files changed while packing; the archive may be "
+            "incomplete: %s",
+            "; ".join(lines),
+        )
+    return accepted
 
 
-def _validate_safe_entry_name(name: str) -> str:
-    """Reject path traversal or separator characters in remote directory entry names."""
-    if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
-        raise ValueError(f"Unsafe remote entry name refused during download: {name!r}")
-    return name
+def _validate_no_escaping_symlinks(root: Path) -> None:
+    """Refuse symlinks inside ``root`` that resolve outside ``root``."""
+    resolved_root = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current_dir = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            candidate = current_dir / name
+            if candidate.is_symlink():
+                resolved_target = candidate.resolve()
+                try:
+                    resolved_target.relative_to(resolved_root)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Refusing symlink escaping source_dir: {candidate}"
+                    ) from exc
+
+
+def _pack_dir_to_gzip_tar(source_dir: Path) -> bytes:
+    """Pack *source_dir* children into a gzipped tar archive preserving modes and symlinks."""
+    _validate_no_escaping_symlinks(source_dir)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for child in sorted(source_dir.iterdir()):
+            tar.add(child, arcname=child.name)
+    return buf.getvalue()
+
+
+def _extract_tar_bytes(data: bytes, target_dir: Path, logger: logging.Logger | None = None) -> None:
+    """Extract a tar archive into *target_dir* using the safe ``data`` filter."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        for member in tar:
+            if member.isdev():
+                continue
+            try:
+                tar.extract(member, target_dir, filter="data")
+            except tarfile.FilterError as exc:
+                if logger is not None:
+                    logger.debug("Skipping refused tar member %r: %s", member.name, exc)
 
 
 class CodewireEnvironment(BaseEnvironment):
@@ -46,6 +105,13 @@ class CodewireEnvironment(BaseEnvironment):
     All blocking calls into ``codewire`` (ConnectRPC) run via ``asyncio.to_thread``
     so Harbor can schedule high-concurrency trial bursts without stalling its
     event loop.
+
+    Codewire's ``FileService`` confines direct file RPCs (``sandbox.files.*``)
+    to ``/workspace``. Transfers outside ``/workspace`` and directory transfers
+    stage gzipped tar archives or temporary files through ``/workspace`` and
+    unpack/pack/move them via ``exec`` so permissions, symlinks, empty
+    directories, and paths such as ``/tests``, ``/logs/verifier``, and ``/tmp``
+    are handled faithfully.
     """
 
     def __init__(
@@ -213,7 +279,7 @@ class CodewireEnvironment(BaseEnvironment):
                     try:
                         sandbox.delete()
                     except Exception as exc:
-                        if not is_not_found_error(exc):
+                        if not is_idempotent_delete_error(exc):
                             raise
                 else:
                     sandbox.stop()
@@ -256,11 +322,40 @@ class CodewireEnvironment(BaseEnvironment):
             return_code=result.exit_code,
         )
 
+    def _resolve_remote_path(self, remote_path: Path | str) -> str:
+        raw = str(remote_path)
+        if posixpath.isabs(raw):
+            return posixpath.normpath(raw)
+        return posixpath.normpath(posixpath.join(self._config.working_directory, raw))
+
+    def _is_under_workspace(self, remote_path: str) -> bool:
+        norm = self._resolve_remote_path(remote_path)
+        return norm.startswith(f"{_WORKSPACE_ROOT}/")
+
+    @staticmethod
+    def _staging_path(suffix: str) -> str:
+        return f"{_WORKSPACE_ROOT}/.harbor-transfer-{uuid4().hex}{suffix}"
+
+    def _remove_staged(self, sandbox: Any, staged_path: str) -> None:
+        try:
+            remove = getattr(sandbox.files, "remove", None)
+            if callable(remove):
+                remove(staged_path, recursive=False, force=True)
+                return
+        except Exception as exc:
+            if self.logger:
+                self.logger.debug("Failed to remove staged file %r via files API: %s", staged_path, exc)
+        try:
+            sandbox.commands.run(f"rm -f -- {shlex.quote(staged_path)}", timeout=30)
+        except Exception as exc:
+            if self.logger:
+                self.logger.debug("Failed to remove staged file %r via rm: %s", staged_path, exc)
+
     async def upload_file(self, source_path: Path | str, target_path: Path | str) -> None:
         """Upload a single local file into the Codewire sandbox."""
         sandbox = self.sandbox
         local_path = Path(source_path)
-        remote_path = str(target_path)
+        resolved_target = self._resolve_remote_path(target_path)
 
         def _upload() -> None:
             if not local_path.exists():
@@ -268,33 +363,74 @@ class CodewireEnvironment(BaseEnvironment):
             if local_path.is_dir():
                 raise IsADirectoryError(f"Expected a file, got directory: {local_path}")
             data = local_path.read_bytes()
-            sandbox.files.write(remote_path, data)
+            if self._is_under_workspace(resolved_target):
+                sandbox.files.write(resolved_target, data)
+                return
+
+            staged = self._staging_path(".bin")
+            sandbox.files.write(staged, data)
+            moved = False
+            try:
+                parent = posixpath.dirname(resolved_target) or "/"
+                cmd = (
+                    f"mkdir -p {shlex.quote(parent)} && "
+                    f"mv -f -- {shlex.quote(staged)} {shlex.quote(resolved_target)}"
+                )
+                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC)
+                if res.exit_code != 0:
+                    output = res.stderr or res.stdout or "no output"
+                    raise RuntimeError(
+                        f"Failed to move uploaded file to {resolved_target!r} "
+                        f"(exit {res.exit_code}): {output}"
+                    )
+                moved = True
+            finally:
+                if not moved:
+                    self._remove_staged(sandbox, staged)
 
         await asyncio.to_thread(_upload)
 
     async def download_file(self, source_path: Path | str, target_path: Path | str) -> None:
         """Download a single file from the Codewire sandbox to the local filesystem."""
         sandbox = self.sandbox
-        remote_path = str(source_path)
+        resolved_source = self._resolve_remote_path(source_path)
         local_path = Path(target_path)
 
         def _download() -> None:
-            data = sandbox.files.read_bytes(remote_path)
+            if self._is_under_workspace(resolved_source):
+                data = sandbox.files.read_bytes(resolved_source)
+            else:
+                staged = self._staging_path(".bin")
+                try:
+                    res = sandbox.commands.run(
+                        f"cp -f -- {shlex.quote(resolved_source)} {shlex.quote(staged)}",
+                        timeout=_TRANSFER_TIMEOUT_SEC,
+                    )
+                    if res.exit_code != 0:
+                        output = res.stderr or res.stdout or "no output"
+                        raise RuntimeError(
+                            f"Failed to stage remote file {resolved_source!r} "
+                            f"(exit {res.exit_code}): {output}"
+                        )
+                    data = sandbox.files.read_bytes(staged)
+                finally:
+                    self._remove_staged(sandbox, staged)
+
             local_path.parent.mkdir(parents=True, exist_ok=True)
             local_path.write_bytes(data)
 
         await asyncio.to_thread(_download)
 
     async def upload_dir(self, source_dir: Path | str, target_dir: Path | str) -> None:
-        """Recursively upload a local directory into the Codewire sandbox.
+        """Upload a local directory via a gzipped tar archive staged in ``/workspace``.
 
-        Small files are grouped into atomic ``WriteFiles`` batches while larger
-        files stream individually through ``files.write``. Symlinks escaping
-        ``source_dir`` are refused.
+        Preserves executable permissions, in-tree symlinks, and empty directories,
+        and works for target paths outside ``/workspace`` (such as ``/tests``).
+        Symlinks escaping ``source_dir`` are refused.
         """
         sandbox = self.sandbox
         root = Path(source_dir)
-        remote_root = str(target_dir)
+        resolved_target = self._resolve_remote_path(target_dir)
 
         def _upload_tree() -> None:
             if not root.exists():
@@ -302,111 +438,58 @@ class CodewireEnvironment(BaseEnvironment):
             if not root.is_dir():
                 raise NotADirectoryError(f"Expected a directory, got: {root}")
 
-            resolved_root = root.resolve()
-            sandbox.files.make_dir(remote_root)
-
-            batch: list[tuple[str, bytes]] = []
-            batch_bytes = 0
-
-            def flush_batch() -> None:
-                nonlocal batch, batch_bytes
-                if batch:
-                    sandbox.files.write_many(batch)
-                    batch = []
-                    batch_bytes = 0
-
-            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                current_dir = Path(dirpath)
-                rel_dir = current_dir.relative_to(root)
-
-                # Guard against symlinked directories pointing outside source_dir.
-                safe_dirnames: list[str] = []
-                for dirname in sorted(dirnames):
-                    candidate = current_dir / dirname
-                    if candidate.is_symlink():
-                        resolved_target = candidate.resolve()
-                        try:
-                            resolved_target.relative_to(resolved_root)
-                        except ValueError as exc:
-                            raise ValueError(
-                                f"Refusing symlink escaping source_dir: {candidate}"
-                            ) from exc
-                        continue
-                    safe_dirnames.append(dirname)
-                dirnames[:] = safe_dirnames
-
-                if not filenames and not dirnames and rel_dir != Path("."):
-                    sandbox.files.make_dir(_join_remote_path(remote_root, rel_dir.as_posix()))
-
-                for filename in sorted(filenames):
-                    local_file = current_dir / filename
-                    if local_file.is_symlink():
-                        resolved_target = local_file.resolve()
-                        try:
-                            resolved_target.relative_to(resolved_root)
-                        except ValueError as exc:
-                            raise ValueError(
-                                f"Refusing symlink escaping source_dir: {local_file}"
-                            ) from exc
-
-                    rel_file = (rel_dir / filename).as_posix()
-                    remote_file = _join_remote_path(remote_root, rel_file)
-                    data = local_file.read_bytes()
-                    size = len(data)
-
-                    if size > _WRITE_MANY_MAX_BYTES:
-                        flush_batch()
-                        sandbox.files.write(remote_file, data)
-                        continue
-
-                    if len(batch) >= _WRITE_MANY_MAX_FILES or (batch and batch_bytes + size > _WRITE_MANY_MAX_BYTES):
-                        flush_batch()
-
-                    batch.append((remote_file, data))
-                    batch_bytes += size
-
-            flush_batch()
+            archive_bytes = _pack_dir_to_gzip_tar(root)
+            staged = self._staging_path(".tar.gz")
+            sandbox.files.write(staged, archive_bytes)
+            try:
+                cmd = (
+                    f"mkdir -p {shlex.quote(resolved_target)} && "
+                    f"tar -xzf {shlex.quote(staged)} --no-same-owner "
+                    f"-C {shlex.quote(resolved_target)}"
+                )
+                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC)
+                if res.exit_code != 0:
+                    output = res.stderr or res.stdout or "no output"
+                    raise RuntimeError(
+                        f"Failed to unpack uploaded directory into {resolved_target!r} "
+                        f"(exit {res.exit_code}): {output}"
+                    )
+            finally:
+                self._remove_staged(sandbox, staged)
 
         await asyncio.to_thread(_upload_tree)
 
     async def download_dir(self, source_dir: Path | str, target_dir: Path | str) -> None:
-        """Recursively download a remote directory from the Codewire sandbox.
+        """Download a remote directory via a gzipped tar archive staged in ``/workspace``.
 
-        Remote symlinks are skipped and path traversal entries are refused so an
-        untrusted sandbox cannot write outside ``target_dir``.
+        Works for paths outside ``/workspace`` (such as ``/logs/verifier`` and
+        ``/logs/agent``). Uses tarfile's ``data`` extraction filter so path
+        traversal entries and escaping symlinks cannot write outside ``target_dir``.
         """
         sandbox = self.sandbox
-        remote_root = str(source_dir)
+        resolved_source = self._resolve_remote_path(source_dir)
         local_root = Path(target_dir)
 
         def _download_tree() -> None:
-            local_root.mkdir(parents=True, exist_ok=True)
-            resolved_local_root = local_root.resolve()
-            stack: list[tuple[str, Path]] = [(remote_root, local_root)]
-
-            while stack:
-                current_remote, current_local = stack.pop()
-                entries = sandbox.files.list(current_remote)
-                for entry in entries:
-                    if entry.get("is_symlink"):
-                        continue
-                    entry_name = _validate_safe_entry_name(str(entry.get("name", "")))
-                    child_remote = _join_remote_path(current_remote, entry_name)
-                    child_local = current_local / entry_name
-                    resolved_child = child_local.resolve()
-                    try:
-                        resolved_child.relative_to(resolved_local_root)
-                    except ValueError as exc:
-                        raise ValueError(
-                            f"Refusing path escaping target_dir during download: {entry_name!r}"
-                        ) from exc
-
-                    if entry.get("is_dir"):
-                        child_local.mkdir(parents=True, exist_ok=True)
-                        stack.append((child_remote, child_local))
-                    else:
-                        child_local.parent.mkdir(parents=True, exist_ok=True)
-                        child_local.write_bytes(sandbox.files.read_bytes(child_remote))
+            staged = self._staging_path(".tar.gz")
+            try:
+                cmd = f"tar -czf {shlex.quote(staged)} -C {shlex.quote(resolved_source)} ."
+                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC)
+                if not _tar_pack_succeeded(
+                    res.exit_code,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    logger=self.logger,
+                ):
+                    output = res.stderr or res.stdout or "no output"
+                    raise RuntimeError(
+                        f"Failed to pack remote directory {resolved_source!r} "
+                        f"(exit {res.exit_code}): {output}"
+                    )
+                archive_bytes = sandbox.files.read_bytes(staged)
+                _extract_tar_bytes(archive_bytes, local_root, logger=self.logger)
+            finally:
+                self._remove_staged(sandbox, staged)
 
         await asyncio.to_thread(_download_tree)
 
