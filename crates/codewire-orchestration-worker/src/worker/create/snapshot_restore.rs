@@ -197,7 +197,7 @@ pub(in crate::worker) async fn apply_fork_capture_to_intent(
 /// VolumeSnapshot is deleted immediately.
 pub(super) async fn finalize_snapshot_restore(
     pool: &PgPool,
-    runtime: Option<&dyn RuntimeDriver>,
+    runtime: Option<&std::sync::Arc<dyn RuntimeDriver>>,
     authority: &ActivityAuthority,
     backend: Option<&BackendRow>,
     env: &EnvironmentRow,
@@ -224,35 +224,45 @@ pub(super) async fn finalize_snapshot_restore(
         return ephemeral_fork_id;
     }
     let placement = Placement::new(&backend.namespace);
-    if !pod_name.trim().is_empty()
-        && let Ok(log) = runtime
-            .runtime_log_since(
-                &placement,
-                pod_name,
-                snapshot_records::READ_WINDOW,
-                snapshot_records::READ_LIMIT_BYTES,
-            )
-            .await
-    {
-        let parsed = snapshot_records::read(&log);
-        match parsed.last_any_restore_outcome() {
-            Some(SnapshotRecord::Restored(record)) => {
-                tracing::info!(
-                    environment_id = %env.id,
-                    restore_generation = record.restore_generation,
-                    "environment.create: observed host-side vm-snapshot-record restored"
-                );
+    if !pod_name.trim().is_empty() {
+        // Fetching kubelet Pod logs to emit the observational restore/fallback
+        // log line adds ~700ms synchronously to `mark_running`; run it in the
+        // background so the environment transitions to `running` immediately.
+        let runtime = std::sync::Arc::clone(runtime);
+        let placement = placement.clone();
+        let pod_name = pod_name.to_owned();
+        let env_id = env.id.clone();
+        tokio::spawn(async move {
+            if let Ok(log) = runtime
+                .runtime_log_since(
+                    &placement,
+                    &pod_name,
+                    snapshot_records::READ_WINDOW,
+                    snapshot_records::READ_LIMIT_BYTES,
+                )
+                .await
+            {
+                let parsed = snapshot_records::read(&log);
+                match parsed.last_any_restore_outcome() {
+                    Some(SnapshotRecord::Restored(record)) => {
+                        tracing::info!(
+                            environment_id = %env_id,
+                            restore_generation = record.restore_generation,
+                            "environment.create: observed host-side vm-snapshot-record restored"
+                        );
+                    }
+                    Some(SnapshotRecord::Fallback(record)) => {
+                        tracing::warn!(
+                            environment_id = %env_id,
+                            restore_generation = record.restore_generation,
+                            reason = %record.reason,
+                            "environment.create: live snapshot fork fell back to cold boot"
+                        );
+                    }
+                    _ => {}
+                }
             }
-            Some(SnapshotRecord::Fallback(record)) => {
-                tracing::warn!(
-                    environment_id = %env.id,
-                    restore_generation = record.restore_generation,
-                    reason = %record.reason,
-                    "environment.create: live snapshot fork fell back to cold boot"
-                );
-            }
-            _ => {}
-        }
+        });
     }
     if !crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name)
         && let Err(error) = authority

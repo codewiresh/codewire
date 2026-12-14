@@ -33,10 +33,10 @@ use crate::sandbox::warm_pool::{WorkspaceShape, pool_revision};
 use crate::worker_config::SandboxWorkerCfg;
 
 /// Optional configuration env var for standby snapshot PVCs.
-/// Example: `"members=2,ttl_seconds=600,max_total=16"`. Set `members=0` to disable.
+/// Example: `"members=5,ttl_seconds=600,max_total=16"`. Set `members=0` to disable.
 pub const SNAPSHOT_STANDBY_PVC_SPEC_ENV: &str = "CODEWIRE_SNAPSHOT_STANDBY_PVC_SPEC";
 
-const DEFAULT_MEMBERS_PER_SNAPSHOT: usize = 2;
+const DEFAULT_MEMBERS_PER_SNAPSHOT: usize = 5;
 const MAX_MEMBERS_PER_SNAPSHOT: usize = 8;
 const DEFAULT_TTL_SECONDS: i64 = 10 * 60;
 const MIN_TTL_SECONDS: i64 = 60;

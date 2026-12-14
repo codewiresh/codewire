@@ -1892,7 +1892,7 @@ async fn run_environment_create(
                 if entered_running {
                     if let Some(fork_id) = snapshot_restore::finalize_snapshot_restore(
                         &ctx.pool,
-                        ctx.runtime.as_deref(),
+                        ctx.runtime.as_ref(),
                         authority,
                         backend.as_ref(),
                         &env,
