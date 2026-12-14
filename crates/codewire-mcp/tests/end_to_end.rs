@@ -46,6 +46,7 @@ const RAW_TOKEN: &str = "cw_0123456789abcdef0123456789abcdef0123456789abcdef0123
 #[derive(Default)]
 struct FakeUpstreamState {
     sandbox: Option<Environment>,
+    create_requests: Vec<CreateEnvironmentRequest>,
     get_polls: usize,
     files: HashMap<String, Vec<u8>>,
     sessions: HashMap<String, (EnvironmentSession, Vec<u8>)>,
@@ -143,6 +144,45 @@ fn fake_connect_router(state: Arc<Mutex<FakeUpstreamState>>) -> Router {
                         return r;
                     }
                     let req = CreateEnvironmentRequest::decode_from_slice(&body).unwrap();
+                    let Some(spec) = req.project_spec.as_option() else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"code":"invalid_argument","message":"project_spec is required"}"#,
+                        )
+                            .into_response();
+                    };
+                    if spec.schema_version != 1 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"code":"invalid_argument","message":"unsupported project_spec schema_version"}"#,
+                        )
+                            .into_response();
+                    }
+                    if spec.working_directory != "/workspace"
+                        && !spec.working_directory.starts_with("/workspace/")
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"code":"invalid_argument","message":"working_directory must be below /workspace"}"#,
+                        )
+                            .into_response();
+                    }
+                    let has_preset = req.preset_id.as_deref().is_some_and(|s| !s.is_empty())
+                        || !spec.preset.is_empty();
+                    let has_source = !spec.image.is_empty()
+                        || has_preset
+                        || !req.source_snapshot_id.is_empty();
+                    if !has_source {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"code":"invalid_argument","message":"project_spec must select a preset, image, or repository"}"#,
+                        )
+                            .into_response();
+                    }
                     let id = if req.source_snapshot_id.is_empty() {
                         "sbx_1".to_string()
                     } else {
@@ -150,17 +190,18 @@ fn fake_connect_router(state: Arc<Mutex<FakeUpstreamState>>) -> Router {
                     };
                     let env = Environment {
                         id,
-                        org_id: req.org_id,
-                        name: req.name.unwrap_or_else(|| "mcp-sandbox".into()),
+                        org_id: req.org_id.clone(),
+                        name: req.name.clone().unwrap_or_else(|| "mcp-sandbox".into()),
                         // Start in CREATING so create_sandbox exercises wait_ready polling!
                         state: EnumValue::Known(EnvironmentState::ENVIRONMENT_STATE_CREATING),
                         cpu_millicores: 2000,
                         memory_mb: 4096,
                         disk_gb: 20,
-                        labels: req.labels,
+                        labels: req.labels.clone(),
                         ..Default::default()
                     };
                     let mut guard = st.lock().unwrap();
+                    guard.create_requests.push(req);
                     guard.sandbox = Some(env.clone());
                     guard.get_polls = 0;
                     proto_ok(CreateEnvironmentResponse {
@@ -764,7 +805,7 @@ async fn full_mcp_journey_lifecycle_exec_files_sessions_ports_logs_snapshots_and
     let state = Arc::new(Mutex::new(FakeUpstreamState::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let upstream_router = fake_connect_router(state);
+    let upstream_router = fake_connect_router(Arc::clone(&state));
     let server = tokio::spawn(async move {
         axum::serve(listener, upstream_router).await.unwrap();
     });
@@ -1111,6 +1152,27 @@ async fn full_mcp_journey_lifecycle_exec_files_sessions_ports_logs_snapshots_and
     )
     .await;
     assert_eq!(deleted["result"]["structuredContent"]["deleted"], true);
+
+    // Verify wire CreateEnvironmentRequests carried valid project_spec for both
+    // plain create (canonical workspace image) and snapshot fork (empty image so
+    // orchestration inherits the snapshot's image).
+    let recorded = state.lock().unwrap();
+    assert_eq!(recorded.create_requests.len(), 2);
+    let plain_spec = recorded.create_requests[0]
+        .project_spec
+        .as_option()
+        .unwrap();
+    assert_eq!(plain_spec.schema_version, 1);
+    assert_eq!(plain_spec.working_directory, "/workspace");
+    assert_eq!(plain_spec.image, codewire_workspace_image::PUBLIC_IMAGE);
+    let fork_spec = recorded.create_requests[1]
+        .project_spec
+        .as_option()
+        .unwrap();
+    assert_eq!(fork_spec.schema_version, 1);
+    assert_eq!(fork_spec.working_directory, "/workspace");
+    assert!(fork_spec.image.is_empty());
+    assert_eq!(recorded.create_requests[1].source_snapshot_id, "snap_1");
 
     server.abort();
 }

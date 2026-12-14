@@ -7,7 +7,7 @@ use codewire::{
     CodewireClient, CreateEnvironmentRequest, DeleteEnvironmentRequest, EnumValue, Environment,
     EnvironmentDaemonState, EnvironmentState, GetEnvironmentDaemonStatusRequest,
     GetEnvironmentRequest, HibernateEnvironmentRequest, ListEnvironmentsRequest,
-    ListOrganizationsRequest, ResumeEnvironmentRequest, StartEnvironmentRequest,
+    ListOrganizationsRequest, ProjectSpec, ResumeEnvironmentRequest, StartEnvironmentRequest,
     StopEnvironmentRequest, SuspendEnvironmentRequest,
 };
 use schemars::JsonSchema;
@@ -19,6 +19,8 @@ use crate::tools::{ToolExecError, resolve_org_id};
 
 const MAX_WAIT_READY_SECS: u64 = 120;
 const DEFAULT_WAIT_READY_SECS: u64 = 90;
+const DEFAULT_WORKING_DIR: &str = "/workspace";
+const PROJECT_SPEC_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ListOrganizationsArgs {}
@@ -31,6 +33,10 @@ pub struct CreateSandboxArgs {
     pub name: Option<String>,
     /// Optional preset ID to inherit image/resources/ports from.
     pub preset_id: Option<String>,
+    /// Optional OCI container image reference. Defaults to the canonical
+    /// Codewire workspace image when neither `image`, `preset_id`, nor
+    /// `source_snapshot_id` is specified.
+    pub image: Option<String>,
     /// Optional snapshot ID to fork the workspace disk from.
     pub source_snapshot_id: Option<String>,
     /// Optional time-to-live in seconds before auto-stop.
@@ -171,23 +177,16 @@ pub async fn create_sandbox(
     args: CreateSandboxArgs,
 ) -> Result<ToolCallResult, ToolExecError> {
     let org_id = resolve_org_id(client, args.organization_id.as_deref()).await?;
-    let req = CreateEnvironmentRequest {
-        org_id: org_id.clone(),
-        preset_id: args.preset_id,
-        name: args.name,
-        ttl_seconds: args.ttl_seconds,
-        source_snapshot_id: args.source_snapshot_id.unwrap_or_default(),
-        labels: args.labels.into_iter().collect(),
-        ..Default::default()
-    };
+    let wait_ready = args.wait_ready;
+    let wait_timeout_seconds = args.wait_timeout_seconds;
+    let req = build_create_environment_request(org_id.clone(), args);
     let created = client.create_environment(req).await?;
     let mut env = created.environment.into_option().ok_or_else(|| {
         ToolExecError::UserFacing("server returned no sandbox in create response".into())
     })?;
 
-    if args.wait_ready && !is_terminal_or_running(env.state) {
-        let timeout_secs = args
-            .wait_timeout_seconds
+    if wait_ready && !is_terminal_or_running(env.state) {
+        let timeout_secs = wait_timeout_seconds
             .unwrap_or(DEFAULT_WAIT_READY_SECS)
             .min(MAX_WAIT_READY_SECS);
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
@@ -209,6 +208,46 @@ pub async fn create_sandbox(
     let state = state_label(env.state);
     let summary = format!("Sandbox {} is {state}.", env.id);
     Ok(ToolCallResult::ok(summary, serialize_sandbox(&env)))
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn build_create_environment_request(
+    org_id: String,
+    args: CreateSandboxArgs,
+) -> CreateEnvironmentRequest {
+    let preset_id = non_empty_trimmed(args.preset_id);
+    let source_snapshot_id = non_empty_trimmed(args.source_snapshot_id);
+    // Leave `project_spec.image` empty when a preset or snapshot is selected so
+    // orchestration inherits the preset's or source snapshot's image instead of
+    // overriding it with the default workspace image.
+    let image = match non_empty_trimmed(args.image) {
+        Some(explicit) => explicit,
+        None if preset_id.is_some() || source_snapshot_id.is_some() => String::new(),
+        None => codewire_workspace_image::PUBLIC_IMAGE.to_owned(),
+    };
+    let project_spec = ProjectSpec {
+        schema_version: PROJECT_SPEC_SCHEMA_VERSION,
+        working_directory: DEFAULT_WORKING_DIR.to_owned(),
+        image,
+        ..Default::default()
+    };
+    CreateEnvironmentRequest {
+        org_id,
+        preset_id,
+        name: args.name,
+        ttl_seconds: args.ttl_seconds,
+        project_spec: Some(project_spec).into(),
+        source_snapshot_id: source_snapshot_id.unwrap_or_default(),
+        labels: args.labels.into_iter().collect(),
+        ..Default::default()
+    }
 }
 
 pub async fn list_sandboxes(

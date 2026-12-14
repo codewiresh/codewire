@@ -731,3 +731,112 @@ async fn multi_org_disambiguation_permission_denial_and_secret_redaction() {
     assert!(denied_raw.contains("environments:write"));
     assert!(denied_raw.contains("[REDACTED]"));
 }
+
+#[test]
+fn create_sandbox_populates_project_spec_for_plain_image_preset_and_snapshot() {
+    use crate::tools::sandbox::{CreateSandboxArgs, build_create_environment_request};
+
+    // 1. Plain create defaults to canonical workspace image with schema v1 and /workspace.
+    let plain = build_create_environment_request(
+        "org_1".into(),
+        CreateSandboxArgs {
+            organization_id: None,
+            name: Some("plain".into()),
+            preset_id: None,
+            image: None,
+            source_snapshot_id: None,
+            ttl_seconds: Some(3600),
+            labels: Default::default(),
+            wait_ready: true,
+            wait_timeout_seconds: None,
+        },
+    );
+    let plain_spec = plain.project_spec.as_option().expect("project_spec set");
+    assert_eq!(plain_spec.schema_version, 1);
+    assert_eq!(plain_spec.working_directory, "/workspace");
+    assert_eq!(plain_spec.image, codewire_workspace_image::PUBLIC_IMAGE);
+    assert!(plain.preset_id.is_none());
+    assert!(plain.source_snapshot_id.is_empty());
+
+    // 2. Explicit image overrides the default workspace image and is trimmed.
+    let custom = build_create_environment_request(
+        "org_1".into(),
+        CreateSandboxArgs {
+            organization_id: None,
+            name: None,
+            preset_id: None,
+            image: Some("  ghcr.io/example/custom:1  ".into()),
+            source_snapshot_id: None,
+            ttl_seconds: None,
+            labels: Default::default(),
+            wait_ready: true,
+            wait_timeout_seconds: None,
+        },
+    );
+    let custom_spec = custom.project_spec.as_option().expect("project_spec set");
+    assert_eq!(custom_spec.schema_version, 1);
+    assert_eq!(custom_spec.working_directory, "/workspace");
+    assert_eq!(custom_spec.image, "ghcr.io/example/custom:1");
+
+    // 3. Preset create keeps project_spec.image empty so preset image is inherited.
+    let preset = build_create_environment_request(
+        "org_1".into(),
+        CreateSandboxArgs {
+            organization_id: None,
+            name: None,
+            preset_id: Some("preset_rust".into()),
+            image: None,
+            source_snapshot_id: None,
+            ttl_seconds: None,
+            labels: Default::default(),
+            wait_ready: true,
+            wait_timeout_seconds: None,
+        },
+    );
+    let preset_spec = preset.project_spec.as_option().expect("project_spec set");
+    assert_eq!(preset.preset_id.as_deref(), Some("preset_rust"));
+    assert_eq!(preset_spec.schema_version, 1);
+    assert_eq!(preset_spec.working_directory, "/workspace");
+    assert!(preset_spec.image.is_empty());
+
+    // 4. Snapshot fork keeps project_spec.image empty so snapshot image is inherited.
+    let fork = build_create_environment_request(
+        "org_1".into(),
+        CreateSandboxArgs {
+            organization_id: None,
+            name: None,
+            preset_id: None,
+            image: None,
+            source_snapshot_id: Some("snap_123".into()),
+            ttl_seconds: None,
+            labels: Default::default(),
+            wait_ready: true,
+            wait_timeout_seconds: None,
+        },
+    );
+    let fork_spec = fork.project_spec.as_option().expect("project_spec set");
+    assert_eq!(fork.source_snapshot_id, "snap_123");
+    assert_eq!(fork_spec.schema_version, 1);
+    assert_eq!(fork_spec.working_directory, "/workspace");
+    assert!(fork_spec.image.is_empty());
+
+    // 5. Whitespace-only selectors normalize to None and fall back to default image.
+    let blank = build_create_environment_request(
+        "org_1".into(),
+        CreateSandboxArgs {
+            organization_id: None,
+            name: None,
+            preset_id: Some("   ".into()),
+            image: Some("  ".into()),
+            source_snapshot_id: Some("\t".into()),
+            ttl_seconds: None,
+            labels: Default::default(),
+            wait_ready: true,
+            wait_timeout_seconds: None,
+        },
+    );
+    let blank_spec = blank.project_spec.as_option().expect("project_spec set");
+    assert!(blank.preset_id.is_none());
+    assert!(blank.source_snapshot_id.is_empty());
+    assert_eq!(blank_spec.image, codewire_workspace_image::PUBLIC_IMAGE);
+}

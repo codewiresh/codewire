@@ -12,6 +12,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 codewire = { workspace = true }
 codewire-proto = { workspace = true }
+codewire-workspace-image = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
 schemars = { workspace = true }

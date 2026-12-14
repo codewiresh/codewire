@@ -2373,6 +2373,7 @@ dependencies = [
  "codewire",
  "codewire-proto",
  "codewire-workspace-hack",
+ "codewire-workspace-image",
  "futures",
  "http",
  "http-body-util",
