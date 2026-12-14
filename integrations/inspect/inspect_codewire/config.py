@@ -111,6 +111,17 @@ def _load_config_file(path: Path) -> dict[str, Any]:
     return parsed
 
 
+def _freeze_value(value: Any) -> Any:
+    """Convert nested mappings/sequences into hashable tuples for ``__hash__``."""
+    if isinstance(value, Mapping):
+        return tuple(sorted((str(k), _freeze_value(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(item) for item in value)
+    return value
+
+
 @dataclass(frozen=True)
 class CodewireServiceConfig:
     """Configuration for a single Codewire sandbox service inside an Inspect sample."""
@@ -144,6 +155,38 @@ class CodewireServiceConfig:
             raise ValueError(
                 f"working_directory must be an absolute path, got {self.working_directory!r}"
             )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.image,
+                self.preset,
+                self.preset_id,
+                self.snapshot,
+                self.name,
+                self.working_directory,
+                _freeze_value(self.env),
+                _freeze_value(self.resources),
+                _freeze_value(self.labels),
+                self.network_policy,
+                self.isolation_tier,
+                self.visibility,
+                self.profile,
+                self.network,
+                self.timeout,
+                self.wait_timeout,
+                self.api_key,
+                self.organization_id,
+                self.api_url,
+            )
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def model_dump(self) -> dict[str, Any]:
+        """Serialize to a plain dict for Inspect AI config persistence."""
+        return self.to_dict()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CodewireServiceConfig:
@@ -382,8 +425,15 @@ class CodewireSandboxConfig:
         single = CodewireServiceConfig.from_dict(data).with_env_defaults(environ)
         return cls(services={"default": single})
 
+    def __hash__(self) -> int:
+        return hash(tuple(self.services.items()))
+
     def to_dict(self) -> dict[str, Any]:
         return {"services": {name: asdict(svc) for name, svc in self.services.items()}}
+
+    def model_dump(self) -> dict[str, Any]:
+        """Serialize to a plain dict for Inspect AI config persistence."""
+        return self.to_dict()
 
 
 def _order_services(services: Mapping[str, CodewireServiceConfig]) -> dict[str, CodewireServiceConfig]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import importlib
 import json
 import os
@@ -128,6 +129,7 @@ class FakeSandbox:
     instances: dict[str, FakeSandbox] = {}
     fail_on_service: str | None = None
     fail_delete_ids: set[str] = set()
+    delete_errors: dict[str, BaseException] = {}
 
     def __init__(self, sandbox_id: str, create_kwargs: dict[str, Any]) -> None:
         self.id = sandbox_id
@@ -145,6 +147,7 @@ class FakeSandbox:
         cls.instances = {}
         cls.fail_on_service = None
         cls.fail_delete_ids = set()
+        cls.delete_errors = {}
 
     @classmethod
     def create(cls, **kwargs: Any) -> FakeSandbox:
@@ -175,6 +178,8 @@ class FakeSandbox:
         return out
 
     def delete(self) -> None:
+        if self.id in FakeSandbox.delete_errors:
+            raise FakeSandbox.delete_errors[self.id]
         if self.id in FakeSandbox.fail_delete_ids:
             raise RuntimeError(f"delete failed for {self.id}")
         self.deleted = True
@@ -248,6 +253,32 @@ class ConfigAndRegistryTests(unittest.TestCase):
         self.assertEqual(restored.services["default"].image, "python:3.12-slim")
         self.assertEqual(restored.services["default"].network_policy, "locked")
         self.assertEqual(restored.services["default"].resources, {"cpu": 2, "memory_mib": 2048})
+        self.assertEqual(original.model_dump(), original.to_dict())
+        self.assertEqual(
+            CodewireSandboxEnvironment.config_deserialize(original.model_dump()),
+            restored,
+        )
+
+    def test_config_is_hashable_for_inspect_spec_deduplication(self) -> None:
+        cfg_a = CodewireSandboxConfig.single(
+            image="python:3.12-slim",
+            env={"B": "2", "A": "1"},
+            labels={"team": "safety"},
+            resources={"cpu": 2, "memory_mib": 4096},
+        )
+        cfg_b = CodewireSandboxConfig.single(
+            image="python:3.12-slim",
+            env={"A": "1", "B": "2"},
+            labels={"team": "safety"},
+            resources={"memory_mib": 4096, "cpu": 2},
+        )
+        self.assertEqual(cfg_a, cfg_b)
+        self.assertEqual(hash(cfg_a), hash(cfg_b))
+        self.assertEqual(len({cfg_a, cfg_b}), 1)
+        self.assertEqual(
+            hash(cfg_a.services["default"]),
+            hash(cfg_b.services["default"]),
+        )
 
     def test_default_concurrency_reads_env_override(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -464,6 +495,176 @@ class InspectSandboxLifecycleAndOpsTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(compat.SandboxEnvironmentLimits, "MAX_READ_FILE_SIZE", 5):
             with self.assertRaises(compat.OutputLimitExceededError):
                 await env.read_file("notes/hello.txt")
+
+    async def test_cleanup_ignores_not_found_and_destroying_409(self) -> None:
+        envs = await CodewireSandboxEnvironment.sample_init(
+            "t_cleanup",
+            CodewireSandboxConfig(
+                services={
+                    "default": CodewireServiceConfig(image="python:3.12-slim"),
+                    "helper": CodewireServiceConfig(image="python:3.12-slim"),
+                }
+            ),
+            {},
+        )
+        sb_default = envs["default"].sandbox  # type: ignore[attr-defined]
+        sb_helper = envs["helper"].sandbox  # type: ignore[attr-defined]
+        FakeSandbox.delete_errors[sb_default.id] = FakeCodewireError(404, "not found")
+        FakeSandbox.delete_errors[sb_helper.id] = FakeCodewireError(
+            409, "environment is already being destroyed"
+        )
+
+        await CodewireSandboxEnvironment.sample_cleanup("t_cleanup", None, envs, interrupted=False)
+        self.assertTrue(sb_default.closed)
+        self.assertTrue(sb_helper.closed)
+
+        # cli_cleanup also ignores 409 destroying-in-progress.
+        await CodewireSandboxEnvironment.cli_cleanup(sb_helper.id)
+
+        # Unexpected errors raise when interrupted=False, and are swallowed when interrupted=True.
+        FakeSandbox.delete_errors[sb_default.id] = RuntimeError("transient network failure")
+        with self.assertRaisesRegex(RuntimeError, "transient network failure"):
+            await CodewireSandboxEnvironment.sample_cleanup("t_cleanup", None, envs, interrupted=False)
+        await CodewireSandboxEnvironment.sample_cleanup("t_cleanup", None, envs, interrupted=True)
+
+    async def test_exec_validation_and_utf8_truncation(self) -> None:
+        envs = await CodewireSandboxEnvironment.sample_init(
+            "eval",
+            CodewireSandboxConfig.single(image="python:3.12-slim"),
+            {},
+        )
+        env = envs["default"]
+        assert isinstance(env, CodewireSandboxEnvironment)
+
+        with self.assertRaises(ValueError):
+            await env.exec([])
+        with self.assertRaises(ValueError):
+            await env.exec(["echo", "hi"], timeout=0)
+        with self.assertRaises(ValueError):
+            await env.exec(["echo", "hi"], timeout=-5)
+        with self.assertRaises(ValueError):
+            await env.exec(["echo", "hi"], timeout=True)  # type: ignore[arg-type]
+
+        # Binary and empty stdin pass through cleanly.
+        env.sandbox.commands.next_result = FakeCommandResult(0, "", "")
+        res = await env.exec(["cat"], input=b"\x00\x01")
+        self.assertTrue(res.success)
+        self.assertEqual(env.sandbox.commands.calls[-1]["stdin"], b"\x00\x01")
+
+        # Permission denied translates to builtin PermissionError.
+        env.sandbox.commands.next_error = FakeCodewireError(403, "forbidden")
+        with self.assertRaises(PermissionError):
+            await env.exec(["id"])
+
+        # Multi-byte UTF-8 truncation stays valid UTF-8 and within byte budget.
+        with mock.patch.object(compat.SandboxEnvironmentLimits, "MAX_EXEC_OUTPUT_SIZE", 5):
+            env.sandbox.commands.next_result = FakeCommandResult(0, "éééé", "")
+            with self.assertRaises(compat.OutputLimitExceededError) as ctx:
+                await env.exec(["cat", "utf8.txt"])
+            truncated = ctx.exception.truncated_output or ""
+            self.assertLessEqual(len(truncated.encode("utf-8")), 5)
+
+    async def test_write_and_read_file_with_user_and_conformance_edge_cases(self) -> None:
+        envs = await CodewireSandboxEnvironment.sample_init(
+            "eval",
+            CodewireSandboxConfig.single(image="python:3.12-slim", working_directory="/workspace"),
+            {},
+        )
+        env = envs["default"]
+        assert isinstance(env, CodewireSandboxEnvironment)
+
+        # Spaces, nested dirs, empty content, overwrite, and relative normalization.
+        await env.write_file("dir with spaces/sub/../file.txt", "")
+        self.assertEqual(await env.read_file("/workspace/dir with spaces/file.txt"), "")
+        await env.write_file("dir with spaces/file.txt", "héllo 🌍")
+        self.assertEqual(await env.read_file("dir with spaces/file.txt"), "héllo 🌍")
+
+        # Symlink whose stat size is small but downloaded bytes exceed limit still raises.
+        env.sandbox.files.files["/workspace/big_link"] = b"0123456789"
+        env.sandbox.files.stat_override["/workspace/big_link"] = {
+            "name": "big_link",
+            "size": 3,
+            "is_dir": False,
+            "is_symlink": True,
+        }
+        with mock.patch.object(compat.SandboxEnvironmentLimits, "MAX_READ_FILE_SIZE", 5):
+            with self.assertRaises(compat.OutputLimitExceededError):
+                await env.read_file("big_link", text=False)
+
+        # write_file with user routes through su and validates user.
+        env.sandbox.commands.next_result = FakeCommandResult(0, "", "")
+        await env.write_file("agent/out.txt", "owned", user="agent")
+        write_call = env.sandbox.commands.calls[-1]
+        self.assertEqual(write_call["cmd"][:5], ["su", "-s", "/bin/sh", "agent", "-c"])
+        self.assertEqual(write_call["stdin"], "owned")
+
+        env.sandbox.commands.next_result = FakeCommandResult(21, "", "")
+        with self.assertRaises(IsADirectoryError):
+            await env.write_file("/workspace", "nope", user="agent")
+
+        with self.assertRaises(ValueError):
+            await env.write_file("bad.txt", "x", user="-root")
+
+        # read_file with user decodes base64 losslessly for text and binary.
+        payload = b"\x00binary\xffdata"
+        env.sandbox.commands.next_result = FakeCommandResult(
+            0, base64.b64encode(payload).decode("ascii") + "\n", ""
+        )
+        self.assertEqual(await env.read_file("agent/bin.dat", text=False, user="agent"), payload)
+
+        env.sandbox.commands.next_result = FakeCommandResult(2, "", "")
+        with self.assertRaises(FileNotFoundError):
+            await env.read_file("missing.txt", user="agent")
+
+        env.sandbox.commands.next_result = FakeCommandResult(21, "", "")
+        with self.assertRaises(IsADirectoryError):
+            await env.read_file("/workspace", user="agent")
+
+        env.sandbox.commands.next_result = FakeCommandResult(27, "", "")
+        with self.assertRaises(compat.OutputLimitExceededError):
+            await env.read_file("huge.bin", user="agent")
+
+        env.sandbox.commands.next_result = FakeCommandResult(13, "", "Permission denied")
+        with self.assertRaises(PermissionError):
+            await env.read_file("secret.txt", user="agent")
+
+    async def test_full_inspect_sample_lifecycle_with_files_setup_and_teardown(self) -> None:
+        cfg = CodewireSandboxConfig.single(
+            image="python:3.12-slim",
+            network_policy="locked",
+            working_directory="/workspace",
+        )
+        await CodewireSandboxEnvironment.task_init("coding_eval", cfg)
+        envs = await CodewireSandboxEnvironment.sample_init(
+            "coding_eval",
+            cfg,
+            metadata={"sample_id": "s-1"},
+        )
+        env = envs["default"]
+        assert isinstance(env, CodewireSandboxEnvironment)
+
+        # Simulate Inspect AI copying Sample(files=...) into the sandbox.
+        sample_files = {
+            "app/calc.py": "def add(a, b):\n    return a + b\n",
+            "app/data.bin": b"\x89PNG\r\n\x1a\n",
+        }
+        for path, contents in sample_files.items():
+            await env.write_file(path, contents)
+
+        # Simulate Sample(setup=...) and solver bash tool execution.
+        env.sandbox.commands.next_result = FakeCommandResult(0, "5\n", "")
+        exec_res = await env.exec(["python3", "-c", "from app.calc import add; print(add(2, 3))"])
+        self.assertTrue(exec_res.success)
+        self.assertEqual(exec_res.stdout.strip(), "5")
+
+        # Verify copied files roundtrip intact.
+        self.assertIn("return a + b", await env.read_file("app/calc.py", text=True))
+        self.assertEqual(await env.read_file("app/data.bin", text=False), b"\x89PNG\r\n\x1a\n")
+
+        await CodewireSandboxEnvironment.sample_cleanup("coding_eval", cfg, envs, interrupted=False)
+        await CodewireSandboxEnvironment.task_cleanup("coding_eval", cfg, cleanup=True)
+        self.assertTrue(env.sandbox.deleted)
+        self.assertTrue(env.sandbox.closed)
 
 
 class RealInspectCompatTests(unittest.TestCase):

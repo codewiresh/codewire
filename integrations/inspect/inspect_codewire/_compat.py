@@ -90,6 +90,23 @@ except ImportError:
             return None
 
         @classmethod
+        async def task_init(
+            cls,
+            task_name: str,
+            config: Any | None,
+        ) -> None:
+            pass
+
+        @classmethod
+        async def task_cleanup(
+            cls,
+            task_name: str,
+            config: Any | None,
+            cleanup: bool,
+        ) -> None:
+            pass
+
+        @classmethod
         @abstractmethod
         async def sample_init(
             cls,
@@ -129,17 +146,41 @@ except ImportError:
             raise NotImplementedError
 
         @abstractmethod
-        async def write_file(self, file: str, contents: str | bytes) -> None:
+        async def write_file(
+            self,
+            file: str,
+            contents: str | bytes,
+            *,
+            user: str | None = None,
+        ) -> None:
             raise NotImplementedError
 
         @overload
-        async def read_file(self, file: str, text: Literal[True] = True) -> str: ...
+        async def read_file(
+            self,
+            file: str,
+            text: Literal[True] = True,
+            *,
+            user: str | None = None,
+        ) -> str: ...
 
         @overload
-        async def read_file(self, file: str, text: Literal[False]) -> bytes: ...
+        async def read_file(
+            self,
+            file: str,
+            text: Literal[False],
+            *,
+            user: str | None = None,
+        ) -> bytes: ...
 
         @abstractmethod
-        async def read_file(self, file: str, text: bool = True) -> str | bytes:
+        async def read_file(
+            self,
+            file: str,
+            text: bool = True,
+            *,
+            user: str | None = None,
+        ) -> str | bytes:
             raise NotImplementedError
 
         async def connection(self, *, user: str | None = None) -> InspectSandboxConnection:
@@ -170,6 +211,14 @@ def is_not_found_error(exc: BaseException) -> bool:
     except ImportError:
         return False
     return isinstance(exc, NotFoundError)
+
+
+def is_destroying_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` represents a 409 destruction-in-progress error."""
+    if getattr(exc, "status", None) != 409:
+        return False
+    text = f"{getattr(exc, 'detail', '')} {exc}".lower()
+    return "destroy" in text or "destruct" in text or "delet" in text
 
 
 def is_permission_denied_error(exc: BaseException) -> bool:

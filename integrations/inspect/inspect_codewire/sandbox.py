@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import posixpath
 import shlex
@@ -16,6 +17,7 @@ from inspect_codewire._compat import (
     SandboxEnvironment,
     SandboxEnvironmentConfigType,
     SandboxEnvironmentLimits,
+    is_destroying_error,
     is_not_found_error,
     is_permission_denied_error,
     is_timeout_error,
@@ -185,7 +187,7 @@ class CodewireSandboxEnvironment(SandboxEnvironment):
                     try:
                         sandbox.delete()
                     except Exception as exc:
-                        if not is_not_found_error(exc):
+                        if not is_not_found_error(exc) and not is_destroying_error(exc):
                             raise
                 finally:
                     close = getattr(sandbox, "close", None)
@@ -222,7 +224,7 @@ class CodewireSandboxEnvironment(SandboxEnvironment):
                     try:
                         sandbox.delete()
                     except Exception as exc:
-                        if not is_not_found_error(exc):
+                        if not is_not_found_error(exc) and not is_destroying_error(exc):
                             raise
                 finally:
                     close = getattr(sandbox, "close", None)
@@ -236,7 +238,7 @@ class CodewireSandboxEnvironment(SandboxEnvironment):
                     try:
                         sandbox.delete()
                     except Exception as exc:
-                        if not is_not_found_error(exc):
+                        if not is_not_found_error(exc) and not is_destroying_error(exc):
                             raise
                 finally:
                     close = getattr(sandbox, "close", None)
@@ -258,6 +260,8 @@ class CodewireSandboxEnvironment(SandboxEnvironment):
     ) -> ExecResult[str]:
         if not cmd:
             raise ValueError("cmd must be a non-empty list of arguments")
+        if timeout is not None and (isinstance(timeout, bool) or timeout <= 0):
+            raise ValueError(f"timeout must be a positive integer, got {timeout!r}")
 
         resolved_cwd = (
             _resolve_sandbox_path(self._working_directory, cwd)
@@ -310,8 +314,35 @@ class CodewireSandboxEnvironment(SandboxEnvironment):
             stderr=stderr,
         )
 
-    async def write_file(self, file: str, contents: str | bytes) -> None:
+    async def write_file(
+        self,
+        file: str,
+        contents: str | bytes,
+        *,
+        user: str | None = None,
+    ) -> None:
         resolved_path = _resolve_sandbox_path(self._working_directory, file)
+        if user is not None:
+            safe_user = _validate_user(user)
+            quoted = shlex.quote(resolved_path)
+            script = (
+                f"p={quoted}; "
+                '[ ! -d "$p" ] || exit 21; '
+                'mkdir -p -- "$(dirname "$p")" && cat > "$p"'
+            )
+            result = await self.exec(
+                ["/bin/sh", "-c", script],
+                input=contents,
+                user=safe_user,
+            )
+            if result.returncode == 21:
+                raise IsADirectoryError(resolved_path)
+            if not result.success:
+                err_lower = result.stderr.lower()
+                if "permission denied" in err_lower:
+                    raise PermissionError(result.stderr.strip() or resolved_path)
+                raise OSError(result.stderr.strip() or f"Failed to write {resolved_path}")
+            return
 
         def _write() -> None:
             try:
@@ -336,14 +367,65 @@ class CodewireSandboxEnvironment(SandboxEnvironment):
         await asyncio.to_thread(_write)
 
     @overload
-    async def read_file(self, file: str, text: Literal[True] = True) -> str: ...
+    async def read_file(
+        self,
+        file: str,
+        text: Literal[True] = True,
+        *,
+        user: str | None = None,
+    ) -> str: ...
 
     @overload
-    async def read_file(self, file: str, text: Literal[False]) -> bytes: ...
+    async def read_file(
+        self,
+        file: str,
+        text: Literal[False],
+        *,
+        user: str | None = None,
+    ) -> bytes: ...
 
-    async def read_file(self, file: str, text: bool = True) -> str | bytes:
+    async def read_file(
+        self,
+        file: str,
+        text: bool = True,
+        *,
+        user: str | None = None,
+    ) -> str | bytes:
         resolved_path = _resolve_sandbox_path(self._working_directory, file)
         max_size = SandboxEnvironmentLimits.MAX_READ_FILE_SIZE
+        if user is not None:
+            safe_user = _validate_user(user)
+            quoted = shlex.quote(resolved_path)
+            script = (
+                f"p={quoted}; "
+                '[ -e "$p" ] || exit 2; '
+                '[ ! -d "$p" ] || exit 21; '
+                f'size=$(wc -c < "$p") || exit 13; '
+                f'[ "$size" -le {max_size} ] || exit 27; '
+                'base64 < "$p"'
+            )
+            result = await self.exec(["/bin/sh", "-c", script], user=safe_user)
+            if result.returncode == 2:
+                raise FileNotFoundError(resolved_path)
+            if result.returncode == 21:
+                raise IsADirectoryError(resolved_path)
+            if result.returncode == 27:
+                raise OutputLimitExceededError(
+                    limit_str=SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR,
+                    truncated_output=None,
+                )
+            if not result.success:
+                err_lower = result.stderr.lower()
+                if result.returncode == 13 or "permission denied" in err_lower:
+                    raise PermissionError(result.stderr.strip() or resolved_path)
+                raise OSError(result.stderr.strip() or f"Failed to read {resolved_path}")
+            raw = base64.b64decode(result.stdout.encode("ascii"))
+            if len(raw) > max_size:
+                raise OutputLimitExceededError(
+                    limit_str=SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR,
+                    truncated_output=None,
+                )
+            return raw.decode("utf-8") if text else raw
 
         def _read() -> bytes:
             try:

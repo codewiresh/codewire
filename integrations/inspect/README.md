@@ -10,6 +10,12 @@ The package registers the `codewire` sandbox provider via the standard
 ## Install
 
 ```sh
+pip install inspect-codewire
+```
+
+Or install from a local checkout of the Codewire repository:
+
+```sh
 pip install ./libs/sdk-python ./integrations/inspect
 ```
 
@@ -108,9 +114,18 @@ inspect sandbox cleanup codewire <sandbox-id>
 
 ## Development
 
-Run the mocked unit test suite offline with standard library `unittest`:
+Run the mocked unit and conformance test suite offline with standard library `unittest`:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=integrations/inspect \
   python3 -B -m unittest discover -s integrations/inspect/tests -v
+```
+
+Run the live conformance suite against `https://codewire.sh`:
+
+```sh
+export CODEWIRE_INSPECT_LIVE_TEST=1
+export CODEWIRE_API_KEY="<your-codewire-api-key>"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=libs/sdk-python:integrations/inspect \
+  python3 -B -m unittest integrations/inspect/tests/test_live_inspect_provider.py -v
 ```
