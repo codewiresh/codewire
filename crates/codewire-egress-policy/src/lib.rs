@@ -773,7 +773,7 @@ pub fn classify_address(address: IpAddr) -> Option<AddressClass> {
 
 /// The fixed IPv4 refusals, in classification order: the first match names
 /// the class.
-const PROTECTED_V4: [(u32, u8, AddressClass); 15] = [
+const PROTECTED_V4: [(u32, u8, AddressClass); 16] = [
     (0x0000_0000, 8, AddressClass::Unspecified),
     (0x0a00_0000, 8, AddressClass::Private),
     (0xac10_0000, 12, AddressClass::Private),
@@ -781,6 +781,7 @@ const PROTECTED_V4: [(u32, u8, AddressClass); 15] = [
     (0x6440_0000, 10, AddressClass::Shared),
     (0x7f00_0000, 8, AddressClass::Loopback),
     (0xa9fe_0000, 16, AddressClass::LinkLocal),
+    (0xa83f_8110, 32, AddressClass::Reserved), // Azure WireServer /32
     (0xc000_0200, 24, AddressClass::Documentation),
     (0xc633_6400, 24, AddressClass::Documentation),
     (0xcb00_7100, 24, AddressClass::Documentation),

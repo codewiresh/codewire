@@ -753,3 +753,28 @@ fn image_pull_https_allows_public_dns_and_https_443_only() {
         );
     }
 }
+
+#[test]
+fn azure_wireserver_exact_host_is_protected_without_blocking_neighbors() {
+    let policy = CompiledPolicy::open();
+    let wireserver = IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16));
+    let decision = policy.evaluate(&request(wireserver, 80, None, RouteClass::General));
+    assert_eq!(
+        decision.reason,
+        DecisionReason::ProtectedAddress(AddressClass::Reserved)
+    );
+    assert_eq!(decision.rule_id, None);
+
+    for neighbor in [
+        Ipv4Addr::new(168, 63, 129, 15),
+        Ipv4Addr::new(168, 63, 129, 17),
+    ] {
+        let addr = IpAddr::V4(neighbor);
+        assert!(
+            policy
+                .evaluate(&request(addr, 443, None, RouteClass::General))
+                .is_allowed(),
+            "adjacent public IPv4 {neighbor} must remain allowed"
+        );
+    }
+}
