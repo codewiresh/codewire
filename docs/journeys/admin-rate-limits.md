@@ -58,7 +58,12 @@ Issue: #7540. Code:
   every user who has no per-user override; test with `snapshot_create` or a
   disposable test environment rather than leaving a low global `sandbox_create`
   cap on a shared cluster.
-- **Observed:** not yet observed (Dev and Production not yet observed).
+- **Observed:** on Dev on 2026-12-14 (`f77e46c2dc71b343008c92bdf51f0cc149359fa9`, `codewire/deploy` `1ccfa893`, `dashboard` `sha256:8968457466be`, `services` `sha256:721c5c08839c`, PR #7751):
+  - Access control & CSRF: signed-out `GET /admin/rate-limits/` redirected `303` to `/login?return_to=%2Fadmin%2Frate-limits%2F`; non-admin (`<test-personal-account>`) `GET /admin/rate-limits/` redirected `303` to `/dashboard/` and direct RPCs `AdminService/GetRateLimits`, `AdminService/SetGlobalRateLimit`, and `BillingCatalogService/ListPlanDefinitions` returned HTTP `403` (`permission_denied`); `POST /admin/rate-limits/_actions/global/set` with an invalid `_csrf` token returned HTTP `403`.
+  - Authenticated as synthetic Dev-only platform admin (`<test-admin-account>`, demoted and disabled afterward): `GET /admin/rate-limits/` returned HTTP `200` showing all limits in `rate_limit::LIMITS` in Default state (`rate_limit_settings` empty).
+  - Refusals: `SetGlobalRateLimit(admin_account_delete, 99)` and `SetGlobalRateLimit(snapshot_create, -1)` both returned HTTP `400` (`invalid_argument`).
+  - Mutations & audit: set `snapshot_create` to `25` (`303`, reloaded showing `25` and Reset), updated to `0` (`303`), and reset to Default (`303`, `defaultMax: 10`, `rate_limit_settings` empty afterward), writing `audit_logs` rows (`severity = 'warn'`) `8e593a84-ab0e-407c-b5b7-a28666e1c63e` (`admin.rate_limit.global_set`, `null -> 25`), `c4e5be72-158d-4998-9ef1-36e56e580d41` (`25 -> 0`), and `89b53e08-59b0-4cb1-b401-6bc54c01cdd4` (`admin.rate_limit.global_clear`, `previous_max_requests: 0`).
+  - Production: not yet observed.
 
 ## `admin-rate-limits-user-overrides`: search users, set and remove overrides, and inspect on Accounts
 
@@ -105,7 +110,12 @@ Issue: #7540. Code:
 - **Gotchas:** only limits in `rate_limit::LIMITS` with `per_user = true`
   (`sandbox_create`, `sandbox_create_hourly`, `sandbox_start`,
   `snapshot_create`, `org_create`) accept per-user overrides.
-- **Observed:** not yet observed (Dev and Production not yet observed).
+- **Observed:** on Dev on 2026-12-14 (`f77e46c2dc71b343008c92bdf51f0cc149359fa9`, `codewire/deploy` `1ccfa893`, PR #7751):
+  - `GET /admin/rate-limits/?q=billing-rehearsal` returned HTTP `200` with `<test-rehearsal-account>` (`<account-id>`) in the account selector.
+  - Refusals: `SetUserRateLimitOverride(signup)` returned HTTP `400` (`invalid_argument`); unknown `user_id` returned HTTP `404` (`not_found`).
+  - Set `sandbox_create = 250` via `/admin/rate-limits/_actions/override/set` (`303`), verified the active override on both `/admin/accounts/?account=<account-id>` and `/admin/accounts/`, updated to `2` (`303`), and removed via `/admin/accounts/_actions/rate-limit/clear` (`303`, `0` overrides remaining for the user).
+  - Audit rows verified in `audit_logs` (`severity = 'warn'`): `c1bd1f0d-1cf8-4988-a1d9-1f00a6000424` (`admin.rate_limit.override_set`, `null -> 250`), `2915b13c-1394-492b-98a7-824dde40fd4d` (`250 -> 2`), and `5bc76822-a0ed-4485-a9fc-83eb4a7ec9d5` (`admin.rate_limit.override_clear`, `previous_max_requests: 2`).
+  - Production: not yet observed.
 
 ## `admin-rate-limits-plan-defaults`: view and edit plan rate-limit defaults
 
@@ -145,7 +155,12 @@ Issue: #7540. Code:
     `billing_plan_definitions`.
 - **Gotchas:** restore any edited plan values on Dev immediately after the walk
   so `/pricing` and admission remain at canonical tier numbers.
-- **Observed:** not yet observed (Dev and Production not yet observed).
+- **Observed:** on Dev on 2026-12-14 (`f77e46c2dc71b343008c92bdf51f0cc149359fa9`, `codewire/deploy` `1ccfa893`, PRs #7739 and #7751):
+  - `ListPlanDefinitions` and `/admin/rate-limits/` displayed `payg (20/200/20)`, `pro (120/1200/120)`, `max (360/4500/360)`, and `ultra (720/15000/720)`.
+  - Refusals: stale `expectedUpdatedAt` returned HTTP `400` (`failed_precondition`); `maxCreatesPerMinute: 0` returned HTTP `400` (`invalid_argument`).
+  - Updated `pro.max_creates_per_minute` from `120` to `130` via `/admin/rate-limits/_actions/plan/update` (`303`), verified `GetPublicRates` immediately returned `130`, and restored `130` to `120` immediately (`GetPublicRates` returned `120`).
+  - Audit rows verified in `audit_logs` (`severity = 'warn'`): `ace7170b-2732-4f38-bed6-9e53053eb079` (`admin.billing.plan_definition_updated`, `pro`, `120 -> 130`) and `28752434-9e04-4159-abc0-0e3ae5e30007` (`130 -> 120`); `/admin/audit/` rendered HTTP `200` showing the entries.
+  - Production: not yet observed.
 
 ## `admin-rate-limits-live-usage`: live active rate-limit windows and responsive layout
 
@@ -178,4 +193,8 @@ Issue: #7540. Code:
     zero horizontal overflow (`scrollWidth <= clientWidth`).
 - **Gotchas:** fixed windows expire naturally after 60 seconds for per-minute
   limits, so inspect `/admin/rate-limits/` right after the create/start action.
-- **Observed:** not yet observed (Dev and Production not yet observed).
+- **Observed:** on Dev on 2026-12-14 (`f77e46c2dc71b343008c92bdf51f0cc149359fa9`, `codewire/deploy` `1ccfa893`, PR #7751):
+  - Created and immediately removed scratch Sandbox `walk-7540-live-01` as `personal-walk` (`cw create --name walk-7540-live-01 --cloud` in `666ms`, `cw rm walk-7540-live-01 --cloud --yes`, verified `state = destroyed`).
+  - `AdminService/GetRateLimits` and `GET /admin/rate-limits/` immediately displayed both active windows: `env_create:<user-id>` (`sandbox_create`, `count: 1`, `effectiveCap: 10`, `capSource: "default"`, `resetsAt: 2026-12-14T13:26:02.664Z`) and `env_create_hourly:<user-id>` (`sandbox_create_hourly`, `count: 12`, `effectiveCap: 60`, `capSource: "default"`, `resetsAt: 2026-12-14T14:13:06.774Z`).
+  - Headless Chromium viewport checks on `/admin/rate-limits/` and `/admin/accounts/` at `1440×900` and `390×844` returned HTTP `200` with `0` console/page errors and `0` horizontal overflow (`1440/1440` and `390/390`).
+  - Production: not yet observed.
