@@ -133,7 +133,6 @@ pub(crate) struct CacheConfigArgs {
 pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> anyhow::Result<()> {
     let org_id = resolve_platform_context(globals).await?.0;
     let client = crate::commands::guided_credentials::platform_client(globals)?;
-    let cache = client.cache_service().context("init cache client")?;
 
     match args.command {
         CacheCommand::Oidc { command } => match command {
@@ -174,7 +173,7 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                     match_claims.insert(k.trim().to_owned(), v.trim().to_owned());
                 }
 
-                let resp = cache
+                let resp = client
                     .create_cache_oidc_rule(CreateCacheOidcRuleRequest {
                         org_id,
                         priority: add.priority,
@@ -189,7 +188,7 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                     })
                     .await
                     .map_err(|e| anyhow::anyhow!("create cache OIDC rule: {e}"))?;
-                if let Some(rule) = resp.into_owned().rule.as_option() {
+                if let Some(rule) = resp.rule.as_option() {
                     println!(
                         "Created cache OIDC rule {} ({}, priority {})",
                         rule.id, rule.name, rule.priority
@@ -197,14 +196,14 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                 }
             }
             CacheOidcCommand::List(list) => {
-                let resp = cache
+                let resp = client
                     .list_cache_oidc_rules(ListCacheOidcRulesRequest {
                         org_id,
                         ..Default::default()
                     })
                     .await
                     .map_err(|e| anyhow::anyhow!("list cache OIDC rules: {e}"))?;
-                let rules = resp.into_owned().rules;
+                let rules = resp.rules;
                 if matches!(list.output, OutputFormat::Json) {
                     let rows: Vec<_> = rules
                         .iter()
@@ -244,7 +243,7 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                 }
             }
             CacheOidcCommand::Rm(rm) => {
-                let resp = cache
+                let resp = client
                     .delete_cache_oidc_rule(DeleteCacheOidcRuleRequest {
                         org_id,
                         rule_id: rm.rule_id.clone(),
@@ -252,7 +251,7 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                     })
                     .await
                     .map_err(|e| anyhow::anyhow!("delete cache OIDC rule: {e}"))?;
-                if resp.into_owned().deleted {
+                if resp.deleted {
                     println!("Removed cache OIDC rule {}", rm.rule_id);
                 } else {
                     println!("Cache OIDC rule {} not found", rm.rule_id);
@@ -260,7 +259,7 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
             }
         },
         CacheCommand::Purge(purge) => {
-            let resp = cache
+            let resp = client
                 .purge_cache_scope(PurgeCacheScopeRequest {
                     org_id,
                     scope: purge.scope.clone(),
@@ -269,15 +268,14 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("purge cache scope: {e}"))?;
-            let owned = resp.into_owned();
             println!(
                 "Purged scope {} (policy_version={})",
-                purge.scope, owned.policy_version
+                purge.scope, resp.policy_version
             );
         }
         CacheCommand::Config(cfg) => {
             if let Some(enabled) = cfg.enabled {
-                let resp = cache
+                let resp = client
                     .update_cache_config(UpdateCacheConfigRequest {
                         org_id,
                         enabled: Some(enabled),
@@ -285,21 +283,21 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                     })
                     .await
                     .map_err(|e| anyhow::anyhow!("update cache config: {e}"))?;
-                if let Some(c) = resp.into_owned().config.as_option() {
+                if let Some(c) = resp.config.as_option() {
                     println!(
                         "Cache enabled={} policy_version={}",
                         c.enabled, c.policy_version
                     );
                 }
             } else {
-                let resp = cache
+                let resp = client
                     .get_cache_config(GetCacheConfigRequest {
                         org_id,
                         ..Default::default()
                     })
                     .await
                     .map_err(|e| anyhow::anyhow!("get cache config: {e}"))?;
-                if let Some(c) = resp.into_owned().config.as_option() {
+                if let Some(c) = resp.config.as_option() {
                     println!(
                         "Cache enabled={} quota_bytes={} policy_version={}",
                         c.enabled, c.quota_bytes, c.policy_version

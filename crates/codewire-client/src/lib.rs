@@ -8,6 +8,7 @@
 //! dereferences to it, and adds the console and app-only calls.
 
 mod auth;
+pub mod cache;
 mod coordinator;
 pub mod create_options;
 mod credential_delegation;
@@ -32,7 +33,7 @@ use std::sync::Arc;
 pub use codewire::*;
 
 use codewire_proto::codewire::console::v1::BillingServiceClient;
-use codewire_proto::codewire::v1::{CacheServiceClient, MeshPeerServiceClient};
+use codewire_proto::codewire::v1::MeshPeerServiceClient;
 
 #[cfg(feature = "desktop-keyring")]
 pub use auth::KeyringCredentialStore;
@@ -165,15 +166,6 @@ impl CodewireClient {
         &self,
     ) -> Result<MeshPeerServiceClient<ReqwestConnectTransport>, ClientError> {
         Ok(MeshPeerServiceClient::new(
-            self.sdk.transport(),
-            self.sdk.config().connect_config()?,
-        ))
-    }
-
-    pub fn cache_service(
-        &self,
-    ) -> Result<CacheServiceClient<ReqwestConnectTransport>, ClientError> {
-        Ok(CacheServiceClient::new(
             self.sdk.transport(),
             self.sdk.config().connect_config()?,
         ))
