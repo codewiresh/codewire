@@ -360,7 +360,13 @@ pub(super) async fn prepare_create_sources(
     // order changes nothing today; keep this check first if it moves.
     refuse_org_key_personal_secrets(client, &selection).await?;
     // With no profile named and no --no-profile, the user's default profile.
-    let from_default = select_default_profile(client, args.no_profile, &mut selection).await?;
+    let from_default = select_default_profile(
+        client,
+        args.no_profile,
+        platform.sandbox_api_socket.is_some(),
+        &mut selection,
+    )
+    .await?;
     if selection.secrets.is_empty() && selection.credentials.is_none() {
         return Ok((Default::default(), false));
     }
@@ -407,13 +413,19 @@ pub(super) async fn prepare_create_sources(
 /// already in `selection`), then the user's default; `--no-profile` selects
 /// none. Returns whether the default was selected. A failure to read the
 /// default fails the create; it never becomes "no profile". An organization
-/// API key has no personal profiles, so it has no default.
+/// API key or an in-sandbox API socket principal has no personal profiles, so
+/// it has no default.
 async fn select_default_profile(
     client: &EnvironmentClient,
     no_profile: bool,
+    sandbox_api_socket: bool,
     selection: &mut EnvironmentSourceSelection,
 ) -> anyhow::Result<bool> {
-    if no_profile || selection.credentials.is_some() || client.uses_organization_api_key().await? {
+    if no_profile
+        || selection.credentials.is_some()
+        || sandbox_api_socket
+        || client.uses_organization_api_key().await?
+    {
         return Ok(false);
     }
     let Some(default) = client
@@ -700,10 +712,24 @@ mod tests {
             !select_default_profile(
                 &client_with_token(&server, "cw_synthetic_organization_key"),
                 false,
+                false,
                 &mut selection
             )
             .await
             .unwrap()
+        );
+        assert!(selection.credentials.is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sandbox_api_socket_has_no_default_profile_and_makes_no_request() {
+        let server = MockServer::start().await;
+        let mut selection = EnvironmentSourceSelection::default();
+        assert!(
+            !select_default_profile(&profile_client(&server), false, true, &mut selection)
+                .await
+                .unwrap()
         );
         assert!(selection.credentials.is_none());
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -759,7 +785,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                !select_default_profile(&client, no_profile, &mut selection)
+                !select_default_profile(&client, no_profile, false, &mut selection)
                     .await
                     .unwrap()
             );
@@ -781,7 +807,7 @@ mod tests {
         list_page(&server, "next", &[(DEFAULT, true)], "").await;
         let mut selection = EnvironmentSourceSelection::default();
         assert!(
-            select_default_profile(&profile_client(&server), false, &mut selection)
+            select_default_profile(&profile_client(&server), false, false, &mut selection)
                 .await
                 .unwrap()
         );
@@ -797,7 +823,7 @@ mod tests {
         list_page(&server, "", &[], "").await;
         let mut selection = EnvironmentSourceSelection::default();
         assert!(
-            !select_default_profile(&profile_client(&server), false, &mut selection)
+            !select_default_profile(&profile_client(&server), false, false, &mut selection)
                 .await
                 .unwrap()
         );
@@ -809,7 +835,7 @@ mod tests {
             .mount(&failing)
             .await;
         assert!(
-            select_default_profile(&profile_client(&failing), false, &mut selection)
+            select_default_profile(&profile_client(&failing), false, false, &mut selection)
                 .await
                 .is_err()
         );
@@ -827,7 +853,7 @@ mod tests {
         )
         .await;
         assert!(
-            select_default_profile(&profile_client(&twice), false, &mut selection)
+            select_default_profile(&profile_client(&twice), false, false, &mut selection)
                 .await
                 .is_err()
         );

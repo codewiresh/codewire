@@ -2852,8 +2852,41 @@ pub(crate) async fn follow_environment_logs(
 }
 
 /// `cw create`: every setup stage through `complete`, then daemon
-/// readiness. Exits non-zero when a stage fails.
-async fn wait_for_platform_environment_setup(
+/// readiness. Exits non-zero when a stage fails. Over `/codewire/run/cw-api.sock`,
+/// `StreamLogs` is not on the sandbox UDS allowlist, so wait directly via the
+/// allowlisted `GetEnvironment` and `GetEnvironmentDaemonStatus` RPCs.
+///
+/// Returns a boxed future with the two wait paths split into separate async
+/// functions so `handle_platform_env_create` stays well within an 8 MiB stack
+/// in unoptimized debug builds.
+fn wait_for_platform_environment_setup<'a>(
+    client: &'a EnvironmentClient,
+    org_id: &'a str,
+    environment: &'a Environment,
+    began: Instant,
+    caps: &'a crate::output::Capabilities,
+    sandbox_api_socket: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>> {
+    if sandbox_api_socket {
+        Box::pin(wait_for_sandbox_environment_setup(
+            client,
+            org_id,
+            environment,
+            began,
+            caps,
+        ))
+    } else {
+        Box::pin(wait_for_streamed_environment_setup(
+            client,
+            org_id,
+            environment,
+            began,
+            caps,
+        ))
+    }
+}
+
+async fn wait_for_sandbox_environment_setup(
     client: &EnvironmentClient,
     org_id: &str,
     environment: &Environment,
@@ -2861,12 +2894,34 @@ async fn wait_for_platform_environment_setup(
     caps: &crate::output::Capabilities,
 ) -> anyhow::Result<()> {
     let environment_id = environment.id.as_str();
+    let mut view = StartProgress::new(std::io::stderr(), caps, began, "Starting");
+    progress::await_daemon_ready(&mut view, &FollowPolicy::default(), async {
+        tokio::select! {
+            ready = wait_for_platform_environment_daemon_ready(client, org_id, environment_id) => {
+                ready.context("wait for environment daemon readiness")
+            }
+            failure = progress::watch_setup_failure(client, org_id, environment) => {
+                Err(failure)
+            }
+        }
+    })
+    .await
+}
+
+async fn wait_for_streamed_environment_setup(
+    client: &EnvironmentClient,
+    org_id: &str,
+    environment: &Environment,
+    began: Instant,
+    caps: &crate::output::Capabilities,
+) -> anyhow::Result<()> {
+    let environment_id = environment.id.as_str();
+    let mut view = StartProgress::new(std::io::stderr(), caps, began, "Starting");
     let feed = progress::PlatformLogFeed {
         client,
         org_id,
         environment_id,
     };
-    let mut view = StartProgress::new(std::io::stderr(), caps, began, "Starting");
     progress::await_environment_setup(
         &feed,
         &mut view,

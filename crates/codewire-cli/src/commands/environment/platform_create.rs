@@ -188,6 +188,7 @@ pub(super) async fn handle_platform_env_create(
                                 &environment,
                                 began,
                                 &caps,
+                                platform.sandbox_api_socket.is_some(),
                             ),
                             lifecycle::withheld::withheld_credentials(
                                 platform,
@@ -333,5 +334,133 @@ mod tests {
             name: "mac-mini".into(),
         });
         assert!(!create_already_ready(&env));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandbox_api_socket_wait_skips_stream_logs_and_waits_for_daemon_ready() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use codewire_proto::codewire::v1 as proto;
+        use connectrpc::{RequestContext, handler_fn};
+        use tokio::net::UnixListener;
+
+        let org_id = "org-spawn-1".to_owned();
+        let child_id = "22222222-2222-4222-8222-222222222222".to_owned();
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let daemon_calls = Arc::new(AtomicUsize::new(0));
+
+        let org_for_get = org_id.clone();
+        let child_for_get = child_id.clone();
+        let get_calls_handler = Arc::clone(&get_calls);
+        let org_for_daemon = org_id.clone();
+        let child_for_daemon = child_id.clone();
+        let daemon_calls_handler = Arc::clone(&daemon_calls);
+
+        let connect_router = connectrpc::Router::new()
+            .route(
+                "codewire.v1.EnvironmentService",
+                "GetEnvironment",
+                handler_fn(
+                    move |_ctx: RequestContext, req: proto::GetEnvironmentRequest| {
+                        let org = org_for_get.clone();
+                        let child = child_for_get.clone();
+                        let calls = Arc::clone(&get_calls_handler);
+                        async move {
+                            assert_eq!(req.org_id, org);
+                            assert_eq!(req.environment_id, child);
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            connectrpc::Response::ok(proto::GetEnvironmentResponse {
+                                environment: Some(proto::Environment {
+                                    id: child,
+                                    org_id: org,
+                                    name: "child-1".into(),
+                                    state: proto::EnvironmentState::Running.into(),
+                                    isolation_tier: proto::IsolationTier::Standard.into(),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                ..Default::default()
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "codewire.v1.EnvironmentService",
+                "GetEnvironmentDaemonStatus",
+                handler_fn(
+                    move |_ctx: RequestContext, req: proto::GetEnvironmentDaemonStatusRequest| {
+                        let org = org_for_daemon.clone();
+                        let child = child_for_daemon.clone();
+                        let calls = Arc::clone(&daemon_calls_handler);
+                        async move {
+                            assert_eq!(req.org_id, org);
+                            assert_eq!(req.environment_id, child);
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            connectrpc::Response::ok(proto::GetEnvironmentDaemonStatusResponse {
+                                status: Some(proto::EnvironmentDaemonStatus {
+                                    state: proto::EnvironmentDaemonState::Ready.into(),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                ..Default::default()
+                            })
+                        }
+                    },
+                ),
+            );
+        // Intentionally do NOT mount StreamLogs: any call to it returns 404.
+        let connect_service = connectrpc::ConnectRpcService::new(connect_router);
+        let app = Router::new()
+            .route_service(
+                "/codewire.v1.EnvironmentService/GetEnvironment",
+                connect_service.clone(),
+            )
+            .route_service(
+                "/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus",
+                connect_service,
+            );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("cw-api.sock");
+        let listener = UnixListener::bind(&sock).expect("bind sock");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let platform = config::ResolvedPlatformConfig::static_token(
+            "http://localhost",
+            String::new(),
+            false,
+            Some(org_id.clone()),
+        )
+        .with_sandbox_api_socket(Some(sock));
+        let client = EnvironmentClient::new(&platform).expect("environment client");
+        let environment = Environment {
+            id: child_id,
+            org_id: org_id.clone(),
+            name: Some("child-1".into()),
+            state: "creating".into(),
+            setup_complete: false,
+            ..Default::default()
+        };
+        let caps = super::super::lifecycle_output::capabilities(OutputFormat::Json);
+        wait_for_platform_environment_setup(
+            &client,
+            &org_id,
+            &environment,
+            Instant::now(),
+            &caps,
+            true,
+        )
+        .await
+        .expect("sandbox UDS wait should complete via GetEnvironment + GetEnvironmentDaemonStatus without StreamLogs");
+        assert!(get_calls.load(Ordering::SeqCst) >= 1);
+        assert!(daemon_calls.load(Ordering::SeqCst) >= 1);
+
+        server.abort();
     }
 }

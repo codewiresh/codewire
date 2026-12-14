@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use clap::ValueEnum;
 use codewire_client::{
-    ExecMeshPeerCommandRequest, GetMeshMessageRequest, GetMeshNetworkPolicyRequest,
+    ExecMeshPeerCommandRequest, ExecRequest, GetMeshMessageRequest, GetMeshNetworkPolicyRequest,
     LaunchMeshPeerSessionRequest, ListMeshPeersRequest, MeshMessageState, MeshNetworkAccess,
     MeshPeer, MeshPeerMessage, MeshPeerPlacement, ReadSelfInboxRequest, SendMeshMessageRequest,
     UpdateMeshNetworkPolicyRequest,
@@ -742,8 +742,12 @@ async fn try_handle_sandbox_inbox_with(
     Ok(true)
 }
 
-/// Handles `cw exec --in <peer> -- CMD...` when running inside a Sandbox via
+/// Handles `cw exec --in <target> -- CMD...` when running inside a Sandbox via
 /// `/codewire/run/cw-api.sock`.
+///
+/// Sandboxes with `sandbox:spawn` execute on their descendant sandboxes via
+/// `ExecService/Exec`, while Mesh peers with `mesh-command` execute via
+/// `MeshPeerService/ExecMeshPeerCommand`.
 pub(crate) async fn try_handle_sandbox_exec(
     globals: &Globals,
     args: &ExecArgs,
@@ -756,26 +760,86 @@ async fn try_handle_sandbox_exec_with(
     args: &ExecArgs,
     env: &impl Env,
 ) -> anyhow::Result<bool> {
-    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
+    let Some(exit_code) = try_run_sandbox_exec_with(globals, args, env).await? else {
         return Ok(false);
     };
-    if targets_self_sandbox(args.environment.as_deref(), &self_ctx, env) {
-        return Ok(false);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
-    let target_peer = args
+    Ok(true)
+}
+
+async fn try_run_sandbox_exec_with(
+    globals: &Globals,
+    args: &ExecArgs,
+    env: &impl Env,
+) -> anyhow::Result<Option<i32>> {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
+        return Ok(None);
+    };
+    if targets_self_sandbox(args.environment.as_deref(), &self_ctx, env) {
+        return Ok(None);
+    }
+    let target = args
         .environment
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("specify target peer with `--in PEER`"))?;
+        .ok_or_else(|| anyhow::anyhow!("specify target environment or peer with `--in TARGET`"))?;
     if args.command.is_empty() {
         anyhow::bail!("command must not be empty");
     }
+    let has_spawn = self_ctx
+        .capabilities
+        .iter()
+        .any(|cap| cap == "sandbox:spawn");
+    let has_mesh_command = self_ctx
+        .capabilities
+        .iter()
+        .any(|cap| cap == "mesh-command");
     let client = build_platform_client(&platform)?;
+
+    if has_spawn {
+        let descendant_id = if !has_mesh_command {
+            Some(resolve_spawn_exec_target(&platform, &self_ctx.org_id, target).await?)
+        } else {
+            let env_client = crate::environment_client::EnvironmentClient::new(&platform)?;
+            match env_client.list_environments(&self_ctx.org_id, false).await {
+                Ok(environments) => {
+                    super::find_environment_match(&environments, target)?.map(|(id, _)| id)
+                }
+                Err(_) => None,
+            }
+        };
+        if let Some(environment_id) = descendant_id {
+            let env_overrides = crate::parse_env_overrides(&args.env, env)?;
+            let resp = client
+                .exec(ExecRequest {
+                    org_id: self_ctx.org_id,
+                    environment_id,
+                    command: args.command.clone(),
+                    working_dir: args.workdir.clone().unwrap_or_default(),
+                    env: env_overrides.into_iter().collect(),
+                    ..Default::default()
+                })
+                .await
+                .context("execute command in sandbox")?;
+            if !resp.stdout.is_empty() {
+                // Stdout pipe closure by the caller is non-fatal after remote command execution.
+                let _ = std::io::stdout().write_all(&resp.stdout);
+            }
+            if !resp.stderr.is_empty() {
+                // Stderr pipe closure by the caller is non-fatal after remote command execution.
+                let _ = std::io::stderr().write_all(&resp.stderr);
+            }
+            return Ok(Some(resp.exit_code));
+        }
+    }
+
     let resp = client
         .exec_mesh_peer_command(ExecMeshPeerCommandRequest {
             org_id: self_ctx.org_id,
-            target_peer: target_peer.to_owned(),
+            target_peer: target.to_owned(),
             command: args.command.clone(),
             working_dir: args.workdir.clone().unwrap_or_default(),
             timeout_seconds: 60,
@@ -794,10 +858,23 @@ async fn try_handle_sandbox_exec_with(
     if resp.truncated {
         eprintln!("(output truncated at 1 MiB)");
     }
-    if resp.exit_code != 0 {
-        std::process::exit(resp.exit_code);
+    Ok(Some(resp.exit_code))
+}
+
+async fn resolve_spawn_exec_target(
+    platform: &ResolvedPlatformConfig,
+    org_id: &str,
+    target: &str,
+) -> anyhow::Result<String> {
+    if uuid::Uuid::parse_str(target).is_ok() {
+        return Ok(target.to_owned());
     }
-    Ok(true)
+    let env_client = crate::environment_client::EnvironmentClient::new(platform)?;
+    let environments = env_client
+        .list_environments(org_id, false)
+        .await
+        .context("list environments")?;
+    super::resolve_environment_id_from_list(&environments, target)
 }
 
 /// Handles `cw run --in <peer> -- CMD...` when running inside a Sandbox via

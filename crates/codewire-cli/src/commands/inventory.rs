@@ -442,11 +442,27 @@ pub(crate) async fn cloud_listing(
     options: &InventoryOptions,
 ) -> anyhow::Result<CloudListing> {
     let environment_client = EnvironmentClient::new(platform)?;
-    let orgs = organization_client(platform)?
-        .list_orgs()
-        .await
-        .context("list orgs")?;
-    let organization_id = current_org_id(platform, &orgs)?;
+    let organization_id = if let Some(socket) = platform.sandbox_api_socket.as_deref() {
+        match platform
+            .default_org
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => {
+                crate::sandbox_api_client::fetch_sandbox_self_context(socket)
+                    .await?
+                    .org_id
+            }
+        }
+    } else {
+        let orgs = organization_client(platform)?
+            .list_orgs()
+            .await
+            .context("list orgs")?;
+        current_org_id(platform, &orgs)?
+    };
     let environments = environment_client
         .list_filtered(
             &organization_id,
@@ -474,6 +490,7 @@ pub(crate) async fn cloud_listing(
             .collect()
     };
     let wants_profiles = options.credentials
+        && platform.sandbox_api_socket.is_none()
         && environments.iter().any(|(environment, _)| {
             environment
                 .source_selection
@@ -2616,6 +2633,109 @@ mod tests {
         let options = InventoryOptions::listing(&args);
         assert_eq!(options.region.as_deref(), Some("us"));
         assert!(!options.hosts);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloud_listing_over_sandbox_socket_uses_self_org_id_without_list_organizations() {
+        use axum::Router;
+        use axum::routing::get;
+        use codewire_proto::codewire::v1 as proto;
+        use connectrpc::{RequestContext, handler_fn};
+        use tokio::net::UnixListener;
+
+        use crate::sandbox_api_client::SandboxSelfContext;
+
+        let org_id = "org-spawn-list-1".to_owned();
+        let child_id = "33333333-3333-4333-8333-333333333333".to_owned();
+        let org_for_self = org_id.clone();
+        let org_for_list = org_id.clone();
+        let child_for_list = child_id.clone();
+
+        let connect_router = connectrpc::Router::new().route(
+            "codewire.v1.EnvironmentService",
+            "ListEnvironments",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::ListEnvironmentsRequest| {
+                    let org = org_for_list.clone();
+                    let child = child_for_list.clone();
+                    async move {
+                        assert_eq!(req.org_id, org);
+                        connectrpc::Response::ok(proto::ListEnvironmentsResponse {
+                            environments: vec![proto::Environment {
+                                id: child,
+                                org_id: org,
+                                r#type: "sandbox".into(),
+                                name: "spawned-child".into(),
+                                state: proto::EnvironmentState::Running.into(),
+                                isolation_tier: proto::IsolationTier::Standard.into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        })
+                    }
+                },
+            ),
+        );
+        // Intentionally do NOT mount ListOrganizations: any call to it returns 404.
+        let connect_service = connectrpc::ConnectRpcService::new(connect_router);
+        let app = Router::new()
+            .route(
+                codewire_daemon_proto::SANDBOX_API_SELF_PATH,
+                get(move || {
+                    let org = org_for_self.clone();
+                    async move {
+                        axum::Json(SandboxSelfContext {
+                            environment_id: "11111111-1111-4111-8111-111111111111".into(),
+                            environment_name: Some("parent-sandbox".into()),
+                            org_id: org,
+                            server_url: "https://codewire.sh".into(),
+                            capabilities: vec!["self-read".into(), "sandbox:spawn".into()],
+                        })
+                    }
+                }),
+            )
+            .route_service(
+                "/codewire.v1.EnvironmentService/ListEnvironments",
+                connect_service,
+            );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("cw-api.sock");
+        let listener = UnixListener::bind(&sock).expect("bind sock");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let platform = config::ResolvedPlatformConfig::static_token(
+            "http://localhost",
+            String::new(),
+            false,
+            None,
+        )
+        .with_sandbox_api_socket(Some(sock));
+        let args = EnvListArgs {
+            environment_type: None,
+            state: None,
+            labels: Default::default(),
+            region: None,
+            all: false,
+            output: OutputFormat::Text,
+        };
+        let listing = cloud_listing(&platform, &InventoryOptions::listing(&args))
+            .await
+            .expect(
+                "cloud_listing over sandbox socket should resolve org from /_codewire/sandbox/self",
+            );
+        assert_eq!(listing.organization_id, org_id);
+        assert_eq!(listing.environments.len(), 1);
+        assert_eq!(listing.environments[0].0.id, child_id);
+        assert_eq!(
+            listing.environments[0].0.name.as_deref(),
+            Some("spawned-child")
+        );
+
+        server.abort();
     }
 
     #[test]
