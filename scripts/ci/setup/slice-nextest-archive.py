@@ -105,10 +105,16 @@ def build_slice_plan(
         non_test_pkg_ids = keep_pkg_ids
     else:
         idx, total = value  # type: ignore[misc]
-        ordered = sorted(
-            all_binaries.items(),
-            key=lambda item: (str(item[1].get("package-id", "")), item[0]),
-        )
+        # Group lib test binaries together first so round-robin sharding spreads
+        # the large unit-test suites evenly across shards rather than clumping
+        # multiple heavy crates into the same shard.
+        def _shard_sort_key(item: tuple[str, dict]) -> tuple[int, str, str]:
+            bid, entry = item
+            entry_kind = entry.get("kind", "")
+            rank = 0 if entry_kind == "lib" else (1 if entry_kind == "bin" else 2)
+            return (rank, str(entry.get("package-id", "")), bid)
+
+        ordered = sorted(all_binaries.items(), key=_shard_sort_key)
         kept_binaries = {
             bid: entry
             for pos, (bid, entry) in enumerate(ordered)

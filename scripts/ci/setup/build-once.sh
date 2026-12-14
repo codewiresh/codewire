@@ -773,8 +773,10 @@ emit_slim_default_archives() {
   if [ "$ARCHIVE_SCOPE_LABEL" = workspace ] \
       && [[ "$selection" == *'|rust|'* || "$selection" == *'|transport|'* ]]; then
     slice_specs+=(
-      "$out/archive_packages_1.tar.zst=@shard:1/2"
-      "$out/archive_packages_2.tar.zst=@shard:2/2"
+      "$out/archive_packages_1.tar.zst=@shard:1/4"
+      "$out/archive_packages_2.tar.zst=@shard:2/4"
+      "$out/archive_packages_3.tar.zst=@shard:3/4"
+      "$out/archive_packages_4.tar.zst=@shard:4/4"
     )
   fi
   local -a db_pkgs=(
