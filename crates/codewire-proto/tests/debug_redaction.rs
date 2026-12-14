@@ -164,6 +164,7 @@ fn cases() -> BTreeMap<&'static str, Check> {
         "codewire.internal.v1.IssueSandboxApiTokenResponse" => internal::v1::IssueSandboxApiTokenResponse,
         "codewire.internal.v1.RecordConfidentialAttestationRequest" => internal::v1::RecordConfidentialAttestationRequest,
         "codewire.internal.v1.RedeemEnvironmentEnrollmentRequest" => internal::v1::RedeemEnvironmentEnrollmentRequest,
+        "codewire.internal.v1.ReportCheckpointMetadataRequest" => internal::v1::ReportCheckpointMetadataRequest,
         "codewire.internal.v1.WorkspaceAccess" => internal::v1::WorkspaceAccess,
         "codewire.internal.v1.WorkspaceDefaults" => internal::v1::WorkspaceDefaults,
         "codewire.v1.AcceptInvitationRequest" => v1::AcceptInvitationRequest,

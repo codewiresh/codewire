@@ -58,15 +58,25 @@ impl SyntheticPki {
     /// mounted files. A server that passes [`Self::roots`] to
     /// [`ServerTlsFiles::with_client_roots`] verifies it.
     pub fn client_identity(&self, dns_name: &str) -> (PathBuf, PathBuf) {
+        self.client_identity_with_sans(dns_name, vec![dns_name.to_owned()])
+    }
+
+    /// A client certificate chain and key this CA issued carrying `dns_names`
+    /// as Subject Alternative DNS Names, stored under `file_tag`.
+    pub fn client_identity_with_sans(
+        &self,
+        file_tag: &str,
+        dns_names: Vec<String>,
+    ) -> (PathBuf, PathBuf) {
         let key = KeyPair::generate().expect("synthetic client key");
-        let mut leaf = CertificateParams::new(vec![dns_name.to_owned()]).expect("synthetic client");
+        let mut leaf = CertificateParams::new(dns_names).expect("synthetic client");
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let leaf = leaf
             .signed_by(&key, &self.ca, &self.ca_key)
             .expect("synthetic client certificate");
-        let certificate = self.directory.path().join(format!("{dns_name}.client.crt"));
-        let key_path = self.directory.path().join(format!("{dns_name}.client.key"));
+        let certificate = self.directory.path().join(format!("{file_tag}.client.crt"));
+        let key_path = self.directory.path().join(format!("{file_tag}.client.key"));
         std::fs::write(&certificate, leaf.pem()).expect("write synthetic client certificate");
         std::fs::write(&key_path, key.serialize_pem()).expect("write synthetic client key");
         (certificate, key_path)

@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 pub mod audit;
+pub mod cell_control;
 pub mod confidential_attestation;
 pub mod confidential_storage;
 pub mod create_failure_metrics;

@@ -46,4 +46,11 @@ impl VerifiedClient {
         ParsedCertificate::try_from(&self.0)
             .is_ok_and(|leaf| rustls::client::verify_server_name(&leaf, &name).is_ok())
     }
+
+    /// The verified leaf certificate in DER form, for callers that apply
+    /// stricter subject-alternative-name matching (for example refusing
+    /// wildcard DNS SANs).
+    pub fn certificate_der(&self) -> &[u8] {
+        self.0.as_ref()
+    }
 }

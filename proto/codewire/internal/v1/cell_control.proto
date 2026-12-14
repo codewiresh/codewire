@@ -1,0 +1,180 @@
+syntax = "proto3";
+
+package codewire.internal.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// CellControlService is the narrow internal control-plane contract between
+// remote execution cells and the primary control plane (#7669).
+//
+// Execution cells hold zero SQL credentials to the primary database. Every
+// canonical state read or mutation from a remote cell traverses this service
+// over mutual TLS on a dedicated internal listener.
+//
+// The server derives caller_cell_id exclusively from the verified mTLS client
+// certificate identity (exact DNS SAN, never a wildcard and never a request
+// payload field) and enforces `cell_id == caller_cell_id` on every operation.
+// Cross-cell access is refused with PERMISSION_DENIED.
+service CellControlService {
+  // Reports an environment lifecycle state transition observed by the caller's
+  // execution cell. Fencing via operation_generation ensures stale reports
+  // cannot overwrite a newer generation (applied = false, idempotent).
+  rpc ReportEnvironmentState(ReportEnvironmentStateRequest) returns (ReportEnvironmentStateResponse);
+
+  // Authoritatively looks up whether environments leased in a cell's local
+  // warm pool still exist in the primary database. Used by the partition-safe
+  // orphan sweeper: any transport or UNAVAILABLE error causes the sweeper to
+  // fail closed and skip reaping; only authoritative NOT_FOUND or terminal
+  // states permit reaping.
+  rpc LookupEnvironmentExistence(LookupEnvironmentExistenceRequest) returns (LookupEnvironmentExistenceResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Reports snapshot capture or deletion progress for a hosted snapshot owned
+  // by the caller's cell.
+  rpc ReportSnapshotMetadata(ReportSnapshotMetadataRequest) returns (ReportSnapshotMetadataResponse);
+
+  // Reports checkpoint capture or deletion progress for an environment
+  // checkpoint owned by the caller's cell.
+  rpc ReportCheckpointMetadata(ReportCheckpointMetadataRequest) returns (ReportCheckpointMetadataResponse);
+
+  // Reports cell-observed environment running-time samples to the primary
+  // control plane for billing ledger aggregation.
+  rpc ReportUsageLedger(ReportUsageLedgerRequest) returns (ReportUsageLedgerResponse);
+}
+
+// Lifecycle states mirrored from the primary `environments.state` vocabulary.
+enum CellEnvironmentState {
+  CELL_ENVIRONMENT_STATE_UNSPECIFIED = 0;
+  CELL_ENVIRONMENT_STATE_PENDING = 1;
+  CELL_ENVIRONMENT_STATE_PENDING_BUILD = 2;
+  CELL_ENVIRONMENT_STATE_BUILDING = 3;
+  CELL_ENVIRONMENT_STATE_BUILD_FAILED = 4;
+  CELL_ENVIRONMENT_STATE_PULLING_SNAPSHOT = 5;
+  CELL_ENVIRONMENT_STATE_CREATING = 6;
+  CELL_ENVIRONMENT_STATE_STARTING = 7;
+  CELL_ENVIRONMENT_STATE_RUNNING = 8;
+  CELL_ENVIRONMENT_STATE_STOPPING = 9;
+  CELL_ENVIRONMENT_STATE_STOPPED = 10;
+  CELL_ENVIRONMENT_STATE_ARCHIVING = 11;
+  CELL_ENVIRONMENT_STATE_ARCHIVED = 12;
+  CELL_ENVIRONMENT_STATE_RESTORING = 13;
+  CELL_ENVIRONMENT_STATE_RESIZING = 14;
+  CELL_ENVIRONMENT_STATE_DESTROYING = 15;
+  CELL_ENVIRONMENT_STATE_DESTROYED = 16;
+  CELL_ENVIRONMENT_STATE_ERROR = 17;
+  CELL_ENVIRONMENT_STATE_UNKNOWN = 18;
+}
+
+// Authoritative existence verdict for one environment queried by an execution
+// cell's orphan sweeper.
+enum CellEnvironmentExistence {
+  CELL_ENVIRONMENT_EXISTENCE_UNSPECIFIED = 0;
+  // The environment exists in the caller's cell and is non-terminal; the
+  // orphan sweeper must keep its leased slot intact.
+  CELL_ENVIRONMENT_EXISTENCE_ACTIVE = 1;
+  // The environment exists in the caller's cell and reached terminal
+  // destroyed state.
+  CELL_ENVIRONMENT_EXISTENCE_TERMINAL_DESTROYED = 2;
+  // The environment exists in the caller's cell and reached a terminal
+  // non-recoverable failure state.
+  CELL_ENVIRONMENT_EXISTENCE_TERMINAL_FAILED = 3;
+  // The environment does not exist in the primary database.
+  CELL_ENVIRONMENT_EXISTENCE_NOT_FOUND = 4;
+}
+
+// State vocabulary shared by cell-owned snapshots and checkpoints.
+enum CellArtifactState {
+  CELL_ARTIFACT_STATE_UNSPECIFIED = 0;
+  CELL_ARTIFACT_STATE_CAPTURING = 1;
+  CELL_ARTIFACT_STATE_READY = 2;
+  CELL_ARTIFACT_STATE_FAILED = 3;
+  CELL_ARTIFACT_STATE_DELETING = 4;
+}
+
+message ReportEnvironmentStateRequest {
+  string environment_id = 1;
+  // Fencing token matching `environments.environment_operation_generation`.
+  // Reports older than the stored generation are ignored (`applied = false`).
+  int64 operation_generation = 2;
+  CellEnvironmentState state = 3;
+  // Optional error code or short operator diagnostic when state is ERROR or
+  // BUILD_FAILED.
+  string error_reason = 4;
+  // Whether the reported error is recoverable.
+  bool recoverable = 5;
+  google.protobuf.Timestamp observed_at = 6;
+}
+
+message ReportEnvironmentStateResponse {
+  CellEnvironmentState current_state = 1;
+  int64 operation_generation = 2;
+  // True when the report updated the primary record; false when superseded by
+  // a newer operation_generation.
+  bool applied = 3;
+}
+
+message LookupEnvironmentExistenceRequest {
+  // At most 256 environment IDs per call.
+  repeated string environment_ids = 1;
+}
+
+message CellEnvironmentExistenceResult {
+  string environment_id = 1;
+  CellEnvironmentExistence existence = 2;
+  // Current environment state when found in the caller's cell; UNSPECIFIED
+  // when existence is NOT_FOUND.
+  CellEnvironmentState state = 3;
+  int64 operation_generation = 4;
+}
+
+message LookupEnvironmentExistenceResponse {
+  // Authoritative verdicts in request order.
+  repeated CellEnvironmentExistenceResult results = 1;
+}
+
+message ReportSnapshotMetadataRequest {
+  string snapshot_id = 1;
+  CellArtifactState state = 2;
+  optional int64 size_bytes = 3;
+  // Required when state is FAILED; must be empty otherwise (except DELETING).
+  string failure_code = 4;
+  google.protobuf.Timestamp observed_at = 5;
+}
+
+message ReportSnapshotMetadataResponse {
+  bool applied = 1;
+}
+
+message ReportCheckpointMetadataRequest {
+  string checkpoint_id = 1;
+  CellArtifactState state = 2;
+  optional int64 size_bytes = 3;
+  // Required when state is FAILED; must be empty otherwise (except DELETING).
+  string failure_code = 4;
+  // Optional JSON object persisted to `environment_checkpoints.live_checkpoint_record`.
+  string live_checkpoint_record_json = 5 [debug_redact = true];
+  google.protobuf.Timestamp observed_at = 6;
+}
+
+message ReportCheckpointMetadataResponse {
+  bool applied = 1;
+}
+
+message CellUsageSample {
+  string environment_id = 1;
+  // Non-negative running-time delta in seconds observed by the cell.
+  int64 running_seconds_delta = 2;
+  google.protobuf.Timestamp observed_at = 3;
+  // Non-empty caller-generated deduplication key for at-least-once delivery.
+  string idempotency_key = 4;
+}
+
+message ReportUsageLedgerRequest {
+  // At most 256 usage samples per call.
+  repeated CellUsageSample samples = 1;
+}
+
+message ReportUsageLedgerResponse {
+  uint32 accepted_count = 1;
+}

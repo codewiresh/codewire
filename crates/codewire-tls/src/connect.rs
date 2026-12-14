@@ -103,6 +103,15 @@ impl ConnectOriginTransport {
         })
     }
 
+    /// Also present the mounted client certificate to the server, reread on
+    /// every use so a rotation applies to the next connection.
+    pub fn with_client_identity(mut self, cert_chain: &Path, key: &Path) -> Result<Self, TlsError> {
+        self.endpoint = self
+            .endpoint
+            .with_client_identity(cert_chain.to_path_buf(), key.to_path_buf())?;
+        Ok(self)
+    }
+
     /// Offer only HTTP/1.1 (ALPN `http/1.1`), for a bounded listener that
     /// refuses HTTP/2, such as the tenant-reachable workspace-binding
     /// listener.

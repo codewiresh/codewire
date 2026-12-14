@@ -1113,3 +1113,49 @@ fn host_tunnel_bytes_debug_is_redacted() {
         assert!(rendered.contains("[REDACTED]"));
     }
 }
+
+#[test]
+fn cell_control_contract_never_accepts_caller_cell_id_in_requests() {
+    use codewire_proto::codewire::internal::v1::CELL_CONTROL_SERVICE_SERVICE_NAME;
+
+    assert_eq!(
+        CELL_CONTROL_SERVICE_SERVICE_NAME,
+        "codewire.internal.v1.CellControlService"
+    );
+
+    let set = prost_types::FileDescriptorSet::decode(codewire_proto::FILE_DESCRIPTOR_SET)
+        .expect("decode descriptor set");
+    let file = set
+        .file
+        .iter()
+        .find(|file| file.name() == "codewire/internal/v1/cell_control.proto")
+        .expect("cell_control.proto in descriptor set");
+    let service = file
+        .service
+        .iter()
+        .find(|svc| svc.name() == "CellControlService")
+        .expect("CellControlService in cell_control.proto");
+    assert_eq!(service.method.len(), 5);
+
+    // Every request message must derive caller_cell_id exclusively from the
+    // mTLS client certificate, never from a payload field.
+    for method in &service.method {
+        let input_short = method
+            .input_type()
+            .rsplit('.')
+            .next()
+            .expect("input message name");
+        let message = file
+            .message_type
+            .iter()
+            .find(|msg| msg.name() == input_short)
+            .unwrap_or_else(|| panic!("missing input message {input_short}"));
+        for field in &message.field {
+            assert!(
+                !field.name().contains("cell_id"),
+                "{input_short}.{} must not accept cell_id in the request payload",
+                field.name()
+            );
+        }
+    }
+}
