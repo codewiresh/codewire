@@ -20,6 +20,11 @@ const CLAIM_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// regeneration retries on a fresh socket instead of waiting for the kernel's
 /// 1 s TCP SYN RTO.
 const CLAIM_WAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Short backoff after an immediate connect error (for example `ECONNREFUSED`
+/// or `EHOSTUNREACH` while Cilium reloads the claimed Pod's BPF program) so
+/// transient claim-time races retry instead of leaving the VM paused
+/// (codewire#7825).
+const CLAIM_WAKE_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Non-running bindable states in which an already-recorded
 /// (`WriteOutcome::Unchanged`) `standard` binding still wakes on retry or
@@ -214,41 +219,55 @@ async fn send_claim_wake_knock(
     total_timeout: Duration,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut attempts = 0_u32;
+    let mut last_error: Option<String> = None;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            tracing::debug!(
+            tracing::warn!(
                 environment_id,
                 %target,
-                "claim wake knock timed out connecting to bound standard pod"
+                attempts,
+                last_error = last_error.as_deref().unwrap_or("timeout"),
+                "claim wake knock exhausted budget connecting to bound standard pod"
             );
             return false;
         }
+        attempts = attempts.saturating_add(1);
         let step = attempt_timeout.min(remaining);
         match tokio::time::timeout(step, tokio::net::TcpStream::connect(target)).await {
             Ok(Ok(_stream)) => {
                 tracing::debug!(
                     environment_id,
                     %target,
+                    attempts,
                     "sent claim wake knock to bound standard pod"
                 );
                 return true;
             }
             Ok(Err(error)) => {
+                last_error = Some(error.to_string());
                 tracing::debug!(
                     environment_id,
                     %target,
+                    attempts,
                     %error,
-                    "claim wake knock could not connect to bound standard pod"
+                    "claim wake knock connect error; retrying until deadline"
                 );
-                return false;
+                let remaining_after =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining_after.is_zero() {
+                    tokio::time::sleep(CLAIM_WAKE_ERROR_BACKOFF.min(remaining_after)).await;
+                }
             }
             Err(_) => {
+                last_error = Some("attempt_timeout".to_owned());
                 // Dropped SYN: close the half-open socket and try a fresh SYN
                 // instead of waiting for the kernel's 1 s retransmission timer.
                 tracing::debug!(
                     environment_id,
                     %target,
+                    attempts,
                     "claim wake knock attempt timed out; retrying connect"
                 );
             }
@@ -438,20 +457,51 @@ mod tests {
         assert!(CLAIM_WAKE_ATTEMPT_TIMEOUT < Duration::from_secs(1));
         assert!(CLAIM_WAKE_ATTEMPT_TIMEOUT < CLAIM_WAKE_CONNECT_TIMEOUT);
 
-        // An immediate connection refusal stops on the first attempt without
-        // waiting out the full 5 s wake budget.
+        // A persistently closed port retries until total_timeout and returns false
+        // without exceeding its bounded wake budget.
         let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let closed_addr = closed.local_addr().unwrap();
         drop(closed);
+        let budget = Duration::from_millis(200);
         let started = std::time::Instant::now();
         let knocked = send_claim_wake_knock(
             "env-closed",
             closed_addr,
             CLAIM_WAKE_ATTEMPT_TIMEOUT,
-            CLAIM_WAKE_CONNECT_TIMEOUT,
+            budget,
         )
         .await;
         assert!(!knocked);
+        assert!(started.elapsed() >= budget);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn claim_wake_knock_retries_transient_connection_refused_until_pod_accepts() {
+        // Reserve an ephemeral port, drop it so initial connect attempts get
+        // ECONNREFUSED, then re-bind after 120 ms to simulate Cilium BPF
+        // program reload finishing right after bind (codewire#7825).
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let delayed_server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let listener = TcpListener::bind(addr).await.unwrap();
+            listener.accept().await.is_ok()
+        });
+
+        let knocked = send_claim_wake_knock(
+            "env-transient-refused",
+            addr,
+            CLAIM_WAKE_ATTEMPT_TIMEOUT,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            knocked,
+            "wake knock must retry ECONNREFUSED and succeed once target accepts"
+        );
+        assert!(delayed_server.await.unwrap());
     }
 }
