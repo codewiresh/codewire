@@ -685,6 +685,8 @@ pub(crate) struct CredentialSettingsView {
     /// granted what Codewire needs (#2712): the page asks for the notice after
     /// it has loaded, so GitHub never holds the page up (#5206).
     pub(crate) github_notice_deferred: bool,
+    /// Active tab on Settings → Credentials (`"credentials"` or `"profiles"`).
+    pub(crate) active_tab: String,
     /// Active text-first Sendblue pairing step rendered inside `#connect-sendblue`.
     pub(crate) sendblue_pairing: Option<SendbluePairingView>,
 }
@@ -901,14 +903,49 @@ impl CredentialSettingsView {
             .unwrap_or_default()
     }
 
-    /// Link to Settings → Secrets preserving any active Create Sandbox draft.
-    pub(crate) fn secrets_url(&self) -> String {
-        let draft = self.creation_draft();
-        if draft.is_empty() {
-            "/settings/secrets/".to_owned()
-        } else {
-            format!("/settings/secrets/?creation_draft={draft}")
+    pub(crate) fn is_profiles_tab(&self) -> bool {
+        self.active_tab == "profiles"
+    }
+
+    /// URL for the Credentials tab, preserving `org` and `creation_draft`.
+    pub(crate) fn credentials_tab_url(&self) -> String {
+        let mut params = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in
+            url::form_urlencoded::parse(self.navigation_query.trim_start_matches('?').as_bytes())
+        {
+            if k != "tab" {
+                params.append_pair(&k, &v);
+            }
         }
+        let q = params.finish();
+        if q.is_empty() {
+            "/settings/credentials/".to_owned()
+        } else {
+            format!("/settings/credentials/?{q}")
+        }
+    }
+
+    /// URL for the Profiles tab, preserving `org` and `creation_draft`.
+    pub(crate) fn profiles_tab_url(&self) -> String {
+        let mut params = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in
+            url::form_urlencoded::parse(self.navigation_query.trim_start_matches('?').as_bytes())
+        {
+            if k != "tab" {
+                params.append_pair(&k, &v);
+            }
+        }
+        params.append_pair("tab", "profiles");
+        format!("/settings/credentials/?{}", params.finish())
+    }
+
+    /// Credentials belonging to one of the 4 UI sections (`"ai-providers"`,
+    /// `"git-infra"`, `"bound-tokens"`, `"connected-apps"`).
+    pub(crate) fn credentials_in_group(&self, group: &str) -> Vec<&CredentialRowView> {
+        self.credentials
+            .iter()
+            .filter(|credential| credential.category() == group)
+            .collect()
     }
 
     pub(crate) fn has_github_connections(&self) -> bool {
@@ -3922,6 +3959,7 @@ mod secret_debug_tests {
             retained_registry: RetainedRegistryForm::default(),
             retained_bound: RetainedBoundForm::default(),
             github_notice_deferred: false,
+            active_tab: String::from("credentials"),
             sendblue_pairing: None,
         };
 

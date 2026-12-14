@@ -45,8 +45,8 @@ provider; it does not imply endorsement. See
 
 ## GitHub
 
-"Continue with GitHub" uses the sprite's existing outline `icon-github`, the
-same symbol the credentials pages use for GitHub.
+"Continue with GitHub" and every GitHub surface use the sprite's filled circle
+Invertocat mark (`icon-github`) with `fill="currentColor"` and no stroke.
 
 ## Codex, Claude, OpenAI and Antigravity
 

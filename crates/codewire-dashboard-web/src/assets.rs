@@ -951,7 +951,11 @@ mod tests {
         assert!(symbol.contains("fill=\"currentColor\""));
         assert!(symbol.contains("stroke=\"none\""));
         assert!(symbol.contains("fill-rule=\"evenodd\""));
-        let template = include_str!("../templates/settings-credentials.html");
+        let template = concat!(
+            include_str!("../templates/settings-credentials.html"),
+            include_str!("../templates/credential-add-grid.html"),
+            include_str!("../templates/credential-row-item.html"),
+        );
         let fixture = include_str!(
             "../../../packages/codewire-design/reference/fixtures/settings-credentials.html"
         );

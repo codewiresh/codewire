@@ -22,6 +22,30 @@ impl CredentialRowView {
         }
     }
 
+    /// Logical UI section for grouping credentials on Settings → Credentials.
+    pub(crate) fn category(&self) -> &'static str {
+        if self.bound_token {
+            "bound-tokens"
+        } else if self.oauth_provider == "github"
+            || matches!(self.kind, "GitHub" | "SSH key" | "Container registry")
+            || !self.ssh_public_key.is_empty()
+        {
+            "git-infra"
+        } else if matches!(
+            self.kind,
+            "Gmail & Calendar"
+                | "Slack"
+                | "Notion"
+                | "iMessage / SMS (Linq)"
+                | "iMessage / SMS (Blooio)"
+                | "iMessage / SMS"
+        ) {
+            "connected-apps"
+        } else {
+            "ai-providers"
+        }
+    }
+
     /// The icon symbol ID in `icons.svg` for this credential's provider/agent.
     pub(crate) fn icon_id(&self) -> &'static str {
         if self.oauth_provider == "github" {

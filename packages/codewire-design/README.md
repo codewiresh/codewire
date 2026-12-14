@@ -46,6 +46,13 @@ for color, spacing, radius, content width, and overlay shadow. Prefer semantic
 HTML and native controls; a class supplies presentation, not application state.
 State exposed to CSS uses `aria-*` or `data-*` attributes.
 
+Keep section and group headings in normal case rather than uppercase; secondary
+group headings use `--fg-secondary`, `--text-secondary`, and `--weight-semibold`.
+Avoid gratuitous boxes-in-boxes: place card grids and lists directly on the page
+canvas rather than wrapping them in an extra container box, and render bare
+icons inside cards and rows rather than putting bordered icon tiles inside
+bordered cards.
+
 Text action buttons use the pill radius in both the dashboard and the public
 site. The public site's segmented controls use a pill track with a small inset
 and fully rounded selection buttons. The selected segment is identified by

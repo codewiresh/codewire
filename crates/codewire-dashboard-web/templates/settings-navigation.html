@@ -5,7 +5,6 @@
   <ul aria-labelledby="settings-personal-title">
     <li><a class="cw-nav-link" href="/settings/"{% if settings_personal && settings_section == "account" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.account") }}</a></li>
     <li><a class="cw-nav-link" href="/settings/credentials/"{% if settings_personal && settings_section == "credentials" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.credentials") }}</a></li>
-    <li><a class="cw-nav-link" href="/settings/secrets/"{% if settings_personal && settings_section == "secrets" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.secrets") }}</a></li>
     <li><a class="cw-nav-link" href="/settings/api-keys/"{% if settings_personal && settings_section == "api-keys" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.api_keys") }}</a></li>
     <li><a class="cw-nav-link" href="/settings/invitations/"{% if settings_personal && settings_section == "invitations" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.invitations") }}</a></li>
   </ul>

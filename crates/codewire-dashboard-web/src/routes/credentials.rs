@@ -80,6 +80,8 @@ pub(crate) struct QueryParameters {
     pub(crate) error: String,
     #[serde(default)]
     pub(crate) dialog: String,
+    #[serde(default)]
+    pub(crate) tab: String,
     /// What GitHub says just happened when it returns the person to the
     /// App's Setup URL (#2712). Only `install` and `update` are recognized,
     /// and each maps to a fixed, neutral message: anyone can craft this link,
@@ -261,6 +263,21 @@ async fn render_page(
         state, cookie, headers, &dashboard, &query.org,
     )
     .await;
+    let resolved_dialog = approved_dialog(dialog, &data);
+    let active_tab = if query.tab == "profiles"
+        || resolved_dialog == "create-profile"
+        || resolved_dialog.starts_with("profile-")
+        || rejected
+            .as_ref()
+            .is_some_and(|rejected| rejected.delivery.is_some())
+        || matches!(
+            message,
+            "profile-created" | "profile-updated" | "profile-renamed" | "profile-deleted"
+        ) {
+        String::from("profiles")
+    } else {
+        String::from("credentials")
+    };
     let page = CredentialSettingsView {
         claude_sign_in_code: sign_in.is_some(),
         claude_sign_in_url: sign_in.map_or_else(String::new, |step| step.authorize_url.into()),
@@ -283,7 +300,7 @@ async fn render_page(
         git_identity,
         git_identity_feedback: message == "identity-saved"
             || matches!(error, "identity-invalid" | "identity-request-failed"),
-        active_dialog: approved_dialog(dialog, &data),
+        active_dialog: resolved_dialog,
         github_install_url: github_app_installation_url(&state.github_app_slug),
         github_installation_required: error == "github-installation-required",
         credentials: data.credentials,
@@ -302,6 +319,7 @@ async fn render_page(
             .and_then(|rejected| rejected.retained_bound.clone())
             .unwrap_or_default(),
         github_notice_deferred: live && github_connected,
+        active_tab,
         sendblue_pairing,
     };
     let mut response = with_csrf_cookie(
@@ -1821,6 +1839,13 @@ mod tests {
             retained_registry: crate::view::RetainedRegistryForm::default(),
             retained_bound: crate::view::RetainedBoundForm::default(),
             github_notice_deferred: false,
+            active_tab: if active_dialog == "create-profile"
+                || active_dialog.starts_with("profile-")
+            {
+                String::from("profiles")
+            } else {
+                String::from("credentials")
+            },
             sendblue_pairing: None,
         }
     }
@@ -1980,6 +2005,10 @@ mod tests {
         let navigation = "?org=sample-org&creation_draft=00000000-0000-4000-8000-000000000003";
         let html = rendered_dialogs_with_navigation("", "", navigation).replace("&#38;", "&amp;");
         let escaped = escape_html(navigation);
+        let mut profiles_page = page_view("", "", dialog_data(), navigation, "");
+        profiles_page.active_tab = String::from("profiles");
+        let profiles_html = render_view(&profiles_page).replace("&#38;", "&amp;");
+        let combined = format!("{html}\n{profiles_html}");
         for action in [
             "github/authorize",
             "credentials/oauth/enroll",
@@ -1995,7 +2024,7 @@ mod tests {
             "git-identity",
         ] {
             assert!(
-                html.contains(&format!("action=\"{PATH}_actions/{action}{escaped}\"")),
+                combined.contains(&format!("action=\"{PATH}_actions/{action}{escaped}\"")),
                 "{action}"
             );
         }
@@ -2035,9 +2064,19 @@ mod tests {
             assert!(form.contains("type=\"submit\""));
             assert!(form.contains("data-dialog-open=") == form.contains("name=\"dialog\""));
         }
+        let mut profiles_page = page_view(
+            "",
+            "",
+            dialog_data(),
+            &format!("?creation_draft={draft}"),
+            "",
+        );
+        profiles_page.active_tab = String::from("profiles");
+        let profiles_html = render_view(&profiles_page);
+        let combined = format!("{html}\n{profiles_html}");
         for dialog in ["add-credential", "create-profile", "connect-github"] {
             assert!(
-                html.contains(&format!("name=\"dialog\" value=\"{dialog}\"")),
+                combined.contains(&format!("name=\"dialog\" value=\"{dialog}\"")),
                 "{dialog}"
             );
         }
@@ -2144,7 +2183,7 @@ mod tests {
             .find(|row| row.contains("Personal Claude"))
             .unwrap();
         let (primary, dialogs) = row.split_once("<dialog").unwrap();
-        assert!(primary.contains("<span>Claude</span><span>owner@example.test</span>"));
+        assert!(primary.contains("<span>Claude</span><span>· owner@example.test</span>"));
         let items: Vec<_> = primary
             .split("class=\"cw-menu-item")
             .skip(1)
@@ -2196,7 +2235,7 @@ mod tests {
             .unwrap();
         let (primary, dialogs) = row.split_once("<dialog").unwrap();
         assert!(primary.contains("<span>Claude (token)</span>"));
-        assert!(primary.contains("<span>Expires October 20, 2027</span>"));
+        assert!(primary.contains("<span>· Expires October 20, 2027</span>"));
         assert!(primary.contains("data-tone=\"warning\">Expires soon</span>"));
         let items: Vec<_> = primary
             .split("class=\"cw-menu-item")
@@ -2306,7 +2345,7 @@ mod tests {
             .split("</dialog>")
             .next()
             .unwrap();
-        assert!(html.contains("<span>Connected as @verified-user</span>"));
+        assert!(html.contains("Connected as @verified-user</span>"));
         assert!(html.contains(
             "<a class=\"cw-menu-item\" href=\"https://github.com/apps/codewire-synthetic/installations/new\" target=\"_blank\" rel=\"noopener noreferrer\">Configure GitHub access</a>"
         ));
@@ -2342,7 +2381,7 @@ mod tests {
             .split("</dialog>")
             .next()
             .unwrap();
-        assert!(html.contains("<span>Connect GitHub</span>"));
+        assert!(html.contains("Connect your account and choose repositories."));
         assert!(dialog.contains("<h2 id=\"connect-github-title\">Connect GitHub</h2>"));
         assert!(!dialog.contains("Saved GitHub connections"));
         assert!(dialog.contains("No credential was changed"));
@@ -2435,25 +2474,27 @@ mod tests {
         let html = rendered_dialogs("", "");
         assert!(!html.contains("Credential inventory"));
         assert!(
-            html.find("id=\"credentials-title\"").unwrap()
+            html.find("id=\"credentials-group-git-title\"").unwrap()
                 < html.find("id=\"add-credential\"").unwrap()
         );
+        let mut profiles_page = page_view("", "", dialog_data(), "?org=sample-org", "");
+        profiles_page.active_tab = String::from("profiles");
+        let profiles_html = render_view(&profiles_page);
         assert!(
-            html.find("id=\"profiles-title\"").unwrap()
-                < html.find("id=\"create-profile\"").unwrap()
+            profiles_html.find("id=\"profiles-title\"").unwrap()
+                < profiles_html.find("id=\"create-profile\"").unwrap()
         );
-        // Rows open their actions from a menu with no per-row manage dialog;
-        // the profile row has Rename, Edit credentials and Delete dialogs.
-        assert_eq!(html.matches("data-dialog id=").count(), 20);
+        // Credentials tab renders credential dialogs; Profiles tab renders profile dialogs.
         assert!(!html.contains("data-dialog-auto-open"));
         assert!(!html.contains("<dialog open"));
         assert!(html.contains("name=\"expected_revocation_generation\" value=\"7\""));
-        assert!(html.contains("name=\"expected_revision\" value=\"9\""));
+        assert!(profiles_html.contains("name=\"expected_revision\" value=\"9\""));
         let credential_row = html.split("class=\"cw-credential-row\"").nth(1).unwrap();
         let (credential_primary, credential_dialog) = credential_row.split_once("<dialog").unwrap();
         assert!(!credential_primary.contains("Generation"));
         assert!(!credential_primary.contains("Expires"));
         assert!(credential_primary.contains("Active"));
+        assert!(credential_primary.contains("Proxied"));
         assert!(credential_primary.contains("aria-label=\"Actions for "));
         assert!(!credential_primary.contains("Manage "));
         // The GitHub connection dialog carries no Details or Generation copy.
@@ -2464,7 +2505,10 @@ mod tests {
                 .unwrap()
                 .contains("Generation")
         );
-        let profile_row = html.split("class=\"cw-profile-row\"").nth(1).unwrap();
+        let profile_row = profiles_html
+            .split("class=\"cw-profile-row\"")
+            .nth(1)
+            .unwrap();
         let (profile_primary, profile_dialogs) = profile_row.split_once("<dialog").unwrap();
         assert!(!profile_primary.contains("Revision"));
         assert!(profile_primary.contains(">Rename</button>"));
@@ -2480,10 +2524,12 @@ mod tests {
         assert!(!html.contains("name=\"name\" value=\"legacy-github\""));
         assert!(html.contains("name=\"confirm_reconnect\" value=\"yes\" required"));
         assert!(
-            html.contains("Editing a profile")
-                || html.contains("existing Sandboxes keep their bound revision")
+            profiles_html.contains("Editing a profile")
+                || profiles_html.contains("existing Sandboxes keep their bound revision")
         );
-        assert!(html.contains("/settings/credentials/_actions/profiles/update?org=sample-org"));
+        assert!(
+            profiles_html.contains("/settings/credentials/_actions/profiles/update?org=sample-org")
+        );
         assert!(html.contains("name=\"private_key\" data-dialog-private"));
         assert!(html.contains("type=\"password\" data-dialog-private"));
         for form in html.split("<form").skip(1) {

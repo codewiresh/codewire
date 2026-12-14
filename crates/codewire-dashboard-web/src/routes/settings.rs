@@ -1451,7 +1451,7 @@ mod tests {
         }
         let navigation = include_str!("../../templates/settings-navigation.html");
         assert!(navigation.contains("/settings/credentials/"));
-        assert!(navigation.contains("/settings/secrets/"));
+        assert!(!navigation.contains("/settings/secrets/"));
         assert!(!navigation.contains("/settings/security/"));
         assert!(!navigation.contains("/settings/sessions/"));
     }

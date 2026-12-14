@@ -20,6 +20,7 @@ const CREDENTIAL_AND_SECRET_TEMPLATES: &[&str] = &[
     "credential-dialog-codex.html",
     "credential-dialog-registry.html",
     "credential-dialog-ssh.html",
+    "credential-row-item.html",
     "organization-secret-bucket-content.html",
     "settings-credentials.html",
     "settings-secrets.html",
