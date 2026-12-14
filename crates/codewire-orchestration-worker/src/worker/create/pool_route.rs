@@ -196,6 +196,47 @@ async fn live_route(
     })
 }
 
+fn record_route(env_id: &str, route: &Route) {
+    // The counter resets with the replica; the log keeps why a create of a
+    // pooled deployment went cold (#3852). No pool configured is not news.
+    if let Route::Cold(reason) = route
+        && !matches!(reason, ColdReason::Unconfigured)
+    {
+        tracing::info!(
+            env = env_id,
+            route = reason.as_str(),
+            "environment creating cold"
+        );
+    }
+    routes_metric()
+        .with_label_values(&[match route {
+            Route::Pool { .. } => "pool",
+            Route::Cold(reason) => reason.as_str(),
+        }])
+        .inc();
+}
+
+/// Classify a cold create when direct warm-Pod pools are enabled, without
+/// querying legacy `SandboxWarmPool` objects or routing to `Route::Pool`.
+pub(crate) fn route_cold_for_direct_pool(
+    cfg: &SandboxWorkerCfg,
+    env: &EnvironmentRow,
+    image_ref: &str,
+    intent: &RenderingIntent,
+    reclaimed: bool,
+) -> Route {
+    let route = if reclaimed {
+        Route::Cold(ColdReason::Reclaimed)
+    } else {
+        match pool_candidate(cfg, env, image_ref, intent) {
+            Err(reason) => Route::Cold(reason),
+            Ok(_) => Route::Cold(ColdReason::Unavailable),
+        }
+    };
+    record_route(&env.id, &route);
+    route
+}
+
 /// Decide one create's route, and count it.
 pub(crate) async fn route(
     cfg: &SandboxWorkerCfg,
@@ -220,19 +261,7 @@ pub(crate) async fn route(
             },
         }
     };
-    // The counter resets with the replica; the log keeps why a create of a
-    // pooled deployment went cold (#3852). No pool configured is not news.
-    if let Route::Cold(reason) = &route
-        && !matches!(reason, ColdReason::Unconfigured)
-    {
-        tracing::info!(env = %env.id, route = reason.as_str(), "environment creating cold");
-    }
-    routes_metric()
-        .with_label_values(&[match &route {
-            Route::Pool { .. } => "pool",
-            Route::Cold(reason) => reason.as_str(),
-        }])
-        .inc();
+    record_route(&env.id, &route);
     route
 }
 

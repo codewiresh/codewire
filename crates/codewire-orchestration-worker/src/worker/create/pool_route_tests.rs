@@ -1275,3 +1275,80 @@ fn pool_candidate_isolates_browser_preload_pools_from_regular_sandboxes() {
         ColdReason::Shape
     );
 }
+
+#[test]
+fn route_cold_for_direct_pool_never_routes_to_legacy_pool_and_preserves_cold_reasons() {
+    use crate::worker::start_timing::{ColdStartReason, cold_start_reason_for_route};
+
+    let canonical = canonical_workspace_runtime_image();
+    let custom_image = "registry.example.invalid/custom/workspace@sha256:4444444444444444444444444444444444444444444444444444444444444444";
+    let small = environment(1000, 4096, 10);
+    let unpooled = environment(4000, 16384, 120);
+
+    let disabled_cfg = dev_cfg("");
+    let disabled_route = route_cold_for_direct_pool(
+        &disabled_cfg,
+        &small,
+        canonical,
+        &opts(&disabled_cfg, &small, canonical),
+        false,
+    );
+    assert_eq!(disabled_route, Route::Cold(ColdReason::Unconfigured));
+    assert_eq!(
+        cold_start_reason_for_route(&disabled_cfg, &disabled_route, false),
+        Some(ColdStartReason::WarmPoolDisabled)
+    );
+
+    let enabled_cfg = dev_cfg(SHAPES);
+    let custom_route = route_cold_for_direct_pool(
+        &enabled_cfg,
+        &small,
+        custom_image,
+        &opts(&enabled_cfg, &small, custom_image),
+        false,
+    );
+    assert_eq!(custom_route, Route::Cold(ColdReason::Image));
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &custom_route, false),
+        Some(ColdStartReason::ImageNotWarm)
+    );
+
+    let unpooled_route = route_cold_for_direct_pool(
+        &enabled_cfg,
+        &unpooled,
+        canonical,
+        &opts(&enabled_cfg, &unpooled, canonical),
+        false,
+    );
+    assert_eq!(unpooled_route, Route::Cold(ColdReason::Shape));
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &unpooled_route, false),
+        Some(ColdStartReason::NoReadySandbox)
+    );
+
+    let missed_pool_route = route_cold_for_direct_pool(
+        &enabled_cfg,
+        &small,
+        canonical,
+        &opts(&enabled_cfg, &small, canonical),
+        false,
+    );
+    assert_eq!(missed_pool_route, Route::Cold(ColdReason::Unavailable));
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &missed_pool_route, true),
+        Some(ColdStartReason::NoReadySandbox)
+    );
+
+    let reclaimed_route = route_cold_for_direct_pool(
+        &enabled_cfg,
+        &small,
+        canonical,
+        &opts(&enabled_cfg, &small, canonical),
+        true,
+    );
+    assert_eq!(reclaimed_route, Route::Cold(ColdReason::Reclaimed));
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &reclaimed_route, false),
+        Some(ColdStartReason::NoReadySandbox)
+    );
+}

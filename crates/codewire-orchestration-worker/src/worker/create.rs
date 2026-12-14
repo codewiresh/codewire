@@ -1505,11 +1505,13 @@ async fn run_environment_create(
                     }
                 }
 
-                // Program #2238 C3: claim from a shared warm pool only when
-                // every routing condition holds; otherwise cold, unchanged.
-                // The shared rendering is never written for one environment.
+                // Direct warm-Pod pools supersede legacy SandboxWarmPool routing:
+                // when enabled, never read legacy SandboxWarmPool CRDs or route a
+                // new create onto a legacy SandboxWarmPool claim.
+                let direct_warm_enabled = crate::sandbox::direct_pool::direct_warm_pool_enabled();
                 let (pick, claim_path, claim_cold_reason) = if let Some(pool_name) = seeded_pool
                     && !reclaimed_cold
+                    && !direct_warm_enabled
                 {
                     pool_route::record_pool_route();
                     tracing::info!(env = env_id, pool = %pool_name, "create: claiming from a warm pool");
@@ -1519,16 +1521,26 @@ async fn run_environment_create(
                         Some(ColdStartReason::NoReadySandbox),
                     )
                 } else {
-                    let route = pool_route::route(
-                        cfg,
-                        &env,
-                        &image_ref,
-                        &intent,
-                        runtime,
-                        &placement,
-                        reclaimed_cold,
-                    )
-                    .await;
+                    let route = if direct_warm_enabled {
+                        pool_route::route_cold_for_direct_pool(
+                            cfg,
+                            &env,
+                            &image_ref,
+                            &intent,
+                            reclaimed_cold,
+                        )
+                    } else {
+                        pool_route::route(
+                            cfg,
+                            &env,
+                            &image_ref,
+                            &intent,
+                            runtime,
+                            &placement,
+                            reclaimed_cold,
+                        )
+                        .await
+                    };
                     let reason = cold_start_reason_for_route(cfg, &route, direct_pool_missed);
                     match &route {
                         pool_route::Route::Pool { name } => {
