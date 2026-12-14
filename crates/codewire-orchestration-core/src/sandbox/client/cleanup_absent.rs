@@ -28,6 +28,7 @@ use super::{SandboxClient, dynamic_exists};
 pub(super) struct TeardownResidueState {
     pub(super) claims_absent: bool,
     pub(super) sandboxes_absent: bool,
+    pub(super) discovered_sandbox_names: BTreeSet<String>,
     pub(super) frozen_sandbox_names: Option<BTreeSet<String>>,
     pub(super) remaining_pods: Option<BTreeSet<String>>,
     pub(super) remaining_pvcs: Option<BTreeSet<String>>,
@@ -38,6 +39,27 @@ pub(super) struct TeardownResidueState {
 }
 
 impl TeardownResidueState {
+    pub(super) fn with_discovered_sandbox_names(
+        discovered_sandbox_names: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            discovered_sandbox_names,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn seed_and_maybe_freeze_sandbox_names(
+        &mut self,
+        sandbox_names: &mut BTreeSet<String>,
+        any_sandbox_found: bool,
+    ) {
+        sandbox_names.extend(self.discovered_sandbox_names.iter().cloned());
+        if !any_sandbox_found && self.claims_absent {
+            self.sandboxes_absent = true;
+            self.frozen_sandbox_names = Some(sandbox_names.clone());
+        }
+    }
+
     pub(super) fn controllers_absent(&self) -> bool {
         self.claims_absent && self.sandboxes_absent
     }

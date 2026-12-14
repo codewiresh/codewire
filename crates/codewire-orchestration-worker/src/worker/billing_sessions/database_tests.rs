@@ -941,3 +941,109 @@ async fn db_destroying_environment_closes_open_session_and_never_bills_running_p
     .await;
     db.finish(result).await
 }
+
+/// #7399: a hibernated environment whose `desired_state` becomes `'destroyed'`
+/// must never re-open or advance a `sandbox_hibernate` session, and closing a
+/// lingering one caps `ended_at` at `last_observed_at` (never `now`); likewise
+/// `fail_create` closes any open session in the same transaction.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_destroying_hibernated_or_failed_create_never_bills() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed_profile(&db, "standard").await?;
+        let t0 = Utc::now().trunc_subsecs(6) - Duration::minutes(30);
+        let t1 = t0 + Duration::minutes(5);
+        let t2 = t1 + Duration::minutes(10);
+        let t3 = t2 + Duration::minutes(10);
+
+        sqlx::query(
+            "UPDATE environments
+                SET state = 'stopped',
+                    desired_state = 'stopped',
+                    hibernated_at = $2,
+                    hibernate_reason = 'idle',
+                    hibernate_record = '{}'::jsonb
+              WHERE id = $1",
+        )
+        .bind(ENV)
+        .bind(t0)
+        .execute(&db.pool)
+        .await?;
+
+        reconcile_hibernated_sessions(&db.pool, NAMESPACE, t1).await;
+        let open_rows = sessions(&db.pool).await?;
+        ensure!(open_rows.len() == 1, "{open_rows:?}");
+        ensure!(
+            open_rows[0].1 == t1 && open_rows[0].2.is_none(),
+            "{open_rows:?}"
+        );
+
+        // Mark desired_state = 'destroyed' while state is still 'stopped'.
+        sqlx::query("UPDATE environments SET desired_state = 'destroyed' WHERE id = $1")
+            .bind(ENV)
+            .execute(&db.pool)
+            .await?;
+        reconcile_hibernated_sessions(&db.pool, NAMESPACE, t2).await;
+
+        let closed_rows = sessions(&db.pool).await?;
+        ensure!(closed_rows.len() == 1, "{closed_rows:?}");
+        ensure!(
+            closed_rows[0].2 == Some(t1),
+            "destroying hibernated session must close at last_observed_at, got {closed_rows:?}"
+        );
+        let end_reason: Option<String> = sqlx::query_scalar(
+            "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(
+            end_reason.as_deref() == Some("environment_destroyed"),
+            "{end_reason:?}"
+        );
+
+        // Subsequent polls must not re-open a hibernated session.
+        reconcile_hibernated_sessions(&db.pool, NAMESPACE, t3).await;
+        ensure!(sessions(&db.pool).await?.len() == 1);
+
+        // `fail_create` closes any open billing session at `last_observed_at`.
+        sqlx::query("DELETE FROM sandbox_running_sessions WHERE environment_id = $1")
+            .bind(ENV)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query(
+            "UPDATE environments
+                SET state = 'creating',
+                    desired_state = 'started',
+                    hibernated_at = NULL,
+                    hibernate_reason = NULL,
+                    hibernate_record = NULL
+              WHERE id = $1",
+        )
+        .bind(ENV)
+        .execute(&db.pool)
+        .await?;
+        let bound_at = bind(&db.pool).await?;
+        let obs = bound_at + Duration::minutes(2);
+        ensure!(
+            open_or_heartbeat(&db.pool, &identity(SANDBOX), &resources(), obs).await?
+                == SessionWrite::Opened
+        );
+        let lifecycle = crate::lifecycle::Service::for_pool(db.pool.clone());
+        ensure!(
+            lifecycle
+                .fail_create_for_container_start(ENV, "container failed", &["creating"])
+                .await?
+        );
+        let after_fail = sessions(&db.pool).await?;
+        ensure!(after_fail.len() == 1, "{after_fail:?}");
+        ensure!(
+            after_fail[0].2 == Some(obs.trunc_subsecs(6)),
+            "{after_fail:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

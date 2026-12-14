@@ -747,6 +747,7 @@ async fn reconcile_hibernated_sessions(
              JOIN sandbox_environment_backend b ON b.environment_id = e.id
             WHERE e.runtime_profile = 'standard'
               AND e.state = 'stopped'
+              AND e.desired_state <> 'destroyed'
               AND e.hibernated_at IS NOT NULL
               AND ($1 = '' OR b.namespace = $1)"#,
     )
@@ -795,12 +796,22 @@ async fn reconcile_hibernated_sessions(
         }
     }
 
-    let open_hibernated: Vec<(String, String)> = match sqlx::query_as(
-        r#"SELECT id, runtime_uid
-             FROM sandbox_running_sessions
-            WHERE runtime_type = 'sandbox_hibernate'
-              AND ended_at IS NULL
-              AND ($1 = '' OR runtime_namespace = $1)"#,
+    #[derive(sqlx::FromRow)]
+    struct OpenHibernatedSession {
+        id: String,
+        runtime_uid: String,
+        destroying_or_destroyed: bool,
+    }
+    let open_hibernated: Vec<OpenHibernatedSession> = match sqlx::query_as(
+        r#"SELECT s.id,
+                  s.runtime_uid,
+                  (e.state IN ('destroying', 'destroyed')
+                   OR e.desired_state = 'destroyed') AS destroying_or_destroyed
+             FROM sandbox_running_sessions s
+             JOIN environments e ON e.id = s.environment_id
+            WHERE s.runtime_type = 'sandbox_hibernate'
+              AND s.ended_at IS NULL
+              AND ($1 = '' OR s.runtime_namespace = $1)"#,
     )
     .bind(namespace)
     .fetch_all(pool)
@@ -812,23 +823,36 @@ async fn reconcile_hibernated_sessions(
             return;
         }
     };
-    for (session_id, runtime_uid) in open_hibernated {
-        if active_uids.contains(&runtime_uid) {
+    for session in open_hibernated {
+        if active_uids.contains(&session.runtime_uid) {
             continue;
         }
-        if let Err(error) = sqlx::query(
-            r#"UPDATE sandbox_running_sessions
-                  SET ended_at = GREATEST(last_observed_at, $2),
-                      end_reason = 'hibernate_ended',
-                      updated_at = NOW()
-                WHERE id = $1 AND ended_at IS NULL"#,
-        )
-        .bind(&session_id)
-        .bind(now)
-        .execute(pool)
-        .await
-        {
-            tracing::error!(session_id, %error, "billing-session: close ended hibernated session");
+        let result = if session.destroying_or_destroyed {
+            sqlx::query(
+                r#"UPDATE sandbox_running_sessions
+                      SET ended_at = COALESCE(ended_at, last_observed_at),
+                          end_reason = COALESCE(end_reason, 'environment_destroyed'),
+                          updated_at = NOW()
+                    WHERE id = $1 AND ended_at IS NULL"#,
+            )
+            .bind(&session.id)
+            .execute(pool)
+            .await
+        } else {
+            sqlx::query(
+                r#"UPDATE sandbox_running_sessions
+                      SET ended_at = GREATEST(last_observed_at, $2),
+                          end_reason = 'hibernate_ended',
+                          updated_at = NOW()
+                    WHERE id = $1 AND ended_at IS NULL"#,
+            )
+            .bind(&session.id)
+            .bind(now)
+            .execute(pool)
+            .await
+        };
+        if let Err(error) = result {
+            tracing::error!(session_id = session.id, %error, "billing-session: close ended hibernated session");
         }
     }
 }

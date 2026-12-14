@@ -101,11 +101,21 @@ pub async fn destroy_organization_environments(
     let environments = load_environments(&ctx.pool, &input.organization_id).await?;
     for environment in &environments {
         sqlx::query(
-            r#"UPDATE environments
-               SET desired_state = 'destroyed',
-                   deletion_requested_at = COALESCE(deletion_requested_at, NOW()),
-                   deletion_grace_until = NULL
-               WHERE id = $1 AND org_id = $2"#,
+            r#"WITH updated AS (
+                   UPDATE environments
+                      SET desired_state = 'destroyed',
+                          deletion_requested_at = COALESCE(deletion_requested_at, NOW()),
+                          deletion_grace_until = NULL
+                    WHERE id = $1 AND org_id = $2
+                   RETURNING id
+               )
+               UPDATE sandbox_running_sessions s
+                  SET ended_at = COALESCE(s.ended_at, s.last_observed_at),
+                      end_reason = COALESCE(s.end_reason, 'environment_destroyed'),
+                      updated_at = NOW()
+                 FROM updated u
+                WHERE s.environment_id = u.id
+                  AND s.ended_at IS NULL"#,
         )
         .bind(&environment.id)
         .bind(&input.organization_id)

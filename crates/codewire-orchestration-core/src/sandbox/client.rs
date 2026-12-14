@@ -3687,7 +3687,7 @@ impl SandboxClient {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut residue_state = TeardownResidueState::default();
+        let mut residue_state = TeardownResidueState::with_discovered_sandbox_names(sandbox_names);
         loop {
             let final_tick = tokio::time::Instant::now() + Duration::from_millis(250) >= deadline;
             let residue = self
@@ -3832,12 +3832,8 @@ impl SandboxClient {
             if !known_sandbox_name.trim().is_empty() {
                 sandbox_names.insert(known_sandbox_name.to_string());
             }
-            if !any_sandbox_found
-                && let Some(state) = teardown_state.as_deref_mut()
-                && state.claims_absent
-            {
-                state.sandboxes_absent = true;
-                state.frozen_sandbox_names = Some(sandbox_names.clone());
+            if let Some(state) = teardown_state.as_deref_mut() {
+                state.seed_and_maybe_freeze_sandbox_names(&mut sandbox_names, any_sandbox_found);
             }
             sandbox_names
         };

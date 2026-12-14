@@ -1345,14 +1345,13 @@ impl LifecycleStore for PgLifecycleStore {
     ) -> anyhow::Result<bool> {
         let (code, phase) = end.code_and_phase();
         let states_vec: Vec<String> = states.iter().map(|s| s.to_string()).collect();
-        let rows = self
-            .exec_logged(
+        Ok(self
+            .exec_logged_inner(
                 env_id,
                 sqlx::query(
-                    r#"UPDATE environments
-                       SET state = 'error', desired_state = 'destroyed', error_code = $1,
-                           error_reason = $2, state_changed_at = NOW()
-                       WHERE id = $3 AND state = ANY($4) AND desired_state = 'started'"#,
+                    "UPDATE environments SET state = 'error', desired_state = 'destroyed', \
+                     error_code = $1, error_reason = $2, state_changed_at = NOW() \
+                     WHERE id = $3 AND state = ANY($4) AND desired_state = 'started'",
                 )
                 .bind(code)
                 .bind(message)
@@ -1369,9 +1368,10 @@ impl LifecycleStore for PgLifecycleStore {
                         "desired_state": "destroyed",
                     }),
                 },
+                true,
             )
-            .await?;
-        Ok(rows > 0)
+            .await?
+            > 0)
     }
 
     async fn mark_sandbox_stopped(&self, env_id: &str) -> anyhow::Result<bool> {
