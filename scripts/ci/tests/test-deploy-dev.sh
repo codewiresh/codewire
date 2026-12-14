@@ -155,7 +155,9 @@ for half in "$service_job" "$daemon_job"; do
   grep -Fxq "      CODEWIRE_IN_JOB_BUILD: \${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}" <<<"$half" ||
     fail "a runtime image build lacks the owner's exact-commit recovery switch"
 done
-publish_job="$(sed -n '/^  publish-runtime-images:/,/^  # cw-egress is built and signed here/p' "$WORKFLOW")"
+publish_job="$(sed -n '/^  publish-runtime-images:/,/^  # The public GHCR mirror is best effort/p' "$WORKFLOW")"
+mirror_job="$(sed -n '/^  mirror-runtime-images-ghcr:/,/^  # The OS-package scan of each published runtime digest/p' "$WORKFLOW")"
+scan_job="$(sed -n '/^  scan-runtime-images-os:/,/^  # cw-egress is built and signed here/p' "$WORKFLOW")"
 egress_build_job="$(sed -n '/^  build-egress-image:/,/^  sign-egress-image:/p' "$WORKFLOW")"
 egress_sign_job="$(sed -n '/^  sign-egress-image:/,/^  build-kvm-device-plugin-image:/p' "$WORKFLOW")"
 plugin_build_job="$(sed -n '/^  build-kvm-device-plugin-image:/,/^  sign-kvm-device-plugin-image:/p' "$WORKFLOW")"
@@ -271,8 +273,13 @@ assert_step_if 'Require this commit to move Dev forward before signing' "steps.v
 assert_step_if 'Sign the exact runtime set' "steps.descent-before-signing.outputs.deliver == 'true'"
 assert_step_if 'Require this commit to move Dev forward before dispatch' "steps.descent-before-signing.outputs.deliver == 'true'"
 assert_step_if 'Dispatch only the canonical source SHA' "steps.descent-before-dispatch.outputs.deliver == 'true'"
-assert_step_if 'Mirror the runtime set to GHCR without gating delivery' "steps.dispatch.outcome == 'success'"
-assert_step_if 'Sign the GHCR mirror without gating delivery' "steps.ghcr-mirror.outcome == 'success'"
+grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.dispatched == 'true' }}" <<<"$mirror_job" ||
+  fail "mirror-runtime-images-ghcr does not gate on publish-runtime-images.outputs.dispatched == 'true'"
+grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.dispatched == 'true' }}" <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not gate on publish-runtime-images.outputs.dispatched == 'true'"
+grep -Fxq "        if: \${{ steps.ghcr-mirror.outcome == 'success' }}" \
+  <<<"$(step_of_job "$mirror_job" 'Sign the GHCR mirror without gating delivery')" ||
+  fail "the step 'Sign the GHCR mirror without gating delivery' does not run only when steps.ghcr-mirror.outcome == 'success'"
 grep -Fxq '        run: scripts/ci/deploy/require-dev-descent.sh signing' \
   <<<"$(step_of_job "$publish_job" 'Require this commit to move Dev forward before signing')" ||
   fail "the descent check before signing is not the shared descent check"
@@ -282,17 +289,23 @@ grep -Fxq '        run: scripts/ci/deploy/require-dev-descent.sh dispatching' \
 # The descent checks need main's history, not one commit.
 [[ "$(sed -n '/^    steps:$/,/^      # Main CI/p' <<<"$publish_job" | grep -Fxc '          fetch-depth: 0')" -eq 1 ]] ||
   fail "publication checks Dev descent without main's history"
-for signer in 'Sign the exact runtime set' 'Sign the GHCR mirror without gating delivery'; do
-  # shellcheck disable=SC2016 # Match the literal workflow expression.
-  grep -Fxq '          CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}' \
-    <<<"$(step_of_job "$publish_job" "$signer")" ||
-    fail "the step '$signer' does not sign with the verifying main CI run"
-done
-# Signing happens only here (Harbor set, GHCR mirror, and --os-scan-pass) and
-# in the single-image sign jobs checked below: no other job of any workflow
-# signs a runtime image.
-[[ "$(grep -Fc 'sign-runtime-image-set.sh' <<<"$publish_job")" -eq 3 ]] ||
-  fail "a runtime set is signed outside the publishing job"
+# shellcheck disable=SC2016 # Match the literal workflow expression.
+grep -Fxq '          CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}' \
+  <<<"$(step_of_job "$publish_job" 'Sign the exact runtime set')" ||
+  fail "the step 'Sign the exact runtime set' does not sign with the verifying main CI run"
+# shellcheck disable=SC2016 # Match the literal workflow expression.
+grep -Fxq '          CODEWIRE_MAIN_CI_RUN: ${{ needs.publish-runtime-images.outputs.ci_run }}' \
+  <<<"$(step_of_job "$mirror_job" 'Sign the GHCR mirror without gating delivery')" ||
+  fail "the step 'Sign the GHCR mirror without gating delivery' does not sign with the verifying main CI run"
+# Signing happens only in publish-runtime-images (Harbor set), mirror-runtime-images-ghcr
+# (GHCR mirror), scan-runtime-images-os (--os-scan-pass), and the single-image sign jobs
+# checked below: no other job of any workflow signs a runtime image.
+[[ "$(grep -Fc 'sign-runtime-image-set.sh' <<<"$publish_job")" -eq 1 ]] ||
+  fail "publish-runtime-images should sign only the Harbor runtime set"
+[[ "$(grep -Fc 'sign-runtime-image-set.sh' <<<"$mirror_job")" -eq 1 ]] ||
+  fail "mirror-runtime-images-ghcr should sign only the GHCR mirror"
+[[ "$(grep -Fc 'sign-runtime-image-set.sh' <<<"$scan_job")" -eq 1 ]] ||
+  fail "scan-runtime-images-os should sign only --os-scan-pass attestations"
 while IFS= read -r -d '' other_workflow; do
   [[ "$other_workflow" == "$WORKFLOW" ]] && continue
   if grep -Fq 'sign-runtime-image-set.sh' "$other_workflow"; then
@@ -456,9 +469,12 @@ result="$(PATH="$descent_root/shim:$PATH" FAKE_GIT_FETCH=noop DESCENT_REPO="${st
 [[ "$result" == "failed|::error::main's head $sha_d is still not in this checkout after fetching main; signing nothing" ]] ||
   fail "main's head missing after a fetch did not fail closed with its reason: $result"
 
-[[ "$(grep -Fc 'scripts/ci/images/sign-runtime-image-set.sh' <<<"$publish_job")" -eq 3 ]] ||
+[[ "$(grep -Fc 'scripts/ci/images/sign-runtime-image-set.sh' <<<"$publish_job")" -eq 1 &&
+   "$(grep -Fc 'scripts/ci/images/sign-runtime-image-set.sh' <<<"$mirror_job")" -eq 1 &&
+   "$(grep -Fc 'scripts/ci/images/sign-runtime-image-set.sh' <<<"$scan_job")" -eq 1 ]] ||
   fail "runtime workflow does not sign the Harbor set, GHCR mirror, and OS-scan pass exactly once each"
-[[ "$(grep -Fc '          CODEWIRE_DEPLOY_BASELINE_SHA:' <<<"$publish_job")" -eq 2 ]] ||
+[[ "$(grep -Fc '          CODEWIRE_DEPLOY_BASELINE_SHA:' <<<"$publish_job")" -eq 1 &&
+   "$(grep -Fc '          CODEWIRE_DEPLOY_BASELINE_SHA:' <<<"$mirror_job")" -eq 1 ]] ||
   fail "certified deployed baseline does not reach both signing steps"
 grep -Fq 'CODEWIRE_MAIN_CI_RUN' "$RUNTIME_SIGNER" ||
   fail "runtime signer does not require main CI's verifying run"
@@ -473,7 +489,7 @@ grep -Fq 'Protected runtime builds may use only the protected R2 compiler-cache 
   "$RUNTIME_BUILDER" || fail "protected runtime build does not confine the shared cache to its protected bucket"
 
 grep -Fq 'OPENBAO_GHCR_ROLE: codewire-source-dev-publisher' \
-  <<<"$publish_job" || fail "runtime publisher lacks its exact OpenBao GHCR role"
+  <<<"$mirror_job" || fail "GHCR mirror job lacks its exact OpenBao GHCR role"
 if grep -Fq 'GHCR_PUBLISH_USERNAME:' "$WORKFLOW"; then
   fail "runtime publisher retains a split Forgejo GHCR username"
 fi
@@ -489,11 +505,12 @@ validation_line="$(grep -n 'scripts/ci/images/image-bundle.py create' <<<"$publi
 first_copy_line="$(grep -n 'scripts/ci/images/publish-image-to-harbor.sh' <<<"$publish_job" | head -1 | cut -d: -f1)"
 [[ -n "$validation_line" && -n "$first_copy_line" && "$validation_line" -lt "$first_copy_line" ]] ||
   fail "complete runtime bundle validation does not precede Harbor copies"
-# The GHCR mirror must never gate delivery: both mirror steps continue on error.
+# The GHCR mirror must never gate delivery: it runs in its own post-dispatch
+# job and both mirror steps continue on error.
 mirror_steps="$(awk '
   /^      - name: / { capture = ($0 ~ /GHCR/) }
   capture { print }
-' <<<"$publish_job")"
+' <<<"$mirror_job")"
 [[ "$(grep -c '^      - name: ' <<<"$mirror_steps")" -ge 1 &&
    "$(grep -c '^      - name: ' <<<"$mirror_steps")" -eq "$(grep -c '^        continue-on-error: true$' <<<"$mirror_steps")" ]] ||
   fail "a GHCR mirror step can fail delivery"
@@ -501,27 +518,27 @@ mirror_steps="$(awk '
 # would then pass the violation it just found.
 # The OS-package scan reports, signs clean passes with dev.codewire.os-scan=pass,
 # and uploads findings JSON/SBOM artifacts without blocking Dev delivery
-# (codewire#5402): its login, scan, pass-signing, and upload steps continue on
-# error, and all of them follow the dispatch and shred the pull login in always().
+# (codewire#5402): it runs in its own post-dispatch job, its login, scan,
+# pass-signing, and upload steps continue on error, and it shreds the pull
+# login in always().
 scan_steps="$(awk '
   /^      - name: / { capture = ($0 ~ /image scan|OS packages \(report only\)/) }
   capture { print }
-' <<<"$publish_job")"
+' <<<"$scan_job")"
 scan_best_effort="$(grep -cE '^      - name: (Prepare the image scan|Scan the |Sign passing runtime image scan|Upload the runtime image scan)' <<<"$scan_steps")"
 [[ "$scan_best_effort" -eq 4 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
   fail "an image scan, pass-signing, or upload step can fail delivery"
-[[ "$(grep -n '^      - name: Dispatch only the canonical source SHA$' <<<"$publish_job" | cut -d: -f1)" -lt \
-   "$(grep -n '^      - name: Prepare the image scan' <<<"$publish_job" | cut -d: -f1)" ]] ||
-  fail "the image scan runs before the delivery is dispatched"
-[[ "$(grep -n "^      - name: Remove the image scan's Harbor pull login$" <<<"$publish_job" | cut -d: -f1)" -lt \
-   "$(grep -n '^      - name: Upload the runtime image scan findings$' <<<"$publish_job" | cut -d: -f1)" ]] ||
+grep -Fxq '    needs: [publish-runtime-images]' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not run strictly after publish-runtime-images"
+[[ "$(grep -n "^      - name: Remove the image scan's Harbor pull login$" <<<"$scan_job" | cut -d: -f1)" -lt \
+   "$(grep -n '^      - name: Upload the runtime image scan findings$' <<<"$scan_job" | cut -d: -f1)" ]] ||
   fail "the runtime image scan findings upload runs before removing the Harbor pull login"
-grep -Fq 'sign-runtime-image-set.sh --os-scan-pass' <<<"$publish_job" ||
-  fail "publish-runtime-images does not sign passing OS-package scan attestations"
-grep -Fq 'runtime-os-scan-findings-' <<<"$publish_job" ||
-  fail "publish-runtime-images does not upload OS-package scan findings artifacts"
-if grep -q 'continue-on-error' <<<"$(awk '/^      - name: / { capture = ($0 !~ /GHCR|image scan|OS packages \(report only\)/) } capture' <<<"$publish_job")"; then
-  fail "a delivery step outside the GHCR mirror and the image scan continues on error"
+grep -Fq 'sign-runtime-image-set.sh --os-scan-pass' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not sign passing OS-package scan attestations"
+grep -Fq 'runtime-os-scan-findings-' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not upload OS-package scan findings artifacts"
+if grep -q 'continue-on-error' <<<"$publish_job"; then
+  fail "a delivery step in publish-runtime-images continues on error"
 fi
 # shellcheck disable=SC2016
 grep -Fq '"${RUNNER_TEMP:?}/codewire-dev-image-bundle.json"' <<<"$publish_job" ||
