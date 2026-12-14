@@ -234,8 +234,8 @@ impl TrusteeTokenVerifier {
         }
     }
 
-    /// Parses and validates a PEM certificate chain (`leaf`, optionally followed
-    /// by intermediate/root CA certs) and extracts the leaf ECDSA public key.
+    /// Parses and validates a PEM certificate chain in either `[leaf, ..., root]`
+    /// or `[root, ..., leaf]` order and extracts the leaf ECDSA public key.
     pub fn from_pem_chain(
         pem_bytes: &[u8],
         trust_root_tier: TrustRootTier,
@@ -266,17 +266,13 @@ impl TrusteeTokenVerifier {
             );
             parsed.push(cert);
         }
-        // Verify each certificate in the chain against its issuer (leaf -> CA).
-        for pair in parsed.windows(2) {
-            pair[0]
-                .verify_signature(Some(pair[1].public_key()))
-                .map_err(|_| anyhow::anyhow!("Trustee AS certificate chain signature invalid"))?;
-        }
-        if let Some(root) = parsed.last()
-            && parsed.len() >= 2
-        {
-            root.verify_signature(Some(root.public_key()))
-                .map_err(|_| anyhow::anyhow!("Trustee AS root CA self-signature invalid"))?;
+        // Accept both [leaf, ..., root] and [root, ..., leaf] PEM ordering
+        // (Trustee's AS_TOKEN_VERIFICATION_PUBLIC_KEY_CERT_CHAIN emits root
+        // before leaf) while enforcing full adjacent signature chaining and
+        // root CA self-signature in either orientation.
+        if parsed.len() >= 2 && verify_leaf_to_root_chain(&parsed).is_err() {
+            parsed.reverse();
+            verify_leaf_to_root_chain(&parsed)?;
         }
 
         let leaf = &parsed[0];
@@ -632,6 +628,21 @@ fn decode_pem_certificates(pem_bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
     Ok(certs)
 }
 
+fn verify_leaf_to_root_chain(chain: &[X509Certificate<'_>]) -> anyhow::Result<()> {
+    for pair in chain.windows(2) {
+        pair[0]
+            .verify_signature(Some(pair[1].public_key()))
+            .map_err(|_| anyhow::anyhow!("Trustee AS certificate chain signature invalid"))?;
+    }
+    if let Some(root) = chain.last()
+        && chain.len() >= 2
+    {
+        root.verify_signature(Some(root.public_key()))
+            .map_err(|_| anyhow::anyhow!("Trustee AS root CA self-signature invalid"))?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct JwsHeader {
     alg: String,
@@ -925,6 +936,97 @@ mod tests {
                     now,
                 )
                 .is_err()
+        );
+    }
+
+    fn decode_pem_private_key_der(pem: &str) -> Vec<u8> {
+        let mut b64 = String::new();
+        for line in pem.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("-----") {
+                b64.push_str(trimmed);
+            }
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("decode private key PEM")
+    }
+
+    #[test]
+    fn from_pem_chain_accepts_both_leaf_first_and_root_first_ordering() {
+        let now = Utc::now();
+        let pki = codewire_tls::test_support::SyntheticPki::new("trustee-as.example.test");
+        let root_pem = std::fs::read_to_string(&pki.roots).expect("read root CA PEM");
+        let (leaf_cert_path, leaf_key_path) = pki.client_identity("coco-as.example.test");
+        let leaf_pem = std::fs::read_to_string(&leaf_cert_path).expect("read leaf PEM");
+        let leaf_key_pem = std::fs::read_to_string(&leaf_key_path).expect("read leaf key PEM");
+
+        let leaf_first_chain = format!("{leaf_pem}\n{root_pem}");
+        let root_first_chain = format!("{root_pem}\n{leaf_pem}");
+
+        let verifier_leaf_first = TrusteeTokenVerifier::from_pem_chain(
+            leaf_first_chain.as_bytes(),
+            TrustRootTier::Dev,
+            now,
+        )
+        .expect("leaf-first PEM chain should verify");
+        let verifier_root_first = TrusteeTokenVerifier::from_pem_chain(
+            root_first_chain.as_bytes(),
+            TrustRootTier::Dev,
+            now,
+        )
+        .expect("root-first PEM chain should verify");
+
+        assert_eq!(
+            verifier_leaf_first.leaf_pubkey,
+            verifier_root_first.leaf_pubkey
+        );
+
+        let rng = SystemRandom::new();
+        let key_der = decode_pem_private_key_der(&leaf_key_pem);
+        let keypair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &key_der, &rng)
+            .expect("load synthetic leaf ECDSA key");
+        let jwt = sign_es256_jwt(
+            &keypair,
+            &serde_json::json!({"alg": "ES256"}),
+            &sample_ear_payload(now),
+        );
+
+        let verified = verifier_root_first
+            .verify_ear_and_metadata(
+                Zeroizing::new(jwt),
+                &sample_metadata(),
+                ExpectedAttestationBinding {
+                    environment_id: ENV_ID,
+                    manifest_sha256_fingerprint: MANIFEST_SHA,
+                    init_data_sha256: INIT_DATA_SHA,
+                },
+                ConfidentialProvenanceSnapshot::default(),
+                now,
+            )
+            .expect("root-first verifier should verify JWT signed by leaf key");
+        assert_eq!(verified.tee, "sev-snp");
+        assert_eq!(verified.ear_status, "affirming");
+
+        // Unrelated root and leaf must be rejected in either ordering.
+        let other_pki = codewire_tls::test_support::SyntheticPki::new("other-as.example.test");
+        let other_root_pem =
+            std::fs::read_to_string(&other_pki.roots).expect("read other root PEM");
+        assert!(
+            TrusteeTokenVerifier::from_pem_chain(
+                format!("{leaf_pem}\n{other_root_pem}").as_bytes(),
+                TrustRootTier::Dev,
+                now,
+            )
+            .is_err()
+        );
+        assert!(
+            TrusteeTokenVerifier::from_pem_chain(
+                format!("{other_root_pem}\n{leaf_pem}").as_bytes(),
+                TrustRootTier::Dev,
+                now,
+            )
+            .is_err()
         );
     }
 }
