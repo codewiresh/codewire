@@ -60,6 +60,10 @@ variable "ZIG_X86_64_LINUX_SHA256" {
   default = ""
 }
 
+variable "ZIG_AARCH64_LINUX_SHA256" {
+  default = ""
+}
+
 variable "CARGO_ZIGBUILD_VERSION" {
   default = ""
 }
@@ -73,17 +77,10 @@ target "cw-release-rust-base" {
 target "_cw-release-linux" {
   context    = CW_RELEASE_CONTEXT
   dockerfile = CW_RELEASE_DOCKERFILE
-  # The builder is linux/amd64 only and the release cross-compiles; nothing
-  # here runs under emulation.
-  platforms = ["linux/amd64"]
-  contexts = {
-    codewire-rust-base = "target:cw-release-rust-base"
-    workflow-scripts   = CW_RELEASE_SCRIPTS
-    local-runtime      = CW_RELEASE_RUNTIME
-  }
   args = {
     ZIG_VERSION               = ZIG_VERSION
     ZIG_X86_64_LINUX_SHA256   = ZIG_X86_64_LINUX_SHA256
+    ZIG_AARCH64_LINUX_SHA256  = ZIG_AARCH64_LINUX_SHA256
     CARGO_ZIGBUILD_VERSION    = CARGO_ZIGBUILD_VERSION
     TOOLS_CARGO_BUILD_JOBS    = CODEWIRE_CARGO_BUILD_JOBS
     CW_RELEASE_VERSION        = CW_RELEASE_VERSION
@@ -98,13 +95,24 @@ target "_cw-release-linux" {
 }
 
 target "cw-release-x86_64-unknown-linux-musl" {
-  inherits = ["_cw-release-linux"]
-  target   = "cw-x86_64-unknown-linux-musl"
+  inherits  = ["_cw-release-linux"]
+  platforms = ["linux/amd64"]
+  contexts = {
+    codewire-rust-base = "target:cw-release-rust-base"
+    workflow-scripts   = CW_RELEASE_SCRIPTS
+    local-runtime      = CW_RELEASE_RUNTIME
+  }
+  target = "cw-x86_64-unknown-linux-musl"
 }
 
 target "cw-release-aarch64-unknown-linux-gnu" {
-  inherits = ["_cw-release-linux"]
-  target   = "cw-aarch64-unknown-linux-gnu"
+  inherits  = ["_cw-release-linux"]
+  platforms = ["linux/arm64"]
+  contexts = {
+    workflow-scripts = CW_RELEASE_SCRIPTS
+    local-runtime    = CW_RELEASE_RUNTIME
+  }
+  target = "cw-aarch64-unknown-linux-gnu"
 }
 
 group "cw-release-linux" {

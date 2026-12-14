@@ -23,6 +23,11 @@ source "$ROOT/scripts/ci/setup/trusted-buildkit.sh"
 # The protoc pin rust-base.Dockerfile installs on the builder.
 readonly PROTOC_URL='https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip'
 readonly PROTOC_SHA256='6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7'
+# Native arm64 BuildKit node (infra runbooks/ci-arm64-builder.md, #7840).
+readonly ARM64_BUILDKIT_HOST="${ARM64_BUILDKIT_HOST:-arm64-builder.example.invalid}"
+readonly ARM64_BUILDKIT_ENDPOINT="tcp://$ARM64_BUILDKIT_HOST:1234"
+# Pinned zig 0.15.2 for linux/arm64 (matches images/workspace/Dockerfile).
+readonly ZIG_AARCH64_LINUX_SHA256_PIN='958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f'
 # Both workflows reuse the per-target Cargo target directory the main builds
 # keep on the builder (owner, 2026-10-21, on infra#1617: "Approve, warm cache").
 readonly CW_RELEASE_TARGET_CACHE_DEFAULT='warm'
@@ -117,6 +122,30 @@ verify_export() {
   [ "${BASH_REMATCH[4]}" = "$digest" ] || die "$name is not the executable that was admitted"
 }
 
+attach_arm64_builder() {
+  local name="$1" docker_config="$2" tls="$3" inspect
+  "${ARM64_BUILDKIT_CLIENT_FETCHER:-$ROOT/scripts/ci/setup/fetch-openbao-arm64-buildkit-client.sh}" "$tls" >&2 || {
+    printf '::error::the arm64 BuildKit client certificate could not be read; protected builds do not fall back to building in the job (%s)\n' \
+      "$TRUSTED_BUILDKIT_RECOVERY" >&2
+    return 1
+  }
+  DOCKER_CONFIG="$docker_config" docker buildx create --name "$name" \
+    --driver remote --platform linux/arm64 \
+    --driver-opt "cacert=$tls/ca.crt,cert=$tls/client.crt,key=$tls/client.key,servername=$ARM64_BUILDKIT_HOST" \
+    "$ARM64_BUILDKIT_ENDPOINT" >/dev/null || return 1
+  if ! inspect="$(DOCKER_CONFIG="$docker_config" timeout 120 \
+      docker buildx inspect "$name" --bootstrap 2>&1)" \
+      || ! grep -Eq '^Status: +running$' <<<"$inspect" \
+      || ! grep -Eq '^Platforms: .*linux/arm64' <<<"$inspect"; then
+    printf '::error::the native arm64 BuildKit builder %s did not answer as a running linux/arm64 builder; protected builds do not fall back to building in the job (%s)\n' \
+      "$ARM64_BUILDKIT_ENDPOINT" "$TRUSTED_BUILDKIT_RECOVERY" >&2
+    return 1
+  fi
+  export CODEWIRE_CARGO_BUILD_JOBS="$TRUSTED_BUILDKIT_CARGO_BUILD_JOBS"
+  printf 'Attached the native arm64 BuildKit builder %s (Cargo jobs %s)\n' \
+    "$ARM64_BUILDKIT_ENDPOINT" "$TRUSTED_BUILDKIT_CARGO_BUILD_JOBS" >&2
+}
+
 build_remote() {
   local context="$work/source" runtime="$work/no-runtime" has_runtime=0
   # A fresh clone of exactly this commit: the checkout's own .git may carry a
@@ -140,7 +169,11 @@ build_remote() {
   # destination is exactly the path the allow names.
   mkdir -m 0700 "$work/export" "$work/docker-config" "$work/trusted-buildkit-tls"
   builder="codewire-cw-release-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$$"
-  trusted_buildkit_attach "$builder" "$work/docker-config" "$work/trusted-buildkit-tls"
+  if [ "$target" = aarch64-unknown-linux-gnu ]; then
+    attach_arm64_builder "$builder" "$work/docker-config" "$work/trusted-buildkit-tls"
+  else
+    trusted_buildkit_attach "$builder" "$work/docker-config" "$work/trusted-buildkit-tls"
+  fi
   drop_oidc
   (
     cd "$ROOT"
@@ -156,6 +189,7 @@ build_remote() {
       CW_RELEASE_TARGET_CACHE="${CW_RELEASE_TARGET_CACHE:-$CW_RELEASE_TARGET_CACHE_DEFAULT}" \
       CW_RELEASE_CARGO_BUILD_JOBS="$CW_RELEASE_CARGO_JOBS_DEFAULT" \
       ZIG_VERSION="$zig_version" ZIG_X86_64_LINUX_SHA256="$zig_sha256" \
+      ZIG_AARCH64_LINUX_SHA256="$ZIG_AARCH64_LINUX_SHA256_PIN" \
       CARGO_ZIGBUILD_VERSION="$zigbuild_version" \
       docker buildx bake --builder "$builder" --progress plain \
         --allow="fs.read=$context" --allow="fs.read=$runtime" --allow="fs.write=$work/export" \

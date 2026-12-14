@@ -36,7 +36,10 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$output" && -n "$url" ]]
 case "$url" in
-  https://git.example.invalid/*audience=openbao-codewire-source-support-publisher)
+  https://git.example.invalid/*audience=openbao-codewire-source-support-publisher | \
+    https://git.example.invalid/*audience=openbao-codewire-source-cli-release-build | \
+    https://git.example.invalid/*audience=openbao-codewire-source-cli-release-build-schedule | \
+    https://git.example.invalid/*audience=openbao-codewire-source-release-dry-run-build)
     jq -n --arg value synthetic-forgejo-jwt '{value:$value}' >"$output" ;;
   https://openbao.example.invalid/v1/auth/forgejo-jwt/login)
     jq -n '{auth:{client_token:"synthetic-openbao-token"}}' >"$output" ;;
@@ -92,6 +95,21 @@ done
 [[ "$(grep -Fc -- '--connect-timeout 10 --max-time 30' "$FAKE_CURL_CALLS")" -eq 3 ]] ||
   fail 'an OIDC or OpenBao request lacks the reviewed network deadline'
 
+# The two protected-main release builds and the CLI release schedule twin
+# (attempt 1 of a schedule run) also read the client tuple (#7840).
+for spec in \
+  'release-build|codewire-source-cli-release-build|openbao-codewire-source-cli-release-build|workflow_dispatch|noel|1' \
+  'release-schedule|codewire-source-cli-release-build-schedule|openbao-codewire-source-cli-release-build-schedule|schedule|forgejo-actions|1' \
+  'dry-run|codewire-source-release-dry-run-build|openbao-codewire-source-release-dry-run-build|push|noel|1'; do
+  IFS='|' read -r tag role aud ev actor att <<<"$spec"
+  dir="$(private_dir "$tag")"
+  env OPENBAO_ROLE="$role" OPENBAO_AUDIENCE="$aud" \
+    GITHUB_EVENT_NAME="$ev" GITHUB_REF=refs/heads/main GITHUB_ACTOR="$actor" \
+    GITHUB_REPOSITORY=codewire/codewire GITHUB_RUN_ATTEMPT="$att" \
+    "$FETCHER" "$dir" >"$work/$tag.out" 2>&1 || { cat "$work/$tag.out" >&2; fail "$role could not read the client tuple"; }
+  [[ "$(<"$dir/client.key")" == "$FAKE_KEY" ]] || fail "$role wrote the wrong client key"
+done
+
 # refuse NAME MESSAGE DIRECTORY [ENV...]: fails, says why, writes nothing.
 refuse() {
   local name="$1" message="$2" dir="$3"
@@ -103,16 +121,24 @@ refuse() {
   [[ ! -e "$dir/client.key" ]] || fail "$name left a private key behind"
 }
 calls_before="$(wc -l <"$FAKE_CURL_CALLS")"
-refuse other-role 'only the support publisher role' "$(private_dir other-role)" \
+refuse other-role 'only the support publisher role and the two release builds' "$(private_dir other-role)" \
   OPENBAO_ROLE=codewire-source-dev-publisher OPENBAO_AUDIENCE=openbao-codewire-source-dev-publisher
-refuse mixed-role 'only the support publisher role' "$(private_dir mixed-role)" \
+refuse mixed-role 'only the support publisher role and the two release builds' "$(private_dir mixed-role)" \
   OPENBAO_ROLE=codewire-source-prod-publisher OPENBAO_AUDIENCE=openbao-codewire-source-support-publisher
 # A release builds nothing (#2892), so neither production publisher role reads
 # the tuple any more.
-refuse prod-role 'only the support publisher role' "$(private_dir prod-role)" \
+refuse prod-role 'only the support publisher role and the two release builds' "$(private_dir prod-role)" \
   OPENBAO_ROLE=codewire-source-prod-publisher OPENBAO_AUDIENCE=openbao-codewire-source-prod-publisher
-refuse prod-schedule-role 'only the support publisher role' "$(private_dir prod-schedule-role)" \
+refuse prod-schedule-role 'only the support publisher role and the two release builds' "$(private_dir prod-schedule-role)" \
   OPENBAO_ROLE=codewire-source-prod-publisher-schedule OPENBAO_AUDIENCE=openbao-codewire-source-prod-publisher-schedule
+refuse schedule-retry 'only the release schedule'\''s first attempt reads a schedule role' "$(private_dir schedule-retry)" \
+  OPENBAO_ROLE=codewire-source-cli-release-build-schedule \
+  OPENBAO_AUDIENCE=openbao-codewire-source-cli-release-build-schedule \
+  GITHUB_EVENT_NAME=schedule GITHUB_RUN_ATTEMPT=2
+refuse schedule-dispatch 'only the release schedule'\''s first attempt reads a schedule role' "$(private_dir schedule-dispatch)" \
+  OPENBAO_ROLE=codewire-source-cli-release-build-schedule \
+  OPENBAO_AUDIENCE=openbao-codewire-source-cli-release-build-schedule \
+  GITHUB_EVENT_NAME=workflow_dispatch GITHUB_RUN_ATTEMPT=1
 shared="$work/shared"; mkdir -m 0755 "$shared"
 refuse shared-directory 'empty private directory' "$shared"
 used="$(private_dir used)"; : >"$used/leftover"

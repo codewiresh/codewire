@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Exchange the current Forgejo job OIDC token for a support-pair publisher's
-# OpenBao role (support-images.yaml's support publisher, or deploy-prod.yaml's
-# production publisher when a release's pair was never published) and write the native arm64 BuildKit node's mutual-TLS client
-# tuple (infra runbooks/ci-arm64-builder.md) into a private directory:
-# ca.crt, client.crt and client.key, each mode 0600. Nothing is printed. The
-# caller owns the directory and shreds it when its builds end.
+# Exchange the current Forgejo job OIDC token for the protected-main support
+# publisher role or one of the two protected-main CLI release build roles
+# (#7840) and write the native arm64 BuildKit node's mutual-TLS client tuple
+# (infra runbooks/ci-arm64-builder.md) into a private directory: ca.crt,
+# client.crt and client.key, each mode 0600. Nothing is printed. The caller
+# owns the directory and shreds it when its builds end.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -29,12 +29,24 @@ readonly output_dir="$1"
 readonly OPENBAO_ADDR="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
 readonly CREDENTIAL_PATH='platform/data/ci/codewire/arm64-buildkit-client'
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
-# Only the protected-main support publisher builds the support pair, so only it
-# may read the node's client tuple; a release builds nothing (#2892).
+# Only the protected-main support publisher and the two protected-main release
+# builds read the arm64 node's client tuple; OpenBao enforces the same set
+# (forgejo-codewire-arm64-buildkit-client).
 case "$OPENBAO_ROLE|$OPENBAO_AUDIENCE" in
-  'codewire-source-support-publisher|openbao-codewire-source-support-publisher') ;;
-  *) fail 'only the support publisher role reads the arm64 BuildKit client certificate' ;;
+  'codewire-source-support-publisher|openbao-codewire-source-support-publisher' | \
+    'codewire-source-cli-release-build|openbao-codewire-source-cli-release-build' | \
+    'codewire-source-cli-release-build-schedule|openbao-codewire-source-cli-release-build-schedule' | \
+    'codewire-source-release-dry-run-build|openbao-codewire-source-release-dry-run-build') ;;
+  *) fail 'only the support publisher role and the two release builds read the arm64 BuildKit client certificate' ;;
 esac
+# A schedule role is read only by the release schedule's own first attempt
+# (#2892).
+# shellcheck source=scripts/ci/setup/release-run-identity.sh
+. "$(dirname "$0")/release-run-identity.sh"
+release_schedule_guard "${OPENBAO_ROLE}" || {
+  printf '%s\n' "only the release schedule's first attempt reads a schedule role" >&2
+  exit 1
+}
 [[ "$output_dir" == /* && -d "$output_dir" && ! -L "$output_dir" \
   && "$(stat -c '%u %a' -- "$output_dir")" == "$(id -u) 700" \
   && -z "$(find "$output_dir" -mindepth 1 -print -quit)" ]] ||

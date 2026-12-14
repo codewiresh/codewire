@@ -47,7 +47,7 @@ set -euo pipefail
 printf '%s\n' "$*" >>"${FAKE_DOCKER_CALLS:?}"
 case "$1 $2" in
   "buildx create"|"buildx rm") exit 0 ;;
-  "buildx inspect") printf 'Name: %s\nDriver: remote\nStatus: running\nPlatforms: linux/amd64\n' "$3"; exit 0 ;;
+  "buildx inspect") printf 'Name: %s\nDriver: remote\nStatus: running\nPlatforms: %s\n' "$3" "${FAKE_BUILDER_PLATFORM:-linux/amd64}"; exit 0 ;;
   "buildx bake") ;;
   *) echo "unexpected fake docker command: $*" >&2; exit 1 ;;
 esac
@@ -73,7 +73,7 @@ expected_allows="fs.read=$CW_RELEASE_CONTEXT fs.read=$CW_RELEASE_RUNTIME fs.writ
   printf 'has_runtime=%s runtime=%s\n' "$CW_RELEASE_HAS_RUNTIME" "$CW_RELEASE_RUNTIME"
   printf 'version=%s source=%s tag=%s cache=%s jobs=%s cw_jobs=%s\n' "$CW_RELEASE_VERSION" "$CW_RELEASE_SOURCE_SHA" \
     "$CW_RELEASE_TAG_OBJECT_SHA" "$CW_RELEASE_TARGET_CACHE" "${CODEWIRE_CARGO_BUILD_JOBS:-}" "${CW_RELEASE_CARGO_BUILD_JOBS:-}"
-  printf 'zig=%s %s zigbuild=%s\n' "$ZIG_VERSION" "$ZIG_X86_64_LINUX_SHA256" "$CARGO_ZIGBUILD_VERSION"
+  printf 'zig=%s %s %s zigbuild=%s\n' "$ZIG_VERSION" "$ZIG_X86_64_LINUX_SHA256" "$ZIG_AARCH64_LINUX_SHA256" "$CARGO_ZIGBUILD_VERSION"
 } >"${FAKE_BAKE_RECORD:?}"
 # Buildx asks for write access to the nearest existing parent of a missing
 # local destination, which the allow above does not cover (cli-release 18343):
@@ -130,12 +130,30 @@ grep -Fxq 'oidc_request=' "$work/bake-record" || fail "the OIDC request credenti
 [ -z "$(find "$work" -maxdepth 1 -name 'codewire-cw-release.*')" ] || fail "the client left its private work directory behind"
 grep -Fxq "version=v1.2.3 source=$sha tag= cache=warm jobs=8 cw_jobs=8" "$work/bake-record" ||
   fail "the bake variables are not the release's: $(cat "$work/bake-record")"
-grep -Fxq 'zig=0.15.2 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 zigbuild=0.23.0' "$work/bake-record" ||
+grep -Fxq 'zig=0.15.2 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f zigbuild=0.23.0' "$work/bake-record" ||
   fail "the tool pins are not local-runtime-sources.json's"
 grep -q -- '--driver remote --platform linux/amd64' "$work/docker-calls" || fail "the trusted builder was not attached"
 grep -q -- "buildx bake --builder codewire-cw-release-local-0-[0-9]* --progress plain --allow=fs.read=[^ ]*/source --allow=fs.read=[^ ]*/no-runtime --allow=fs.write=[^ ]*/export --file scripts/ci/release/cw-release-linux.hcl --set cw-release-x86_64-unknown-linux-musl.output=type=local,dest=" \
   "$work/docker-calls" || fail "bake was not called on the attached builder with a local export"
 grep -q -- "buildx rm codewire-cw-release-local-0-" "$work/docker-calls" || fail "the client did not forget its builder"
+
+# The arm64 target attaches the native arm64 BuildKit builder over mTLS (#7840).
+: >"$work/docker-calls"
+: >"$work/github-output"
+env -i PATH="$work/bin:/usr/local/bin:/usr/bin:/bin" HOME="$work" TMPDIR="$work" RUNNER_TEMP="$work" \
+  FAKE_DOCKER_CALLS="$work/docker-calls" FAKE_BAKE_RECORD="$work/bake-record" \
+  FAKE_BUILDER_PLATFORM=linux/arm64 ARM64_BUILDKIT_HOST=ci-arm64-builder.example.invalid \
+  ARM64_BUILDKIT_CLIENT_FETCHER="$work/fetcher" GITHUB_OUTPUT="$work/github-output" \
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN=synthetic-request ACTIONS_ID_TOKEN_REQUEST_URL=https://oidc.example.invalid \
+  CW_RELEASE_SOURCE_SHA="$sha" CODEWIRE_IN_JOB_BUILD=0 \
+  "$CLIENT" "$source" v1.2.3 aarch64-unknown-linux-gnu "$work/out-arm64" >"$work/arm64.log" 2>&1 ||
+  { cat "$work/arm64.log" >&2; fail "a valid arm64 export was refused"; }
+[ "$(ls -A "$work/out-arm64")" = "cw-v1.2.3-aarch64-unknown-linux-gnu" ] || fail "the arm64 output is not exactly the executable"
+grep -q -- '--driver remote --platform linux/arm64' "$work/docker-calls" || fail "the arm64 builder was not attached"
+grep -q -- 'servername=ci-arm64-builder.example.invalid tcp://ci-arm64-builder.example.invalid:1234' "$work/docker-calls" ||
+  fail "the arm64 builder did not use ARM64_BUILDKIT_HOST"
+grep -Fxq 'oidc_request=' "$work/bake-record" || fail "the OIDC request credentials outlived the arm64 builder login"
+grep -Fxq "target=cw-release-aarch64-unknown-linux-gnu" "$work/bake-record" || fail "bake was not asked for the arm64 target"
 
 # A packed runtime reaches the build as its own context.
 mkdir -p "$work/runtime"
@@ -302,9 +320,12 @@ if run_inbuild "$inbuild/mutant.sh" "$inbuild/out-mutant" >"$work/inbuild-mutant
 fi
 grep -q 'stale source mtime' "$work/inbuild-mutant.log" || fail "the mtime mutant failed for another reason"
 
-# Static: one platform, no emulation, and the two export targets.
+# Static: native platform per target, no emulation, and the two export targets.
 grep -c 'platforms *= \["linux/amd64"\]' "$HCL" | grep -qx 2 || fail "the bake file does not pin linux/amd64 twice"
-grep -Eqi 'qemu|binfmt|linux/arm64|--platform' "$HCL" "$DOCKERFILE" && fail "the release build mentions emulation or another platform"
+grep -c 'platforms *= \["linux/arm64"\]' "$HCL" | grep -qx 1 || fail "the bake file does not pin linux/arm64 once"
+grep -Eqi 'qemu|binfmt|--platform' "$HCL" "$DOCKERFILE" && fail "the release build mentions emulation"
+grep -Fq "$(sed -n "s/^readonly ZIG_AARCH64_LINUX_SHA256_PIN='\(.*\)'$/\1/p" "$CLIENT")" "$ROOT/images/workspace/Dockerfile" ||
+  fail "the arm64 zig pin differs from images/workspace/Dockerfile's"
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-gnu; do
   grep -Fxq "FROM scratch AS cw-$triple" "$DOCKERFILE" || fail "no export target for $triple"
   grep -Fq "id=cw-release-target-$triple,target=/cargo-target,sharing=locked" "$DOCKERFILE" ||
