@@ -30,6 +30,8 @@ pub struct BillingState {
     pub card_setup_address_key: crate::cards::CardSetupAddressKey,
     /// Optional server-side Google Ads Offline Conversions API client.
     pub google_ads: Option<crate::google_ads::GoogleAdsClient>,
+    /// Optional server-side Umami revenue attribution client.
+    pub umami: Option<crate::umami::UmamiClient>,
 }
 
 /// The builder of billing's API router, which `main` mounts every route on.

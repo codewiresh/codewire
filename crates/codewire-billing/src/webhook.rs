@@ -840,6 +840,17 @@ async fn handle_invoice_paid(
                 at: chrono::Utc::now(),
             },
         );
+        crate::umami::notify(
+            pool,
+            state.umami.as_ref(),
+            crate::umami::RevenueEvent {
+                stripe_invoice_id: invoice_id.to_owned(),
+                organization_id: org_id.clone(),
+                amount_cents: inv.amount_paid,
+                currency: inv.currency.to_string(),
+                kind: crate::umami::invoice_revenue_kind(inv.metadata.as_ref(), !sub_id.is_empty()),
+            },
+        );
     }
     if let Some(kind) = crate::operator_notice::purchase_kind(inv.metadata.as_ref())
         && !org_id.is_empty()
@@ -1246,6 +1257,7 @@ mod tests {
             operator_email: None,
             card_setup_address_key: crate::cards::CardSetupAddressKey::for_test("unused"),
             google_ads: None,
+            umami: None,
         }
     }
 

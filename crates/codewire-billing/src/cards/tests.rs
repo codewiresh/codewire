@@ -269,6 +269,7 @@ impl Harness {
             operator_email: None,
             card_setup_address_key: CardSetupAddressKey::for_test(&fixture.user_id),
             google_ads: None,
+            umami: None,
         };
         Self {
             state,

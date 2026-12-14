@@ -371,6 +371,7 @@ impl Harness {
             operator_email: None,
             card_setup_address_key: crate::cards::CardSetupAddressKey::for_test("unused"),
             google_ads: None,
+            umami: None,
         };
         Self {
             state,

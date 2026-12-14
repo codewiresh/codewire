@@ -627,24 +627,22 @@ No URL path holds a secret, so sending the path is safe. Invitation, password re
 
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
-| `CODEWIRE_ANALYTICS_ORIGIN` | No | The Umami origin the tracker sends to, `https://` with no path. Set together with `CODEWIRE_ANALYTICS_WEBSITE_ID`; one without the other stops the dashboard at startup. From the `codewire-dashboard-public-config` ConfigMap. | `https://analytics.example.com` |
-| `CODEWIRE_ANALYTICS_WEBSITE_ID` | No | The Umami website's ID, a UUID. It isn't a secret: every tagged page shows it. From the same ConfigMap. | `00000000-0000-4000-8000-000000000000` |
+| `CODEWIRE_ANALYTICS_ORIGIN` | No | The Umami origin the tracker (and `codewire-billing` for server-side Stripe revenue attribution) sends to, `https://` with no path. Set together with `CODEWIRE_ANALYTICS_WEBSITE_ID`; one without the other stops the service at startup. From the `codewire-dashboard-public-config` ConfigMap. | `https://analytics.example.com` |
+| `CODEWIRE_ANALYTICS_WEBSITE_ID` | No | The Umami website's ID, a UUID. It isn't a secret: every tagged page shows it. From the same ConfigMap. When set on `codewire-billing`, settled paid Stripe invoices (`invoice.paid`, `amount_paid > 0`) emit a server-side `stripe-invoice-paid` event with `data.revenue`, `data.currency`, `data.kind`, and the organization owner's immutable user ID. | `00000000-0000-4000-8000-000000000000` |
 
 ### Server-side Google Ads purchase conversions
 
 Codewire can report paid Stripe purchases (credit top-ups, automatic top-ups, and monthly subscriptions) to Google Ads via the Offline Click Conversions API (`ConversionUploadService.UploadClickConversions`) with zero third-party browser JavaScript. Every page keeps `script-src 'self'`.
 
-When a visitor arrives on a public or docs page with `?gclid=`, `?gbraid=`, or `?wbraid=`, first-party JS stores `<kind>:<id>` in the first-party `cw_ad_click` cookie (90-day TTL, `SameSite=Lax; Secure`). On email or OAuth sign-up, `codewire-dashboard-web` forwards that cookie value to `codewire-idp`, which persists it in `user_ad_clicks` (`ON DELETE CASCADE` on account deletion). When Stripe settles a paid `invoice.paid` webhook with `amount_paid > 0` for an organization whose owner has a recorded click ID, `codewire-billing` claims the invoice in `google_ads_conversions` (deduplicated by `stripe_invoice_id`) and uploads the conversion in a background task. When the six required `CODEWIRE_GOOGLE_ADS_*` variables below are unset, no conversions are uploaded and no Google Ads credentials are needed; a partial set refuses to start.
+When a visitor arrives on a public or docs page with `?gclid=`, `?gbraid=`, or `?wbraid=`, first-party JS stores `<kind>:<id>` in the first-party `cw_ad_click` cookie (90-day TTL, `SameSite=Lax; Secure`). On email or OAuth sign-up, `codewire-dashboard-web` forwards that cookie value to `codewire-idp`, which persists it in `user_ad_clicks` (`ON DELETE CASCADE` on account deletion). When Stripe settles a paid `invoice.paid` webhook with `amount_paid > 0` for an organization whose owner has a recorded click ID, `codewire-billing` claims the invoice in `google_ads_conversions` (deduplicated by `stripe_invoice_id`) and uploads the conversion in a background task. When the five required `CODEWIRE_GOOGLE_ADS_*` variables below are unset, no conversions are uploaded and no Google Ads credentials are needed; a partial set refuses to start.
 
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
-| `CODEWIRE_GOOGLE_ADS_CUSTOMER_ID` | No | Google Ads customer ID (digits, optional dashes). Set with the other five required variables below from the `codewire-billing-google-ads` Secret. | `1234567890` |
+| `CODEWIRE_GOOGLE_ADS_CUSTOMER_ID` | No | Google Ads customer ID (digits, optional dashes). Set with the other four required variables below from the `codewire-billing-google-ads` Secret. | `1234567890` |
 | `CODEWIRE_GOOGLE_ADS_CONVERSION_ACTION_ID` | No | Numeric Google Ads conversion action ID for Purchases. | `987654321` |
-| `CODEWIRE_GOOGLE_ADS_DEVELOPER_TOKEN` | No | Google Ads API developer token. | *(secret)* |
 | `CODEWIRE_GOOGLE_ADS_CLIENT_ID` | No | Google OAuth2 client ID for Google Ads API token refresh. | *(secret)* |
 | `CODEWIRE_GOOGLE_ADS_CLIENT_SECRET` | No | Google OAuth2 client secret. | *(secret)* |
 | `CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN` | No | Google OAuth2 refresh token scoped to `https://www.googleapis.com/auth/adwords`. | *(secret)* |
-| `CODEWIRE_GOOGLE_ADS_LOGIN_CUSTOMER_ID` | No | Optional MCC manager customer ID (`login-customer-id` header). | `1112223333` |
 
 ## Operator notices
 

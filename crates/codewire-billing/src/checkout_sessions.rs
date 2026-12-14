@@ -44,6 +44,11 @@ impl FrontendOrigin {
         Ok(Self(url.origin()))
     }
 
+    /// Serialized `scheme://host[:port]` origin string.
+    pub fn origin_str(&self) -> String {
+        self.0.ascii_serialization()
+    }
+
     /// Billing's public Stripe webhook URL on this origin: the ingress routes
     /// `/api/webhooks/stripe` on the frontend host to billing.
     pub fn webhook_url(&self) -> String {

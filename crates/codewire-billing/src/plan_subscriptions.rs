@@ -1277,6 +1277,7 @@ mod tests {
             operator_email: None,
             card_setup_address_key: crate::cards::CardSetupAddressKey::for_test("plan-test"),
             google_ads: None,
+            umami: None,
         }
     }
 

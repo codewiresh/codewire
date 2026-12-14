@@ -21,16 +21,14 @@ use tokio::sync::Mutex;
 
 const DEFAULT_API_ORIGIN: &str = "https://googleads.googleapis.com";
 const DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_ADS_API_VERSION: &str = "v19";
+const GOOGLE_ADS_API_VERSION: &str = "v26";
 const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
 const ENV_CUSTOMER_ID: &str = "CODEWIRE_GOOGLE_ADS_CUSTOMER_ID";
 const ENV_CONVERSION_ACTION_ID: &str = "CODEWIRE_GOOGLE_ADS_CONVERSION_ACTION_ID";
-const ENV_DEVELOPER_TOKEN: &str = "CODEWIRE_GOOGLE_ADS_DEVELOPER_TOKEN";
 const ENV_CLIENT_ID: &str = "CODEWIRE_GOOGLE_ADS_CLIENT_ID";
 const ENV_CLIENT_SECRET: &str = "CODEWIRE_GOOGLE_ADS_CLIENT_SECRET";
 const ENV_REFRESH_TOKEN: &str = "CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN";
-const ENV_LOGIN_CUSTOMER_ID: &str = "CODEWIRE_GOOGLE_ADS_LOGIN_CUSTOMER_ID";
 
 /// Validated Google Ads API configuration. Secret fields are redacted in
 /// `Debug`.
@@ -38,11 +36,9 @@ const ENV_LOGIN_CUSTOMER_ID: &str = "CODEWIRE_GOOGLE_ADS_LOGIN_CUSTOMER_ID";
 pub struct GoogleAdsConfig {
     pub customer_id: String,
     pub conversion_action_id: String,
-    pub developer_token: String,
     pub client_id: String,
     pub client_secret: String,
     pub refresh_token: String,
-    pub login_customer_id: Option<String>,
     pub api_origin: String,
     pub token_url: String,
 }
@@ -52,11 +48,9 @@ impl fmt::Debug for GoogleAdsConfig {
         f.debug_struct("GoogleAdsConfig")
             .field("customer_id", &self.customer_id)
             .field("conversion_action_id", &self.conversion_action_id)
-            .field("developer_token", &"[REDACTED]")
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("refresh_token", &"[REDACTED]")
-            .field("login_customer_id", &self.login_customer_id)
             .field("api_origin", &self.api_origin)
             .field("token_url", &self.token_url)
             .finish()
@@ -155,11 +149,9 @@ impl GoogleAdsClient {
         let config = parse_env_values(
             optional_env(ENV_CUSTOMER_ID)?,
             optional_env(ENV_CONVERSION_ACTION_ID)?,
-            optional_env(ENV_DEVELOPER_TOKEN)?,
             optional_env(ENV_CLIENT_ID)?,
             optional_env(ENV_CLIENT_SECRET)?,
             optional_env(ENV_REFRESH_TOKEN)?,
-            optional_env(ENV_LOGIN_CUSTOMER_ID)?,
         )?;
         config.map(Self::new).transpose()
     }
@@ -257,18 +249,12 @@ impl GoogleAdsClient {
             partial_failure: true,
         };
 
-        let mut request = self
+        let response = self
             .inner
             .http
             .post(&url)
             .bearer_auth(token)
-            .header("developer-token", &cfg.developer_token)
-            .json(&payload);
-        if let Some(login_id) = cfg.login_customer_id.as_deref() {
-            request = request.header("login-customer-id", login_id);
-        }
-
-        let response = request
+            .json(&payload)
             .send()
             .await
             .context("send Google Ads UploadClickConversions request")?;
@@ -436,35 +422,30 @@ fn normalize_digits(name: &str, raw: &str, max_len: usize) -> anyhow::Result<Str
 fn parse_env_values(
     customer_id: Option<String>,
     conversion_action_id: Option<String>,
-    developer_token: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
     refresh_token: Option<String>,
-    login_customer_id: Option<String>,
 ) -> anyhow::Result<Option<GoogleAdsConfig>> {
     let required = [
         (ENV_CUSTOMER_ID, customer_id.is_some()),
         (ENV_CONVERSION_ACTION_ID, conversion_action_id.is_some()),
-        (ENV_DEVELOPER_TOKEN, developer_token.is_some()),
         (ENV_CLIENT_ID, client_id.is_some()),
         (ENV_CLIENT_SECRET, client_secret.is_some()),
         (ENV_REFRESH_TOKEN, refresh_token.is_some()),
     ];
     let present = required.iter().filter(|(_, set)| *set).count();
-    if present == 0 && login_customer_id.is_none() {
+    if present == 0 {
         return Ok(None);
     }
     let (
         Some(customer_id),
         Some(conversion_action_id),
-        Some(developer_token),
         Some(client_id),
         Some(client_secret),
         Some(refresh_token),
     ) = (
         customer_id,
         conversion_action_id,
-        developer_token,
         client_id,
         client_secret,
         refresh_token,
@@ -483,19 +464,13 @@ fn parse_env_values(
     let customer_id = normalize_digits(ENV_CUSTOMER_ID, &customer_id, 20)?;
     let conversion_action_id =
         normalize_digits(ENV_CONVERSION_ACTION_ID, &conversion_action_id, 32)?;
-    let login_customer_id = login_customer_id
-        .as_deref()
-        .map(|value| normalize_digits(ENV_LOGIN_CUSTOMER_ID, value, 20))
-        .transpose()?;
 
     Ok(Some(GoogleAdsConfig {
         customer_id,
         conversion_action_id,
-        developer_token,
         client_id,
         client_secret,
         refresh_token,
-        login_customer_id,
         api_origin: DEFAULT_API_ORIGIN.to_owned(),
         token_url: DEFAULT_TOKEN_URL.to_owned(),
     }))
@@ -510,38 +485,23 @@ mod tests {
     #[test]
     fn all_or_nothing_env_validation() {
         assert!(
-            parse_env_values(None, None, None, None, None, None, None)
+            parse_env_values(None, None, None, None, None)
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            parse_env_values(
-                Some("123-456-7890".into()),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None
-            )
-            .is_err()
-        );
+        assert!(parse_env_values(Some("123-456-7890".into()), None, None, None, None).is_err());
         let cfg = parse_env_values(
             Some("123-456-7890".into()),
             Some("987654321".into()),
-            Some("dev-tok".into()),
             Some("client-id".into()),
             Some("client-sec".into()),
             Some("refresh-tok".into()),
-            Some("111-222-3333".into()),
         )
         .unwrap()
         .unwrap();
         assert_eq!(cfg.customer_id, "1234567890");
         assert_eq!(cfg.conversion_action_id, "987654321");
-        assert_eq!(cfg.login_customer_id.as_deref(), Some("1112223333"));
         let debug = format!("{cfg:?}");
-        assert!(!debug.contains("dev-tok"));
         assert!(!debug.contains("client-sec"));
         assert!(!debug.contains("refresh-tok"));
     }
@@ -551,7 +511,7 @@ mod tests {
         #[derive(Default)]
         struct Capture {
             token_calls: usize,
-            uploads: Vec<(String, Option<String>, serde_json::Value)>,
+            uploads: Vec<serde_json::Value>,
         }
         let capture = Arc::new(StdMutex::new(Capture::default()));
         let app = Router::new()
@@ -566,23 +526,16 @@ mod tests {
                 }),
             )
             .route(
-                "/v19/customers/1234567890:uploadClickConversions",
+                "/v26/customers/1234567890:uploadClickConversions",
                 post(
                     |State(cap): State<Arc<StdMutex<Capture>>>,
                      headers: HeaderMap,
                      body: String| async move {
+                        assert!(headers.get("developer-token").is_none());
+                        assert!(headers.get("login-customer-id").is_none());
                         let body: serde_json::Value =
                             serde_json::from_str(&body).expect("valid json payload");
-                        let dev = headers
-                            .get("developer-token")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or_default()
-                            .to_owned();
-                        let login = headers
-                            .get("login-customer-id")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        cap.lock().unwrap().uploads.push((dev, login, body));
+                        cap.lock().unwrap().uploads.push(body);
                         Json(serde_json::json!({ "results": [{}] }))
                     },
                 ),
@@ -596,11 +549,9 @@ mod tests {
         let client = GoogleAdsClient::new(GoogleAdsConfig {
             customer_id: "1234567890".into(),
             conversion_action_id: "555666".into(),
-            developer_token: "secret-dev-token".into(),
             client_id: "cid".into(),
             client_secret: "csec".into(),
             refresh_token: "rtok".into(),
-            login_customer_id: Some("999000".into()),
             api_origin: origin.clone(),
             token_url: format!("{origin}/token"),
         })
@@ -637,9 +588,7 @@ mod tests {
         let guard = capture.lock().unwrap();
         assert_eq!(guard.token_calls, 1, "access token should be cached");
         assert_eq!(guard.uploads.len(), 2);
-        assert_eq!(guard.uploads[0].0, "secret-dev-token");
-        assert_eq!(guard.uploads[0].1.as_deref(), Some("999000"));
-        let first = &guard.uploads[0].2["conversions"][0];
+        let first = &guard.uploads[0]["conversions"][0];
         assert_eq!(first["gclid"], "CjwKCAiA_test");
         assert!(first.get("gbraid").is_none());
         assert_eq!(
@@ -650,7 +599,7 @@ mod tests {
         assert_eq!(first["conversionValue"], 25.5);
         assert_eq!(first["currencyCode"], "EUR");
         assert_eq!(first["orderId"], "in_test_001");
-        let second = &guard.uploads[1].2["conversions"][0];
+        let second = &guard.uploads[1]["conversions"][0];
         assert_eq!(second["gbraid"], "0AAAAAD_test");
         assert!(second.get("gclid").is_none());
 
@@ -667,7 +616,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v19/customers/1234567890:uploadClickConversions",
+                "/v26/customers/1234567890:uploadClickConversions",
                 post(|| async {
                     Json(serde_json::json!({
                         "partialFailureError": { "code": 3, "message": "EXPIRED_EVENT" }
@@ -681,11 +630,9 @@ mod tests {
         let client = GoogleAdsClient::new(GoogleAdsConfig {
             customer_id: "1234567890".into(),
             conversion_action_id: "555666".into(),
-            developer_token: "tok".into(),
             client_id: "cid".into(),
             client_secret: "csec".into(),
             refresh_token: "rtok".into(),
-            login_customer_id: None,
             api_origin: origin.clone(),
             token_url: format!("{origin}/token"),
         })
