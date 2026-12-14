@@ -2247,7 +2247,7 @@ mod tests {
         ));
         assert!(add.contains("<p>Run <code>claude setup-token</code>, then paste the token here.</p><p class=\"cw-settings-muted\">Requires a Claude Pro, Max, Team or Enterprise plan. Codewire records an expiry one year from when you add the token. It stays in Codewire and is never delivered to a Sandbox.</p>"));
         assert!(add.contains("<label class=\"cw-label\" for=\"claude-subscription-token-name\">Credential name</label>"));
-        assert!(add.contains("<label class=\"cw-label\" for=\"claude-subscription-token-value\">Token</label><input class=\"cw-input\" id=\"claude-subscription-token-value\" name=\"token\" type=\"password\" data-dialog-private maxlength=\"1024\" autocomplete=\"new-password\" autocapitalize=\"none\" spellcheck=\"false\" required>"));
+        assert!(add.contains("<label class=\"cw-label\" for=\"claude-subscription-token-value\">Token</label><input class=\"cw-input\" id=\"claude-subscription-token-value\" name=\"token\" type=\"password\" data-dialog-private maxlength=\"1024\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" data-1p-ignore data-lpignore=\"true\" data-bwignore=\"true\" data-form-type=\"other\" required>"));
         assert!(add.contains(">Add token</button></footer>"));
         assert!(!add.contains("name=\"provider\""));
         assert!(!add.contains("name=\"credential_id\""));
@@ -2647,11 +2647,11 @@ mod tests {
             assert_eq!(html.matches("data-dialog-auto-open").count(), 1);
             assert_eq!(html.matches(escaped).count(), 1, "{dialog}");
             assert!(html.contains(&format!(
-                "id=\"{input}\" name=\"name\" autofocus maxlength=\"256\" placeholder=\"Up to 256 characters\" {escaped} required>"
+                "id=\"{input}\" name=\"name\" autofocus maxlength=\"256\" placeholder=\"Up to 256 characters\" {escaped} autocomplete=\"off\" data-1p-ignore data-lpignore=\"true\" data-bwignore=\"true\" data-form-type=\"other\" required>"
             )));
             for (_, other) in additions.iter().filter(|(other, _)| *other != dialog) {
                 assert!(html.contains(&format!(
-                    "id=\"{other}\" name=\"name\" autofocus maxlength=\"256\" placeholder=\"Up to 256 characters\" value=\"\" required>"
+                    "id=\"{other}\" name=\"name\" autofocus maxlength=\"256\" placeholder=\"Up to 256 characters\" value=\"\" autocomplete=\"off\" data-1p-ignore data-lpignore=\"true\" data-bwignore=\"true\" data-form-type=\"other\" required>"
                 )));
             }
             // Keys, tokens, private keys and passphrases never carry a value.
