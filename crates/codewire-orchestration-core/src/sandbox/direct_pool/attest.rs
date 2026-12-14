@@ -279,7 +279,7 @@ pub(crate) fn attest_unclaimed_direct_member(
     {
         return Err("pool_revision_annotation_mismatch");
     }
-    if !workspace_has_exact_pool_revision_env(member, pool_revision) {
+    if !workspace_pool_revision_env_matches(member, pool_opts, pool_revision) {
         return Err("pool_revision_env_mismatch");
     }
     attest_direct_member_security(
@@ -389,8 +389,10 @@ pub fn workspace_has_exact_pool_revision_env(
     }
 }
 
-/// Whether `opts` renders a per-environment `standard` `oci-pull` Pod (never a
-/// warm-pool member; Kyverno forbids `CODEWIRE_WORKSPACE_POOL_REVISION` there).
+/// Whether `opts` renders a `standard` `oci-pull` Pod (cold or seeded OCI
+/// warm-pool slot; Kyverno's `standard-runtime-pod-shape` forbids
+/// `CODEWIRE_WORKSPACE_POOL_REVISION` on `oci-pull` Pods, so seeded OCI warm
+/// slots carry their revision in `POOL_REVISION_ANNOTATION` instead).
 pub fn is_standard_oci_pull_opts(opts: &TemplateOpts) -> bool {
     opts.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
         && opts
@@ -629,8 +631,8 @@ fn direct_confidential_volumes_isolated(
 }
 
 /// Verify `CODEWIRE_WORKSPACE_POOL_REVISION` matches `expected_revision` on
-/// disk-backed non-confidential direct Pods, or is absent on per-environment
-/// `standard` `oci-pull` and `confidential` Pods.
+/// disk-backed non-confidential direct Pods, or is absent on `standard`
+/// `oci-pull` (cold and seeded OCI warm-pool) and `confidential` Pods.
 pub fn workspace_pool_revision_env_matches(
     member: &MemberFacts,
     opts: &TemplateOpts,

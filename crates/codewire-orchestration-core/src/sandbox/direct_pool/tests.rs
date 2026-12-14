@@ -1139,3 +1139,116 @@ fn direct_warm_pool_pods_spread_across_nodes_while_cold_pods_follow_pvc_affinity
             .is_none()
     );
 }
+
+#[test]
+fn attest_warming_slot_accepts_seeded_oci_pull_slot_without_pool_revision_env_and_rejects_tampering()
+ {
+    let opts = standard_cold_opts("docker.io/library/ubuntu:24.04", None, None);
+    let rendered = render_warm_pool("dev-sandboxes", &opts, 2, false).expect("render oci pool");
+    let slot = slot_name(&rendered.name, "0123abcd").unwrap();
+    let mut objs = render_direct_slot_objects(
+        "dev-sandboxes",
+        &rendered.name,
+        &rendered.revision,
+        &slot,
+        &rendered.template,
+        None,
+    )
+    .expect("render seeded oci warm slot");
+
+    objs.pvc.metadata.uid = Some("pvc-uid-oci-1".to_owned());
+    objs.pvc.status = Some(k8s_openapi::api::core::v1::PersistentVolumeClaimStatus {
+        phase: Some("Bound".to_owned()),
+        ..Default::default()
+    });
+    objs.pod.metadata.uid = Some("pod-uid-oci-1".to_owned());
+    mark_pod_running_with_image_ids(&mut objs.pod);
+    if let Some(status) = objs.pod.status.as_mut() {
+        status.pod_ip = Some("10.42.0.99".to_owned());
+        status.conditions = Some(vec![k8s_openapi::api::core::v1::PodCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            ..Default::default()
+        }]);
+    }
+
+    let expected_runtime = attest::expected_runtime_facts_from_template(&rendered.template);
+    let slot_row = store::WarmPoolSlotRow {
+        pod_uid: "pod-uid-oci-1".to_owned(),
+        namespace: "dev-sandboxes".to_owned(),
+        pod_name: objs.slot_name.clone(),
+        pod_ip: String::new(),
+        pool_name: rendered.name.clone(),
+        pool_revision: rendered.revision.clone(),
+        shape: "1000m-2048mi-10gi".to_owned(),
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.to_owned(),
+        workspace_pvc_name: objs.pvc_name.clone(),
+        workspace_pvc_uid: "pvc-uid-oci-1".to_owned(),
+        state: "warming".to_owned(),
+        daemon_parked_at: None,
+        leased_environment_id: None,
+    };
+
+    assert_eq!(
+        attest::attest_warming_slot(
+            &slot_row,
+            &objs.pod,
+            &objs.pvc,
+            &expected_runtime,
+            &opts,
+            true,
+            true,
+        ),
+        Ok("10.42.0.99".to_owned())
+    );
+
+    // Tampering POOL_REVISION_ANNOTATION must fail attestation.
+    let mut bad_ann_pod = objs.pod.clone();
+    bad_ann_pod.metadata.annotations.as_mut().unwrap().insert(
+        crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION.to_owned(),
+        "wrong-revision".to_owned(),
+    );
+    assert_eq!(
+        attest::attest_warming_slot(
+            &slot_row,
+            &bad_ann_pod,
+            &objs.pvc,
+            &expected_runtime,
+            &opts,
+            true,
+            true,
+        ),
+        Err("pool_revision_annotation_mismatch")
+    );
+
+    // Injecting POOL_REVISION_ENV on an oci-pull warm slot must also fail attestation.
+    let mut bad_env_pod = objs.pod.clone();
+    bad_env_pod
+        .spec
+        .as_mut()
+        .unwrap()
+        .containers
+        .iter_mut()
+        .find(|c| c.name == "workspace")
+        .unwrap()
+        .env
+        .as_mut()
+        .unwrap()
+        .push(k8s_openapi::api::core::v1::EnvVar {
+            name: crate::sandbox::warm_pool::POOL_REVISION_ENV.to_owned(),
+            value: Some(rendered.revision.clone()),
+            value_from: None,
+        });
+    assert_eq!(
+        attest::attest_warming_slot(
+            &slot_row,
+            &bad_env_pod,
+            &objs.pvc,
+            &expected_runtime,
+            &opts,
+            true,
+            true,
+        ),
+        Err("pool_revision_env_mismatch")
+    );
+}

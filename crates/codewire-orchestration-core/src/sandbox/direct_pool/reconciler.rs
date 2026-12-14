@@ -110,8 +110,12 @@ pub async fn reconcile_once(
 ) -> anyhow::Result<PoolPass> {
     let namespace = placement.namespace.as_str();
     let render_cfg = KubernetesRenderConfig::from(cfg);
-    let mut rendered = render_wanted_pools(&render_cfg, namespace, wanted)?;
+    // Budget small seeded OCI warm pools (default 2 slots per seeded image)
+    // ahead of large default burst pools so budget-clamped single-node
+    // clusters do not starve seeded OCI slots to zero.
+    let mut rendered = Vec::new();
     append_seeded_oci_warm_pools(&render_cfg, cfg, pool, namespace, wanted, &mut rendered).await;
+    rendered.extend(render_wanted_pools(&render_cfg, namespace, wanted)?);
     let rendered_pools = RenderedPools {
         pools: rendered.iter().map(|p| p.desired.clone()).collect(),
         max_node_percent: wanted.max_host_percent,
