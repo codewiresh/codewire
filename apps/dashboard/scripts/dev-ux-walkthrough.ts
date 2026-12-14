@@ -552,7 +552,17 @@ async function settings(page: Page, slug: string, width: number): Promise<void> 
       await stage(`settings-${path}-${scope}-${width}`, async () => {
         await visit(page, `/settings/${path}/${query}`);
         await expect(page.getByRole("heading", { name: title, exact: true, level: 1 })).toBeVisible();
-        await settingsShell(page, "personal", `/settings/${path}/`);
+        if (path === "secrets") {
+          // Personal Secrets was retired from the Personal Settings sidebar (#7824, #7831),
+          // while the direct route still renders inside the Settings shell.
+          const shell = page.locator(".cw-context-nav");
+          await expect(shell.locator(".cw-context-nav-heading")).toHaveText("Settings");
+          await expect(shell.getByRole("heading", { name: "Settings", exact: true, level: 2 })).toBeVisible();
+          await expect(shell.locator('ul[aria-labelledby="settings-personal-title"] a[href="/settings/secrets/"]')).toHaveCount(0);
+          await expect(shell.locator('a[aria-current="page"]')).toHaveCount(0);
+        } else {
+          await settingsShell(page, "personal", `/settings/${path}/`);
+        }
         if (path === "api-keys") await personalApiKeys(page);
         await noUnsetValues(page);
         await fits(page);
