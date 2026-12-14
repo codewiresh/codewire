@@ -1,75 +1,16 @@
 use super::*;
 
 const NS: &str = "sandboxes";
-const POOL: &str = "cw-pool-a";
-
-fn member(uid: &str) -> CachedMember {
-    CachedMember {
-        sandbox_uid: uid.to_owned(),
-        pvc: WorkspacePvc::VolumeLess,
-        verified_at: Instant::now(),
-    }
-}
-
-#[test]
-fn a_slot_is_reserved_once_per_cached_member() {
-    let cache = WarmPoolCache::default();
-    cache.store(
-        NS,
-        POOL,
-        "r1",
-        true,
-        HashMap::from([("m1".to_owned(), member("u1"))]),
-    );
-    assert!(cache.reserve_slot(NS, POOL, "r1"));
-    assert!(!cache.reserve_slot(NS, POOL, "r1"));
-}
-
-#[test]
-fn another_revision_or_an_unclaimable_pool_reserves_nothing() {
-    let cache = WarmPoolCache::default();
-    cache.store(
-        NS,
-        POOL,
-        "r1",
-        true,
-        HashMap::from([("m1".to_owned(), member("u1"))]),
-    );
-    assert!(!cache.reserve_slot(NS, POOL, "r2"));
-    assert!(!cache.claimable(NS, POOL, "r2"));
-    cache.store(NS, POOL, "r1", false, HashMap::new());
-    assert!(!cache.reserve_slot(NS, POOL, "r1"));
-    assert!(!cache.claimable(NS, POOL, "r1"));
-}
-
-#[test]
-fn a_consumed_member_is_gone() {
-    let cache = WarmPoolCache::default();
-    cache.store(
-        NS,
-        POOL,
-        "r1",
-        true,
-        HashMap::from([("m1".to_owned(), member("u1"))]),
-    );
-    assert!(cache.member(NS, POOL, "m1").is_some());
-    cache.consume(NS, POOL, "m1");
-    assert!(cache.member(NS, POOL, "m1").is_none());
-    assert!(!cache.reserve_slot(NS, POOL, "r1"));
-}
 
 #[test]
 fn direct_udp_port_cache_reserves_unique_ports_and_releases_single_env_on_delete() {
     let cache = WarmPoolCache::default();
-    // Cold cache returns None and signals refresh needed.
-    assert!(cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
     assert_eq!(
         cache.reserve_direct_udp_port(NS, "203.0.113.10", "env-a", 41000, 41002),
         None
     );
 
     cache.store_direct_udp_ports(NS, "203.0.113.10", BTreeSet::from([41001]), Instant::now());
-    assert!(!cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
 
     let p1 = cache
         .reserve_direct_udp_port(NS, "203.0.113.10", "env-a", 41000, 41002)
@@ -89,7 +30,6 @@ fn direct_udp_port_cache_reserves_unique_ports_and_releases_single_env_on_delete
     // Deleting one environment releases only its port while keeping the
     // namespace cache warm so concurrent creates do not re-LIST Services.
     cache.release_direct_udp_port(NS, "env-a");
-    assert!(!cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
     let p3 = cache
         .reserve_direct_udp_port(NS, "203.0.113.10", "env-c", 41000, 41002)
         .expect("released port should be immediately reusable");

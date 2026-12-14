@@ -191,28 +191,6 @@ pub enum Pick {
     Cold,
 }
 
-/// Whether a shared pool can take a claim now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PoolState {
-    /// It can, as the pool of this name.
-    Claimable { pool: String },
-    /// This placement keeps no pools: every create is cold.
-    NoPools,
-    /// The pool could not be rendered from what was wanted.
-    Unrenderable,
-    /// The environment's own rendering is not the pool's, so a member would
-    /// not be what it asked for.
-    RenderingDiffers,
-    /// It is missing, being removed, empty, or not at this rendering's
-    /// revision and spec.
-    NotCurrent,
-    /// What runs the pool shows no claim safety on it, so a claim could adopt
-    /// a member it shouldn't.
-    ControllerIncapable,
-    /// An unclaimed member was started from another revision.
-    StaleMembers,
-}
-
 /// One pool orchestration wants: an exact shape and its unclaimed member
 /// count. The driver renders it, identity-free, from its own configuration;
 /// orchestration never handles the rendering.
@@ -292,57 +270,6 @@ pub trait RuntimePools: Send + Sync {
     /// Forget what earlier passes remembered at every placement, as a replica
     /// that stops keeping the pools must.
     fn forget_pool_memory(&self);
-
-    /// The wanted pools a release is rotating: this replica's rendering has no
-    /// pool yet while another revision's pool of the same shape is live.
-    /// Empty when none is, or when nothing may write pools yet.
-    async fn rotating_pools(
-        &self,
-        placement: &Placement,
-        wanted: &WantedPools,
-    ) -> anyhow::Result<Vec<WantedPool>>;
-
-    /// Make each of `pools` with one member, unless it exists, then wait until
-    /// each has a ready member. It waits without bound: the caller bounds it.
-    async fn warm_pools(&self, placement: &Placement, pools: &[WantedPool]) -> anyhow::Result<()>;
-
-    /// Whether the shared pool wanted as `pool` can take a claim for the
-    /// environment `intent` describes now: only when the environment's own
-    /// rendering is the pool's. Its members are read only
-    /// once everything else holds. A placement without pools answers
-    /// [`PoolState::NoPools`].
-    async fn pool_state(
-        &self,
-        placement: &Placement,
-        pool: &WantedPool,
-        intent: &RenderingIntent,
-    ) -> anyhow::Result<PoolState>;
-
-    /// Optimistically reserves one cached, pre-attested warm-pool slot for the
-    /// inline warm-create fast path (#6790). Returns the matched warm-pool
-    /// name when a fresh cached member is available, or `None` so the caller
-    /// falls back to Temporal.
-    fn try_reserve_inline_warm_slot(
-        &self,
-        _placement: &Placement,
-        _pool: &WantedPool,
-        _intent: &RenderingIntent,
-    ) -> Option<String> {
-        None
-    }
-
-    /// Evicts a pre-attested member from the warm-pool cache once bound and
-    /// triggers an asynchronous refresh for replacement members.
-    fn consume_pre_attested_member(
-        &self,
-        _placement: &Placement,
-        _pool_name: &str,
-        _sandbox_name: &str,
-    ) {
-    }
-
-    /// Schedules an asynchronous refresh of `pool`'s pre-attested cache entry.
-    fn trigger_warm_pool_cache_refresh(&self, _placement: &Placement, _pool: &WantedPool) {}
 
     /// Whether the observed runtime was born of `pool` exactly as wanted: the
     /// claim names the pool, the runtime is the pool's rendering, and the

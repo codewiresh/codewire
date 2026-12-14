@@ -1,8 +1,8 @@
 //! Direct warm-Pod pool object rendering and slot naming (#7060).
 //!
-//! When `CODEWIRE_DIRECT_WARM_POOL=true`, orchestration manages warm workspace
-//! Pods and their 1:1 workspace PVCs directly in the sandbox namespace instead
-//! of routing through `SandboxWarmPool` / `SandboxClaim`.
+//! Orchestration manages warm workspace Pods and their 1:1 workspace PVCs
+//! directly in the sandbox namespace instead of routing through
+//! `SandboxWarmPool` / `SandboxClaim`.
 
 pub mod attest;
 pub mod blank_pvc;
@@ -26,28 +26,17 @@ use crate::sandbox::template::{
     MOUNT_WORKSPACE_CONTAINER, RUNTIME_CLASS_GVISOR, RUNTIME_PROFILE_GVISOR,
 };
 use crate::sandbox::warm_pool::{
-    MAX_POOL_MEMBERS, POOL_REVISION_ANNOTATION, WARM_POOL_NAME_PREFIX, is_warm_pool_name,
+    POOL_REVISION_ANNOTATION, WARM_POOL_NAME_PREFIX, is_warm_pool_name,
 };
 use crate::sandbox::{
     DIRECT_CLAIM_PREFIX, DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION,
     LABEL_ORG_ID, LABEL_TYPE, RUNTIME_PROFILE_LABEL,
 };
 
-/// Feature flag controlling the direct warm-Pod pool (#7414, defaults to `true`;
-/// set explicitly to `"false"` or `"0"` to opt out).
-pub const DIRECT_WARM_POOL_ENV: &str = "CODEWIRE_DIRECT_WARM_POOL";
-
-/// Feature flag controlling direct Pod + PVC cold creates, custom-image
-/// creates, confidential creates, and snapshot-restore / ephemeral-fork creates
-/// without `SandboxClaim` (#7414, defaults to `true`; set explicitly to
-/// `"false"` or `"0"` to opt out).
-pub const DIRECT_COLD_CREATE_ENV: &str = "CODEWIRE_DIRECT_COLD_CREATE";
-
 /// Slot name prefix pinned by `codewire-orchestration-direct-warm-pool` VAP.
 pub const DIRECT_SLOT_PREFIX: &str = "cw-dpool-";
 
-/// Maximum members per direct warm-Pod pool shape (supports Burst-100+ pools
-/// while legacy `SandboxWarmPool` keeps [`MAX_POOL_MEMBERS`] = 16).
+/// Maximum members per direct warm-Pod pool shape (supports Burst-100+ pools).
 pub const MAX_DIRECT_POOL_MEMBERS: i32 = 256;
 
 pub(crate) const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
@@ -84,41 +73,6 @@ pub fn has_valid_direct_workspace_pvc_labels(
         && labels.get(ISOLATION_TIER_LABEL).map(String::as_str)
             == Some(ISOLATION_TIER_CONFIDENTIAL);
     is_blank_pool_pvc || is_confidential_direct_pvc
-}
-
-pub(super) fn parse_env_flag_default_true(value: Option<&str>) -> bool {
-    !value.is_some_and(|raw| {
-        let trimmed = raw.trim();
-        trimmed.eq_ignore_ascii_case("false") || trimmed == "0"
-    })
-}
-
-fn env_flag_enabled(name: &str) -> bool {
-    parse_env_flag_default_true(std::env::var(name).ok().as_deref())
-}
-
-/// Returns `true` unless `CODEWIRE_DIRECT_WARM_POOL` is explicitly set to `"false"` or `"0"`.
-pub fn direct_warm_pool_enabled() -> bool {
-    env_flag_enabled(DIRECT_WARM_POOL_ENV)
-}
-
-/// Returns `true` unless `CODEWIRE_DIRECT_COLD_CREATE` is explicitly set to `"false"` or `"0"`.
-pub fn direct_cold_create_enabled() -> bool {
-    env_flag_enabled(DIRECT_COLD_CREATE_ENV)
-}
-
-/// Returns `true` when either direct warm pools or direct cold creates are enabled.
-pub fn direct_pods_enabled() -> bool {
-    direct_warm_pool_enabled() || direct_cold_create_enabled()
-}
-
-/// Active per-pool member cap (`256` with direct warm pools enabled, `16` otherwise).
-pub fn active_max_pool_members() -> i32 {
-    if direct_warm_pool_enabled() {
-        MAX_DIRECT_POOL_MEMBERS
-    } else {
-        MAX_POOL_MEMBERS
-    }
 }
 
 /// Synthetic `sandbox_claim_name` recorded for a direct warm-Pod environment.

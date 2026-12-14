@@ -1,45 +1,23 @@
-//! Warm-pool readiness and member-PVC cache, plus short-TTL cluster metadata
-//! (#6790).
+//! Short-TTL cluster metadata cache for Kubernetes access paths (#6790).
 //!
 //! Uses only orchestration's existing `get`/`list` RBAC and holds only public
-//! object facts: never a credential, token or authorization decision. While an
-//! idle member sits in its pool, a background refresh resolves the workspace
-//! PVC its Sandbox controls, so a claim's bind need not resolve it again. A
-//! cached PVC is used only for the exact Sandbox UID the bind's live chain
-//! read names; every other bind check still runs on live objects (#2034).
+//! object facts: never a credential, token or authorization decision.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use kube::api::DynamicObject;
-
 use super::attestation;
-use super::pools::{live_pool_current, members_current};
-use super::warm_pools::pool_observed_by_capable_controller;
 use crate::runtime::NetworkPolicyFacts;
-use crate::sandbox::client::{
-    SandboxClient, WorkspacePvc, direct_udp_port_range, pick_free_direct_udp_port,
-};
+use crate::sandbox::client::{SandboxClient, direct_udp_port_range, pick_free_direct_udp_port};
 use crate::sandbox::template::{TemplateOpts, render_direct_warm_claimed_network_policy};
-use crate::sandbox::warm_pool::WarmPoolObjects;
 
-/// Age past which a cached pool readiness answer is read live again. Set to 3x
-/// the 2 s background refresh cadence so minor refresh jitter never causes a
-/// spurious inline warm-create miss while `consume` still bounds slots tightly.
-const POOL_STATE_TTL: Duration = Duration::from_secs(6);
-/// Age past which a cached member PVC is not used.
-const MEMBER_TTL: Duration = Duration::from_secs(30);
 /// How long a verified Sandbox namespace is not read again.
 const NAMESPACE_VERIFIED_TTL: Duration = Duration::from_secs(30);
 /// How long a node's transport-zone label is not read again.
 const TRANSPORT_ZONE_TTL: Duration = Duration::from_secs(60);
-/// Concurrent refreshes of one pool closer together than this are dropped.
-const REFRESH_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Age past which cached direct-UDP Service ports are re-listed live.
 const DIRECT_UDP_PORTS_TTL: Duration = Duration::from_secs(30);
-/// Refresh cached direct-UDP Service ports in the background once older than this.
-const DIRECT_UDP_PORTS_REFRESH_AGE: Duration = Duration::from_secs(15);
 /// Age past which a cached live `cw-direct-warm-claimed` NetworkPolicy lookup
 /// is re-fetched from Kubernetes.
 const DIRECT_CLAIMED_POLICY_TTL: Duration = Duration::from_secs(30);
@@ -84,31 +62,6 @@ struct CachedDirectUdpPorts {
     checked_at: Instant,
 }
 
-/// The workspace PVC an idle member's Sandbox controls, resolved by UID.
-#[derive(Clone, Debug)]
-pub(crate) struct CachedMember {
-    pub sandbox_uid: String,
-    pub pvc: WorkspacePvc,
-    verified_at: Instant,
-}
-
-#[derive(Clone, Debug)]
-struct CachedPool {
-    revision: String,
-    checked_at: Instant,
-    claimable: bool,
-    /// Ready members not yet reserved by an inline create since the refresh.
-    available_slots: usize,
-    /// Keyed by Sandbox name.
-    members: HashMap<String, CachedMember>,
-}
-
-impl CachedPool {
-    fn fresh_at(&self, revision: &str) -> bool {
-        self.claimable && self.revision == revision && self.checked_at.elapsed() < POOL_STATE_TTL
-    }
-}
-
 type PoolKey = (String, String);
 
 fn key(namespace: &str, pool: &str) -> PoolKey {
@@ -117,7 +70,6 @@ fn key(namespace: &str, pool: &str) -> PoolKey {
 
 #[derive(Default)]
 pub(crate) struct WarmPoolCache {
-    pools: Mutex<HashMap<PoolKey, CachedPool>>,
     verified_namespaces: Mutex<HashMap<String, Instant>>,
     /// Singleflight lock coalescing `ensure_namespace` lookups across a burst
     /// so concurrent creates share one Namespace verification per TTL window.
@@ -136,7 +88,6 @@ pub(crate) struct WarmPoolCache {
     /// Singleflight lock coalescing `cw-direct-warm-claimed` NetworkPolicy GETs
     /// across a burst so 100 creates share one lookup per TTL window.
     direct_claimed_refresh: tokio::sync::Mutex<()>,
-    refreshing: Mutex<HashMap<PoolKey, Instant>>,
 }
 
 impl WarmPoolCache {
@@ -173,75 +124,6 @@ impl WarmPoolCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(node.to_owned(), (zone, Instant::now()));
-    }
-
-    /// A fresh claimable answer for the pool at `revision` with members.
-    pub(crate) fn claimable(&self, namespace: &str, pool: &str, revision: &str) -> bool {
-        self.pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key(namespace, pool))
-            .is_some_and(|entry| entry.fresh_at(revision) && !entry.members.is_empty())
-    }
-
-    /// Takes one unreserved ready member for an inline create; `false` when
-    /// the cache holds none, so the create goes through Temporal.
-    pub(crate) fn reserve_slot(&self, namespace: &str, pool: &str, revision: &str) -> bool {
-        let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
-        match pools.get_mut(&key(namespace, pool)) {
-            Some(entry) if entry.fresh_at(revision) && entry.available_slots > 0 => {
-                entry.available_slots -= 1;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn member(
-        &self,
-        namespace: &str,
-        pool: &str,
-        sandbox: &str,
-    ) -> Option<CachedMember> {
-        self.pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key(namespace, pool))
-            .and_then(|entry| entry.members.get(sandbox))
-            .filter(|member| member.verified_at.elapsed() < MEMBER_TTL)
-            .cloned()
-    }
-
-    /// Forgets a member once a claim has bound it.
-    pub(crate) fn consume(&self, namespace: &str, pool: &str, sandbox: &str) {
-        let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = pools.get_mut(&key(namespace, pool)) {
-            entry.members.remove(sandbox);
-            entry.available_slots = entry.available_slots.min(entry.members.len());
-        }
-    }
-
-    fn store(
-        &self,
-        namespace: &str,
-        pool: &str,
-        revision: &str,
-        claimable: bool,
-        members: HashMap<String, CachedMember>,
-    ) {
-        self.pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                key(namespace, pool),
-                CachedPool {
-                    revision: revision.to_owned(),
-                    checked_at: Instant::now(),
-                    claimable,
-                    available_slots: members.len(),
-                    members,
-                },
-            );
     }
 
     /// Merges the live set of allocated direct-UDP Service ports for
@@ -310,16 +192,6 @@ impl WarmPoolCache {
             .env_ports
             .insert(environment_id.to_owned(), (port, Instant::now()));
         Some(port)
-    }
-
-    /// Whether the direct-UDP port cache for `(namespace, lb_ip)` should be
-    /// refreshed in the background.
-    pub(crate) fn direct_udp_ports_need_refresh(&self, namespace: &str, lb_ip: &str) -> bool {
-        self.direct_udp_ports
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key(namespace, lb_ip))
-            .is_none_or(|entry| entry.checked_at.elapsed() >= DIRECT_UDP_PORTS_REFRESH_AGE)
     }
 
     /// Releases the locally reserved direct-UDP port for `environment_id` in
@@ -475,23 +347,6 @@ impl WarmPoolCache {
     pub(crate) async fn lock_direct_claimed_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.direct_claimed_refresh.lock().await
     }
-
-    /// Whether a refresh of the pool may start now.
-    pub(crate) fn begin_refresh(&self, namespace: &str, pool: &str) -> bool {
-        let mut refreshing = self
-            .refreshing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let key = key(namespace, pool);
-        if refreshing
-            .get(&key)
-            .is_some_and(|started| started.elapsed() < REFRESH_DEBOUNCE)
-        {
-            return false;
-        }
-        refreshing.insert(key, Instant::now());
-        true
-    }
 }
 
 /// Verifies that `namespace` exists, coalescing concurrent cold or expired
@@ -516,81 +371,6 @@ where
     }
     ensure().await?;
     cache.record_namespace_verified(namespace);
-    Ok(())
-}
-
-/// Reads the pool as `pools::pool_state` does and, when it is claimable,
-/// resolves each ready member's workspace PVC. Also keeps cached direct-UDP
-/// Service ports warm in the background when `direct_udp_lb_ip` is set.
-pub(crate) async fn refresh_pool(
-    cache: &Arc<WarmPoolCache>,
-    client: &kube::Client,
-    namespace: &str,
-    objects: &WarmPoolObjects,
-    direct_udp_lb_ip: Option<&str>,
-) -> anyhow::Result<()> {
-    let sandboxes = SandboxClient::new(client.clone(), namespace);
-    if let Some(lb_ip) = direct_udp_lb_ip.map(str::trim).filter(|ip| !ip.is_empty())
-        && cache.direct_udp_ports_need_refresh(namespace, lb_ip)
-    {
-        let _refresh_guard = cache.lock_direct_udp_refresh().await;
-        if cache.direct_udp_ports_need_refresh(namespace, lb_ip) {
-            let probe = TemplateOpts {
-                direct_udp_lb_enabled: true,
-                direct_udp_lb_ip: lb_ip.to_owned(),
-                ..Default::default()
-            };
-            let list_started = Instant::now();
-            if let Ok(used) = sandboxes.used_direct_udp_ports(&probe).await {
-                cache.store_direct_udp_ports(namespace, lb_ip, used, list_started);
-            }
-        }
-    }
-    let (pool, template) = sandboxes.warm_pool_objects(&objects.name).await?;
-    let current = pool.as_ref().is_some_and(|pool| {
-        pool_observed_by_capable_controller(pool)
-            && live_pool_current(Some(pool), template.as_ref(), objects)
-    });
-    if !current {
-        cache.store(
-            namespace,
-            &objects.name,
-            &objects.revision,
-            false,
-            HashMap::new(),
-        );
-        return Ok(());
-    }
-    let members = sandboxes.warm_pool_members(&objects.name).await?;
-    if !members_current(&members, &objects.revision) {
-        cache.store(
-            namespace,
-            &objects.name,
-            &objects.revision,
-            false,
-            HashMap::new(),
-        );
-        return Ok(());
-    }
-    let mut cached = HashMap::new();
-    for sandbox in members.iter().filter(|member| ready(member)) {
-        if let (Some(name), Some(uid)) = (
-            sandbox.metadata.name.as_deref(),
-            sandbox.metadata.uid.as_deref(),
-        ) && let Ok(pvc) = sandboxes.resolve_sandbox_workspace_pvc(sandbox, None).await
-            && !matches!(pvc, WorkspacePvc::Claim { bound: false, .. })
-        {
-            cached.insert(
-                name.to_owned(),
-                CachedMember {
-                    sandbox_uid: uid.to_owned(),
-                    pvc,
-                    verified_at: Instant::now(),
-                },
-            );
-        }
-    }
-    cache.store(namespace, &objects.name, &objects.revision, true, cached);
     Ok(())
 }
 
@@ -765,22 +545,6 @@ pub(crate) async fn direct_udp(
         return Vec::new();
     }
     attestation::direct_udp_endpoints(client, &placement.namespace, environment_id).await
-}
-
-/// A live, Ready member Sandbox.
-fn ready(sandbox: &DynamicObject) -> bool {
-    sandbox.metadata.deletion_timestamp.is_none()
-        && sandbox
-            .data
-            .pointer("/status/conditions")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|conditions| {
-                conditions.iter().any(|condition| {
-                    condition.get("type").and_then(serde_json::Value::as_str) == Some("Ready")
-                        && condition.get("status").and_then(serde_json::Value::as_str)
-                            == Some("True")
-                })
-            })
 }
 
 /// Whether the static cluster-owned `cw-direct-warm-claimed` NetworkPolicy is

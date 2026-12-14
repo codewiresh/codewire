@@ -13,11 +13,11 @@ use tokio::sync::oneshot;
 use super::{
     CaptureKind, CaptureStage, ClaimReadiness, ClaimRef, ClearingOpts, ClearingProgress,
     DeferredDaemonServiceOp, ExecTarget, FailedLiveResize, Incarnation, KeptSnapshot,
-    MemberEvidence, MemberReplacement, Pick, Placement, PoolBornClaim, PoolPass, PoolState,
-    PostBindAccess, RenderingIntent, ResizeState, RuntimeAccess, RuntimeClaims, RuntimeExec,
-    RuntimeLifecycle, RuntimeMember, RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots,
-    RuntimeStorage, RuntimeStream, RuntimeTeardown, ScaledDownRuntime, VolumeGrowth,
-    VolumeIdentity, VolumeMode, VolumeRef, WantedPool, WantedPools,
+    MemberEvidence, MemberReplacement, Pick, Placement, PoolBornClaim, PoolPass, PostBindAccess,
+    RenderingIntent, ResizeState, RuntimeAccess, RuntimeClaims, RuntimeExec, RuntimeLifecycle,
+    RuntimeMember, RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage,
+    RuntimeStream, RuntimeTeardown, ScaledDownRuntime, VolumeGrowth, VolumeIdentity, VolumeMode,
+    VolumeRef, WantedPool, WantedPools,
 };
 use super::{
     Isolation, MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts, RuntimeAttestation,
@@ -78,8 +78,6 @@ pub struct FakeRuntimeDriver {
     /// When set, keeping the cleared volume says it has begun on the sender,
     /// then waits for the receiver before it returns.
     pub keep_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
-    /// What a pool's state answers.
-    pub pool_state: Mutex<Option<PoolState>>,
     /// What `confidential_hosts` answers; unscripted, unknown.
     pub confidential_hosts: Mutex<Option<u32>>,
     /// Each pool pass's answer, in order; an error is its message.
@@ -132,23 +130,6 @@ pub struct FakeRuntimeDriver {
 
 #[async_trait]
 impl RuntimePools for FakeRuntimeDriver {
-    async fn pool_state(
-        &self,
-        placement: &Placement,
-        _pool: &WantedPool,
-        _intent: &RenderingIntent,
-    ) -> anyhow::Result<PoolState> {
-        self.placements.lock().unwrap().push(placement.clone());
-        // Unscripted, it stands for a placement without pools: every create
-        // is cold (cw-billing's #3628 PR 5c condition 1).
-        Ok(self
-            .pool_state
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(PoolState::NoPools))
-    }
-
     async fn pool_birth(
         &self,
         placement: &Placement,
@@ -180,20 +161,6 @@ impl RuntimePools for FakeRuntimeDriver {
 
     fn forget_pool_memory(&self) {
         *self.pool_memory_forgotten.lock().unwrap() += 1;
-    }
-
-    async fn rotating_pools(
-        &self,
-        placement: &Placement,
-        _wanted: &WantedPools,
-    ) -> anyhow::Result<Vec<WantedPool>> {
-        self.placements.lock().unwrap().push(placement.clone());
-        Ok(Vec::new())
-    }
-
-    async fn warm_pools(&self, placement: &Placement, _pools: &[WantedPool]) -> anyhow::Result<()> {
-        self.placements.lock().unwrap().push(placement.clone());
-        Ok(())
     }
 }
 

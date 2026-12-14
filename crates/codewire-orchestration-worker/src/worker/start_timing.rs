@@ -65,9 +65,6 @@ pub(super) fn cold_start_reason_for_route(
         return Some(ColdStartReason::WarmPoolDisabled);
     }
     match route {
-        // A pool Claim that still landed cold because the controller had no
-        // ready member to adopt.
-        Route::Pool { .. } => Some(ColdStartReason::NoReadySandbox),
         Route::Cold(ColdReason::Unconfigured) => Some(ColdStartReason::WarmPoolDisabled),
         Route::Cold(ColdReason::Image) => Some(ColdStartReason::ImageNotWarm),
         Route::Cold(
@@ -862,16 +859,6 @@ mod tests {
         // legacy warm pool, rotation, or reclaim -> no_ready_sandbox.
         assert_eq!(
             cold_start_reason_for_route(&enabled, &Route::Cold(ColdReason::Revision), true),
-            Some(ColdStartReason::NoReadySandbox)
-        );
-        assert_eq!(
-            cold_start_reason_for_route(
-                &enabled,
-                &Route::Pool {
-                    name: "cw-pool-2000m-8192mi-120gi-abcd1234".into(),
-                },
-                false,
-            ),
             Some(ColdStartReason::NoReadySandbox)
         );
         for reason in [

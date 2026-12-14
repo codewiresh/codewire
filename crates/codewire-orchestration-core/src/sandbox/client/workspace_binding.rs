@@ -892,12 +892,9 @@ impl SandboxClient {
                 ) {
                     restored_claim
                 } else {
-                    let check_direct = crate::sandbox::direct_pool::direct_pods_enabled()
-                        || hint.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX);
-                    if check_direct
-                        && let Some(direct_probe) = self
-                            .probe_direct_warm_pod(env_id, hinted_pod.take())
-                            .await?
+                    if let Some(direct_probe) = self
+                        .probe_direct_warm_pod(env_id, hinted_pod.take())
+                        .await?
                     {
                         return Ok(direct_probe);
                     }

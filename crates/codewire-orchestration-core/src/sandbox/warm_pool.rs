@@ -83,10 +83,7 @@ pub struct ConfiguredShape {
 /// sized in; members are 0 to [`MAX_POOL_MEMBERS`]. A shape may appear once.
 /// Empty or whitespace configures no pool.
 pub fn parse_warm_pool_shapes(value: &str) -> anyhow::Result<Vec<ConfiguredShape>> {
-    parse_warm_pool_shapes_with_cap(
-        value,
-        crate::sandbox::direct_pool::active_max_pool_members(),
-    )
+    parse_warm_pool_shapes_with_cap(value, crate::sandbox::direct_pool::MAX_DIRECT_POOL_MEMBERS)
 }
 
 pub fn parse_warm_pool_shapes_with_cap(

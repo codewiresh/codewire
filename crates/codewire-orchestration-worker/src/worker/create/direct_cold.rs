@@ -65,9 +65,8 @@ use crate::sandbox::direct_pool::snapshot_standby_store::{
 };
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, ISOLATION_TIER_CONFIDENTIAL, ISOLATION_TIER_LABEL, StartIdentity,
-    cold_pool_name, direct_claim_name, direct_cold_create_enabled, generate_slot_name,
-    is_direct_claim_name, pod_live_identity, pool_name_from_slot_name,
-    render_direct_cold_slot_objects, set_pod_workspace_pvc_claim,
+    cold_pool_name, direct_claim_name, generate_slot_name, is_direct_claim_name, pod_live_identity,
+    pool_name_from_slot_name, render_direct_cold_slot_objects, set_pod_workspace_pvc_claim,
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::{
@@ -107,9 +106,6 @@ pub(crate) fn can_direct_cold_create(
     _env: &EnvironmentRow,
     intent: &RenderingIntent,
 ) -> bool {
-    if !direct_cold_create_enabled() {
-        return false;
-    }
     if intent.shape.cpu_millicores <= 0
         || intent.shape.memory_mib <= 0
         || intent.shape.disk_gib <= 0
@@ -1731,8 +1727,6 @@ mod tests {
 
     #[test]
     fn eligibility_allows_standard_and_confidential_and_excludes_unpinned_commodity() {
-        // SAFETY: unit test reads/writes process env in a focused check.
-        unsafe { std::env::set_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV, "true") };
         let cfg = sample_cfg_standard();
 
         // Standard custom image (oci-pull) is eligible even without @sha256 on user image.
@@ -1797,9 +1791,6 @@ mod tests {
             Isolation::Standard,
         );
         assert!(can_direct_cold_create(&comm_cfg, &comm_env, &pinned_comm));
-
-        // SAFETY: unit test cleans up its own env var override before returning.
-        unsafe { std::env::remove_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV) };
     }
 
     #[test]

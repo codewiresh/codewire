@@ -6,7 +6,7 @@
 //! never held tenant data, and a member is never handed back to its pool.
 
 use super::*;
-use crate::sandbox::warm_pool::{MEMBER_POOL_LABEL, is_warm_pool_name};
+use crate::sandbox::warm_pool::is_warm_pool_name;
 
 /// A Claim that selects a shared warm pool, as observed for a re-claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,36 +18,6 @@ pub struct PoolBornClaim {
 }
 
 impl SandboxClient {
-    /// The live SandboxWarmPool and SandboxTemplate named `name`.
-    pub async fn warm_pool_objects(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<(Option<DynamicObject>, Option<DynamicObject>)> {
-        let pool = self
-            .warm_pools()
-            .get_opt(name)
-            .await
-            .map_err(|error| anyhow::anyhow!("get SandboxWarmPool {name}: {error}"))?;
-        let template = self
-            .templates()
-            .get_opt(name)
-            .await
-            .map_err(|error| anyhow::anyhow!("get SandboxTemplate {name}: {error}"))?;
-        Ok((pool, template))
-    }
-
-    /// The pool's member Sandboxes: those the controller labels with the
-    /// pool's name hash. Adoption removes the label.
-    pub async fn warm_pool_members(&self, pool: &str) -> anyhow::Result<Vec<DynamicObject>> {
-        let selector = format!("{MEMBER_POOL_LABEL}={}", sandbox_name_hash(pool));
-        Ok(self
-            .sandboxes()
-            .list(&ListParams::default().labels(&selector))
-            .await
-            .map_err(|error| anyhow::anyhow!("list members of SandboxWarmPool {pool}: {error}"))?
-            .items)
-    }
-
     /// The environment's recorded Claim when it selects a shared `cw-pool-`
     /// pool, with the live Sandbox it controls. `None` for any other Claim,
     /// including a replaced one.

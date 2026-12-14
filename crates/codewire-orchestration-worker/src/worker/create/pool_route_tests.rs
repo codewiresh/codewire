@@ -1,24 +1,14 @@
 //! Create routing to shared warm pools (Program #2238 C3).
 
 use crate::sandbox::template::TemplateOpts;
-use std::sync::{Arc, Mutex};
-
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, Response, StatusCode, header};
-use kube::api::DynamicObject;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::*;
 use crate::runtime::RenderingIntent;
-use crate::runtime::kubernetes::KubernetesDriver;
-use crate::runtime::kubernetes::pools::{live_pool_current, members_current};
-use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::sandbox::template::render_sandbox_template;
 use crate::sandbox::template::{
     CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_GVISOR,
 };
-use crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION;
 use crate::sandbox::warm_pool::WarmPoolObjects;
 use crate::worker::create::{environment_rendering_intent, environment_template_opts};
 use codewire_project::ProjectSpec;
@@ -199,21 +189,6 @@ fn only_an_exact_canonical_standard_binding_shape_is_a_pool_candidate() {
     );
 }
 
-/// The pool and template as a C0 controller left them: the pool's status
-/// observed its generation.
-fn live(objects: &WarmPoolObjects) -> (DynamicObject, DynamicObject) {
-    let mut pool = objects.pool.clone();
-    pool["metadata"]["uid"] = json!("pool-uid");
-    pool["metadata"]["generation"] = json!(3);
-    pool["status"] = json!({ "replicas": 2, "readyReplicas": 2, "observedGeneration": 3 });
-    let mut template = objects.template.clone();
-    template["metadata"]["uid"] = json!("template-uid");
-    (
-        serde_json::from_value(pool).unwrap(),
-        serde_json::from_value(template).unwrap(),
-    )
-}
-
 /// #3635: while the deployment shares, a dedicated organization renders 1:1 and
 /// goes cold under its own label. With sharing off, its rendering equals the
 /// pool's, so it claims from the pool like any other.
@@ -270,302 +245,6 @@ fn a_dedicated_organization_goes_cold_only_while_the_pools_share() {
 }
 
 #[test]
-fn a_live_pool_routes_only_at_this_replicas_revision_with_members() {
-    let objects = objects(&dev_cfg(SHAPES), &environment(1000, 4096, 10));
-    let (pool, template) = live(&objects);
-    assert!(live_pool_current(Some(&pool), Some(&template), &objects));
-    assert!(!live_pool_current(None, Some(&template), &objects));
-    assert!(!live_pool_current(Some(&pool), None, &objects));
-
-    let edit = |object: &DynamicObject, edit: &dyn Fn(&mut Value)| -> DynamicObject {
-        let mut value = serde_json::to_value(object).unwrap();
-        edit(&mut value);
-        serde_json::from_value(value).unwrap()
-    };
-    let other_revision = |value: &mut Value| {
-        value["metadata"]["annotations"][POOL_REVISION_ANNOTATION] = json!("0".repeat(64));
-    };
-    assert!(!live_pool_current(
-        Some(&edit(&pool, &other_revision)),
-        Some(&template),
-        &objects
-    ));
-    assert!(!live_pool_current(
-        Some(&pool),
-        Some(&edit(&template, &other_revision)),
-        &objects
-    ));
-    let empty = |value: &mut Value| value["spec"]["replicas"] = json!(0);
-    assert!(!live_pool_current(
-        Some(&edit(&pool, &empty)),
-        Some(&template),
-        &objects
-    ));
-    let deleting = |value: &mut Value| {
-        value["metadata"]["deletionTimestamp"] = json!("2026-10-03T00:00:00Z");
-    };
-    assert!(!live_pool_current(
-        Some(&edit(&pool, &deleting)),
-        Some(&template),
-        &objects
-    ));
-    let foreign = |value: &mut Value| {
-        value["metadata"]["labels"] = json!({ "codewire.sh/type": "workspace-pool" });
-    };
-    assert!(!live_pool_current(
-        Some(&pool),
-        Some(&edit(&template, &foreign)),
-        &objects
-    ));
-    let other_template = |value: &mut Value| {
-        value["spec"]["sandboxTemplateRef"]["name"] = json!("workspace-env");
-    };
-    assert!(!live_pool_current(
-        Some(&edit(&pool, &other_template)),
-        Some(&template),
-        &objects
-    ));
-    // Review L5: the revision annotation alone does not make a template
-    // current; its spec must be this replica's rendering.
-    let respecified = |value: &mut Value| {
-        value["spec"]["podTemplate"]["spec"]["hostNetwork"] = json!(true);
-    };
-    assert!(!live_pool_current(
-        Some(&pool),
-        Some(&edit(&template, &respecified)),
-        &objects
-    ));
-}
-
-/// A member Sandbox as the controller creates it from `template`.
-fn member(objects: &WarmPoolObjects, name: &str) -> Value {
-    json!({
-        "apiVersion": "agents.x-k8s.io/v1beta1",
-        "kind": "Sandbox",
-        "metadata": {
-            "name": name,
-            "namespace": NAMESPACE,
-            "uid": format!("{name}-uid"),
-            "labels": {
-                crate::sandbox::warm_pool::MEMBER_POOL_LABEL:
-                    crate::sandbox::client::sandbox_name_hash(&objects.name),
-            },
-        },
-        "spec": objects.template["spec"].clone(),
-    })
-}
-
-fn with_marker(mut member: Value, revision: &str) -> Value {
-    for entry in member["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
-        .as_array_mut()
-        .unwrap()
-    {
-        if entry["name"] == crate::sandbox::warm_pool::POOL_REVISION_ENV {
-            entry["value"] = json!(revision);
-        }
-    }
-    member
-}
-
-/// Review M1: a member booted from another revision blocks the pool until
-/// the reconciler replaces it; a terminating one does not.
-#[test]
-fn only_members_of_this_revision_keep_a_pool_routable() {
-    let objects = objects(&dev_cfg(SHAPES), &environment(1000, 4096, 10));
-    let parse = |values: Vec<Value>| -> Vec<DynamicObject> {
-        values
-            .into_iter()
-            .map(|value| serde_json::from_value(value).unwrap())
-            .collect()
-    };
-    let current = member(&objects, "a");
-    assert!(members_current(&[], &objects.revision));
-    assert!(members_current(
-        &parse(vec![current.clone()]),
-        &objects.revision
-    ));
-    let stale = with_marker(member(&objects, "b"), &"0".repeat(64));
-    assert!(!members_current(
-        &parse(vec![current.clone(), stale.clone()]),
-        &objects.revision
-    ));
-    let mut unmarked = member(&objects, "c");
-    unmarked["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|entry| entry["name"] != crate::sandbox::warm_pool::POOL_REVISION_ENV);
-    assert!(!members_current(&parse(vec![unmarked]), &objects.revision));
-    let mut terminating = stale;
-    terminating["metadata"]["deletionTimestamp"] = json!("2026-10-03T00:00:00Z");
-    assert!(members_current(
-        &parse(vec![current, terminating]),
-        &objects.revision
-    ));
-}
-
-/// A recorded API serving one pool, its template and its members, or failing
-/// every request.
-fn api(
-    objects: Option<&WarmPoolObjects>,
-    fail: bool,
-) -> (Arc<dyn RuntimeDriver>, Arc<Mutex<Vec<String>>>) {
-    api_with(objects.map(live), Vec::new(), fail)
-}
-
-/// The recorded API behind a driver configured as Dev.
-fn api_with(
-    served: Option<(DynamicObject, DynamicObject)>,
-    members: Vec<Value>,
-    fail: bool,
-) -> (Arc<dyn RuntimeDriver>, Arc<Mutex<Vec<String>>>) {
-    driver_over((&dev_cfg(SHAPES)).into(), served, members, fail)
-}
-
-fn driver_over(
-    rendering: KubernetesRenderConfig,
-    served: Option<(DynamicObject, DynamicObject)>,
-    members: Vec<Value>,
-    fail: bool,
-) -> (Arc<dyn RuntimeDriver>, Arc<Mutex<Vec<String>>>) {
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&requests);
-    let service = Router::new().fallback(move |request: Request<Body>| {
-        let recorded = Arc::clone(&recorded);
-        let served = served.clone();
-        let members = members.clone();
-        async move {
-            let path = request.uri().path().to_owned();
-            recorded.lock().unwrap().push(format!("{} {path}", request.method()));
-            let (status, body) = match (&served, fail) {
-                (_, true) => (
-                    StatusCode::FORBIDDEN,
-                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403}),
-                ),
-                (Some((pool, _)), false) if path.contains("/sandboxwarmpools/") => {
-                    (StatusCode::OK, serde_json::to_value(pool).unwrap())
-                }
-                (Some((_, template)), false) if path.contains("/sandboxtemplates/") => {
-                    (StatusCode::OK, serde_json::to_value(template).unwrap())
-                }
-                (_, false) if path.ends_with("/sandboxes") => (
-                    StatusCode::OK,
-                    json!({
-                        "apiVersion": "agents.x-k8s.io/v1beta1",
-                        "kind": "SandboxList",
-                        "metadata": {},
-                        "items": members,
-                    }),
-                ),
-                _ => (
-                    StatusCode::NOT_FOUND,
-                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}),
-                ),
-            };
-            Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap()
-        }
-    });
-    (
-        KubernetesDriver::shared(kube::Client::new(service, "default"), rendering),
-        requests,
-    )
-}
-
-#[tokio::test]
-async fn routing_reads_nothing_without_configuration_and_claims_only_a_current_pool() {
-    let env = environment(1000, 4096, 10);
-    let canonical = canonical_workspace_runtime_image();
-
-    // Inert: no shape configured is decided before any Kubernetes read.
-    let cfg = dev_cfg("");
-    let (client, requests) = api(None, true);
-    let decided = route(
-        &cfg,
-        &env,
-        canonical,
-        &opts(&cfg, &env, canonical),
-        client.as_ref(),
-        &Placement::new(NAMESPACE),
-        false,
-    )
-    .await;
-    assert_eq!(decided, Route::Cold(ColdReason::Unconfigured));
-    assert!(requests.lock().unwrap().is_empty());
-
-    let cfg = dev_cfg(SHAPES);
-    let objects = objects(&cfg, &env);
-    let (client, requests) = api(Some(&objects), false);
-    let decided = route(
-        &cfg,
-        &env,
-        canonical,
-        &opts(&cfg, &env, canonical),
-        client.as_ref(),
-        &Placement::new(NAMESPACE),
-        false,
-    )
-    .await;
-    assert_eq!(
-        decided,
-        Route::Pool {
-            name: objects.name.clone()
-        }
-    );
-    assert!(
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|request| request.starts_with("GET ")
-                && (request.ends_with(&objects.name) || request.ends_with("/sandboxes"))),
-        "routing only reads the one pool, its template and its members"
-    );
-
-    // A re-claimed create is cold without a read; a missing pool is a
-    // revision miss; an unreadable one is unavailable.
-    let (client, requests) = api(Some(&objects), false);
-    let decided = route(
-        &cfg,
-        &env,
-        canonical,
-        &opts(&cfg, &env, canonical),
-        client.as_ref(),
-        &Placement::new(NAMESPACE),
-        true,
-    )
-    .await;
-    assert_eq!(decided, Route::Cold(ColdReason::Reclaimed));
-    assert!(requests.lock().unwrap().is_empty());
-    let (client, _) = api(None, false);
-    let decided = route(
-        &cfg,
-        &env,
-        canonical,
-        &opts(&cfg, &env, canonical),
-        client.as_ref(),
-        &Placement::new(NAMESPACE),
-        false,
-    )
-    .await;
-    assert_eq!(decided, Route::Cold(ColdReason::Revision));
-    let (client, _) = api(Some(&objects), true);
-    let decided = route(
-        &cfg,
-        &env,
-        canonical,
-        &opts(&cfg, &env, canonical),
-        client.as_ref(),
-        &Placement::new(NAMESPACE),
-        false,
-    )
-    .await;
-    assert_eq!(decided, Route::Cold(ColdReason::Unavailable));
-}
-
-#[test]
 fn a_pool_claim_carries_only_the_pool_reference_and_identity_labels() {
     let cfg = dev_cfg(SHAPES);
     let env = environment(1000, 4096, 10);
@@ -601,81 +280,6 @@ fn a_pool_claim_carries_only_the_pool_reference_and_identity_labels() {
             "codewire.sh/type",
         ]
     );
-}
-
-/// Review H1 and M1: a pool the C0 controller has not observed, or one that
-/// still holds a member of another revision, routes cold.
-#[tokio::test]
-async fn routing_needs_a_capable_controller_and_current_members() {
-    let env = environment(1000, 4096, 10);
-    let canonical = canonical_workspace_runtime_image();
-    let cfg = dev_cfg(SHAPES);
-    let objects = objects(&cfg, &env);
-    let decide = |client: Arc<dyn RuntimeDriver>| {
-        let cfg = cfg.clone();
-        let env = env.clone();
-        async move {
-            route(
-                &cfg,
-                &env,
-                canonical,
-                &opts(&cfg, &env, canonical),
-                client.as_ref(),
-                &Placement::new(NAMESPACE),
-                false,
-            )
-            .await
-        }
-    };
-
-    let (pool, template) = live(&objects);
-    for status in [
-        json!(null),
-        json!({ "replicas": 2, "readyReplicas": 2 }),
-        json!({ "replicas": 2, "readyReplicas": 2, "observedGeneration": 2 }),
-    ] {
-        let mut legacy = serde_json::to_value(&pool).unwrap();
-        legacy["status"] = status.clone();
-        let (client, requests) = api_with(
-            Some((serde_json::from_value(legacy).unwrap(), template.clone())),
-            vec![member(&objects, "a")],
-            false,
-        );
-        assert_eq!(
-            decide(client).await,
-            Route::Cold(ColdReason::Controller),
-            "{status}"
-        );
-        assert!(
-            !requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|request| request.ends_with("/sandboxes")),
-            "members are read only on a capable controller"
-        );
-    }
-
-    let (client, _) = api_with(
-        Some(live(&objects)),
-        vec![member(&objects, "a"), member(&objects, "b")],
-        false,
-    );
-    assert_eq!(
-        decide(client).await,
-        Route::Pool {
-            name: objects.name.clone()
-        }
-    );
-    let (client, _) = api_with(
-        Some(live(&objects)),
-        vec![
-            member(&objects, "a"),
-            with_marker(member(&objects, "b"), &"0".repeat(64)),
-        ],
-        false,
-    );
-    assert_eq!(decide(client).await, Route::Cold(ColdReason::StaleMembers));
 }
 
 /// Review M3 and L3: a definitive bind refusal or a failed readiness wait may
@@ -757,143 +361,6 @@ fn a_create_from_a_snapshot_never_takes_a_pool_member() {
         Some(ColdReason::SourceSnapshot)
     );
     assert_eq!(ColdReason::SourceSnapshot.as_str(), "cold_source_snapshot");
-}
-
-/// An environment whose own rendering differs from the pool's (here another
-/// image) is never pooled: the driver says so before reading anything
-/// (`cold_rendering`).
-#[tokio::test]
-async fn an_own_rendering_that_differs_from_the_pools_goes_cold() {
-    let cfg = dev_cfg(SHAPES);
-    let small = environment(1000, 4096, 10);
-    let pool = candidate(&cfg, &small).unwrap();
-    let mut other_image = opts(&cfg, &small, canonical_workspace_runtime_image());
-    other_image.image = "registry.example.invalid/custom/workspace@sha256:4444444444444444444444444444444444444444444444444444444444444444".into();
-    let (driver, requests) = api(None, false);
-    assert_eq!(
-        driver
-            .pool_state(&Placement::new(NAMESPACE), &pool, &other_image)
-            .await
-            .unwrap(),
-        PoolState::RenderingDiffers
-    );
-    assert!(requests.lock().unwrap().is_empty());
-    assert_eq!(ColdReason::Rendering.as_str(), "cold_rendering");
-}
-
-/// cw-placement's review of #4571: the router and the driver each hold the
-/// CPU-sharing ratio, so the driver's own guard is pinned as well as the
-/// router's `cold_dedicated_cpu`. Under sharing, a dedicated intent renders
-/// differently from its shape's shared pool and the driver says so before
-/// reading anything; a shared intent, or any intent with sharing off, matches.
-#[tokio::test]
-async fn under_sharing_a_dedicated_intent_never_matches_its_shapes_pool() {
-    for (ratio, dedicated_cpu, differs) in
-        [("4", true, true), ("4", false, false), ("1", true, false)]
-    {
-        let cfg = SandboxWorkerCfg {
-            cpu_sharing_ratio: crate::sandbox::template::CpuSharingRatio::parse(Some(ratio))
-                .unwrap(),
-            ..dev_cfg(SHAPES)
-        };
-        let small = environment(1000, 4096, 10);
-        // The pool a shared environment of this shape would claim from.
-        let pool = candidate(&cfg, &small).unwrap();
-        let intent = RenderingIntent {
-            dedicated_cpu,
-            ..opts(&cfg, &small, canonical_workspace_runtime_image())
-        };
-        let (driver, requests) = driver_over((&cfg).into(), None, Vec::new(), false);
-        let state = driver
-            .pool_state(&Placement::new(NAMESPACE), &pool, &intent)
-            .await
-            .unwrap();
-        let case = format!("ratio {ratio}, dedicated {dedicated_cpu}");
-        if differs {
-            assert_eq!(state, PoolState::RenderingDiffers, "{case}");
-            assert!(requests.lock().unwrap().is_empty(), "{case}");
-        } else {
-            assert_ne!(state, PoolState::RenderingDiffers, "{case}");
-            assert_ne!(state, PoolState::Unrenderable, "{case}");
-            assert!(!requests.lock().unwrap().is_empty(), "{case}");
-        }
-    }
-}
-
-/// A pool that cannot render is a `cold_shape` route, answered without any
-/// API read.
-#[tokio::test]
-async fn an_unrenderable_pool_goes_cold_without_a_read() {
-    let cfg = dev_cfg(SHAPES);
-    let small = environment(1000, 4096, 10);
-    let pool = candidate(&cfg, &small).unwrap();
-    // A driver whose standard runtime is a diagnostic one it doesn't allow
-    // renders no pool.
-    let diagnostic = SandboxWorkerCfg {
-        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_RUNC.into(),
-        ..cfg.clone()
-    };
-    let (driver, requests) = driver_over((&diagnostic).into(), None, Vec::new(), false);
-    assert_eq!(
-        driver
-            .pool_state(
-                &Placement::new(NAMESPACE),
-                &pool,
-                &opts(&cfg, &small, canonical_workspace_runtime_image())
-            )
-            .await
-            .unwrap(),
-        PoolState::Unrenderable
-    );
-    assert!(requests.lock().unwrap().is_empty());
-}
-
-/// #3628 PR 5c: each answer of the driver is the route it was before the
-/// driver gave it, under its own label.
-#[tokio::test]
-async fn each_pool_answer_routes_under_its_label() {
-    let cfg = dev_cfg(SHAPES);
-    let env = environment(1000, 4096, 10);
-    let canonical = canonical_workspace_runtime_image();
-    for (state, expected) in [
-        (
-            PoolState::Claimable {
-                pool: "cw-pool-a".into(),
-            },
-            Route::Pool {
-                name: "cw-pool-a".into(),
-            },
-        ),
-        (PoolState::NoPools, Route::Cold(ColdReason::Unconfigured)),
-        (PoolState::Unrenderable, Route::Cold(ColdReason::Shape)),
-        (
-            PoolState::RenderingDiffers,
-            Route::Cold(ColdReason::Rendering),
-        ),
-        (PoolState::NotCurrent, Route::Cold(ColdReason::Revision)),
-        (
-            PoolState::ControllerIncapable,
-            Route::Cold(ColdReason::Controller),
-        ),
-        (
-            PoolState::StaleMembers,
-            Route::Cold(ColdReason::StaleMembers),
-        ),
-    ] {
-        let driver = crate::runtime::fake::FakeRuntimeDriver::default();
-        *driver.pool_state.lock().unwrap() = Some(state.clone());
-        let decided = route(
-            &cfg,
-            &env,
-            canonical,
-            &opts(&cfg, &env, canonical),
-            &driver,
-            &Placement::new(NAMESPACE),
-            false,
-        )
-        .await;
-        assert_eq!(decided, expected, "{state:?}");
-    }
 }
 
 #[test]
@@ -1043,12 +510,10 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
     );
 }
 
-#[tokio::test]
-async fn route_decisions_map_to_closed_cold_start_reason_tokens() {
-    use crate::runtime::fake::FakeRuntimeDriver;
+#[test]
+fn route_decisions_map_to_closed_cold_start_reason_tokens() {
     use crate::worker::start_timing::{ColdStartReason, cold_start_reason_for_route};
 
-    let placement = Placement::new(NAMESPACE);
     let canonical = canonical_workspace_runtime_image();
     let custom_image = "registry.example.invalid/custom/workspace@sha256:4444444444444444444444444444444444444444444444444444444444444444";
     let small = environment(1000, 4096, 10);
@@ -1056,17 +521,13 @@ async fn route_decisions_map_to_closed_cold_start_reason_tokens() {
 
     // 1. Warm pool turned off -> warm_pool_disabled.
     let disabled_cfg = dev_cfg("");
-    let runtime = FakeRuntimeDriver::default();
-    let disabled_route = route(
+    let disabled_route = route_cold_for_direct_pool(
         &disabled_cfg,
         &small,
         canonical,
         &opts(&disabled_cfg, &small, canonical),
-        &runtime,
-        &placement,
         false,
-    )
-    .await;
+    );
     assert_eq!(
         cold_start_reason_for_route(&disabled_cfg, &disabled_route, false)
             .map(ColdStartReason::as_str),
@@ -1075,16 +536,13 @@ async fn route_decisions_map_to_closed_cold_start_reason_tokens() {
 
     // 2. Warm pools enabled, custom image -> image_not_warm.
     let enabled_cfg = dev_cfg(SHAPES);
-    let custom_route = route(
+    let custom_route = route_cold_for_direct_pool(
         &enabled_cfg,
         &small,
         custom_image,
         &opts(&enabled_cfg, &small, custom_image),
-        &runtime,
-        &placement,
         false,
-    )
-    .await;
+    );
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &custom_route, false)
             .map(ColdStartReason::as_str),
@@ -1092,61 +550,29 @@ async fn route_decisions_map_to_closed_cold_start_reason_tokens() {
     );
 
     // 3. Warm pools enabled, warm-eligible default image, unpooled shape -> no_ready_sandbox.
-    let unpooled_route = route(
+    let unpooled_route = route_cold_for_direct_pool(
         &enabled_cfg,
         &unpooled_size,
         canonical,
         &opts(&enabled_cfg, &unpooled_size, canonical),
-        &runtime,
-        &placement,
         false,
-    )
-    .await;
+    );
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &unpooled_route, false)
             .map(ColdStartReason::as_str),
         Some("no_ready_sandbox")
     );
 
-    // 4. Warm pools enabled, matching shape, empty/not-current live pool -> no_ready_sandbox.
-    *runtime.pool_state.lock().unwrap() = Some(PoolState::NotCurrent);
-    let empty_route = route(
+    // 4. Warm pools enabled, matching shape, direct warm-Pod pool missed -> no_ready_sandbox.
+    let empty_route = route_cold_for_direct_pool(
         &enabled_cfg,
         &small,
         canonical,
         &opts(&enabled_cfg, &small, canonical),
-        &runtime,
-        &placement,
         false,
-    )
-    .await;
-    assert_eq!(
-        cold_start_reason_for_route(&enabled_cfg, &empty_route, false).map(ColdStartReason::as_str),
-        Some("no_ready_sandbox")
     );
-
-    // 5. Warm pools enabled, direct warm-Pod pool missed -> no_ready_sandbox.
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &empty_route, true).map(ColdStartReason::as_str),
-        Some("no_ready_sandbox")
-    );
-
-    // 6. Claim routed to warm pool that still booted cold -> no_ready_sandbox.
-    *runtime.pool_state.lock().unwrap() = Some(PoolState::Claimable {
-        pool: "cw-pool-1000m-4096mi-10gi-abcd1234".into(),
-    });
-    let pool_route = route(
-        &enabled_cfg,
-        &small,
-        canonical,
-        &opts(&enabled_cfg, &small, canonical),
-        &runtime,
-        &placement,
-        false,
-    )
-    .await;
-    assert_eq!(
-        cold_start_reason_for_route(&enabled_cfg, &pool_route, false).map(ColdStartReason::as_str),
         Some("no_ready_sandbox")
     );
 }

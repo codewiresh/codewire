@@ -468,15 +468,6 @@ pub(crate) async fn bind_before_ready_with(
                     Ok(None) => return Ok(None),
                     Ok(Some(recorded)) => {
                         let observation = read.expect("the bind-ready read succeeded");
-                        if observation.pre_attested_pvc.is_some()
-                            && let Some(sandbox_name) = observation.runtime.name.as_deref()
-                        {
-                            runtime.consume_pre_attested_member(
-                                &claim.placement,
-                                &observation.pool,
-                                sandbox_name,
-                            );
-                        }
                         return Ok(Some(EarlyBind {
                             recorded,
                             environment: env,

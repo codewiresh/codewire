@@ -23,17 +23,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
-use tokio::sync::watch;
 
 use super::WorkerContext;
 #[cfg(test)]
 use super::create::SandboxWorkerCfg;
 use super::image_cache::ImageCacheConfig;
 use super::loops::Leadership;
-use crate::runtime::{Placement, PoolPass, RuntimeDriver, WantedPool, WantedPools};
-use crate::sandbox::direct_pool::{
-    direct_warm_pool_enabled,
-    reconciler::{DirectPoolReconcilerState, reconcile_once as reconcile_direct_pools_once},
+use crate::runtime::{PoolPass, RuntimeDriver, WantedPools};
+use crate::sandbox::direct_pool::reconciler::{
+    DirectPoolReconcilerState, reconcile_once as reconcile_direct_pools_once,
 };
 pub use crate::worker_config::{
     MAX_NODE_PERCENT_ENV, Startup, WarmPoolConfig, parse_max_node_percent, startup,
@@ -41,8 +39,8 @@ pub use crate::worker_config::{
 };
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
-/// Faster reconcile cadence when `CODEWIRE_DIRECT_WARM_POOL=true` so leased
-/// slots promote and refill quickly without waiting 30 s.
+/// Fast reconcile cadence for direct warm-Pod pools so leased slots promote
+/// and refill quickly without waiting 30 s.
 const DIRECT_RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
 
 static DIRECT_POOL_REFILL_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
@@ -78,14 +76,6 @@ fn direct_lease_recently_active(quiet: Duration) -> bool {
     let quiet_ms = u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX);
     epoch_millis_now().saturating_sub(last) < quiet_ms
 }
-/// How long a starting replica waits for its own revision's pools before it
-/// reports ready anyway, so a release never stalls on a pool (#3572).
-pub const WARM_UP_BOUND: Duration = Duration::from_secs(3 * 60);
-/// How long a starting replica may take to tell whether a release is rotating
-/// its pools. Past it, the start is treated as not rotating, so a slow API
-/// never holds a start that has nothing to warm.
-const ROTATION_CHECK_BOUND: Duration = Duration::from_secs(15);
-
 /// Quiet period after a direct warm-pool lease notification before running a
 /// refill pass so replacement Pod/PVC creation does not contend with an active
 /// burst on kube-apiserver, bounded by [`DIRECT_REFILL_DEBOUNCE_MAX`].
@@ -139,38 +129,11 @@ pub(crate) async fn warm_pool_loop(ctx: Arc<WorkerContext>, leadership: Arc<Lead
         draining = config.wanted.draining,
         "warm pools: reconciling configured shapes"
     );
-    if direct_warm_pool_enabled() {
-        run_direct_warm_pool_loop(ctx, leadership, runtime, &config).await;
-        return;
-    }
-    if !config.wanted.pools.is_empty() {
-        let cache_runtime = runtime.clone();
-        let cache_placement = config.placement.clone();
-        let cache_pools = config.wanted.pools.clone();
-        tokio::spawn(async move {
-            let mut refresh = tokio::time::interval(Duration::from_secs(2));
-            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                refresh.tick().await;
-                for pool in &cache_pools {
-                    cache_runtime.trigger_warm_pool_cache_refresh(&cache_placement, pool);
-                }
-            }
-        });
-    }
-    let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
-    loop {
-        ticker.tick().await;
-        let pass = leadership.pass();
-        if let Some(result) = tick(runtime.as_ref(), &config, pass.is_some()).await {
-            record_result(result);
-        }
-        drop(pass);
-    }
+    run_direct_warm_pool_loop(ctx, leadership, runtime, &config).await;
 }
 
-/// Leader-gated direct warm-Pod pool loop active when `CODEWIRE_DIRECT_WARM_POOL=true`.
-/// Drains any leftover legacy `SandboxWarmPool`s alongside maintaining direct slots.
+/// Leader-gated direct warm-Pod pool loop. Drains any leftover legacy
+/// `SandboxWarmPool`s alongside maintaining direct slots.
 async fn run_direct_warm_pool_loop(
     ctx: Arc<WorkerContext>,
     leadership: Arc<Leadership>,
@@ -292,123 +255,6 @@ async fn tick(
             }
         },
     )
-}
-
-/// #3572: during a release, this replica reports ready only once its own
-/// revision's pool of each rotating shape has a ready member, so the outgoing
-/// replicas keep serving from their full pools meanwhile and no create misses.
-/// A shape rotates when this revision's pool is missing and a pool of the
-/// shape at another revision exists: only then does this create the missing
-/// template and pool, with one member, and wait. The leader then sizes it to
-/// the node cap and drains the older revision (`plan`). Not leader-gated.
-///
-/// `ready` gates both of orchestration's ways in: `/readyz`, which holds its
-/// HTTP traffic, and the start of its Temporal worker ([`pools_warmed`]), which
-/// would otherwise run workflow and activity tasks, a create among them, from
-/// the still-empty pool (#3572: one create missed so on Dev, 2026-10-30).
-/// Anything else is ready at once and left to the leader: a restart beside its
-/// own pools, even empty ones, a scale-up, a release that changes no template,
-/// a fresh cluster and a newly configured shape. So stops, starts and deletes
-/// wait only when a release rotates a pool, and then for at most
-/// [`WARM_UP_BOUND`]. `ready` is also set on any error, and when telling
-/// whether this start rotates takes longer than [`ROTATION_CHECK_BOUND`].
-pub async fn warm_own_pools(ctx: Arc<WorkerContext>, ready: watch::Sender<bool>) {
-    if direct_warm_pool_enabled() {
-        ready.send_replace(true);
-        return;
-    }
-    hold_until_warm(
-        &ready,
-        rotation(&ctx),
-        |rotation| async { warm(ctx.require_runtime()?, rotation).await },
-        ROTATION_CHECK_BOUND,
-        WARM_UP_BOUND,
-    )
-    .await;
-}
-
-/// Waits until `ready` holds, or its sender is gone: the start of a replica's
-/// Temporal worker during a release ([`warm_own_pools`]).
-pub async fn pools_warmed(ready: &mut watch::Receiver<bool>) {
-    let _ = ready.wait_for(|warm| *warm).await;
-}
-
-/// [`warm_own_pools`]'s gate: `decide` tells whether this start rotates, and
-/// only a rotating start waits for `warm`, each within its bound.
-async fn hold_until_warm<R, D, W, F>(
-    ready: &watch::Sender<bool>,
-    decide: D,
-    warm: W,
-    decide_bound: Duration,
-    warm_bound: Duration,
-) where
-    D: std::future::Future<Output = anyhow::Result<Option<R>>>,
-    W: FnOnce(R) -> F,
-    F: std::future::Future<Output = anyhow::Result<()>>,
-{
-    match tokio::time::timeout(decide_bound, decide).await {
-        Ok(Ok(Some(rotation))) => match tokio::time::timeout(warm_bound, warm(rotation)).await {
-            Ok(Ok(())) => tracing::info!("warm pools: this revision's pools have ready members"),
-            Ok(Err(error)) => tracing::warn!(
-                error = %format!("{error:#}"),
-                "warm pools: warm-up failed; ready, and starting the Temporal worker, without it"
-            ),
-            Err(_) => tracing::warn!(
-                bound_seconds = warm_bound.as_secs(),
-                "warm pools: this revision's pools have no ready member within the bound; \
-                 ready, and starting the Temporal worker, without them"
-            ),
-        },
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => tracing::warn!(
-            error = %format!("{error:#}"),
-            "warm pools: could not tell whether this start rotates its pools; ready at once"
-        ),
-        Err(_) => tracing::warn!(
-            bound_seconds = decide_bound.as_secs(),
-            "warm pools: could not tell in time whether this start rotates its pools; ready at once"
-        ),
-    }
-    ready.send_replace(true);
-}
-
-/// The pools a release is rotating, and where.
-struct Rotation {
-    placement: Placement,
-    rotating: Vec<WantedPool>,
-}
-
-/// `None` when there is nothing to warm.
-async fn rotation(ctx: &WorkerContext) -> anyhow::Result<Option<Rotation>> {
-    let image_cache = ImageCacheConfig::from_env(&ctx.sandbox_cfg)
-        .map(|config| config.map(|config| config.render.namespace));
-    let Startup::Reconcile(config) = startup(&ctx.sandbox_cfg, image_cache) else {
-        return Ok(None);
-    };
-    let Some(runtime) = ctx.runtime.as_deref() else {
-        return Ok(None);
-    };
-    let rotating = runtime
-        .rotating_pools(&config.placement, &config.wanted)
-        .await?;
-    if rotating.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Rotation {
-        placement: config.placement,
-        rotating,
-    }))
-}
-
-/// Create each rotating shape's template and one-member pool, then wait until
-/// every one has a ready member.
-async fn warm(runtime: &dyn RuntimeDriver, rotation: Rotation) -> anyhow::Result<()> {
-    // As `tick`: never a pool member in a namespace the cluster's Sandbox
-    // policies don't select.
-    runtime.ensure_placement(&rotation.placement).await?;
-    runtime
-        .warm_pools(&rotation.placement, &rotation.rotating)
-        .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

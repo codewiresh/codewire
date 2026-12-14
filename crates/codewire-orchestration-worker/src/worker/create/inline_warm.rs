@@ -1,36 +1,4 @@
-//! Worker-side primitives for the inline warm-pool create fast path (#6790).
-
-use crate::runtime::RenderingIntent;
-use crate::worker::env_data::{BackendRow, EnvironmentRow};
-
-/// Pre-validated environment, template, rendering intent, and matched warm-pool
-/// name passed from `api::create::inline_warm::try_inline_warm_create` so the
-/// inline warm path skips redundant Postgres reloads before `POST SandboxClaim`.
-pub struct InlineWarmSeed {
-    pub env: EnvironmentRow,
-    pub image_ref: String,
-    pub template_base: String,
-    pub intent: RenderingIntent,
-    pub pool_name: String,
-}
-
-impl InlineWarmSeed {
-    pub(super) fn initial_backend(&self, namespace: &str) -> BackendRow {
-        BackendRow {
-            namespace: namespace.to_owned(),
-            claim_name: String::new(),
-            claim_uid: String::new(),
-            pod_ip: String::new(),
-            pod_name: String::new(),
-            setup_phase: 0,
-            setup_complete: false,
-            setup_error: String::new(),
-            pod_uid: None,
-            workspace_pvc_name: None,
-            workspace_pvc_uid: None,
-        }
-    }
-}
+//! Worker-side bookkeeping helpers for warm-pool creates (#6790).
 
 /// Records the warm `SandboxClaim` name/UID and emits the `create_claim`
 /// completed + `access_ready` started log rows and `pg_notify` in one SQL CTE

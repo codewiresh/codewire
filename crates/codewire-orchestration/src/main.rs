@@ -891,32 +891,15 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    // #3572: a replica that runs the warm-pool loop, starting while a release
-    // rotates its pools, reports ready and starts its Temporal worker only once
-    // its own revision's pools have a ready member (bounded), so a release
-    // hands over from full pools. Any other start is warm at once.
-    let (pools_warm_sender, pools_warm) = tokio::sync::watch::channel(true);
-    if loops.iter().any(|name| name == "warm-pool") {
-        pools_warm_sender.send_replace(false);
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            worker::warm_pool::warm_own_pools(ctx, pools_warm_sender).await;
-        });
-    }
-
     // Temporal worker (#36): runs the EnvironmentWorkflow + PortDnsWorkflow
     // and their activities on the shared handlers.
-    {
-        let ctx = ctx.clone();
-        let mut pools_warm = pools_warm.clone();
-        let draining = drain.begun();
-        tokio::spawn(async move {
-            worker::warm_pool::pools_warmed(&mut pools_warm).await;
-            codewire_orchestration::temporal::spawn_temporal_worker(
-                ctx, host_port, namespace, task_queue, draining,
-            );
-        });
-    }
+    codewire_orchestration::temporal::spawn_temporal_worker(
+        ctx.clone(),
+        host_port,
+        namespace,
+        task_queue,
+        drain.begun(),
+    );
 
     // Environments surface (#38): reads (slice 1) + lifecycle intents
     // (slice 2), served behind the same auth stack as billing; edge
@@ -1194,7 +1177,7 @@ async fn main() -> anyhow::Result<()> {
             connect_auth.clone(),
         )
         .with_health_and_db_probe(pool.clone(), move || {
-            let ready = secret_readiness.is_ready() && *pools_warm.borrow();
+            let ready = secret_readiness.is_ready();
             async move { ready }
         })
         .with_unary_connect_routes_auth(

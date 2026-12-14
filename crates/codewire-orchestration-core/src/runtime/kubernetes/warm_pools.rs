@@ -54,7 +54,7 @@ pub(crate) mod plan;
 use super::rendering::KubernetesRenderConfig;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::node::v1::RuntimeClass;
@@ -84,8 +84,6 @@ pub use plan::{
     pod_overhead, pod_reservation, pool_observed_by_capable_controller, quantity_millis,
     quantity_units, settle_budget, superseded_reservation, template_spec_current,
 };
-
-const WARM_UP_POLL: Duration = Duration::from_secs(2);
 
 /// The wanted pools as this driver renders them: SandboxTemplate and
 /// SandboxWarmPool pairs, and the share of the smallest runtime node they may
@@ -213,125 +211,6 @@ pub async fn read_runtime_classes(
         });
     }
     Ok((overheads, node_selector.unwrap_or_default()))
-}
-
-/// The wanted pools a release is rotating (#3572): only beside a controller
-/// that shows claim safety, as the leader writes.
-pub(super) async fn rotating_pools(
-    client: &kube::Client,
-    namespace: &str,
-    wanted: &RenderedPools,
-) -> anyhow::Result<Vec<DesiredPool>> {
-    let configured: Vec<&DesiredPool> = wanted
-        .pools
-        .iter()
-        .filter(|pool| pool.configured.members > 0)
-        .collect();
-    if wanted.draining || configured.is_empty() {
-        return Ok(Vec::new());
-    }
-    let pools = dynamic(
-        client,
-        namespace,
-        EXTENSIONS_GROUP,
-        "SandboxWarmPool",
-        "sandboxwarmpools",
-    );
-    if !controller_capable(&pools.list(&ListParams::default()).await?.items) {
-        return Ok(Vec::new());
-    }
-    let live = by_name(
-        pools
-            .list(&ListParams::default().labels(&pool_label_selector()))
-            .await?
-            .items,
-    );
-    Ok(rotating_shapes(&configured, &live)
-        .into_iter()
-        .cloned()
-        .collect())
-}
-
-/// Create each rotating shape's template and one-member pool, then wait until
-/// every one has a ready member.
-pub(super) async fn warm_pools(
-    client: &kube::Client,
-    namespace: &str,
-    rotating: &[DesiredPool],
-) -> anyhow::Result<()> {
-    let templates = dynamic(
-        client,
-        namespace,
-        EXTENSIONS_GROUP,
-        "SandboxTemplate",
-        "sandboxtemplates",
-    );
-    let pools = dynamic(
-        client,
-        namespace,
-        EXTENSIONS_GROUP,
-        "SandboxWarmPool",
-        "sandboxwarmpools",
-    );
-    for pool in rotating {
-        tracing::info!(pool = %pool.objects.name, "warm pools: warming this revision's pool before taking traffic");
-        create_if_absent(&templates, &pool.objects.template).await?;
-        let mut body = pool.objects.pool.clone();
-        body["spec"]["replicas"] = Value::from(1);
-        create_if_absent(&pools, &body).await?;
-    }
-    loop {
-        let mut warm = true;
-        for pool in rotating {
-            let ready = pools
-                .get_opt(&pool.objects.name)
-                .await?
-                .and_then(|live| live.data.pointer("/status/readyReplicas")?.as_i64())
-                .unwrap_or(0);
-            warm &= ready >= 1;
-        }
-        if warm {
-            return Ok(());
-        }
-        tokio::time::sleep(WARM_UP_POLL).await;
-    }
-}
-
-/// The configured pools a release is rotating: this revision's pool is absent
-/// and a labelled pool of the same shape at another revision is live.
-fn rotating_shapes<'a>(
-    wanted: &[&'a DesiredPool],
-    live: &BTreeMap<String, DynamicObject>,
-) -> Vec<&'a DesiredPool> {
-    wanted
-        .iter()
-        .copied()
-        .filter(|pool| {
-            !live.contains_key(&pool.objects.name)
-                && live.iter().any(|(name, object)| {
-                    has_pool_labels(object.metadata.labels.as_ref())
-                        && warm_pool_name_shape(name) == Some(pool.configured.shape)
-                })
-        })
-        .collect()
-}
-
-/// Create `body` unless an object of its name exists; an existing one is the
-/// leader's, or another starting replica's, and is left as it is.
-async fn create_if_absent(api: &Api<DynamicObject>, body: &Value) -> anyhow::Result<()> {
-    let object: DynamicObject = serde_json::from_value(body.clone())?;
-    let name = object.metadata.name.clone().unwrap_or_default();
-    if api.get_opt(&name).await?.is_some() {
-        return Ok(());
-    }
-    match api.create(&PostParams::default(), &object).await {
-        Ok(_) => {
-            tracing::info!(%name, "warm pools: created this revision's pool object");
-            Ok(())
-        }
-        Err(kube::Error::Api(response)) if response.code == 409 => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }
 
 /// Leader memory across passes; reset whenever leadership is lost.

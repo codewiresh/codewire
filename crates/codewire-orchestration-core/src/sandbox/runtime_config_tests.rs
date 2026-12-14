@@ -384,14 +384,13 @@ fn validates_profiles_standard_disks_and_warm_pool_bounds() {
     ];
 
     for (label, value) in invalid_cases {
-        let result = SandboxRuntimeConfig::parse_json_with_direct_pool(&value.to_string(), false);
+        let result = SandboxRuntimeConfig::parse_json(&value.to_string());
         assert!(result.is_err(), "{label}: expected validation error");
     }
 
-    // With direct warm-Pod pools enabled (#7060), the same shape may coexist
-    // across distinct runtime profiles (e.g. `standard` + `gvisor`) and hold
-    // Burst-100+ members (`<= 256`), while duplicate `(shape, profile)` is
-    // still refused.
+    // Direct warm-Pod pools allow the same shape across distinct runtime
+    // profiles (e.g. `standard` + `gvisor`) and Burst-100+ members (`<= 256`),
+    // while duplicate `(shape, profile)` is still refused.
     let multi_profile_burst = json!({
         "default_profile": "standard",
         "standard": {
@@ -410,11 +409,8 @@ fn validates_profiles_standard_disks_and_warm_pool_bounds() {
             ]
         }
     });
-    let parsed =
-        SandboxRuntimeConfig::parse_json_with_direct_pool(&multi_profile_burst.to_string(), true)
-            .expect(
-                "direct warm pool accepts same shape across standard and gvisor with 128 members",
-            );
+    let parsed = SandboxRuntimeConfig::parse_json(&multi_profile_burst.to_string())
+        .expect("direct warm pool accepts same shape across standard and gvisor with 128 members");
     assert_eq!(parsed.resolved_warm_pools().unwrap().pools.len(), 2);
 
     let dup_same_profile = json!({
@@ -427,8 +423,7 @@ fn validates_profiles_standard_disks_and_warm_pool_bounds() {
         }
     });
     assert!(
-        SandboxRuntimeConfig::parse_json_with_direct_pool(&dup_same_profile.to_string(), true)
-            .is_err(),
+        SandboxRuntimeConfig::parse_json(&dup_same_profile.to_string()).is_err(),
         "duplicate (shape, profile) must still be refused"
     );
 }
@@ -957,15 +952,12 @@ fn validates_browser_preload_warm_pool_rules() {
             ]
         }
     });
-    let parsed = SandboxRuntimeConfig::parse_json_with_direct_pool(&valid.to_string(), true)
+    let parsed = SandboxRuntimeConfig::parse_json(&valid.to_string())
         .expect("standard direct warm pool with preload=browser should parse");
     let resolved = parsed.resolved_warm_pools().unwrap();
     assert_eq!(resolved.pools.len(), 2);
     assert!(!resolved.pools[0].prewarm_browser);
     assert!(resolved.pools[1].prewarm_browser);
-
-    // Rejected when direct warm pools are disabled.
-    assert!(SandboxRuntimeConfig::parse_json_with_direct_pool(&valid.to_string(), false).is_err());
 
     // Rejected on gvisor profile, unknown preload value, or duplicate (shape, profile, preload).
     let invalid_cases = [
@@ -1023,8 +1015,6 @@ fn validates_browser_preload_warm_pool_rules() {
         }),
     ];
     for case in invalid_cases {
-        assert!(
-            SandboxRuntimeConfig::parse_json_with_direct_pool(&case.to_string(), true).is_err()
-        );
+        assert!(SandboxRuntimeConfig::parse_json(&case.to_string()).is_err());
     }
 }

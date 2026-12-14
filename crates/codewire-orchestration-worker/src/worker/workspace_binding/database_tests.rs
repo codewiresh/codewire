@@ -2871,33 +2871,6 @@ fn wanted_pool() -> crate::runtime::WantedPool {
     }
 }
 
-/// A standard environment of [`wanted_pool`]'s shape, as intent.
-fn pool_intent() -> crate::runtime::RenderingIntent {
-    crate::runtime::RenderingIntent {
-        image: crate::sandbox::canonical_workspace_runtime_image().into(),
-        template_base: "workspace".into(),
-        isolation: crate::runtime::Isolation::Standard,
-        dedicated_cpu: false,
-        systemd_workspace: false,
-        systemd_opted_in: false,
-        prewarm_browser: false,
-        runtime_profile: "commodity".into(),
-        shape: wanted_pool().configured.shape,
-        identity: crate::runtime::RenderingIdentity {
-            environment_id: ENV_A.into(),
-            organization_id: String::new(),
-            operation_generation: GENERATION,
-            projection_selection_sha256: None,
-            earlier_projection_selection_sha256: Vec::new(),
-            managed_credential_clients: Default::default(),
-            source_snapshot_id: None,
-            source_capture_kind: None,
-            vm_restore_generation: None,
-            confidential_storage_manifest_uri: String::new(),
-        },
-    }
-}
-
 /// #3628 PR 5c, cw-confidential's conditions 1 and 2: the driver's pool
 /// verdict compares a member with the pool's own rendering, the one the pool
 /// was made from. Untouched it is `Ok`; any single difference, or anything
@@ -3305,12 +3278,6 @@ async fn db_a_placement_without_pools_refuses_a_pool_born_first_bind() -> Result
 
     let no_pools = crate::runtime::fake::FakeRuntimeDriver::default();
     let wanted = wanted_pool();
-    assert_eq!(
-        no_pools
-            .pool_state(&Placement::new(NAMESPACE), &wanted, &pool_intent())
-            .await?,
-        crate::runtime::PoolState::NoPools
-    );
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db).await?;

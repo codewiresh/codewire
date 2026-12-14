@@ -23,7 +23,7 @@ use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
 
 use super::{SandboxWorkerCfg, workspace_binding_configured};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
-use crate::runtime::{Placement, PoolState, RenderingIntent, RuntimeDriver, WantedPool};
+use crate::runtime::{RenderingIntent, WantedPool};
 use crate::sandbox::canonical_workspace_runtime_image;
 use crate::sandbox::template::CpuSharingRatio;
 use crate::worker::env_data::EnvironmentRow;
@@ -31,10 +31,6 @@ use crate::worker::env_data::EnvironmentRow;
 /// Where one create claims from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// The shared pool named here.
-    Pool {
-        name: String,
-    },
     Cold(ColdReason),
 }
 
@@ -178,46 +174,21 @@ pub fn pool_candidate(
     })
 }
 
-/// The live half: what the driver says of the pool, as a route.
-async fn live_route(
-    runtime: &dyn RuntimeDriver,
-    placement: &Placement,
-    pool: &WantedPool,
-    intent: &RenderingIntent,
-) -> anyhow::Result<Route> {
-    Ok(match runtime.pool_state(placement, pool, intent).await? {
-        PoolState::Claimable { pool } => Route::Pool { name: pool },
-        PoolState::NoPools => Route::Cold(ColdReason::Unconfigured),
-        PoolState::Unrenderable => Route::Cold(ColdReason::Shape),
-        PoolState::RenderingDiffers => Route::Cold(ColdReason::Rendering),
-        PoolState::NotCurrent => Route::Cold(ColdReason::Revision),
-        PoolState::ControllerIncapable => Route::Cold(ColdReason::Controller),
-        PoolState::StaleMembers => Route::Cold(ColdReason::StaleMembers),
-    })
-}
-
 fn record_route(env_id: &str, route: &Route) {
     // The counter resets with the replica; the log keeps why a create of a
     // pooled deployment went cold (#3852). No pool configured is not news.
-    if let Route::Cold(reason) = route
-        && !matches!(reason, ColdReason::Unconfigured)
-    {
+    let Route::Cold(reason) = route;
+    if !matches!(reason, ColdReason::Unconfigured) {
         tracing::info!(
             env = env_id,
             route = reason.as_str(),
             "environment creating cold"
         );
     }
-    routes_metric()
-        .with_label_values(&[match route {
-            Route::Pool { .. } => "pool",
-            Route::Cold(reason) => reason.as_str(),
-        }])
-        .inc();
+    routes_metric().with_label_values(&[reason.as_str()]).inc();
 }
 
-/// Classify a cold create when direct warm-Pod pools are enabled, without
-/// querying legacy `SandboxWarmPool` objects or routing to `Route::Pool`.
+/// Classify a cold create without querying legacy `SandboxWarmPool` objects.
 pub(crate) fn route_cold_for_direct_pool(
     cfg: &SandboxWorkerCfg,
     env: &EnvironmentRow,
@@ -237,35 +208,7 @@ pub(crate) fn route_cold_for_direct_pool(
     route
 }
 
-/// Decide one create's route, and count it.
-pub(crate) async fn route(
-    cfg: &SandboxWorkerCfg,
-    env: &EnvironmentRow,
-    image_ref: &str,
-    intent: &RenderingIntent,
-    runtime: &dyn RuntimeDriver,
-    placement: &Placement,
-    reclaimed: bool,
-) -> Route {
-    let route = if reclaimed {
-        Route::Cold(ColdReason::Reclaimed)
-    } else {
-        match pool_candidate(cfg, env, image_ref, intent) {
-            Err(reason) => Route::Cold(reason),
-            Ok(pool) => match live_route(runtime, placement, &pool, intent).await {
-                Ok(route) => route,
-                Err(error) => {
-                    tracing::warn!(env = %env.id, error = %format!("{error:#}"), "warm pool unavailable; creating cold");
-                    Route::Cold(ColdReason::Unavailable)
-                }
-            },
-        }
-    };
-    record_route(&env.id, &route);
-    route
-}
-
-/// Count one pre-routed inline warm-pool claim (#6790).
+/// Count one warm-pool route (#6790).
 pub(crate) fn record_pool_route() {
     routes_metric().with_label_values(&["pool"]).inc();
 }

@@ -6,9 +6,8 @@ use super::*;
 use crate::sandbox::shadow_warm_pool_name;
 use crate::sandbox::snapshots::{
     CaptureKind, ClearingOpts, LABEL_SOURCE_VOLUME_MODE, VolumeMode, clearing_capture_name,
-    clearing_capture_volume_name, kept_capture_name, raw_capture_name, render_clearing_claim_for,
-    render_clearing_pool_for, render_clearing_template, render_direct_clearing_objects,
-    render_volume_snapshot,
+    clearing_capture_volume_name, kept_capture_name, raw_capture_name,
+    render_direct_clearing_objects, render_volume_snapshot,
 };
 
 /// What a VolumeSnapshot's status says.
@@ -292,65 +291,36 @@ impl SandboxClient {
             .map_err(|_| anyhow::anyhow!("VolumeSnapshot {name} was not ready in time"))?
     }
 
-    /// Create a clearing PVC + Pod directly when `CODEWIRE_DIRECT_COLD_CREATE=true`
-    /// (#7414), or create the legacy clearing `SandboxTemplate` + shadow
-    /// `SandboxWarmPool` + `SandboxClaim` otherwise. Every write is idempotent
+    /// Create a clearing PVC + Pod directly (#7414). Every write is idempotent
     /// on 409 Conflict.
     pub async fn ensure_clearing_sandbox(&self, opts: &ClearingOpts<'_>) -> anyhow::Result<()> {
-        if crate::sandbox::direct_pool::direct_cold_create_enabled() {
-            let objects = render_direct_clearing_objects(&self.namespace, opts)?;
-            match self
-                .persistent_volume_claims()
-                .create(&PostParams::default(), &objects.pvc)
-                .await
-            {
-                Ok(_) => {}
-                Err(kube::Error::Api(error)) if error.code == 409 => {}
-                Err(error) => {
-                    return Err(anyhow::anyhow!(
-                        "create direct clearing PVC {}: {error}",
-                        objects.pvc_name
-                    ));
-                }
+        let objects = render_direct_clearing_objects(&self.namespace, opts)?;
+        match self
+            .persistent_volume_claims()
+            .create(&PostParams::default(), &objects.pvc)
+            .await
+        {
+            Ok(_) => {}
+            Err(kube::Error::Api(error)) if error.code == 409 => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "create direct clearing PVC {}: {error}",
+                    objects.pvc_name
+                ));
             }
-            match self
-                .pods()
-                .create(&PostParams::default(), &objects.pod)
-                .await
-            {
-                Ok(_) => {}
-                Err(kube::Error::Api(error)) if error.code == 409 => {}
-                Err(error) => {
-                    return Err(anyhow::anyhow!(
-                        "create direct clearing Pod {}: {error}",
-                        objects.pod_name
-                    ));
-                }
-            }
-            return Ok(());
         }
-        let snapshot_id = opts.snapshot_id;
-        let template: DynamicObject =
-            serde_json::from_value(render_clearing_template(&self.namespace, opts))?;
-        let pool: DynamicObject = serde_json::from_value(render_clearing_pool_for(
-            opts.kind,
-            &self.namespace,
-            snapshot_id,
-        ))?;
-        let claim: DynamicObject = serde_json::from_value(render_clearing_claim_for(
-            opts.kind,
-            &self.namespace,
-            snapshot_id,
-        ))?;
-        for (kind, api, object) in [
-            ("SandboxTemplate", self.templates(), &template),
-            ("SandboxWarmPool", self.warm_pools(), &pool),
-            ("SandboxClaim", self.claims.clone(), &claim),
-        ] {
-            match api.create(&PostParams::default(), object).await {
-                Ok(_) => {}
-                Err(kube::Error::Api(error)) if error.code == 409 => {}
-                Err(error) => return Err(anyhow::anyhow!("create clearing {kind}: {error}")),
+        match self
+            .pods()
+            .create(&PostParams::default(), &objects.pod)
+            .await
+        {
+            Ok(_) => {}
+            Err(kube::Error::Api(error)) if error.code == 409 => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "create direct clearing Pod {}: {error}",
+                    objects.pod_name
+                ));
             }
         }
         Ok(())
@@ -1005,10 +975,6 @@ mod tests {
             volume_mode: VolumeMode::StandardVmLiveCheckpoint,
         };
 
-        // SAFETY: isolated unit test toggling its feature flag before cleanup.
-        unsafe {
-            std::env::set_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV, "true");
-        }
         client
             .ensure_clearing_sandbox(&clearing_opts)
             .await
@@ -1018,10 +984,6 @@ mod tests {
             .ensure_clearing_sandbox(&clearing_opts)
             .await
             .unwrap();
-        // SAFETY: restore env var after test call.
-        unsafe {
-            std::env::remove_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV);
-        }
 
         assert_eq!(
             *created.lock().unwrap(),

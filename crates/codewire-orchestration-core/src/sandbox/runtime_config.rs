@@ -17,7 +17,7 @@ use super::template::{
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
     RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, StandardRuntime,
 };
-use super::warm_pool::{ConfiguredShape, MAX_POOL_MEMBERS, WorkspaceShape};
+use super::warm_pool::{ConfiguredShape, WorkspaceShape};
 
 /// Inline JSON configuration environment variable.
 pub const SANDBOX_RUNTIME_CONFIG_JSON_ENV: &str = "SANDBOX_RUNTIME_CONFIG_JSON";
@@ -185,23 +185,10 @@ pub struct ResolvedWarmPools {
 }
 
 impl SandboxRuntimeConfig {
-    /// Parse and validate a JSON configuration string using the active
-    /// `CODEWIRE_DIRECT_WARM_POOL` setting.
+    /// Parse and validate a JSON configuration string.
     pub fn parse_json(raw: &str) -> Result<Self, RuntimeConfigError> {
-        Self::parse_json_with_direct_pool(
-            raw,
-            crate::sandbox::direct_pool::direct_warm_pool_enabled(),
-        )
-    }
-
-    /// Parse and validate a JSON configuration string with explicit direct
-    /// warm-pool mode.
-    pub fn parse_json_with_direct_pool(
-        raw: &str,
-        direct_warm_pool: bool,
-    ) -> Result<Self, RuntimeConfigError> {
         let config: Self = serde_json::from_str(raw)?;
-        config.validate_with_direct_pool(direct_warm_pool)?;
+        config.validate()?;
         Ok(config)
     }
 
@@ -309,10 +296,6 @@ impl SandboxRuntimeConfig {
 
     /// Validate all invariants of this configuration.
     pub fn validate(&self) -> Result<(), RuntimeConfigError> {
-        self.validate_with_direct_pool(crate::sandbox::direct_pool::direct_warm_pool_enabled())
-    }
-
-    fn validate_with_direct_pool(&self, direct_warm_pool: bool) -> Result<(), RuntimeConfigError> {
         if self.default_profile == RUNTIME_PROFILE_COMMODITY {
             return Err(RuntimeConfigError::Validation(
                 "default_profile \"commodity\" is retired (#7506); supported profiles are \
@@ -364,12 +347,7 @@ impl SandboxRuntimeConfig {
                     "warm_pool.max_node_percent must be from 1 to 100, got {percent}"
                 )));
             }
-            let max_members = if direct_warm_pool {
-                crate::sandbox::direct_pool::MAX_DIRECT_POOL_MEMBERS
-            } else {
-                MAX_POOL_MEMBERS
-            };
-            let mut seen_shapes: BTreeSet<WorkspaceShape> = BTreeSet::new();
+            let max_members = crate::sandbox::direct_pool::MAX_DIRECT_POOL_MEMBERS;
             let mut seen_pools: BTreeSet<(WorkspaceShape, &str, Option<&str>)> = BTreeSet::new();
             for (index, pool) in warm_pool.pools.iter().enumerate() {
                 let entry_num = index + 1;
@@ -421,11 +399,6 @@ impl SandboxRuntimeConfig {
                 let preload = match pool.preload.as_deref() {
                     None => None,
                     Some(WARM_POOL_PRELOAD_BROWSER) => {
-                        if !direct_warm_pool {
-                            return Err(RuntimeConfigError::Validation(format!(
-                                "warm_pool.pools[{entry_num}].preload \"browser\" requires CODEWIRE_DIRECT_WARM_POOL=true"
-                            )));
-                        }
                         if effective_profile != RUNTIME_PROFILE_STANDARD {
                             return Err(RuntimeConfigError::Validation(format!(
                                 "warm_pool.pools[{entry_num}].preload \"browser\" is only supported on profile \"standard\", got {effective_profile:?}"
@@ -439,15 +412,9 @@ impl SandboxRuntimeConfig {
                         )));
                     }
                 };
-                if direct_warm_pool {
-                    if !seen_pools.insert((pool.shape(), effective_profile, preload)) {
-                        return Err(RuntimeConfigError::Validation(format!(
-                            "warm_pool.pools[{entry_num}] duplicates an earlier (shape, profile, preload)"
-                        )));
-                    }
-                } else if !seen_shapes.insert(pool.shape()) {
+                if !seen_pools.insert((pool.shape(), effective_profile, preload)) {
                     return Err(RuntimeConfigError::Validation(format!(
-                        "warm_pool.pools[{entry_num}] duplicates an earlier shape"
+                        "warm_pool.pools[{entry_num}] duplicates an earlier (shape, profile, preload)"
                     )));
                 }
             }

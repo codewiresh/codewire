@@ -138,10 +138,7 @@ pub async fn stage_standby_pvcs_for_snapshot(
     let Some(standby_cfg) = configured_snapshot_standby_pvc_config() else {
         return Ok(0);
     };
-    if !super::direct_cold_create_enabled()
-        || input.storage_node.trim().is_empty()
-        || input.namespace.trim().is_empty()
-    {
+    if input.storage_node.trim().is_empty() || input.namespace.trim().is_empty() {
         return Ok(0);
     }
 

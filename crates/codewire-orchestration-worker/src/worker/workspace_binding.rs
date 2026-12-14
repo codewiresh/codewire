@@ -805,14 +805,6 @@ async fn check_bindable_runtime(
     // The reads below depend only on the §5.1 chain, so they run together
     // (#3629); their results are judged in the order of the sections.
     let pool_born = is_warm_pool_name(&observation.pool);
-    // #6790: a pool member's first bind may take the workspace PVC the warm
-    // pool cache resolved for this exact Sandbox UID while it sat idle; the
-    // PVC's UID and controller cannot change without replacing the Sandbox.
-    // Every other check below still reads live objects.
-    let cached_pvc = observation
-        .pre_attested_pvc
-        .as_ref()
-        .filter(|_| pool_born && backend.workspace_pvc_uid.is_none());
     let volume = backend.volume(backend.workspace_pvc_uid.clone());
     let (member, binding_history, pvc) = tokio::join!(
         runtime.observe_member(&claim.placement, &pod_identity.name),
@@ -823,12 +815,7 @@ async fn check_bindable_runtime(
                 Ok((true, true))
             }
         },
-        async {
-            match cached_pvc {
-                Some(pvc) => Ok(pvc.clone()),
-                None => runtime.workspace_volume(&claim.placement, &volume).await,
-            }
-        },
+        runtime.workspace_volume(&claim.placement, &volume),
     );
     let (ever_bound, bound_by_any) = match binding_history {
         Ok(pair) => pair,

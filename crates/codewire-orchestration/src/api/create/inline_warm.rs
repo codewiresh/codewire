@@ -35,11 +35,10 @@ use crate::worker::create::direct_warm::{
     try_claim_and_lease_direct_slot_in_tx_with_preload, try_direct_warm_create,
     try_direct_warm_create_preleased,
 };
-use crate::worker::create::inline_warm::InlineWarmSeed;
 use crate::worker::create::{
     CreateHandover, DirectCreateApiSnapshot, environment_rendering_intent,
-    handle_environment_create_before_setup_inline, load_environment_template_config_for_runtime,
-    pool_route, resolve_environment_template_config_in_memory,
+    load_environment_template_config_for_runtime, pool_route,
+    resolve_environment_template_config_in_memory,
 };
 use crate::worker::env_data::{
     EnvironmentRow, PlainInlineEnvironmentInput, load_environment_for_candidate_generation,
@@ -47,13 +46,11 @@ use crate::worker::env_data::{
 use crate::worker::setup::{SetupAfterCreate, handle_environment_setup_after_create_inline};
 use crate::worker::{JobPayload, WorkerContext};
 
-/// Upper bound for the inline warm-create fast path before handing off to
-/// Temporal so `POST /environments` never blocks on a slow cluster or cold
-/// fallback.
-const INLINE_WARM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for the inline warm-setup tail before handing off to Temporal.
+const INLINE_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Direct warm-Pod creates already lease a live pre-attested Pod in TX1; giving
-/// them a slightly wider inline budget avoids aborting nearly-finished creates
-/// under 100-way burst load and dumping redundant work onto Temporal.
+/// them a wider inline budget avoids aborting nearly-finished creates under
+/// 100-way burst load and dumping redundant work onto Temporal.
 const DIRECT_INLINE_WARM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Result of attempting the inline warm-create fast path after
@@ -92,10 +89,7 @@ pub(crate) async fn prepare_direct_warm_insert<'a>(
     preset_template_config: Option<&'a (String, String)>,
 ) -> Option<DirectWarmInsertPlan<'a>> {
     let wctx = state.inline_worker.as_ref()?;
-    if !wctx.sandbox_cfg.has_warm_pools_configured()
-        || !crate::sandbox::direct_pool::direct_warm_pool_enabled()
-        || wctx.kube.is_none()
-    {
+    if !wctx.sandbox_cfg.has_warm_pools_configured() || wctx.kube.is_none() {
         return None;
     }
     let plain_sandbox = body.placement_host.is_none()
@@ -399,18 +393,6 @@ fn start_preleased_direct_inline_create<'a>(
 }
 
 #[inline(never)]
-fn start_inline_create<'a>(
-    wctx: &'a WorkerContext,
-    payload: &'a JobPayload,
-    authority: &'a ActivityAuthority,
-    seed: InlineWarmSeed,
-) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<CreateHandover>>> + Send + 'a>> {
-    Box::pin(handle_environment_create_before_setup_inline(
-        wctx, payload, authority, seed,
-    ))
-}
-
-#[inline(never)]
 fn start_direct_inline_create<'a>(
     wctx: &'a WorkerContext,
     authority: &'a ActivityAuthority,
@@ -516,38 +498,18 @@ async fn try_inline_warm_create_inner(
             return InlineWarmOutcome::NotCandidate;
         }
     };
-    let wanted = match pool_route::pool_candidate(&wctx.sandbox_cfg, &row, &image_ref, &intent) {
-        Ok(wanted) => wanted,
-        Err(reason) => {
-            tracing::debug!(env = %env.id, reason = reason.as_str(), "inline warm create skipped: pool_candidate");
-            return InlineWarmOutcome::NotCandidate;
-        }
-    };
+    if let Err(reason) = pool_route::pool_candidate(&wctx.sandbox_cfg, &row, &image_ref, &intent) {
+        tracing::debug!(env = %env.id, reason = reason.as_str(), "inline warm create skipped: pool_candidate");
+        return InlineWarmOutcome::NotCandidate;
+    }
     let placement = Placement::new(&wctx.sandbox_cfg.sandbox_namespace);
-    let direct_target = if crate::sandbox::direct_pool::direct_warm_pool_enabled() {
-        let Some(target) = match_direct_warm_pool(&wctx.sandbox_cfg, &row, &image_ref, &intent)
-        else {
-            return InlineWarmOutcome::NotCandidate;
-        };
-        if !has_ready_direct_slot(&wctx.pool, &target).await {
-            tracing::debug!(env = %env.id, "inline direct warm create skipped: no ready parked slot");
-            return InlineWarmOutcome::NotCandidate;
-        }
-        Some(target)
-    } else {
-        None
+    let Some(target) = match_direct_warm_pool(&wctx.sandbox_cfg, &row, &image_ref, &intent) else {
+        return InlineWarmOutcome::NotCandidate;
     };
-    let pool_name = if let Some(target) = &direct_target {
-        target.pool_name.clone()
-    } else {
-        let Some(pool_name) = runtime.try_reserve_inline_warm_slot(&placement, &wanted, &intent)
-        else {
-            tracing::debug!(env = %env.id, "inline warm create skipped: no cached warm slot");
-            return InlineWarmOutcome::NotCandidate;
-        };
-        runtime.trigger_warm_pool_cache_refresh(&placement, &wanted);
-        pool_name
-    };
+    if !has_ready_direct_slot(&wctx.pool, &target).await {
+        tracing::debug!(env = %env.id, "inline direct warm create skipped: no ready parked slot");
+        return InlineWarmOutcome::NotCandidate;
+    }
     if let Err(error) = runtime.ensure_placement(&placement).await {
         tracing::debug!(env = %env.id, error = %error, "inline warm create skipped: ensure_placement");
         return InlineWarmOutcome::NotCandidate;
@@ -580,26 +542,11 @@ async fn try_inline_warm_create_inner(
         ..Default::default()
     };
 
-    let result = if let Some(target) = &direct_target {
-        tokio::time::timeout(
-            DIRECT_INLINE_WARM_TIMEOUT,
-            start_direct_inline_create(wctx, &authority, &row, &intent, target),
-        )
-        .await
-    } else {
-        let seed = InlineWarmSeed {
-            env: row,
-            image_ref,
-            template_base,
-            intent,
-            pool_name,
-        };
-        tokio::time::timeout(
-            INLINE_WARM_TIMEOUT,
-            start_inline_create(wctx, &create_payload, &authority, seed),
-        )
-        .await
-    };
+    let result = tokio::time::timeout(
+        DIRECT_INLINE_WARM_TIMEOUT,
+        start_direct_inline_create(wctx, &authority, &row, &intent, &target),
+    )
+    .await;
 
     finalize_inline_create_outcome(wctx, env, &authority, result, create_payload).await
 }
@@ -650,7 +597,7 @@ async fn finalize_inline_create_outcome(
                 ..create_payload
             };
             match tokio::time::timeout(
-                INLINE_WARM_TIMEOUT,
+                INLINE_SETUP_TIMEOUT,
                 start_inline_setup(wctx, &setup_payload, authority, &handover),
             )
             .await

@@ -43,7 +43,7 @@ use crate::runtime::{
 };
 use crate::sandbox::client::retry_paced_k8s_mutation;
 use crate::sandbox::direct_pool::{
-    direct_claim_name, direct_warm_pool_enabled, identity_label_json_patch,
+    direct_claim_name, identity_label_json_patch,
     store::{
         WarmPoolSlotRow, has_ready_parked_slot, lease_ready_slot_in_tx,
         load_slot_for_environment_in_tx,
@@ -94,9 +94,6 @@ pub fn match_direct_warm_pool(
     image_ref: &str,
     intent: &RenderingIntent,
 ) -> Option<DirectWarmPoolTarget> {
-    if !direct_warm_pool_enabled() {
-        return None;
-    }
     let namespace = cfg.sandbox_namespace.trim();
     if namespace.is_empty() {
         return None;
@@ -220,9 +217,6 @@ pub fn configured_browser_prewarm_pool(
     crate::sandbox::warm_pool::WorkspaceShape,
     DirectWarmPoolTarget,
 )> {
-    if !direct_warm_pool_enabled() {
-        return None;
-    }
     let namespace = cfg.sandbox_namespace.trim();
     if namespace.is_empty() {
         return None;
