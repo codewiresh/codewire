@@ -35,7 +35,7 @@ pub(crate) const MAX_CAPTURING_PER_ORG: i64 = 4;
 /// bound (owner, 2026-11-12, #4370).
 const MAX_SNAPSHOTS_PER_ORG: i64 = 32;
 const COLUMNS: &str = "id, org_id, source_environment_id, name, state, failure_code, size_bytes, \
-                       live_checkpoint_record, created_at, last_used_at";
+                       live_checkpoint_record, region, cell_id, created_at, last_used_at";
 
 #[derive(Clone, Debug, FromRow)]
 pub struct SnapshotRow {
@@ -47,6 +47,8 @@ pub struct SnapshotRow {
     pub failure_code: Option<String>,
     pub size_bytes: Option<i64>,
     pub live_checkpoint_record: Option<serde_json::Value>,
+    pub region: String,
+    pub cell_id: String,
     pub created_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
 }
@@ -140,13 +142,15 @@ async fn insert_snapshot(
     let inserted = sqlx::query_as::<_, SnapshotRow>(&format!(
         "INSERT INTO hosted_snapshots
              (org_id, created_by, source_environment_id, name, idle_stop_seconds,
-              idle_suspend_seconds, idle_hibernate_seconds)
-         -- The source's idle stop, suspend and hibernate as they are now,
-         -- which a fork takes (#3384, #5529, #6647).
+              idle_suspend_seconds, idle_hibernate_seconds, region, cell_id)
+         -- The source's idle stop, suspend, hibernate, and immutable (region, cell_id)
+         -- as they are now (#3384, #5529, #6647, #7668).
          VALUES ($1, $2, $3, $4,
                  (SELECT idle_stop_seconds FROM environments WHERE id = $3),
                  (SELECT idle_suspend_seconds FROM environments WHERE id = $3),
-                 (SELECT idle_hibernate_seconds FROM environments WHERE id = $3))
+                 (SELECT idle_hibernate_seconds FROM environments WHERE id = $3),
+                 COALESCE((SELECT region FROM environments WHERE id = $3), 'eu'),
+                 COALESCE((SELECT cell_id FROM environments WHERE id = $3), 'eu-1'))
          ON CONFLICT (org_id, created_by, name) DO NOTHING
          RETURNING {COLUMNS}"
     ))
@@ -610,6 +614,7 @@ mod tests {
                     &id,
                     disk,
                     None,
+                    None,
                 )
                 .await;
                 transaction.commit().await.unwrap();
@@ -787,6 +792,7 @@ mod tests {
                     &creator,
                     &snapshot_id,
                     80,
+                    None,
                     None,
                 )
                 .await?;
@@ -1196,6 +1202,8 @@ mod tests {
             systemd_workspace: false,
             runtime_profile: runtime_profile.to_owned(),
             image: String::new(),
+            region: "eu".to_owned(),
+            cell_id: "eu-1".to_owned(),
         };
 
         for (state, tier, profile) in [
@@ -1259,6 +1267,8 @@ mod tests {
             systemd_workspace: false,
             runtime_profile: runtime_profile.to_owned(),
             image: String::new(),
+            region: "eu".to_owned(),
+            cell_id: "eu-1".to_owned(),
         };
 
         check_checkpoint_source(&env("running", "standard", "standard")).unwrap();

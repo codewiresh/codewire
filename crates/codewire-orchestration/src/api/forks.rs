@@ -53,6 +53,7 @@ pub struct ForkEnvironmentBody {
     pub idle_hibernate_seconds: Option<i32>,
     pub labels: super::environment_labels::Labels,
     pub visibility: EnvironmentVisibility,
+    pub region: Option<String>,
 }
 
 /// Result of admitting and dispatching a direct ephemeral live fork.
@@ -81,6 +82,8 @@ struct ForkSourceRow {
     idle_hibernate_seconds: i32,
     image: String,
     working_directory: String,
+    region: String,
+    cell_id: String,
 }
 
 /// Validates that optional `project_spec` overrides on `ForkEnvironmentRequest`
@@ -218,6 +221,8 @@ async fn load_and_check_fork_source_in(
                 e.idle_stop_seconds,
                 e.idle_suspend_seconds,
                 e.idle_hibernate_seconds,
+                e.region,
+                e.cell_id,
                 COALESCE(
                     NULLIF(btrim(stc.image_ref), ''),
                     NULLIF(btrim(e.project_spec->>'image'), ''),
@@ -352,10 +357,11 @@ async fn insert_fork_target_in(
                 shutdown_at, project_spec, source_snapshot_id,
                 runtime_backend, host_id, create_request_id, idle_stop_seconds,
                 systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-                labels, visibility)
+                labels, visibility, region, cell_id)
             VALUES ($1, $2, NULL, 'sandbox', $3, $4, $5, $6, 'standard', $7,
                 CASE WHEN $8::int IS NOT NULL THEN NOW() + make_interval(secs => $8::int) END,
-                $9, NULL, 'kubernetes', NULL, $10, $11, $12, 'standard', $13, $14, $15, $16)
+                $9, NULL, 'kubernetes', NULL, $10, $11, $12, 'standard', $13, $14, $15, $16,
+                $17, $18)
             RETURNING id"#,
     )
     .bind(p.org_id)
@@ -374,6 +380,8 @@ async fn insert_fork_target_in(
     .bind(p.idle_hibernate_seconds)
     .bind(sqlx::types::Json(&p.input.labels))
     .bind(p.input.visibility.as_str())
+    .bind(&p.source.region)
+    .bind(&p.source.cell_id)
     .fetch_one(&mut **tx)
     .await
     .map_err(insert_refused)?;
@@ -414,14 +422,16 @@ async fn insert_fork_target_in(
 
     let fork_capture_id: String = sqlx::query_scalar(
         "INSERT INTO environment_fork_captures
-            (org_id, source_environment_id, target_environment_id, created_by, state)
-         VALUES ($1, $2, $3, $4, 'capturing')
+            (org_id, source_environment_id, target_environment_id, created_by, state, region, cell_id)
+         VALUES ($1, $2, $3, $4, 'capturing', $5, $6)
          RETURNING id",
     )
     .bind(p.org_id)
     .bind(&p.source.id)
     .bind(&target_env_id)
     .bind(&p.user.user_id)
+    .bind(&p.source.region)
+    .bind(&p.source.cell_id)
     .fetch_one(&mut **tx)
     .await?;
 
@@ -475,6 +485,7 @@ pub(crate) async fn admit_fork_environment(
     let source =
         load_and_check_fork_source_in(&mut tx, &user.user_id, org_id, &input.source_environment_id)
             .await?;
+    super::regions::enforce_same_region(input.region.as_deref(), &source.region, "environment")?;
 
     reserve_capacity_with_org_state(
         &mut tx,
@@ -515,6 +526,7 @@ pub(crate) async fn admit_fork_environment(
         network_access: None,
         source_snapshot_id: None,
         placement_host: None,
+        region: Some(source.region.clone()),
         request_id: input.request_id.clone(),
         network_policy: input.network_policy.clone(),
         tailscale: None,

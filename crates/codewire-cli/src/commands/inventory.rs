@@ -519,6 +519,7 @@ pub(crate) fn local_entry(
                 "unavailable".into()
             },
             id: environment.id.clone(),
+            region: None,
             labels: environment.labels.clone().into_iter().collect(),
         },
         location: Location::Local,
@@ -569,6 +570,7 @@ pub(crate) fn cloud_entry(
                 .flatten(),
             daemon_health: daemon_health.to_owned(),
             id: environment.id.clone(),
+            region: environment.region.clone(),
             labels: environment.labels.clone(),
         },
         location: Location::Cloud,
@@ -631,6 +633,7 @@ fn host_entry(
             hibernate_reason: None,
             daemon_health,
             id: environment.id,
+            region: None,
             labels: Default::default(),
         },
         location: Location::Host,
@@ -1058,28 +1061,37 @@ fn format_environment_inventory(
 
 /// The table of `cw ls`: a header row, then one row per environment with
 /// its selection marker and its state in colour.
-fn inventory_table(rows: &[InventoryRow], cells: &[[String; 5]], style: Style) -> String {
+fn inventory_table(
+    rows: &[InventoryRow],
+    header: &[&str],
+    cells: &[Vec<String>],
+    state_col: usize,
+    style: Style,
+) -> String {
     let dim = |text: &str| style.paint(crate::output::Role::Dim, text);
-    let header = ["NAME", "LOCATION", "STATE", "SESSIONS", "NETWORK"].map(String::from);
-    let widths: [usize; 4] = std::array::from_fn(|column| {
-        std::iter::once(&header)
-            .chain(cells)
-            .map(|row| row[column].chars().count())
-            .max()
-            .unwrap_or(0)
-    });
+    let header_cells: Vec<String> = header.iter().map(|col| (*col).to_owned()).collect();
+    let last_col = header_cells.len().saturating_sub(1);
+    let widths: Vec<usize> = (0..last_col)
+        .map(|column| {
+            std::iter::once(&header_cells)
+                .chain(cells)
+                .map(|row| row[column].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
     let pad = |text: &str, width: usize| " ".repeat(width.saturating_sub(text.chars().count()));
     let mut out = String::new();
     // The header row is bold at a terminal (#4578); padding counts the plain
     // text, so the columns line up either way.
     let heading = |text: &str| style.paint(crate::output::Role::Strong, text);
-    let mut line = |marker: String, row: &[String; 5], state: String, header: bool| {
+    let mut line = |marker: String, row: &[String], state: String, is_header: bool| {
         out.push_str(&marker);
         out.push(' ');
         for (column, width) in widths.iter().enumerate() {
-            let text = if header {
+            let text = if is_header {
                 heading(&row[column])
-            } else if column == 2 {
+            } else if column == state_col {
                 state.clone()
             } else {
                 row[column].clone()
@@ -1088,14 +1100,14 @@ fn inventory_table(rows: &[InventoryRow], cells: &[[String; 5]], style: Style) -
             out.push_str(&pad(&row[column], *width));
             out.push_str("  ");
         }
-        out.push_str(&if header {
-            heading(&row[4])
+        out.push_str(&if is_header {
+            heading(&row[last_col])
         } else {
-            row[4].clone()
+            row[last_col].clone()
         });
         out.push('\n');
     };
-    line(" ".to_owned(), &header, String::new(), true);
+    line(" ".to_owned(), &header_cells, String::new(), true);
     for (row, cells) in rows.iter().zip(cells) {
         let marker = if row.entry.selected {
             style.status(Status::Selected)
@@ -1103,10 +1115,12 @@ fn inventory_table(rows: &[InventoryRow], cells: &[[String; 5]], style: Style) -
             " ".to_owned()
         };
         let state = match row.entry.state.to_ascii_lowercase().as_str() {
-            "running" => style.paint(crate::output::Role::Success, &cells[2]),
-            "error" | "failed" | "orphaned" => style.paint(crate::output::Role::Failure, &cells[2]),
-            "starting" | "creating" | "stopping" => cells[2].clone(),
-            _ => dim(&cells[2]),
+            "running" => style.paint(crate::output::Role::Success, &cells[state_col]),
+            "error" | "failed" | "orphaned" => {
+                style.paint(crate::output::Role::Failure, &cells[state_col])
+            }
+            "starting" | "creating" | "stopping" => cells[state_col].clone(),
+            _ => dim(&cells[state_col]),
         };
         line(marker, cells, state, false);
     }
@@ -1176,7 +1190,8 @@ fn format_environment_inventory_at(
         return out;
     }
     let dash = missing(style);
-    let cells: Vec<[String; 5]> = rows
+    let show_region = rows.iter().any(|row| row.entry.region.is_some());
+    let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|row| {
             let sessions = match (row.running, row.session_count) {
@@ -1189,16 +1204,49 @@ fn format_environment_inventory_at(
             } else {
                 dash.to_owned()
             };
-            [
-                terminal_text(&row.entry.name),
-                row.location.label().to_owned(),
-                terminal_text(&state_cell(&row.entry, now)),
-                sessions,
-                network,
-            ]
+            if show_region {
+                let region = row
+                    .entry
+                    .region
+                    .as_deref()
+                    .map(terminal_text)
+                    .unwrap_or_else(|| dash.to_owned());
+                vec![
+                    terminal_text(&row.entry.name),
+                    row.location.label().to_owned(),
+                    region,
+                    terminal_text(&state_cell(&row.entry, now)),
+                    sessions,
+                    network,
+                ]
+            } else {
+                vec![
+                    terminal_text(&row.entry.name),
+                    row.location.label().to_owned(),
+                    terminal_text(&state_cell(&row.entry, now)),
+                    sessions,
+                    network,
+                ]
+            }
         })
         .collect();
-    let mut out = inventory_table(rows, &cells, style);
+    let mut out = if show_region {
+        inventory_table(
+            rows,
+            &["NAME", "LOCATION", "REGION", "STATE", "SESSIONS", "NETWORK"],
+            &cells,
+            3,
+            style,
+        )
+    } else {
+        inventory_table(
+            rows,
+            &["NAME", "LOCATION", "STATE", "SESSIONS", "NETWORK"],
+            &cells,
+            2,
+            style,
+        )
+    };
     let mut legend = Vec::new();
     if rows.iter().any(|row| row.entry.selected) {
         legend.push(format!(
@@ -1407,6 +1455,7 @@ mod tests {
                 "{name}-{}-id",
                 if kind == "host" { "host" } else { placement }
             ),
+            region: None,
             labels: BTreeMap::from([("team".to_owned(), "search".to_owned())]),
         }
     }
@@ -2520,5 +2569,26 @@ mod tests {
         assert_eq!(json["state"], "stopped");
         assert_eq!(json["hibernated"], true);
         assert_eq!(json["hibernate_reason"], "idle");
+    }
+
+    #[test]
+    fn inventory_table_shows_region_column_when_cloud_rows_carry_region() {
+        let mut us_entry = entry("us-app", Location::Cloud, "running");
+        us_entry.list.region = Some("us".to_owned());
+        let us_row = row(&us_entry, Some(1), NetworkRef::NotAttached);
+        let local_entry = entry("local-app", Location::Local, "running");
+        let local_row = row(&local_entry, Some(0), NetworkRef::NotAttached);
+        let rendered = format_environment_inventory(&[us_row, local_row], None, &[], PLAIN);
+        assert!(
+            rendered.contains("NAME")
+                && rendered.contains("LOCATION")
+                && rendered.contains("REGION")
+                && rendered.contains("STATE"),
+            "expected REGION column in header:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("us-app") && rendered.contains("  us  "),
+            "expected us region cell:\n{rendered}"
+        );
     }
 }

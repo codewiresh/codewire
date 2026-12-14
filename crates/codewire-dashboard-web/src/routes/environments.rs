@@ -178,6 +178,7 @@ struct EnvironmentSubmission {
     tailscale_accept_routes: bool,
     visibility: String,
     placement: String,
+    region: String,
     source_snapshot_id: String,
     preset_name: String,
     save_preset: bool,
@@ -310,6 +311,7 @@ impl EnvironmentSubmission {
             tailscale_accept_routes: !take(&mut values, "tailscale_accept_routes").is_empty(),
             visibility: normalize_visibility(&take(&mut values, "visibility")).to_owned(),
             placement: take(&mut values, "placement").trim().to_owned(),
+            region: take(&mut values, "region").trim().to_owned(),
             source_snapshot_id: take(&mut values, "source_snapshot_id").trim().to_owned(),
             preset_name: take(&mut values, "preset_name"),
             save_preset: take(&mut values, "save_preset") == "true",
@@ -357,6 +359,8 @@ impl EnvironmentSubmission {
             expanded: true,
             name: input.name.trim().to_owned(),
             placement: self.placement.clone(),
+            region: self.region.clone(),
+            regions: Vec::new(),
             preset_id: input.preset_id.trim().to_owned(),
             source_snapshot_id: self.source_snapshot_id.clone(),
             snapshot_query: String::new(),
@@ -590,6 +594,8 @@ impl EnvironmentSubmission {
             })
             .into();
             request.request_id = uuid::Uuid::new_v4().to_string();
+        } else if !self.region.is_empty() {
+            request.region = Some(self.region.clone());
         }
         if let Some(network) = self.selected_mesh_network() {
             request.network = network.to_owned();
@@ -2513,6 +2519,8 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         expanded,
         name: String::new(),
         placement: String::new(),
+        region: String::new(),
+        regions: Vec::new(),
         preset_id: String::new(),
         source_snapshot_id: String::new(),
         snapshot_query: String::new(),
@@ -2582,6 +2590,16 @@ pub(super) fn hydrate_options(
     form.presets = options.presets;
     form.snapshots = options.snapshots;
     form.hosts = options.hosts;
+    form.regions = options.regions;
+    if form.region.is_empty()
+        && let Some(default) = form
+            .regions
+            .iter()
+            .find(|region| region.is_default)
+            .or_else(|| form.regions.first())
+    {
+        form.region = default.id.clone();
+    }
     form.network_policies = options.network_policies;
     form.mesh_networks = options.mesh_networks;
     form.tailscale_connections = options.tailscale_connections;
@@ -3179,6 +3197,7 @@ mod tests {
             hydrate_options(
                 &mut form,
                 EnvironmentCreateOptions {
+                    regions: Vec::new(),
                     network_policies: None,
                     mesh_networks: Vec::new(),
                     tailscale_connections: None,
@@ -3973,6 +3992,7 @@ mod tests {
                 idle_hibernate_seconds: 0,
                 hibernate_fallback_reason: String::new(),
                 preset_name: String::new(),
+                region: String::new(),
                 isolation_tier: "confidential",
                 last_event: String::new(),
                 created: String::new(),
@@ -4077,6 +4097,7 @@ mod tests {
             idle_hibernate_seconds: 0,
             hibernate_fallback_reason: String::new(),
             preset_name: String::new(),
+            region: String::new(),
             isolation_tier: "standard",
             last_event: String::new(),
             created: String::new(),
@@ -5350,6 +5371,7 @@ mod tests {
         ).as_bytes()).unwrap();
         let mut form = submission.form_view("token".into());
         let options = || EnvironmentCreateOptions {
+            regions: Vec::new(),
             network_policies: None,
             mesh_networks: Vec::new(),
             tailscale_connections: None,
@@ -5407,6 +5429,7 @@ mod tests {
     fn create_rejects_stale_sources_before_dispatch_and_accepts_explicit_recovery() {
         let id = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
         let options = || EnvironmentCreateOptions {
+            regions: Vec::new(),
             network_policies: None,
             mesh_networks: Vec::new(),
             tailscale_connections: None,
@@ -5492,6 +5515,7 @@ mod tests {
         let default_id = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
         let other_id = "315dd4c2-6bf2-4c3b-9d8f-68fc97654a76";
         let options = || EnvironmentCreateOptions {
+            regions: Vec::new(),
             network_policies: None,
             mesh_networks: Vec::new(),
             tailscale_connections: None,
@@ -5740,6 +5764,7 @@ mod tests {
         let mut submission =
             EnvironmentSubmission::parse(b"preset_id=preset-id&cpu=750").expect("submission");
         let options = EnvironmentCreateOptions {
+            regions: Vec::new(),
             preview_base_domain: String::new(),
             hosts: vec![],
             confidential_available: false,
@@ -6460,6 +6485,7 @@ mod tests {
                 idle_hibernate_seconds: 0,
                 hibernate_fallback_reason: String::new(),
                 preset_name: String::new(),
+                region: String::new(),
                 isolation_tier: "standard",
                 last_event: String::new(),
                 created: String::new(),
@@ -6885,6 +6911,7 @@ mod tests {
         hydrate_options(
             &mut payg_form,
             EnvironmentCreateOptions {
+                regions: Vec::new(),
                 network_policies: None,
                 mesh_networks: Vec::new(),
                 tailscale_connections: None,
@@ -6932,6 +6959,7 @@ mod tests {
         hydrate_options(
             &mut max_form,
             EnvironmentCreateOptions {
+                regions: Vec::new(),
                 network_policies: None,
                 mesh_networks: Vec::new(),
                 tailscale_connections: None,

@@ -58,6 +58,7 @@ pub mod preview;
 #[cfg(test)]
 mod preview_trace_tests;
 pub mod proxy;
+pub mod regions;
 #[cfg(test)]
 mod runtime_lease_test_support;
 pub mod secret_projects;
@@ -99,6 +100,8 @@ pub struct ApiState {
     /// PREVIEW_BASE_DOMAIN, for port preview URLs (Go:
     /// cfg.PreviewBaseDomain).
     pub preview_base_domain: String,
+    /// Configured execution regions and per-region cell / preview domain mapping (#7668).
+    pub regions: regions::RegionRegistry,
     /// FRONTEND_URL, used for private preview sign-in redirects.
     pub frontend_url: String,
     /// Reusable HTTP client for app preview reverse proxy requests.

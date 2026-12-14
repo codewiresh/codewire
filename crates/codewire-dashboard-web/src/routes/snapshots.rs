@@ -92,6 +92,7 @@ pub(super) struct SnapshotPageDeleteSubmission {
 pub(crate) struct SnapshotPageRow {
     pub(crate) id: String,
     pub(crate) name: String,
+    pub(crate) region: String,
     pub(crate) source_environment_id: String,
     pub(crate) source_name: String,
     pub(crate) source_url: String,
@@ -112,6 +113,12 @@ pub(crate) struct SnapshotPageRow {
     pub(crate) can_rename: bool,
     pub(crate) can_delete: bool,
     pub(crate) create_sandbox_url: String,
+}
+
+impl SnapshotPageRow {
+    pub(crate) fn region_badge(&self) -> String {
+        self.region.to_ascii_uppercase()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +322,7 @@ fn build_page_view(
             SnapshotPageRow {
                 id: snapshot.id,
                 name: snapshot.name,
+                region: snapshot.region,
                 source_environment_id: snapshot.source_environment_id,
                 source_name,
                 source_url,
@@ -714,6 +722,7 @@ mod tests {
             rows: vec![SnapshotPageRow {
                 id: "snap-1".to_owned(),
                 name: "before-refactor".to_owned(),
+                region: "eu".to_owned(),
                 source_environment_id: "env-1".to_owned(),
                 source_name: "sandbox-1".to_owned(),
                 source_url: "/example/env-1/".to_owned(),

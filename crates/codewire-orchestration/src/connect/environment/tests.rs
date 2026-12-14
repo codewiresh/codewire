@@ -766,6 +766,8 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         spawn_depth: 0,
         spawn_max_depth: 0,
         spawn_max_children: 0,
+        region: "eu".to_owned(),
+        cell_id: "eu-1".to_owned(),
     }
 }
 

@@ -39,6 +39,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     58: "spawn_depth",
     59: "spawn_max_depth",
     60: "spawn_max_children",
+    61: "region",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -65,6 +66,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     43: "allow_spawn",
     44: "spawn_max_depth",
     45: "spawn_max_children",
+    46: "region",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -90,7 +92,7 @@ _LABEL_DESCRIPTOR_FIELDS = {
     # environments or failed creates.
     "ListEnvironmentsRequest": {
         1: "org_id", 2: "type", 3: "state", 4: "include_destroyed", 5: "page_size",
-        6: "page_token", 7: "include_failed_creates", 8: "labels",
+        6: "page_token", 7: "include_failed_creates", 8: "labels", 9: "region",
     },
     "UpdateEnvironmentLabelsRequest": {
         1: "org_id", 2: "environment_id", 3: "set", 4: "remove", 5: "replace",
@@ -205,6 +207,8 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
         value.pop("hibernate_reason", None)
     if not value.get("hibernate_fallback_reason"):
         value.pop("hibernate_fallback_reason", None)
+    if not value.get("region"):
+        value.pop("region", None)
     # Absent when zero/empty (Phase 2 sandbox:spawn, #7192).
     for field in (
         "parent_environment_id",

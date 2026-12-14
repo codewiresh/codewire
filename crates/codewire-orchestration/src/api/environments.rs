@@ -154,6 +154,12 @@ pub struct Environment {
     pub spawn_max_depth: i32,
     #[serde(default)]
     pub spawn_max_children: i32,
+    /// Immutable execution region (`eu`, `us`, ...) (#7668).
+    #[serde(default)]
+    pub region: String,
+    /// Immutable execution cell (`eu-1`, `us-1`, ...); internal.
+    #[serde(skip)]
+    pub cell_id: String,
 }
 
 /// Mirrors `api.EnvironmentPort`.
@@ -227,6 +233,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.labels,
     e.parent_environment_id, e.root_environment_id,
     e.spawn_depth, e.spawn_max_depth, e.spawn_max_children,
+    e.region, e.cell_id,
     e.cpu_millicores, e.memory_mb, e.disk_gb, e.isolation_tier,
     e.total_running_seconds,
     e.created_at, e.started_at, e.stopped_at, e.destroyed_at,
@@ -378,6 +385,8 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         spawn_depth: row.try_get("spawn_depth")?,
         spawn_max_depth: row.try_get("spawn_max_depth")?,
         spawn_max_children: row.try_get("spawn_max_children")?,
+        region: row.try_get("region")?,
+        cell_id: row.try_get("cell_id")?,
     })
 }
 
@@ -631,6 +640,9 @@ pub struct ListEnvironmentsQuery {
     /// #7192), list only strict descendants of this environment ID.
     #[serde(skip)]
     pub descendant_of: Option<String>,
+    /// Optional execution region filter (#7668). Empty filters nothing.
+    #[serde(default)]
+    pub region: String,
 }
 
 /// How long a create the platform ended stays listed for a caller that asks
@@ -691,6 +703,7 @@ async fn list_environment_rows(
     );
     let env_type = (!q.env_type.is_empty()).then_some(q.env_type.as_str());
     let st = (!q.state.is_empty()).then_some(q.state.as_str());
+    let region_filter = super::regions::validate_region_filter(&q.region)?;
     let mut idx = 2;
     if visible_to_user.is_some() {
         sql.push_str(&format!(
@@ -710,6 +723,10 @@ async fn list_environment_rows(
     }
     if !q.labels.is_empty() {
         sql.push_str(&format!(" AND e.labels @> ${idx}::jsonb"));
+        idx += 1;
+    }
+    if region_filter.is_some() {
+        sql.push_str(&format!(" AND e.region = ${idx}"));
         idx += 1;
     }
     if q.descendant_of.is_some() {
@@ -750,6 +767,9 @@ async fn list_environment_rows(
     }
     if !q.labels.is_empty() {
         query = query.bind(sqlx::types::Json(&q.labels));
+    }
+    if let Some(region) = region_filter.as_deref() {
+        query = query.bind(region);
     }
     if let Some(ancestor_id) = q.descendant_of.as_deref() {
         query = query.bind(ancestor_id);
@@ -852,9 +872,13 @@ pub(crate) async fn get_environment_core(
             })
             .collect::<Result<Vec<_>, _>>()
             .unwrap_or_default();
+        let preview_base = state.regions.preview_base_domain_for(
+            &env.region,
+            &env.cell_id,
+            &state.preview_base_domain,
+        );
         for p in &mut env.ports {
-            p.preview_url =
-                compute_preview_url(&p.label, &env.id, &org_slug, &state.preview_base_domain);
+            p.preview_url = compute_preview_url(&p.label, &env.id, &org_slug, preview_base);
         }
     }
 
@@ -920,6 +944,8 @@ pub(crate) struct EnvSummary {
     pub(crate) systemd_workspace: bool,
     pub(crate) runtime_profile: String,
     pub(crate) image: String,
+    pub(crate) region: String,
+    pub(crate) cell_id: String,
 }
 
 /// The systemd workspace checks an operation that brings up `env`'s Pod
@@ -969,7 +995,7 @@ pub(crate) async fn fetch_env_summary(
 ) -> Result<EnvSummary, AppError> {
     let row = sqlx::query(
         r#"SELECT id, state, protected, type, cpu_millicores, memory_mb, isolation_tier,
-                  systemd_workspace, runtime_profile,
+                  systemd_workspace, runtime_profile, region, cell_id,
                   COALESCE(project_spec->>'image', '') AS image
            FROM environments WHERE id = $1 AND org_id = $2"#,
     )
@@ -997,6 +1023,8 @@ pub(crate) async fn fetch_env_summary(
         systemd_workspace: row.try_get("systemd_workspace")?,
         runtime_profile: row.try_get("runtime_profile")?,
         image: row.try_get("image")?,
+        region: row.try_get("region")?,
+        cell_id: row.try_get("cell_id")?,
     })
 }
 
@@ -1642,6 +1670,8 @@ mod tests {
             systemd_workspace: false,
             runtime_profile: "commodity".into(),
             image: String::new(),
+            region: "eu".into(),
+            cell_id: "eu-1".into(),
         };
         let checked = require_bring_up_access(&state, &user, "org-1", &env);
         match tokio::time::timeout(std::time::Duration::from_secs(10), checked)
@@ -1881,6 +1911,8 @@ mod tests {
             spawn_depth: 0,
             spawn_max_depth: 0,
             spawn_max_children: 0,
+            region: "eu".into(),
+            cell_id: "eu-1".into(),
         };
         let v: serde_json::Value = serde_json::to_value(&env).unwrap();
         // Omitted optionals + empty ports, exactly like Go omitempty.

@@ -1475,6 +1475,7 @@ pub(crate) struct EnvironmentRow {
     /// cold from disks (processes lost, files kept), naming the reason (#6647).
     pub(crate) hibernate_fallback_reason: String,
     pub(crate) preset_name: String,
+    pub(crate) region: String,
     pub(crate) isolation_tier: &'static str,
     pub(crate) last_event: String,
     pub(crate) created: String,
@@ -2460,6 +2461,8 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) expanded: bool,
     pub(crate) name: String,
     pub(crate) placement: String,
+    pub(crate) region: String,
+    pub(crate) regions: Vec<crate::environment_connect::RegionOptionView>,
     pub(crate) preset_id: String,
     pub(crate) source_snapshot_id: String,
     pub(crate) snapshot_query: String,

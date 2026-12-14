@@ -1261,6 +1261,9 @@ pub(crate) struct UnifiedEnvironmentListEntry {
     pub(crate) daemon_health: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) id: String,
+    /// Immutable cloud execution region (`eu`, `us`, ...) (#7668).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) region: Option<String>,
     /// Its labels (#5804); a trusted host environment has none.
     pub(crate) labels: BTreeMap<String, String>,
 }
@@ -1273,6 +1276,9 @@ async fn handle_unified_environment_create(
     let placement = super::launch_setup::prepare_create(placement, &mut args)?;
     super::labels::labels_from_args(&args.labels)?;
     host_placement::refuse_local(&args, placement == Some(EnvironmentPlacement::Local))?;
+    if placement == Some(EnvironmentPlacement::Local) && args.region.is_some() {
+        anyhow::bail!("--region applies only to cloud sandboxes, not --local");
+    }
     if args.environment_type == EnvironmentTypeArg::Host {
         #[cfg(unix)]
         {

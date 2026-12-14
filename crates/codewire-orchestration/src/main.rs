@@ -944,11 +944,15 @@ async fn main() -> anyhow::Result<()> {
     // One LISTEN connection serves every fenced stream in this process.
     let revocation = codewire_server_core::revocation::Fence::new();
     revocation.spawn_listener(pool.clone());
+    let preview_base_domain = std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default();
+    let regions =
+        codewire_orchestration::api::regions::RegionRegistry::from_env(&preview_base_domain)?;
     let api_state = codewire_orchestration::api::ApiState {
         credit_enforcement,
         idle_stop,
         pool: pool.clone(),
-        preview_base_domain: std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default(),
+        preview_base_domain,
+        regions,
         frontend_url: std::env::var("FRONTEND_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:5173".into()),
         http_client: codewire_orchestration::api::preview::http_client()?,

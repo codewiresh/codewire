@@ -169,6 +169,8 @@ type EnvironmentData struct {
 	// Host is the enrolled host the environment runs on; nil when the
 	// platform runs it. Hosts are a preview.
 	Host *EnvironmentHost `json:"host,omitempty"`
+	// Region is the immutable cloud execution region (for example "eu" or "us").
+	Region *string `json:"region,omitempty"`
 	// StopReason says why a stopped environment was stopped: user, credit or idle.
 	StopReason          *string                     `json:"stop_reason,omitempty"`
 	SourceSelection     *EnvironmentSourceSelection `json:"source_selection,omitempty"`

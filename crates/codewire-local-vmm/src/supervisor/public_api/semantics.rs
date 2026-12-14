@@ -127,6 +127,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(58, "spawn_depth", ZERO),
     field(59, "spawn_max_depth", ZERO),
     field(60, "spawn_max_children", ZERO),
+    // Execution region is hosted-only; a local VM runs on this host (#7668).
+    field(61, "region", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
@@ -188,6 +190,8 @@ pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
             field(6, "page_token", REJECTED),
             field(7, "include_failed_creates", ZERO),
             field(8, "labels", LOCAL),
+            // Execution region filter is hosted-only (#7668).
+            field(9, "region", ZERO),
         ],
     },
     MessageSemantics {

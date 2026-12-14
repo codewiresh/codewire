@@ -54,6 +54,7 @@
       <tr data-snapshot-id="{{ snapshot.id }}" data-snapshot-state="{{ snapshot.state }}">
         <td>
           <span class="cw-snapshot-name" title="{{ snapshot.id }}">{{ snapshot.name }}</span>
+          {% if !snapshot.region.is_empty() %}<small class="cw-environment-preset">{{ snapshot.region_badge() }}</small>{% endif %}
           {% if !snapshot.failure_reason.is_empty() %}<small class="cw-environment-preset cw-environment-status" data-tone="danger">{{ snapshot.failure_reason }}</small>{% else if snapshot.has_been_used %}<small class="cw-environment-preset">Used {{ snapshot.last_used }}</small>{% endif %}
         </td>
         <td>

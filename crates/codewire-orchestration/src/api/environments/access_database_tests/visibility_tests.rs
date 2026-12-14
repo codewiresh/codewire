@@ -156,6 +156,7 @@ async fn db_visibility_matrix_listing_mutation_and_stream_revocation() {
         include_failed_creates: false,
         labels: Default::default(),
         descendant_of: None,
+        region: String::new(),
     };
     let admin_ids: Vec<String> = list_environments_core(&state, &admin, org_id, list_q())
         .await

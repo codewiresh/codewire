@@ -282,6 +282,8 @@ message Environment {
   int32 spawn_depth = 58;
   int32 spawn_max_depth = 59;
   int32 spawn_max_children = 60;
+  // Immutable execution region for this environment (for example `eu` or `us`).
+  string region = 61;
 }
 
 // The host an environment runs on, as it is now.
@@ -334,6 +336,9 @@ message ListEnvironmentsRequest {
   // List an environment only when it has every given key with the given
   // value. Empty filters nothing.
   map<string, string> labels = 8;
+  // List environments only in this execution region (for example `eu` or `us`).
+  // Empty filters nothing.
+  string region = 9;
 }
 
 message ListEnvironmentsResponse {
@@ -418,13 +423,21 @@ message CreateEnvironmentRequest {
   // Maximum active non-destroyed descendants under the root sandbox (1..=20,
   // default 5 when allow_spawn is true).
   optional int32 spawn_max_children = 45;
+  // Optional execution region (for example `eu` or `us`). Validated against
+  // configured regions; absent defaults to the deployment's default region
+  // (`eu`), or inherits the source snapshot's region when `source_snapshot_id`
+  // is set. Mutually exclusive with `placement.host`.
+  optional string region = 46;
 }
 
-// An environment's placement (#3609). Exactly one field is set.
+// An environment's placement (#3609, #7668). At most one field is set.
 message EnvironmentPlacement {
   // An enrolled host of the organization, by name or ID. Hosts are a
   // preview.
   string host = 1;
+  // Execution region (for example `eu` or `us`). Mutually exclusive with
+  // `host`.
+  string region = 2;
 }
 
 // Complete selection. Empty means no sources and no provider profile.
@@ -1136,6 +1149,9 @@ message ForkEnvironmentRequest {
   optional int32 idle_hibernate_seconds = 16;
   map<string, string> labels = 17;
   EnvironmentVisibility visibility = 18;
+  // Optional execution region. When set, must match the source environment's
+  // immutable region; cross-region forks are refused.
+  optional string region = 19;
 }
 
 message ForkEnvironmentResponse {

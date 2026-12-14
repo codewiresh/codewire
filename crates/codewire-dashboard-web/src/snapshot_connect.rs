@@ -21,6 +21,7 @@ const MAX_SNAPSHOT_NAME_CHARS: usize = 128;
 pub(crate) struct SnapshotRow {
     pub(crate) id: String,
     pub(crate) name: String,
+    pub(crate) region: String,
     pub(crate) source_environment_id: String,
     pub(crate) state: &'static str,
     pub(crate) state_tone: &'static str,
@@ -229,6 +230,7 @@ pub(crate) fn snapshot_row(snapshot: Snapshot) -> SnapshotRow {
     SnapshotRow {
         id: snapshot.id,
         name: snapshot.name,
+        region: snapshot.region,
         source_environment_id: snapshot.source_environment_id,
         state,
         state_tone,

@@ -540,6 +540,7 @@ mod tests {
                 hibernate_reason: None,
                 daemon_health: String::new(),
                 id: VM_ID.into(),
+                region: None,
                 labels: BTreeMap::new(),
             },
             location,

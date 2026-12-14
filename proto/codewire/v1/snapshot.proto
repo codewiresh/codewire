@@ -70,6 +70,9 @@ message Snapshot {
   bool has_live_checkpoint = 10;
   // Present when has_live_checkpoint is true.
   SnapshotLiveCheckpoint live_checkpoint = 11;
+  // Immutable execution region where this snapshot was captured (for example
+  // `eu` or `us`).
+  string region = 12;
 }
 
 message CreateSnapshotRequest {

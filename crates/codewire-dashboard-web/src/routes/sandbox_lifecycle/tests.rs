@@ -334,6 +334,7 @@ fn snapshot_row_fixture(id: &str, env_id: &str, is_ready: bool) -> SnapshotRow {
     SnapshotRow {
         id: id.into(),
         name: id.into(),
+        region: "eu".into(),
         source_environment_id: env_id.into(),
         state: if is_ready { "ready" } else { "capturing" },
         state_tone: if is_ready { "success" } else { "warning" },

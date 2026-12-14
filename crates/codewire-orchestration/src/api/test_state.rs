@@ -17,6 +17,7 @@ pub(crate) async fn offline(pool: PgPool) -> ApiState {
         idle_stop: Default::default(),
         pool: pool.clone(),
         preview_base_domain: "preview.test".to_string(),
+        regions: super::regions::RegionRegistry::default_single("preview.test"),
         frontend_url: "https://dashboard.example.test".to_string(),
         http_client: reqwest::Client::new(),
         preview_upstream: super::preview::PreviewUpstream::new(

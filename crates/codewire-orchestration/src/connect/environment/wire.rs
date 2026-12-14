@@ -105,6 +105,7 @@ pub(super) fn proto_environment(
         spawn_depth: environment.spawn_depth,
         spawn_max_depth: environment.spawn_max_depth,
         spawn_max_children: environment.spawn_max_children,
+        region: environment.region,
         ..Default::default()
     })
 }
@@ -222,6 +223,8 @@ mod tests {
             spawn_depth: 0,
             spawn_max_depth: 0,
             spawn_max_children: 0,
+            region: "eu".to_owned(),
+            cell_id: "eu-1".to_owned(),
         }
     }
 

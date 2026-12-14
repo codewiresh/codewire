@@ -34,6 +34,8 @@ pub(super) fn create_body(
         .map(super::super::tailscale_connections::parse_create_selection)
         .transpose()?
         .flatten();
+    let (placement_host, region) =
+        resolve_wire_placement(request.placement.as_option(), request.region.as_deref())?;
     Ok(CreateEnvironmentBody {
         preset_id: request.preset_id,
         name: request.name,
@@ -60,12 +62,8 @@ pub(super) fn create_body(
         network_access: api_mesh_network_access_opt(request.network_access)?,
         source_snapshot_id: (!request.source_snapshot_id.is_empty())
             .then_some(request.source_snapshot_id),
-        // A placement message names its one choice; an empty host is refused
-        // by the create, not read as no placement.
-        placement_host: request
-            .placement
-            .as_option()
-            .map(|placement| placement.host.clone()),
+        placement_host,
+        region,
         request_id: (!request.request_id.is_empty()).then_some(request.request_id),
         network_policy: (!request.network_policy.is_empty()).then_some(request.network_policy),
         tailscale,
@@ -81,4 +79,47 @@ pub(super) fn create_body(
         inline_created_audit: None,
         prewarm_browser: false,
     })
+}
+
+fn resolve_wire_placement(
+    placement: Option<&proto::EnvironmentPlacement>,
+    top_level_region: Option<&str>,
+) -> AppResult<(Option<String>, Option<String>)> {
+    let top_region = top_level_region
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let Some(placement) = placement else {
+        return Ok((None, top_region));
+    };
+    let host = placement.host.trim();
+    let placement_region = placement.region.trim();
+    if !host.is_empty() && (!placement_region.is_empty() || top_region.is_some()) {
+        return Err(crate::api::environments::coded(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_placement",
+            "cannot specify both region and host placement",
+        ));
+    }
+    if !placement_region.is_empty() {
+        if let Some(ref top) = top_region
+            && top != placement_region
+        {
+            return Err(crate::api::environments::coded(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_placement",
+                "conflicting region values in request and placement",
+            ));
+        }
+        return Ok((None, Some(placement_region.to_owned())));
+    }
+    if !host.is_empty() {
+        return Ok((Some(placement.host.clone()), None));
+    }
+    if top_region.is_some() {
+        return Ok((None, top_region));
+    }
+    // Preserve existing behavior: an explicit empty `placement` message is
+    // refused by the create handler, not silently treated as no placement.
+    Ok((Some(String::new()), None))
 }

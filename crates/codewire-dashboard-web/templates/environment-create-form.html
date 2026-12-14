@@ -47,6 +47,15 @@
         {% if !form.placement_error.is_empty() %}<p class="cw-field-error" id="environment-placement-error" role="alert">{{ form.placement_error }}</p>{% endif %}
       </div>
 
+      {% if form.regions.len() > 1 %}
+      <div class="cw-field" data-create-region data-sandbox-primary{% if form.has_selected_host_placement() %} hidden{% endif %}>
+        <label class="cw-label" for="environment-region">Region</label>
+        <select class="cw-select" id="environment-region" name="region"{% if form.options_loading %} disabled{% endif %}>
+          {% for region in form.regions %}<option value="{{ region.id }}" data-region-preview-domain="{{ region.preview_base_domain }}"{% if region.id == form.region || (form.region.is_empty() && region.is_default) %} selected{% endif %}>{{ region.label }}</option>{% endfor %}
+        </select>
+      </div>
+      {% endif %}
+
       <div class="cw-field" data-create-preset data-sandbox-primary>
         <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="{{ organization.presets_url }}">Manage presets</a></div>
         <select class="cw-select" id="environment-preset" name="preset_id"{% if form.options_loading %} disabled{% endif %}>

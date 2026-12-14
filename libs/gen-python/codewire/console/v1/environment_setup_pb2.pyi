@@ -14,14 +14,28 @@ class GetEnvironmentCreateOptionsRequest(_message.Message):
     def __init__(self, org_id: _Optional[str] = ...) -> None: ...
 
 class GetEnvironmentCreateOptionsResponse(_message.Message):
-    __slots__ = ("presets", "preview_base_domain", "confidential_available")
+    __slots__ = ("presets", "preview_base_domain", "confidential_available", "regions")
     PRESETS_FIELD_NUMBER: _ClassVar[int]
     PREVIEW_BASE_DOMAIN_FIELD_NUMBER: _ClassVar[int]
     CONFIDENTIAL_AVAILABLE_FIELD_NUMBER: _ClassVar[int]
+    REGIONS_FIELD_NUMBER: _ClassVar[int]
     presets: _containers.RepeatedCompositeFieldContainer[_preset_pb2.Preset]
     preview_base_domain: str
     confidential_available: bool
-    def __init__(self, presets: _Optional[_Iterable[_Union[_preset_pb2.Preset, _Mapping]]] = ..., preview_base_domain: _Optional[str] = ..., confidential_available: _Optional[bool] = ...) -> None: ...
+    regions: _containers.RepeatedCompositeFieldContainer[RegionOption]
+    def __init__(self, presets: _Optional[_Iterable[_Union[_preset_pb2.Preset, _Mapping]]] = ..., preview_base_domain: _Optional[str] = ..., confidential_available: _Optional[bool] = ..., regions: _Optional[_Iterable[_Union[RegionOption, _Mapping]]] = ...) -> None: ...
+
+class RegionOption(_message.Message):
+    __slots__ = ("id", "label", "preview_base_domain", "is_default")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    PREVIEW_BASE_DOMAIN_FIELD_NUMBER: _ClassVar[int]
+    IS_DEFAULT_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    label: str
+    preview_base_domain: str
+    is_default: bool
+    def __init__(self, id: _Optional[str] = ..., label: _Optional[str] = ..., preview_base_domain: _Optional[str] = ..., is_default: _Optional[bool] = ...) -> None: ...
 
 class IssueTerminalTicketRequest(_message.Message):
     __slots__ = ()

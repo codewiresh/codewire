@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/console/v1/environment_setup.proto.
  */
 export const file_codewire_console_v1_environment_setup: GenFile = /*@__PURE__*/
-  fileDesc("Citjb2Rld2lyZS9jb25zb2xlL3YxL2Vudmlyb25tZW50X3NldHVwLnByb3RvEhNjb2Rld2lyZS5jb25zb2xlLnYxIjQKIkdldEVudmlyb25tZW50Q3JlYXRlT3B0aW9uc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJIrQBCiNHZXRFbnZpcm9ubWVudENyZWF0ZU9wdGlvbnNSZXNwb25zZRIkCgdwcmVzZXRzGAIgAygLMhMuY29kZXdpcmUudjEuUHJlc2V0EhsKE3ByZXZpZXdfYmFzZV9kb21haW4YBCABKAkSHgoWY29uZmlkZW50aWFsX2F2YWlsYWJsZRgFIAEoCEoECAEQAkoECAMQBFINZ2l0aHViX3N0YXR1c1IPc2VjcmV0X3Byb2plY3RzIhwKGklzc3VlVGVybWluYWxUaWNrZXRSZXF1ZXN0Ii0KG0lzc3VlVGVybWluYWxUaWNrZXRSZXNwb25zZRIOCgZ0aWNrZXQYASABKAkyqwIKF0Vudmlyb25tZW50U2V0dXBTZXJ2aWNlEpUBChtHZXRFbnZpcm9ubWVudENyZWF0ZU9wdGlvbnMSNy5jb2Rld2lyZS5jb25zb2xlLnYxLkdldEVudmlyb25tZW50Q3JlYXRlT3B0aW9uc1JlcXVlc3QaOC5jb2Rld2lyZS5jb25zb2xlLnYxLkdldEVudmlyb25tZW50Q3JlYXRlT3B0aW9uc1Jlc3BvbnNlIgOQAgESeAoTSXNzdWVUZXJtaW5hbFRpY2tldBIvLmNvZGV3aXJlLmNvbnNvbGUudjEuSXNzdWVUZXJtaW5hbFRpY2tldFJlcXVlc3QaMC5jb2Rld2lyZS5jb25zb2xlLnYxLklzc3VlVGVybWluYWxUaWNrZXRSZXNwb25zZULoAQoXY29tLmNvZGV3aXJlLmNvbnNvbGUudjFCFUVudmlyb25tZW50U2V0dXBQcm90b1ABWkhnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvY29uc29sZS92MTtjb25zb2xldjGiAgNDQ1iqAhNDb2Rld2lyZS5Db25zb2xlLlYxygITQ29kZXdpcmVcQ29uc29sZVxWMeICH0NvZGV3aXJlXENvbnNvbGVcVjFcR1BCTWV0YWRhdGHqAhVDb2Rld2lyZTo6Q29uc29sZTo6VjFiBnByb3RvMw", [file_codewire_v1_preset]);
+  fileDesc("Citjb2Rld2lyZS9jb25zb2xlL3YxL2Vudmlyb25tZW50X3NldHVwLnByb3RvEhNjb2Rld2lyZS5jb25zb2xlLnYxIjQKIkdldEVudmlyb25tZW50Q3JlYXRlT3B0aW9uc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJIugBCiNHZXRFbnZpcm9ubWVudENyZWF0ZU9wdGlvbnNSZXNwb25zZRIkCgdwcmVzZXRzGAIgAygLMhMuY29kZXdpcmUudjEuUHJlc2V0EhsKE3ByZXZpZXdfYmFzZV9kb21haW4YBCABKAkSHgoWY29uZmlkZW50aWFsX2F2YWlsYWJsZRgFIAEoCBIyCgdyZWdpb25zGAYgAygLMiEuY29kZXdpcmUuY29uc29sZS52MS5SZWdpb25PcHRpb25KBAgBEAJKBAgDEARSDWdpdGh1Yl9zdGF0dXNSD3NlY3JldF9wcm9qZWN0cyJaCgxSZWdpb25PcHRpb24SCgoCaWQYASABKAkSDQoFbGFiZWwYAiABKAkSGwoTcHJldmlld19iYXNlX2RvbWFpbhgDIAEoCRISCgppc19kZWZhdWx0GAQgASgIIhwKGklzc3VlVGVybWluYWxUaWNrZXRSZXF1ZXN0Ii0KG0lzc3VlVGVybWluYWxUaWNrZXRSZXNwb25zZRIOCgZ0aWNrZXQYASABKAkyqwIKF0Vudmlyb25tZW50U2V0dXBTZXJ2aWNlEpUBChtHZXRFbnZpcm9ubWVudENyZWF0ZU9wdGlvbnMSNy5jb2Rld2lyZS5jb25zb2xlLnYxLkdldEVudmlyb25tZW50Q3JlYXRlT3B0aW9uc1JlcXVlc3QaOC5jb2Rld2lyZS5jb25zb2xlLnYxLkdldEVudmlyb25tZW50Q3JlYXRlT3B0aW9uc1Jlc3BvbnNlIgOQAgESeAoTSXNzdWVUZXJtaW5hbFRpY2tldBIvLmNvZGV3aXJlLmNvbnNvbGUudjEuSXNzdWVUZXJtaW5hbFRpY2tldFJlcXVlc3QaMC5jb2Rld2lyZS5jb25zb2xlLnYxLklzc3VlVGVybWluYWxUaWNrZXRSZXNwb25zZULoAQoXY29tLmNvZGV3aXJlLmNvbnNvbGUudjFCFUVudmlyb25tZW50U2V0dXBQcm90b1ABWkhnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvY29uc29sZS92MTtjb25zb2xldjGiAgNDQ1iqAhNDb2Rld2lyZS5Db25zb2xlLlYxygITQ29kZXdpcmVcQ29uc29sZVxWMeICH0NvZGV3aXJlXENvbnNvbGVcVjFcR1BCTWV0YWRhdGHqAhVDb2Rld2lyZTo6Q29uc29sZTo6VjFiBnByb3RvMw", [file_codewire_v1_preset]);
 
 /**
  * @generated from message codewire.console.v1.GetEnvironmentCreateOptionsRequest
@@ -57,6 +57,13 @@ export type GetEnvironmentCreateOptionsResponse = Message<"codewire.console.v1.G
    * @generated from field: bool confidential_available = 5;
    */
   confidentialAvailable: boolean;
+
+  /**
+   * Configured execution regions available for new cloud sandboxes.
+   *
+   * @generated from field: repeated codewire.console.v1.RegionOption regions = 6;
+   */
+  regions: RegionOption[];
 };
 
 /**
@@ -65,6 +72,38 @@ export type GetEnvironmentCreateOptionsResponse = Message<"codewire.console.v1.G
  */
 export const GetEnvironmentCreateOptionsResponseSchema: GenMessage<GetEnvironmentCreateOptionsResponse> = /*@__PURE__*/
   messageDesc(file_codewire_console_v1_environment_setup, 1);
+
+/**
+ * @generated from message codewire.console.v1.RegionOption
+ */
+export type RegionOption = Message<"codewire.console.v1.RegionOption"> & {
+  /**
+   * @generated from field: string id = 1;
+   */
+  id: string;
+
+  /**
+   * @generated from field: string label = 2;
+   */
+  label: string;
+
+  /**
+   * @generated from field: string preview_base_domain = 3;
+   */
+  previewBaseDomain: string;
+
+  /**
+   * @generated from field: bool is_default = 4;
+   */
+  isDefault: boolean;
+};
+
+/**
+ * Describes the message codewire.console.v1.RegionOption.
+ * Use `create(RegionOptionSchema)` to create a new message.
+ */
+export const RegionOptionSchema: GenMessage<RegionOption> = /*@__PURE__*/
+  messageDesc(file_codewire_console_v1_environment_setup, 2);
 
 /**
  * @generated from message codewire.console.v1.IssueTerminalTicketRequest
@@ -77,7 +116,7 @@ export type IssueTerminalTicketRequest = Message<"codewire.console.v1.IssueTermi
  * Use `create(IssueTerminalTicketRequestSchema)` to create a new message.
  */
 export const IssueTerminalTicketRequestSchema: GenMessage<IssueTerminalTicketRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_console_v1_environment_setup, 2);
+  messageDesc(file_codewire_console_v1_environment_setup, 3);
 
 /**
  * @generated from message codewire.console.v1.IssueTerminalTicketResponse
@@ -94,7 +133,7 @@ export type IssueTerminalTicketResponse = Message<"codewire.console.v1.IssueTerm
  * Use `create(IssueTerminalTicketResponseSchema)` to create a new message.
  */
 export const IssueTerminalTicketResponseSchema: GenMessage<IssueTerminalTicketResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_console_v1_environment_setup, 3);
+  messageDesc(file_codewire_console_v1_environment_setup, 4);
 
 /**
  * EnvironmentSetupService supplies the first-party environment-creation UX.

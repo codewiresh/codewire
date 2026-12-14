@@ -147,6 +147,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                 include_failed_creates: request.include_failed_creates,
                 labels: labels_from_view(&request.labels),
                 descendant_of,
+                region: request.region.to_owned(),
             },
         )
         .await
@@ -1333,6 +1334,7 @@ fn fork_body(
         visibility: crate::api::environments::EnvironmentVisibility::from_create_proto(
             request.visibility,
         )?,
+        region: request.region.filter(|value| !value.trim().is_empty()),
     })
 }
 

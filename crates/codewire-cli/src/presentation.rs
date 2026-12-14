@@ -77,6 +77,9 @@ pub struct Environment {
     /// it, or from a server older than the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<EnvironmentHost>,
+    /// Immutable cloud execution region (for example `eu` or `us`) (#7668).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub recoverable: bool,
     pub state_changed_at: String,
     pub retry_count: i32,
@@ -497,6 +500,9 @@ pub struct CreateEnvironmentRequest {
     /// The enrolled host to run on, by name or ID (#3609).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement_host: Option<String>,
+    /// Optional cloud execution region (for example `eu` or `us`) (#7668).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     /// This create's request ID, so a retry returns its environment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,

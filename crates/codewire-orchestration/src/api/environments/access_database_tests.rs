@@ -5,6 +5,7 @@
 use super::*;
 use crate::api::runtime_lease_test_support::LeaseFixture;
 
+mod region_tests;
 mod visibility_tests;
 
 fn session(user_id: &str) -> AuthUser {

@@ -115,6 +115,13 @@ pub(crate) struct EnvCreateArgs {
     #[arg(long, value_parser = ["standard", "gvisor", "confidential"], help = "Product isolation tier")]
     pub(crate) isolation: Option<String>,
     #[arg(
+        long,
+        value_name = "REGION",
+        conflicts_with = "on",
+        help = "Cloud execution region (for example eu or us)"
+    )]
+    pub(crate) region: Option<String>,
+    #[arg(
         long = "repo",
         help = "Git repository to clone (repeatable, URL[@branch][::/workspace/path]); replaces the file's repositories"
     )]

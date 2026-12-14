@@ -98,6 +98,9 @@ pub struct CreateEnvironmentBody {
     /// The enrolled host to run on, by name or ID; absent runs on the
     /// deployment's own runtime (#3609).
     pub placement_host: Option<String>,
+    /// Optional execution region (`eu`, `us`, ...) (#7668). Mutually exclusive
+    /// with `placement_host`.
+    pub region: Option<String>,
     /// The client's ID for this create; a retry with it returns the first
     /// create's environment (#3609, design §6).
     pub request_id: Option<String>,
@@ -784,6 +787,8 @@ struct InsertEnvironmentParams<'a> {
     /// counted inside it.
     quota: OrgQuota,
     standard_runtime: Option<&'a crate::sandbox::template::StandardRuntime>,
+    region: &'a str,
+    cell_id: &'a str,
 }
 
 impl InsertEnvironmentParams<'_> {
@@ -1001,11 +1006,12 @@ async fn insert_environment_attempt(
                  systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
                  labels, visibility,
                  parent_environment_id, root_environment_id,
-                 spawn_depth, spawn_max_depth, spawn_max_children)
+                 spawn_depth, spawn_max_depth, spawn_max_children,
+                 region, cell_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                  CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                  $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                 $24, $25, $26, $27, $28)
+                 $24, $25, $26, $27, $28, $32, $33)
              RETURNING id
          ),
          lease_ins AS (
@@ -1068,19 +1074,25 @@ async fn insert_environment_attempt(
         .await?;
     }
     let host_id = placed_host(&mut transaction, p, source_snapshot_id.is_some()).await?;
-    let snapshot = match source_snapshot_id {
+    let (snapshot, env_region, env_cell_id) = match source_snapshot_id {
         Some(snapshot_id) => {
-            admit_source_snapshot(
+            let admitted = admit_source_snapshot(
                 &mut transaction,
                 p.org_id,
                 &p.user.user_id,
                 snapshot_id,
                 p.disk_gb,
                 p.standard_runtime,
+                p.body.region.as_deref(),
             )
-            .await?
+            .await?;
+            (admitted.timeouts, admitted.region, admitted.cell_id)
         }
-        None => SnapshotTimeouts::default(),
+        None => (
+            SnapshotTimeouts::default(),
+            p.region.to_owned(),
+            p.cell_id.to_owned(),
+        ),
     };
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) =
         timeouts::resolve(p.body, snapshot, &p.runtime.profile)?;
@@ -1175,11 +1187,12 @@ async fn insert_environment_attempt(
                             systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
                             labels, visibility,
                             parent_environment_id, root_environment_id,
-                            spawn_depth, spawn_max_depth, spawn_max_children)
+                            spawn_depth, spawn_max_depth, spawn_max_children,
+                            region, cell_id)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28)
+                            $24, $25, $26, $27, $28, $32, $33)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1232,6 +1245,8 @@ async fn insert_environment_attempt(
                     .bind(lease_id)
                     .bind(lease_deadline)
                     .bind(lease_incarnation)
+                    .bind(&env_region)
+                    .bind(&env_cell_id)
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1255,11 +1270,12 @@ async fn insert_environment_attempt(
                                 systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
-                                spawn_depth, spawn_max_depth, spawn_max_children)
+                                spawn_depth, spawn_max_depth, spawn_max_children,
+                                region, cell_id)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28)
+                                $24, $25, $26, $27, $28, $32, $33)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1308,6 +1324,8 @@ async fn insert_environment_attempt(
                     .bind(lease_id)
                     .bind(lease_deadline)
                     .bind(lease_incarnation)
+                    .bind(&env_region)
+                    .bind(&env_cell_id)
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1367,6 +1385,8 @@ async fn insert_environment_attempt(
             .bind(lease_id)
             .bind(lease_deadline)
             .bind(lease_incarnation)
+            .bind(&env_region)
+            .bind(&env_cell_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
@@ -1547,6 +1567,8 @@ fn build_plain_inserted_environment(
         spawn_depth: p.body.spawn.spawn_depth,
         spawn_max_depth: p.body.spawn.spawn_max_depth,
         spawn_max_children: p.body.spawn.spawn_max_children,
+        region: p.region.to_owned(),
+        cell_id: p.cell_id.to_owned(),
     })
 }
 
@@ -1942,6 +1964,10 @@ pub(crate) async fn create_environment_core(
                         isolation_tier,
                         &state.sandbox_cfg.volume_snapshot_class,
                     )?;
+                    let resolved_region = state.regions.resolve_placement(
+                        body.region.as_deref(),
+                        body.placement_host.as_deref(),
+                    )?;
                     let cpu = resource_i32(u64::from(cpu), "cpu_millicores")?;
                     let memory_mib = resource_i32(memory_mib, "memory_mib")?;
                     let disk_gib = resource_i32(disk_gib, "disk_gib")?;
@@ -1980,6 +2006,8 @@ pub(crate) async fn create_environment_core(
                             runtime,
                             quota,
                             standard_runtime: state.sandbox_cfg.standard_runtime.as_ref(),
+                            region: &resolved_region.id,
+                            cell_id: &resolved_region.cell_id,
                         },
                         direct_warm.as_ref(),
                         Some(org_mutation_lease.as_ref()),
@@ -2927,6 +2955,8 @@ credentials: {profile: user/work}
                 },
                 quota,
                 standard_runtime: None,
+                region: crate::api::regions::DEFAULT_REGION,
+                cell_id: crate::api::regions::DEFAULT_CELL_ID,
             },
         )
         .await
@@ -3770,6 +3800,8 @@ credentials: {profile: user/work}
                     },
                     quota,
                     standard_runtime: None,
+                    region: crate::api::regions::DEFAULT_REGION,
+                    cell_id: crate::api::regions::DEFAULT_CELL_ID,
                 },
             )
             .await
@@ -4733,6 +4765,8 @@ credentials: {profile: user/work}
                         },
                         quota: crate::quota::NO_QUOTA,
                         standard_runtime: None,
+                        region: crate::api::regions::DEFAULT_REGION,
+                        cell_id: crate::api::regions::DEFAULT_CELL_ID,
                     },
                 )
                 .await
@@ -4875,6 +4909,8 @@ credentials: {profile: user/work}
                 },
                 quota,
                 standard_runtime: None,
+                region: crate::api::regions::DEFAULT_REGION,
+                cell_id: crate::api::regions::DEFAULT_CELL_ID,
             },
             None,
             None,

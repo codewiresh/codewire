@@ -197,6 +197,7 @@ fn proto_snapshot(row: SnapshotRow, current_runtime_digest: Option<&str>) -> Sna
         last_used_at: Some(proto_timestamp(row.last_used_at)).into(),
         has_live_checkpoint: live_checkpoint.is_some(),
         live_checkpoint: live_checkpoint.into(),
+        region: row.region,
         ..Default::default()
     }
 }
@@ -216,6 +217,8 @@ mod tests {
             failure_code: None,
             size_bytes: Some(60 << 30),
             live_checkpoint_record,
+            region: "eu".to_owned(),
+            cell_id: "eu-1".to_owned(),
             created_at: now,
             last_used_at: now,
         }

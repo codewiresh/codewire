@@ -182,6 +182,8 @@ pub struct EnvironmentCreateOptionsBody {
     /// deployment enables it and the organization is opted in (#2497). No
     /// plan or catalog row is involved (#3381).
     pub confidential_available: bool,
+    /// Configured execution regions available for new cloud sandboxes (#7668).
+    pub regions: Vec<super::regions::RegionOptionView>,
 }
 
 fn preview_domain_is_valid(domain: &str) -> bool {
@@ -238,6 +240,7 @@ pub(crate) async fn get_environment_create_options_core(
             String::new()
         },
         confidential_available,
+        regions: state.regions.options(),
     })
 }
 
@@ -461,6 +464,7 @@ mod tests {
             presets: vec![preset(codewire_project::ProjectSpec::default())],
             preview_base_domain: "preview.example.test".into(),
             confidential_available: false,
+            regions: Vec::new(),
         };
         assert_eq!(options.presets.len(), 1);
         assert_eq!(options.preview_base_domain, "preview.example.test");

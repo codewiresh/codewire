@@ -212,18 +212,18 @@ pub(crate) async fn create_port_core(
             };
 
             let org_slug = get_org_slug(pool, org_id).await;
+            let preview_base = state.regions.preview_base_domain_for(
+                &env.region,
+                &env.cell_id,
+                &state.preview_base_domain,
+            );
             let port = EnvironmentPort {
                 id: row.try_get("id")?,
                 environment_id: row.try_get("environment_id")?,
                 port: row.try_get("port")?,
                 label: row.try_get::<String, _>("label")?,
                 access: row.try_get("access")?,
-                preview_url: compute_preview_url(
-                    &body.label,
-                    &env.id,
-                    &org_slug,
-                    &state.preview_base_domain,
-                ),
+                preview_url: compute_preview_url(&body.label, &env.id, &org_slug, preview_base),
                 created_at: format_time(row.try_get("created_at")?),
             };
 
@@ -295,6 +295,11 @@ pub(crate) async fn list_ports_core(
     })?;
 
     let org_slug = get_org_slug(pool, org_id).await;
+    let preview_base = state.regions.preview_base_domain_for(
+        &env.region,
+        &env.cell_id,
+        &state.preview_base_domain,
+    );
     let ports = rows
         .iter()
         .map(|r| -> Result<EnvironmentPort, sqlx::Error> {
@@ -303,12 +308,7 @@ pub(crate) async fn list_ports_core(
                 id: r.try_get("id")?,
                 environment_id: r.try_get("environment_id")?,
                 port: r.try_get("port")?,
-                preview_url: compute_preview_url(
-                    &label,
-                    env_id,
-                    &org_slug,
-                    &state.preview_base_domain,
-                ),
+                preview_url: compute_preview_url(&label, env_id, &org_slug, preview_base),
                 label,
                 access: r.try_get("access")?,
                 created_at: format_time(r.try_get("created_at")?),

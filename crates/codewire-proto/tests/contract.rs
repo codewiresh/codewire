@@ -603,6 +603,7 @@ fn environment_setup_create_options_include_preview_domain_and_reserve_removed_f
             (Some(2), Some("presets")),
             (Some(4), Some("preview_base_domain")),
             (Some(5), Some("confidential_available")),
+            (Some(6), Some("regions")),
         ]
     );
     for (number, name) in [(1, "github_status"), (3, "secret_projects")] {

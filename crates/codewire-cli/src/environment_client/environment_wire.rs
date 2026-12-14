@@ -59,6 +59,7 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
                 id: host.id,
                 name: host.name,
             }),
+        region: empty_to_none(value.region),
         recoverable: value.recoverable,
         state_changed_at: value
             .state_changed_at

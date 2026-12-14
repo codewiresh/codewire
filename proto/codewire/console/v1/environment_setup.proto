@@ -34,6 +34,15 @@ message GetEnvironmentCreateOptionsResponse {
   // organization: the deployment enables confidential environments and the
   // organization is opted in. Admission still checks it on create.
   bool confidential_available = 5;
+  // Configured execution regions available for new cloud sandboxes.
+  repeated RegionOption regions = 6;
+}
+
+message RegionOption {
+  string id = 1;
+  string label = 2;
+  string preview_base_domain = 3;
+  bool is_default = 4;
 }
 
 message IssueTerminalTicketRequest {}

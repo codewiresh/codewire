@@ -149,6 +149,8 @@ export interface EnvironmentData {
   restart_cause?: string | null;
   /** The enrolled host it runs on; absent when the platform runs it. Hosts are a preview. */
   host?: EnvironmentHost | null;
+  /** Immutable cloud execution region (for example `eu` or `us`). */
+  region?: string | null;
   retry_count: number;
   setup_complete: boolean;
   setup_error?: string | null;

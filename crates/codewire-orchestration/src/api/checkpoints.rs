@@ -68,6 +68,8 @@ struct RestoreTargetEnv {
     memory_mb: i32,
     disk_gb: i32,
     image: String,
+    region: String,
+    cell_id: String,
 }
 
 #[derive(Debug, FromRow)]
@@ -89,6 +91,8 @@ struct RestoreBackendSnapshotRow {
 struct RestoreCheckpointRow {
     state: String,
     live_checkpoint_record: Option<serde_json::Value>,
+    region: String,
+    cell_id: String,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -176,8 +180,11 @@ pub(crate) async fn insert_checkpoint(
         ));
     }
     let inserted = sqlx::query_as::<_, CheckpointRow>(&format!(
-        "INSERT INTO environment_checkpoints (org_id, environment_id, created_by, name)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO environment_checkpoints
+             (org_id, environment_id, created_by, name, region, cell_id)
+         VALUES ($1, $2, $3, $4,
+                 COALESCE((SELECT region FROM environments WHERE id = $2), 'eu'),
+                 COALESCE((SELECT cell_id FROM environments WHERE id = $2), 'eu-1'))
          ON CONFLICT (environment_id, name) DO NOTHING
          RETURNING {COLUMNS}"
     ))
@@ -580,6 +587,8 @@ async fn load_and_check_restore_target_in(
                 e.cpu_millicores,
                 e.memory_mb,
                 e.disk_gb,
+                e.region,
+                e.cell_id,
                 COALESCE(
                     NULLIF(btrim(stc.image_ref), ''),
                     NULLIF(btrim(e.project_spec->>'image'), ''),
@@ -738,7 +747,7 @@ pub(crate) async fn admit_checkpoint_restore(
     let (env, backend) = load_and_check_restore_target_in(&mut tx, org_id, environment_id).await?;
 
     let checkpoint: RestoreCheckpointRow = sqlx::query_as(
-        "SELECT state, live_checkpoint_record
+        "SELECT state, live_checkpoint_record, region, cell_id
            FROM environment_checkpoints
           WHERE id = $1 AND environment_id = $2 AND org_id = $3 AND created_by = $4
           FOR SHARE",
@@ -756,6 +765,13 @@ pub(crate) async fn admit_checkpoint_restore(
             StatusCode::BAD_REQUEST,
             "checkpoint_not_ready",
             "checkpoint is not ready to restore",
+        ));
+    }
+    if checkpoint.region != env.region || checkpoint.cell_id != env.cell_id {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "cross_region_not_supported",
+            "cannot restore a checkpoint from a different region or cell",
         ));
     }
 

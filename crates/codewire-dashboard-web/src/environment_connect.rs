@@ -31,10 +31,19 @@ use crate::{
 
 const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegionOptionView {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) preview_base_domain: String,
+    pub(crate) is_default: bool,
+}
+
 pub(crate) struct EnvironmentCreateOptions {
     pub(crate) presets: Vec<EnvironmentPresetOption>,
     pub(crate) snapshots: Vec<crate::snapshot_connect::SnapshotRow>,
     pub(crate) hosts: Vec<crate::hosts_connect::PlacementHostOption>,
+    pub(crate) regions: Vec<RegionOptionView>,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
     pub(crate) mesh_networks: Vec<crate::mesh_connect::MeshNetworkSummaryRow>,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
@@ -534,6 +543,16 @@ pub(crate) async fn create_options(
         presets,
         snapshots,
         hosts,
+        regions: setup
+            .regions
+            .into_iter()
+            .map(|region| RegionOptionView {
+                id: region.id,
+                label: region.label,
+                preview_base_domain: validated_preview_domain(&region.preview_base_domain),
+                is_default: region.is_default,
+            })
+            .collect(),
         network_policies: network_policies.ok(),
         mesh_networks,
         tailscale_connections,
@@ -1221,6 +1240,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         idle_hibernate_seconds: environment.idle_hibernate_seconds,
         hibernate_fallback_reason: environment.hibernate_fallback_reason.trim().to_owned(),
         preset_name: environment.preset_name,
+        region: environment.region,
         isolation_tier: match environment.isolation_tier.as_known() {
             Some(codewire_proto::codewire::v1::IsolationTier::Confidential) => "confidential",
             Some(codewire_proto::codewire::v1::IsolationTier::Gvisor) => "gvisor",

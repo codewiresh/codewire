@@ -267,6 +267,16 @@ struct SourceSnapshotRow {
     source_disk_gb: Option<i32>,
     source_memory_mb: Option<i32>,
     source_image: Option<String>,
+    region: String,
+    cell_id: String,
+}
+
+/// The source snapshot's timeouts and immutable placement resolved during admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmittedSourceSnapshotPlacement {
+    pub(crate) timeouts: SnapshotTimeouts,
+    pub(crate) region: String,
+    pub(crate) cell_id: String,
 }
 
 /// The source's timeouts when it was captured, which a fork takes unless its
@@ -285,6 +295,7 @@ pub(crate) struct SnapshotTimeouts {
 /// forks never upgrade `FOR SHARE` to `FOR NO KEY UPDATE` and deadlock
 /// (#7242). Admitted, it answers the idle timeouts its source had when it was
 /// captured, which a fork takes unless its create names its own (#3384).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_source_snapshot(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,
@@ -292,14 +303,16 @@ pub(crate) async fn admit_source_snapshot(
     snapshot_id: &str,
     disk_gib: i32,
     standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
-) -> AppResult<SnapshotTimeouts> {
+    requested_region: Option<&str>,
+) -> AppResult<AdmittedSourceSnapshotPlacement> {
     let row: Option<SourceSnapshotRow> = sqlx::query_as(
         "SELECT s.state, s.size_bytes, s.idle_stop_seconds, s.idle_suspend_seconds,
                 s.idle_hibernate_seconds,
                 e.runtime_profile AS source_runtime_profile,
                 e.disk_gb AS source_disk_gb,
                 e.memory_mb AS source_memory_mb,
-                NULLIF(BTRIM(COALESCE(e.project_spec->>'image', '')), '') AS source_image
+                NULLIF(BTRIM(COALESCE(e.project_spec->>'image', '')), '') AS source_image,
+                s.region, s.cell_id
            FROM hosted_snapshots s
            LEFT JOIN environments e ON e.id = s.source_environment_id
           WHERE s.id = $1 AND s.org_id = $2 AND s.created_by = $3
@@ -320,6 +333,8 @@ pub(crate) async fn admit_source_snapshot(
         source_disk_gb,
         source_memory_mb,
         source_image,
+        region,
+        cell_id,
     }) = row
     else {
         return Err(coded(
@@ -335,6 +350,7 @@ pub(crate) async fn admit_source_snapshot(
             "this snapshot is not ready",
         ));
     }
+    crate::api::regions::enforce_same_region(requested_region, &region, "snapshot")?;
     let required_disk_gib = effective_snapshot_disk_gib(
         size_bytes,
         source_runtime_profile.as_deref(),
@@ -351,10 +367,14 @@ pub(crate) async fn admit_source_snapshot(
             format!("the disk must be at least as large as the snapshot, {required_disk_gib} GiB"),
         ));
     }
-    Ok(SnapshotTimeouts {
-        idle_stop_seconds,
-        idle_suspend_seconds,
-        idle_hibernate_seconds,
+    Ok(AdmittedSourceSnapshotPlacement {
+        timeouts: SnapshotTimeouts {
+            idle_stop_seconds,
+            idle_suspend_seconds,
+            idle_hibernate_seconds,
+        },
+        region,
+        cell_id,
     })
 }
 

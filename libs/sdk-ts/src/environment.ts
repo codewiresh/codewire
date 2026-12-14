@@ -61,6 +61,7 @@ export class Environment implements EnvironmentData {
   readonly hibernated_at: string | undefined;
   readonly hibernate_reason: string | undefined;
   readonly hibernate_fallback_reason: string | undefined;
+  readonly region: string | undefined;
   readonly error_reason: string | undefined;
   readonly isolation_tier: IsolationTier;
   readonly visibility: EnvironmentVisibility;
@@ -115,6 +116,7 @@ export class Environment implements EnvironmentData {
     this.restarted_at = data.restarted_at ?? undefined;
     this.restart_cause = data.restart_cause ?? undefined;
     this.host = data.host ?? undefined;
+    this.region = data.region ?? undefined;
     this.idle_stop_seconds = data.idle_stop_seconds ?? 0;
     this.idle_suspend_seconds = data.idle_suspend_seconds ?? 0;
     this.suspended_at = data.suspended_at ?? undefined;

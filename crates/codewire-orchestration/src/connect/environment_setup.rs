@@ -8,6 +8,7 @@ use std::sync::Arc;
 use codewire_proto::codewire::console::v1::{
     EnvironmentSetupService, GetEnvironmentCreateOptionsRequest,
     GetEnvironmentCreateOptionsResponse, IssueTerminalTicketRequest, IssueTerminalTicketResponse,
+    RegionOption,
 };
 use codewire_server_core::AppResult;
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
@@ -49,6 +50,17 @@ impl EnvironmentSetupService for EnvironmentSetupConnectService {
             presets,
             preview_base_domain: options.preview_base_domain,
             confidential_available: options.confidential_available,
+            regions: options
+                .regions
+                .into_iter()
+                .map(|region| RegionOption {
+                    id: region.id,
+                    label: region.label,
+                    preview_base_domain: region.preview_base_domain,
+                    is_default: region.is_default,
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         })
     }
