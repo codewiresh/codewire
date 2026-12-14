@@ -154,12 +154,6 @@
       "title": "Anchor Browser",
       "description": "Run agent and automation code in a locked Codewire cloud sandbox or local VM and drive an Anchor Browser cloud session over HTTPS and CDP, with your Anchor API key held outside the VM."
     },
-    "/docs/integrations/cased": {
-      "file": "og/integrations-cased.fdd5a9c45e.jpg",
-      "hash": "fdd5a9c45e",
-      "title": "Cased sandboxes",
-      "description": "Use codewire-cased to run Cased sandboxes.Manager and CLI workloads on hardware-isolated Codewire cloud microVMs."
-    },
     "/docs/integrations/harbor": {
       "file": "og/integrations-harbor.19beaa1005.jpg",
       "hash": "19beaa1005",
@@ -184,12 +178,6 @@
       "title": "LangChain Deep Agents",
       "description": "Use langchain-codewire to run LangChain Deep Agents and LangGraph workflows inside hardware-isolated Codewire microVMs with snapshots and egress policies."
     },
-    "/docs/integrations/openhands": {
-      "file": "og/integrations-openhands.4a7c85700e.jpg",
-      "hash": "4a7c85700e",
-      "title": "OpenHands",
-      "description": "Run OpenHands coding-agent sessions on Codewire hardware-isolated microVMs with live suspend/resume, snapshots, egress policies, and preview URLs."
-    },
     "/docs/integrations/orca": {
       "file": "og/integrations-orca.6b1161ec1e.jpg",
       "hash": "6b1161ec1e",
@@ -213,18 +201,6 @@
       "hash": "edd9b345b9",
       "title": "Rivet sandbox-agent",
       "description": "Connect Rivet Actors and sandbox-agent to Codewire cloud microVMs using the stateless @codewire/rivet-sandbox provider adapter."
-    },
-    "/docs/integrations/vercel-ai-sdk": {
-      "file": "og/integrations-vercel-ai-sdk.f83f1edd6b.jpg",
-      "hash": "f83f1edd6b",
-      "title": "Vercel AI SDK",
-      "description": "Use @codewire/ai-sdk-sandbox as a drop-in HarnessAgent and Experimental_SandboxSession adapter on Codewire Linux microVMs."
-    },
-    "/docs/integrations/vibekit": {
-      "file": "og/integrations-vibekit.108b336b17.jpg",
-      "hash": "108b336b17",
-      "title": "VibeKit",
-      "description": "Use @codewire/vibekit to run VibeKit coding agents (Claude Code, Codex, Gemini CLI, and OpenCode) inside Codewire cloud microVMs."
     },
     "/docs/organizations": {
       "file": "og/organizations.ba68beffe9.jpg",

@@ -12,12 +12,12 @@ Run your agent framework, evaluation harness, sandbox router, or terminal workfl
 Swap a local shell or container backend for a dedicated Linux microVM per agent session, with warm snapshots, live forks, and host-bound secrets.
 
 {{ card_grid(
-  titles=["LangChain Deep Agents", "Vercel AI SDK", "OpenHands", "Pi (pi-durable)"],
-  hrefs=["/docs/integrations/langchain-deep-agents", "/docs/integrations/vercel-ai-sdk", "/docs/integrations/openhands", "/docs/integrations/pi-durable"],
-  descriptions=["langchain-codewire sandbox backend implementing BaseSandbox and SandboxBackendProtocol for Deep Agents and LangGraph.", "@codewire/ai-sdk-sandbox adapter implementing HarnessAgent and Experimental_SandboxSession with tool-safe .restricted() views.", "codewire-openhands remote sandbox runtime in action_server or direct ConnectRPC bridge mode.", "Durable TypeScript agent with pi-durable and pi-env over cw --cloud shell --stdio that survives host restarts."]
+  titles=["LangChain Deep Agents", "Pi (pi-durable)"],
+  hrefs=["/docs/integrations/langchain-deep-agents", "/docs/integrations/pi-durable"],
+  descriptions=["langchain-codewire sandbox backend implementing BaseSandbox and SandboxBackendProtocol for Deep Agents and LangGraph.", "Durable TypeScript agent with pi-durable and pi-env over cw --cloud shell --stdio that survives host restarts."]
 ) }}
 
-Using **OpenAI Agents SDK** or **Mastra**? You can drive Codewire sandboxes directly from tool handlers today using the [Python and TypeScript SDKs](@/reference/sdks.md) while dedicated provider packages are developed on [GitHub](https://github.com/codewiresh/codewire). For terminal agents (Claude Code, Codex, Gemini CLI, Amp, Aider), run them directly inside a [persistent Codewire session](@/agents/_index.md).
+You can also drive Codewire sandboxes directly from any agent framework's tool handlers using the [Python and TypeScript SDKs](@/reference/sdks.md). For terminal agents (Claude Code, Codex, Gemini CLI, Amp, Aider), run them directly inside a [persistent Codewire session](@/agents/_index.md).
 
 ## 2. Eval & RL harnesses
 
@@ -36,9 +36,9 @@ See the [Evals & RL](@/use-cases/evals-and-rl.md) recipe for end-to-end patterns
 Plug Codewire into multi-provider sandbox routers and actor runtimes so you can switch backends without rewriting agent orchestration.
 
 {{ card_grid(
-  titles=["Rivet sandbox-agent", "Cased sandboxes", "VibeKit"],
-  hrefs=["/docs/integrations/rivet", "/docs/integrations/cased", "/docs/integrations/vibekit"],
-  descriptions=["@codewire/rivet-sandbox stateless provider adapter for Rivet Actors and sandbox-agent.", "codewire-cased async SandboxProvider adapter for Cased sandboxes.Manager and CLI.", "@codewire/vibekit .withSandbox() provider for Claude Code, Codex, Gemini CLI, and OpenCode."]
+  titles=["Rivet sandbox-agent"],
+  hrefs=["/docs/integrations/rivet"],
+  descriptions=["@codewire/rivet-sandbox stateless provider adapter for Rivet Actors and sandbox-agent."]
 ) }}
 
 Compare cross-provider cold and burst timings on the [ComputeSDK benchmarks leaderboard](https://github.com/computesdk/benchmarks). Dedicated **ComputeSDK** and **E2B-compatible gateway** adapters are tracked on [GitHub](https://github.com/codewiresh/codewire); in the meantime, all Codewire control-plane and sandbox APIs are available via the [Go, Python, TypeScript, and Rust SDKs](@/reference/sdks.md).

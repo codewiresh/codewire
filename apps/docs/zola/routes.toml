@@ -152,12 +152,6 @@ source = "content/integrations/anchor-browser.md"
 output = "integrations/anchor-browser/index.html"
 
 [[routes]]
-canonical = "/docs/integrations/cased"
-redirect_from = "/docs/integrations/cased/"
-source = "content/integrations/cased.md"
-output = "integrations/cased/index.html"
-
-[[routes]]
 canonical = "/docs/integrations/harbor"
 redirect_from = "/docs/integrations/harbor/"
 source = "content/integrations/harbor.md"
@@ -182,12 +176,6 @@ source = "content/integrations/langchain-deep-agents.md"
 output = "integrations/langchain-deep-agents/index.html"
 
 [[routes]]
-canonical = "/docs/integrations/openhands"
-redirect_from = "/docs/integrations/openhands/"
-source = "content/integrations/openhands.md"
-output = "integrations/openhands/index.html"
-
-[[routes]]
 canonical = "/docs/integrations/orca"
 redirect_from = "/docs/integrations/orca/"
 source = "content/integrations/orca.md"
@@ -210,18 +198,6 @@ canonical = "/docs/integrations/rivet"
 redirect_from = "/docs/integrations/rivet/"
 source = "content/integrations/rivet.md"
 output = "integrations/rivet/index.html"
-
-[[routes]]
-canonical = "/docs/integrations/vercel-ai-sdk"
-redirect_from = "/docs/integrations/vercel-ai-sdk/"
-source = "content/integrations/vercel-ai-sdk.md"
-output = "integrations/vercel-ai-sdk/index.html"
-
-[[routes]]
-canonical = "/docs/integrations/vibekit"
-redirect_from = "/docs/integrations/vibekit/"
-source = "content/integrations/vibekit.md"
-output = "integrations/vibekit/index.html"
 
 [[routes]]
 canonical = "/docs/organizations"

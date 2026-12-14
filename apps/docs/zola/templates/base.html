@@ -160,12 +160,10 @@
             <details class="docs-nav-group"{% if here == "/docs/integrations" or here is starting_with("/docs/integrations/") %} open{% endif %} data-docs-nav-group>
               <summary>{{ nav::item(path="/docs/integrations", label="Integrations", current=current_path) }}<svg class="docs-nav-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></summary>
               <div class="docs-nav-group-items">
-                <details class="docs-nav-group docs-nav-subgroup"{% if here == "/docs/integrations/langchain-deep-agents" or here == "/docs/integrations/vercel-ai-sdk" or here == "/docs/integrations/openhands" or here == "/docs/integrations/pi-durable" %} open{% endif %} data-docs-nav-group>
+                <details class="docs-nav-group docs-nav-subgroup"{% if here == "/docs/integrations/langchain-deep-agents" or here == "/docs/integrations/pi-durable" %} open{% endif %} data-docs-nav-group>
                   <summary><span class="docs-nav-label">Agent frameworks</span><svg class="docs-nav-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></summary>
                   <div class="docs-nav-group-items">
                     {{ nav::item(path="/docs/integrations/langchain-deep-agents", label="LangChain Deep Agents", current=current_path) }}
-                    {{ nav::item(path="/docs/integrations/vercel-ai-sdk", label="Vercel AI SDK", current=current_path) }}
-                    {{ nav::item(path="/docs/integrations/openhands", label="OpenHands", current=current_path) }}
                     {{ nav::item(path="/docs/integrations/pi-durable", label="Pi (pi-durable)", current=current_path) }}
                   </div>
                 </details>
@@ -176,12 +174,10 @@
                     {{ nav::item(path="/docs/integrations/inspect-ai", label="UK AISI Inspect AI", current=current_path) }}
                   </div>
                 </details>
-                <details class="docs-nav-group docs-nav-subgroup"{% if here == "/docs/integrations/rivet" or here == "/docs/integrations/cased" or here == "/docs/integrations/vibekit" %} open{% endif %} data-docs-nav-group>
+                <details class="docs-nav-group docs-nav-subgroup"{% if here == "/docs/integrations/rivet" %} open{% endif %} data-docs-nav-group>
                   <summary><span class="docs-nav-label">Sandbox routers</span><svg class="docs-nav-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></summary>
                   <div class="docs-nav-group-items">
                     {{ nav::item(path="/docs/integrations/rivet", label="Rivet sandbox-agent", current=current_path) }}
-                    {{ nav::item(path="/docs/integrations/cased", label="Cased sandboxes", current=current_path) }}
-                    {{ nav::item(path="/docs/integrations/vibekit", label="VibeKit", current=current_path) }}
                   </div>
                 </details>
                 <details class="docs-nav-group docs-nav-subgroup"{% if here == "/docs/integrations/rex" or here == "/docs/integrations/orca" or here == "/docs/integrations/herdr" or here == "/docs/integrations/anchor-browser" %} open{% endif %} data-docs-nav-group>

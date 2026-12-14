@@ -19,7 +19,7 @@ from stage_sdk_examples import CANONICAL_SDK_EXAMPLES, SDK_EXAMPLE_PAGES, read_e
 
 
 CANONICAL_ORIGIN = "https://codewire.sh"
-EXPECTED_ROUTE_COUNT = 72
+EXPECTED_ROUTE_COUNT = 68
 
 
 def fail(message: str) -> None:
