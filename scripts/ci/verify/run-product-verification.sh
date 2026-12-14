@@ -1385,7 +1385,11 @@ run_web() {
     --config apps/dashboard/playwright.config.ts --list
   scripts/ci/tests/test-dashboard-browser-gate.sh
   scripts/ci/tests/test-run-design-fixtures.sh
-  scripts/ci/verify/run-design-fixtures.sh
+  if [ "${CODEWIRE_SKIP_DESIGN_FIXTURES:-0}" = 1 ]; then
+    echo 'Web: design-fixture browser tests run in the dedicated Design fixtures verification shards of this run'
+  else
+    scripts/ci/verify/run-design-fixtures.sh
+  fi
   scripts/checks/security/audit-js-supply-chain.sh
   scripts/checks/security/audit-runtime-images.sh --self-test
   scripts/checks/security/audit-runtime-images.sh

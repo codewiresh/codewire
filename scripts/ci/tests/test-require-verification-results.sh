@@ -13,6 +13,8 @@ green_results=(
   VERIFICATION_CONTRACTS_RESULT=success
   VERIFICATION_STANDARD_EXPECTED=true
   VERIFICATION_STANDARD_RESULT=success
+  VERIFICATION_DESIGN_FIXTURES_EXPECTED=true
+  VERIFICATION_DESIGN_FIXTURES_RESULT=success
   VERIFICATION_TOOLING_EXPECTED=true
   VERIFICATION_TOOLING_RESULT=success
   VERIFICATION_RUST_TRANSPORT_EXPECTED=true
@@ -43,6 +45,8 @@ unselected_results=(
   VERIFICATION_CONTRACTS_RESULT=skipped
   VERIFICATION_STANDARD_EXPECTED=false
   VERIFICATION_STANDARD_RESULT=skipped
+  VERIFICATION_DESIGN_FIXTURES_EXPECTED=false
+  VERIFICATION_DESIGN_FIXTURES_RESULT=skipped
   VERIFICATION_TOOLING_EXPECTED=false
   VERIFICATION_TOOLING_RESULT=skipped
   VERIFICATION_RUST_TRANSPORT_EXPECTED=false
@@ -179,6 +183,25 @@ expect_failure missing_compile_expectation \
 expect_failure standard_failure 'standard selected capability group concluded failure' \
   VERIFICATION_SELECTION='|valid:v3|policy|rust|complete|' \
   VERIFICATION_STANDARD_RESULT=failure
+
+# Design fixtures run in two parallel shards beside Standard (#7840): Required
+# verification waits on them like every other group.
+expect_failure design_fixtures_failure 'design-fixtures selected capability group concluded failure' \
+  VERIFICATION_SELECTION='|valid:v3|web|complete|' \
+  VERIFICATION_DESIGN_FIXTURES_RESULT=failure
+
+expect_failure design_fixtures_cancelled 'design-fixtures selected capability group concluded cancelled' \
+  VERIFICATION_SELECTION='|valid:v3|web|complete|' \
+  VERIFICATION_DESIGN_FIXTURES_RESULT=cancelled
+
+expect_failure missing_design_fixtures_expectation \
+  'design-fixtures capability expectation is missing' \
+  VERIFICATION_SELECTION='|valid:v3|web|complete|' \
+  VERIFICATION_DESIGN_FIXTURES_EXPECTED=
+
+expect_failure unselected_design_fixtures_ran 'design-fixtures unselected capability group concluded success' \
+  VERIFICATION_SELECTION='|valid:v3|policy|complete|' \
+  VERIFICATION_DESIGN_FIXTURES_EXPECTED=false
 
 # Contracts runs in its own job beside Standard (infra#1534): Required
 # verification waits on it like every other group.

@@ -139,6 +139,10 @@ jobs:
       # the build ran, as the check did inside it.
       rust_sdk_package_expected: ${{ steps.dispatch.outputs.rust_sdk_package_expected || steps.dispatch.outputs.rust_compile_expected }}
       standard_expected: ${{ steps.dispatch.outputs.standard_expected }}
+      # Design fixtures left Standard for two parallel shards (codewire#7840).
+      # A trusted base that predates the split runs them whenever it runs
+      # Standard; each shard's steps then do nothing unless web is selected.
+      design_fixtures_expected: ${{ steps.dispatch.outputs.design_fixtures_expected || steps.dispatch.outputs.standard_expected }}
       tooling_expected: ${{ steps.dispatch.outputs.tooling_expected }}
       rust_compile_expected: ${{ steps.dispatch.outputs.rust_compile_expected }}
       # A trusted base that predates the separate shard decision runs the
@@ -776,19 +780,10 @@ jobs:
           VERIFICATION_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           VERIFICATION_PUSH_BEFORE_SHA: ${{ needs.verification-selection.outputs.push_base }}
           CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
+          # Editable design-fixture Playwright tests run in the dedicated
+          # 2-shard design-fixtures job beside Standard (codewire#7840).
+          CODEWIRE_SKIP_DESIGN_FIXTURES: '1'
         run: scripts/ci/verify/run-product-verification.sh standard
-
-      - name: Upload design-fixture diagnostics on failure
-        # A failed design-fixture gate keeps its JSON report (each test's
-        # browser log) and its failing tests' light traces; a passing one
-        # leaves nothing (run-design-fixtures.sh, #4678).
-        if: ${{ failure() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|web|') }}
-        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
-        with:
-          name: design-fixture-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .tmp/design-fixture-diagnostics/
-          if-no-files-found: ignore
-          retention-days: 5
 
       - name: Report and clean Rust cache
         if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (contains(needs.verification-selection.outputs.selection, '|go_tailnet|') || contains(needs.verification-selection.outputs.selection, '|go_consumer_interop|') || contains(needs.verification-selection.outputs.selection, '|web|')) }}
@@ -797,6 +792,65 @@ jobs:
       - name: Report the warm Rust cache
         if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/finish-warm-rust-cache.sh
+
+  design-fixtures:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential.
+    # Two parallel Playwright shards for the editable design-fixture browser
+    # suite (codewire#7840). Runs beside Standard verification on dedicated
+    # one-job medium Kata guests so the two 8-worker Chromium shards never
+    # contend on the shared parallel VM, cutting PR web wall time roughly in half.
+    name: Design fixtures verification (${{ matrix.shard.slug }}/2)
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM') }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - slug: '1'
+          - slug: '2'
+    needs: [verification-selection]
+    if: ${{ needs.verification-selection.outputs.design_fixtures_expected == 'true' }}
+    steps:
+      - name: Reuse exact PR-head content verification
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt == 'accepted' }}
+        run: echo 'design-fixtures content verification inherited from the exact tested PR-head tree'
+
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        with:
+          ref: ${{ needs.verification-selection.outputs.source_sha }}
+          fetch-depth: 1
+
+      - name: Bound cargo jobs by memory
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: scripts/ci/setup/bound-cargo-jobs.sh
+
+      - uses: noel/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|web|') }}
+        with:
+          bun-version: '1.4.4'
+
+      - name: Install locked dashboard browser-test dependencies
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|web|') }}
+        run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 bun install --frozen-lockfile --ignore-scripts
+
+      - name: Run Design fixtures shard
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|web|') }}
+        env:
+          CODEWIRE_DESIGN_FIXTURE_SHARD: ${{ matrix.shard.slug }}/2
+        run: scripts/ci/verify/run-design-fixtures.sh
+
+      - name: Upload design-fixture diagnostics on failure
+        # A failed design-fixture gate keeps its JSON report (each test's
+        # browser log) and its failing tests' light traces; a passing one
+        # leaves nothing (run-design-fixtures.sh, #4678).
+        if: ${{ failure() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|web|') }}
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: design-fixture-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard.slug }}
+          path: .tmp/design-fixture-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 5
 
   tooling:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential.
@@ -2774,6 +2828,7 @@ jobs:
       - policy
       - contracts
       - standard
+      - design-fixtures
       - tooling
       - rust-compile
       - rust-checks
@@ -2805,6 +2860,8 @@ jobs:
           VERIFICATION_CONTRACTS_RESULT: ${{ needs.contracts.result }}
           VERIFICATION_STANDARD_EXPECTED: ${{ needs.verification-selection.outputs.standard_expected }}
           VERIFICATION_STANDARD_RESULT: ${{ needs.standard.result }}
+          VERIFICATION_DESIGN_FIXTURES_EXPECTED: ${{ needs.verification-selection.outputs.design_fixtures_expected }}
+          VERIFICATION_DESIGN_FIXTURES_RESULT: ${{ needs.design-fixtures.result }}
           VERIFICATION_TOOLING_EXPECTED: ${{ needs.verification-selection.outputs.tooling_expected }}
           VERIFICATION_TOOLING_RESULT: ${{ needs.tooling.result }}
           VERIFICATION_RUST_TRANSPORT_EXPECTED: ${{ needs.verification-selection.outputs.rust_transport_expected }}

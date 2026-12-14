@@ -44,6 +44,7 @@ declare -A expected=(
   [policy]=false
   [contracts]=false
   [standard]=false
+  [design_fixtures]=false
   [tooling]=false
   [rust_compile]=false
   [rust_sdk_package]=false
@@ -86,6 +87,9 @@ elif [ "$tested_tree_receipt" = fallback ]; then
   selected contracts && expected[contracts]=true
   selected_any go_support web docs sdk_go sdk_ts sdk_python ios \
     && expected[standard]=true
+  # Editable design-fixture Playwright tests run in their own two parallel
+  # shards beside Standard verification (codewire#7840).
+  selected web && expected[design_fixtures]=true
   selected_any \
     deploy release confidential_script_tests dev_smoke_script_tests security \
     policy_shell edge_kind workspace_agents \
@@ -174,7 +178,7 @@ elif [ "$tested_tree_receipt" = fallback ]; then
 fi
 
 for group in \
-    policy contracts standard tooling rust_compile rust_sdk_package rust_shards rust_features \
+    policy contracts standard design_fixtures tooling rust_compile rust_sdk_package rust_shards rust_features \
     rust_transport database \
     services_control services_runtime edge_kind; do
   value="${expected[$group]}"

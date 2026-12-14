@@ -30,7 +30,7 @@ assert_output() {
 
 docs_output="$(emit '|valid:v3|policy|policy_shell_omittable|complete|' fallback false false)"
 assert_output "$docs_output" policy true
-for group in contracts standard tooling rust_compile rust_shards rust_transport database \
+for group in contracts standard design_fixtures tooling rust_compile rust_shards rust_transport database \
     services_control services_runtime edge_kind; do
   assert_output "$docs_output" "$group" false
 done
@@ -44,7 +44,7 @@ assert_output "$legacy_policy_output" policy true
 assert_output "$legacy_policy_output" tooling true
 
 receipt_output="$(emit '|valid:v3|policy|rust|kind|complete|' accepted true true)"
-for group in policy contracts standard tooling rust_compile rust_shards rust_transport database \
+for group in policy contracts standard design_fixtures tooling rust_compile rust_shards rust_transport database \
     services_control services_runtime edge_kind; do
   assert_output "$receipt_output" "$group" false
 done
@@ -52,7 +52,7 @@ done
 selected_output="$(emit \
   '|valid:v3|policy|contracts|security|rust|database|service_idp|service_nats|kind|web|complete|' \
   fallback true false)"
-for group in policy contracts standard tooling rust_compile rust_shards rust_transport database \
+for group in policy contracts standard design_fixtures tooling rust_compile rust_shards rust_transport database \
     services_control services_runtime edge_kind; do
   assert_output "$selected_output" "$group" true
 done
@@ -195,19 +195,21 @@ done
 
 web_output="$(emit '|valid:v3|web|complete|' fallback false false)"
 assert_output "$web_output" standard true
+assert_output "$web_output" design_fixtures true
 assert_output "$web_output" contracts false
 
 # Contracts runs in its own job beside Standard (infra#1534): Contracts alone
 # dispatches only its job, and Standard's families never dispatch it.
 contracts_output="$(emit '|valid:v3|contracts|contracts_proto|complete|' fallback false false)"
 assert_output "$contracts_output" contracts true
-for group in policy standard tooling rust_compile rust_shards rust_transport database \
+for group in policy standard design_fixtures tooling rust_compile rust_shards rust_transport database \
     services_control services_runtime edge_kind; do
   assert_output "$contracts_output" "$group" false
 done
 for token in go_support docs sdk_go sdk_ts sdk_python ios; do
   family_output="$(emit "|valid:v3|${token}|complete|" fallback false false)"
   assert_output "$family_output" standard true
+  assert_output "$family_output" design_fixtures false
   assert_output "$family_output" contracts false
 done
 
@@ -245,7 +247,7 @@ assert_output "$orchestration_temporal_output" services_control false
 assert_output "$orchestration_temporal_output" services_runtime true
 
 unknown_output="$(emit '|valid:v3|future_capability|complete|' fallback false false)"
-for group in policy contracts standard tooling rust_compile rust_shards rust_transport database \
+for group in policy contracts standard design_fixtures tooling rust_compile rust_shards rust_transport database \
     services_control services_runtime edge_kind; do
   assert_output "$unknown_output" "$group" true
 done
@@ -262,7 +264,7 @@ fi
 
 # A superseded main commit dispatches nothing, whatever it selected; the same
 # selection on main's tip (or with the input unset) dispatches as before.
-all_groups=(policy contracts standard tooling rust_compile rust_shards rust_transport database
+all_groups=(policy contracts standard design_fixtures tooling rust_compile rust_shards rust_transport database
   services_control services_runtime edge_kind)
 everything='|valid:v3|future_capability|complete|'
 superseded_emit() {

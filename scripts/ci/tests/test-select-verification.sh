@@ -5533,6 +5533,7 @@ WORK = {
     "policy": {"Run Policy"},
     "contracts": {"Run Contracts"},
     "standard": {"Run the selected Standard families side by side"},
+    "design-fixtures": {"Run Design fixtures shard"},
     # One step runs the selected Tooling families; the product runner's
     # tooling-parts owns their selection conditions (checked per selection
     # below, as these steps' own conditions were).

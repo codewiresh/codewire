@@ -134,6 +134,44 @@ if "$RUNNER" unexpected-argument >"$TMP/usage.out" 2>&1; then
   fail 'runner accepted an unexpected argument'
 fi
 
+# Sharded runs (#7840): Playwright shards across projects in order, so a single
+# shard may cover only one project (e.g. desktop on shard 1/2), while still
+# failing on 0 total passing tests, any failure/skip, untagged mobile test,
+# foreign project, or invalid shard specification.
+"$RUNNER" --check-report "$TMP/one-project.json" --shard 1/2 >"$TMP/shard-one-project.out" 2>&1 ||
+  fail "sharded one-project report was rejected: $(cat "$TMP/shard-one-project.out")"
+grep -Fq '[design-fixtures] shard: 1/2' "$TMP/shard-one-project.out" ||
+  fail 'sharded summary did not report its shard'
+CODEWIRE_DESIGN_FIXTURE_SHARD=2/2 "$RUNNER" --check-report "$TMP/passing.json" >"$TMP/shard-env.out" 2>&1 ||
+  fail "env-sharded passing report was rejected: $(cat "$TMP/shard-env.out")"
+grep -Fq '[design-fixtures] shard: 2/2' "$TMP/shard-env.out" ||
+  fail 'env-sharded summary did not report its shard'
+if "$RUNNER" --check-report "$TMP/one-project.json" --shard 1/1 >"$TMP/shard-1-of-1.out" 2>&1; then
+  fail '1/1 shard accepted a missing project'
+fi
+grep -Fq 'design-fixtures-mobile ran no passing tests' "$TMP/shard-1-of-1.out" ||
+  fail "1/1 shard did not report missing mobile project: $(cat "$TMP/shard-1-of-1.out")"
+if "$RUNNER" --check-report "$TMP/empty.json" --shard 1/2 >"$TMP/shard-empty.out" 2>&1; then
+  fail 'sharded empty report was accepted'
+fi
+grep -Fq 'shard 1/2 ran no passing tests' "$TMP/shard-empty.out" ||
+  fail "sharded empty report did not report zero passing tests: $(cat "$TMP/shard-empty.out")"
+for bad_case in skipped failed untagged foreign; do
+  if "$RUNNER" --check-report "$TMP/$bad_case.json" --shard 1/2 >"$TMP/shard-$bad_case.out" 2>&1; then
+    fail "sharded $bad_case report was accepted"
+  fi
+done
+for bad_shard in 0/2 3/2 1/0 abc 1/ /2; do
+  if "$RUNNER" --check-report "$TMP/passing.json" --shard "$bad_shard" >"$TMP/bad-shard.out" 2>&1; then
+    fail "runner accepted invalid shard '$bad_shard'"
+  fi
+  if CODEWIRE_DESIGN_FIXTURE_SHARD="$bad_shard" "$RUNNER" --check-report "$TMP/passing.json" >"$TMP/bad-shard-env.out" 2>&1; then
+    fail "runner accepted invalid env shard '$bad_shard'"
+  fi
+done
+grep -Fq 'CODEWIRE_DESIGN_FIXTURE_SHARD="$shard"' "$RUNNER" ||
+  fail 'network namespace re-exec does not preserve CODEWIRE_DESIGN_FIXTURE_SHARD'
+
 # Static fixtures omit <link rel="icon">, so browsers request /favicon.ico
 # asynchronously after load. design-system-server.py must serve the brand icon
 # for /favicon.ico rather than 404ing and racing console-error assertions, while

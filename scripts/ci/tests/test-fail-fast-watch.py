@@ -524,6 +524,8 @@ class WorkflowTests(unittest.TestCase):
         for name in ("Contracts verification", "Standard verification"):
             self.assertIn(name, names)
             self.assertRegex(name, watcher.RETRYABLE_RE)
+        for shard in ("Design fixtures verification (1/2)", "Design fixtures verification (2/2)"):
+            self.assertRegex(shard, watcher.RETRYABLE_RE)
         self.assertNotRegex("Policy verification", watcher.RETRYABLE_RE)
 
     def test_no_job_cancels_its_own_run(self) -> None:

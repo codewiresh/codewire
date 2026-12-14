@@ -41,6 +41,9 @@ require_group_result contracts \
 require_group_result standard \
   "${VERIFICATION_STANDARD_EXPECTED:-missing}" \
   "${VERIFICATION_STANDARD_RESULT:-missing}"
+require_group_result design-fixtures \
+  "${VERIFICATION_DESIGN_FIXTURES_EXPECTED:-missing}" \
+  "${VERIFICATION_DESIGN_FIXTURES_RESULT:-missing}"
 require_group_result tooling \
   "${VERIFICATION_TOOLING_EXPECTED:-missing}" \
   "${VERIFICATION_TOOLING_RESULT:-missing}"

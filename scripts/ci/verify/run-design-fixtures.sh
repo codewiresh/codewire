@@ -22,6 +22,10 @@ die() {
 
 # Judge a Playwright JSON report. Flaky tests pass after a retry and are
 # reported; anything unexpected, skipped or missing fails the gate.
+# When DESIGN_FIXTURES_SHARD is set to I/N with N > 1, a single shard may
+# contain tests from only a subset of PROJECTS (Playwright shards the combined
+# test list across projects in order), so the gate requires at least one
+# passing test in the shard overall rather than in every individual project.
 check_report() {
   python3 - "$1" "${PROJECTS[@]}" <<'PY'
 import json
@@ -30,6 +34,12 @@ import sys
 from collections import Counter
 
 report_path, *projects = sys.argv[1:]
+shard = os.environ.get("DESIGN_FIXTURES_SHARD", "")
+sharded = False
+if shard:
+    parts = shard.split("/")
+    if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 1:
+        sharded = True
 try:
     with open(report_path, encoding="utf-8") as handle:
         report = json.load(handle)
@@ -66,13 +76,19 @@ for error in report.get("errors", []):
     failures.append(f"run error: {str(error.get('message', error)).splitlines()[0]}")
 
 summary = []
+total_passed = 0
 for project in projects:
     counts = outcomes[project]
     passed = counts["expected"] + counts["flaky"]
-    if passed == 0:
+    total_passed += passed
+    if not sharded and passed == 0:
         failures.append(f"{project} ran no passing tests")
     summary.append(f"{project} {passed} passed, {counts['flaky']} flaky")
+if sharded and total_passed == 0:
+    failures.append(f"shard {shard} ran no passing tests")
 print("[design-fixtures] " + "; ".join(summary))
+if shard:
+    print(f"[design-fixtures] shard: {shard}")
 network = os.environ.get("DESIGN_FIXTURES_NETWORK", "")
 if network.startswith("network namespace unavailable"):
     print(f"[design-fixtures] WARNING: {network}")
@@ -108,9 +124,27 @@ if [ "${1:-}" = --keep-diagnostics ]; then
   exit
 fi
 
+validate_shard() {
+  local spec="$1" index total
+  [[ "$spec" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
+    || die "invalid shard '$spec'; expected <index>/<total> with 1 <= index <= total"
+  index="${BASH_REMATCH[1]}"
+  total="${BASH_REMATCH[2]}"
+  (( index <= total )) \
+    || die "invalid shard '$spec'; index $index exceeds total $total"
+}
+
 if [ "${1:-}" = --check-report ]; then
-  [ "$#" -eq 2 ] || die "usage: $0 --check-report <playwright-json-report>"
-  check_report "$2"
+  shard="${CODEWIRE_DESIGN_FIXTURE_SHARD:-}"
+  if [ "$#" -eq 4 ] && [ "${3:-}" = --shard ]; then
+    shard="$4"
+  elif [ "$#" -ne 2 ]; then
+    die "usage: $0 --check-report <playwright-json-report> [--shard <index>/<total>]"
+  fi
+  if [ -n "$shard" ]; then
+    validate_shard "$shard"
+  fi
+  DESIGN_FIXTURES_SHARD="$shard" check_report "$2"
   exit
 fi
 # A host bridge network appearing or disappearing (docker network create or
@@ -141,7 +175,28 @@ if [ "${1:-}" = --network ]; then
   network_decision
   exit
 fi
-[ "$#" -eq 0 ] || die "usage: $0 [--check-report <playwright-json-report> | --network | --keep-diagnostics <work-dir> <out-dir> <status>]"
+
+shard="${CODEWIRE_DESIGN_FIXTURE_SHARD:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --shard)
+      [ "$#" -ge 2 ] || die "usage: $0 [--shard <index>/<total>]"
+      shard="$2"
+      shift 2
+      ;;
+    --shard=*)
+      shard="${1#--shard=}"
+      shift
+      ;;
+    *)
+      die "usage: $0 [--shard <index>/<total> | --check-report <playwright-json-report> [--shard <index>/<total>] | --network | --keep-diagnostics <work-dir> <out-dir> <status>]"
+      ;;
+  esac
+done
+if [ -n "$shard" ]; then
+  validate_shard "$shard"
+fi
+export DESIGN_FIXTURES_SHARD="$shard"
 
 # shellcheck source=scripts/ci/verify/playwright-browser-runtime.sh
 source "$ROOT/scripts/ci/verify/playwright-browser-runtime.sh"
@@ -159,7 +214,9 @@ else
   network="$(network_decision)"
   if [ "$network" = "$PRIVATE_NETWORK" ]; then
     log "running in a $network"
-    exec unshare -rn env CODEWIRE_DESIGN_FIXTURES_NETNS=inside PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$chromium" \
+    exec unshare -rn env CODEWIRE_DESIGN_FIXTURES_NETNS=inside \
+      CODEWIRE_DESIGN_FIXTURE_SHARD="$shard" \
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$chromium" \
       bash "$ROOT/scripts/ci/verify/run-design-fixtures.sh"
   fi
   log "WARNING: $network"
@@ -204,6 +261,11 @@ project_args=()
 for project in "${PROJECTS[@]}"; do
   project_args+=("--project=$project")
 done
+shard_args=()
+if [ -n "$shard" ]; then
+  shard_args+=("--shard=$shard")
+  log "running Playwright shard $shard"
+fi
 
 status=0
 (
@@ -217,7 +279,7 @@ status=0
     CODEWIRE_PLAYWRIGHT_FAILURE_TRACE=1 \
     DEBUG=pw:browser \
     "$PLAYWRIGHT" test --config apps/dashboard/playwright.config.ts \
-      "${project_args[@]}" --retries=0 --forbid-only --reporter=line,json --quiet \
+      "${project_args[@]}" "${shard_args[@]}" --retries=0 --forbid-only --reporter=line,json --quiet \
       --output="$work/test-results" \
       --workers="${CODEWIRE_DESIGN_FIXTURE_WORKERS:-8}"
 ) || status=$?
