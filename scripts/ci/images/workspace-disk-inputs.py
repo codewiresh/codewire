@@ -20,10 +20,13 @@ files and directories, into a new directory.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -123,9 +126,30 @@ def add(archive, path, name, file_mode):
 
 def write_tar(output, members):
     require(not os.path.lexists(output), f"{output} already exists")
-    with tarfile.open(output, "x", format=tarfile.PAX_FORMAT) as archive:
-        for path, name, file_mode in members:
-            add(archive, path, name, file_mode)
+    if str(output).endswith(".gz"):
+        pigz = shutil.which("pigz")
+        if pigz is not None:
+            with open(output, "xb") as raw:
+                proc = subprocess.Popen([pigz, "-1", "-n", "-c"], stdin=subprocess.PIPE, stdout=raw)
+                assert proc.stdin is not None
+                try:
+                    with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as archive:
+                        for path, name, file_mode in members:
+                            add(archive, path, name, file_mode)
+                finally:
+                    proc.stdin.close()
+                rc = proc.wait()
+                require(rc == 0, f"pigz exited with status {rc}")
+        else:
+            with open(output, "xb") as raw:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as gz:
+                    with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as archive:
+                        for path, name, file_mode in members:
+                            add(archive, path, name, file_mode)
+    else:
+        with tarfile.open(output, "x", format=tarfile.PAX_FORMAT) as archive:
+            for path, name, file_mode in members:
+                add(archive, path, name, file_mode)
     return sha256_file(output)
 
 
@@ -145,7 +169,8 @@ def unpack(tar, digest, output, allowed):
     require(sha256_file(tar) == digest, "the tar is not the one the job output names")
     require(not os.path.lexists(output), f"{output} already exists")
     output.mkdir(mode=0o700)
-    with tarfile.open(tar, "r:") as archive:
+    tar_mode = "r:gz" if str(tar).endswith(".gz") else "r:"
+    with tarfile.open(tar, tar_mode) as archive:
         members = archive.getmembers()
         names = [member.name for member in members]
         require(len(names) == len(set(names)), "the tar names a member twice")

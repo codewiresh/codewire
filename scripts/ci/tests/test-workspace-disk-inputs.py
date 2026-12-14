@@ -162,6 +162,19 @@ class Disk(Base):
         self.assertEqual(sorted(os.listdir(self.work / "out")), ["config.json", "image.raw", "record.json"])
         self.assertEqual((self.work / "out" / "image.raw").read_bytes(), b"image.raw")
 
+    def test_a_gzipped_disk_round_trips_deterministically(self):
+        directory = self.disk(["config.json", "image.raw", "record.json"])
+        gz1 = self.work / "disk1.tar.gz"
+        gz2 = self.work / "disk2.tar.gz"
+        d1 = wdi.pack_disk(directory, gz1)
+        d2 = wdi.pack_disk(directory, gz2)
+        self.assertEqual(d1, d2)
+        wdi.unpack_disk(gz1, d1, self.work / "out-gz")
+        self.assertEqual(sorted(os.listdir(self.work / "out-gz")), ["config.json", "image.raw", "record.json"])
+        self.assertEqual((self.work / "out-gz" / "image.raw").read_bytes(), b"image.raw")
+        with self.assertRaisesRegex(wdi.Refused, "not the one the job output names"):
+            wdi.unpack_disk(gz1, "0" * 64, self.work / "out-bad")
+
     def test_an_extra_file_is_refused(self):
         directory = self.disk(["config.json", "image.raw", "record.json", "extra"])
         with self.assertRaisesRegex(wdi.Refused, "exactly a built disk's files"):

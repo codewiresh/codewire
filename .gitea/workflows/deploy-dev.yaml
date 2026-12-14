@@ -1339,19 +1339,20 @@ jobs:
         id: handback
         run: |
           set -euo pipefail
+          # Write a fast level-1 .tar.gz so actions-upload-artifact skips its
+          # single-threaded Node.js on-disk gzip pass (gzipExemptFileExtensions).
           sha256="$(python3 -I scripts/ci/images/workspace-disk-inputs.py pack-disk \
-            --dir "$DISK_WORK/disk" --output "$DISK_WORK/handback/disk.tar")"
+            --dir "$DISK_WORK/disk" --output "$DISK_WORK/handback/disk.tar.gz")"
           echo "sha256=$sha256" >>"$GITHUB_OUTPUT"
 
       - name: Hand the disk back
         uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
         env:
-          # The upload gzips the disk into a file in os.tmpdir() first. The
-          # runner's /tmp is a 1Gi emptyDir, and filling it evicts the runner.
+          # Keep any action temp files on /work rather than the 1Gi /tmp emptyDir.
           TMPDIR: ${{ env.DISK_WORK }}/upload-tmp
         with:
           name: workspace-disk-${{ github.run_id }}
-          path: ${{ env.DISK_WORK }}/handback/disk.tar
+          path: ${{ env.DISK_WORK }}/handback/disk.tar.gz
           if-no-files-found: error
           retention-days: 1
 
@@ -1395,7 +1396,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I scripts/ci/images/workspace-disk-inputs.py unpack-disk \
-            --tar "$GITHUB_WORKSPACE/.local-runtime/disk-received/disk.tar" --sha256 "$DISK_SHA256" \
+            --tar "$GITHUB_WORKSPACE/.local-runtime/disk-received/disk.tar.gz" --sha256 "$DISK_SHA256" \
             --output "$GITHUB_WORKSPACE/.local-runtime/workspace-disk-context"
           rm -rf -- "$GITHUB_WORKSPACE/.local-runtime/disk-received"
 
