@@ -2073,6 +2073,9 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "billing_top_ups:cascade",
             // Managed browser session metadata goes with its organization (0112, #7566).
             "browser_sessions:cascade",
+            // Build cache configuration and OIDC rules go with their organization (0124, #5935).
+            "cache_oidc_rules:cascade",
+            "cache_org_configs:cascade",
             // Sandbox checkpoints hold cluster VolumeSnapshot objects and are
             // deleted during Sandbox and organization teardown (0099, #6819).
             "environment_checkpoints:no_action",

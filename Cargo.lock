@@ -1517,6 +1517,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "codewire-cache"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-credential-types",
+ "aws-sigv4",
+ "aws-smithy-runtime-api",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "codewire-egress-policy",
+ "codewire-server-core",
+ "codewire-workspace-hack",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "rand 0.8.6",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "codewire-cli"
 version = "0.1.0"
 dependencies = [
@@ -9068,7 +9107,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

@@ -480,6 +480,8 @@ enum Command {
         long_about = IDENTITY_LONG_ABOUT
     )]
     Identity(IdentityArgs),
+    #[command(about = "Manage organization build cache OIDC rules and scopes")]
+    Cache(CacheArgs),
     #[command(
         about = "Manage network policies: which destinations an environment may reach",
         long_about = "Manage network policies: which destinations an environment may reach.\n\nA network policy is named and reusable, and every edit makes a new revision. `open` (every public destination on any TCP port, the default), `web` (every public destination on TCP 22, 80 and 443) and `locked` (nothing) are built in. This is not `cw network`, which manages Mesh networks."
@@ -1025,6 +1027,7 @@ where
         Command::Secrets(args) => handle_secrets_command(&globals, args).await,
         Command::Credentials(args) => handle_credentials_command(&globals, args).await,
         Command::Identity(args) => handle_identity_command(&globals, args).await,
+        Command::Cache(args) => handle_cache_command(&globals, args).await,
         Command::Policy(args) => handle_policy_command(&globals, args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Proxy(args) => handle_proxy_command(&globals, args).await,

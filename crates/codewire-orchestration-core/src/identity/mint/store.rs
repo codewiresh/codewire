@@ -106,6 +106,11 @@ pub(crate) trait MintStore: Send + Sync {
         audience: &str,
     ) -> Result<Option<Registration>, MintStoreUnavailable>;
 
+    async fn cache_org_policy_version(
+        &self,
+        org_id: &str,
+    ) -> Result<Option<i64>, MintStoreUnavailable>;
+
     async fn record(&self, record: &MintRecord) -> Result<(), MintStoreUnavailable>;
 }
 
@@ -272,6 +277,19 @@ impl MintStore for PgMintStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(unavailable("registration lookup"))
+    }
+
+    async fn cache_org_policy_version(
+        &self,
+        org_id: &str,
+    ) -> Result<Option<i64>, MintStoreUnavailable> {
+        sqlx::query_scalar(
+            "SELECT policy_version FROM cache_org_configs WHERE org_id = $1 AND enabled = true",
+        )
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable("cache org config lookup"))
     }
 
     async fn record(&self, record: &MintRecord) -> Result<(), MintStoreUnavailable> {

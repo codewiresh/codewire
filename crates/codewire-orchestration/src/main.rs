@@ -1186,6 +1186,10 @@ async fn main() -> anyhow::Result<()> {
             connect_auth.clone(),
         )
         .with_unary_connect_routes_auth(
+            codewire_orchestration::connect::cache::router(pool.clone()),
+            connect_auth.clone(),
+        )
+        .with_unary_connect_routes_auth(
             tailscale_connections_router(&api_state, identity.as_ref(), identity_enabled),
             connect_auth.clone(),
         )

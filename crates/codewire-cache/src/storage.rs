@@ -1,0 +1,233 @@
+//! Stateless Slice 1 object storage abstraction: in-memory store for tests and
+//! SigV4-signed R2/S3 HTTP client for production/Dev (docs/dev/BUILD-CACHE.md).
+
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
+use aws_sigv4::sign::v4;
+use bytes::Bytes;
+use thiserror::Error;
+
+use crate::config::S3Config;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("object not found")]
+    NotFound,
+    #[error("storage backend error: {0}")]
+    Backend(String),
+}
+
+#[async_trait]
+pub trait ObjectStore: Send + Sync {
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StorageError>;
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, StorageError>;
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError>;
+}
+
+/// In-memory object store for deterministic unit and integration tests.
+#[derive(Default)]
+pub struct MemoryObjectStore {
+    objects: RwLock<HashMap<String, Bytes>>,
+}
+
+impl MemoryObjectStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        let guard = self
+            .objects
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.keys().cloned().collect()
+    }
+}
+
+#[async_trait]
+impl ObjectStore for MemoryObjectStore {
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StorageError> {
+        let guard = self
+            .objects
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.get(key).map(|b| ObjectMeta {
+            size_bytes: b.len() as u64,
+        }))
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, StorageError> {
+        let guard = self
+            .objects
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.get(key).cloned())
+    }
+
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError> {
+        let mut guard = self
+            .objects
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key.to_owned(), body);
+        Ok(())
+    }
+}
+
+/// SigV4-signed Cloudflare R2 / S3 object store (path-style addressing).
+pub struct S3ObjectStore {
+    config: S3Config,
+    client: reqwest::Client,
+}
+
+impl S3ObjectStore {
+    pub fn new(config: S3Config) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        Ok(Self { config, client })
+    }
+
+    fn object_url(&self, key: &str) -> String {
+        format!(
+            "{}/{}/{}",
+            self.config.endpoint.trim_end_matches('/'),
+            self.config.bucket,
+            key.trim_start_matches('/')
+        )
+    }
+
+    fn sign_request(
+        &self,
+        method: &str,
+        url: &str,
+        body: &[u8],
+    ) -> Result<reqwest::header::HeaderMap, StorageError> {
+        let identity = Credentials::new(
+            self.config.access_key_id.clone(),
+            self.config.secret_access_key.clone(),
+            None,
+            None,
+            "codewire-cache",
+        )
+        .into();
+        let signing_params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.config.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(SigningSettings::default())
+            .build()
+            .map_err(|e| StorageError::Backend(e.to_string()))?
+            .into();
+
+        let signable = SignableRequest::new(
+            method,
+            url,
+            std::iter::empty::<(&str, &str)>(),
+            SignableBody::Bytes(body),
+        )
+        .map_err(|e| StorageError::Backend(e.to_string()))?;
+
+        let (instructions, _) = sign(signable, &signing_params)
+            .map_err(|e| StorageError::Backend(e.to_string()))?
+            .into_parts();
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in instructions.headers() {
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| StorageError::Backend(e.to_string()))?;
+            let header_value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|e| StorageError::Backend(e.to_string()))?;
+            headers.append(header_name, header_value);
+        }
+        Ok(headers)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for S3ObjectStore {
+    async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StorageError> {
+        let url = self.object_url(key);
+        let headers = self.sign_request("HEAD", &url, b"")?;
+        let resp = self
+            .client
+            .head(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(StorageError::Backend(format!(
+                "s3 HEAD failed: {}",
+                resp.status()
+            )));
+        }
+        let size_bytes = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(Some(ObjectMeta { size_bytes }))
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, StorageError> {
+        let url = self.object_url(key);
+        let headers = self.sign_request("GET", &url, b"")?;
+        let resp = self
+            .client
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(StorageError::Backend(format!(
+                "s3 GET failed: {}",
+                resp.status()
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        Ok(Some(bytes))
+    }
+
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError> {
+        let url = self.object_url(key);
+        let headers = self.sign_request("PUT", &url, &body)?;
+        let resp = self
+            .client
+            .put(&url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(StorageError::Backend(format!(
+                "s3 PUT failed: {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,56 @@
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use codewire_cache::config::CacheConfig;
+use codewire_cache::jwks::HttpJwksProvider;
+use codewire_cache::policy::{CachedPolicyStore, PgPolicyStore};
+use codewire_cache::routes::{CacheAppState, build_router};
+use codewire_cache::storage::S3ObjectStore;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .json()
+        .init();
+
+    let cfg = CacheConfig::from_env().context("load codewire-cache config")?;
+    let pool = codewire_server_core::db::checked_pool_options()
+        .max_connections(8)
+        .min_connections(0)
+        .connect_lazy(&cfg.database_url)
+        .context("create postgres pool")?;
+
+    let policy = Arc::new(CachedPolicyStore::new(
+        Arc::new(PgPolicyStore::new(pool)),
+        Duration::from_secs(cfg.policy_cache_ttl_secs),
+    ));
+    let jwks = Arc::new(HttpJwksProvider::new(cfg.allowlisted_issuers.clone()));
+    let storage = Arc::new(S3ObjectStore::new(cfg.s3.clone()).context("init S3 object store")?);
+
+    let state = Arc::new(CacheAppState {
+        cache_origin: cfg.cache_origin.clone(),
+        identity_issuer_base: cfg.identity_issuer_base.clone(),
+        max_object_bytes: cfg.max_object_bytes,
+        policy,
+        jwks,
+        signer: cfg.signing_keys,
+        storage,
+    });
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(cfg.listen_addr)
+        .await
+        .with_context(|| format!("bind {}", cfg.listen_addr))?;
+    tracing::info!(addr = %cfg.listen_addr, origin = %cfg.cache_origin, "codewire-cache listening");
+    axum::serve(listener, app)
+        .await
+        .context("serve codewire-cache")?;
+    Ok(())
+}

@@ -57,7 +57,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
     HelpSection::full(
         "Account and organization",
         &[
-            "server", "logout", "whoami", "auth", "org", "identity", "api-keys", "cost",
+            "server", "logout", "whoami", "auth", "org", "identity", "cache", "api-keys", "cost",
         ],
     ),
     HelpSection::full("Session controls", &["send", "wait", "interrupt", "steer"]),

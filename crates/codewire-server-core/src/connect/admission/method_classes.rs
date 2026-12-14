@@ -329,6 +329,15 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     // Local identity tokens are minted only for a person's own sign-in.
     ("/codewire.v1.SandboxIdentityService/MintLocalIdentityToken", NeverKey),
 
+    // Organization build cache OIDC rules and enablement control which external
+    // CI issuers can read/write scoped caches (#5935).
+    ("/codewire.v1.CacheService/GetCacheConfig", EveryKey),
+    ("/codewire.v1.CacheService/UpdateCacheConfig", Needs(P::ManageSecrets)),
+    ("/codewire.v1.CacheService/CreateCacheOidcRule", Needs(P::ManageSecrets)),
+    ("/codewire.v1.CacheService/ListCacheOidcRules", EveryKey),
+    ("/codewire.v1.CacheService/DeleteCacheOidcRule", Needs(P::ManageSecrets)),
+    ("/codewire.v1.CacheService/PurgeCacheScope", Needs(P::ManageSecrets)),
+
     ("/codewire.v1.CheckpointService/CreateCheckpoint", Needs(P::WriteSnapshots)),
     ("/codewire.v1.CheckpointService/ListCheckpoints", EveryKey),
     ("/codewire.v1.CheckpointService/GetCheckpoint", EveryKey),

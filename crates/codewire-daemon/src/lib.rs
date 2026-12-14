@@ -12,6 +12,8 @@ pub mod app_ports;
 pub(crate) mod assistant_channels;
 pub mod auth_rotation;
 mod browser;
+#[cfg(all(unix, feature = "cache-proxy"))]
+pub mod cache_proxy;
 #[cfg(target_os = "linux")]
 pub mod claude_home;
 pub mod client;

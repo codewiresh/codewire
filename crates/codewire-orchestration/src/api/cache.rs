@@ -1,0 +1,557 @@
+//! Organization Build Cache configuration, external CI OIDC rules, and scope
+//! purge control plane (docs/dev/BUILD-CACHE.md, #5935).
+
+use std::collections::BTreeMap;
+
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
+use codewire_server_core::auth::AuthUser;
+use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
+use codewire_server_core::{AppError, AppResult};
+use sqlx::PgPool;
+use url::{Host, Url};
+
+use super::environments::{coded, coded_owned};
+
+const DEFAULT_QUOTA_BYTES: i64 = 25 * 1024 * 1024 * 1024;
+const DEFAULT_PROTECTED_RESERVE_PCT: i32 = 50;
+const DEFAULT_TTL_DAYS: i32 = 14;
+const DEFAULT_MAX_TTL_SECS: i32 = 1800;
+const PROTECTED_SCOPES: &[&str] = &["main", "release"];
+const ALLOWED_PROTOCOLS: &[&str] = &["webdav", "cas"];
+const REPO_PIN_CLAIMS: &[&str] = &[
+    "repository",
+    "repository_id",
+    "repository_owner",
+    "repository_owner_id",
+];
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CacheOrgConfigRow {
+    pub org_id: String,
+    pub enabled: bool,
+    pub quota_bytes: i64,
+    pub protected_reserve_pct: i32,
+    pub default_ttl_days: i32,
+    pub policy_version: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CacheOidcRuleRow {
+    pub id: String,
+    pub org_id: String,
+    pub priority: i32,
+    pub name: String,
+    pub issuer: String,
+    pub match_claims: sqlx::types::Json<BTreeMap<String, String>>,
+    pub read_scopes: Vec<String>,
+    pub write_scope_template: Option<String>,
+    pub allowed_protocols: Vec<String>,
+    pub max_ttl_secs: i32,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateCacheConfigInput {
+    pub enabled: Option<bool>,
+    pub quota_bytes: Option<i64>,
+    pub protected_reserve_pct: Option<i32>,
+    pub default_ttl_days: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateCacheOidcRuleInput {
+    pub priority: i32,
+    pub name: String,
+    pub issuer: String,
+    pub match_claims: BTreeMap<String, String>,
+    pub read_scopes: Vec<String>,
+    pub write_scope_template: Option<String>,
+    pub allowed_protocols: Vec<String>,
+    pub max_ttl_secs: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PurgeCacheScopeResult {
+    pub deleted_objects: i64,
+    pub policy_version: i64,
+}
+
+fn invalid(code: &'static str, message: impl Into<String>) -> AppError {
+    coded_owned(StatusCode::BAD_REQUEST, code, message.into())
+}
+
+async fn require_org_member(pool: &PgPool, user: &AuthUser, org_id: &str) -> AppResult<String> {
+    user_org_role(pool, user, org_id).await?.ok_or_else(|| {
+        coded(
+            StatusCode::NOT_FOUND,
+            "org_not_found",
+            "organization not found",
+        )
+    })
+}
+
+async fn require_org_admin(pool: &PgPool, user: &AuthUser, org_id: &str) -> AppResult<()> {
+    let role = require_org_member(pool, user, org_id).await?;
+    if can_admin(&role, &user_assignments(pool, org_id, &user.user_id).await?) {
+        return Ok(());
+    }
+    Err(coded(
+        StatusCode::FORBIDDEN,
+        "not_cache_admin",
+        "only an organization owner or admin can manage build cache settings",
+    ))
+}
+
+pub fn validate_scope_name(scope: &str) -> Result<(), String> {
+    if scope.is_empty() || scope.len() > 64 {
+        return Err("scope must be 1 to 64 characters".to_owned());
+    }
+    if scope.starts_with('/')
+        || scope.ends_with('/')
+        || scope.contains("//")
+        || scope.contains("..")
+    {
+        return Err(
+            "scope must not contain leading, trailing, or consecutive slashes or '..'".to_owned(),
+        );
+    }
+    let mut chars = scope.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Err("scope must start with a lowercase letter or digit".to_owned());
+    }
+    if !chars
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return Err(
+            "scope may only contain lowercase letters, digits, '.', '_', '-', and '/'".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+pub fn is_protected_scope(scope: &str) -> bool {
+    PROTECTED_SCOPES.contains(&scope)
+}
+
+fn validate_issuer(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed).map_err(|_| "issuer must be a valid https URL".to_owned())?;
+    let dns_host = matches!(url.host(), Some(Host::Domain(host)) if host.contains('.'));
+    if url.scheme() != "https"
+        || !dns_host
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "issuer must be an https URL with a DNS host and no credentials, query, or fragment"
+                .to_owned(),
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+pub fn validate_oidc_rule(input: &CreateCacheOidcRuleInput) -> Result<String, String> {
+    if input.priority < 0 {
+        return Err("priority must be >= 0".to_owned());
+    }
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err("rule name must be 1 to 128 characters".to_owned());
+    }
+    let issuer = validate_issuer(&input.issuer)?;
+
+    // Every rule must pin at least one repository or owner claim without wildcards.
+    let has_repo_pin = REPO_PIN_CLAIMS.iter().any(|key| {
+        input
+            .match_claims
+            .get(*key)
+            .map(|value| {
+                let v = value.trim();
+                !v.is_empty() && !v.contains('*')
+            })
+            .unwrap_or(false)
+    });
+    if !has_repo_pin {
+        return Err(
+            "match_claims must pin at least one of repository, repository_id, repository_owner, or repository_owner_id without wildcards"
+                .to_owned(),
+        );
+    }
+
+    for scope in &input.read_scopes {
+        validate_scope_name(scope)?;
+    }
+
+    if let Some(template) = input
+        .write_scope_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if template.contains("${pr}") {
+            let sample = template.replace("${pr}", "1");
+            validate_scope_name(&sample)?;
+            if is_protected_scope(&sample) {
+                return Err("write_scope_template must not resolve to a protected scope".to_owned());
+            }
+        } else {
+            validate_scope_name(template)?;
+            if is_protected_scope(template) {
+                let ref_val = input
+                    .match_claims
+                    .get("ref")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let ref_type = input
+                    .match_claims
+                    .get("ref_type")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let event_name = input
+                    .match_claims
+                    .get("event_name")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if ref_val.is_empty() || ref_val.contains('*') {
+                    return Err(
+                        "rules writing to a protected scope must pin an exact ref claim".to_owned(),
+                    );
+                }
+                if ref_type.is_empty() || ref_type.contains('*') {
+                    return Err("rules writing to a protected scope must pin ref_type".to_owned());
+                }
+                if event_name.is_empty() || event_name.contains('*') {
+                    return Err("rules writing to a protected scope must pin event_name".to_owned());
+                }
+                if event_name == "pull_request_target" {
+                    return Err("pull_request_target is forbidden on protected scopes".to_owned());
+                }
+                if event_name == "workflow_dispatch" {
+                    let wf = input
+                        .match_claims
+                        .get("workflow_ref")
+                        .map(String::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if wf.is_empty() || wf.contains('*') {
+                        return Err(
+                            "workflow_dispatch on a protected scope must pin workflow_ref"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if input.allowed_protocols.is_empty() {
+        return Err("allowed_protocols must not be empty".to_owned());
+    }
+    for protocol in &input.allowed_protocols {
+        if !ALLOWED_PROTOCOLS.contains(&protocol.as_str()) {
+            return Err(format!("unsupported cache protocol: {protocol}"));
+        }
+    }
+    if !(60..=3600).contains(&input.max_ttl_secs) {
+        return Err("max_ttl_secs must be between 60 and 3600".to_owned());
+    }
+
+    Ok(issuer)
+}
+
+pub async fn get_cache_config(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+) -> AppResult<CacheOrgConfigRow> {
+    require_org_member(pool, user, org_id).await?;
+    let row: Option<CacheOrgConfigRow> = sqlx::query_as(
+        "SELECT org_id, enabled, quota_bytes, protected_reserve_pct, \
+                default_ttl_days, policy_version, updated_at \
+           FROM cache_org_configs WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or_else(|| CacheOrgConfigRow {
+        org_id: org_id.to_owned(),
+        enabled: false,
+        quota_bytes: DEFAULT_QUOTA_BYTES,
+        protected_reserve_pct: DEFAULT_PROTECTED_RESERVE_PCT,
+        default_ttl_days: DEFAULT_TTL_DAYS,
+        policy_version: 1,
+        updated_at: Utc::now(),
+    }))
+}
+
+pub async fn update_cache_config(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    input: UpdateCacheConfigInput,
+) -> AppResult<CacheOrgConfigRow> {
+    require_org_admin(pool, user, org_id).await?;
+    if let Some(quota) = input.quota_bytes
+        && quota < 0
+    {
+        return Err(invalid("invalid_quota", "quota_bytes must be >= 0"));
+    }
+    if let Some(pct) = input.protected_reserve_pct
+        && !(0..=100).contains(&pct)
+    {
+        return Err(invalid(
+            "invalid_protected_reserve_pct",
+            "protected_reserve_pct must be between 0 and 100",
+        ));
+    }
+    if let Some(days) = input.default_ttl_days
+        && !(1..=365).contains(&days)
+    {
+        return Err(invalid(
+            "invalid_default_ttl_days",
+            "default_ttl_days must be between 1 and 365",
+        ));
+    }
+
+    let row: CacheOrgConfigRow = sqlx::query_as(
+        r#"INSERT INTO cache_org_configs
+               (org_id, enabled, quota_bytes, protected_reserve_pct, default_ttl_days, policy_version, updated_at)
+           VALUES ($1, COALESCE($2, false), COALESCE($3, $6), COALESCE($4, $7), COALESCE($5, $8), 1, now())
+           ON CONFLICT (org_id) DO UPDATE SET
+               enabled = COALESCE($2, cache_org_configs.enabled),
+               quota_bytes = COALESCE($3, cache_org_configs.quota_bytes),
+               protected_reserve_pct = COALESCE($4, cache_org_configs.protected_reserve_pct),
+               default_ttl_days = COALESCE($5, cache_org_configs.default_ttl_days),
+               policy_version = cache_org_configs.policy_version + 1,
+               updated_at = now()
+           RETURNING org_id, enabled, quota_bytes, protected_reserve_pct,
+                     default_ttl_days, policy_version, updated_at"#,
+    )
+    .bind(org_id)
+    .bind(input.enabled)
+    .bind(input.quota_bytes)
+    .bind(input.protected_reserve_pct)
+    .bind(input.default_ttl_days)
+    .bind(DEFAULT_QUOTA_BYTES)
+    .bind(DEFAULT_PROTECTED_RESERVE_PCT)
+    .bind(DEFAULT_TTL_DAYS)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row)
+}
+
+pub async fn create_cache_oidc_rule(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    mut input: CreateCacheOidcRuleInput,
+) -> AppResult<CacheOidcRuleRow> {
+    require_org_admin(pool, user, org_id).await?;
+    if input.allowed_protocols.is_empty() {
+        input.allowed_protocols = vec!["webdav".to_owned(), "cas".to_owned()];
+    }
+    if input.max_ttl_secs == 0 {
+        input.max_ttl_secs = DEFAULT_MAX_TTL_SECS;
+    }
+    let issuer = validate_oidc_rule(&input)
+        .map_err(|message| invalid("invalid_cache_oidc_rule", message))?;
+    let write_scope = input
+        .write_scope_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rule_id = uuid::Uuid::new_v4().to_string();
+
+    let mut tx = pool.begin().await?;
+    let row: CacheOidcRuleRow = sqlx::query_as(
+        r#"INSERT INTO cache_oidc_rules
+               (id, org_id, priority, name, issuer, match_claims, read_scopes,
+                write_scope_template, allowed_protocols, max_ttl_secs, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           RETURNING id, org_id, priority, name, issuer, match_claims, read_scopes,
+                     write_scope_template, allowed_protocols, max_ttl_secs, created_by, created_at"#,
+    )
+    .bind(&rule_id)
+    .bind(org_id)
+    .bind(input.priority)
+    .bind(input.name.trim())
+    .bind(&issuer)
+    .bind(sqlx::types::Json(&input.match_claims))
+    .bind(&input.read_scopes)
+    .bind(&write_scope)
+    .bind(&input.allowed_protocols)
+    .bind(input.max_ttl_secs)
+    .bind(&user.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| {
+        if let sqlx::Error::Database(ref db_err) = error
+            && db_err.constraint() == Some("cache_oidc_rules_org_name_key")
+        {
+            return coded(
+                StatusCode::CONFLICT,
+                "cache_oidc_rule_exists",
+                "a cache OIDC rule with that name already exists in this organization",
+            );
+        }
+        AppError::from(error)
+    })?;
+
+    sqlx::query(
+        "UPDATE cache_org_configs SET policy_version = policy_version + 1, updated_at = now() \
+         WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(row)
+}
+
+pub async fn list_cache_oidc_rules(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+) -> AppResult<Vec<CacheOidcRuleRow>> {
+    require_org_member(pool, user, org_id).await?;
+    let rows: Vec<CacheOidcRuleRow> = sqlx::query_as(
+        "SELECT id, org_id, priority, name, issuer, match_claims, read_scopes, \
+                write_scope_template, allowed_protocols, max_ttl_secs, created_by, created_at \
+           FROM cache_oidc_rules \
+          WHERE org_id = $1 \
+          ORDER BY priority ASC, id ASC",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn delete_cache_oidc_rule(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    rule_id: &str,
+) -> AppResult<bool> {
+    require_org_admin(pool, user, org_id).await?;
+    let mut tx = pool.begin().await?;
+    let affected = sqlx::query("DELETE FROM cache_oidc_rules WHERE org_id = $1 AND id = $2")
+        .bind(org_id)
+        .bind(rule_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if affected > 0 {
+        sqlx::query(
+            "UPDATE cache_org_configs SET policy_version = policy_version + 1, updated_at = now() \
+             WHERE org_id = $1",
+        )
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(affected > 0)
+}
+
+pub async fn purge_cache_scope(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    scope: &str,
+    _prefix: &str,
+) -> AppResult<PurgeCacheScopeResult> {
+    require_org_admin(pool, user, org_id).await?;
+    validate_scope_name(scope).map_err(|message| invalid("invalid_scope", message))?;
+
+    let policy_version: i64 = sqlx::query_scalar(
+        r#"INSERT INTO cache_org_configs (org_id, policy_version, updated_at)
+           VALUES ($1, 2, now())
+           ON CONFLICT (org_id) DO UPDATE SET
+               policy_version = cache_org_configs.policy_version + 1,
+               updated_at = now()
+           RETURNING policy_version"#,
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(PurgeCacheScopeResult {
+        deleted_objects: 0,
+        policy_version,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_rule() -> CreateCacheOidcRuleInput {
+        CreateCacheOidcRuleInput {
+            priority: 10,
+            name: "main-ci".to_owned(),
+            issuer: "https://token.actions.githubusercontent.com".to_owned(),
+            match_claims: BTreeMap::from([
+                ("repository".to_owned(), "codewire/codewire".to_owned()),
+                ("ref".to_owned(), "refs/heads/main".to_owned()),
+                ("ref_type".to_owned(), "branch".to_owned()),
+                ("event_name".to_owned(), "push".to_owned()),
+            ]),
+            read_scopes: vec!["main".to_owned()],
+            write_scope_template: Some("main".to_owned()),
+            allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned()],
+            max_ttl_secs: 1800,
+        }
+    }
+
+    #[test]
+    fn valid_main_and_pr_rules_pass() {
+        assert!(validate_oidc_rule(&base_rule()).is_ok());
+
+        let mut pr = base_rule();
+        pr.name = "pr-ci".to_owned();
+        pr.match_claims.remove("ref");
+        pr.match_claims.remove("ref_type");
+        pr.match_claims
+            .insert("event_name".to_owned(), "pull_request".to_owned());
+        pr.write_scope_template = Some("pr/${pr}".to_owned());
+        assert!(validate_oidc_rule(&pr).is_ok());
+    }
+
+    #[test]
+    fn unsafe_rules_are_refused() {
+        // Missing repo pin
+        let mut no_repo = base_rule();
+        no_repo.match_claims.remove("repository");
+        assert!(validate_oidc_rule(&no_repo).is_err());
+
+        // pull_request_target on protected scope
+        let mut prt = base_rule();
+        prt.match_claims
+            .insert("event_name".to_owned(), "pull_request_target".to_owned());
+        assert!(validate_oidc_rule(&prt).is_err());
+
+        // workflow_dispatch without workflow_ref on protected scope
+        let mut wd = base_rule();
+        wd.match_claims
+            .insert("event_name".to_owned(), "workflow_dispatch".to_owned());
+        assert!(validate_oidc_rule(&wd).is_err());
+
+        // Missing ref on protected scope
+        let mut no_ref = base_rule();
+        no_ref.match_claims.remove("ref");
+        assert!(validate_oidc_rule(&no_ref).is_err());
+    }
+}

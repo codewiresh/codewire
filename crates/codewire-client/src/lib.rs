@@ -32,7 +32,7 @@ use std::sync::Arc;
 pub use codewire::*;
 
 use codewire_proto::codewire::console::v1::BillingServiceClient;
-use codewire_proto::codewire::v1::MeshPeerServiceClient;
+use codewire_proto::codewire::v1::{CacheServiceClient, MeshPeerServiceClient};
 
 #[cfg(feature = "desktop-keyring")]
 pub use auth::KeyringCredentialStore;
@@ -51,22 +51,26 @@ pub use codewire_proto::codewire::console::v1::{
     UsageSummary,
 };
 pub use codewire_proto::codewire::v1::{
-    CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
-    EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
-    EnvironmentCredentialPlaceholder, EnvironmentCredentialPlaceholdersRequest,
-    EnvironmentCredentialPlaceholdersResponse, ExecMeshPeerCommandRequest,
-    ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse,
+    CacheOidcRule, CacheOrgConfig, CompleteLocalMeshPeerTaskRequest,
+    CompleteLocalMeshPeerTaskResponse, CreateCacheOidcRuleRequest, CreateCacheOidcRuleResponse,
+    DeleteCacheOidcRuleRequest, DeleteCacheOidcRuleResponse, EnvironmentBoundSecretsRequest,
+    EnvironmentBoundSecretsResponse, EnvironmentCredentialPlaceholder,
+    EnvironmentCredentialPlaceholdersRequest, EnvironmentCredentialPlaceholdersResponse,
+    ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetCacheConfigRequest,
+    GetCacheConfigResponse, GetMeshMessageRequest, GetMeshMessageResponse,
     GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest,
     HeartbeatLocalMeshPeerResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse,
-    ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse,
-    LocalBootBinding, LocalBootBoundSecret, LocalBootBoundSecrets, LocalMeshDeliverManagedResult,
+    ListCacheOidcRulesRequest, ListCacheOidcRulesResponse, ListMeshPeersRequest,
+    ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, LocalBootBinding,
+    LocalBootBoundSecret, LocalBootBoundSecrets, LocalMeshDeliverManagedResult,
     LocalMeshDeliverManagedTask, LocalMeshDeliverReplyResult, LocalMeshDeliverReplyTask,
     LocalMeshExecCommandTask, LocalMeshLaunchSessionTask, LocalMeshPeerTask,
     LocalMeshReadManagedRecordResult, LocalMeshReadManagedRecordTask, LocalMeshSendTerminalResult,
     LocalMeshSendTerminalTask, MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer,
     MeshPeerMessage, MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest,
-    PollLocalMeshPeerTaskResponse, ReadSelfInboxRequest, ReadSelfInboxResponse,
-    SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest,
+    PollLocalMeshPeerTaskResponse, PurgeCacheScopeRequest, PurgeCacheScopeResponse,
+    ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse,
+    UpdateCacheConfigRequest, UpdateCacheConfigResponse, UpdateMeshNetworkPolicyRequest,
     UpdateMeshNetworkPolicyResponse, complete_local_mesh_peer_task_request, local_mesh_peer_task,
 };
 pub use coordinator::{
@@ -161,6 +165,15 @@ impl CodewireClient {
         &self,
     ) -> Result<MeshPeerServiceClient<ReqwestConnectTransport>, ClientError> {
         Ok(MeshPeerServiceClient::new(
+            self.sdk.transport(),
+            self.sdk.config().connect_config()?,
+        ))
+    }
+
+    pub fn cache_service(
+        &self,
+    ) -> Result<CacheServiceClient<ReqwestConnectTransport>, ClientError> {
+        Ok(CacheServiceClient::new(
             self.sdk.transport(),
             self.sdk.config().connect_config()?,
         ))

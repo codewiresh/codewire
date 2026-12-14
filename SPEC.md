@@ -115,6 +115,23 @@ values stay in the existing credential delivery path.
 The [Automations journey](docs/journeys/automations.md) covers the first run,
 the organization switch, and the scheduled launch boundary (#6750).
 
+### Build Cache
+
+Target, not shipped (#5935): **Codewire Cache** is an organization-isolated,
+trust-scoped remote build cache shared across Cloud Sandboxes, Local VMs, and
+external CI pipelines. Every organization starts with Cache disabled until
+explicitly enabled (`cache_org_configs.enabled`). Authenticated sessions receive
+an ordered `read_scopes` list and at most one `write_scope` so untrusted
+callers (PRs, dev sandboxes, agents) read `main` read-only and write only to
+isolated scopes (`pr/<n>`, `sandbox/<env_id>`, `user/<uid>`). Sandboxes
+authenticate via the built-in platform Sandbox OIDC audience
+`{CODEWIRE_CACHE_ORIGIN}/orgs/{org_id}` through a lightweight `127.0.0.1`
+loopback proxy in `codewire-daemon`, keeping bucket credentials out of guests
+and preserving `SANDBOX-IDENTITY.md`'s self-domain guard.
+
+The contract is in [docs/dev/BUILD-CACHE.md](docs/dev/BUILD-CACHE.md) and the
+acceptance walk is in [docs/journeys/build-cache.md](docs/journeys/build-cache.md).
+
 ### Environments
 
 An **environment** is the product object: an isolated development machine with

@@ -119,6 +119,7 @@ impl IdentitySigner for TransitKeyClient {
 /// Minting for one orchestration replica.
 pub struct IdentityMinting {
     issuer_base: IssuerBase,
+    cache_origin: Option<IssuerBase>,
     trust_domain: TrustDomain,
     signer: Arc<dyn IdentitySigner>,
     store: Arc<dyn MintStore>,
@@ -145,7 +146,8 @@ impl IdentityMinting {
             Arc::new(super::transit_key_client(transit, kube)?),
             Arc::new(PgMintStore::connect_lazy(database_url)?),
             switch,
-        ))
+        )
+        .with_cache_origin(settings.cache_origin.clone()))
     }
 
     pub(crate) fn new(
@@ -157,6 +159,7 @@ impl IdentityMinting {
     ) -> Self {
         Self {
             issuer_base,
+            cache_origin: None,
             trust_domain,
             signer,
             store,
@@ -164,6 +167,45 @@ impl IdentityMinting {
             limits: MintLimits::default(),
             cache: TokenCache::default(),
         }
+    }
+
+    pub(crate) fn with_cache_origin(mut self, cache_origin: Option<IssuerBase>) -> Self {
+        self.cache_origin = cache_origin;
+        self
+    }
+
+    async fn resolve_registration(
+        &self,
+        org_id: &str,
+        audience: &str,
+    ) -> Result<store::Registration, MintRefusal> {
+        // Built-in platform audience for Codewire Cache (`docs/dev/BUILD-CACHE.md`):
+        // `{CODEWIRE_CACHE_ORIGIN}/orgs/{caller_org_id}`. Keeps `AudienceDenylist`
+        // strict for user-registered audiences while allowing enabled orgs to mint
+        // tokens strictly for their own org UUID.
+        if let Some(origin) = &self.cache_origin {
+            let expected = format!("{}/orgs/{org_id}", origin.as_str());
+            if audience == expected {
+                let policy_version = self
+                    .store
+                    .cache_org_policy_version(org_id)
+                    .await
+                    .map_err(|_| MintRefusal::IdentityUnavailable)?
+                    .ok_or(MintRefusal::InvalidTarget)?;
+                return Ok(store::Registration {
+                    visible_groups: None,
+                    lifetime_seconds: 600,
+                    claim_created_by: true,
+                    claim_environment_name: false,
+                    version: policy_version,
+                });
+            }
+        }
+        self.store
+            .registration(org_id, audience)
+            .await
+            .map_err(|_| MintRefusal::IdentityUnavailable)?
+            .ok_or(MintRefusal::InvalidTarget)
     }
 
     #[cfg(test)]
@@ -205,12 +247,7 @@ impl IdentityMinting {
         if sandbox.access_suspended || sandbox.stopped {
             return Err(MintRefusal::IdentityStopped);
         }
-        let registration = self
-            .store
-            .registration(&sandbox.org_id, audience)
-            .await
-            .map_err(|_| MintRefusal::IdentityUnavailable)?
-            .ok_or(MintRefusal::InvalidTarget)?;
+        let registration = self.resolve_registration(&sandbox.org_id, audience).await?;
         let issued_at = now.timestamp();
         let mut active_groups = sandbox.groups.clone();
         let mut max_expires_at: Option<i64> = None;
@@ -357,11 +394,8 @@ impl IdentityMinting {
             return Err(MintRefusal::IdentityStopped);
         }
         let registration = self
-            .store
-            .registration(request.org_id, audience.as_str())
-            .await
-            .map_err(|_| MintRefusal::IdentityUnavailable)?
-            .ok_or(MintRefusal::InvalidTarget)?;
+            .resolve_registration(request.org_id, audience.as_str())
+            .await?;
         let environment_name = request
             .environment_name
             .map(str::trim)

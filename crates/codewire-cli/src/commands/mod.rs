@@ -2063,6 +2063,8 @@ pub(crate) enum OutputFormat {
 }
 
 mod api_keys;
+mod cache;
+pub(crate) use cache::*;
 pub(crate) mod audit;
 mod checkpoint;
 mod collaboration;

@@ -101,6 +101,8 @@ map_token() {
       want "$token" edge-contract workspace-services ;;
     # Billing and admin Connect routes, then the billing wire contract.
     rust_pkg_codewire_billing | rust_pkg_codewire_admin_proto) want "$token" edge-contract integrated ;;
+    # Build Cache Slice 1 is observed on Dev with R2 and Forgejo OIDC (#5935).
+    rust_pkg_codewire_cache) unobserved "$token" 'observed on Dev with R2 and Forgejo OIDC (docs/journeys/build-cache.md)' ;;
     # Internal service TLS: orchestration roots, credential-service, Mesh.
     rust_pkg_codewire_tls) want "$token" edge-contract credentials integrated ;;
     # The coordinator runtime smokes include the Mesh ownership probe.

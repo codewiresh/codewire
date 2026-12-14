@@ -50,6 +50,7 @@ ADD --checksum=sha256:561694715657ff8d3e790fd723de0a5e8be624e95f8b839f171cbafdf3
 FROM kubectl-${TARGETARCH} AS workspace-kubectl
 FROM atmos-${TARGETARCH} AS workspace-atmos
 FROM agy-${TARGETARCH} AS workspace-agy
+FROM sccache-${TARGETARCH} AS workspace-sccache
 
 FROM sccache-${BUILDARCH} AS build-sccache
 FROM protoc-${BUILDARCH} AS build-protoc
@@ -240,7 +241,13 @@ USER root
 ARG TARGETARCH
 COPY --from=workspace-kubectl --chmod=0755 /kubectl /usr/local/bin/kubectl
 COPY --from=workspace-atmos --chmod=0755 /atmos /usr/local/bin/atmos
-RUN kubectl version --client && atmos version
+COPY --from=workspace-sccache /sccache.tar.gz /tmp/sccache.tar.gz
+RUN mkdir /tmp/sccache && \
+    tar -xzf /tmp/sccache.tar.gz --strip-components=1 -C /tmp/sccache && \
+    install -m 0755 /tmp/sccache/sccache /usr/local/bin/sccache && \
+    rm -rf /tmp/sccache /tmp/sccache.tar.gz && \
+    kubectl version --client && atmos version && \
+    test "$(sccache --version)" = 'sccache 0.17.0'
 ARG NODE_VERSION=22.23.4
 ARG GO_VERSION=1.27.4
 

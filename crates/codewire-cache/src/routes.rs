@@ -1,0 +1,324 @@
+//! HTTP routes for `codewire-cache`: health probes, OIDC exchange, WebDAV
+//! (`sccache`), and content-addressed CAS (docs/dev/BUILD-CACHE.md).
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use chrono::Utc;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::jwks::JwksProvider;
+use crate::oidc::{ExchangeDeps, ExchangeError, ExchangeRequest, exchange_oidc_token};
+use crate::policy::CachedPolicyStore;
+use crate::scope::{deterministic_object_key, normalize_webdav_path, validate_sha256_hex};
+use crate::storage::ObjectStore;
+use crate::token::{CacheTokenClaims, SigningKeyRing};
+
+pub struct CacheAppState {
+    pub cache_origin: String,
+    pub identity_issuer_base: Option<String>,
+    pub max_object_bytes: u64,
+    pub policy: Arc<CachedPolicyStore>,
+    pub jwks: Arc<dyn JwksProvider>,
+    pub signer: SigningKeyRing,
+    pub storage: Arc<dyn ObjectStore>,
+}
+
+pub fn build_router(state: Arc<CacheAppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/v1/auth/oidc/exchange", post(handle_oidc_exchange))
+        .route("/v1/webdav/{*path}", any(handle_webdav))
+        .route("/v1/cas/{sha256}", any(handle_cas))
+        .with_state(state)
+}
+
+async fn healthz() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn readyz() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn handle_oidc_exchange(
+    State(state): State<Arc<CacheAppState>>,
+    Json(req): Json<ExchangeRequest>,
+) -> Response {
+    let deps = ExchangeDeps {
+        cache_origin: &state.cache_origin,
+        identity_issuer_base: state.identity_issuer_base.as_deref(),
+        policy: &state.policy,
+        jwks: state.jwks.as_ref(),
+        signer: &state.signer,
+    };
+    match exchange_oidc_token(&deps, req, Utc::now()).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(ExchangeError::InvalidJwt(msg)) => {
+            (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(ExchangeError::Forbidden(msg)) => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(ExchangeError::Internal(msg)) => {
+            tracing::warn!(error = %msg, "oidc exchange failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "internal server error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn authenticate_bearer(
+    state: &CacheAppState,
+    headers: &HeaderMap,
+    required_protocol: &str,
+) -> Result<CacheTokenClaims, StatusCode> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    let claims = state
+        .signer
+        .verify(auth.trim(), Utc::now())
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    if !claims.protocols.iter().any(|p| p == required_protocol) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // Check active org state and policy_version against <= 5 s cache.
+    let org_state = state
+        .policy
+        .org_state_cached(&claims.org_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let Some(org_state) = org_state else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    if !org_state.enabled || org_state.policy_version != claims.policy_version {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    Ok(claims)
+}
+
+async fn read_bounded_body(body: Body, max_bytes: u64) -> Result<Bytes, StatusCode> {
+    let mut stream = body.into_data_stream();
+    let mut buf = Vec::new();
+    while let Some(frame_res) = futures::StreamExt::next(&mut stream).await {
+        let chunk = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
+        let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > max_bytes {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+async fn handle_webdav(
+    State(state): State<Arc<CacheAppState>>,
+    method: Method,
+    headers: HeaderMap,
+    Path(raw_path): Path<String>,
+    body: Body,
+) -> Response {
+    let claims = match authenticate_bearer(&state, &headers, "webdav").await {
+        Ok(claims) => claims,
+        Err(status) => return status.into_response(),
+    };
+
+    if method.as_str() == "MKCOL" {
+        if claims.write_scope.is_none() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return StatusCode::CREATED.into_response();
+    }
+
+    let Ok(norm_path) = normalize_webdav_path(&raw_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+
+    match method {
+        Method::HEAD => {
+            for scope in &claims.read_scopes {
+                let key = deterministic_object_key(&claims.org_id, scope, "webdav", &norm_path);
+                match state.storage.head(&key).await {
+                    Ok(Some(meta)) => {
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_LENGTH, meta.size_bytes.to_string())],
+                        )
+                            .into_response();
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "webdav head storage error");
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Method::GET => {
+            for scope in &claims.read_scopes {
+                let key = deterministic_object_key(&claims.org_id, scope, "webdav", &norm_path);
+                match state.storage.get(&key).await {
+                    Ok(Some(data)) => {
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            data,
+                        )
+                            .into_response();
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "webdav get storage error");
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Method::PUT => {
+            let Some(write_scope) = claims.write_scope.as_deref() else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let data = match read_bounded_body(body, state.max_object_bytes).await {
+                Ok(data) => data,
+                Err(status) => return status.into_response(),
+            };
+            let key = deterministic_object_key(&claims.org_id, write_scope, "webdav", &norm_path);
+            if let Err(e) = state.storage.put(&key, data).await {
+                tracing::warn!(error = %e, "webdav put storage error");
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            StatusCode::CREATED.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+async fn handle_cas(
+    State(state): State<Arc<CacheAppState>>,
+    method: Method,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+    body: Body,
+) -> Response {
+    let claims = match authenticate_bearer(&state, &headers, "cas").await {
+        Ok(claims) => claims,
+        Err(status) => return status.into_response(),
+    };
+
+    let Ok(digest) = validate_sha256_hex(&sha256) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+
+    match method {
+        Method::HEAD => {
+            for scope in &claims.read_scopes {
+                let key = deterministic_object_key(&claims.org_id, scope, "cas", digest);
+                match state.storage.head(&key).await {
+                    Ok(Some(meta)) => {
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_LENGTH, meta.size_bytes.to_string())],
+                        )
+                            .into_response();
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cas head storage error");
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Method::GET => {
+            for scope in &claims.read_scopes {
+                let key = deterministic_object_key(&claims.org_id, scope, "cas", digest);
+                match state.storage.get(&key).await {
+                    Ok(Some(data)) => {
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            data,
+                        )
+                            .into_response();
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cas get storage error");
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Method::PUT => {
+            let Some(write_scope) = claims.write_scope.as_deref() else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let mut stream = body.into_data_stream();
+            let mut buf = Vec::new();
+            let mut hasher = Sha256::new();
+            while let Some(frame_res) = futures::StreamExt::next(&mut stream).await {
+                let Ok(chunk) = frame_res else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+                if next_len > state.max_object_bytes {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                }
+                hasher.update(&chunk);
+                buf.extend_from_slice(&chunk);
+            }
+            let actual_bytes = hasher.finalize();
+            let mut actual_hex = String::with_capacity(64);
+            for byte in actual_bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut actual_hex, "{byte:02x}");
+            }
+            if actual_hex != digest {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "sha256 digest mismatch" })),
+                )
+                    .into_response();
+            }
+
+            let key = deterministic_object_key(&claims.org_id, write_scope, "cas", digest);
+            // Idempotent CAS: never overwrite an existing verified digest.
+            match state.storage.head(&key).await {
+                Ok(Some(_)) => return StatusCode::OK.into_response(),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "cas head before put error");
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+            }
+            if let Err(e) = state.storage.put(&key, Bytes::from(buf)).await {
+                tracing::warn!(error = %e, "cas put storage error");
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            StatusCode::CREATED.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}

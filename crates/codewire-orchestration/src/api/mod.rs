@@ -19,6 +19,7 @@ mod base_projection_database_tests;
 pub mod browser;
 #[cfg(test)]
 mod browser_router_tests;
+pub mod cache;
 pub mod checkpoints;
 pub mod create;
 pub mod cw_runtime;

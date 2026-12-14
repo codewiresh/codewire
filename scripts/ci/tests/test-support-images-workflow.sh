@@ -271,7 +271,9 @@ workspace_cross_contract() {
   grep -qxF 'RUN rustup component add --toolchain 1.100.0 rustfmt clippy' <<<"$toolchain" || return 1
   ! grep -Eq '^(ADD|COPY) ' <<<"$toolchain" || return 1
   # Compiler tools follow the build platform, and only cross builds run Cargo.
-  ! grep -Eq '^FROM (sccache|protoc|zig)-\$\{TARGETARCH\}' <<<"$recipe" || return 1
+  # sccache-${TARGETARCH} is also copied into workspace-base-tools for #5935;
+  # build-sccache remains pinned to sccache-${BUILDARCH} above.
+  ! grep -Eq '^FROM (protoc|zig)-\$\{TARGETARCH\}' <<<"$recipe" || return 1
   ! grep -Eq 'cargo build' <<<"$recipe" || return 1
   [[ "$(grep -c 'cargo zigbuild' <<<"$recipe")" == 1 && "$(grep -c 'cargo install' <<<"$recipe")" == 1 ]]
 }

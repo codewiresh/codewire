@@ -1,0 +1,15 @@
+#![forbid(unsafe_code)]
+//! Codewire Cache: organization-isolated, trust-scoped build cache service
+//! with unified OIDC authentication (docs/dev/BUILD-CACHE.md, #5935).
+
+pub mod config;
+pub mod jwks;
+pub mod oidc;
+pub mod policy;
+pub mod routes;
+pub mod scope;
+pub mod storage;
+pub mod token;
+
+#[cfg(test)]
+mod tests;

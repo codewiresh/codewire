@@ -17,6 +17,7 @@ pub mod assistant_channels;
 pub mod audit;
 pub mod automations;
 pub mod browser_session;
+pub mod cache;
 pub mod checkpoints;
 pub mod credentials;
 pub mod environment;

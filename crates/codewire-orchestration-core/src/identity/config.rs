@@ -13,6 +13,7 @@ use crate::openbao::{
 
 pub const IDENTITY_ENABLED_ENV: &str = "CODEWIRE_IDENTITY_ENABLED";
 pub const IDENTITY_ISSUER_BASE_ENV: &str = "CODEWIRE_IDENTITY_ISSUER_BASE";
+pub const CACHE_ORIGIN_ENV: &str = "CODEWIRE_CACHE_ORIGIN";
 pub const IDENTITY_SIGNER_ENV: &str = "CODEWIRE_IDENTITY_SIGNER";
 pub const ORCHESTRATION_IDENTITY_PORT_ENV: &str = "ORCHESTRATION_IDENTITY_PORT";
 /// The operator's circuit breaker for minting: `off` stops every mint.
@@ -43,6 +44,11 @@ pub enum IdentityConfigError {
          credentials, query, fragment or trailing slash"
     )]
     InvalidIssuerBase,
+    #[error(
+        "{CACHE_ORIGIN_ENV} must be an https origin with a DNS host name and no \
+         path, credentials, query, fragment or trailing slash"
+    )]
+    InvalidCacheOrigin,
     #[error("{IDENTITY_SIGNER_ENV}={0:?} is not a supported signer; use `openbao-transit`")]
     UnsupportedSigner(String),
     #[error("invalid sandbox identity OpenBao configuration: {0}")]
@@ -82,6 +88,7 @@ pub enum IdentityConfig {
 #[derive(Clone, Debug)]
 pub struct IdentitySettings {
     pub issuer_base: IssuerBase,
+    pub cache_origin: Option<IssuerBase>,
     pub signer: SignerConfig,
 }
 
@@ -158,6 +165,19 @@ impl IdentityConfig {
         }
         let required = |name: &'static str| present(name).ok_or(IdentityConfigError::Missing(name));
         let issuer_base = IssuerBase::parse(required(IDENTITY_ISSUER_BASE_ENV)?.trim())?;
+        let cache_origin = match present(CACHE_ORIGIN_ENV) {
+            Some(raw) => {
+                let parsed = IssuerBase::parse(raw.trim())
+                    .map_err(|_| IdentityConfigError::InvalidCacheOrigin)?;
+                let url = Url::parse(parsed.as_str())
+                    .map_err(|_| IdentityConfigError::InvalidCacheOrigin)?;
+                if url.path() != "/" {
+                    return Err(IdentityConfigError::InvalidCacheOrigin);
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
         let signer = match required(IDENTITY_SIGNER_ENV)?.trim() {
             "openbao-transit" => {
                 SignerConfig::OpenBaoTransit(TransitKeyConfig::from_lookup(|name| {
@@ -168,6 +188,7 @@ impl IdentityConfig {
         };
         Ok(Self::Enabled(Box::new(IdentitySettings {
             issuer_base,
+            cache_origin,
             signer,
         })))
     }

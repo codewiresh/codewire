@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: codewire-cache
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/component: cache
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: codewire
+      app.kubernetes.io/component: cache
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: codewire
+        app.kubernetes.io/component: cache
+    spec:
+      imagePullSecrets:
+        - name: harbor-registry
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cache
+          image: git.example.com/codewire/services:latest
+          command: ["/codewire-cache"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - containerPort: 8092
+              name: http
+          env:
+            - name: CACHE_LISTEN_ADDR
+              value: "0.0.0.0:8092"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-db-app
+                  key: uri
+            - name: CACHE_S3_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-cache-r2
+                  key: CACHE_S3_ENDPOINT
+            - name: CACHE_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-cache-r2
+                  key: CACHE_S3_BUCKET
+            - name: CACHE_S3_REGION
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-cache-r2
+                  key: CACHE_S3_REGION
+                  optional: true
+            - name: CACHE_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-cache-r2
+                  key: CACHE_S3_ACCESS_KEY_ID
+            - name: CACHE_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-cache-r2
+                  key: CACHE_S3_SECRET_ACCESS_KEY
+            - name: CACHE_SIGNING_KEYRING_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-cache-signing
+                  key: CACHE_SIGNING_KEYRING_JSON
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi

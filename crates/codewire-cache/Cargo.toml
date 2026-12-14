@@ -1,0 +1,51 @@
+[package]
+name = "codewire-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "codewire-cache"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+aws-credential-types.workspace = true
+aws-sigv4.workspace = true
+aws-smithy-runtime-api.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+codewire-egress-policy.workspace = true
+codewire-server-core.workspace = true
+futures.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+codewire-workspace-hack.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true

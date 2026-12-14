@@ -1,0 +1,173 @@
+//! Short-lived, non-refreshable Cache Token signing and verification with
+//! `kid`-based key rotation (docs/dev/BUILD-CACHE.md).
+
+use std::collections::HashMap;
+
+use anyhow::{Context, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const DEFAULT_TOKEN_TTL_SECS: i64 = 1800;
+pub const MAX_TOKEN_TTL_SECS: i64 = 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheTokenClaims {
+    pub org_id: String,
+    pub policy_version: i64,
+    pub write_scope: Option<String>,
+    pub read_scopes: Vec<String>,
+    pub protocols: Vec<String>,
+    pub rule_id: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TokenHeader {
+    alg: String,
+    typ: String,
+    kid: String,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TokenError {
+    #[error("malformed cache token")]
+    Malformed,
+    #[error("unsupported token algorithm or type")]
+    UnsupportedHeader,
+    #[error("unknown signing key id")]
+    UnknownKid,
+    #[error("invalid token signature")]
+    InvalidSignature,
+    #[error("cache token expired")]
+    Expired,
+}
+
+#[derive(Clone)]
+pub struct SigningKeyRing {
+    active_kid: String,
+    keys: HashMap<String, Vec<u8>>,
+}
+
+impl std::fmt::Debug for SigningKeyRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigningKeyRing")
+            .field("active_kid", &self.active_kid)
+            .field("key_count", &self.keys.len())
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct KeyRingJson {
+    active_kid: String,
+    keys: HashMap<String, String>,
+}
+
+impl SigningKeyRing {
+    pub fn single(kid: String, secret: &[u8]) -> anyhow::Result<Self> {
+        if kid.trim().is_empty() {
+            bail!("signing key id must not be empty");
+        }
+        if secret.len() < 16 {
+            bail!("signing key must be at least 16 bytes");
+        }
+        let mut keys = HashMap::new();
+        keys.insert(kid.clone(), secret.to_vec());
+        Ok(Self {
+            active_kid: kid,
+            keys,
+        })
+    }
+
+    pub fn from_json(raw: &str) -> anyhow::Result<Self> {
+        let parsed: KeyRingJson = serde_json::from_str(raw).context("decode keyring json")?;
+        if !parsed.keys.contains_key(&parsed.active_kid) {
+            bail!("active_kid is missing from keyring keys");
+        }
+        let mut keys = HashMap::with_capacity(parsed.keys.len());
+        for (kid, b64) in parsed.keys {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(b64.trim())
+                .or_else(|_| base64::engine::general_purpose::STANDARD.decode(b64.trim()))
+                .with_context(|| format!("decode signing key {kid}"))?;
+            if bytes.len() < 16 {
+                bail!("signing key {kid} must be at least 16 bytes");
+            }
+            keys.insert(kid, bytes);
+        }
+        Ok(Self {
+            active_kid: parsed.active_kid,
+            keys,
+        })
+    }
+
+    pub fn mint(&self, claims: &CacheTokenClaims) -> anyhow::Result<String> {
+        let secret = self
+            .keys
+            .get(&self.active_kid)
+            .context("active signing key missing")?;
+        let header = TokenHeader {
+            alg: "HS256".to_owned(),
+            typ: "cw-cache+jwt".to_owned(),
+            kid: self.active_kid.clone(),
+        };
+        let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
+        let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
+        let signing_input = format!("{h_b64}.{p_b64}");
+        let mut mac = HmacSha256::new_from_slice(secret).context("init hmac")?;
+        mac.update(signing_input.as_bytes());
+        let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        Ok(format!("{signing_input}.{sig}"))
+    }
+
+    pub fn verify(&self, token: &str, now: DateTime<Utc>) -> Result<CacheTokenClaims, TokenError> {
+        let mut parts = token.split('.');
+        let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(TokenError::Malformed);
+        };
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(h_b64)
+            .map_err(|_| TokenError::Malformed)?;
+        let header: TokenHeader =
+            serde_json::from_slice(&header_bytes).map_err(|_| TokenError::Malformed)?;
+        if header.alg != "HS256" || header.typ != "cw-cache+jwt" {
+            return Err(TokenError::UnsupportedHeader);
+        }
+        let secret = self.keys.get(&header.kid).ok_or(TokenError::UnknownKid)?;
+        let provided_sig = URL_SAFE_NO_PAD
+            .decode(s_b64)
+            .map_err(|_| TokenError::Malformed)?;
+        let signing_input = format!("{h_b64}.{p_b64}");
+        let mut mac =
+            HmacSha256::new_from_slice(secret).map_err(|_| TokenError::InvalidSignature)?;
+        mac.update(signing_input.as_bytes());
+        let expected_sig = mac.finalize().into_bytes();
+        if provided_sig.len() != expected_sig.len()
+            || !bool::from(provided_sig.ct_eq(expected_sig.as_slice()))
+        {
+            return Err(TokenError::InvalidSignature);
+        }
+
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(p_b64)
+            .map_err(|_| TokenError::Malformed)?;
+        let claims: CacheTokenClaims =
+            serde_json::from_slice(&payload_bytes).map_err(|_| TokenError::Malformed)?;
+        let now_ts = now.timestamp();
+        if claims.exp <= now_ts {
+            return Err(TokenError::Expired);
+        }
+        Ok(claims)
+    }
+}

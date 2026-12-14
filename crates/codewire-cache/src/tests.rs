@@ -1,0 +1,544 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use ed25519_dalek::{Signer, SigningKey};
+use http_body_util::BodyExt as _;
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+use crate::jwks::{JwkKey, JwksError, JwksProvider};
+use crate::policy::{CachedPolicyStore, OidcRule, OrgCacheState, PolicyError, PolicyStore};
+use crate::routes::{CacheAppState, build_router};
+use crate::scope::sha256_hex;
+use crate::storage::MemoryObjectStore;
+use crate::token::SigningKeyRing;
+
+const CACHE_ORIGIN: &str = "https://cache.codewire-dev.sh";
+const IDENTITY_BASE: &str = "https://identity.codewire-dev.sh";
+const ORG_A: &str = "0e3c5b7a-1f2d-4c3b-9a8e-7d6c5b4a3f2e";
+const ORG_B: &str = "11111111-2222-3333-4444-555555555555";
+const FORGEJO_ISSUER: &str = "https://git.example.test/api/actions";
+const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+struct FakePolicyStore {
+    orgs: RwLock<HashMap<String, OrgCacheState>>,
+    rules: RwLock<Vec<OidcRule>>,
+}
+
+impl FakePolicyStore {
+    fn new() -> Self {
+        let mut orgs = HashMap::new();
+        orgs.insert(
+            ORG_A.to_owned(),
+            OrgCacheState {
+                enabled: true,
+                policy_version: 1,
+            },
+        );
+        orgs.insert(
+            ORG_B.to_owned(),
+            OrgCacheState {
+                enabled: true,
+                policy_version: 1,
+            },
+        );
+        let rules = vec![
+            OidcRule {
+                id: "rule-forgejo-main".to_owned(),
+                org_id: ORG_A.to_owned(),
+                priority: 10,
+                name: "forgejo-main".to_owned(),
+                issuer: FORGEJO_ISSUER.to_owned(),
+                match_claims: BTreeMap::from([
+                    ("repository".to_owned(), "codewire/codewire".to_owned()),
+                    ("ref".to_owned(), "refs/heads/main".to_owned()),
+                    ("ref_type".to_owned(), "branch".to_owned()),
+                    ("event_name".to_owned(), "push".to_owned()),
+                ]),
+                read_scopes: vec!["main".to_owned()],
+                write_scope_template: Some("main".to_owned()),
+                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned()],
+                max_ttl_secs: 1800,
+            },
+            OidcRule {
+                id: "rule-forgejo-pr".to_owned(),
+                org_id: ORG_A.to_owned(),
+                priority: 20,
+                name: "forgejo-pr".to_owned(),
+                issuer: FORGEJO_ISSUER.to_owned(),
+                match_claims: BTreeMap::from([
+                    ("repository".to_owned(), "codewire/codewire".to_owned()),
+                    ("event_name".to_owned(), "pull_request".to_owned()),
+                ]),
+                read_scopes: vec!["main".to_owned()],
+                write_scope_template: Some("pr/${pr}".to_owned()),
+                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned()],
+                max_ttl_secs: 1800,
+            },
+            OidcRule {
+                id: "rule-github-main".to_owned(),
+                org_id: ORG_A.to_owned(),
+                priority: 10,
+                name: "github-main".to_owned(),
+                issuer: GITHUB_ISSUER.to_owned(),
+                match_claims: BTreeMap::from([
+                    ("repository_id".to_owned(), "123456".to_owned()),
+                    ("ref".to_owned(), "refs/heads/main".to_owned()),
+                    ("ref_type".to_owned(), "branch".to_owned()),
+                    ("event_name".to_owned(), "push".to_owned()),
+                ]),
+                read_scopes: vec!["main".to_owned()],
+                write_scope_template: Some("main".to_owned()),
+                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned()],
+                max_ttl_secs: 1800,
+            },
+        ];
+        Self {
+            orgs: RwLock::new(orgs),
+            rules: RwLock::new(rules),
+        }
+    }
+
+    fn bump_policy_version(&self, org_id: &str) {
+        let mut guard = self.orgs.write().expect("orgs lock");
+        if let Some(state) = guard.get_mut(org_id) {
+            state.policy_version += 1;
+        }
+    }
+}
+
+#[async_trait]
+impl PolicyStore for FakePolicyStore {
+    async fn org_state(&self, org_id: &str) -> Result<Option<OrgCacheState>, PolicyError> {
+        Ok(self.orgs.read().expect("orgs lock").get(org_id).cloned())
+    }
+
+    async fn oidc_rules(&self, org_id: &str, issuer: &str) -> Result<Vec<OidcRule>, PolicyError> {
+        let mut matched: Vec<OidcRule> = self
+            .rules
+            .read()
+            .expect("rules lock")
+            .iter()
+            .filter(|r| r.org_id == org_id && r.issuer == issuer)
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        Ok(matched)
+    }
+}
+
+struct FakeJwksProvider {
+    keys: HashMap<String, JwkKey>,
+    fetches: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl JwksProvider for FakeJwksProvider {
+    async fn resolve_key(&self, issuer: &str, _kid: Option<&str>) -> Result<JwkKey, JwksError> {
+        self.fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.keys.get(issuer).cloned().ok_or(JwksError::KeyNotFound)
+    }
+}
+
+fn ed25519_jwk(kid: &str, signing_key: &SigningKey) -> JwkKey {
+    let x = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().as_bytes());
+    JwkKey {
+        kty: "OKP".to_owned(),
+        kid: Some(kid.to_owned()),
+        crv: Some("Ed25519".to_owned()),
+        x: Some(x),
+        y: None,
+        n: None,
+        e: None,
+    }
+}
+
+fn sign_eddsa_jwt(kid: &str, signing_key: &SigningKey, claims: &Value) -> String {
+    let header = json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid });
+    let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("encode header"));
+    let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("encode claims"));
+    let input = format!("{h}.{p}");
+    let sig = signing_key.sign(input.as_bytes());
+    let s = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    format!("{input}.{s}")
+}
+
+struct TestHarness {
+    app: axum::Router,
+    policy_store: Arc<FakePolicyStore>,
+    cached_policy: Arc<CachedPolicyStore>,
+    jwks_provider: Arc<FakeJwksProvider>,
+    storage: Arc<MemoryObjectStore>,
+    ci_key: SigningKey,
+    sandbox_key: SigningKey,
+}
+
+fn harness() -> TestHarness {
+    let ci_key = SigningKey::from_bytes(&[7u8; 32]);
+    let sandbox_key = SigningKey::from_bytes(&[9u8; 32]);
+    let mut jwks = HashMap::new();
+    jwks.insert(FORGEJO_ISSUER.to_owned(), ed25519_jwk("ci-1", &ci_key));
+    jwks.insert(GITHUB_ISSUER.to_owned(), ed25519_jwk("ci-1", &ci_key));
+    jwks.insert(
+        format!("{IDENTITY_BASE}/orgs/{ORG_A}"),
+        ed25519_jwk("sb-1", &sandbox_key),
+    );
+
+    let policy_store = Arc::new(FakePolicyStore::new());
+    let cached_policy = Arc::new(CachedPolicyStore::new(
+        policy_store.clone(),
+        Duration::from_secs(5),
+    ));
+    let storage = Arc::new(MemoryObjectStore::new());
+    let signer = SigningKeyRing::single("k1".to_owned(), b"super-secret-cache-signing-key-32")
+        .expect("init test keyring");
+
+    let jwks_provider = Arc::new(FakeJwksProvider {
+        keys: jwks,
+        fetches: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let state = Arc::new(CacheAppState {
+        cache_origin: CACHE_ORIGIN.to_owned(),
+        identity_issuer_base: Some(IDENTITY_BASE.to_owned()),
+        max_object_bytes: 1024 * 1024,
+        policy: cached_policy.clone(),
+        jwks: jwks_provider.clone(),
+        signer,
+        storage: storage.clone(),
+    });
+
+    TestHarness {
+        app: build_router(state),
+        policy_store,
+        cached_policy,
+        jwks_provider,
+        storage,
+        ci_key,
+        sandbox_key,
+    }
+}
+
+async fn exchange(app: &axum::Router, body: Value) -> anyhow::Result<(StatusCode, Value)> {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/auth/oidc/exchange")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body)?))?;
+    let resp = app.clone().oneshot(req).await?;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok((status, json))
+}
+
+#[tokio::test]
+async fn forgejo_main_and_pr_layered_webdav_and_scope_isolation() -> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+
+    // 1. Forgejo main push writes to main.
+    let main_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (status, main_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": main_jwt })).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(main_tok["write_scope"], json!("main"));
+    let main_bearer = format!("Bearer {}", main_tok["token"].as_str().expect("main token"));
+
+    // MKCOL returns 201 for sccache compatibility.
+    let mkcol = Request::builder()
+        .method("MKCOL")
+        .uri("/v1/webdav/a/b")
+        .header(header::AUTHORIZATION, &main_bearer)
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(mkcol).await?.status(),
+        StatusCode::CREATED
+    );
+
+    // PUT object to main.
+    let put = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/a/b/obj1")
+        .header(header::AUTHORIZATION, &main_bearer)
+        .body(Body::from("compiled-main-object"))?;
+    assert_eq!(
+        h.app.clone().oneshot(put).await?.status(),
+        StatusCode::CREATED
+    );
+
+    // 2. PR #42 gets RO main + RW pr/42, and is refused writing main.
+    let pr_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/pull/42/merge",
+            "event_name": "pull_request"
+        }),
+    );
+    let (bad_status, _) = exchange(
+        &h.app,
+        json!({ "org_id": ORG_A, "jwt": pr_jwt, "write_scope": "main" }),
+    )
+    .await?;
+    assert_eq!(bad_status, StatusCode::FORBIDDEN);
+
+    let (pr_status, pr_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": pr_jwt })).await?;
+    assert_eq!(pr_status, StatusCode::OK);
+    assert_eq!(pr_tok["write_scope"], json!("pr/42"));
+    assert_eq!(pr_tok["read_scopes"], json!(["pr/42", "main"]));
+    let pr_bearer = format!("Bearer {}", pr_tok["token"].as_str().expect("pr token"));
+
+    // PR reads main hit!
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/a/b/obj1")
+        .header(header::AUTHORIZATION, &pr_bearer)
+        .body(Body::empty())?;
+    let resp = h.app.clone().oneshot(get).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await?.to_bytes();
+    assert_eq!(&body[..], b"compiled-main-object");
+
+    // PR writes an override to pr/42 without mutating main.
+    let put_pr = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/a/b/obj1")
+        .header(header::AUTHORIZATION, &pr_bearer)
+        .body(Body::from("compiled-pr42-object"))?;
+    assert_eq!(
+        h.app.clone().oneshot(put_pr).await?.status(),
+        StatusCode::CREATED
+    );
+
+    // Main still sees its own original object.
+    let get_main = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/a/b/obj1")
+        .header(header::AUTHORIZATION, &main_bearer)
+        .body(Body::empty())?;
+    let main_body = h
+        .app
+        .clone()
+        .oneshot(get_main)
+        .await?
+        .into_body()
+        .collect()
+        .await?
+        .to_bytes();
+    assert_eq!(&main_body[..], b"compiled-main-object");
+    assert_eq!(h.storage.keys().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn github_oidc_and_sandbox_cloud_and_local_tokens_work() -> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+
+    // GitHub Actions main rule matches by immutable repository_id.
+    let gh_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": GITHUB_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository_id": "123456",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (status, gh_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": gh_jwt })).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gh_tok["write_scope"], json!("main"));
+
+    // Cloud Sandbox defaults to RO main, RW sandbox/<id>.
+    let sb_jwt = sign_eddsa_jwt(
+        "sb-1",
+        &h.sandbox_key,
+        &json!({
+            "iss": format!("{IDENTITY_BASE}/orgs/{ORG_A}"),
+            "aud": aud,
+            "exp": exp,
+            "groups": [format!("{ORG_A}:all")],
+            "codewire.sh": {
+                "org_id": ORG_A,
+                "sandbox_id": "env-123",
+                "placement": "cloud"
+            }
+        }),
+    );
+    let (sb_status, sb_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": sb_jwt })).await?;
+    assert_eq!(sb_status, StatusCode::OK);
+    assert_eq!(sb_tok["write_scope"], json!("sandbox/env-123"));
+    assert_eq!(sb_tok["read_scopes"], json!(["sandbox/env-123", "main"]));
+
+    // Local VM gets RO main, RW user/<uid>.
+    let local_jwt = sign_eddsa_jwt(
+        "sb-1",
+        &h.sandbox_key,
+        &json!({
+            "iss": format!("{IDENTITY_BASE}/orgs/{ORG_A}"),
+            "aud": aud,
+            "exp": exp,
+            "groups": [format!("{ORG_A}:all")],
+            "codewire.sh": {
+                "org_id": ORG_A,
+                "sandbox_id": "local:7b1f2e3d-4c5b-4a69-8877-665544332211",
+                "owner_user_id": "user-42",
+                "placement": "local"
+            }
+        }),
+    );
+    let (loc_status, loc_tok) =
+        exchange(&h.app, json!({ "org_id": ORG_A, "jwt": local_jwt })).await?;
+    assert_eq!(loc_status, StatusCode::OK);
+    assert_eq!(loc_tok["write_scope"], json!("user/user-42"));
+    assert_eq!(loc_tok["read_scopes"], json!(["user/user-42", "main"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn security_boundaries_cross_org_alg_none_cas_mismatch_and_policy_revocation()
+-> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud_a = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+
+    // 1. Cross-org aud replay is refused with 403.
+    let jwt_a = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud_a,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (status, _) = exchange(&h.app, json!({ "org_id": ORG_B, "jwt": jwt_a })).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. alg: none and jku header injection are refused with 401.
+    let alg_none_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(br#"{"iss":"https://evil.example"}"#);
+    let (none_status, _) = exchange(
+        &h.app,
+        json!({ "org_id": ORG_A, "jwt": format!("{alg_none_hdr}.{payload}.") }),
+    )
+    .await?;
+    assert_eq!(none_status, StatusCode::UNAUTHORIZED);
+
+    let jku_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","jku":"https://evil.example/jwks"}"#);
+    let (jku_status, _) = exchange(
+        &h.app,
+        json!({ "org_id": ORG_A, "jwt": format!("{jku_hdr}.{payload}.sig") }),
+    )
+    .await?;
+    assert_eq!(jku_status, StatusCode::UNAUTHORIZED);
+
+    // 3. CAS digest verification rejects mismatch with 400 and is idempotent (200) on repeat.
+    let (_, tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt_a })).await?;
+    let bearer = format!("Bearer {}", tok["token"].as_str().expect("token"));
+    let data = b"hello-cas-blob";
+    let digest = sha256_hex(data);
+    let wrong_digest = sha256_hex(b"other");
+
+    let bad_cas = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/v1/cas/{wrong_digest}"))
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(&data[..]))?;
+    assert_eq!(
+        h.app.clone().oneshot(bad_cas).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let good_cas = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/v1/cas/{digest}"))
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(&data[..]))?;
+    assert_eq!(
+        h.app.clone().oneshot(good_cas).await?.status(),
+        StatusCode::CREATED
+    );
+
+    let repeat_cas = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/v1/cas/{digest}"))
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(&data[..]))?;
+    assert_eq!(
+        h.app.clone().oneshot(repeat_cas).await?.status(),
+        StatusCode::OK
+    );
+
+    // 4. Policy version bump immediately revokes active token after invalidation.
+    h.policy_store.bump_policy_version(ORG_A);
+    h.cached_policy.invalidate(ORG_A);
+    let revoked_get = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/v1/cas/{digest}"))
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(revoked_get).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 5. Unconfigured issuer is rejected with 403 BEFORE any JWKS fetch (SSRF guard).
+    let fetches_before = h
+        .jwks_provider
+        .fetches
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let rogue_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": "https://attacker.example/oidc",
+            "aud": aud_a,
+            "exp": exp,
+            "repository": "codewire/codewire"
+        }),
+    );
+    let (rogue_status, _) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": rogue_jwt })).await?;
+    assert_eq!(rogue_status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.jwks_provider
+            .fetches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        fetches_before,
+        "unconfigured issuer must never trigger an outbound JWKS fetch"
+    );
+    Ok(())
+}

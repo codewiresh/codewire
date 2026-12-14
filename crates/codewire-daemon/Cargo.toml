@@ -11,6 +11,10 @@ description = "Rust workspace daemon for Codewire sandbox exec, PTY, and file RP
 name = "codewire_daemon"
 path = "src/lib.rs"
 
+[features]
+default = []
+cache-proxy = ["dep:reqwest"]
+
 [dependencies]
 anyhow = { workspace = true }
 axum = { workspace = true }
@@ -22,6 +26,7 @@ filetime = { workspace = true }
 portable-pty = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

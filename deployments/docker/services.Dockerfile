@@ -7,6 +7,7 @@
 #   deployments/k8s/idp            → command: ["/codewire-idp"]
 #   deployments/k8s/orchestration  → command: ["/codewire-orchestration"]
 #   deployments/k8s/billing        → command: ["/codewire-billing"]
+#   deployments/k8s/cache          → command: ["/codewire-cache"]
 #   deployments/k8s/coordinator    → command: ["/codewire-coordinator"]
 #   schema bootstrap               → command: ["/codewire-db-migrate"]
 #   runtime UDP peer relay         → command: ["/codewire-udp-relay"]
@@ -197,6 +198,7 @@ RUN --mount=type=cache,id=codewire-services-cargo-registry,target=/usr/local/car
       -p codewire-idp --bin codewire-idp \
       -p codewire-orchestration --bin codewire-orchestration --bin sidecar-smoke \
       -p codewire-billing --bin codewire-billing --bin billing-runtime-smoke \
+      -p codewire-cache --bin codewire-cache \
       -p codewire-coordinator --bin codewire-coordinator \
       -p codewire-server-core --bin codewire-db-migrate \
       -p codewire-udp-relay --bin codewire-udp-relay \
@@ -208,6 +210,7 @@ RUN --mount=type=cache,id=codewire-services-cargo-registry,target=/usr/local/car
     cp "target/$CODEWIRE_RUST_PROFILE/codewire-orchestration" /out/codewire-orchestration && \
     cp "target/$CODEWIRE_RUST_PROFILE/sidecar-smoke" /out/sidecar-smoke && \
     cp "target/$CODEWIRE_RUST_PROFILE/codewire-billing" /out/codewire-billing && \
+    cp "target/$CODEWIRE_RUST_PROFILE/codewire-cache" /out/codewire-cache && \
     cp "target/$CODEWIRE_RUST_PROFILE/billing-runtime-smoke" /out/codewire-billing-runtime-smoke && \
     cp "target/$CODEWIRE_RUST_PROFILE/codewire-coordinator" /out/codewire-coordinator && \
     cp "target/$CODEWIRE_RUST_PROFILE/codewire-db-migrate" /out/codewire-db-migrate && \
@@ -241,6 +244,7 @@ COPY --from=builder /out/codewire-idp /codewire-idp
 COPY --from=builder /out/codewire-orchestration /codewire-orchestration
 COPY --from=builder /out/sidecar-smoke /sidecar-smoke
 COPY --from=builder /out/codewire-billing /codewire-billing
+COPY --from=builder /out/codewire-cache /codewire-cache
 COPY --from=builder /out/codewire-billing-runtime-smoke /codewire-billing-runtime-smoke
 COPY --from=builder /out/codewire-coordinator /codewire-coordinator
 COPY --from=builder /out/codewire-db-migrate /codewire-db-migrate

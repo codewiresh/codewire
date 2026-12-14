@@ -53,6 +53,7 @@ pub(crate) struct FakeStore {
     pub(crate) subject: Mutex<Option<MintSubject>>,
     pub(crate) local_subject: Mutex<Option<LocalSubject>>,
     registrations: Mutex<HashMap<String, Registration>>,
+    cache_policy_version: Mutex<Option<i64>>,
     subject_reads: AtomicUsize,
     records: Mutex<Vec<MintRecord>>,
     fail_record: AtomicBool,
@@ -73,6 +74,7 @@ impl FakeStore {
                 org_stopped: false,
             })),
             registrations: Mutex::new(HashMap::from([(AUDIENCE.to_owned(), registration())])),
+            cache_policy_version: Mutex::new(None),
             subject_reads: AtomicUsize::new(0),
             records: Mutex::new(Vec::new()),
             fail_record: AtomicBool::new(false),
@@ -133,6 +135,14 @@ impl MintStore for FakeStore {
     ) -> Result<Option<Registration>, MintStoreUnavailable> {
         assert_eq!(org_id, ORG);
         Ok(self.registrations.lock().unwrap().get(audience).cloned())
+    }
+
+    async fn cache_org_policy_version(
+        &self,
+        org_id: &str,
+    ) -> Result<Option<i64>, MintStoreUnavailable> {
+        assert_eq!(org_id, ORG);
+        Ok(*self.cache_policy_version.lock().unwrap())
     }
 
     async fn record(&self, record: &MintRecord) -> Result<(), MintStoreUnavailable> {
@@ -948,4 +958,67 @@ async fn early_revocation_of_expiring_grant_excludes_group_immediately() {
         json!([format!("{ORG}:all"), format!("{ORG}:data-readers")])
     );
     assert_eq!(signer.signs(), 2);
+}
+
+#[tokio::test]
+async fn builtin_cache_audience_mints_only_for_enabled_own_org() {
+    let (signer, store) = (FakeSigner::new(), FakeStore::new());
+    let cache_origin = IssuerBase::parse("https://cache.codewire.sh").unwrap();
+    let minting =
+        minting(signer, store.clone(), MintingSwitch::On).with_cache_origin(Some(cache_origin));
+    let own_aud = format!("https://cache.codewire.sh/orgs/{ORG}");
+    let other_aud = "https://cache.codewire.sh/orgs/11111111-2222-3333-4444-555555555555";
+
+    // Disabled org is refused.
+    assert_eq!(
+        minting.mint(SANDBOX, &own_aud, at(NOW)).await.err(),
+        Some(MintRefusal::InvalidTarget)
+    );
+
+    // Enable cache for ORG.
+    *store.cache_policy_version.lock().unwrap() = Some(1);
+    let issued = minting.mint(SANDBOX, &own_aud, at(NOW)).await.ok().unwrap();
+    let decoded = claims(&issued.token);
+    assert_eq!(decoded["aud"], json!(own_aud));
+    assert_eq!(decoded["codewire.sh"]["org_id"], json!(ORG));
+    assert_eq!(decoded["codewire.sh"]["created_by"], json!("user_2b8f"));
+
+    // Cross-org cache audience is always refused.
+    assert_eq!(
+        minting.mint(SANDBOX, other_aud, at(NOW)).await.err(),
+        Some(MintRefusal::InvalidTarget)
+    );
+
+    // Local VM minting works for own org and refuses other org.
+    let local_ok = minting
+        .mint_local(
+            LocalMintRequest {
+                org_id: ORG,
+                owner_user_id: "user_2b8f",
+                vm_id: "7b1f2e3d-4c5b-4a69-8877-665544332211",
+                resource: &own_aud,
+                environment_name: None,
+            },
+            at(NOW),
+        )
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(claims(&local_ok.token)["aud"], json!(own_aud));
+    assert_eq!(
+        minting
+            .mint_local(
+                LocalMintRequest {
+                    org_id: ORG,
+                    owner_user_id: "user_2b8f",
+                    vm_id: "7b1f2e3d-4c5b-4a69-8877-665544332211",
+                    resource: other_aud,
+                    environment_name: None,
+                },
+                at(NOW),
+            )
+            .await
+            .err(),
+        Some(MintRefusal::InvalidTarget)
+    );
 }
