@@ -1,8 +1,8 @@
 ---
 title: Rex
 description: Run a persistent Rex server inside any Codewire environment over SSH, or drive environments from Rex's command palette with the Codewire plugin.
-updated: 2026-12-07
-weight: 1
+updated: 2026-12-14
+weight: 10
 aliases: ["/access/rex"]
 ---
 

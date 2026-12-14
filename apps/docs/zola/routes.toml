@@ -74,6 +74,24 @@ source = "content/agents/run.md"
 output = "agents/run/index.html"
 
 [[routes]]
+canonical = "/docs/benchmarks"
+redirect_from = "/docs/benchmarks/"
+source = "content/benchmarks/_index.md"
+output = "benchmarks/index.html"
+
+[[routes]]
+canonical = "/docs/comparisons"
+redirect_from = "/docs/comparisons/"
+source = "content/comparisons/_index.md"
+output = "comparisons/index.html"
+
+[[routes]]
+canonical = "/docs/comparisons/microvms-vs-containers"
+redirect_from = "/docs/comparisons/microvms-vs-containers/"
+source = "content/comparisons/microvms-vs-containers.md"
+output = "comparisons/microvms-vs-containers/index.html"
+
+[[routes]]
 canonical = "/docs/environments"
 redirect_from = "/docs/environments/"
 source = "content/environments/_index.md"
@@ -134,10 +152,40 @@ source = "content/integrations/anchor-browser.md"
 output = "integrations/anchor-browser/index.html"
 
 [[routes]]
+canonical = "/docs/integrations/cased"
+redirect_from = "/docs/integrations/cased/"
+source = "content/integrations/cased.md"
+output = "integrations/cased/index.html"
+
+[[routes]]
+canonical = "/docs/integrations/harbor"
+redirect_from = "/docs/integrations/harbor/"
+source = "content/integrations/harbor.md"
+output = "integrations/harbor/index.html"
+
+[[routes]]
 canonical = "/docs/integrations/herdr"
 redirect_from = "/docs/integrations/herdr/"
 source = "content/integrations/herdr.md"
 output = "integrations/herdr/index.html"
+
+[[routes]]
+canonical = "/docs/integrations/inspect-ai"
+redirect_from = "/docs/integrations/inspect-ai/"
+source = "content/integrations/inspect-ai.md"
+output = "integrations/inspect-ai/index.html"
+
+[[routes]]
+canonical = "/docs/integrations/langchain-deep-agents"
+redirect_from = "/docs/integrations/langchain-deep-agents/"
+source = "content/integrations/langchain-deep-agents.md"
+output = "integrations/langchain-deep-agents/index.html"
+
+[[routes]]
+canonical = "/docs/integrations/openhands"
+redirect_from = "/docs/integrations/openhands/"
+source = "content/integrations/openhands.md"
+output = "integrations/openhands/index.html"
 
 [[routes]]
 canonical = "/docs/integrations/orca"
@@ -146,10 +194,34 @@ source = "content/integrations/orca.md"
 output = "integrations/orca/index.html"
 
 [[routes]]
+canonical = "/docs/integrations/pi-durable"
+redirect_from = "/docs/integrations/pi-durable/"
+source = "content/integrations/pi-durable.md"
+output = "integrations/pi-durable/index.html"
+
+[[routes]]
 canonical = "/docs/integrations/rex"
 redirect_from = "/docs/integrations/rex/"
 source = "content/integrations/rex.md"
 output = "integrations/rex/index.html"
+
+[[routes]]
+canonical = "/docs/integrations/rivet"
+redirect_from = "/docs/integrations/rivet/"
+source = "content/integrations/rivet.md"
+output = "integrations/rivet/index.html"
+
+[[routes]]
+canonical = "/docs/integrations/vercel-ai-sdk"
+redirect_from = "/docs/integrations/vercel-ai-sdk/"
+source = "content/integrations/vercel-ai-sdk.md"
+output = "integrations/vercel-ai-sdk/index.html"
+
+[[routes]]
+canonical = "/docs/integrations/vibekit"
+redirect_from = "/docs/integrations/vibekit/"
+source = "content/integrations/vibekit.md"
+output = "integrations/vibekit/index.html"
 
 [[routes]]
 canonical = "/docs/organizations"
@@ -342,6 +414,12 @@ canonical = "/docs/use-cases/coding-agents"
 redirect_from = "/docs/use-cases/coding-agents/"
 source = "content/use-cases/coding-agents.md"
 output = "use-cases/coding-agents/index.html"
+
+[[routes]]
+canonical = "/docs/use-cases/evals-and-rl"
+redirect_from = "/docs/use-cases/evals-and-rl/"
+source = "content/use-cases/evals-and-rl.md"
+output = "use-cases/evals-and-rl/index.html"
 
 [[routes]]
 canonical = "/docs/use-cases/preview-environments"

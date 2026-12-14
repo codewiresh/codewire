@@ -60,7 +60,7 @@ try {
   await watchPage(desktop);
   await desktop.goto(baseUrl.href, { waitUntil: "networkidle" });
   ensure(await desktop.title() === "What is Codewire? · Codewire", "desktop title mismatch");
-  ensure(await desktop.locator(".docs-nav-link").count() === 59, "desktop navigation is not the 59-route manifest");
+  ensure(await desktop.locator(".docs-nav-link").count() === 72, "desktop navigation is not the 72-route manifest");
   ensure(await desktop.locator(".docs-nav-link[aria-current='page']").count() === 1, "desktop navigation has no unique active route");
   const resolvedTokenColor = (page, token) => page.evaluate((name) => {
     const probe = document.createElement("div");

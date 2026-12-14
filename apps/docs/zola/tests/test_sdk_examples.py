@@ -70,24 +70,28 @@ class SdkExampleEmbedTests(unittest.TestCase):
     def test_verify_sdk_examples_catches_integration_page_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            sdks_blocks: list[str] = []
-            sdks_md: list[str] = []
+            pages_blocks: dict[str, list[str]] = {}
+            pages_md: dict[str, list[str]] = {}
             llms_chunks: list[str] = []
             for relative_path, lang in stage_sdk_examples.CANONICAL_SDK_EXAMPLES:
                 code = stage_sdk_examples.read_example_source(SITE_ROOT, relative_path)
                 llms_chunks.append(code)
-                if stage_sdk_examples.SDK_EXAMPLE_PAGES.get(relative_path, "reference/sdks") == "reference/sdks":
-                    sdks_blocks.append(f'<pre><code data-lang="{lang}">{html.escape(code)}</code></pre>')
-                    sdks_md.append(code)
-            (output / "reference/sdks").mkdir(parents=True)
-            (output / "reference/sdks/index.html").write_text("\n".join(sdks_blocks), encoding="utf-8")
-            (output / "reference/sdks.md").write_text("\n".join(sdks_md), encoding="utf-8")
-            (output / "integrations/anchor-browser").mkdir(parents=True)
-            (output / "integrations/anchor-browser/index.html").write_text(
-                '<pre><code data-lang="python">drifted</code></pre>',
-                encoding="utf-8",
-            )
-            (output / "integrations/anchor-browser.md").write_text("\n".join(llms_chunks), encoding="utf-8")
+                slug = stage_sdk_examples.SDK_EXAMPLE_PAGES.get(relative_path, "reference/sdks")
+                pages_blocks.setdefault(slug, []).append(
+                    f'<pre><code data-lang="{lang}">{html.escape(code)}</code></pre>'
+                )
+                pages_md.setdefault(slug, []).append(code)
+            for slug, blocks in pages_blocks.items():
+                page_dir = output / slug
+                page_dir.mkdir(parents=True, exist_ok=True)
+                if slug == "integrations/anchor-browser":
+                    (page_dir / "index.html").write_text(
+                        '<pre><code data-lang="python">drifted</code></pre>',
+                        encoding="utf-8",
+                    )
+                else:
+                    (page_dir / "index.html").write_text("\n".join(blocks), encoding="utf-8")
+                (output / f"{slug}.md").write_text("\n".join(pages_md[slug]), encoding="utf-8")
             (output / "llms-full.txt").write_text("\n".join(llms_chunks), encoding="utf-8")
             with self.assertRaisesRegex(
                 RuntimeError,

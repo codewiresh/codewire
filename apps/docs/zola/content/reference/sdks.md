@@ -1,7 +1,7 @@
 ---
 title: SDKs
 description: Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples.
-updated: 2026-12-07
+updated: 2026-12-14
 weight: 11
 ---
 
@@ -320,39 +320,4 @@ and `deleted <id>`.
 
 ## Durable agent with pi-durable
 
-A [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable)
-agent (TypeScript) whose tools run inside a Codewire environment through
-[pi-env](https://www.npmjs.com/package/@earendil-works/pi-env)'s
-`RemoteExecutionEnv` over SSH (`cw --cloud shell --stdio` and
-`cw --cloud ssh known-hosts` in an isolated SSH config, leaving
-`~/.ssh/config` untouched). The demo kills the host process mid-turn, reopens
-the SQLite storage in a fresh process, resumes the turn against the same
-environment and `/workspace/notes.txt`, and deletes the environment and local
-storage in `finally`.
-
-Requires `cw` on `PATH` (or `CW_BIN` set to its absolute path), OpenSSH 9.6 or
-later, and Node 22.19 or later. With `ANTHROPIC_API_KEY` set, the agent calls
-Claude (`PI_DURABLE_MODEL`, default `claude-sonnet-5-5`); without it, a
-scripted faux model plays the same turn so CI verifies the kill-and-resume path
-with no model key.
-
-{{ sdk_example(file="libs/sdk-examples/pi-durable/typescript/durable.ts", syntax="typescript") }}
-
-Run the demo:
-
-```sh
-export CODEWIRE_API_KEY=cw_...
-export CODEWIRE_ORGANIZATION_ID=...   # from cw org list
-cd libs/sdk-ts && npm ci --install-links && npm run build && cd -
-cd libs/sdk-examples/pi-durable/typescript && npm ci --install-links && npm start
-```
-
-Observed output from the scripted model against Dev (2026-11-20):
-
-```text
-created 4ea42578-654c-49aa-a35d-b25066231718 (pi-durable-451c2221)
-killed the host process in the middle of the turn
-answer: notes.txt says: written before the restart
-resumed against the same environment: /workspace/notes.txt is still there
-deleted 4ea42578-654c-49aa-a35d-b25066231718
-```
+The runnable [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) TypeScript example (killing and resuming a durable agent turn over `cw --cloud shell --stdio` against the same Codewire environment) now has its own integration guide: see [Pi (pi-durable)](@/integrations/pi-durable.md).

@@ -31,6 +31,7 @@ CANONICAL_SDK_EXAMPLES: tuple[tuple[str, str], ...] = (
 # Documentation route slug (under content/ and output/) that embeds each example;
 # defaults to "reference/sdks".
 SDK_EXAMPLE_PAGES: dict[str, str] = {
+    "libs/sdk-examples/pi-durable/typescript/durable.ts": "integrations/pi-durable",
     "libs/sdk-examples/anchor-browser/python/anchor_browser.py": "integrations/anchor-browser",
     "libs/sdk-examples/anchor-browser/typescript/anchor_browser.ts": "integrations/anchor-browser",
 }

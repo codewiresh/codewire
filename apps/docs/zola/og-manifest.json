@@ -76,6 +76,24 @@
       "title": "Messages, inbox & orchestration",
       "description": "Launch a lead and workers, send tasks with cw msg, read replies with cw inbox, steer or interrupt turns, and resume after stops."
     },
+    "/docs/benchmarks": {
+      "file": "og/benchmarks.ee5ba381ab.jpg",
+      "hash": "ee5ba381ab",
+      "title": "Benchmarks",
+      "description": "Reproducible Burst-100 Time to Interactive (TTI), warm snapshot boot, and live VM fork/checkpoint latency harnesses for Codewire microVMs, plus independent ComputeSDK leaderboard results."
+    },
+    "/docs/comparisons": {
+      "file": "og/comparisons.1e7dc75bca.jpg",
+      "hash": "1e7dc75bca",
+      "title": "Comparisons",
+      "description": "Architectural comparisons explaining how Codewire microVMs differ from shared-kernel containers for coding agents, sandboxes, and evaluations."
+    },
+    "/docs/comparisons/microvms-vs-containers": {
+      "file": "og/comparisons-microvms-vs-containers.a23ea1653a.jpg",
+      "hash": "a23ea1653a",
+      "title": "MicroVMs vs containers",
+      "description": "Compare hardware-virtualized Codewire microVMs (Cloud Hypervisor KVM) against shared-kernel Linux containers for untrusted agent code, Docker-in-sandbox, systemd, and live forks."
+    },
     "/docs/environments": {
       "file": "og/environments.533fdba0e3.jpg",
       "hash": "533fdba0e3",
@@ -125,10 +143,10 @@
       "description": "Install cw on Linux, macOS, or Windows, set up local VMs or sign in, and uninstall."
     },
     "/docs/integrations": {
-      "file": "og/integrations.e24a73dd1b.jpg",
-      "hash": "e24a73dd1b",
+      "file": "og/integrations.7085fe257e.jpg",
+      "hash": "7085fe257e",
       "title": "Integrations",
-      "description": "Use the Rex and Orca plugins, run coding agents in persistent sessions, and compose Codewire with your own developer tools."
+      "description": "Connect Codewire microVMs to agent frameworks, eval and RL harnesses, sandbox routers, and developer tools."
     },
     "/docs/integrations/anchor-browser": {
       "file": "og/integrations-anchor-browser.d5b5b76d70.jpg",
@@ -136,11 +154,41 @@
       "title": "Anchor Browser",
       "description": "Run agent and automation code in a locked Codewire cloud sandbox or local VM and drive an Anchor Browser cloud session over HTTPS and CDP, with your Anchor API key held outside the VM."
     },
+    "/docs/integrations/cased": {
+      "file": "og/integrations-cased.fdd5a9c45e.jpg",
+      "hash": "fdd5a9c45e",
+      "title": "Cased sandboxes",
+      "description": "Use codewire-cased to run Cased sandboxes.Manager and CLI workloads on hardware-isolated Codewire cloud microVMs."
+    },
+    "/docs/integrations/harbor": {
+      "file": "og/integrations-harbor.19beaa1005.jpg",
+      "hash": "19beaa1005",
+      "title": "Harbor (Terminal-Bench)",
+      "description": "Run Terminal-Bench evaluations and RL rollouts on hardware-isolated Codewire microVMs using the codewire-harbor environment provider."
+    },
     "/docs/integrations/herdr": {
       "file": "og/integrations-herdr.2fe3bf8385.jpg",
       "hash": "2fe3bf8385",
       "title": "herdr",
       "description": "Open shells and coding agents in Codewire environments as herdr tabs with the Codewire plugin, or reach any environment over SSH from a herdr pane."
+    },
+    "/docs/integrations/inspect-ai": {
+      "file": "og/integrations-inspect-ai.94eed2373a.jpg",
+      "hash": "94eed2373a",
+      "title": "UK AISI Inspect AI",
+      "description": "Run UK AISI Inspect AI evaluations in hardware-isolated Codewire cloud microVMs with the inspect-codewire SandboxEnvironment plugin."
+    },
+    "/docs/integrations/langchain-deep-agents": {
+      "file": "og/integrations-langchain-deep-agents.d2a8fa0190.jpg",
+      "hash": "d2a8fa0190",
+      "title": "LangChain Deep Agents",
+      "description": "Use langchain-codewire to run LangChain Deep Agents and LangGraph workflows inside hardware-isolated Codewire microVMs with snapshots and egress policies."
+    },
+    "/docs/integrations/openhands": {
+      "file": "og/integrations-openhands.4a7c85700e.jpg",
+      "hash": "4a7c85700e",
+      "title": "OpenHands",
+      "description": "Run OpenHands coding-agent sessions on Codewire hardware-isolated microVMs with live suspend/resume, snapshots, egress policies, and preview URLs."
     },
     "/docs/integrations/orca": {
       "file": "og/integrations-orca.6b1161ec1e.jpg",
@@ -148,11 +196,35 @@
       "title": "Orca",
       "description": "Run each Orca workspace in its own Codewire local VM or cloud sandbox with the Codewire plugin, or connect Orca over SSH."
     },
+    "/docs/integrations/pi-durable": {
+      "file": "og/integrations-pi-durable.90430dd1b2.jpg",
+      "hash": "90430dd1b2",
+      "title": "Pi (pi-durable)",
+      "description": "Run a durable TypeScript agent with pi-durable and pi-env whose tools execute inside a Codewire microVM over SSH and survive host process restarts."
+    },
     "/docs/integrations/rex": {
       "file": "og/integrations-rex.9ef3a341b7.jpg",
       "hash": "9ef3a341b7",
       "title": "Rex",
       "description": "Run a persistent Rex server inside any Codewire environment over SSH, or drive environments from Rex's command palette with the Codewire plugin."
+    },
+    "/docs/integrations/rivet": {
+      "file": "og/integrations-rivet.edd9b345b9.jpg",
+      "hash": "edd9b345b9",
+      "title": "Rivet sandbox-agent",
+      "description": "Connect Rivet Actors and sandbox-agent to Codewire cloud microVMs using the stateless @codewire/rivet-sandbox provider adapter."
+    },
+    "/docs/integrations/vercel-ai-sdk": {
+      "file": "og/integrations-vercel-ai-sdk.f83f1edd6b.jpg",
+      "hash": "f83f1edd6b",
+      "title": "Vercel AI SDK",
+      "description": "Use @codewire/ai-sdk-sandbox as a drop-in HarnessAgent and Experimental_SandboxSession adapter on Codewire Linux microVMs."
+    },
+    "/docs/integrations/vibekit": {
+      "file": "og/integrations-vibekit.108b336b17.jpg",
+      "hash": "108b336b17",
+      "title": "VibeKit",
+      "description": "Use @codewire/vibekit to run VibeKit coding agents (Claude Code, Codex, Gemini CLI, and OpenCode) inside Codewire cloud microVMs."
     },
     "/docs/organizations": {
       "file": "og/organizations.ba68beffe9.jpg",
@@ -329,10 +401,10 @@
       "description": "Upgrade cw from signed releases, roll back to any previous version instantly, and move local VMs onto the new runtime."
     },
     "/docs/use-cases": {
-      "file": "og/use-cases.2efa35a543.jpg",
-      "hash": "2efa35a543",
+      "file": "og/use-cases.8980d3d6d8.jpg",
+      "hash": "8980d3d6d8",
       "title": "Use cases",
-      "description": "End-to-end recipes for coding agents, preview environments, sandboxes, and agentic collaboration."
+      "description": "End-to-end recipes for coding agents, preview environments, sandboxes, agentic collaboration, and evals & RL."
     },
     "/docs/use-cases/agentic-collaboration": {
       "file": "og/use-cases-agentic-collaboration.d408a1ef0f.jpg",
@@ -345,6 +417,12 @@
       "hash": "edaffb0afa",
       "title": "Coding agents",
       "description": "Give each coding agent its own isolated VM, run leads and workers in parallel, and come back to their results later."
+    },
+    "/docs/use-cases/evals-and-rl": {
+      "file": "og/use-cases-evals-and-rl.5c12c5cce1.jpg",
+      "hash": "5c12c5cce1",
+      "title": "Evals & RL",
+      "description": "Run high-concurrency coding evaluations and reinforcement-learning rollouts on hardware-isolated Codewire microVMs with snapshots, live forks, checkpoints, and locked egress."
     },
     "/docs/use-cases/preview-environments": {
       "file": "og/use-cases-preview-environments.3a11bd4b3f.jpg",

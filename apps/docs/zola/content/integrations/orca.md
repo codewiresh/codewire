@@ -1,8 +1,8 @@
 ---
 title: Orca
 description: Run each Orca workspace in its own Codewire local VM or cloud sandbox with the Codewire plugin, or connect Orca over SSH.
-updated: 2026-12-05
-weight: 2
+updated: 2026-12-14
+weight: 11
 aliases: ["/access/orca"]
 ---
 

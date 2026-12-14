@@ -1,8 +1,8 @@
 ---
 title: herdr
 description: Open shells and coding agents in Codewire environments as herdr tabs with the Codewire plugin, or reach any environment over SSH from a herdr pane.
-updated: 2026-11-14
-weight: 3
+updated: 2026-12-14
+weight: 12
 aliases: ["/access/herdr"]
 ---
 
