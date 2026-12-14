@@ -1,22 +1,20 @@
 import { expect, test } from "./helpers/fixture-test";
 import {
+  contextNavLeftAnchors,
   expectOnAnchorLines,
-  sidebarAdminAnchors,
   sidebarLeftAnchors,
   sidebarRightAnchors,
   type AnchorCheck,
 } from "./helpers/anchor-lines";
 
-// The sidebar's anchor lines are listed in helpers/anchor-lines.ts; this
-// fixture is an administrator's, so it checks the Admin rows too. The phone's
-// drawer is the same sidebar. The live sidebar is checked in
-// ssr-dashboard.environment-lifecycle.ssr.ts and the Sandbox workspace's left
-// line in ssr-dashboard.durable-terminal.ssr.ts. The sign-in page's column
-// has one left and one right line, its panel's edges: the provider buttons,
-// the "or" rule, the fields and the submit button span it.
+// The sidebar's anchor lines are listed in helpers/anchor-lines.ts; the phone's
+// drawer is the same sidebar, and Admin enters from the account menu / mobile
+// dock into its own .cw-context-nav secondary screen sidebar (#7772). The live
+// sidebar is checked in ssr-dashboard.environment-lifecycle.ssr.ts and the
+// Sandbox workspace's left line in ssr-dashboard.durable-terminal.ssr.ts.
 test.use({ storageState: { cookies: [], origins: [] }, screenshot: "off", trace: "off" });
 
-const sidebarChecks = [...sidebarLeftAnchors, ...sidebarAdminAnchors, ...sidebarRightAnchors];
+const sidebarChecks = [...sidebarLeftAnchors, ...sidebarRightAnchors];
 
 test("the sidebar's marks and plain rows sit on its two anchor lines, in the sidebar and the phone's drawer", async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
@@ -75,6 +73,19 @@ test("the sidebar's marks and plain rows sit on its two anchor lines, in the sid
     drawer,
     "calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-text))",
     [{ selector: ".cw-console-brand img", at: "start" }],
+  );
+  await expect(page.locator(".cw-console-admin")).toHaveCount(0);
+  await expect(page.locator(`${drawer} .cw-mobile-dock a[aria-label="Admin"]`)).toHaveCount(0);
+  await expect(page.locator(`${drawer} .cw-mobile-dock a[aria-label="Settings"]`)).toBeVisible();
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/admin-overview.html`);
+  await expectOnAnchorLines(
+    page,
+    "admin secondary sidebar on optical pill text line at 1440",
+    ".cw-context-nav",
+    "calc(var(--space-3) + var(--pill-text-pad-x))",
+    contextNavLeftAnchors,
   );
 });
 

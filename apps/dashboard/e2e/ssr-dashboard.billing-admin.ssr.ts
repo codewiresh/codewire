@@ -1,6 +1,6 @@
 // covers: src/admin_connect.rs src/billing_connect.rs src/raw_auth.rs src/routes/admin.rs
 // covers: src/routes/authentication.rs src/routes/billing.rs templates/admin-audit.html
-// covers: templates/admin-billing.html templates/admin-overview.html
+// covers: templates/admin-billing.html templates/admin-nav.html templates/admin-overview.html
 // covers: templates/admin-plan-fields-new.html templates/admin-plan-fields-row.html
 // covers: templates/admin-price-fields-new.html templates/admin-price-fields-row.html
 // covers: templates/auth-form.html templates/organization-billing.html
@@ -42,15 +42,24 @@ async function loginAsAdmin(page: Page) {
   await bypassTwoFactor(adminEmail);
 }
 
-async function followAdminNavigation(page: Page, isMobile: boolean | undefined, name: string) {
+async function openAdminFromAccountMenu(page: Page, isMobile: boolean | undefined) {
+  await page.goto("/dashboard/");
+  await expect(page.locator(".cw-console-admin")).toHaveCount(0);
   if (isMobile) {
     await page.getByRole("button", { name: "Toggle sidebar" }).click();
-    const link = page.locator(".cw-mobile-drawer").getByRole("link", { name });
-    await expect(link).toBeVisible();
-    await link.evaluate((element: HTMLAnchorElement) => element.click());
+    const dockLink = page.locator('.cw-mobile-drawer .cw-mobile-dock a[aria-label="Admin"]');
+    await expect(dockLink).toBeVisible();
+    await dockLink.click();
   } else {
-    await page.getByRole("link", { name }).click();
+    await page.locator(".cw-sidebar-slot .cw-account-menu > summary").click();
+    await page.locator(".cw-sidebar-slot .cw-account-menu").getByRole("link", { name: "Admin", exact: true }).click();
   }
+}
+
+async function followAdminNavigation(page: Page, name: string) {
+  const link = page.locator(".cw-context-nav").getByRole("link", { name, exact: true });
+  await link.scrollIntoViewIfNeeded();
+  await link.click();
 }
 
 test.describe.serial("server-rendered billing and administration", () => {
@@ -119,17 +128,23 @@ test.describe.serial("server-rendered billing and administration", () => {
     page.on("request", (request) => browserRequests.push(request.url()));
     await loginAsAdmin(page);
 
-    await page.goto("/admin/");
+    await openAdminFromAccountMenu(page, isMobile);
+    await expect(page).toHaveURL(`${ssrUrl}/admin/`);
+    await expect(page.locator(".cw-context-nav").getByRole("heading", { level: 2, name: "Settings" })).toBeVisible();
+    await expect(page.locator(".cw-context-nav").getByRole("list", { name: "Admin", exact: true })).toBeVisible();
+    await expect(page.locator('.cw-context-nav .cw-nav-link[aria-current="page"]')).toHaveText("Overview");
     await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
     await expect(page.getByText("Active Sandboxes", { exact: true })).toBeVisible();
     await expect(page.getByText("Total Sandboxes")).toHaveCount(0);
 
-    await followAdminNavigation(page, isMobile, "Audit Log");
+    await followAdminNavigation(page, "Audit log");
+    await expect(page.locator('.cw-context-nav .cw-nav-link[aria-current="page"]')).toHaveText("Audit log");
     await expect(page.getByRole("heading", { name: "Audit Log" })).toBeVisible();
     await expect(page.getByLabel("Action")).toBeVisible();
     await expect(page.getByLabel("Severity")).toBeVisible();
 
-    await followAdminNavigation(page, isMobile, "Billing Catalog");
+    await followAdminNavigation(page, "Billing catalog");
+    await expect(page.locator('.cw-context-nav .cw-nav-link[aria-current="page"]')).toHaveText("Billing catalog");
     await expect(page.getByRole("heading", { name: "Billing Catalog" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Subscription Migrations" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Plans" })).toBeVisible();

@@ -6,10 +6,13 @@ import { expect, test, type Page } from "./helpers/fixture-test";
 // and mobile widths without horizontal page scroll.
 test.use({ storageState: { cookies: [], origins: [] }, screenshot: "off", trace: "off" });
 
-async function open(page: Page, fixture: string, heading = "Rate limits") {
+async function open(page: Page, fixture: string, heading = "Rate limits", activeNav = "Rate limits") {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
   await page.goto(`${origin}/reference/fixtures/${fixture}.html`);
+  await expect(page.locator(".cw-context-nav").getByRole("heading", { level: 2, name: "Settings" })).toBeVisible();
+  await expect(page.locator(".cw-context-nav").getByRole("list", { name: "Admin", exact: true })).toBeVisible();
+  await expect(page.locator('.cw-context-nav .cw-nav-link[aria-current="page"]')).toHaveText(activeNav);
   await expect(page.getByRole("heading", { level: 1, name: heading })).toBeVisible();
 }
 
@@ -22,7 +25,7 @@ async function expectNoSidewaysScroll(page: Page) {
 
 test("admin rate limits renders global limits, overrides, plan defaults, and live windows cleanly", { tag: "@mobile" }, async ({ page }) => {
   await open(page, "admin-rate-limits");
-  await expect(page.getByRole("heading", { level: 2 })).toHaveText([
+  await expect(page.locator(".cw-context-main").getByRole("heading", { level: 2 })).toHaveText([
     "Global limits",
     "Per-user overrides",
     "Plan defaults",
@@ -83,7 +86,7 @@ test("admin rate limits empty and unavailable states render cleanly", { tag: "@m
 });
 
 test("admin accounts surfaces per-user rate-limit overrides section", { tag: "@mobile" }, async ({ page }) => {
-  await open(page, "admin-accounts", "Manage account access");
+  await open(page, "admin-accounts", "Manage account access", "Accounts");
   const section = page.getByRole("region", { name: "Per-user rate-limit overrides" });
   await expect(section).toBeVisible();
   await expect(section.getByRole("link", { name: "Manage rate limits" })).toBeVisible();

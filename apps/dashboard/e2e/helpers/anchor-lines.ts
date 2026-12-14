@@ -61,11 +61,9 @@ export async function expectOnAnchorLines(page: Page, label: string, container: 
 
 // The sidebar's grid (routes/dashboard.css) puts every mark on one of two
 // anchor lines: on the left the collapse icon, the organization badge, the
-// create plus, the sort icon, the footer icons and the account badge, with the
-// Admin label and links starting on it; on the right the chevrons, the view-all
-// icon and the rail's status dots. The wordmark starts on the text column line
-// beside the collapse icon. The Admin rows render only for an administrator, so
-// a check on a live page leaves them out unless its account is one.
+// create plus, the sort icon, the footer icons and the account badge; on the
+// right the chevrons, the view-all icon and the rail's status dots. The
+// wordmark starts on the text column line beside the collapse icon.
 export const sidebarLeftAnchors: AnchorCheck[] = [
   { selector: "[data-sidebar-close] .cw-icon", at: "centre" },
   { selector: ".cw-org-switcher > summary .cw-org-initial", at: "centre" },
@@ -74,9 +72,10 @@ export const sidebarLeftAnchors: AnchorCheck[] = [
   { selector: ".cw-console-get-started .cw-nav-link > .cw-icon", at: "centre" },
   { selector: ".cw-account-menu > summary .cw-org-initial", at: "centre" },
 ];
-export const sidebarAdminAnchors: AnchorCheck[] = [
-  { selector: ".cw-console-admin .cw-section-label", at: "text" },
-  { selector: ".cw-console-admin .cw-nav-link", at: "text" },
+export const contextNavLeftAnchors: AnchorCheck[] = [
+  { selector: ".cw-context-nav-heading h2", at: "text" },
+  { selector: ".cw-context-nav-links .cw-section-label", at: "text" },
+  { selector: ".cw-context-nav-links .cw-nav-link", at: "text" },
 ];
 export const sidebarRightAnchors: AnchorCheck[] = [
   { selector: ".cw-org-chevron", at: "centre", side: "right" },

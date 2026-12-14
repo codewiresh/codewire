@@ -1,33 +1,38 @@
 <header class="cw-context-nav-heading"><h2>{{ view.i18n.t("nav.settings") }}</h2></header>
 {% if view.organization_navigation_unavailable %}<p class="cw-context-nav-notice" role="status">Organization navigation is temporarily unavailable. Personal settings still work.</p>{% endif %}
-<nav class="cw-context-nav-links" aria-label="{% if settings_personal %}{{ view.i18n.t("nav.settings") }}{% else %}{{ view.i18n.t("common.organization") }}{% endif %}">
+<nav class="cw-context-nav-links" aria-label="{% if settings_scope == "personal" %}{{ view.i18n.t("nav.settings") }}{% else if settings_scope == "admin" %}{{ view.i18n.t("common.admin") }}{% else %}{{ view.i18n.t("common.organization") }}{% endif %}">
   <h3 id="settings-personal-title" class="cw-section-label">{{ view.i18n.t("common.personal") }}</h3>
   <ul aria-labelledby="settings-personal-title">
-    <li><a class="cw-nav-link" href="/settings/"{% if settings_personal && settings_section == "account" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.account") }}</a></li>
-    <li><a class="cw-nav-link" href="/settings/credentials/"{% if settings_personal && settings_section == "credentials" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.credentials") }}</a></li>
-    <li><a class="cw-nav-link" href="/settings/api-keys/"{% if settings_personal && settings_section == "api-keys" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.api_keys") }}</a></li>
-    <li><a class="cw-nav-link" href="/settings/invitations/"{% if settings_personal && settings_section == "invitations" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.invitations") }}</a></li>
+    <li><a class="cw-nav-link" href="/settings/"{% if settings_scope == "personal" && settings_section == "account" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.account") }}</a></li>
+    <li><a class="cw-nav-link" href="/settings/credentials/"{% if settings_scope == "personal" && settings_section == "credentials" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.credentials") }}</a></li>
+    <li><a class="cw-nav-link" href="/settings/api-keys/"{% if settings_scope == "personal" && settings_section == "api-keys" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.api_keys") }}</a></li>
+    <li><a class="cw-nav-link" href="/settings/invitations/"{% if settings_scope == "personal" && settings_section == "invitations" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.invitations") }}</a></li>
   </ul>
   {% if view.has_selected_organization %}
   <h3 id="settings-organization-title" class="cw-section-label">{{ view.i18n.t("common.organization") }} · {{ view.selected_organization_name }}</h3>
   <ul aria-labelledby="settings-organization-title">
     <li><a class="cw-nav-link" href="{{ view.selected_organization_url }}">{{ view.i18n.t("nav.sandboxes") }}</a></li>
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/snapshots/"{% if !settings_personal && settings_section == "snapshots" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.snapshots") }}</a></li>
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/presets/"{% if !settings_personal && settings_section == "presets" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.presets") }}</a></li>
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/secrets/"{% if !settings_personal && settings_section == "secrets" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.secrets") }}</a></li>
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/network-policies/"{% if !settings_personal && settings_section == "network-policies" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.network_policies") }}</a></li>
-    {% if view.selected_organization_tailscale %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/tailscale/"{% if !settings_personal && settings_section == "tailscale" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.tailscale") }}</a></li>{% endif %}
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/api-keys/"{% if !settings_personal && settings_section == "api-keys" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.api_keys") }}</a></li>
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/members/"{% if !settings_personal && settings_section == "members" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.members") }}</a></li>
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/billing/"{% if !settings_personal && settings_section == "billing" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.billing") }}</a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/snapshots/"{% if settings_scope == "organization" && settings_section == "snapshots" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.snapshots") }}</a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/presets/"{% if settings_scope == "organization" && settings_section == "presets" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.presets") }}</a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/secrets/"{% if settings_scope == "organization" && settings_section == "secrets" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.secrets") }}</a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/network-policies/"{% if settings_scope == "organization" && settings_section == "network-policies" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.network_policies") }}</a></li>
+    {% if view.selected_organization_tailscale %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/tailscale/"{% if settings_scope == "organization" && settings_section == "tailscale" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.tailscale") }}</a></li>{% endif %}
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/api-keys/"{% if settings_scope == "organization" && settings_section == "api-keys" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.api_keys") }}</a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/members/"{% if settings_scope == "organization" && settings_section == "members" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.members") }}</a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/billing/"{% if settings_scope == "organization" && settings_section == "billing" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.billing") }}</a></li>
   </ul>
   {% endif %}
   {% if view.is_admin %}
   <h3 id="settings-admin-title" class="cw-section-label">{{ view.i18n.t("common.admin") }}</h3>
   <ul aria-labelledby="settings-admin-title">
-    <li><a class="cw-nav-link" href="/admin/">{{ view.i18n.t("common.overview") }}</a></li>
-    <li><a class="cw-nav-link" href="/admin/billing/">{{ view.i18n.t("common.billing_catalog") }}</a></li>
-    <li><a class="cw-nav-link" href="/admin/audit/">{{ view.i18n.t("common.audit_log") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/"{% if settings_scope == "admin" && settings_section == "overview" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.overview") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/accounts/"{% if settings_scope == "admin" && settings_section == "accounts" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.accounts") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/organizations/"{% if settings_scope == "admin" && settings_section == "organizations" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.organizations") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/rate-limits/"{% if settings_scope == "admin" && settings_section == "rate-limits" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.rate_limits") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/billing/"{% if settings_scope == "admin" && settings_section == "billing" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.billing_catalog") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/pricing/"{% if settings_scope == "admin" && settings_section == "pricing" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.pricing") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/audit/"{% if settings_scope == "admin" && settings_section == "audit" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.audit_log") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/feedback/"{% if settings_scope == "admin" && settings_section == "feedback" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.feedback") }}</a></li>
   </ul>
   {% endif %}
 </nav>

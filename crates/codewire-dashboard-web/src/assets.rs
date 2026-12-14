@@ -1320,7 +1320,7 @@ mod tests {
                     r#"href="/settings/secrets/""#,
                     r#"href="settings-secrets.html""#,
                 )
-                .replace(r#"href="/admin/""#, r##"href="#admin""##)
+                .replace(r#"href="/admin/""#, r#"href="admin-overview.html""#)
                 .replace(r#"href="/admin/accounts/""#, r#"href="admin-accounts.html""#)
                 .replace(
                     r#"href="/admin/organizations/""#,

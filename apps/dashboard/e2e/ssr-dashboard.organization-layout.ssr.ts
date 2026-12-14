@@ -82,6 +82,7 @@ test("Settings keeps the top header sticky and the Settings sidebar fixed while 
   for (const spec of [
     { fixture: "settings-account.html", contentSelector: ".cw-settings-content", fitsAt900: true },
     { fixture: "organization-billing.html", contentSelector: ".cw-context-main", fitsAt900: false },
+    { fixture: "admin-rate-limits.html", contentSelector: ".cw-context-main", fitsAt900: false },
   ]) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
@@ -205,36 +206,41 @@ test("Settings keeps the top header sticky and the Settings sidebar fixed while 
   const narrowContext = await browser.newContext({ viewport: { width: 900, height: 800 } });
   const narrowPage = await narrowContext.newPage();
   try {
-    await narrowPage.goto(`${origin}/reference/fixtures/settings-account.html`);
-    const narrow = await narrowPage.evaluate(async () => {
-      const header = document.querySelector(".cw-console-header") as HTMLElement;
-      const nav = document.querySelector(".cw-context-nav") as HTMLElement;
-      const content = document.querySelector(".cw-settings-content") as HTMLElement;
-      const navBefore = nav.getBoundingClientRect();
-      const contentBefore = content.getBoundingClientRect();
-      const headerBefore = header.getBoundingClientRect();
-      const navOverflowY = nav.scrollHeight - nav.clientHeight;
-      window.scrollTo(0, 500);
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const headerAfter = header.getBoundingClientRect();
-      return {
-        scrollWidth: document.documentElement.scrollWidth,
-        clientWidth: document.documentElement.clientWidth,
-        scrollY: window.scrollY,
-        navHeight: navBefore.height,
-        navBottom: navBefore.bottom,
-        contentTop: contentBefore.top,
-        navOverflowY,
-        headerTopBefore: headerBefore.top,
-        headerTopAfter: headerAfter.top,
-      };
-    });
-    expect(narrow.scrollWidth).toBeLessThanOrEqual(narrow.clientWidth);
-    expect(narrow.scrollY).toBeGreaterThanOrEqual(400);
-    expect(narrow.navHeight).toBeLessThan(200);
-    expect(narrow.navBottom).toBeLessThanOrEqual(narrow.contentTop + 1);
-    expect(narrow.navOverflowY).toBeLessThanOrEqual(1);
-    expect(Math.abs(narrow.headerTopAfter - narrow.headerTopBefore)).toBeLessThanOrEqual(1);
+    for (const [fixture, contentSelector] of [
+      ["settings-account.html", ".cw-settings-content"],
+      ["admin-rate-limits.html", ".cw-context-main"],
+    ] as const) {
+      await narrowPage.goto(`${origin}/reference/fixtures/${fixture}`);
+      const narrow = await narrowPage.evaluate(async (sel) => {
+        const header = document.querySelector(".cw-console-header") as HTMLElement;
+        const nav = document.querySelector(".cw-context-nav") as HTMLElement;
+        const content = document.querySelector(sel) as HTMLElement;
+        const navBefore = nav.getBoundingClientRect();
+        const contentBefore = content.getBoundingClientRect();
+        const headerBefore = header.getBoundingClientRect();
+        const navOverflowY = nav.scrollHeight - nav.clientHeight;
+        window.scrollTo(0, 500);
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const headerAfter = header.getBoundingClientRect();
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          scrollY: window.scrollY,
+          navHeight: navBefore.height,
+          navBottom: navBefore.bottom,
+          contentTop: contentBefore.top,
+          navOverflowY,
+          headerTopBefore: headerBefore.top,
+          headerTopAfter: headerAfter.top,
+        };
+      }, contentSelector);
+      expect(narrow.scrollWidth).toBeLessThanOrEqual(narrow.clientWidth);
+      expect(narrow.scrollY).toBeGreaterThanOrEqual(400);
+      expect(narrow.navHeight).toBeLessThan(200);
+      expect(narrow.navBottom).toBeLessThanOrEqual(narrow.contentTop + 1);
+      expect(narrow.navOverflowY).toBeLessThanOrEqual(1);
+      expect(Math.abs(narrow.headerTopAfter - narrow.headerTopBefore)).toBeLessThanOrEqual(1);
+    }
   } finally {
     await narrowContext.close();
   }
@@ -243,30 +249,35 @@ test("Settings keeps the top header sticky and the Settings sidebar fixed while 
   const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const mobilePage = await mobileContext.newPage();
   try {
-    await mobilePage.goto(`${origin}/reference/fixtures/settings-account.html`);
-    const mobile = await mobilePage.evaluate(async () => {
-      const nav = document.querySelector(".cw-context-nav") as HTMLElement;
-      const content = document.querySelector(".cw-settings-content") as HTMLElement;
-      const navRect = nav.getBoundingClientRect();
-      const contentRect = content.getBoundingClientRect();
-      const navOverflowY = nav.scrollHeight - nav.clientHeight;
-      window.scrollTo(0, 500);
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      return {
-        scrollWidth: document.documentElement.scrollWidth,
-        clientWidth: document.documentElement.clientWidth,
-        scrollY: window.scrollY,
-        navHeight: navRect.height,
-        navBottom: navRect.bottom,
-        contentTop: contentRect.top,
-        navOverflowY,
-      };
-    });
-    expect(mobile.scrollWidth).toBeLessThanOrEqual(mobile.clientWidth);
-    expect(mobile.scrollY).toBeGreaterThanOrEqual(400);
-    expect(mobile.navHeight).toBeLessThan(200);
-    expect(mobile.navBottom).toBeLessThanOrEqual(mobile.contentTop + 1);
-    expect(mobile.navOverflowY).toBeLessThanOrEqual(1);
+    for (const [fixture, contentSelector] of [
+      ["settings-account.html", ".cw-settings-content"],
+      ["admin-rate-limits.html", ".cw-context-main"],
+    ] as const) {
+      await mobilePage.goto(`${origin}/reference/fixtures/${fixture}`);
+      const mobile = await mobilePage.evaluate(async (sel) => {
+        const nav = document.querySelector(".cw-context-nav") as HTMLElement;
+        const content = document.querySelector(sel) as HTMLElement;
+        const navRect = nav.getBoundingClientRect();
+        const contentRect = content.getBoundingClientRect();
+        const navOverflowY = nav.scrollHeight - nav.clientHeight;
+        window.scrollTo(0, 500);
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          scrollY: window.scrollY,
+          navHeight: navRect.height,
+          navBottom: navRect.bottom,
+          contentTop: contentRect.top,
+          navOverflowY,
+        };
+      }, contentSelector);
+      expect(mobile.scrollWidth).toBeLessThanOrEqual(mobile.clientWidth);
+      expect(mobile.scrollY).toBeGreaterThanOrEqual(400);
+      expect(mobile.navHeight).toBeLessThan(200);
+      expect(mobile.navBottom).toBeLessThanOrEqual(mobile.contentTop + 1);
+      expect(mobile.navOverflowY).toBeLessThanOrEqual(1);
+    }
   } finally {
     await mobileContext.close();
   }
@@ -296,7 +307,7 @@ test("Settings navigation highlights the active tab with a rounded background pi
 
   for (const colorScheme of ["dark", "light"] as const) {
     await page.emulateMedia({ colorScheme });
-    for (const fixture of ["settings-account.html", "organization-billing.html"]) {
+    for (const fixture of ["settings-account.html", "organization-billing.html", "admin-overview.html", "admin-accounts.html"]) {
       await page.goto(`${origin}/reference/fixtures/${fixture}`);
       const nav = page.locator(".cw-context-nav");
       const active = nav.locator('.cw-context-nav-links .cw-nav-link[aria-current="page"]');

@@ -1234,9 +1234,57 @@ p.cw-dialog-body:not(.cw-alert),
   50% { opacity: 0.4; }
 }
 
-/* Context navigation: the side panel of Settings and Organization pages.
-   Group labels are .cw-section-label and links are .cw-nav-link, as in the
-   main sidebar, so every navigation row shares one inset. */
+/* Context navigation: the secondary screen sidebar of Settings, Organization
+   and Admin pages beside one content column. Group labels are .cw-section-label
+   and links are .cw-nav-link, as in the main sidebar, so every navigation row
+   shares one inset. */
+[data-dashboard-app] .cw-context-page {
+  max-width: none;
+  padding: 0;
+}
+
+[data-dashboard-app] .cw-context-layout {
+  display: grid;
+  grid-template-columns: var(--context-nav-width) minmax(0, 1fr);
+  min-height: calc(100dvh - var(--banner-offset) - var(--console-header));
+}
+
+[data-dashboard-app] .cw-context-layout > .cw-context-nav {
+  position: sticky;
+  top: calc(var(--banner-offset) + var(--console-header));
+  align-self: start;
+  height: calc(100dvh - var(--banner-offset) - var(--console-header));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+[data-dashboard-app] .cw-context-main {
+  --context-content-width: var(--content-default);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--space-4);
+  width: min(100%, var(--context-content-width));
+  min-width: 0;
+  padding: var(--space-6) var(--space-6) var(--space-12);
+}
+
+[data-dashboard-app] .cw-context-main--wide {
+  --context-content-width: var(--content-wide);
+}
+
+[data-dashboard-app] .cw-context-main :is(section[id], li[id]) {
+  scroll-margin-top: calc(var(--banner-offset) + var(--console-header) + var(--space-3));
+}
+
+[data-dashboard-app] .cw-context-main .cw-back-link {
+  margin-bottom: var(--space-1);
+}
+
+[data-dashboard-app] .cw-context-main .cw-page-header {
+  margin-bottom: 0;
+}
+
 .cw-context-nav {
   --nav-link-padding-start: var(--pill-text-pad-x);
   --nav-link-padding-end: var(--pill-text-pad-x);
@@ -1311,6 +1359,10 @@ p.cw-dialog-body:not(.cw-alert),
 }
 
 @media (max-width: 48rem) {
+  [data-dashboard-app] .cw-context-main {
+    padding: var(--space-4) var(--space-4) var(--space-8);
+  }
+
   .cw-drawer-header,
   .cw-drawer-footer {
     padding-inline: var(--space-4);
@@ -1324,6 +1376,18 @@ p.cw-dialog-body:not(.cw-alert),
 /* Beside the main sidebar, a content column narrower than 64rem has no room
    for a second side panel: the context navigation becomes a strip above it. */
 @media (max-width: 64rem) {
+  [data-dashboard-app] .cw-context-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  [data-dashboard-app] .cw-context-layout > .cw-context-nav {
+    position: static;
+    top: auto;
+    height: auto;
+    overflow: hidden;
+  }
+
   .cw-context-nav {
     gap: var(--space-2);
     overflow: hidden;

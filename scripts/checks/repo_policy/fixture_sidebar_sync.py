@@ -669,6 +669,8 @@ FIXTURE_SIDEBAR_SPECS: dict[str, SidebarFixtureSpec] = {
         selected_organization_url="sandboxes-empty.html",
         sandboxes=[],
     ),
+    "admin-accounts.html": _example_org_inventory(slug="personal", is_admin=True),
+    "admin-overview.html": _example_org_inventory(slug="personal", is_admin=True),
     "dashboard-updates.html": SidebarFixtureSpec(
         organizations=[OrganizationRow(name="Example organization", slug="example-org", role="Owner", href="sandboxes.html")],
         selected_organization_name="Example organization",
@@ -869,7 +871,7 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
         ('href="/settings/"', 'href="settings-account.html"'),
         ('href="/settings/credentials/"', 'href="settings-credentials.html"'),
         ('href="/settings/secrets/"', 'href="settings-secrets.html"'),
-        ('href="/admin/"', 'href="#admin"'),
+        ('href="/admin/"', 'href="admin-overview.html"'),
         ('href="/admin/accounts/"', 'href="admin-accounts.html"'),
         ('href="/admin/organizations/"', 'href="admin-organizations.html"'),
         ('href="/admin/audit/"', 'href="#admin-audit"'),

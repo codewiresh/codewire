@@ -1,16 +1,9 @@
-/* Organization pages: the shared context navigation beside one content column,
-   as in Settings. Primitives own the visuals; this sheet lays the pages out.
+/* Organization pages: the shared context navigation (.cw-context-layout in
+   components.css) beside one content column, as in Settings and Admin.
+   Primitives own the shell and visuals; this sheet styles organization rows.
    Every value is a design token. */
-[data-dashboard-app] .cw-org-management-page { max-width: none; padding: 0; }
-[data-dashboard-app] .cw-org-management-layout { display: grid; grid-template-columns: var(--context-nav-width) minmax(0, 1fr); min-height: calc(100dvh - var(--banner-offset) - var(--console-header)); }
-[data-dashboard-app] .cw-org-management-layout > .cw-context-nav { position: sticky; top: calc(var(--banner-offset) + var(--console-header)); align-self: start; height: calc(100dvh - var(--banner-offset) - var(--console-header)); overflow-y: auto; overscroll-behavior: contain; }
-[data-dashboard-app] .cw-context-main { display: grid; align-content: start; gap: var(--space-4); width: min(100%, var(--content-default)); min-width: 0; padding: var(--space-6) var(--space-6) var(--space-12); }
-[data-dashboard-app] .cw-context-main :is(section[id], li[id]) { scroll-margin-top: calc(var(--banner-offset) + var(--console-header) + var(--space-3)); }
-[data-dashboard-app] .cw-context-main .cw-back-link { margin-bottom: var(--space-1); }
-[data-dashboard-app] .cw-context-main .cw-page-header { margin-bottom: 0; }
-
 .cw-org-content { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: var(--space-6); }
-[data-dashboard-app] .cw-org-management-layout .cw-org-content { gap: var(--space-4); }
+[data-dashboard-app] .cw-context-layout .cw-org-content { gap: var(--space-4); }
 
 .cw-org-dialog { width: min(var(--dialog-width), calc(100vw - var(--space-8))); }
 .cw-api-key-reveal-details { display: grid; gap: var(--space-2); margin: 0; font-size: var(--text-secondary); }
@@ -47,14 +40,7 @@
 .cw-inline-form { display: flex; align-items: center; gap: var(--space-2); }
 .cw-secret-warning { margin: 0; color: var(--warning); font-size: var(--text-body); }
 
-/* The context navigation is a strip above the content below 64rem. */
-@media (max-width: 64rem) {
-  [data-dashboard-app] .cw-org-management-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
-  [data-dashboard-app] .cw-org-management-layout > .cw-context-nav { position: static; top: auto; height: auto; overflow: hidden; }
-}
-
 @media (max-width: 48rem) {
-  [data-dashboard-app] .cw-context-main { padding: var(--space-4) var(--space-4) var(--space-8); }
   .cw-org-form-row, .cw-org-invite-fields { grid-template-columns: minmax(0, 1fr); }
   .cw-list-row { align-items: flex-start; flex-direction: column; }
   .cw-row-actions { width: 100%; justify-content: flex-start; }

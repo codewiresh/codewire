@@ -339,24 +339,29 @@
   </section>
 
   <section class="cw-card" aria-labelledby="context-nav-title">
-    <header class="cw-card-header"><h2 id="context-nav-title" class="cw-card-title">Context navigation</h2><p class="cw-card-description">The Settings and Organization side panel: group labels and links reuse the sidebar's section label and navigation row, so every row shares one inset.</p></header>
+    <header class="cw-card-header"><h2 id="context-nav-title" class="cw-card-title">Context navigation</h2><p class="cw-card-description">The Settings, Organization and Admin secondary sidebar beside one content column: group labels and links reuse the sidebar's section label and navigation row, so every row shares one inset.</p></header>
     <div class="cw-card-body">
-      <aside class="cw-context-nav">
-        <header class="cw-context-nav-heading"><h2>Settings</h2><span>example organization</span></header>
-        <p class="cw-context-nav-notice" role="status">Organization navigation is temporarily unavailable. Personal settings still work.</p>
-        <nav class="cw-context-nav-links" aria-label="Example settings">
-          <h3 id="gallery-nav-personal" class="cw-section-label">Personal</h3>
-          <ul aria-labelledby="gallery-nav-personal">
-            <li><a class="cw-nav-link" href="#context-nav-title">Account</a></li>
-            <li><a class="cw-nav-link" href="#context-nav-title" aria-current="page">Credentials</a></li>
-          </ul>
-          <h3 id="gallery-nav-organization" class="cw-section-label">Organization · Example organization</h3>
-          <ul aria-labelledby="gallery-nav-organization">
-            <li><a class="cw-nav-link" href="#context-nav-title">Snapshots</a></li>
-            <li><a class="cw-nav-link" href="#context-nav-title">Members</a></li>
-          </ul>
-        </nav>
-      </aside>
+      <div class="cw-page cw-context-page"><div class="cw-context-layout">
+        <aside class="cw-context-nav">
+          <header class="cw-context-nav-heading"><h2>Settings</h2><span>example organization</span></header>
+          <p class="cw-context-nav-notice" role="status">Organization navigation is temporarily unavailable. Personal settings still work.</p>
+          <nav class="cw-context-nav-links" aria-label="Example settings">
+            <h3 id="gallery-nav-personal" class="cw-section-label">Personal</h3>
+            <ul aria-labelledby="gallery-nav-personal">
+              <li><a class="cw-nav-link" href="#context-nav-title">Account</a></li>
+              <li><a class="cw-nav-link" href="#context-nav-title" aria-current="page">Credentials</a></li>
+            </ul>
+            <h3 id="gallery-nav-organization" class="cw-section-label">Organization · Example organization</h3>
+            <ul aria-labelledby="gallery-nav-organization">
+              <li><a class="cw-nav-link" href="#context-nav-title">Snapshots</a></li>
+              <li><a class="cw-nav-link" href="#context-nav-title">Members</a></li>
+            </ul>
+          </nav>
+        </aside>
+        <div class="cw-context-main cw-context-main--wide">
+          <p>Secondary screen content column.</p>
+        </div>
+      </div></div>
     </div>
   </section>
 

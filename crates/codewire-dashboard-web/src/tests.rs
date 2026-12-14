@@ -1236,7 +1236,7 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
         10,
         "the headings label the details row only"
     );
-    assert!(body.contains(r#"href="/admin/organizations/">Organizations</a>"#));
+    assert!(body.contains(r#"href="/admin/organizations/" aria-current="page">Organizations</a>"#));
     // The Sandbox totals across every organization, then each one's (#6086).
     for (label, value) in [
         ("Sandboxes created", 19),

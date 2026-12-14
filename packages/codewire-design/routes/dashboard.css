@@ -12,8 +12,7 @@
    icon, the organization badge, the create plus, the rail's dots and the footer
    icons; on the right the chevron, the view-all icon and the region labels.
    A label (and the wordmark beside the collapse icon) starts on the text line;
-   a row with no mark, such as the Admin label and links, starts on the left
-   anchor itself. */
+   a row with no mark starts on the left anchor itself. */
 .cw-console-sidebar {
   --cw-sidebar-gutter: var(--space-2);
   --cw-sidebar-row-padding: var(--sidebar-row-pad-start);
@@ -188,9 +187,7 @@
 .cw-console-empty-org { margin: var(--space-1) var(--cw-sidebar-gutter) auto; padding: var(--space-4) var(--cw-sidebar-row-padding); border: 1px solid var(--border); border-radius: var(--radius-md); color: var(--fg-tertiary); font-size: var(--text-small); }
 .cw-console-empty-org p { margin: 0 0 var(--space-2); }
 .cw-console-empty-org a { color: var(--accent-text); }
-.cw-console-admin { padding: var(--space-2) var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); }
-.cw-console-admin ul, .cw-console-get-started { display: grid; gap: var(--space-0-5); margin: 0; padding: 0; list-style: none; }
-.cw-console-get-started { padding: var(--space-2) var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); }
+.cw-console-get-started { display: grid; gap: var(--space-0-5); margin: 0; padding: var(--space-2) var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); list-style: none; }
 /* Equal clearance around the account avatar on top, bottom, and left (#7039). */
 .cw-console-footer { padding: var(--sidebar-footer-pad-y) var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); }
 

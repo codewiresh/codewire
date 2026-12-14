@@ -10,6 +10,9 @@ async function open(page: Page, fixture: string) {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
   await page.goto(`${origin}/reference/fixtures/${fixture}.html`);
+  await expect(page.locator(".cw-context-nav").getByRole("heading", { level: 2, name: "Settings" })).toBeVisible();
+  await expect(page.locator(".cw-context-nav").getByRole("list", { name: "Admin", exact: true })).toBeVisible();
+  await expect(page.locator('.cw-context-nav .cw-nav-link[aria-current="page"]')).toHaveText("Pricing");
   await expect(page.getByRole("heading", { level: 1, name: "Pricing" })).toBeVisible();
   await expect(page.getByText("A change applies from the next metering draw and never re-prices past usage.")).toBeVisible();
 }
@@ -21,7 +24,7 @@ async function expectNoSidewaysScroll(page: Page) {
 
 test("each charged card edits its four rates in euros; Unlimited has no form", { tag: "@mobile" }, async ({ page }) => {
   await open(page, "admin-pricing");
-  const headings = page.getByRole("heading", { level: 2 });
+  const headings = page.locator(".cw-context-main").getByRole("heading", { level: 2 });
   await expect(headings).toHaveText(["Regular", "Discounted", "Unlimited"]);
 
   const regular = page.getByRole("region", { name: "Regular" });
@@ -81,6 +84,6 @@ test("a failed read shows the error and nothing to edit", { tag: "@mobile" }, as
   await open(page, "admin-pricing-unavailable");
   await expect(page.getByRole("alert")).toHaveText("Prices can't be loaded right now.");
   await expect(page.locator("form")).toHaveCount(0);
-  await expect(page.getByRole("heading", { level: 2 })).toHaveCount(0);
+  await expect(page.locator(".cw-context-main").getByRole("heading", { level: 2 })).toHaveCount(0);
   await expectNoSidewaysScroll(page);
 });

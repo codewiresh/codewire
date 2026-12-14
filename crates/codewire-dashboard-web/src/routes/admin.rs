@@ -1420,4 +1420,147 @@ mod tests {
         assert_eq!(admin_message("<script>"), "");
         assert_eq!(admin_error("raw-upstream-detail"), "");
     }
+
+    #[test]
+    fn admin_secondary_sidebar_and_entry_points_match_settings() {
+        use askama::Template as _;
+
+        for (name, template, expects_back_link) in [
+            (
+                "admin-overview.html",
+                include_str!("../../templates/admin-overview.html"),
+                false,
+            ),
+            (
+                "admin-accounts.html",
+                include_str!("../../templates/admin-accounts.html"),
+                false,
+            ),
+            (
+                "admin-account-delete.html",
+                include_str!("../../templates/admin-account-delete.html"),
+                true,
+            ),
+            (
+                "admin-organizations.html",
+                include_str!("../../templates/admin-organizations.html"),
+                false,
+            ),
+            (
+                "admin-organization.html",
+                include_str!("../../templates/admin-organization.html"),
+                true,
+            ),
+            (
+                "admin-organization-delete.html",
+                include_str!("../../templates/admin-organization-delete.html"),
+                true,
+            ),
+            (
+                "admin-rate-limits.html",
+                include_str!("../../templates/admin-rate-limits.html"),
+                false,
+            ),
+            (
+                "admin-billing.html",
+                include_str!("../../templates/admin-billing.html"),
+                false,
+            ),
+            (
+                "admin-pricing.html",
+                include_str!("../../templates/admin-pricing.html"),
+                false,
+            ),
+            (
+                "admin-audit.html",
+                include_str!("../../templates/admin-audit.html"),
+                false,
+            ),
+            (
+                "admin-feedback.html",
+                include_str!("../../templates/admin-feedback.html"),
+                false,
+            ),
+        ] {
+            assert!(
+                template.contains(r#"include "admin-nav.html""#),
+                "{name} missing admin-nav.html"
+            );
+            assert!(
+                template.contains("cw-context-layout"),
+                "{name} missing cw-context-layout"
+            );
+            assert!(
+                template.contains("cw-context-main--wide"),
+                "{name} missing cw-context-main--wide"
+            );
+            assert!(
+                !template.contains("cw-main-inner"),
+                "{name} still wraps in cw-main-inner"
+            );
+            assert_eq!(
+                template.contains("cw-back-link"),
+                expects_back_link,
+                "{name} back-link mismatch"
+            );
+        }
+        assert!(
+            include_str!("../../templates/admin-nav.html").contains("settings-navigation.html")
+        );
+        assert!(
+            include_str!("../../templates/settings-navigation.html")
+                .contains("settings-admin-title")
+        );
+
+        let stats = crate::admin_connect::AdminStatsView {
+            active_environments: "3".into(),
+            monthly_cost: "$12.40".into(),
+            monthly_cpu_hours: "18.5".into(),
+            monthly_memory_hours: "64.0".into(),
+        };
+        let admin_view = crate::view::DashboardView {
+            user_name: "Admin User".into(),
+            is_admin: true,
+            settings_url: "/settings/".into(),
+            ..crate::view::DashboardView::default()
+        };
+        let admin_html = AdminOverviewTemplate {
+            view: &admin_view,
+            stats: &stats,
+        }
+        .render()
+        .expect("render admin overview");
+        assert!(!admin_html.contains("cw-console-admin"));
+        assert!(admin_html.contains(r##"class="cw-menu-item" href="/admin/""##));
+        assert!(!admin_html.contains(r##"class="cw-mobile-dock-item" href="/admin/""##));
+        assert!(admin_html.contains("settings-personal-title"));
+        assert!(admin_html.contains("settings-admin-title"));
+        assert!(
+            admin_html.contains(
+                r#"<a class="cw-nav-link" href="/admin/" aria-current="page">Overview</a>"#
+            )
+        );
+        for expected in [
+            r#"href="/admin/accounts/">Accounts</a>"#,
+            r#"href="/admin/organizations/">Organizations</a>"#,
+            r#"href="/admin/rate-limits/">Rate limits</a>"#,
+            r#"href="/admin/billing/">Billing catalog</a>"#,
+            r#"href="/admin/pricing/">Pricing</a>"#,
+            r#"href="/admin/audit/">Audit log</a>"#,
+            r#"href="/admin/feedback/">Feedback</a>"#,
+        ] {
+            assert!(admin_html.contains(expected), "missing {expected}");
+        }
+
+        let member_view = crate::view::DashboardView {
+            user_name: "Member User".into(),
+            is_admin: false,
+            settings_url: "/settings/".into(),
+            ..crate::view::DashboardView::default()
+        };
+        let member_home = crate::templates::AccountHomeTemplate { view: &member_view }
+            .render()
+            .expect("render non-admin home");
+        assert!(!member_home.contains(r#"href="/admin/"#));
+    }
 }

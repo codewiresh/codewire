@@ -543,7 +543,7 @@ async fn admin_rate_limits_page_renders_all_four_sections_and_handles_unavailabl
     assert_eq!(page.status, StatusCode::OK);
     assert!(
         page.body
-            .contains("<a class=\"cw-nav-link\" href=\"/admin/rate-limits/\">Rate Limits</a>")
+            .contains("<a class=\"cw-nav-link\" href=\"/admin/rate-limits/\" aria-current=\"page\">Rate limits</a>")
     );
     assert!(page.body.contains("Global limits"));
     assert!(page.body.contains("Per-user overrides"));

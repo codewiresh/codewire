@@ -118,19 +118,6 @@
       </ul>
           </div>
         </section>
-        <section class="cw-console-admin">
-          <h2 class="cw-section-label">Admin</h2>
-          <ul>
-            <li><a class="cw-nav-link" href="#admin">Overview</a></li>
-            <li><a class="cw-nav-link" href="admin-accounts.html">Accounts</a></li>
-            <li><a class="cw-nav-link" href="admin-organizations.html">Organizations</a></li>
-            <li><a class="cw-nav-link" href="#admin-audit">Audit Log</a></li>
-            <li><a class="cw-nav-link" href="#admin-feedback">Feedback</a></li>
-            <li><a class="cw-nav-link" href="#admin-billing">Billing Catalog</a></li>
-            <li><a class="cw-nav-link" href="admin-pricing.html">Pricing</a></li>
-            <li><a class="cw-nav-link" href="admin-rate-limits.html">Rate Limits</a></li>
-          </ul>
-        </section>
         <ul class="cw-console-get-started">
           <li><a class="cw-nav-link" href="snapshots.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><span>Snapshots</span></a></li>
           <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
@@ -151,6 +138,7 @@
             <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
               <p class="cw-user-menu-identity">Example user</p>
               <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+              <a class="cw-menu-item" href="admin-overview.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-shield"/></svg><span>Admin</span></a>
               <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
               <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
               <hr class="cw-menu-separator">
@@ -174,6 +162,14 @@
               <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
               <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
               <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+              <li><a href="admin-overview.html" data-search-item data-search-text="admin platform overview stats usage">Admin · Overview</a></li>
+              <li><a href="admin-accounts.html" data-search-item data-search-text="admin accounts users access two-factor">Admin · Accounts</a></li>
+              <li><a href="admin-organizations.html" data-search-item data-search-text="admin organizations quotas features">Admin · Organizations</a></li>
+              <li><a href="admin-rate-limits.html" data-search-item data-search-text="admin rate limits overrides windows">Admin · Rate limits</a></li>
+              <li><a href="#admin-billing" data-search-item data-search-text="admin billing catalog plans stripe migrations">Admin · Billing catalog</a></li>
+              <li><a href="admin-pricing.html" data-search-item data-search-text="admin pricing rate cards compute">Admin · Pricing</a></li>
+              <li><a href="#admin-audit" data-search-item data-search-text="admin audit log security events">Admin · Audit log</a></li>
+              <li><a href="#admin-feedback" data-search-item data-search-text="admin feedback messages cli">Admin · Feedback</a></li>
             </ul>
             <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
           </form>
@@ -287,19 +283,6 @@
       </ul>
           </div>
         </section>
-        <section class="cw-console-admin">
-          <h2 class="cw-section-label">Admin</h2>
-          <ul>
-            <li><a class="cw-nav-link" href="#admin">Overview</a></li>
-            <li><a class="cw-nav-link" href="admin-accounts.html">Accounts</a></li>
-            <li><a class="cw-nav-link" href="admin-organizations.html">Organizations</a></li>
-            <li><a class="cw-nav-link" href="#admin-audit">Audit Log</a></li>
-            <li><a class="cw-nav-link" href="#admin-feedback">Feedback</a></li>
-            <li><a class="cw-nav-link" href="#admin-billing">Billing Catalog</a></li>
-            <li><a class="cw-nav-link" href="admin-pricing.html">Pricing</a></li>
-            <li><a class="cw-nav-link" href="admin-rate-limits.html">Rate Limits</a></li>
-          </ul>
-        </section>
         <ul class="cw-console-get-started">
           <li><a class="cw-nav-link" href="snapshots.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><span>Snapshots</span></a></li>
           <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
@@ -320,6 +303,7 @@
             <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
               <p class="cw-user-menu-identity">Example user</p>
               <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+              <a class="cw-menu-item" href="admin-overview.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-shield"/></svg><span>Admin</span></a>
               <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
               <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
               <hr class="cw-menu-separator">
@@ -343,6 +327,14 @@
               <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
               <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
               <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+              <li><a href="admin-overview.html" data-search-item data-search-text="admin platform overview stats usage">Admin · Overview</a></li>
+              <li><a href="admin-accounts.html" data-search-item data-search-text="admin accounts users access two-factor">Admin · Accounts</a></li>
+              <li><a href="admin-organizations.html" data-search-item data-search-text="admin organizations quotas features">Admin · Organizations</a></li>
+              <li><a href="admin-rate-limits.html" data-search-item data-search-text="admin rate limits overrides windows">Admin · Rate limits</a></li>
+              <li><a href="#admin-billing" data-search-item data-search-text="admin billing catalog plans stripe migrations">Admin · Billing catalog</a></li>
+              <li><a href="admin-pricing.html" data-search-item data-search-text="admin pricing rate cards compute">Admin · Pricing</a></li>
+              <li><a href="#admin-audit" data-search-item data-search-text="admin audit log security events">Admin · Audit log</a></li>
+              <li><a href="#admin-feedback" data-search-item data-search-text="admin feedback messages cli">Admin · Feedback</a></li>
             </ul>
             <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
           </form>

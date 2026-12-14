@@ -55,6 +55,10 @@
 "nav.updates" = "更新日志"
 "nav.docs" = "文档"
 "nav.pricing" = "定价"
+"nav.accounts" = "账号"
+"nav.organizations" = "组织"
+"nav.rate_limits" = "速率限制"
+"nav.feedback" = "反馈"
 "nav.privacy" = "隐私政策"
 "nav.terms" = "服务条款"
 

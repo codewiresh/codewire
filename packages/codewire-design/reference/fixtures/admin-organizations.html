@@ -8,7 +8,20 @@
   <script src="../../dashboard.js" defer></script>
 </head>
 <body class="cw-body" data-route="admin" data-dashboard-app>
-<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>organizations</strong></div></header><div class="cw-main-inner"><div class="cw-page cw-admin-stack">
+<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>organizations</strong></div></header><div class="cw-page cw-context-page">
+    <div class="cw-context-layout">
+      <aside class="cw-context-nav">
+        <header class="cw-context-nav-heading"><h2>Settings</h2></header>
+        <nav class="cw-context-nav-links" aria-label="Admin">
+          <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+          <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+          <h3 id="settings-organization-title" class="cw-section-label">Organization · Example organization</h3>
+          <ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots</a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="/example-org/members/">Members</a></li><li><a class="cw-nav-link" href="organization-billing.html">Billing</a></li></ul>
+          <h3 id="settings-admin-title" class="cw-section-label">Admin</h3>
+          <ul aria-labelledby="settings-admin-title"><li><a class="cw-nav-link" href="admin-overview.html">Overview</a></li><li><a class="cw-nav-link" href="admin-accounts.html">Accounts</a></li><li><a class="cw-nav-link" href="admin-organizations.html" aria-current="page">Organizations</a></li><li><a class="cw-nav-link" href="admin-rate-limits.html">Rate limits</a></li><li><a class="cw-nav-link" href="#admin-billing">Billing catalog</a></li><li><a class="cw-nav-link" href="admin-pricing.html">Pricing</a></li><li><a class="cw-nav-link" href="#admin-audit">Audit log</a></li><li><a class="cw-nav-link" href="#admin-feedback">Feedback</a></li></ul>
+        </nav>
+      </aside>
+      <div class="cw-context-main cw-context-main--wide cw-admin-stack">
         <header class="cw-admin-heading"><div><h1 class="cw-page-title">Organizations</h1><p>Inspect any organization's members, billing, environment quota, usage and API keys.</p></div></header>
         <section class="cw-section" aria-labelledby="defaults-heading">
           <header class="cw-section-header"><div><h2 id="defaults-heading" class="cw-section-title">Defaults for organizations without their own quota</h2><p class="cw-section-description">Every organization without its own quota gets these limits. An organization on the Unlimited rate card has no limits.</p></div></header>
@@ -72,6 +85,8 @@
             </tbody>
           </table></div>
         </section>
-</div></div></main>
+</div>
+    </div>
+  </div></main>
 </body>
 </html>

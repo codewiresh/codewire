@@ -15,7 +15,8 @@ Issue: #7540. Code:
 `crates/codewire-dashboard-web/src/routes/admin/rate_limits.rs`,
 `crates/codewire-dashboard-web/templates/admin-rate-limits.html`.
 
-- **Entry points:** Admin → Rate Limits (`/admin/rate-limits/`), signed in as a
+- **Entry points:** Settings secondary sidebar → Admin → `Rate limits` (or
+  Account menu → `Admin` → `Rate limits`, `/admin/rate-limits/`), signed in as a
   platform administrator with 2FA; direct Connect RPCs
   `AdminService/GetRateLimits`, `AdminService/SetGlobalRateLimit`, and
   `AdminService/ClearGlobalRateLimit`.

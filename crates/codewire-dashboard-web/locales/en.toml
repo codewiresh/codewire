@@ -55,6 +55,10 @@
 "nav.updates" = "Updates"
 "nav.docs" = "Docs"
 "nav.pricing" = "Pricing"
+"nav.accounts" = "Accounts"
+"nav.organizations" = "Organizations"
+"nav.rate_limits" = "Rate limits"
+"nav.feedback" = "Feedback"
 "nav.privacy" = "Privacy"
 "nav.terms" = "Terms"
 

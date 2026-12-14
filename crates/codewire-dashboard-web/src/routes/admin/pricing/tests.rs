@@ -391,7 +391,7 @@ async fn the_page_shows_each_card_and_edits_only_the_charged_ones() {
     for text in [
         "<title>Pricing · Codewire</title>",
         "<h1 class=\"cw-page-title\">Pricing</h1><p>A change applies from the next metering draw and never re-prices past usage.</p>",
-        "<a class=\"cw-nav-link\" href=\"/admin/pricing/\">Pricing</a>",
+        "<a class=\"cw-nav-link\" href=\"/admin/pricing/\" aria-current=\"page\">Pricing</a>",
         "<h2 id=\"rate-card-regular-title\" class=\"cw-section-title\">Regular</h2><p class=\"cw-section-description\">Updated <time datetime=\"2026-11-23T00:00:00Z\">Nov 23, 2026, 00:00 UTC</time></p>",
         "<input type=\"hidden\" name=\"expected_updated_at\" value=\"1795392000.123456000\">",
         "<label class=\"cw-label\" for=\"rate-regular-cpu\">vCPU, per hour<span class=\"cw-sr-only\">, in dollars</span></label><span class=\"cw-input-group\"><span aria-hidden=\"true\">$</span><input id=\"rate-regular-cpu\" name=\"cpu\" type=\"text\" inputmode=\"decimal\" value=\"0.0438\"",

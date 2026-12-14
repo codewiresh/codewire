@@ -150,8 +150,7 @@ simple." Don't over-tune: no optical offsets for text.
   - Marks centre on it: the logo's c, the badges, the create plus, the sort
     icon, the rail's dots, the footer icons, and on the right the chevrons,
     the collapse and view-all icons and the region labels.
-  - A row with no mark, such as the Admin label and links, starts on the left
-    line.
+  - A row with no mark starts on the left line.
   - The phone's drawer is the same sidebar.
 - **A page column** has one left line, its gutter. Boxes such as notices and
   banners start on it. A leading icon button (back, new) starts before it by

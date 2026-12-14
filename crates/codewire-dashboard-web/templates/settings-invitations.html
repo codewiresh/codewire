@@ -21,10 +21,10 @@
       </header>
       <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
-      <main class="cw-main">{% let crumb_scope = "settings" %}{% let crumb_page = "invitations" %}{% include "console-header.html" %}<div class="cw-page cw-settings-page">
-        <div class="cw-settings-layout">
+      <main class="cw-main">{% let crumb_scope = "settings" %}{% let crumb_page = "invitations" %}{% include "console-header.html" %}<div class="cw-page cw-context-page">
+        <div class="cw-context-layout">
           {% let settings_section = "invitations" %}{% include "settings-nav.html" %}
-          <div class="cw-settings-content">
+          <div class="cw-context-main cw-settings-content">
         <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">{{ view.i18n.t("nav.invitations") }}</h1></div><p class="cw-page-description">{{ view.i18n.t1("settings.invitations.description", "email", page.email) }}</p></header>
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         <section class="cw-section" aria-labelledby="invitations-title">

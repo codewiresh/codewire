@@ -1,6 +1,6 @@
 /* Billing and Admin: stat grids, the usage chart, filters and the catalog
-   editor. Primitives own the visuals; every value is a design token. */
-[data-route="admin"] .cw-page { max-width: var(--content-wide); }
+   editor. Primitives own the shell (.cw-context-layout) and visuals; every
+   value is a design token. */
 /* One column no wider than the page, so a wide table scrolls in its wrap. */
 .cw-billing-stack, .cw-admin-stack { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: var(--space-3); }
 

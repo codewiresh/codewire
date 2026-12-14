@@ -1,11 +1,67 @@
 # Admin Overview
 
-This walk proves what a platform administrator reads on Admin → Overview
-(#5304), where the Sandboxes figure is the ones active now, never a lifetime
-count, and the month's cost is compute credit in US dollars (#5318, #6659), and on
-Admin → Organizations (#6086), where each organization's Sandboxes are
-counted.
+This walk proves how a platform administrator enters Admin from the account
+menu and navigates across its secondary screen sidebar (#7772), what they read
+on Admin → Overview (#5304), where the Sandboxes figure is the ones active now,
+never a lifetime count, and the month's cost is compute credit in US dollars
+(#5318, #6659), and on Admin → Organizations (#6086), where each organization's
+Sandboxes are counted.
 The format is in [README.md](README.md).
+
+## `admin-secondary-sidebar`: Admin lives in the unified Settings secondary sidebar
+
+Issue: #7772. Code: `crates/codewire-dashboard-web/templates/sidebar.html`,
+`crates/codewire-dashboard-web/templates/admin-nav.html`,
+`crates/codewire-dashboard-web/templates/settings-navigation.html`,
+`packages/codewire-design/components.css`.
+
+- **Entry points:** the Settings screen's secondary sidebar (`Personal` →
+  `Organization` → `Admin`), the primary sidebar's footer Account menu
+  (`Admin`), and Quick Search (`Cmd/Ctrl+K`), signed in as a platform
+  administrator with 2FA. On mobile, `.cw-mobile-dock` keeps its 3-icon toolbar
+  (`Settings`, `Search`, `Attention`); tapping `Settings` opens the unified
+  secondary sidebar containing `Admin`.
+- **States to exercise:**
+  - desktop (`1440×900` and short `1440×480`), tablet (`900×900`), and phone
+    (`390×844`) viewports;
+  - every top-level Admin section inside the `Admin` group of `.cw-context-nav`
+    (`Overview`, `Accounts`, `Organizations`, `Rate limits`, `Billing catalog`,
+    `Pricing`, `Audit log`, `Feedback`) plus 2-level child pages
+    (`/admin/accounts/{id}/delete`, `/admin/organizations/{id}/`,
+    `/admin/organizations/{id}/delete`) and `/admin/pricing/` review mode;
+  - switching between `Personal`, `Organization`, and `Admin` inside the same
+    `.cw-context-nav` sidebar;
+  - a non-administrator account (zero `Admin` entries in the account menu,
+    Settings secondary sidebar, or Quick Search, and `303` redirect from
+    `/admin/*` to `/dashboard/`).
+- **Driving it:** on Kind or Dev, sign in as a platform administrator:
+  1. Confirm the primary `.cw-console-sidebar` renders no inline Admin section
+     between Sandboxes and the workspace/docs footer links.
+  2. Open the footer Account menu and click `Admin` (or open `Settings` and
+     select `Overview` under `Admin`), and confirm `/admin/` opens with the
+     shared `<aside class="cw-context-nav">` (`Settings`: `Personal`,
+     `Organization`, `Admin`) beside the Overview column, while the primary
+     sidebar keeps the remembered organization and live Sandboxes rail.
+  3. Navigate through each link in the `Admin` group (`Overview`, `Accounts`,
+     `Organizations`, `Rate limits`, `Billing catalog`, `Pricing`, `Audit log`,
+     `Feedback`), drill into an organization (`/admin/organizations/{id}/`) and
+     its delete confirmation (`/admin/organizations/{id}/delete`), and follow
+     their top `Back` links.
+  4. Resize to `900×900` and `390×844` and confirm `.cw-context-nav` collapses
+     into a horizontal scrollable pill strip above the content with zero
+     horizontal page overflow, and `.cw-mobile-dock` keeps its 3-icon layout.
+- **Proof:**
+  - Exactly one pill in `.cw-context-nav` carries `aria-current="page"` on
+    every `/admin/*` route (including child drill-ins and Pricing review),
+    styled with `--bg-selected` pill highlight and `--pill-text-pad-x`
+    alignment matching Settings.
+  - At `1440×900`, `.cw-context-nav` stays sticky below `.cw-console-header`
+    while main content scrolls; at `<= 64rem`, it becomes a horizontal strip.
+  - Non-administrators see no `Admin` control anywhere in the console shell.
+- **Gotchas:** switching organization via the primary sidebar's switcher sets
+  `codewire.selected_organization` and `303`-redirects back to the clean bare
+  `/admin/…/` path without dropping the active Admin page.
+- **Observed:** not yet observed.
 
 ## `admin-overview-sandboxes`: the card shows the Sandboxes active now
 
