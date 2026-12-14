@@ -220,6 +220,8 @@ pub(crate) struct InventoryOptions {
     pub(crate) hosts: bool,
     /// `--label`: only environments with every one of these labels.
     pub(crate) labels: codewire_project::labels::Labels,
+    /// `--region`: only cloud environments in this execution region (#7668).
+    pub(crate) region: Option<String>,
 }
 
 impl InventoryOptions {
@@ -232,10 +234,11 @@ impl InventoryOptions {
             failed_creates: true,
             daemon_health: true,
             credentials: false,
-            // A trusted host environment has no labels, so a filter by them
-            // never lists one.
-            hosts: args.labels.is_empty(),
+            // A trusted host environment has no labels or cloud region, so a
+            // filter by either never lists one.
+            hosts: args.labels.is_empty() && args.region.is_none(),
             labels: args.labels.clone(),
+            region: args.region.clone(),
         }
     }
 }
@@ -257,7 +260,11 @@ pub(crate) async fn environment_inventory(
     let mut inventory = EnvironmentInventory::default();
     let sandboxes = options.environment_type.as_deref() != Some("host");
 
-    if placement != Some(EnvironmentPlacement::Platform) && sandboxes && lists_local_vms(&env) {
+    if placement != Some(EnvironmentPlacement::Platform)
+        && options.region.is_none()
+        && sandboxes
+        && lists_local_vms(&env)
+    {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         match local_vms(&options.labels).await {
             Ok(Some(environments)) => {
@@ -441,11 +448,12 @@ pub(crate) async fn cloud_listing(
         .context("list orgs")?;
     let organization_id = current_org_id(platform, &orgs)?;
     let environments = environment_client
-        .list_labelled(
+        .list_filtered(
             &organization_id,
             options.include_destroyed,
             options.failed_creates,
             &options.labels,
+            options.region.as_deref(),
         )
         .await
         .context("list environments")?;
@@ -885,6 +893,9 @@ pub(crate) async fn handle_environment_inventory(
     placement: Option<EnvironmentPlacement>,
     args: EnvListArgs,
 ) -> anyhow::Result<()> {
+    if placement == Some(EnvironmentPlacement::Local) && args.region.is_some() {
+        anyhow::bail!("--region applies only to cloud sandboxes, not --local");
+    }
     let inventory =
         environment_inventory(globals, placement, &InventoryOptions::listing(&args)).await?;
     let mut rows = Vec::with_capacity(inventory.entries.len());
@@ -2589,6 +2600,38 @@ mod tests {
         assert!(
             rendered.contains("us-app") && rendered.contains("  us  "),
             "expected us region cell:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn inventory_options_listing_wires_region_and_skips_hosts() {
+        let args = EnvListArgs {
+            environment_type: None,
+            state: None,
+            labels: Default::default(),
+            region: Some("us".to_owned()),
+            all: false,
+            output: OutputFormat::Text,
+        };
+        let options = InventoryOptions::listing(&args);
+        assert_eq!(options.region.as_deref(), Some("us"));
+        assert!(!options.hosts);
+    }
+
+    #[test]
+    fn env_info_text_displays_region_when_present() {
+        let env = Environment {
+            id: "env-us-1".to_owned(),
+            name: Some("us-box".to_owned()),
+            environment_type: "sandbox".to_owned(),
+            state: "running".to_owned(),
+            region: Some("us".to_owned()),
+            ..Default::default()
+        };
+        let text = super::environment::info::format_env_info_text(&env);
+        assert!(
+            text.contains("Region:        us\n"),
+            "expected Region line in cw info:\n{text}"
         );
     }
 }

@@ -45,6 +45,9 @@ where
             .unwrap_or("--")
     ));
     output.push_str(&type_lines(environment));
+    if let Some(region) = environment.region.as_deref().and_then(trimmed_str) {
+        output.push_str(&format!("{:<14} {region}\n", "Region:"));
+    }
     output.push_str(&format!(
         "{:<14} {}\n",
         "State:",

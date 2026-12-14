@@ -289,6 +289,27 @@
       return hasSnapshot;
     }
 
+    function syncRegionControls(isHost, hasSnapshot, inDetail) {
+      const regionWrap = form.querySelector("[data-create-region]");
+      const regionSelect = form.elements.namedItem("region");
+      const hasMultipleRegions = regionSelect instanceof HTMLSelectElement && regionSelect.options.length > 1;
+      const hidden = inDetail || !hasMultipleRegions || isHost || hasSnapshot;
+      if (regionWrap instanceof HTMLElement) regionWrap.hidden = hidden;
+      if (regionSelect instanceof HTMLSelectElement) {
+        regionSelect.disabled = !hasMultipleRegions || isHost || hasSnapshot || form.dataset.createOptionsLoading === "true";
+      }
+      const previewPattern = form.querySelector("[data-create-preview-hint] .cw-preview-pattern");
+      if (previewPattern instanceof HTMLElement && previewPattern.dataset.previewOrgSlug) {
+        const selectedDomain = !isHost && !hasSnapshot && hasMultipleRegions
+          ? regionSelect.options[regionSelect.selectedIndex]?.dataset.regionPreviewDomain || ""
+          : "";
+        const activeDomain = selectedDomain || previewPattern.dataset.defaultPreviewDomain || "";
+        if (activeDomain) {
+          previewPattern.textContent = `https://{label}-{sandbox-id-prefix}-${previewPattern.dataset.previewOrgSlug}.${activeDomain}`;
+        }
+      }
+    }
+
     function render() {
       prepareDynamic();
       const preset = form.elements.namedItem("preset_id");
@@ -308,6 +329,7 @@
       }
       form.dataset.sandboxDetailActive = current;
       for (const primary of form.querySelectorAll("[data-sandbox-primary]")) primary.hidden = Boolean(current);
+      syncRegionControls(isHost, hasSnapshot, Boolean(current));
       for (const overview of getOverviews()) overview.hidden = Boolean(current);
       back.hidden = !current;
       for (const screen of screens) screen.hidden = screen !== active;
@@ -453,7 +475,7 @@
     form.addEventListener("input", refreshDescriptions);
     form.addEventListener("codewire:form-structure-edited", refreshDescriptions);
     form.addEventListener("change", (event) => {
-      if (event.target.name === "preset_id" || event.target.name === "source_snapshot_id" || event.target.name === "placement") render();
+      if (event.target.name === "preset_id" || event.target.name === "source_snapshot_id" || event.target.name === "placement" || event.target.name === "region") render();
       else refreshDescriptions();
     });
     form.addEventListener("invalid", (event) => {

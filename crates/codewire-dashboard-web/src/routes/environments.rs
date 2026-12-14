@@ -594,7 +594,10 @@ impl EnvironmentSubmission {
             })
             .into();
             request.request_id = uuid::Uuid::new_v4().to_string();
-        } else if !self.region.is_empty() {
+        } else if !self.region.is_empty() && self.source_snapshot_id.is_empty() {
+            // A snapshot pins the new sandbox's immutable (region, cell_id);
+            // omit the region dropdown value so creating from a non-default
+            // region snapshot inherits its region instead of conflicting.
             request.region = Some(self.region.clone());
         }
         if let Some(network) = self.selected_mesh_network() {
@@ -7121,6 +7124,94 @@ mod tests {
             .unwrap();
         assert!(unverified_html.contains("data-tone=\"warning\""));
         assert!(unverified_html.contains("Unverified"));
+    }
+
+    #[test]
+    fn region_submission_wires_region_and_omits_it_for_snapshots_and_hosts() {
+        let host_id = "11111111-1111-4111-8111-111111111111";
+
+        let cloud_us = EnvironmentSubmission::parse(
+            b"_csrf=tok&name=us-app&image=example.test/workspace&cpu=2000&memory=4096&disk=120&isolation_tier=standard&region=us",
+        )
+        .unwrap();
+        let mut form = cloud_us.form_view("tok".into());
+        let request = cloud_us.validate_and_draft("org-1", &mut form).unwrap();
+        assert_eq!(request.region.as_deref(), Some("us"));
+
+        let from_snapshot = EnvironmentSubmission::parse(
+            b"_csrf=tok&name=snap-app&image=example.test/workspace&cpu=2000&memory=4096&disk=120&isolation_tier=standard&source_snapshot_id=snap-us-1&region=eu",
+        )
+        .unwrap();
+        let mut snap_form = from_snapshot.form_view("tok".into());
+        let snap_request = from_snapshot
+            .validate_and_draft("org-1", &mut snap_form)
+            .unwrap();
+        assert_eq!(snap_request.source_snapshot_id, "snap-us-1");
+        assert_eq!(
+            snap_request.region, None,
+            "snapshot create must omit region so the snapshot's immutable region is inherited"
+        );
+
+        let on_host = EnvironmentSubmission::parse(
+            format!(
+                "_csrf=tok&name=host-app&image=example.test/workspace&cpu=2000&memory=4096&disk=120&isolation_tier=standard&placement=host:{host_id}&region=us"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut host_form = on_host.form_view("tok".into());
+        let host_request = on_host.validate_and_draft("org-1", &mut host_form).unwrap();
+        assert_eq!(
+            host_request.placement.as_option().map(|p| p.host.as_str()),
+            Some(host_id)
+        );
+        assert_eq!(host_request.region, None);
+    }
+
+    #[test]
+    fn create_form_template_renders_region_slot_for_shell_first_and_multi_region() {
+        let org = test_organization();
+
+        let mut shell_form = default_create_form("tok".into(), false);
+        shell_form.options_loading = true;
+        let shell_html = crate::templates::EnvironmentCreateFormTemplate {
+            organization: &org,
+            form: &shell_form,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            shell_html.contains("data-create-region")
+                && shell_html.contains("id=\"environment-region\""),
+            "shell-first render must keep data-create-region slot for create-options hydration"
+        );
+
+        let mut hydrated_form = default_create_form("tok".into(), false);
+        hydrated_form.preview_base_domain = "cwpreview.sh".into();
+        hydrated_form.region = "eu".into();
+        hydrated_form.regions = vec![
+            crate::environment_connect::RegionOptionView {
+                id: "eu".into(),
+                label: "Europe (Frankfurt)".into(),
+                preview_base_domain: "cwpreview.sh".into(),
+                is_default: true,
+            },
+            crate::environment_connect::RegionOptionView {
+                id: "us".into(),
+                label: "US East (Newark)".into(),
+                preview_base_domain: "us.cwpreview.sh".into(),
+                is_default: false,
+            },
+        ];
+        let hydrated_html = crate::templates::EnvironmentCreateFormTemplate {
+            organization: &org,
+            form: &hydrated_form,
+        }
+        .render()
+        .unwrap();
+        assert!(hydrated_html.contains(r#"data-region-preview-domain="us.cwpreview.sh""#));
+        assert!(hydrated_html.contains("US East (Newark)"));
+        assert!(hydrated_html.contains(r#"data-default-preview-domain="cwpreview.sh""#));
     }
 }
 

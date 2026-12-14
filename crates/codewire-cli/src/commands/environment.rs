@@ -483,6 +483,7 @@ pub(crate) async fn show_workspace_list(globals: &Globals) -> anyhow::Result<()>
             environment_type: None,
             state: None,
             labels: Default::default(),
+            region: None,
             all: false,
             output: OutputFormat::Text,
         },

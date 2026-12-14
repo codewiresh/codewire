@@ -950,6 +950,7 @@ pub(crate) struct EnvListArgs {
     pub(crate) environment_type: Option<String>,
     pub(crate) state: Option<String>,
     pub(crate) labels: codewire_project::labels::Labels,
+    pub(crate) region: Option<String>,
     pub(crate) all: bool,
     pub(crate) output: OutputFormat,
 }
@@ -1739,6 +1740,12 @@ pub(crate) struct ListArgs {
         help = "Inventory filter: only environments with this label; repeatable"
     )]
     pub(crate) labels: Vec<(String, String)>,
+    #[arg(
+        long,
+        value_name = "REGION",
+        help = "Inventory filter: only cloud environments in this region (for example eu or us)"
+    )]
+    pub(crate) region: Option<String>,
     #[arg(
         short,
         long,

@@ -278,6 +278,10 @@ fn current_setup_environment(placement: Option<EnvironmentPlacement>) -> Option<
 
 /// `cw ls` lists environments; `cw ls ENV` lists that environment's sessions.
 pub(crate) async fn handle_ls(globals: &Globals, args: ListArgs) -> anyhow::Result<()> {
+    let region = args
+        .region
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     let Some(environment) = args.environment else {
         return inventory::handle_environment_inventory(
             globals,
@@ -286,6 +290,7 @@ pub(crate) async fn handle_ls(globals: &Globals, args: ListArgs) -> anyhow::Resu
                 environment_type: args.environment_type,
                 state: args.state,
                 labels: super::labels::labels_from_args(&args.labels)?,
+                region,
                 all: args.all,
                 output: args.output,
             },
@@ -296,8 +301,9 @@ pub(crate) async fn handle_ls(globals: &Globals, args: ListArgs) -> anyhow::Resu
         args.environment_type.is_none()
             && args.state.is_none()
             && args.labels.is_empty()
+            && region.is_none()
             && !args.all,
-        "--type, --state, --label and --all filter the environment inventory; run `cw ls` without ENV to use them"
+        "--type, --state, --label, --region and --all filter the environment inventory; run `cw ls` without ENV to use them"
     );
     handle_environment_sessions_list(globals, &environment, args.output).await
 }

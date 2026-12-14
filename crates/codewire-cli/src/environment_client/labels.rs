@@ -15,6 +15,26 @@ impl EnvironmentClient {
         include_failed_creates: bool,
         labels: &Labels,
     ) -> anyhow::Result<Vec<Environment>> {
+        self.list_filtered(
+            org_id,
+            include_destroyed,
+            include_failed_creates,
+            labels,
+            None,
+        )
+        .await
+    }
+
+    /// The environments matching `labels` and optional `region`, filtered by
+    /// the server.
+    pub(crate) async fn list_filtered(
+        &self,
+        org_id: &str,
+        include_destroyed: bool,
+        include_failed_creates: bool,
+        labels: &Labels,
+        region: Option<&str>,
+    ) -> anyhow::Result<Vec<Environment>> {
         let response = self
             .inner
             .list_environments(rpc::ListEnvironmentsRequest {
@@ -22,6 +42,7 @@ impl EnvironmentClient {
                 include_destroyed,
                 include_failed_creates,
                 labels: labels.clone().into_iter().collect(),
+                region: region.unwrap_or_default().to_owned(),
                 ..Default::default()
             })
             .await

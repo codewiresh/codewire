@@ -27,6 +27,8 @@ struct PlatformSnapshotView {
     failure_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     size_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<String>,
     location: &'static str,
 }
 
@@ -49,6 +51,7 @@ impl From<&Snapshot> for PlatformSnapshotView {
             state: state_name(snapshot),
             failure_code: snapshot.failure_code.clone(),
             size_bytes: snapshot.size_bytes,
+            region: (!snapshot.region.trim().is_empty()).then(|| snapshot.region.trim().to_owned()),
             location: "platform",
         }
     }
@@ -66,21 +69,45 @@ fn list_text(snapshots: &[Snapshot]) -> String {
     if snapshots.is_empty() {
         return "No snapshots. Create one with: cw --cloud snapshot create ENV".to_owned();
     }
-    let mut lines = vec![format!(
-        "{:<36}  {:<10}  {:>8}  NAME",
-        "ID", "STATE", "SIZE"
-    )];
+    let show_region = snapshots
+        .iter()
+        .any(|snapshot| !snapshot.region.trim().is_empty());
+    let mut lines = vec![if show_region {
+        format!(
+            "{:<36}  {:<10}  {:<6}  {:>8}  NAME",
+            "ID", "STATE", "REGION", "SIZE"
+        )
+    } else {
+        format!("{:<36}  {:<10}  {:>8}  NAME", "ID", "STATE", "SIZE")
+    }];
     for snapshot in snapshots {
-        lines.push(format!(
-            "{:<36}  {:<10}  {:>8}  {}",
-            snapshot.id,
-            state_name(snapshot),
-            snapshot.size_bytes.map_or_else(
-                || "-".to_owned(),
-                |bytes| super::gib(bytes.max(0).unsigned_abs())
-            ),
-            terminal_text(&snapshot.name),
-        ));
+        let size = snapshot.size_bytes.map_or_else(
+            || "-".to_owned(),
+            |bytes| super::gib(bytes.max(0).unsigned_abs()),
+        );
+        if show_region {
+            let region = if snapshot.region.trim().is_empty() {
+                "-"
+            } else {
+                snapshot.region.trim()
+            };
+            lines.push(format!(
+                "{:<36}  {:<10}  {:<6}  {:>8}  {}",
+                snapshot.id,
+                state_name(snapshot),
+                region,
+                size,
+                terminal_text(&snapshot.name),
+            ));
+        } else {
+            lines.push(format!(
+                "{:<36}  {:<10}  {:>8}  {}",
+                snapshot.id,
+                state_name(snapshot),
+                size,
+                terminal_text(&snapshot.name),
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -107,6 +134,9 @@ fn inspect_text(snapshot: &Snapshot) -> String {
             terminal_text(&snapshot.source_environment_id)
         ),
     ];
+    if !snapshot.region.trim().is_empty() {
+        lines.push(format!("  Region:  {}", snapshot.region.trim()));
+    }
     if let Some(bytes) = snapshot.size_bytes {
         lines.push(format!(
             "  Size:    {}",
@@ -595,5 +625,19 @@ mod tests {
                 && msg.contains("cw --cloud info app"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn list_inspect_and_json_include_region_when_present() {
+        let mut snap = snapshot(SnapshotState::Ready);
+        snap.region = "us".into();
+        let table = list_text(&[snap.clone()]);
+        assert!(table.contains("REGION"), "{table}");
+        assert!(table.contains("  us  "), "{table}");
+        let inspected = inspect_text(&snap);
+        assert!(inspected.contains("  Region:  us"), "{inspected}");
+        let view = PlatformSnapshotView::from(&snap);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["region"], "us");
     }
 }
