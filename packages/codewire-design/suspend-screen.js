@@ -608,7 +608,12 @@
       const targetRect = target.getBoundingClientRect();
       if (targetRect.width >= 2 && targetRect.height >= 2) {
         fxLayer.hidden = false;
-        if (!glRenderer || glRenderer.isLost()) glRenderer = createGlRenderer(fxCanvas);
+        if (!glRenderer || glRenderer.isLost()) {
+          const initialSize = backingSize(targetRect.width, targetRect.height, 4096);
+          fxCanvas.width = initialSize.width;
+          fxCanvas.height = initialSize.height;
+          glRenderer = createGlRenderer(fxCanvas);
+        }
         const snap = glRenderer ? capturePane(glRenderer.maxDimension()) : null;
         if (glRenderer && snap) {
           glRenderer.upload(snap);

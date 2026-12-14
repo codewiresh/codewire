@@ -60,7 +60,7 @@ pub(crate) const TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/terminal-v1.js";
 pub(crate) const DURABLE_TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/durable-terminal-v3.js";
 pub(crate) const TERMINAL_PROTOCOL_SCRIPT_PATH: &str = "/assets/codewire/terminal-protocol-v1.js";
 pub(crate) const TERMINAL_READINESS_SCRIPT_PATH: &str = "/assets/codewire/terminal-readiness-v8.js";
-pub(crate) const SUSPEND_SCREEN_SCRIPT_PATH: &str = "/assets/codewire/suspend-screen-v1.js";
+pub(crate) const SUSPEND_SCREEN_SCRIPT_PATH: &str = "/assets/codewire/suspend-screen-v2.js";
 pub(crate) const SANDBOX_METRICS_SCRIPT_PATH: &str = "/assets/codewire/sandbox-metrics-v1.js";
 pub(crate) const SETUP_PROGRESS_SCRIPT_PATH: &str = "/assets/codewire/setup-progress-v10.js";
 pub(crate) const SANDBOX_RESIZE_SCRIPT_PATH: &str = "/assets/codewire/sandbox-resize-v3.js";
@@ -1501,5 +1501,35 @@ mod tests {
             expected_no_org,
             "settings-secrets-empty.html sidebar drifted from live Askama sidebar.html"
         );
+    }
+
+    #[test]
+    fn suspend_screen_script_uses_bumped_asset_path_and_full_viewport_webgl_sync() {
+        let terminal_html = include_str!("../templates/terminal.html");
+        assert_eq!(
+            SUSPEND_SCREEN_SCRIPT_PATH,
+            "/assets/codewire/suspend-screen-v2.js"
+        );
+        assert!(
+            terminal_html.contains(&format!(r#"src="{SUSPEND_SCREEN_SCRIPT_PATH}""#)),
+            "terminal.html must reference SUSPEND_SCREEN_SCRIPT_PATH"
+        );
+        assert!(
+            !terminal_html.contains("/assets/codewire/suspend-screen-v1.js"),
+            "terminal.html must not reference stale immutable suspend-screen-v1.js"
+        );
+        // Keep the full-viewport WebGL buffer sync and pre-context sizing
+        // invariants intact so immutable browsers never clip to 300x150 (#7512).
+        for marker in [
+            "fxCanvas.width = initialSize.width;",
+            "fxCanvas.height = initialSize.height;",
+            "gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);",
+            "new ResizeObserver(",
+        ] {
+            assert!(
+                SUSPEND_SCREEN_SCRIPT.contains(marker),
+                "suspend-screen.js missing {marker}"
+            );
+        }
     }
 }
