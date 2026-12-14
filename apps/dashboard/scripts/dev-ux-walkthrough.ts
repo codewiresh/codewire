@@ -134,17 +134,18 @@ const menuItems = (rows: Locator) => rows.evaluateAll((nodes) => nodes.map((row)
 // failure says which one (#6330).
 function credentialRows(page: Page): Expectation[] {
   const credentials = page.locator(".cw-credential-row");
-  const profiles = page.locator(".cw-profile-row");
-  const menu = page.locator(":is(.cw-credential-row, .cw-profile-row) > details.cw-menu").first();
+  const menu = page.locator(".cw-credential-row > details.cw-menu").first();
   const trigger = menu.locator(":scope > summary");
   let credentialMenus: string[] = [];
   return [
     ["row-parts", async () => {
       const count = await credentials.count();
-      if (!count) await expect(page.getByText("No credentials yet. Add a sign-in, API key or SSH key to get started.", { exact: true })).toBeVisible();
-      await expect(page.locator(".cw-credential-row > .cw-credential-identity > svg.cw-icon")).toHaveCount(count);
+      if (!count) {
+        await expect(page.getByRole("heading", { name: "No credentials yet", exact: true })).toBeVisible();
+      }
+      await expect(page.locator(".cw-credential-row > .cw-credential-identity > .cw-credential-row-icon > svg.cw-icon")).toHaveCount(count);
       await expect(page.locator(".cw-credential-row > .cw-credential-identity strong").filter({ hasText: /\S/ })).toHaveCount(count);
-      await expect(page.locator(".cw-credential-row > .cw-credential-status").filter({ hasText: /\S/ })).toHaveCount(count);
+      await expect(page.locator(".cw-credential-row .cw-credential-status").filter({ hasText: /\S/ })).toHaveCount(count);
       await expect(page.locator('.cw-credential-row > details.cw-menu > summary[aria-label^="Actions for "]')).toHaveCount(count);
       await expect(credentials.filter({ hasText: /Generation|Revision/ })).toHaveCount(0);
     }],
@@ -153,12 +154,8 @@ function credentialRows(page: Page): Expectation[] {
       for (const items of credentialMenus) expect(items).toMatch(CREDENTIAL_MENU);
     }],
     ["profile-rows", async () => {
-      if (!await profiles.count()) await expect(page.getByText("No profiles yet. Create a profile from your credentials, then select it for a Sandbox.", { exact: true })).toBeVisible();
-      await expect(page.locator(".cw-profile-row > header").filter({ hasText: /Generation|Revision/ })).toHaveCount(0);
-      for (const items of await menuItems(profiles)) expect(items).toBe("Rename,Edit credentials,Delete");
-      const github = credentialMenus.some((items) => items.endsWith("Disconnect GitHub")) ? /GitHub: @\S/ : /GitHub: missing/;
-      for (const summary of await profiles.locator(":scope > header").allTextContents()) expect(summary).toMatch(github);
-      await expect(page.locator(":is(.cw-credential-row, .cw-profile-row)").getByRole("button", { name: /^Manage\b/ })).toHaveCount(0);
+      await expect(page.locator(".cw-credentials-tabs a.cw-credentials-tab", { hasText: "Profiles" })).toBeVisible();
+      await expect(credentials.getByRole("button", { name: /^Manage\b/ })).toHaveCount(0);
     }],
     ["menu-opens", async () => {
       if (!await menu.count()) return;
@@ -427,9 +424,10 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     await mustHold(`credentials-page-${width}`, [
       ["headings", async () => {
         await expect(page.getByRole("heading", { name: "Credentials", exact: true, level: 1 })).toBeVisible();
-        await expect(page.getByRole("heading", { name: "Profiles", exact: true, level: 2 })).toBeVisible();
+        await expect(page.locator('.cw-credentials-tabs a.cw-credentials-tab[aria-current="page"]', { hasText: "Credentials" })).toBeVisible();
+        await expect(page.locator(".cw-credentials-tabs a.cw-credentials-tab", { hasText: "Profiles" })).toBeVisible();
         await expect(page.locator(".cw-settings-content > .cw-page-header .cw-page-description"))
-          .toHaveText("Add and manage provider credentials, container registries, and proxy-injected tokens bound to exact HTTPS hosts. For personal environment variables or proxy-injected application secrets, use Secrets.");
+          .toHaveText("Your personal accounts, keys, and API tokens — all proxied so private values never enter a Sandbox. Group them into Profiles to choose what each Sandbox can access; shared project secrets and environment variables belong in Organization → Secrets.");
       }],
       ["settings-shell", () => settingsShell(page, "personal", "/settings/credentials/")],
       ...credentialRows(page),
@@ -445,25 +443,25 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
   });
   await stage(`credentials-chooser-${width}`, async () => {
     await add.click();
-    await expect(chooser.locator(".cw-credential-types > li")).toHaveCount(10);
+    await expect(chooser.locator(".cw-credential-add-grid > li")).toHaveCount(10);
     await expect(chooser.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
     await fits(page, chooser);
   });
-  for (const [key, choice, title] of [
-    ["github", "Connect GitHub", "Connect GitHub"],
-    ["codex", "Connect Codex", "Connect Codex"],
-    ["antigravity", "Connect Antigravity", "Connect Antigravity"],
-    ["claude", "Add Claude token", "Connect Claude (token)"],
-    ["gemini", "Add Gemini key", "Add Gemini API key"],
-    ["openai", "Add OpenAI key", "Add OpenAI API key"],
-    ["anthropic", "Add Anthropic key", "Add Anthropic API key"],
-    ["ssh", "Add SSH key", "Add SSH key"],
-    ["registry", "Add registry", "Add container registry"],
-    ["bound", "Add token", "Add proxy-injected token"],
+  for (const [key, dialogId, title] of [
+    ["github", "connect-github", "Connect GitHub"],
+    ["codex", "connect-codex", "Connect Codex"],
+    ["antigravity", "add-antigravity-sign-in", "Connect Antigravity"],
+    ["claude", "add-claude-subscription-token", "Connect Claude (token)"],
+    ["gemini", "add-gemini-api-key", "Add Gemini API key"],
+    ["openai", "add-openai-api-key", "Add OpenAI API key"],
+    ["anthropic", "add-anthropic-api-key", "Add Anthropic API key"],
+    ["ssh", "add-ssh", "Add SSH key"],
+    ["registry", "add-registry", "Add container registry"],
+    ["bound", "add-bound", "Add proxy-injected token"],
   ]) {
     await stage(`credentials-${key}-${width}`, async () => {
-      const githubConnected = key === "github" && await chooser.getByRole("button", { name: /^Connected as @/ }).count() > 0;
-      const trigger = githubConnected ? chooser.getByRole("button", { name: /^Connected as @/ }).first() : button(chooser, choice);
+      const trigger = chooser.locator(`button[data-dialog-open="${dialogId}"]`);
+      const githubConnected = key === "github" && await trigger.getByText(/^Connected as @/).count() > 0;
       await trigger.click();
       const editor = dialog(page, githubConnected ? "GitHub connection" : title);
       await expect(editor).toBeVisible();
@@ -489,6 +487,11 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
   await stage(`credentials-profile-${width}`, async () => {
     await button(chooser, "Close").click();
     await expect(add).toBeFocused();
+    await page.locator(".cw-credentials-tabs a.cw-credentials-tab", { hasText: "Profiles" }).click();
+    await expect(page.locator('.cw-credentials-tabs a.cw-credentials-tab[aria-current="page"]', { hasText: "Profiles" })).toBeVisible();
+    const profiles = page.locator(".cw-profile-row");
+    await expect(page.locator(".cw-profile-row > header").filter({ hasText: /Generation|Revision/ })).toHaveCount(0);
+    for (const items of await menuItems(profiles)) expect(items).toBe("Rename,Edit credentials,Delete");
     await button(page, "Create profile").click();
     const profile = dialog(page, "Create profile");
     await expect(profile.getByLabel("Profile name", { exact: true })).toBeFocused();
