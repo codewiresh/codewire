@@ -634,8 +634,9 @@ spec:
         c.volumeDevices[0].name == 'workspace'))))
       message: only mount-workspace (or a confidential Pod's workspace container at /dev/codewire-workspace) holds the workspace device
     # Direct snapshot/checkpoint/fork clearing Pod shape (#7414): one `clear`
-    # container running `cw __snapshot-clear` inside a VM RuntimeClass with
-    # zero ingress/egress (enforced by static cw-snapshot-clearing NetPol).
+    # container running `cw __snapshot-clear` inside gVisor (or a diagnostic
+    # clearing RuntimeClass on Kind) with zero ingress/egress (enforced by
+    # static cw-snapshot-clearing NetPol).
     - expression: >-
         !variables.isClearing || (
         has(variables.pod.restartPolicy) && variables.pod.restartPolicy == 'Never' &&
@@ -644,7 +645,7 @@ spec:
         size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'clear' &&
         size(variables.volumes) == 1 && variables.volumes[0].name == 'workspace' &&
         has(variables.volumes[0].persistentVolumeClaim) &&
-        (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses &&
+        (variables.gvisorPod || (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses) &&
         variables.pod.containers.all(c,
         !has(c.args) && !has(c.env) && !has(c.envFrom) &&
         (size(variables.daemonRepositories) == 0 || c.image in variables.localImages ||
@@ -762,9 +763,9 @@ spec:
         dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/dev/net')) &&
         (!variables.hostedEgress || variables.standardPod || variables.gvisorPod || variables.confidentialPod || variables.volumes.exists(v, v.name == 'egress-devnet')))
       message: egress-devnet is a 1Mi Memory emptyDir only on non-standard/non-gvisor broker Pods, mounted at /dev/net by hosted-egress-tun and workspace only
-    # gVisor egress-trust volume.
+    # gVisor egress-trust volume (workspace Pods only; clearing Pods carry only workspace PVC).
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         variables.volumes.all(v, v.name != 'egress-trust' ||
         variables.hostedEgress && variables.gvisorPod &&
         dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
@@ -778,9 +779,9 @@ spec:
         m.mountPath == '/codewire/run/egress-trust' && has(m.readOnly) && m.readOnly))) &&
         (!variables.gvisorPod || variables.volumes.exists(v, v.name == 'egress-trust')))
       message: egress-trust is a 1Mi Memory emptyDir only on gvisor broker Pods, mounted at /codewire/run/egress-trust rw by egress-tunnel and readOnly by workspace only
-    # gVisor Pod shape.
+    # gVisor Pod shape (workspace Pods only; clearing Pods are validated by isClearing above).
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         variables.pod.containers.all(c, c.name != 'egress-tunnel') &&
         (!has(variables.pod.initContainers) ||
         variables.pod.initContainers.all(c, c.name != 'egress-tunnel' || variables.gvisorPod)) &&
@@ -829,7 +830,7 @@ spec:
       message: a gvisor direct warm-pool Pod runs with hosted egress on, a single rootless drop-ALL workspace container without KVM or egress JWT, and a pinned CAP_NET_ADMIN-only egress-tunnel native sidecar
     # gVisor codewire-daemon-init shape.
     - expression: >-
-        !variables.isCreate || !variables.gvisorPod || (
+        !variables.isCreate || variables.isClearing || !variables.gvisorPod || (
         variables.hostedEgress &&
         (!has(variables.pod.initContainers) ||
         variables.pod.initContainers.all(c, c.name != 'codewire-daemon-init' ||

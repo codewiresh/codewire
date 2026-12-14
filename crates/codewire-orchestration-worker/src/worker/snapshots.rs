@@ -51,8 +51,8 @@ use crate::sandbox::direct_pool::snapshot_standby::{
 };
 use crate::sandbox::snapshots::quantity_bytes;
 use crate::sandbox::template::{
-    RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD,
-    runtime_profile_spec, standard_vcpus_for_millicores,
+    RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, runtime_profile_spec,
+    standard_vcpus_for_millicores,
 };
 use crate::sandbox::warm_pool::WorkspaceShape;
 use crate::snapshot_records::{CapturedRecord, LiveCheckpointMetadata};
@@ -233,11 +233,12 @@ fn effective_clearing_volume_mode(
 }
 
 /// The RuntimeClass a clearing Pod runs under. `standard` only admits
-/// `pod-runtime`, whereas a clearing Pod runs the support image inside a Kata
-/// VM so untrusted guest filesystems are never parsed on the host.
+/// `pod-runtime`, whereas a clearing Pod runs the support image inside a
+/// gVisor (`runsc`) sandbox so untrusted guest filesystems are never parsed
+/// directly on the host kernel (Kata `commodity` was retired in #7506).
 pub(super) fn clearing_runtime_class(profile_runtime_class: &str) -> &str {
     if profile_runtime_class == RUNTIME_CLASS_STANDARD {
-        RUNTIME_CLASS_COMMODITY
+        RUNTIME_CLASS_GVISOR
     } else {
         profile_runtime_class
     }

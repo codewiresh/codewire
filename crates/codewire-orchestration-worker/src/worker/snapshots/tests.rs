@@ -64,7 +64,7 @@ fn a_block_clearing_has_time_to_overwrite_its_volume_and_never_outlives_its_acti
 }
 
 #[test]
-fn standard_sources_record_standard_vm_mode_and_clear_on_commodity_vm() {
+fn standard_sources_record_standard_vm_mode_and_clear_on_gvisor() {
     assert_eq!(
         source_volume_mode(false, "standard", false),
         VolumeMode::StandardVm
@@ -118,8 +118,8 @@ fn standard_sources_record_standard_vm_mode_and_clear_on_commodity_vm() {
         VolumeMode::Filesystem
     );
 
-    assert_eq!(clearing_runtime_class("standard"), "commodity");
-    assert_eq!(clearing_runtime_class("commodity"), "commodity");
+    assert_eq!(clearing_runtime_class("standard"), "gvisor");
+    assert_eq!(clearing_runtime_class("gvisor"), "gvisor");
     assert_eq!(clearing_runtime_class("runc"), "runc");
     assert_eq!(clearing_runtime_class(""), "");
 
