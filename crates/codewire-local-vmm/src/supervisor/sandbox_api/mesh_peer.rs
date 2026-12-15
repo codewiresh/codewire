@@ -39,6 +39,8 @@ pub(super) const MESH_GUEST_BRIDGE_SOCKET_NAME: &str = "mesh-guest.sock";
 
 pub(super) const LIST_SELF_SESSIONS_PATH: &str = "/codewire.v1.MeshPeerService/ListSelfSessions";
 pub(super) const READ_SELF_INBOX_PATH: &str = "/codewire.v1.MeshPeerService/ReadSelfInbox";
+pub(super) const WAIT_MESH_EVENTS_PATH: &str = "/codewire.v1.MeshPeerService/WaitMeshEvents";
+pub(super) const ACK_SELF_INBOX_PATH: &str = "/codewire.v1.MeshPeerService/AckSelfInbox";
 pub(super) const LIST_MESH_PEERS_PATH: &str = "/codewire.v1.MeshPeerService/ListMeshPeers";
 pub(super) const SEND_MESH_MESSAGE_PATH: &str = "/codewire.v1.MeshPeerService/SendMeshMessage";
 pub(super) const GET_MESH_MESSAGE_PATH: &str = "/codewire.v1.MeshPeerService/GetMeshMessage";
@@ -61,6 +63,8 @@ pub(super) fn is_allowed_mesh_peer_post_path(path: &str) -> bool {
         path,
         LIST_SELF_SESSIONS_PATH
             | READ_SELF_INBOX_PATH
+            | WAIT_MESH_EVENTS_PATH
+            | ACK_SELF_INBOX_PATH
             | LIST_MESH_PEERS_PATH
             | SEND_MESH_MESSAGE_PATH
             | GET_MESH_MESSAGE_PATH

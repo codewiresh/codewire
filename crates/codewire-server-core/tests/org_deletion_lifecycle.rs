@@ -2101,9 +2101,10 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // organization (0050, #4663).
             "identity_audiences:cascade",
             "identity_minting_stops:cascade",
-            // Agent-to-agent Mesh message metadata and network peer-access
-            // policies go with their organization (0108, #7478).
+            // Agent-to-agent Mesh message metadata, inbox cursors, and network
+            // peer-access policies go with their organization (0108, #7478; 0126, #7785).
             "mesh_agent_messages:cascade",
+            "mesh_inbox_cursors:cascade",
             "mesh_network_policies:cascade",
             "org_invitations:cascade",
             "org_members:cascade",

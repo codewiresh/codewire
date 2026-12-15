@@ -38,7 +38,7 @@ pub(crate) async fn connect_running_environment_daemon_bridge_client(
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
 }
 
-pub(super) async fn session_client_for_target(
+pub(crate) async fn session_client_for_target(
     state: &ApiState,
     user: &AuthUser,
     org_id: &str,

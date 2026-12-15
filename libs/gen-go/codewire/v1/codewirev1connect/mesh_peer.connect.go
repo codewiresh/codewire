@@ -48,6 +48,12 @@ const (
 	// MeshPeerServiceReadSelfInboxProcedure is the fully-qualified name of the MeshPeerService's
 	// ReadSelfInbox RPC.
 	MeshPeerServiceReadSelfInboxProcedure = "/codewire.v1.MeshPeerService/ReadSelfInbox"
+	// MeshPeerServiceWaitMeshEventsProcedure is the fully-qualified name of the MeshPeerService's
+	// WaitMeshEvents RPC.
+	MeshPeerServiceWaitMeshEventsProcedure = "/codewire.v1.MeshPeerService/WaitMeshEvents"
+	// MeshPeerServiceAckSelfInboxProcedure is the fully-qualified name of the MeshPeerService's
+	// AckSelfInbox RPC.
+	MeshPeerServiceAckSelfInboxProcedure = "/codewire.v1.MeshPeerService/AckSelfInbox"
 	// MeshPeerServiceExecMeshPeerCommandProcedure is the fully-qualified name of the MeshPeerService's
 	// ExecMeshPeerCommand RPC.
 	MeshPeerServiceExecMeshPeerCommandProcedure = "/codewire.v1.MeshPeerService/ExecMeshPeerCommand"
@@ -90,8 +96,15 @@ type MeshPeerServiceClient interface {
 	GetMeshMessage(context.Context, *connect.Request[v1.GetMeshMessageRequest]) (*connect.Response[v1.GetMeshMessageResponse], error)
 	// Lists sessions running inside the calling sandbox itself.
 	ListSelfSessions(context.Context, *connect.Request[v1.ListSelfSessionsRequest]) (*connect.Response[v1.ListSelfSessionsResponse], error)
-	// Reads the inbox of one managed conversation inside the calling sandbox.
+	// Reads the inbox of one managed conversation (or environment passive mailbox)
+	// inside the calling sandbox.
 	ReadSelfInbox(context.Context, *connect.Request[v1.ReadSelfInboxRequest]) (*connect.Response[v1.ReadSelfInboxResponse], error)
+	// Bounded long-poll (0..=10s) waiting level-triggered for either settled
+	// messages (max 32, single-sender isolation) or unread self-inbox entries (#7785).
+	WaitMeshEvents(context.Context, *connect.Request[v1.WaitMeshEventsRequest]) (*connect.Response[v1.WaitMeshEventsResponse], error)
+	// Explicitly acknowledges self-inbox entries by message ID or advances the
+	// monotonic unread cursor (#7785). Never auto-acks on read.
+	AckSelfInbox(context.Context, *connect.Request[v1.AckSelfInboxRequest]) (*connect.Response[v1.AckSelfInboxResponse], error)
 	// Runs a bounded non-interactive command on a peer when effective access is
 	// COMMANDS.
 	ExecMeshPeerCommand(context.Context, *connect.Request[v1.ExecMeshPeerCommandRequest]) (*connect.Response[v1.ExecMeshPeerCommandResponse], error)
@@ -162,6 +175,19 @@ func NewMeshPeerServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		waitMeshEvents: connect.NewClient[v1.WaitMeshEventsRequest, v1.WaitMeshEventsResponse](
+			httpClient,
+			baseURL+MeshPeerServiceWaitMeshEventsProcedure,
+			connect.WithSchema(meshPeerServiceMethods.ByName("WaitMeshEvents")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		ackSelfInbox: connect.NewClient[v1.AckSelfInboxRequest, v1.AckSelfInboxResponse](
+			httpClient,
+			baseURL+MeshPeerServiceAckSelfInboxProcedure,
+			connect.WithSchema(meshPeerServiceMethods.ByName("AckSelfInbox")),
+			connect.WithClientOptions(opts...),
+		),
 		execMeshPeerCommand: connect.NewClient[v1.ExecMeshPeerCommandRequest, v1.ExecMeshPeerCommandResponse](
 			httpClient,
 			baseURL+MeshPeerServiceExecMeshPeerCommandProcedure,
@@ -222,6 +248,8 @@ type meshPeerServiceClient struct {
 	getMeshMessage            *connect.Client[v1.GetMeshMessageRequest, v1.GetMeshMessageResponse]
 	listSelfSessions          *connect.Client[v1.ListSelfSessionsRequest, v1.ListSelfSessionsResponse]
 	readSelfInbox             *connect.Client[v1.ReadSelfInboxRequest, v1.ReadSelfInboxResponse]
+	waitMeshEvents            *connect.Client[v1.WaitMeshEventsRequest, v1.WaitMeshEventsResponse]
+	ackSelfInbox              *connect.Client[v1.AckSelfInboxRequest, v1.AckSelfInboxResponse]
 	execMeshPeerCommand       *connect.Client[v1.ExecMeshPeerCommandRequest, v1.ExecMeshPeerCommandResponse]
 	launchMeshPeerSession     *connect.Client[v1.LaunchMeshPeerSessionRequest, v1.LaunchMeshPeerSessionResponse]
 	getMeshNetworkPolicy      *connect.Client[v1.GetMeshNetworkPolicyRequest, v1.GetMeshNetworkPolicyResponse]
@@ -255,6 +283,16 @@ func (c *meshPeerServiceClient) ListSelfSessions(ctx context.Context, req *conne
 // ReadSelfInbox calls codewire.v1.MeshPeerService.ReadSelfInbox.
 func (c *meshPeerServiceClient) ReadSelfInbox(ctx context.Context, req *connect.Request[v1.ReadSelfInboxRequest]) (*connect.Response[v1.ReadSelfInboxResponse], error) {
 	return c.readSelfInbox.CallUnary(ctx, req)
+}
+
+// WaitMeshEvents calls codewire.v1.MeshPeerService.WaitMeshEvents.
+func (c *meshPeerServiceClient) WaitMeshEvents(ctx context.Context, req *connect.Request[v1.WaitMeshEventsRequest]) (*connect.Response[v1.WaitMeshEventsResponse], error) {
+	return c.waitMeshEvents.CallUnary(ctx, req)
+}
+
+// AckSelfInbox calls codewire.v1.MeshPeerService.AckSelfInbox.
+func (c *meshPeerServiceClient) AckSelfInbox(ctx context.Context, req *connect.Request[v1.AckSelfInboxRequest]) (*connect.Response[v1.AckSelfInboxResponse], error) {
+	return c.ackSelfInbox.CallUnary(ctx, req)
 }
 
 // ExecMeshPeerCommand calls codewire.v1.MeshPeerService.ExecMeshPeerCommand.
@@ -313,8 +351,15 @@ type MeshPeerServiceHandler interface {
 	GetMeshMessage(context.Context, *connect.Request[v1.GetMeshMessageRequest]) (*connect.Response[v1.GetMeshMessageResponse], error)
 	// Lists sessions running inside the calling sandbox itself.
 	ListSelfSessions(context.Context, *connect.Request[v1.ListSelfSessionsRequest]) (*connect.Response[v1.ListSelfSessionsResponse], error)
-	// Reads the inbox of one managed conversation inside the calling sandbox.
+	// Reads the inbox of one managed conversation (or environment passive mailbox)
+	// inside the calling sandbox.
 	ReadSelfInbox(context.Context, *connect.Request[v1.ReadSelfInboxRequest]) (*connect.Response[v1.ReadSelfInboxResponse], error)
+	// Bounded long-poll (0..=10s) waiting level-triggered for either settled
+	// messages (max 32, single-sender isolation) or unread self-inbox entries (#7785).
+	WaitMeshEvents(context.Context, *connect.Request[v1.WaitMeshEventsRequest]) (*connect.Response[v1.WaitMeshEventsResponse], error)
+	// Explicitly acknowledges self-inbox entries by message ID or advances the
+	// monotonic unread cursor (#7785). Never auto-acks on read.
+	AckSelfInbox(context.Context, *connect.Request[v1.AckSelfInboxRequest]) (*connect.Response[v1.AckSelfInboxResponse], error)
 	// Runs a bounded non-interactive command on a peer when effective access is
 	// COMMANDS.
 	ExecMeshPeerCommand(context.Context, *connect.Request[v1.ExecMeshPeerCommandRequest]) (*connect.Response[v1.ExecMeshPeerCommandResponse], error)
@@ -381,6 +426,19 @@ func NewMeshPeerServiceHandler(svc MeshPeerServiceHandler, opts ...connect.Handl
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	meshPeerServiceWaitMeshEventsHandler := connect.NewUnaryHandler(
+		MeshPeerServiceWaitMeshEventsProcedure,
+		svc.WaitMeshEvents,
+		connect.WithSchema(meshPeerServiceMethods.ByName("WaitMeshEvents")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	meshPeerServiceAckSelfInboxHandler := connect.NewUnaryHandler(
+		MeshPeerServiceAckSelfInboxProcedure,
+		svc.AckSelfInbox,
+		connect.WithSchema(meshPeerServiceMethods.ByName("AckSelfInbox")),
+		connect.WithHandlerOptions(opts...),
+	)
 	meshPeerServiceExecMeshPeerCommandHandler := connect.NewUnaryHandler(
 		MeshPeerServiceExecMeshPeerCommandProcedure,
 		svc.ExecMeshPeerCommand,
@@ -443,6 +501,10 @@ func NewMeshPeerServiceHandler(svc MeshPeerServiceHandler, opts ...connect.Handl
 			meshPeerServiceListSelfSessionsHandler.ServeHTTP(w, r)
 		case MeshPeerServiceReadSelfInboxProcedure:
 			meshPeerServiceReadSelfInboxHandler.ServeHTTP(w, r)
+		case MeshPeerServiceWaitMeshEventsProcedure:
+			meshPeerServiceWaitMeshEventsHandler.ServeHTTP(w, r)
+		case MeshPeerServiceAckSelfInboxProcedure:
+			meshPeerServiceAckSelfInboxHandler.ServeHTTP(w, r)
 		case MeshPeerServiceExecMeshPeerCommandProcedure:
 			meshPeerServiceExecMeshPeerCommandHandler.ServeHTTP(w, r)
 		case MeshPeerServiceLaunchMeshPeerSessionProcedure:
@@ -486,6 +548,14 @@ func (UnimplementedMeshPeerServiceHandler) ListSelfSessions(context.Context, *co
 
 func (UnimplementedMeshPeerServiceHandler) ReadSelfInbox(context.Context, *connect.Request[v1.ReadSelfInboxRequest]) (*connect.Response[v1.ReadSelfInboxResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.ReadSelfInbox is not implemented"))
+}
+
+func (UnimplementedMeshPeerServiceHandler) WaitMeshEvents(context.Context, *connect.Request[v1.WaitMeshEventsRequest]) (*connect.Response[v1.WaitMeshEventsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.WaitMeshEvents is not implemented"))
+}
+
+func (UnimplementedMeshPeerServiceHandler) AckSelfInbox(context.Context, *connect.Request[v1.AckSelfInboxRequest]) (*connect.Response[v1.AckSelfInboxResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.AckSelfInbox is not implemented"))
 }
 
 func (UnimplementedMeshPeerServiceHandler) ExecMeshPeerCommand(context.Context, *connect.Request[v1.ExecMeshPeerCommandRequest]) (*connect.Response[v1.ExecMeshPeerCommandResponse], error) {

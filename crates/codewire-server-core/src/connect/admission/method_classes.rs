@@ -243,6 +243,8 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.MeshPeerService/GetMeshMessage", EveryKey),
     ("/codewire.v1.MeshPeerService/ListSelfSessions", EveryKey),
     ("/codewire.v1.MeshPeerService/ReadSelfInbox", EveryKey),
+    ("/codewire.v1.MeshPeerService/WaitMeshEvents", EveryKey),
+    ("/codewire.v1.MeshPeerService/AckSelfInbox", EveryKey),
     ("/codewire.v1.MeshPeerService/ExecMeshPeerCommand", EveryKey),
     ("/codewire.v1.MeshPeerService/LaunchMeshPeerSession", EveryKey),
     ("/codewire.v1.MeshPeerService/GetMeshNetworkPolicy", EveryKey),

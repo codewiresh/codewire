@@ -25,12 +25,14 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
 use codewire_client::{
-    ClientError, CodewireClient, CompleteLocalMeshPeerTaskRequest, ErrorCode,
-    ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest,
-    GetMeshMessageResponse, HeartbeatLocalMeshPeerRequest, LaunchMeshPeerSessionRequest,
-    LaunchMeshPeerSessionResponse, ListMeshPeersRequest, ListMeshPeersResponse, LocalMeshPeerTask,
-    MeshNetworkAccess, MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest,
-    ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse,
+    AckSelfInboxRequest, AckSelfInboxResponse, ClientError, CodewireClient,
+    CompleteLocalMeshPeerTaskRequest, ErrorCode, ExecMeshPeerCommandRequest,
+    ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse,
+    HeartbeatLocalMeshPeerRequest, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse,
+    ListMeshPeersRequest, ListMeshPeersResponse, LocalMeshPeerTask, MeshNetworkAccess,
+    MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest, ReadSelfInboxRequest,
+    ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, WaitMeshEventsRequest,
+    WaitMeshEventsResponse,
 };
 use codewire_proto::codewire::v1 as proto;
 use connectrpc::{ConnectError, RequestContext, ServiceResult, handler_fn};
@@ -175,6 +177,8 @@ fn build_host_sandbox_api_router(state: HostSandboxApiState) -> Router {
     let list_st = state.clone();
     let send_st = state.clone();
     let get_msg_st = state.clone();
+    let wait_st = state.clone();
+    let ack_st = state.clone();
     let exec_st = state.clone();
     let launch_st = state.clone();
 
@@ -255,6 +259,24 @@ fn build_host_sandbox_api_router(state: HostSandboxApiState) -> Router {
         )
         .route(
             "codewire.v1.MeshPeerService",
+            "WaitMeshEvents",
+            handler_fn(
+                move |_ctx: RequestContext, mut req: WaitMeshEventsRequest| {
+                    let st = wait_st.clone();
+                    async move { handle_outbound_wait_events(st, &mut req).await }
+                },
+            ),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "AckSelfInbox",
+            handler_fn(move |_ctx: RequestContext, mut req: AckSelfInboxRequest| {
+                let st = ack_st.clone();
+                async move { handle_outbound_ack_inbox(st, &mut req).await }
+            }),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
             "ExecMeshPeerCommand",
             handler_fn(
                 move |_ctx: RequestContext, mut req: ExecMeshPeerCommandRequest| {
@@ -310,6 +332,14 @@ fn build_host_sandbox_api_router(state: HostSandboxApiState) -> Router {
         )
         .route_service(
             "/codewire.v1.MeshPeerService/GetMeshMessage",
+            connect_service.clone(),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/WaitMeshEvents",
+            connect_service.clone(),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/AckSelfInbox",
             connect_service.clone(),
         )
         .route_service(
@@ -402,8 +432,22 @@ async fn handle_list_self_sessions(
 
 async fn handle_read_self_inbox(
     state: HostSandboxApiState,
-    req: ReadSelfInboxRequest,
+    mut req: ReadSelfInboxRequest,
 ) -> ServiceResult<ReadSelfInboxResponse> {
+    if req.unread_only
+        || req.all_sessions
+        || !req.from_peer_filter.trim().is_empty()
+        || req.status_filter.as_known() != Some(proto::MeshReportStatus::Unspecified)
+    {
+        req.org_id = state.org_id;
+        req.from_local_peer_id = state.peer_id;
+        let resp = state
+            .client
+            .read_self_inbox(req)
+            .await
+            .map_err(client_to_connect_error)?;
+        return connectrpc::Response::ok(resp);
+    }
     let resp = state
         .backend
         .read_self_inbox(req.session_id, req.limit)
@@ -469,6 +513,40 @@ async fn handle_outbound_get_message(
     let resp = state
         .client
         .get_mesh_message(req.clone())
+        .await
+        .map_err(client_to_connect_error)?;
+    connectrpc::Response::ok(resp)
+}
+
+async fn handle_outbound_wait_events(
+    state: HostSandboxApiState,
+    req: &mut WaitMeshEventsRequest,
+) -> ServiceResult<WaitMeshEventsResponse> {
+    if !req.message_ids.is_empty() {
+        state.require_capability(
+            "mesh-message",
+            "this environment lacks the mesh-message capability",
+        )?;
+    }
+    req.org_id = state.org_id;
+    req.from_local_peer_id = state.peer_id;
+    let resp = state
+        .client
+        .wait_mesh_events(req.clone())
+        .await
+        .map_err(client_to_connect_error)?;
+    connectrpc::Response::ok(resp)
+}
+
+async fn handle_outbound_ack_inbox(
+    state: HostSandboxApiState,
+    req: &mut AckSelfInboxRequest,
+) -> ServiceResult<AckSelfInboxResponse> {
+    req.org_id = state.org_id;
+    req.from_local_peer_id = state.peer_id;
+    let resp = state
+        .client
+        .ack_self_inbox(req.clone())
         .await
         .map_err(client_to_connect_error)?;
     connectrpc::Response::ok(resp)

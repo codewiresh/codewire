@@ -188,6 +188,9 @@ pub(crate) async fn handle_report_command(
     globals: &Globals,
     args: ReportArgs,
 ) -> anyhow::Result<()> {
+    if crate::commands::mesh_peer::try_handle_sandbox_report(globals, &args).await? {
+        return Ok(());
+    }
     let parsed = args.target();
     let text = validate_report_text(&parsed.text).map_err(|err| {
         with_next_step(

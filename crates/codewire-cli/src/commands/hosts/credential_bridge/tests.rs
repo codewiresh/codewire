@@ -181,6 +181,8 @@ stub_daemon_service! {
     rename(daemon_v1::RenameRequest) -> daemon_v1::OperationStatus,
     set_stat(daemon_v1::SetStatRequest) -> daemon_v1::OperationStatus,
     readlink(daemon_v1::ReadlinkRequest) -> daemon_v1::ReadlinkResponse,
+    append_mesh_mailbox(daemon_v1::AppendMeshMailboxRequest) -> daemon_v1::AppendMeshMailboxResponse,
+    read_mesh_mailbox(daemon_v1::ReadMeshMailboxRequest) -> daemon_v1::ReadMeshMailboxResponse,
 }
 
 fn private_tempdir() -> tempfile::TempDir {

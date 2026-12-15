@@ -504,6 +504,14 @@ pub(crate) fn sandbox_api_router(
             axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
         )
         .route(
+            mesh_peer::WAIT_MESH_EVENTS_PATH,
+            axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
+        )
+        .route(
+            mesh_peer::ACK_SELF_INBOX_PATH,
+            axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
+        )
+        .route(
             mesh_peer::EXEC_MESH_PEER_COMMAND_PATH,
             axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
         )

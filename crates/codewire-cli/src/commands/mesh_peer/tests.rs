@@ -778,3 +778,315 @@ async fn sandbox_wait_message_validates_expected_environment_match_and_mismatch(
 
     server.abort();
 }
+
+#[tokio::test]
+async fn sandbox_phase2_report_inbox_ack_and_wait_events_over_cw_api_sock() {
+    use axum::{Router, routing::get};
+    use clap::Parser as _;
+    use codewire_proto::codewire::v1 as proto;
+    use connectrpc::{RequestContext, Router as ConnectRouter, handler_fn};
+    use tokio::net::UnixListener;
+
+    use crate::commands::{Cli, Command};
+    use crate::config::MapEnv;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sock_path = temp.path().join("cw-api.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+    let captured_report = std::sync::Arc::new(tokio::sync::Mutex::new(
+        Option::<proto::SendMeshMessageRequest>::None,
+    ));
+    let captured_ack = std::sync::Arc::new(tokio::sync::Mutex::new(
+        Option::<proto::AckSelfInboxRequest>::None,
+    ));
+    let captured_wait = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<
+        proto::WaitMeshEventsRequest,
+    >::new()));
+
+    let report_slot = captured_report.clone();
+    let ack_slot = captured_ack.clone();
+    let wait_slot = captured_wait.clone();
+
+    let connect_router = ConnectRouter::new()
+        .route(
+            "codewire.v1.MeshPeerService",
+            "SendMeshMessage",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::SendMeshMessageRequest| {
+                    let slot = report_slot.clone();
+                    async move {
+                        *slot.lock().await = Some(req.clone());
+                        connectrpc::Response::ok(proto::SendMeshMessageResponse {
+                            message: Some(proto::MeshPeerMessage {
+                                message_id: "11111111-1111-4111-8111-111111111111".into(),
+                                request_id: req.request_id,
+                                from_peer_name: "worker-1".into(),
+                                to_peer_name: req.target_peer,
+                                delivery: "mailbox".into(),
+                                state: proto::MeshMessageState::Completed.into(),
+                                status: req.status,
+                                metadata: req.metadata,
+                                seq: 7,
+                                ..Default::default()
+                            })
+                            .into(),
+                            ..Default::default()
+                        })
+                    }
+                },
+            ),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "ReadSelfInbox",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::ReadSelfInboxRequest| async move {
+                    assert!(req.unread_only);
+                    assert!(req.all_sessions);
+                    assert_eq!(
+                        req.status_filter.as_known(),
+                        Some(proto::MeshReportStatus::Blocked)
+                    );
+                    connectrpc::Response::ok(proto::ReadSelfInboxResponse {
+                        session_name: "mailbox".into(),
+                        acked_through_seq: 3,
+                        entries: vec![proto::MeshInboxEntry {
+                            message_id: "11111111-1111-4111-8111-111111111111".into(),
+                            action: "report".into(),
+                            state: proto::MeshMessageState::Completed.into(),
+                            from_peer_name: "worker-1".into(),
+                            text: "waiting on CI".into(),
+                            status: proto::MeshReportStatus::Blocked.into(),
+                            seq: 7,
+                            acked: false,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                },
+            ),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "AckSelfInbox",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::AckSelfInboxRequest| {
+                    let slot = ack_slot.clone();
+                    async move {
+                        *slot.lock().await = Some(req);
+                        connectrpc::Response::ok(proto::AckSelfInboxResponse {
+                            acked_through_seq: 7,
+                            acked_count: 1,
+                            ..Default::default()
+                        })
+                    }
+                },
+            ),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "WaitMeshEvents",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::WaitMeshEventsRequest| {
+                    let slot = wait_slot.clone();
+                    async move {
+                        let watch_inbox = req.watch_inbox;
+                        let first_id = req.message_ids.first().cloned().unwrap_or_default();
+                        slot.lock().await.push(req);
+                        if watch_inbox {
+                            connectrpc::Response::ok(proto::WaitMeshEventsResponse {
+                                inbox_entries: vec![proto::MeshInboxEntry {
+                                    message_id: "11111111-1111-4111-8111-111111111111".into(),
+                                    action: "report".into(),
+                                    state: proto::MeshMessageState::Completed.into(),
+                                    from_peer_name: "worker-1".into(),
+                                    text: "done".into(),
+                                    status: proto::MeshReportStatus::Done.into(),
+                                    seq: 8,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            })
+                        } else {
+                            connectrpc::Response::ok(proto::WaitMeshEventsResponse {
+                                settled_messages: vec![proto::MeshPeerMessage {
+                                    message_id: first_id,
+                                    to_peer_name: "worker-1".into(),
+                                    delivery: "managed".into(),
+                                    state: proto::MeshMessageState::Completed.into(),
+                                    reply_text: "ok".into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            })
+                        }
+                    }
+                },
+            ),
+        );
+
+    let connect_svc = connectrpc::ConnectRpcService::new(connect_router);
+    let app = Router::new()
+        .route(
+            "/_codewire/sandbox/self",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "environment_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                    "org_id": "org-test",
+                    "server_url": "https://api.example.test",
+                    "capabilities": ["self-read", "mesh-message"]
+                }))
+            }),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/SendMeshMessage",
+            connect_svc.clone(),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/ReadSelfInbox",
+            connect_svc.clone(),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/AckSelfInbox",
+            connect_svc.clone(),
+        )
+        .route_service("/codewire.v1.MeshPeerService/WaitMeshEvents", connect_svc);
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let env = MapEnv::new([
+        (
+            crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV,
+            sock_path.to_str().expect("utf-8 path"),
+        ),
+        ("CW_SESSION_ID", "session-worker-1"),
+    ]);
+
+    // 1. cw report coordinator --status blocked --meta pr=7785 "waiting on CI" --output json
+    let cli = Cli::try_parse_from([
+        "cw",
+        "report",
+        "coordinator",
+        "--status",
+        "blocked",
+        "--meta",
+        "pr=7785",
+        "waiting on CI",
+        "--output",
+        "json",
+    ])
+    .expect("parse report");
+    let Command::Report(report_args) = cli.command else {
+        panic!("expected Report");
+    };
+    let globals = Globals {
+        server: None,
+        placement: None,
+        org: None,
+    };
+    let handled = tokio::time::timeout(
+        Duration::from_secs(10),
+        try_handle_sandbox_report_with(&globals, &report_args, &env),
+    )
+    .await
+    .expect("report timeout")
+    .expect("report ok");
+    assert!(handled);
+    let sent = captured_report
+        .lock()
+        .await
+        .clone()
+        .expect("captured report");
+    assert!(sent.report);
+    assert_eq!(sent.target_peer, "coordinator");
+    assert_eq!(
+        sent.status.as_known(),
+        Some(proto::MeshReportStatus::Blocked)
+    );
+    assert_eq!(sent.metadata.get("pr").map(String::as_str), Some("7785"));
+
+    // 2. cw inbox --unread --all --status blocked --output json
+    let cli = Cli::try_parse_from([
+        "cw", "inbox", "--unread", "--all", "--status", "blocked", "--output", "json",
+    ])
+    .expect("parse inbox");
+    let Command::Inbox(inbox_args) = cli.command else {
+        panic!("expected Inbox");
+    };
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            try_handle_sandbox_inbox_with(&globals, &inbox_args, &env),
+        )
+        .await
+        .expect("inbox timeout")
+        .expect("inbox ok")
+    );
+
+    // 3. cw inbox --ack-all --output json
+    let cli = Cli::try_parse_from(["cw", "inbox", "--ack-all", "--output", "json"])
+        .expect("parse ack-all");
+    let Command::Inbox(ack_args) = cli.command else {
+        panic!("expected Inbox");
+    };
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            try_handle_sandbox_inbox_with(&globals, &ack_args, &env),
+        )
+        .await
+        .expect("ack timeout")
+        .expect("ack ok")
+    );
+    let acked = captured_ack.lock().await.clone().expect("captured ack");
+    assert!(acked.ack_all);
+
+    // 4. cw wait --inbox and cw wait --any --message ID1 --message ID2
+    for argv in [
+        vec![
+            "cw",
+            "wait",
+            "--inbox",
+            "--timeout",
+            "5s",
+            "--output",
+            "json",
+        ],
+        vec![
+            "cw",
+            "wait",
+            "--any",
+            "--message",
+            "22222222-2222-4222-8222-222222222222",
+            "--message",
+            "33333333-3333-4333-8333-333333333333",
+            "--timeout",
+            "5s",
+            "--output",
+            "json",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("parse wait");
+        let Command::Wait(wait_args) = cli.command else {
+            panic!("expected Wait");
+        };
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                try_handle_sandbox_wait_with(&globals, &wait_args, &env),
+            )
+            .await
+            .expect("wait timeout")
+            .expect("wait ok")
+        );
+    }
+    let waits = captured_wait.lock().await;
+    assert_eq!(waits.len(), 2);
+    assert!(waits[0].watch_inbox);
+    assert_eq!(waits[1].message_ids.len(), 2);
+
+    server.abort();
+}

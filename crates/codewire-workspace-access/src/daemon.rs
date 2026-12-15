@@ -1898,5 +1898,19 @@ mod tests {
                 target: "/workspace/target".into(),
             }))
         }
+
+        async fn append_mesh_mailbox(
+            &self,
+            _request: Request<v1::AppendMeshMailboxRequest>,
+        ) -> Result<Response<v1::AppendMeshMailboxResponse>, Status> {
+            Err(Status::unimplemented("append mesh mailbox"))
+        }
+
+        async fn read_mesh_mailbox(
+            &self,
+            _request: Request<v1::ReadMeshMailboxRequest>,
+        ) -> Result<Response<v1::ReadMeshMailboxResponse>, Status> {
+            Err(Status::unimplemented("read mesh mailbox"))
+        }
     }
 }

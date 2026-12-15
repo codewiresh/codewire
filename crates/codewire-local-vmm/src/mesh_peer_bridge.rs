@@ -25,12 +25,14 @@ use axum::response::Response;
 use axum::routing::get;
 use buffa::Message as _;
 use codewire_client::{
-    ClientError, CodewireClient, CompleteLocalMeshPeerTaskRequest, ErrorCode,
-    ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest,
-    GetMeshMessageResponse, HeartbeatLocalMeshPeerRequest, LaunchMeshPeerSessionRequest,
-    LaunchMeshPeerSessionResponse, ListMeshPeersRequest, ListMeshPeersResponse, LocalMeshPeerTask,
-    MeshNetworkAccess, MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest,
-    SendMeshMessageRequest, SendMeshMessageResponse,
+    AckSelfInboxRequest, AckSelfInboxResponse, ClientError, CodewireClient,
+    CompleteLocalMeshPeerTaskRequest, ErrorCode, ExecMeshPeerCommandRequest,
+    ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse,
+    HeartbeatLocalMeshPeerRequest, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse,
+    ListMeshPeersRequest, ListMeshPeersResponse, LocalMeshPeerTask, MeshNetworkAccess,
+    MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest, ReadSelfInboxRequest,
+    ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, WaitMeshEventsRequest,
+    WaitMeshEventsResponse,
 };
 use codewire_proto::codewire::v1 as proto;
 use connectrpc::{ConnectError, RequestContext, ServiceResult, handler_fn};
@@ -230,6 +232,9 @@ fn build_bridge_outbound_router(state: BridgeOutboundState) -> Router {
     let list_state = state.clone();
     let send_state = state.clone();
     let get_state = state.clone();
+    let wait_state = state.clone();
+    let ack_state = state.clone();
+    let read_inbox_state = state.clone();
     let exec_state = state.clone();
     let launch_state = state.clone();
 
@@ -261,6 +266,32 @@ fn build_bridge_outbound_router(state: BridgeOutboundState) -> Router {
                     async move { handle_outbound_get_message(st, &mut req).await }
                 },
             ),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "ReadSelfInbox",
+            handler_fn(move |_ctx: RequestContext, mut req: ReadSelfInboxRequest| {
+                let st = read_inbox_state.clone();
+                async move { handle_outbound_read_self_inbox(st, &mut req).await }
+            }),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "WaitMeshEvents",
+            handler_fn(
+                move |_ctx: RequestContext, mut req: WaitMeshEventsRequest| {
+                    let st = wait_state.clone();
+                    async move { handle_outbound_wait_events(st, &mut req).await }
+                },
+            ),
+        )
+        .route(
+            "codewire.v1.MeshPeerService",
+            "AckSelfInbox",
+            handler_fn(move |_ctx: RequestContext, mut req: AckSelfInboxRequest| {
+                let st = ack_state.clone();
+                async move { handle_outbound_ack_inbox(st, &mut req).await }
+            }),
         )
         .route(
             "codewire.v1.MeshPeerService",
@@ -296,6 +327,18 @@ fn build_bridge_outbound_router(state: BridgeOutboundState) -> Router {
         )
         .route_service(
             "/codewire.v1.MeshPeerService/GetMeshMessage",
+            connect_service.clone(),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/ReadSelfInbox",
+            connect_service.clone(),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/WaitMeshEvents",
+            connect_service.clone(),
+        )
+        .route_service(
+            "/codewire.v1.MeshPeerService/AckSelfInbox",
             connect_service.clone(),
         )
         .route_service(
@@ -382,6 +425,54 @@ async fn handle_outbound_get_message(
     let resp = state
         .client
         .get_mesh_message(req.clone())
+        .await
+        .map_err(client_to_connect_error)?;
+    connectrpc::Response::ok(resp)
+}
+
+async fn handle_outbound_read_self_inbox(
+    state: BridgeOutboundState,
+    req: &mut ReadSelfInboxRequest,
+) -> ServiceResult<ReadSelfInboxResponse> {
+    req.org_id = state.org_id;
+    req.from_local_peer_id = state.peer_id;
+    let resp = state
+        .client
+        .read_self_inbox(req.clone())
+        .await
+        .map_err(client_to_connect_error)?;
+    connectrpc::Response::ok(resp)
+}
+
+async fn handle_outbound_wait_events(
+    state: BridgeOutboundState,
+    req: &mut WaitMeshEventsRequest,
+) -> ServiceResult<WaitMeshEventsResponse> {
+    if !req.message_ids.is_empty() {
+        state.require_capability(
+            "mesh-message",
+            "this sandbox lacks the mesh-message capability",
+        )?;
+    }
+    req.org_id = state.org_id;
+    req.from_local_peer_id = state.peer_id;
+    let resp = state
+        .client
+        .wait_mesh_events(req.clone())
+        .await
+        .map_err(client_to_connect_error)?;
+    connectrpc::Response::ok(resp)
+}
+
+async fn handle_outbound_ack_inbox(
+    state: BridgeOutboundState,
+    req: &mut AckSelfInboxRequest,
+) -> ServiceResult<AckSelfInboxResponse> {
+    req.org_id = state.org_id;
+    req.from_local_peer_id = state.peer_id;
+    let resp = state
+        .client
+        .ack_self_inbox(req.clone())
         .await
         .map_err(client_to_connect_error)?;
     connectrpc::Response::ok(resp)

@@ -52,27 +52,30 @@ pub use codewire_proto::codewire::console::v1::{
     UsageSummary,
 };
 pub use codewire_proto::codewire::v1::{
-    CacheOidcRule, CacheOrgConfig, CompleteLocalMeshPeerTaskRequest,
-    CompleteLocalMeshPeerTaskResponse, CreateCacheOidcRuleRequest, CreateCacheOidcRuleResponse,
-    DeleteCacheOidcRuleRequest, DeleteCacheOidcRuleResponse, EnvironmentBoundSecretsRequest,
-    EnvironmentBoundSecretsResponse, EnvironmentCredentialPlaceholder,
-    EnvironmentCredentialPlaceholdersRequest, EnvironmentCredentialPlaceholdersResponse,
-    ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetCacheConfigRequest,
-    GetCacheConfigResponse, GetMeshMessageRequest, GetMeshMessageResponse,
-    GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest,
-    HeartbeatLocalMeshPeerResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse,
-    ListCacheOidcRulesRequest, ListCacheOidcRulesResponse, ListMeshPeersRequest,
-    ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, LocalBootBinding,
-    LocalBootBoundSecret, LocalBootBoundSecrets, LocalMeshDeliverManagedResult,
-    LocalMeshDeliverManagedTask, LocalMeshDeliverReplyResult, LocalMeshDeliverReplyTask,
-    LocalMeshExecCommandTask, LocalMeshLaunchSessionTask, LocalMeshPeerTask,
+    AckSelfInboxRequest, AckSelfInboxResponse, CacheOidcRule, CacheOrgConfig,
+    CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
+    CreateCacheOidcRuleRequest, CreateCacheOidcRuleResponse, DeleteCacheOidcRuleRequest,
+    DeleteCacheOidcRuleResponse, EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
+    EnvironmentCredentialPlaceholder, EnvironmentCredentialPlaceholdersRequest,
+    EnvironmentCredentialPlaceholdersResponse, ExecMeshPeerCommandRequest,
+    ExecMeshPeerCommandResponse, GetCacheConfigRequest, GetCacheConfigResponse,
+    GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest,
+    GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse,
+    LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListCacheOidcRulesRequest,
+    ListCacheOidcRulesResponse, ListMeshPeersRequest, ListMeshPeersResponse,
+    ListSelfSessionsRequest, ListSelfSessionsResponse, LocalBootBinding, LocalBootBoundSecret,
+    LocalBootBoundSecrets, LocalMeshDeliverMailboxResult, LocalMeshDeliverMailboxTask,
+    LocalMeshDeliverManagedResult, LocalMeshDeliverManagedTask, LocalMeshDeliverReplyResult,
+    LocalMeshDeliverReplyTask, LocalMeshExecCommandTask, LocalMeshLaunchSessionTask,
+    LocalMeshPeerTask, LocalMeshReadMailboxResult, LocalMeshReadMailboxTask,
     LocalMeshReadManagedRecordResult, LocalMeshReadManagedRecordTask, LocalMeshSendTerminalResult,
     LocalMeshSendTerminalTask, MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer,
-    MeshPeerMessage, MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest,
-    PollLocalMeshPeerTaskResponse, PurgeCacheScopeRequest, PurgeCacheScopeResponse,
-    ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse,
-    UpdateCacheConfigRequest, UpdateCacheConfigResponse, UpdateMeshNetworkPolicyRequest,
-    UpdateMeshNetworkPolicyResponse, complete_local_mesh_peer_task_request, local_mesh_peer_task,
+    MeshPeerMessage, MeshPeerPlacement, MeshPeerSession, MeshReportStatus,
+    PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse, PurgeCacheScopeRequest,
+    PurgeCacheScopeResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest,
+    SendMeshMessageResponse, UpdateCacheConfigRequest, UpdateCacheConfigResponse,
+    UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse, WaitMeshEventsRequest,
+    WaitMeshEventsResponse, complete_local_mesh_peer_task_request, local_mesh_peer_task,
 };
 pub use coordinator::{
     COORDINATOR_SETUP_TIMEOUT, CoordinatorPeerSession, Error as CoordinatorError,
@@ -268,6 +271,28 @@ impl CodewireClient {
     ) -> Result<ReadSelfInboxResponse, ClientError> {
         self.mesh_peer_client()?
             .read_self_inbox_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn wait_mesh_events(
+        &self,
+        request: WaitMeshEventsRequest,
+    ) -> Result<WaitMeshEventsResponse, ClientError> {
+        self.mesh_peer_client()?
+            .wait_mesh_events_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn ack_self_inbox(
+        &self,
+        request: AckSelfInboxRequest,
+    ) -> Result<AckSelfInboxResponse, ClientError> {
+        self.mesh_peer_client()?
+            .ack_self_inbox_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

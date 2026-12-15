@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .mesh_peer_pb2 import CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse, ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse, ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse
+from .mesh_peer_pb2 import AckSelfInboxRequest, AckSelfInboxResponse, CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse, ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse, ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse, WaitMeshEventsRequest, WaitMeshEventsResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -48,6 +48,12 @@ class MeshPeerService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def read_self_inbox(self, request: ReadSelfInboxRequest, ctx: RequestContext[ReadSelfInboxRequest, ReadSelfInboxResponse]) -> ReadSelfInboxResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def wait_mesh_events(self, request: WaitMeshEventsRequest, ctx: RequestContext[WaitMeshEventsRequest, WaitMeshEventsResponse]) -> WaitMeshEventsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def ack_self_inbox(self, request: AckSelfInboxRequest, ctx: RequestContext[AckSelfInboxRequest, AckSelfInboxResponse]) -> AckSelfInboxResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def exec_mesh_peer_command(self, request: ExecMeshPeerCommandRequest, ctx: RequestContext[ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse]) -> ExecMeshPeerCommandResponse:
@@ -137,6 +143,26 @@ class MeshPeerServiceASGIApplication(ConnectASGIApplication[MeshPeerService]):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=svc.read_self_inbox,
+                ),
+                "/codewire.v1.MeshPeerService/WaitMeshEvents": Endpoint.unary(
+                    method=MethodInfo(
+                        name="WaitMeshEvents",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=WaitMeshEventsRequest,
+                        output=WaitMeshEventsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.wait_mesh_events,
+                ),
+                "/codewire.v1.MeshPeerService/AckSelfInbox": Endpoint.unary(
+                    method=MethodInfo(
+                        name="AckSelfInbox",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=AckSelfInboxRequest,
+                        output=AckSelfInboxResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.ack_self_inbox,
                 ),
                 "/codewire.v1.MeshPeerService/ExecMeshPeerCommand": Endpoint.unary(
                     method=MethodInfo(
@@ -364,6 +390,48 @@ class MeshPeerServiceClient(ConnectClient):
             use_get=use_get,
         )
 
+    async def wait_mesh_events(
+        self,
+        request: WaitMeshEventsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> WaitMeshEventsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="WaitMeshEvents",
+                service_name="codewire.v1.MeshPeerService",
+                input=WaitMeshEventsRequest,
+                output=WaitMeshEventsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def ack_self_inbox(
+        self,
+        request: AckSelfInboxRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AckSelfInboxResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AckSelfInbox",
+                service_name="codewire.v1.MeshPeerService",
+                input=AckSelfInboxRequest,
+                output=AckSelfInboxResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def exec_mesh_peer_command(
         self,
         request: ExecMeshPeerCommandRequest,
@@ -544,6 +612,12 @@ class MeshPeerServiceSync(Protocol):
     def read_self_inbox(self, request: ReadSelfInboxRequest, ctx: RequestContext[ReadSelfInboxRequest, ReadSelfInboxResponse]) -> ReadSelfInboxResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def wait_mesh_events(self, request: WaitMeshEventsRequest, ctx: RequestContext[WaitMeshEventsRequest, WaitMeshEventsResponse]) -> WaitMeshEventsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def ack_self_inbox(self, request: AckSelfInboxRequest, ctx: RequestContext[AckSelfInboxRequest, AckSelfInboxResponse]) -> AckSelfInboxResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def exec_mesh_peer_command(self, request: ExecMeshPeerCommandRequest, ctx: RequestContext[ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse]) -> ExecMeshPeerCommandResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -629,6 +703,26 @@ class MeshPeerServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=service.read_self_inbox,
+                ),
+                "/codewire.v1.MeshPeerService/WaitMeshEvents": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="WaitMeshEvents",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=WaitMeshEventsRequest,
+                        output=WaitMeshEventsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.wait_mesh_events,
+                ),
+                "/codewire.v1.MeshPeerService/AckSelfInbox": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="AckSelfInbox",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=AckSelfInboxRequest,
+                        output=AckSelfInboxResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.ack_self_inbox,
                 ),
                 "/codewire.v1.MeshPeerService/ExecMeshPeerCommand": EndpointSync.unary(
                     method=MethodInfo(
@@ -850,6 +944,46 @@ class MeshPeerServiceClientSync(ConnectClientSync):
             headers=headers,
             timeout_ms=timeout_ms,
             use_get=use_get,
+        )
+    def wait_mesh_events(
+        self,
+        request: WaitMeshEventsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> WaitMeshEventsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="WaitMeshEvents",
+                service_name="codewire.v1.MeshPeerService",
+                input=WaitMeshEventsRequest,
+                output=WaitMeshEventsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def ack_self_inbox(
+        self,
+        request: AckSelfInboxRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AckSelfInboxResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AckSelfInbox",
+                service_name="codewire.v1.MeshPeerService",
+                input=AckSelfInboxRequest,
+                output=AckSelfInboxResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
         )
     def exec_mesh_peer_command(
         self,

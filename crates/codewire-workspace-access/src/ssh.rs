@@ -3731,5 +3731,19 @@ mod tests {
         ) -> Result<Response<v1::ReadlinkResponse>, Status> {
             Err(Status::unimplemented("not used by SSH bridge tests"))
         }
+
+        async fn append_mesh_mailbox(
+            &self,
+            _request: Request<v1::AppendMeshMailboxRequest>,
+        ) -> Result<Response<v1::AppendMeshMailboxResponse>, Status> {
+            Err(Status::unimplemented("not used by SSH bridge tests"))
+        }
+
+        async fn read_mesh_mailbox(
+            &self,
+            _request: Request<v1::ReadMeshMailboxRequest>,
+        ) -> Result<Response<v1::ReadMeshMailboxResponse>, Status> {
+            Err(Status::unimplemented("not used by SSH bridge tests"))
+        }
     }
 }

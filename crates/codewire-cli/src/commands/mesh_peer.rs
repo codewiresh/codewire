@@ -16,15 +16,17 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use clap::ValueEnum;
 use codewire_client::{
-    ExecMeshPeerCommandRequest, ExecRequest, GetMeshMessageRequest, GetMeshNetworkPolicyRequest,
-    LaunchMeshPeerSessionRequest, ListMeshPeersRequest, MeshMessageState, MeshNetworkAccess,
-    MeshPeer, MeshPeerMessage, MeshPeerPlacement, ReadSelfInboxRequest, SendMeshMessageRequest,
-    UpdateMeshNetworkPolicyRequest,
+    AckSelfInboxRequest, ExecMeshPeerCommandRequest, ExecRequest, GetMeshMessageRequest,
+    GetMeshNetworkPolicyRequest, LaunchMeshPeerSessionRequest, ListMeshPeersRequest,
+    MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer, MeshPeerMessage,
+    MeshPeerPlacement, MeshReportStatus, ReadSelfInboxRequest, SendMeshMessageRequest,
+    UpdateMeshNetworkPolicyRequest, WaitMeshEventsRequest,
 };
 
+use super::report_types::{ReportStatus, parse_meta_pairs, validate_report_text};
 use super::{
     AgentMessageArgs, EnvironmentRunArgs, ExecArgs, Globals, InboxArgs, NetworkPolicyArgs,
-    OutputFormat, WaitArgs, resolve_platform, trimmed_required,
+    OutputFormat, ReportArgs, WaitArgs, resolve_platform, trimmed_required,
 };
 use crate::config::{Env, OsEnv, ResolvePaths, ResolvedMeshConfig, ResolvedPlatformConfig};
 use crate::sandbox_api_client::SandboxSelfContext;
@@ -547,7 +549,138 @@ async fn try_handle_sandbox_msg_with(
     Ok(true)
 }
 
-/// Handles `cw wait --message ID` when running inside a Sandbox via `/codewire/run/cw-api.sock`.
+fn report_status_to_proto(status: ReportStatus) -> MeshReportStatus {
+    match status {
+        ReportStatus::Done => MeshReportStatus::Done,
+        ReportStatus::Blocked => MeshReportStatus::Blocked,
+        ReportStatus::Waiting => MeshReportStatus::Waiting,
+        ReportStatus::Progress => MeshReportStatus::Progress,
+        ReportStatus::Failed => MeshReportStatus::Failed,
+    }
+}
+
+fn report_status_label(status: MeshReportStatus) -> &'static str {
+    match status {
+        MeshReportStatus::Done => "done",
+        MeshReportStatus::Blocked => "blocked",
+        MeshReportStatus::Waiting => "waiting",
+        MeshReportStatus::Progress => "progress",
+        MeshReportStatus::Failed => "failed",
+        MeshReportStatus::Unspecified => "unspecified",
+    }
+}
+
+/// Handles `cw report [PEER] --status <enum> [--meta k=v] TEXT` when running
+/// inside a Sandbox or Mesh-attached Trusted Host via `/codewire/run/cw-api.sock`.
+pub(crate) async fn try_handle_sandbox_report(
+    globals: &Globals,
+    args: &ReportArgs,
+) -> anyhow::Result<bool> {
+    try_handle_sandbox_report_with(globals, args, &OsEnv).await
+}
+
+async fn try_handle_sandbox_report_with(
+    globals: &Globals,
+    args: &ReportArgs,
+    env: &impl Env,
+) -> anyhow::Result<bool> {
+    let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
+        return Ok(false);
+    };
+    let parsed = args.target();
+    let text = validate_report_text(&parsed.text)?;
+    let metadata = parse_meta_pairs(&args.meta)?;
+    let fallback_peer = if parsed.environment.is_none() {
+        env.var("CW_PARENT_ENVIRONMENT")
+            .or_else(|| env.var("CW_COORDINATOR_PEER"))
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let target_peer = parsed
+        .environment
+        .map(str::to_owned)
+        .or(fallback_peer)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "specify a target peer: `cw report PEER --status {} \"...\"`",
+                args.status.as_str()
+            )
+        })?;
+    let request_id = match args
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => uuid::Uuid::parse_str(raw)
+            .map_err(|_| anyhow::anyhow!("--request-id must be a canonical UUID"))?
+            .hyphenated()
+            .to_string(),
+        None => uuid::Uuid::new_v4().hyphenated().to_string(),
+    };
+    let sender_session = env
+        .var("CW_SESSION_ID")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+
+    let client = build_platform_client(&platform)?;
+    let resp = client
+        .send_mesh_message(SendMeshMessageRequest {
+            org_id: self_ctx.org_id,
+            target_peer: target_peer.clone(),
+            target_session: args.session.clone().unwrap_or_default(),
+            text: text.to_owned(),
+            request_id,
+            notify_sender_session: sender_session,
+            report: true,
+            status: report_status_to_proto(args.status).into(),
+            metadata: metadata.into_iter().collect(),
+            ..Default::default()
+        })
+        .await
+        .with_context(|| format!("deliver report to Mesh peer '{target_peer}'"))?;
+    let message = resp
+        .message
+        .into_option()
+        .ok_or_else(|| anyhow::anyhow!("server returned empty Mesh report response"))?;
+    match args.output {
+        OutputFormat::Json => {
+            let mut payload = mesh_message_json(&message);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "status".into(),
+                    serde_json::json!(report_status_label(
+                        message
+                            .status
+                            .as_known()
+                            .unwrap_or(MeshReportStatus::Unspecified)
+                    )),
+                );
+                obj.insert("seq".into(), serde_json::json!(message.seq));
+                obj.insert("metadata".into(), serde_json::json!(message.metadata));
+            }
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        OutputFormat::Text => {
+            let status_str = report_status_label(
+                message
+                    .status
+                    .as_known()
+                    .unwrap_or(MeshReportStatus::Unspecified),
+            );
+            println!(
+                "Report {} -> {} ({status_str}, seq={})",
+                message.message_id, message.to_peer_name, message.seq
+            );
+        }
+    }
+    Ok(true)
+}
+
+/// Handles `cw wait --message ID`, `cw wait --any --message ...`, and
+/// `cw wait --inbox` when running inside a Sandbox via `/codewire/run/cw-api.sock`.
 pub(crate) async fn try_handle_sandbox_wait(
     globals: &Globals,
     args: &WaitArgs,
@@ -575,22 +708,19 @@ async fn try_handle_sandbox_wait_with(
     let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
         return Ok(false);
     };
-    if args.inbox {
-        anyhow::bail!(
-            "in-sandbox `cw wait --inbox` requires Phase 2 server-side `WaitMeshEvents` support"
-        );
-    }
     let message_ids: Vec<String> = args
         .message
         .iter()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    if message_ids.is_empty() {
+    if !args.inbox && message_ids.is_empty() {
         if args.session.is_some() || args.environment.is_some() || args.in_environment.is_some() {
             return Ok(false);
         }
-        anyhow::bail!("inside a sandbox, specify `--message MESSAGE_ID` or `--session SESSION`");
+        anyhow::bail!(
+            "inside a sandbox, specify `--inbox`, `--message MESSAGE_ID`, or `--session SESSION`"
+        );
     }
     if message_ids.len() > 1 && !args.any {
         anyhow::bail!(
@@ -602,11 +732,13 @@ async fn try_handle_sandbox_wait_with(
         "cannot wait on more than {} message IDs at once",
         super::report_types::MAX_WAIT_ANY_MESSAGES
     );
-    anyhow::ensure!(
-        args.session.is_none() && args.retired_session.is_empty(),
-        "a message ID already names its session; run `cw wait --message {}` without --session",
-        message_ids[0]
-    );
+    if !message_ids.is_empty() {
+        anyhow::ensure!(
+            args.session.is_none() && args.retired_session.is_empty(),
+            "a message ID already names its session; run `cw wait --message {}` without --session",
+            message_ids[0]
+        );
+    }
     let expected_environment = super::flat::select_environment(
         "wait",
         args.environment.clone(),
@@ -615,23 +747,49 @@ async fn try_handle_sandbox_wait_with(
     )?;
     let timeout = codewire_client::parse_duration(&args.timeout).unwrap_or(DEFAULT_WAIT_TIMEOUT);
     let client = build_platform_client(&platform)?;
-    if args.any || message_ids.len() > 1 {
-        let futures: Vec<_> = message_ids
-            .iter()
-            .map(|id| {
-                let client = client.clone();
-                let org_id = self_ctx.org_id.clone();
-                let id = id.clone();
-                let expected = expected_environment.clone();
-                Box::pin(async move {
-                    wait_for_mesh_message(&client, &org_id, &id, expected.as_deref(), timeout).await
+    if args.inbox || args.any || message_ids.len() > 1 {
+        let deadline = Instant::now() + timeout;
+        let status_filter = args
+            .status
+            .map(report_status_to_proto)
+            .unwrap_or(MeshReportStatus::Unspecified);
+        let from_peer_filter = args.from.clone().unwrap_or_default();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let step = u32::try_from(remaining.as_secs().min(u64::from(LONG_POLL_STEP_SECONDS)))
+                .unwrap_or(LONG_POLL_STEP_SECONDS);
+            let resp = client
+                .wait_mesh_events(WaitMeshEventsRequest {
+                    org_id: self_ctx.org_id.clone(),
+                    message_ids: message_ids.clone(),
+                    watch_inbox: args.inbox,
+                    all_sessions: args.session.is_none(),
+                    session_id: args.session.clone().unwrap_or_default(),
+                    status_filter: status_filter.into(),
+                    from_peer_filter: from_peer_filter.clone(),
+                    wait_up_to_seconds: step,
+                    ..Default::default()
                 })
-            })
-            .collect();
-        let (settled, _idx, _rest) = futures::future::select_all(futures).await;
-        let message = settled?;
-        render_mesh_message(&message, args.output)?;
-        return Ok(true);
+                .await
+                .context("wait for Mesh events")?;
+            if let Some(first_msg) = resp.settled_messages.first() {
+                if let Some(expected) = expected_environment.as_deref() {
+                    anyhow::ensure!(
+                        mesh_message_matches_environment(first_msg, expected),
+                        "selected platform or environment differs from saved managed message"
+                    );
+                }
+                render_mesh_message(first_msg, args.output)?;
+                return Ok(true);
+            }
+            if !resp.inbox_entries.is_empty() {
+                render_sandbox_inbox_entries(&resp.inbox_entries, None, args.output)?;
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("timed out waiting for Mesh events");
+            }
+        }
     }
     let message = wait_for_mesh_message(
         &client,
@@ -767,67 +925,147 @@ async fn try_handle_sandbox_inbox_with(
             "a sandbox can only read its own inbox; use `cw wait --message MESSAGE_ID` to read a sent peer message"
         );
     }
-    if !args.ack.is_empty() || args.ack_all {
-        anyhow::bail!(
-            "in-sandbox `cw inbox --ack` / `--ack-all` requires Phase 2 server-side `AckSelfInbox` support"
-        );
-    }
     let client = build_platform_client(&platform)?;
+    if !args.ack.is_empty() || args.ack_all {
+        let resp = client
+            .ack_self_inbox(AckSelfInboxRequest {
+                org_id: self_ctx.org_id,
+                session_id: args.session.clone().unwrap_or_default(),
+                all_sessions: args.all || args.session.is_none(),
+                message_ids: args.ack.clone(),
+                ack_all: args.ack_all,
+                ..Default::default()
+            })
+            .await
+            .context("acknowledge sandbox inbox")?;
+        match args.output {
+            OutputFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "acked_through_seq": resp.acked_through_seq,
+                        "acked_count": resp.acked_count,
+                    }))?
+                );
+            }
+            OutputFormat::Text => {
+                println!(
+                    "Acknowledged {} inbox entr{} (cursor seq={})",
+                    resp.acked_count,
+                    if resp.acked_count == 1 { "y" } else { "ies" },
+                    resp.acked_through_seq
+                );
+            }
+        }
+        return Ok(true);
+    }
+
+    let status_filter = args
+        .status
+        .map(report_status_to_proto)
+        .unwrap_or(MeshReportStatus::Unspecified);
     let resp = client
         .read_self_inbox(ReadSelfInboxRequest {
             org_id: self_ctx.org_id,
             session_id: args.session.clone().unwrap_or_default(),
-            limit: 20,
+            limit: 50,
+            unread_only: args.unread,
+            all_sessions: args.all,
+            status_filter: status_filter.into(),
+            from_peer_filter: args.from.clone().unwrap_or_default(),
             ..Default::default()
         })
         .await
         .context("read sandbox inbox")?;
-    match args.output {
+    render_sandbox_inbox_entries(
+        &resp.entries,
+        Some((&resp.session_id, &resp.session_name, resp.acked_through_seq)),
+        args.output,
+    )?;
+    Ok(true)
+}
+
+fn render_sandbox_inbox_entries(
+    entries: &[MeshInboxEntry],
+    header: Option<(&str, &str, u64)>,
+    output: OutputFormat,
+) -> anyhow::Result<()> {
+    match output {
         OutputFormat::Json => {
-            let entries: Vec<_> = resp
-                .entries
+            let items: Vec<_> = entries
                 .iter()
                 .map(|e| {
+                    let status = e
+                        .status
+                        .as_known()
+                        .unwrap_or(MeshReportStatus::Unspecified);
                     serde_json::json!({
                         "message_id": e.message_id,
                         "action": e.action,
                         "state": message_state_label(e.state.as_known().unwrap_or(MeshMessageState::Unspecified)),
+                        "status": report_status_label(status),
                         "from_peer": e.from_peer_name,
                         "from_session": e.from_session_id,
                         "text": e.text,
                         "reply_text": e.reply_text,
                         "error_reason": e.error_reason,
+                        "metadata": e.metadata,
+                        "seq": e.seq,
+                        "acked": e.acked,
                     })
                 })
                 .collect();
-            let payload = serde_json::json!({
-                "session_id": resp.session_id,
-                "session_name": resp.session_name,
-                "entries": entries,
-            });
+            let payload = match header {
+                Some((session_id, session_name, acked_through_seq)) => serde_json::json!({
+                    "session_id": session_id,
+                    "session_name": session_name,
+                    "acked_through_seq": acked_through_seq,
+                    "entries": items,
+                }),
+                None => serde_json::json!({
+                    "entries": items,
+                }),
+            };
             println!("{}", serde_json::to_string_pretty(&payload)?);
         }
         OutputFormat::Text => {
-            println!("Inbox for {} ({}):", resp.session_name, resp.session_id);
-            if resp.entries.is_empty() {
+            if let Some((session_id, session_name, _)) = header {
+                println!("Inbox for {session_name} ({session_id}):");
+            }
+            if entries.is_empty() {
                 println!("(empty)");
             } else {
-                for entry in &resp.entries {
+                for entry in entries {
                     let state = message_state_label(
                         entry
                             .state
                             .as_known()
                             .unwrap_or(MeshMessageState::Unspecified),
                     );
-                    println!(
-                        "- [{}] {} ({state}): {}",
-                        entry.message_id, entry.action, entry.text
-                    );
+                    let status = entry
+                        .status
+                        .as_known()
+                        .unwrap_or(MeshReportStatus::Unspecified);
+                    if status != MeshReportStatus::Unspecified {
+                        println!(
+                            "- [{}] {} ({}, from {}): {}",
+                            entry.message_id,
+                            entry.action,
+                            report_status_label(status),
+                            entry.from_peer_name,
+                            entry.text
+                        );
+                    } else {
+                        println!(
+                            "- [{}] {} ({state}): {}",
+                            entry.message_id, entry.action, entry.text
+                        );
+                    }
                 }
             }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Handles `cw exec --in <target> -- CMD...` when running inside a Sandbox via

@@ -209,9 +209,12 @@ guest VM nor `Supervisor` holds the owner's OAuth/API credential:
   `["self-read", "mesh-message", "mesh-command"]` under `commands`), and
   `<vsock_socket>_7785` forwards only the permitted outbound `MeshPeerService`
   peer RPCs (`ListMeshPeers`, `SendMeshMessage`, `GetMeshMessage`,
+  `WaitMeshEvents`, `AckSelfInbox`, `ReadSelfInbox` when attached,
   `ExecMeshPeerCommand`, `LaunchMeshPeerSession`) through `mesh-peer.sock`
   (works under `--policy locked` egress).
-- Inbound peer operations targeting the Local VM (`SendMeshMessage`,
+- Inbound peer operations targeting the Local VM (`SendMeshMessage` including
+  passive `report = true` mailbox delivery via `LocalMeshDeliverMailboxTask` /
+  `LocalMeshReadMailboxTask`,
   single-message `GetMeshMessage` reconciliation, `[Mesh reply …]` sender
   notifications, `ExecMeshPeerCommand`, and `LaunchMeshPeerSession`) are
   polled and completed by the host bridge (`PollLocalMeshPeerTask` /
@@ -219,8 +222,9 @@ guest VM nor `Supervisor` holds the owner's OAuth/API credential:
   and gated on `manage:mesh` for `cw_` API keys alongside
   `HeartbeatLocalMeshPeer`)
   against the VM's `hybrid_vsock` daemon using the digest-pinned
-  `/run/codewire-runtime/cw/<64-hex>/cw` guest launcher, storing zero message
-  bodies or command outputs in PostgreSQL.
+  `/run/codewire-runtime/cw/<64-hex>/cw` guest launcher (and `DaemonService`
+  mailbox RPCs for passive reports), storing zero message
+  bodies, metadata maps, or command outputs in PostgreSQL.
 
 For a Mesh-attached Trusted Local Host (`cw create --local --type host --name
 NAME --network cloud:NAME|local:NAME --access ports|managed|commands`, which
@@ -238,10 +242,12 @@ and run peer commands offline under the same capability and access ladder.
 | RPC Method | Required Capability | Enforcement |
 | --- | --- | --- |
 | `/codewire.v1.MeshPeerService/ListMeshPeers` | `MeshMessage` | Peers on caller's own active `(org_id, network_id)` that caller is authorized to reach; never returns `pod_uid`, `claim_uid`, `pvc_uid`, or non-mesh org environments |
-| `/codewire.v1.MeshPeerService/SendMeshMessage` | `MeshMessage` (managed) / `MeshCommand` (terminal) | Same `(org_id, network_id)`, non-revoked, `min(network_access, target_access)`, creator match or `operator` grant, idempotent `request_id`, `<= 64 KiB`, `30/min` (burst `10`), `<= 16` in-flight per pair, `hop_count <= 16`, metadata-only DB |
+| `/codewire.v1.MeshPeerService/SendMeshMessage` | `MeshMessage` (managed or `report=true` passive mailbox) / `MeshCommand` (terminal) | Same `(org_id, network_id)`, non-revoked, `min(network_access, target_access)`, creator match or `operator` grant, idempotent `request_id`, `<= 64 KiB`, bounded report `status`/`metadata`, `30/min` (burst `10`), `<= 16` in-flight per pair, `hop_count <= 16`, metadata-only DB (bodies/metadata stay in target daemon's owner-private mailbox) |
 | `/codewire.v1.MeshPeerService/GetMeshMessage` | `MeshMessage` | Single-message read isolation (`from_peer_id == caller` only); bounded long-poll `wait_up_to_seconds <= 10` |
 | `/codewire.v1.MeshPeerService/ListSelfSessions` | `SelfRead` or `MeshMessage` | `self` only |
-| `/codewire.v1.MeshPeerService/ReadSelfInbox` | `SelfRead` or `MeshMessage` | `self` only |
+| `/codewire.v1.MeshPeerService/ReadSelfInbox` | `SelfRead` or `MeshMessage` | `self` only; merges managed inbox + passive mailbox with cursor overlay (`unread_only`, `all_sessions`, `status_filter`, `from_peer_filter`) |
+| `/codewire.v1.MeshPeerService/WaitMeshEvents` | `SelfRead` (inbox-only) / `MeshMessage` (`message_ids` non-empty) | `self` only on `watch_inbox`, single-sender isolation (`from_peer_id == caller`) on every `message_id`; bounded level-triggered long-poll `wait_up_to_seconds <= 10` |
+| `/codewire.v1.MeshPeerService/AckSelfInbox` | `SelfRead` or `MeshMessage` | `self` only; explicit cursor advance (`mesh_inbox_cursors`, never auto-acked on read) |
 | `/codewire.v1.MeshPeerService/ExecMeshPeerCommand` | `MeshCommand` | Effective access must be `commands`; same network + creator/operator gate |
 | `/codewire.v1.MeshPeerService/LaunchMeshPeerSession` | `MeshCommand` | Effective access must be `commands`; same network + creator/operator gate |
 

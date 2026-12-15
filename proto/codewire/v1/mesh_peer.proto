@@ -33,10 +33,21 @@ service MeshPeerService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
-  // Reads the inbox of one managed conversation inside the calling sandbox.
+  // Reads the inbox of one managed conversation (or environment passive mailbox)
+  // inside the calling sandbox.
   rpc ReadSelfInbox(ReadSelfInboxRequest) returns (ReadSelfInboxResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+
+  // Bounded long-poll (0..=10s) waiting level-triggered for either settled
+  // messages (max 32, single-sender isolation) or unread self-inbox entries (#7785).
+  rpc WaitMeshEvents(WaitMeshEventsRequest) returns (WaitMeshEventsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Explicitly acknowledges self-inbox entries by message ID or advances the
+  // monotonic unread cursor (#7785). Never auto-acks on read.
+  rpc AckSelfInbox(AckSelfInboxRequest) returns (AckSelfInboxResponse);
 
   // Runs a bounded non-interactive command on a peer when effective access is
   // COMMANDS.
@@ -112,6 +123,16 @@ enum MeshMessageState {
   MESH_MESSAGE_STATE_UNKNOWN = 6;
 }
 
+// Structured status for passive worker-to-coordinator reports (`cw report`, #7785).
+enum MeshReportStatus {
+  MESH_REPORT_STATUS_UNSPECIFIED = 0;
+  MESH_REPORT_STATUS_DONE = 1;
+  MESH_REPORT_STATUS_BLOCKED = 2;
+  MESH_REPORT_STATUS_WAITING = 3;
+  MESH_REPORT_STATUS_PROGRESS = 4;
+  MESH_REPORT_STATUS_FAILED = 5;
+}
+
 message MeshPeerSession {
   string session_id = 1;
   string name = 2;
@@ -142,7 +163,7 @@ message MeshPeerMessage {
   string to_peer_name = 7;
   string to_session_id = 8;
   string to_session_name = 9;
-  // "managed" or "terminal".
+  // "managed", "terminal", or "mailbox".
   string delivery = 10;
   MeshMessageState state = 11;
   string reply_text = 12;
@@ -150,6 +171,10 @@ message MeshPeerMessage {
   uint32 hop_count = 14;
   google.protobuf.Timestamp created_at = 15;
   google.protobuf.Timestamp settled_at = 16;
+  MeshReportStatus status = 17;
+  map<string, string> metadata = 18;
+  uint64 seq = 19;
+  bool acked = 20;
 }
 
 message MeshInboxEntry {
@@ -163,6 +188,10 @@ message MeshInboxEntry {
   string error_reason = 8;
   google.protobuf.Timestamp created_at = 9;
   google.protobuf.Timestamp updated_at = 10;
+  MeshReportStatus status = 11;
+  map<string, string> metadata = 12;
+  uint64 seq = 13;
+  bool acked = 14;
 }
 
 message ListMeshPeersRequest {
@@ -201,6 +230,14 @@ message SendMeshMessageRequest {
   bool allow_terminal = 8;
   // Active local peer ID when forwarded by a host-side Mesh peer bridge.
   string from_local_peer_id = 9;
+  // When true, appends a passive report into the target environment's mailbox
+  // without waking a managed turn or writing to a PTY (`delivery = "mailbox"`, #7785).
+  bool report = 10;
+  // Structured status for reports (required when report=true, optional otherwise).
+  MeshReportStatus status = 11;
+  // Optional bounded key=value metadata (<= 16 entries, key <= 64 B, value <= 512 B,
+  // total <= 4 KiB). Delivered to the target mailbox only; never persisted in PG.
+  map<string, string> metadata = 12;
 }
 
 message SendMeshMessageResponse {
@@ -233,15 +270,66 @@ message ListSelfSessionsResponse {
 
 message ReadSelfInboxRequest {
   string org_id = 1;
-  // Optional session name or ID; omitted selects the sole managed conversation.
+  // Optional session name or ID; omitted selects the sole managed conversation
+  // (or environment mailbox when all_sessions is true or no managed session exists).
   string session_id = 2;
   uint32 limit = 3;
+  bool unread_only = 4;
+  bool all_sessions = 5;
+  MeshReportStatus status_filter = 6;
+  string from_peer_filter = 7;
+  // Active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 8;
 }
 
 message ReadSelfInboxResponse {
   string session_id = 1;
   string session_name = 2;
   repeated MeshInboxEntry entries = 3;
+  uint64 acked_through_seq = 4;
+}
+
+message WaitMeshEventsRequest {
+  string org_id = 1;
+  // Up to 32 message IDs previously sent by the caller (requires MeshMessage).
+  repeated string message_ids = 2;
+  // When true, wakes level-triggered on unread self-inbox entries (requires SelfRead).
+  bool watch_inbox = 3;
+  // When watch_inbox is true, include environment mailbox plus all self sessions.
+  bool all_sessions = 4;
+  // Optional specific session name or ID when watch_inbox is true.
+  string session_id = 5;
+  MeshReportStatus status_filter = 6;
+  string from_peer_filter = 7;
+  // Bounded server-side long-poll duration (0..=10 seconds).
+  uint32 wait_up_to_seconds = 8;
+  // Active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 9;
+}
+
+message WaitMeshEventsResponse {
+  repeated MeshPeerMessage settled_messages = 1;
+  repeated MeshInboxEntry inbox_entries = 2;
+  bool timed_out = 3;
+}
+
+message AckSelfInboxRequest {
+  string org_id = 1;
+  // Optional session scope; omitted or all_sessions=true targets the environment-wide scope.
+  string session_id = 2;
+  bool all_sessions = 3;
+  // Individual message IDs to acknowledge out of order.
+  repeated string message_ids = 4;
+  // Advance the monotonic ack cursor through through_seq (or current max seq when 0).
+  bool ack_all = 5;
+  uint64 through_seq = 6;
+  // Active local peer ID when forwarded by a host-side Mesh peer bridge.
+  string from_local_peer_id = 7;
+}
+
+message AckSelfInboxResponse {
+  uint64 acked_through_seq = 1;
+  uint32 acked_count = 2;
 }
 
 message ExecMeshPeerCommandRequest {
@@ -356,6 +444,8 @@ message LocalMeshPeerTask {
     LocalMeshDeliverReplyTask deliver_reply = 5;
     LocalMeshExecCommandTask exec_command = 6;
     LocalMeshLaunchSessionTask launch_session = 7;
+    LocalMeshDeliverMailboxTask deliver_mailbox = 8;
+    LocalMeshReadMailboxTask read_mailbox = 9;
   }
 }
 
@@ -394,6 +484,22 @@ message LocalMeshLaunchSessionTask {
   bool pty = 4;
 }
 
+message LocalMeshDeliverMailboxTask {
+  string message_id = 1;
+  uint64 seq = 2;
+  string from_peer_name = 3;
+  string from_session_id = 4;
+  MeshReportStatus status = 5;
+  string text = 6;
+  map<string, string> metadata = 7;
+}
+
+message LocalMeshReadMailboxTask {
+  uint32 limit = 1;
+  MeshReportStatus status_filter = 2;
+  string from_peer_filter = 3;
+}
+
 message CompleteLocalMeshPeerTaskRequest {
   string org_id = 1;
   string peer_id = 2;
@@ -407,6 +513,8 @@ message CompleteLocalMeshPeerTaskRequest {
     LocalMeshDeliverReplyResult deliver_reply = 9;
     ExecMeshPeerCommandResponse exec_command = 10;
     LaunchMeshPeerSessionResponse launch_session = 11;
+    LocalMeshDeliverMailboxResult deliver_mailbox = 12;
+    LocalMeshReadMailboxResult read_mailbox = 13;
   }
 }
 
@@ -430,6 +538,15 @@ message LocalMeshReadManagedRecordResult {
 
 message LocalMeshDeliverReplyResult {
   bool delivered = 1;
+}
+
+message LocalMeshDeliverMailboxResult {
+  bool delivered = 1;
+  bool already_present = 2;
+}
+
+message LocalMeshReadMailboxResult {
+  repeated MeshInboxEntry entries = 1;
 }
 
 message CompleteLocalMeshPeerTaskResponse {}

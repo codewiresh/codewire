@@ -625,6 +625,7 @@ async fn mesh_peer_local_vm_bidirectional_messaging_commands_and_isolation_again
             notify_sender_session: "sess-lw-1",
             delivery: "managed",
             state: "accepted",
+            report_status: "unspecified",
             fingerprint_sha256: &"f".repeat(64),
             reply_to_message_id: None,
             hop_count: 1,

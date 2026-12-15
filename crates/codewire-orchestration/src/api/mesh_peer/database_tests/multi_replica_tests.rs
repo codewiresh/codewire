@@ -311,6 +311,7 @@ async fn verify_standby_settlement_preserves_local_reply_delivery(
             notify_sender_session: "sess-host-mr",
             delivery: "managed",
             state: "accepted",
+            report_status: "unspecified",
             fingerprint_sha256: &fingerprint,
             reply_to_message_id: None,
             hop_count: 0,

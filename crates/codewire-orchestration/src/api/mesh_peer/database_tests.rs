@@ -243,6 +243,7 @@ async fn mesh_peer_sql_policy_idempotency_and_settlement_against_postgres() {
             notify_sender_session: "",
             delivery: "managed",
             state: "accepted",
+            report_status: "unspecified",
             fingerprint_sha256: &fp,
             reply_to_message_id: None,
             hop_count: 0,
@@ -384,6 +385,7 @@ async fn mesh_peer_sql_policy_idempotency_and_settlement_against_postgres() {
             notify_sender_session: "session-sender-1",
             delivery: "managed",
             state: "accepted",
+            report_status: "unspecified",
             fingerprint_sha256: &fp,
             reply_to_message_id: None,
             hop_count: 0,
@@ -804,6 +806,8 @@ async fn byom_host_vm_mesh_peer_discovery_managed_messaging_and_self_inbox_over_
         rename(daemon_v1::RenameRequest) -> daemon_v1::OperationStatus,
         set_stat(daemon_v1::SetStatRequest) -> daemon_v1::OperationStatus,
         readlink(daemon_v1::ReadlinkRequest) -> daemon_v1::ReadlinkResponse,
+        append_mesh_mailbox(daemon_v1::AppendMeshMailboxRequest) -> daemon_v1::AppendMeshMailboxResponse,
+        read_mesh_mailbox(daemon_v1::ReadMeshMailboxRequest) -> daemon_v1::ReadMeshMailboxResponse,
     }
 
     let db_url = std::env::var("TEST_DATABASE_URL")
@@ -1115,3 +1119,4 @@ async fn byom_host_vm_mesh_peer_discovery_managed_messaging_and_self_inbox_over_
 
 mod local_peer_tests;
 mod multi_replica_tests;
+mod orchestration_phase2_tests;

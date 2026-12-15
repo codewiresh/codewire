@@ -20,14 +20,17 @@ use super::host_managed::{
 use super::local_peers::{
     ResolvedPeerCaller, dispatch_to_local_peer, get_local_target_message, resolve_peer_caller,
 };
+use super::mailbox::{
+    append_cloud_mailbox, fingerprint_send_request, notify_mesh_event, report_status_to_proto,
+    target_offline_error, validate_report_and_metadata,
+};
 use super::peers::{is_daemon_session_running, is_managed_driver_command};
 use super::settlement::{reconcile_managed_mesh_message, spawn_managed_settlement_watcher};
 use super::{
     MAX_IN_FLIGHT_PER_PAIR, MAX_MESH_HOP_COUNT, MAX_MESH_MESSAGE_BYTES, MAX_WAIT_UP_TO_SECONDS,
     PeerTargetRow, access_rank, effective_access, format_mesh_framed_text, is_terminal_state,
     managed_driver_id, require_agent_mesh_enabled, resolve_authorized_peer,
-    sandbox_as_creator_user, select_managed_session, sha256_hex, timestamp_from_dt,
-    to_message_state_proto,
+    sandbox_as_creator_user, select_managed_session, timestamp_from_dt, to_message_state_proto,
 };
 use crate::api::environment_daemon::{
     list_environment_daemon_sessions_core, send_environment_daemon_session_input_core,
@@ -52,6 +55,8 @@ pub(super) struct MeshMessageRow {
     pub(super) to_peer_is_host: bool,
     pub(super) delivery: String,
     pub(super) state: String,
+    pub(super) report_status: String,
+    pub(super) seq: i64,
     pub(super) fingerprint_sha256: String,
     pub(super) hop_count: i32,
     pub(super) notify_sender_session: String,
@@ -87,6 +92,8 @@ fn row_to_proto_message(
         hop_count: u32::try_from(row.hop_count).unwrap_or(0),
         created_at: Some(timestamp_from_dt(row.created_at)).into(),
         settled_at: row.settled_at.map(timestamp_from_dt).into(),
+        status: report_status_to_proto(&row.report_status).into(),
+        seq: u64::try_from(row.seq).unwrap_or(0),
         ..Default::default()
     }
 }
@@ -140,6 +147,8 @@ async fn lookup_idempotent_message(
                   (et.runtime_backend = 'host') AS to_peer_is_host,
                   m.delivery,
                   m.state,
+                  m.report_status,
+                  m.seq,
                   m.fingerprint_sha256,
                   m.hop_count,
                   m.notify_sender_session,
@@ -250,6 +259,7 @@ struct DispatchContext<'a> {
     target_session: &'a str,
     framed_text: String,
     fingerprint_sha256: &'a str,
+    report_status: &'a str,
     reply_to_str: Option<&'a str>,
     hop_count: i32,
 }
@@ -294,6 +304,7 @@ async fn dispatch_terminal_message(
             notify_sender_session: ctx.from_session_id,
             delivery: "terminal",
             state: "completed",
+            report_status: ctx.report_status,
             fingerprint_sha256: ctx.fingerprint_sha256,
             reply_to_message_id: ctx.reply_to_str,
             hop_count: ctx.hop_count,
@@ -369,6 +380,7 @@ async fn dispatch_host_managed_message(
             notify_sender_session: ctx.from_session_id,
             delivery: "managed",
             state: "accepted",
+            report_status: ctx.report_status,
             fingerprint_sha256: ctx.fingerprint_sha256,
             reply_to_message_id: ctx.reply_to_str,
             hop_count: ctx.hop_count,
@@ -474,6 +486,7 @@ async fn dispatch_managed_message(
             notify_sender_session: ctx.from_session_id,
             delivery: "managed",
             state: "accepted",
+            report_status: ctx.report_status,
             fingerprint_sha256: ctx.fingerprint_sha256,
             reply_to_message_id: ctx.reply_to_str,
             hop_count: ctx.hop_count,
@@ -548,7 +561,8 @@ pub async fn send_mesh_message(
         ));
     }
     let (request_id_str, reply_to_str) = validate_send_ids(request)?;
-    let fingerprint_sha256 = sha256_hex(&request.text);
+    let report_status = validate_report_and_metadata(request)?;
+    let fingerprint_sha256 = fingerprint_send_request(request, report_status);
 
     if let Some(local_target) = state.local_mesh_peers.resolve_target(
         &resolved.org_id,
@@ -588,6 +602,7 @@ pub async fn send_mesh_message(
             request,
             &request_id_str,
             &fingerprint_sha256,
+            report_status,
             hop_count,
         )
         .await;
@@ -601,7 +616,16 @@ pub async fn send_mesh_message(
         &request.target_peer,
     )
     .await?;
-    target.require_online()?;
+    if request.report {
+        if target.state != "running" {
+            return Err(target_offline_error(format!(
+                "target peer '{}' is offline (state: {})",
+                target.node_name, target.state
+            )));
+        }
+    } else {
+        target.require_online()?;
+    }
 
     let eff = effective_access(
         &resolved.network_policy,
@@ -687,14 +711,29 @@ pub async fn send_mesh_message(
         target_session: request.target_session.trim(),
         framed_text,
         fingerprint_sha256: &fingerprint_sha256,
+        report_status,
         reply_to_str: reply_to_str.as_deref(),
         hop_count,
     };
 
-    let (to_session_id, to_session_name, delivery, initial_state) = if request.allow_terminal {
-        dispatch_terminal_message(state, &caller_user, dispatch_ctx).await?
+    let (to_session_id, to_session_name, delivery, initial_state, seq) = if request.report {
+        let seq = dispatch_mailbox_message(
+            state,
+            &caller_user,
+            dispatch_ctx,
+            &request.text,
+            &request.metadata,
+        )
+        .await?;
+        (String::new(), String::new(), "mailbox", "completed", seq)
+    } else if request.allow_terminal {
+        let (sid, sname, del, st) =
+            dispatch_terminal_message(state, &caller_user, dispatch_ctx).await?;
+        (sid, sname, del, st, 0)
     } else {
-        dispatch_managed_message(state, caller_user, dispatch_ctx).await?
+        let (sid, sname, del, st) =
+            dispatch_managed_message(state, caller_user, dispatch_ctx).await?;
+        (sid, sname, del, st, 0)
     };
 
     let now = chrono::Utc::now();
@@ -720,11 +759,101 @@ pub async fn send_mesh_message(
             } else {
                 None.into()
             },
+            status: report_status_to_proto(report_status).into(),
+            metadata: if request.report {
+                request.metadata.clone()
+            } else {
+                Default::default()
+            },
+            seq,
             ..Default::default()
         })
         .into(),
         ..Default::default()
     })
+}
+
+async fn dispatch_mailbox_message<S: std::hash::BuildHasher>(
+    state: &ApiState,
+    caller_user: &AuthUser,
+    ctx: DispatchContext<'_>,
+    raw_text: &str,
+    metadata: &std::collections::HashMap<String, String, S>,
+) -> AppResult<u64> {
+    let sql_from_peer_id = (!ctx.caller.is_local).then_some(ctx.caller.peer_id.as_str());
+    let seq = insert_mesh_message_row(
+        &state.pool,
+        InsertMeshMessage {
+            message_id: ctx.message_id_str,
+            request_id: ctx.request_id_str,
+            org_id: &ctx.caller.org_id,
+            network_id: &ctx.caller.network_id,
+            from_peer_id: sql_from_peer_id,
+            from_peer_name: &ctx.caller.node_name,
+            from_user_id: &ctx.caller.caller_user.user_id,
+            from_session_id: ctx.from_session_id,
+            to_peer_id: &ctx.target.environment_id,
+            to_peer_name: &ctx.target.node_name,
+            to_session_id: "",
+            to_session_name: "",
+            to_driver_id: "",
+            notify_sender_session: "",
+            delivery: "mailbox",
+            state: "completed",
+            report_status: ctx.report_status,
+            fingerprint_sha256: ctx.fingerprint_sha256,
+            reply_to_message_id: ctx.reply_to_str,
+            hop_count: ctx.hop_count,
+        },
+    )
+    .await?;
+
+    let entry = daemon_v1::DaemonMeshMailboxEntry {
+        message_id: ctx.message_id_str.to_owned(),
+        seq,
+        from_peer_name: ctx.caller.node_name.clone(),
+        from_session_id: ctx.from_session_id.to_owned(),
+        status: ctx.report_status.to_owned(),
+        text: raw_text.to_owned(),
+        metadata: metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        created_at: None,
+    };
+
+    if let Err(err) = append_cloud_mailbox(
+        state,
+        caller_user,
+        &ctx.caller.org_id,
+        &ctx.target.environment_id,
+        entry,
+    )
+    .await
+    {
+        // Roll back the metadata row so the caller can safely retry with the
+        // exact same request_id once the target coordinator comes back online.
+        let _ = sqlx::query("DELETE FROM mesh_agent_messages WHERE message_id = $1")
+            .bind(ctx.message_id_str)
+            .execute(&state.pool)
+            .await;
+        return Err(err);
+    }
+
+    let _ = sqlx::query("UPDATE mesh_agent_messages SET settled_at = NOW() WHERE message_id = $1")
+        .bind(ctx.message_id_str)
+        .execute(&state.pool)
+        .await;
+    if ctx.caller.is_local {
+        state.local_mesh_peers.record_local_sender_sql_message(
+            &ctx.caller.org_id,
+            &ctx.caller.peer_id,
+            ctx.request_id_str,
+            ctx.message_id_str,
+        );
+    }
+    notify_mesh_event(&state.pool, &ctx.target.environment_id).await;
+    Ok(seq)
 }
 
 pub(super) struct InsertMeshMessage<'a> {
@@ -744,6 +873,7 @@ pub(super) struct InsertMeshMessage<'a> {
     pub(super) notify_sender_session: &'a str,
     pub(super) delivery: &'a str,
     pub(super) state: &'a str,
+    pub(super) report_status: &'a str,
     pub(super) fingerprint_sha256: &'a str,
     pub(super) reply_to_message_id: Option<&'a str>,
     pub(super) hop_count: i32,
@@ -752,15 +882,16 @@ pub(super) struct InsertMeshMessage<'a> {
 pub(super) async fn insert_mesh_message_row(
     pool: &sqlx::PgPool,
     row: InsertMeshMessage<'_>,
-) -> AppResult<()> {
-    sqlx::query(
+) -> AppResult<u64> {
+    let seq: i64 = sqlx::query_scalar(
         r#"INSERT INTO mesh_agent_messages
                (message_id, request_id, org_id, network_id,
                 from_peer_id, from_peer_name, from_user_id, from_session_id,
                 to_peer_id, to_peer_name, to_session_id, to_session_name, to_driver_id,
-                notify_sender_session, delivery, state, fingerprint_sha256,
+                notify_sender_session, delivery, state, report_status, fingerprint_sha256,
                 reply_to_message_id, hop_count)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)"#,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+           RETURNING seq"#,
     )
     .bind(row.message_id)
     .bind(row.request_id)
@@ -778,12 +909,13 @@ pub(super) async fn insert_mesh_message_row(
     .bind(row.notify_sender_session)
     .bind(row.delivery)
     .bind(row.state)
+    .bind(row.report_status)
     .bind(row.fingerprint_sha256)
     .bind(row.reply_to_message_id)
     .bind(row.hop_count)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(())
+    Ok(u64::try_from(seq).unwrap_or(0))
 }
 
 pub(super) fn select_terminal_session<'a>(
@@ -844,6 +976,8 @@ pub(super) async fn fetch_mesh_message_row(
                   (et.runtime_backend = 'host') AS to_peer_is_host,
                   m.delivery,
                   m.state,
+                  m.report_status,
+                  m.seq,
                   m.fingerprint_sha256,
                   m.hop_count,
                   m.notify_sender_session,

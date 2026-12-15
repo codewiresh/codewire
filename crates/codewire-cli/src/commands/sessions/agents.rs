@@ -29,7 +29,7 @@ pub(super) mod host_control;
 mod host_mesh;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use host_mesh::*;
-mod mailbox;
+pub(crate) mod mailbox;
 #[cfg(target_os = "linux")]
 mod native;
 mod native_host;

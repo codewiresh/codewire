@@ -127,6 +127,11 @@ service DaemonService {
   rpc Rename(RenameRequest) returns (OperationStatus);
   rpc SetStat(SetStatRequest) returns (OperationStatus);
   rpc Readlink(ReadlinkRequest) returns (ReadlinkResponse);
+
+  // Passive environment-level Mesh mailbox ring buffer (#7785). Stores report
+  // text and bounded metadata strictly inside the target Sandbox (never in PG).
+  rpc AppendMeshMailbox(AppendMeshMailboxRequest) returns (AppendMeshMailboxResponse);
+  rpc ReadMeshMailbox(ReadMeshMailboxRequest) returns (ReadMeshMailboxResponse);
 }
 
 // Target-owned trusted-host control. Registered only on the Linux host's
@@ -1201,4 +1206,35 @@ message StreamMetricsResponse {
     MetricsSnapshot snapshot = 1;
     MetricsSample sample = 2;
   }
+}
+
+message DaemonMeshMailboxEntry {
+  string message_id = 1;
+  uint64 seq = 2;
+  string from_peer_name = 3;
+  string from_session_id = 4;
+  // Canonical lowercase MeshReportStatus name: done, blocked, waiting, progress, failed.
+  string status = 5;
+  string text = 6;
+  map<string, string> metadata = 7;
+  google.protobuf.Timestamp created_at = 8;
+}
+
+message AppendMeshMailboxRequest {
+  DaemonMeshMailboxEntry entry = 1;
+}
+
+message AppendMeshMailboxResponse {
+  bool accepted = 1;
+  bool already_present = 2;
+}
+
+message ReadMeshMailboxRequest {
+  uint32 limit = 1;
+  string status_filter = 2;
+  string from_peer_filter = 3;
+}
+
+message ReadMeshMailboxResponse {
+  repeated DaemonMeshMailboxEntry entries = 1;
 }

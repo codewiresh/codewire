@@ -437,6 +437,30 @@ impl DaemonClient {
             .target)
     }
 
+    pub async fn append_mesh_mailbox(
+        &self,
+        entry: v1::DaemonMeshMailboxEntry,
+    ) -> Result<v1::AppendMeshMailboxResponse, DaemonClientError> {
+        let mut client = self.inner.clone();
+        Ok(client
+            .append_mesh_mailbox(
+                self.authorized(v1::AppendMeshMailboxRequest { entry: Some(entry) }),
+            )
+            .await?
+            .into_inner())
+    }
+
+    pub async fn read_mesh_mailbox(
+        &self,
+        request: v1::ReadMeshMailboxRequest,
+    ) -> Result<v1::ReadMeshMailboxResponse, DaemonClientError> {
+        let mut client = self.inner.clone();
+        Ok(client
+            .read_mesh_mailbox(self.authorized(request))
+            .await?
+            .into_inner())
+    }
+
     fn parse_auth_token(
         daemon_token: impl AsRef<str>,
     ) -> Result<MetadataValue<tonic::metadata::Ascii>, DaemonClientError> {

@@ -37,6 +37,14 @@ const SANDBOX_METHOD_CAPABILITIES: &[(&str, SandboxCapability)] = &[
         SandboxCapability::SelfRead,
     ),
     (
+        "/codewire.v1.MeshPeerService/WaitMeshEvents",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.MeshPeerService/AckSelfInbox",
+        SandboxCapability::SelfRead,
+    ),
+    (
         "/codewire.v1.MeshPeerService/ListMeshPeers",
         SandboxCapability::MeshMessage,
     ),
@@ -230,6 +238,14 @@ mod tests {
         );
         assert!(
             require_sandbox_capability(self_only, "/codewire.v1.MeshPeerService/ReadSelfInbox")
+                .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(self_only, "/codewire.v1.MeshPeerService/WaitMeshEvents")
+                .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(self_only, "/codewire.v1.MeshPeerService/AckSelfInbox")
                 .is_ok()
         );
 

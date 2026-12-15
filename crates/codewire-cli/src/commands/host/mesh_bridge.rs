@@ -82,9 +82,11 @@ fn require_local_host_task_access(
 ) -> Result<(), LocalMeshGuestError> {
     use proto::local_mesh_peer_task::Kind;
     let needed = match kind {
-        Kind::DeliverManaged(_) | Kind::ReadManagedRecord(_) | Kind::DeliverReply(_) => {
-            LocalHostAccessCeiling::Managed
-        }
+        Kind::ReadMailbox(_) => LocalHostAccessCeiling::Ports,
+        Kind::DeliverManaged(_)
+        | Kind::ReadManagedRecord(_)
+        | Kind::DeliverReply(_)
+        | Kind::DeliverMailbox(_) => LocalHostAccessCeiling::Managed,
         Kind::SendTerminal(_) | Kind::ExecCommand(_) | Kind::LaunchSession(_) => {
             LocalHostAccessCeiling::Commands
         }
@@ -410,6 +412,134 @@ impl HostMeshPeerBackend for HostDaemonMeshBackend {
                         launch_daemon_session(&client, req.name, req.command, working_dir, req.pty)
                             .await?;
                     Ok(Some(Output::LaunchSession(Box::new(resp))))
+                }
+                Kind::DeliverMailbox(req) => {
+                    use crate::commands::report_types::ReportStatus;
+                    use crate::commands::sessions::agents::mailbox::{
+                        EnvironmentMailbox, NewMailboxReport,
+                    };
+                    let status = match req.status.as_known() {
+                        Some(proto::MeshReportStatus::Done) => ReportStatus::Done,
+                        Some(proto::MeshReportStatus::Blocked) => ReportStatus::Blocked,
+                        Some(proto::MeshReportStatus::Waiting) => ReportStatus::Waiting,
+                        Some(proto::MeshReportStatus::Progress) => ReportStatus::Progress,
+                        Some(proto::MeshReportStatus::Failed) => ReportStatus::Failed,
+                        _ => {
+                            return Err(LocalMeshGuestError::BadRequest(
+                                "mailbox report requires a valid status".into(),
+                            ));
+                        }
+                    };
+                    let mailbox = EnvironmentMailbox::new(self.environment.root());
+                    let outcome = mailbox
+                        .append(NewMailboxReport {
+                            request_id: req.message_id.clone(),
+                            from_peer: req.from_peer_name,
+                            from_session: (!req.from_session_id.is_empty())
+                                .then_some(req.from_session_id),
+                            to_peer: self.environment.name.clone(),
+                            to_session: None,
+                            status,
+                            metadata: req.metadata.into_iter().collect(),
+                            text: req.text,
+                        })
+                        .map_err(|err| {
+                            LocalMeshGuestError::Upstream(format!(
+                                "append host mailbox failed: {err}"
+                            ))
+                        })?;
+                    Ok(Some(Output::DeliverMailbox(Box::new(
+                        proto::LocalMeshDeliverMailboxResult {
+                            delivered: true,
+                            already_present: outcome.deduplicated,
+                            ..Default::default()
+                        },
+                    ))))
+                }
+                Kind::ReadMailbox(req) => {
+                    use crate::commands::report_types::ReportStatus;
+                    use crate::commands::sessions::agents::mailbox::{
+                        EnvironmentMailbox, SCOPE_ALL, is_mailbox_entry_acked,
+                    };
+                    let mailbox = EnvironmentMailbox::new(self.environment.root());
+                    let status_filter = match req.status_filter.as_known() {
+                        Some(proto::MeshReportStatus::Done) => Some(ReportStatus::Done),
+                        Some(proto::MeshReportStatus::Blocked) => Some(ReportStatus::Blocked),
+                        Some(proto::MeshReportStatus::Waiting) => Some(ReportStatus::Waiting),
+                        Some(proto::MeshReportStatus::Progress) => Some(ReportStatus::Progress),
+                        Some(proto::MeshReportStatus::Failed) => Some(ReportStatus::Failed),
+                        _ => None,
+                    };
+                    let from_filter = req.from_peer_filter.trim();
+                    let limit = if req.limit == 0 {
+                        50
+                    } else {
+                        usize::try_from(req.limit).unwrap_or(50).min(200)
+                    };
+                    let cursor = mailbox.read_cursor(SCOPE_ALL).map_err(|err| {
+                        LocalMeshGuestError::Upstream(format!("read host cursor failed: {err}"))
+                    })?;
+                    let rows = mailbox.list_entries().map_err(|err| {
+                        LocalMeshGuestError::Upstream(format!("read host mailbox failed: {err}"))
+                    })?;
+                    let mut entries: Vec<proto::MeshInboxEntry> = rows
+                        .into_iter()
+                        .filter(|entry| {
+                            if let Some(st) = status_filter
+                                && entry.status != st
+                            {
+                                return false;
+                            }
+                            from_filter.is_empty() || entry.from_peer == from_filter
+                        })
+                        .map(|entry| {
+                            let acked = is_mailbox_entry_acked(&cursor, &entry);
+                            let status = match entry.status {
+                                ReportStatus::Done => proto::MeshReportStatus::Done,
+                                ReportStatus::Blocked => proto::MeshReportStatus::Blocked,
+                                ReportStatus::Waiting => proto::MeshReportStatus::Waiting,
+                                ReportStatus::Progress => proto::MeshReportStatus::Progress,
+                                ReportStatus::Failed => proto::MeshReportStatus::Failed,
+                            };
+                            let created_at =
+                                chrono::DateTime::parse_from_rfc3339(&entry.created_at)
+                                    .ok()
+                                    .map(|dt| {
+                                        let utc = dt.with_timezone(&chrono::Utc);
+                                        buffa_types::Timestamp {
+                                            seconds: utc.timestamp(),
+                                            nanos: i32::try_from(utc.timestamp_subsec_nanos())
+                                                .unwrap_or(0),
+                                            ..Default::default()
+                                        }
+                                    });
+                            proto::MeshInboxEntry {
+                                message_id: entry.id,
+                                action: "report".to_owned(),
+                                state: proto::MeshMessageState::Completed.into(),
+                                from_peer_name: entry.from_peer,
+                                from_session_id: entry.from_session.unwrap_or_default(),
+                                text: entry.text,
+                                reply_text: String::new(),
+                                error_reason: String::new(),
+                                created_at: created_at.clone().into(),
+                                updated_at: created_at.into(),
+                                status: status.into(),
+                                metadata: entry.metadata.into_iter().collect(),
+                                seq: entry.seq,
+                                acked,
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    let start = entries.len().saturating_sub(limit);
+                    entries.drain(..start);
+                    Ok(Some(Output::ReadMailbox(Box::new(
+                        proto::LocalMeshReadMailboxResult {
+                            entries,
+                            ..Default::default()
+                        },
+                    ))))
                 }
             }
         })

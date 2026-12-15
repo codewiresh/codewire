@@ -61,7 +61,7 @@ mod suspended;
 pub(crate) use browser::{BrowserDaemonCall, environment_browser_daemon_core};
 pub(crate) use desktop::environment_desktop_daemon_core;
 pub(crate) use metrics::{MetricsWindowChoice, open_environment_metrics_stream};
-use session_client::session_client_for_target;
+pub(crate) use session_client::session_client_for_target;
 #[cfg(test)]
 pub(crate) use session_mutation::setup_admits_sessions;
 

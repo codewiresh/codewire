@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub use hub::{LOCAL_PEER_OFFLINE_AFTER, LocalMeshPeerHub, LocalPeerSnapshot};
 
 use self::hub::LocalTargetMessage;
+use super::mailbox::{notify_mesh_event, report_status_to_proto, target_offline_error};
 use super::settlement::{OrchestrationMeshReplyNotifier, ParsedManagedMessageRecord};
 use super::{
     DEFAULT_EXEC_TIMEOUT_SECONDS, MAX_EXEC_TIMEOUT_SECONDS, MAX_WAIT_UP_TO_SECONDS,
@@ -343,9 +344,16 @@ pub(super) async fn dispatch_to_local_peer(
     request: &proto::SendMeshMessageRequest,
     request_id_str: &str,
     fingerprint_sha256: &str,
+    report_status: &str,
     hop_count: i32,
 ) -> AppResult<proto::SendMeshMessageResponse> {
     if !target.online {
+        if request.report {
+            return Err(target_offline_error(format!(
+                "target peer '{}' is offline",
+                target.node_name
+            )));
+        }
         return Err(AppError::Precondition(
             format!("target peer '{}' is offline", target.node_name).into(),
         ));
@@ -376,9 +384,51 @@ pub(super) async fn dispatch_to_local_peer(
         &request.text,
     );
 
-    let (to_session_id, to_session_name, to_driver_id, delivery, initial_state) = if request
-        .allow_terminal
+    let seq = state.local_mesh_peers.alloc_seq();
+    let (to_session_id, to_session_name, to_driver_id, delivery, initial_state) = if request.report
     {
+        let out = state
+            .local_mesh_peers
+            .dispatch_task(
+                &target.peer_id,
+                proto::local_mesh_peer_task::Kind::DeliverMailbox(Box::new(
+                    proto::LocalMeshDeliverMailboxTask {
+                        message_id: message_id_str.clone(),
+                        seq,
+                        from_peer_name: caller.node_name.clone(),
+                        from_session_id: from_session_id.to_owned(),
+                        status: report_status_to_proto(report_status).into(),
+                        text: request.text.clone(),
+                        metadata: request.metadata.clone(),
+                        ..Default::default()
+                    },
+                )),
+                LOCAL_MESSAGE_TASK_TIMEOUT,
+            )
+            .await
+            .map_err(|err| match err {
+                AppError::Precondition(msg) | AppError::Upstream(msg) => target_offline_error(msg),
+                other => other,
+            })?;
+        let Some(proto::complete_local_mesh_peer_task_request::Output::DeliverMailbox(res)) = out
+        else {
+            return Err(AppError::Upstream(
+                "local peer returned invalid mailbox delivery result".into(),
+            ));
+        };
+        if !res.delivered {
+            return Err(AppError::Upstream(
+                "local peer refused passive mailbox delivery".into(),
+            ));
+        }
+        (
+            String::new(),
+            String::new(),
+            String::new(),
+            "mailbox",
+            "completed",
+        )
+    } else if request.allow_terminal {
         let out = state
             .local_mesh_peers
             .dispatch_task(
@@ -457,6 +507,8 @@ pub(super) async fn dispatch_to_local_peer(
         notify_sender_session: from_session_id.to_owned(),
         delivery: delivery.to_owned(),
         state: initial_state.to_owned(),
+        report_status: report_status.to_owned(),
+        seq,
         fingerprint_sha256: fingerprint_sha256.to_owned(),
         hop_count,
         reply_delivered: is_terminal_state(initial_state),
@@ -464,11 +516,17 @@ pub(super) async fn dispatch_to_local_peer(
         settled_at,
         wake: Arc::new(Notify::new()),
     };
-    let proto_msg = record.to_proto(String::new(), String::new());
+    let mut proto_msg = record.to_proto(String::new(), String::new());
+    if request.report {
+        proto_msg.metadata = request.metadata.clone();
+    }
     state.local_mesh_peers.insert_local_message(record);
 
     if delivery == "managed" {
         spawn_local_target_settlement_watcher(state.clone(), message_id_str);
+    } else if delivery == "mailbox" {
+        state.local_mesh_peers.notify_inbox(&target.peer_id);
+        notify_mesh_event(&state.pool, &target.peer_id).await;
     }
 
     Ok(proto::SendMeshMessageResponse {
@@ -617,6 +675,36 @@ pub(super) async fn notify_local_sender(
             Duration::from_secs(10),
         )
         .await;
+}
+
+pub(super) async fn read_local_peer_mailbox(
+    state: &ApiState,
+    peer_id: &str,
+    limit: u32,
+    status_filter: proto::MeshReportStatus,
+    from_peer_filter: &str,
+) -> AppResult<Vec<proto::MeshInboxEntry>> {
+    let out = state
+        .local_mesh_peers
+        .dispatch_task(
+            peer_id,
+            proto::local_mesh_peer_task::Kind::ReadMailbox(Box::new(
+                proto::LocalMeshReadMailboxTask {
+                    limit,
+                    status_filter: status_filter.into(),
+                    from_peer_filter: from_peer_filter.to_owned(),
+                    ..Default::default()
+                },
+            )),
+            Duration::from_secs(10),
+        )
+        .await?;
+    let Some(proto::complete_local_mesh_peer_task_request::Output::ReadMailbox(res)) = out else {
+        return Err(AppError::Upstream(
+            "local peer returned invalid mailbox read result".into(),
+        ));
+    };
+    Ok(res.entries)
 }
 
 fn spawn_local_target_settlement_watcher(state: ApiState, message_id: String) {

@@ -68,6 +68,8 @@ pub struct DaemonServiceImpl {
     /// A local VM guest daemon's host-supervisor OIDC identity bridge (#6755).
     #[cfg(unix)]
     identity_bridge: Option<crate::identity_bridge::LocalIdentityBridge>,
+    /// Bounded passive Mesh mailbox ring buffer (#7785).
+    mesh_mailbox: crate::mesh_mailbox::MeshMailbox,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +163,7 @@ impl DaemonServiceImpl {
         };
         let session_engine = SessionEngine::new(&config, credential_bridge.clone());
         let workload_sockets = crate::forward::WorkloadSockets::default();
+        let mesh_mailbox = crate::mesh_mailbox::MeshMailbox::for_home_root(&config.home_root);
         Self {
             desktop: crate::desktop::Desktop::new(
                 &config,
@@ -190,6 +193,7 @@ impl DaemonServiceImpl {
                 .map(|platform| std::sync::Arc::new(crate::hibernate::Hibernate::new(platform))),
             #[cfg(unix)]
             identity_bridge: None,
+            mesh_mailbox,
         }
     }
 
@@ -1053,6 +1057,28 @@ impl DaemonService for DaemonServiceImpl {
         let target = files::as_workload_user(&self.config, || files::readlink(&self.config, &path))
             .map_err(status_from_file_error)?;
         Ok(Response::new(v1::ReadlinkResponse { target }))
+    }
+
+    async fn append_mesh_mailbox(
+        &self,
+        request: Request<v1::AppendMeshMailboxRequest>,
+    ) -> Result<Response<v1::AppendMeshMailboxResponse>, Status> {
+        self.authorize(&request)?;
+        let entry = request
+            .into_inner()
+            .entry
+            .ok_or_else(|| Status::invalid_argument("mailbox entry is required"))?;
+        let resp = self.mesh_mailbox.append(entry)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn read_mesh_mailbox(
+        &self,
+        request: Request<v1::ReadMeshMailboxRequest>,
+    ) -> Result<Response<v1::ReadMeshMailboxResponse>, Status> {
+        self.authorize(&request)?;
+        let resp = self.mesh_mailbox.read(&request.into_inner())?;
+        Ok(Response::new(resp))
     }
 }
 

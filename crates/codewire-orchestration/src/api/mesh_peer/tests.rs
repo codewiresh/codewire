@@ -419,3 +419,109 @@ fn select_managed_session_picks_sole_running_ignoring_stopped() {
         Err(AppError::Precondition(_))
     ));
 }
+
+#[test]
+fn report_validation_and_canonical_fingerprinting_bounds() {
+    use super::mailbox::{
+        InboxCursor, MAX_MAILBOX_META_KEYS, fingerprint_send_request, validate_report_and_metadata,
+    };
+
+    // Report requires a non-unspecified status.
+    let missing_status = proto::SendMeshMessageRequest {
+        text: "done".into(),
+        report: true,
+        status: proto::MeshReportStatus::Unspecified.into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate_report_and_metadata(&missing_status),
+        Err(AppError::BadRequest(_))
+    ));
+
+    // Report cannot be combined with allow_terminal.
+    let report_terminal = proto::SendMeshMessageRequest {
+        text: "done".into(),
+        report: true,
+        allow_terminal: true,
+        status: proto::MeshReportStatus::Done.into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate_report_and_metadata(&report_terminal),
+        Err(AppError::BadRequest(_))
+    ));
+
+    // Rejects invalid key characters and excess key counts.
+    let mut bad_key_req = proto::SendMeshMessageRequest {
+        text: "blocked".into(),
+        report: true,
+        status: proto::MeshReportStatus::Blocked.into(),
+        ..Default::default()
+    };
+    bad_key_req.metadata.insert("UPPER".into(), "1".into());
+    assert!(matches!(
+        validate_report_and_metadata(&bad_key_req),
+        Err(AppError::BadRequest(_))
+    ));
+
+    let mut too_many = proto::SendMeshMessageRequest {
+        text: "blocked".into(),
+        report: true,
+        status: proto::MeshReportStatus::Blocked.into(),
+        ..Default::default()
+    };
+    for i in 0..=MAX_MAILBOX_META_KEYS {
+        too_many.metadata.insert(format!("k{i}"), "v".into());
+    }
+    assert!(matches!(
+        validate_report_and_metadata(&too_many),
+        Err(AppError::BadRequest(_))
+    ));
+
+    // Valid report passes validation and hashes metadata deterministically.
+    let mut r1 = proto::SendMeshMessageRequest {
+        text: "ready".into(),
+        report: true,
+        status: proto::MeshReportStatus::Done.into(),
+        ..Default::default()
+    };
+    r1.metadata.insert("b".into(), "2".into());
+    r1.metadata.insert("a".into(), "1".into());
+    assert_eq!(validate_report_and_metadata(&r1).unwrap(), "done");
+
+    let mut r2 = r1.clone();
+    r2.metadata.clear();
+    r2.metadata.insert("a".into(), "1".into());
+    r2.metadata.insert("b".into(), "2".into());
+    assert_eq!(
+        fingerprint_send_request(&r1, "done"),
+        fingerprint_send_request(&r2, "done")
+    );
+
+    // Changing metadata changes the fingerprint so idempotency detects drift without storing meta in PG.
+    r2.metadata.insert("b".into(), "3".into());
+    assert_ne!(
+        fingerprint_send_request(&r1, "done"),
+        fingerprint_send_request(&r2, "done")
+    );
+
+    // Legacy non-report messages preserve exact sha256(text) fingerprint.
+    let legacy = proto::SendMeshMessageRequest {
+        text: "hello".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        fingerprint_send_request(&legacy, "unspecified"),
+        sha256_hex("hello")
+    );
+
+    // Explicit cursor covers seq <= acked_through_seq and out-of-order message IDs.
+    let mut cursor = InboxCursor {
+        acked_through_seq: 5,
+        ..Default::default()
+    };
+    cursor.acked_message_ids.insert("id-9".into());
+    assert!(cursor.is_acked(5, "id-5"));
+    assert!(!cursor.is_acked(6, "id-6"));
+    assert!(cursor.is_acked(9, "id-9"));
+}

@@ -356,7 +356,56 @@ impl proto::MeshPeerService for MeshPeerServiceImpl {
     ) -> ServiceResult<proto::ReadSelfInboxResponse> {
         let caller = auth_caller(&ctx)?;
         let req = request.to_owned_message();
+        if !req.from_local_peer_id.trim().is_empty()
+            && let Some(forwarder) = &self.leader_forwarder
+            && let Some(forwarded) = forwarder
+                .try_forward(&ctx, "ReadSelfInbox", &req, SHORT_FORWARD_TIMEOUT)
+                .await
+        {
+            return forwarded;
+        }
         let resp = mesh_peer::read_self_inbox(&self.state, caller, &req)
+            .await
+            .map_err(|err| workspace_rpc_error(&err, &ctx))?;
+        connectrpc::Response::ok(resp)
+    }
+
+    async fn wait_mesh_events(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::WaitMeshEventsRequest>,
+    ) -> ServiceResult<proto::WaitMeshEventsResponse> {
+        let caller = auth_caller(&ctx)?;
+        let req = request.to_owned_message();
+        if let Some(forwarder) = &self.leader_forwarder
+            && let Some(forwarded) = forwarder
+                .try_forward(&ctx, "WaitMeshEvents", &req, POLL_FORWARD_TIMEOUT)
+                .await
+        {
+            return forwarded;
+        }
+        let resp = mesh_peer::wait_mesh_events(&self.state, caller, &req)
+            .await
+            .map_err(|err| workspace_rpc_error(&err, &ctx))?;
+        connectrpc::Response::ok(resp)
+    }
+
+    async fn ack_self_inbox(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::AckSelfInboxRequest>,
+    ) -> ServiceResult<proto::AckSelfInboxResponse> {
+        let caller = auth_caller(&ctx)?;
+        let req = request.to_owned_message();
+        if !req.from_local_peer_id.trim().is_empty()
+            && let Some(forwarder) = &self.leader_forwarder
+            && let Some(forwarded) = forwarder
+                .try_forward(&ctx, "AckSelfInbox", &req, SHORT_FORWARD_TIMEOUT)
+                .await
+        {
+            return forwarded;
+        }
+        let resp = mesh_peer::ack_self_inbox(&self.state, caller, &req)
             .await
             .map_err(|err| workspace_rpc_error(&err, &ctx))?;
         connectrpc::Response::ok(resp)

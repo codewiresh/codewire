@@ -5,7 +5,8 @@
 //! live payloads cross strictly over oneshot channels between the requesting
 //! RPC and the target peer's active bridge.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,8 @@ pub(crate) struct StandaloneMessageRecord {
     pub(crate) notify_sender_session: String,
     pub(crate) delivery: String,
     pub(crate) state: String,
+    pub(crate) report_status: String,
+    pub(crate) seq: u64,
     pub(crate) fingerprint_sha256: String,
     pub(crate) hop_count: i32,
     pub(crate) reply_delivered: bool,
@@ -101,6 +104,8 @@ impl StandaloneMessageRecord {
             hop_count: u32::try_from(self.hop_count).unwrap_or(0),
             created_at: Some(timestamp_from_dt(self.created_at)).into(),
             settled_at: self.settled_at.map(timestamp_from_dt).into(),
+            status: super::events::report_status_to_proto(&self.report_status).into(),
+            seq: self.seq,
             ..Default::default()
         }
     }
@@ -114,6 +119,18 @@ pub(crate) fn timestamp_from_dt(dt: DateTime<Utc>) -> Timestamp {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StandaloneInboxCursor {
+    pub(crate) acked_through_seq: u64,
+    pub(crate) acked_message_ids: HashSet<String>,
+}
+
+impl StandaloneInboxCursor {
+    pub(crate) fn is_acked(&self, seq: u64, message_id: &str) -> bool {
+        (seq > 0 && seq <= self.acked_through_seq) || self.acked_message_ids.contains(message_id)
+    }
+}
+
 #[derive(Default)]
 struct HubInner {
     policies: HashMap<(String, String), String>,
@@ -122,12 +139,15 @@ struct HubInner {
     messages: HashMap<String, StandaloneMessageRecord>,
     idempotency: HashMap<(String, String, String), String>,
     send_timestamps: HashMap<String, VecDeque<Instant>>,
+    cursors: HashMap<(String, String, String), StandaloneInboxCursor>,
+    inbox_wakes: HashMap<String, Arc<Notify>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct StandaloneMeshPeerHub {
     inner: Arc<Mutex<HubInner>>,
     offline_after: Duration,
+    next_seq: Arc<AtomicU64>,
 }
 
 impl StandaloneMeshPeerHub {
@@ -139,7 +159,98 @@ impl StandaloneMeshPeerHub {
         Self {
             inner: Arc::new(Mutex::new(HubInner::default())),
             offline_after,
+            next_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub(crate) fn alloc_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn inbox_wake_for(&self, peer_id: &str) -> Arc<Notify> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .inbox_wakes
+            .entry(peer_id.to_owned())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    pub(crate) fn notify_inbox(&self, peer_id: &str) {
+        let wake = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.inbox_wakes.get(peer_id).cloned()
+        };
+        if let Some(wake) = wake {
+            wake.notify_waiters();
+        }
+    }
+
+    pub(crate) fn load_cursor(
+        &self,
+        org_id: &str,
+        peer_id: &str,
+        scope: &str,
+    ) -> StandaloneInboxCursor {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .cursors
+            .get(&(org_id.to_owned(), peer_id.to_owned(), scope.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn ack_cursor(
+        &self,
+        org_id: &str,
+        peer_id: &str,
+        scope: &str,
+        ack_all: bool,
+        through_seq: u64,
+        message_ids: &[String],
+    ) -> (u64, u32) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_target_seq = guard
+            .messages
+            .values()
+            .filter(|m| m.org_id == org_id && m.to_peer_id == peer_id)
+            .map(|m| m.seq)
+            .max()
+            .unwrap_or(0);
+        let cursor = guard
+            .cursors
+            .entry((org_id.to_owned(), peer_id.to_owned(), scope.to_owned()))
+            .or_default();
+        let mut acked_count: u32 = 0;
+        if ack_all {
+            let target = if through_seq > 0 {
+                through_seq
+            } else {
+                max_target_seq
+            };
+            if target > cursor.acked_through_seq {
+                acked_count = u32::try_from(target - cursor.acked_through_seq).unwrap_or(u32::MAX);
+                cursor.acked_through_seq = target;
+            }
+        }
+        for id in message_ids {
+            if cursor.acked_message_ids.insert(id.clone()) {
+                acked_count = acked_count.saturating_add(1);
+            }
+        }
+        (cursor.acked_through_seq, acked_count)
     }
 
     fn is_entry_online(&self, entry: &PeerEntry, now: Instant) -> bool {

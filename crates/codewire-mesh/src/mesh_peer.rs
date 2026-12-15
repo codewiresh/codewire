@@ -7,6 +7,7 @@
 //! discovery, managed agent messaging, inbox replies, and peer commands in
 //! memory with zero persisted message bodies or command outputs.
 
+mod events;
 pub(crate) mod hub;
 #[cfg(test)]
 mod tests;
@@ -20,7 +21,6 @@ use codewire_server_core::connect::rpc_app_error;
 use codewire_server_core::sandbox_api_token::{SandboxCapabilities, SandboxCapability};
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
-use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -90,6 +90,22 @@ impl MeshPeerService for StandaloneMeshPeerService {
         request: ServiceRequest<'_, ReadSelfInboxRequest>,
     ) -> ServiceResult<ReadSelfInboxResponse> {
         read_self_inbox(self.state.clone(), ctx, request.to_owned_message()).await
+    }
+
+    async fn wait_mesh_events(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, WaitMeshEventsRequest>,
+    ) -> ServiceResult<WaitMeshEventsResponse> {
+        events::wait_mesh_events(self.state.clone(), ctx, request.to_owned_message()).await
+    }
+
+    async fn ack_self_inbox(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, AckSelfInboxRequest>,
+    ) -> ServiceResult<AckSelfInboxResponse> {
+        events::ack_self_inbox(self.state.clone(), ctx, request.to_owned_message()).await
     }
 
     async fn exec_mesh_peer_command(
@@ -686,6 +702,7 @@ async fn send_mesh_message_inner(
         ));
     }
 
+    let report_status = events::validate_report_and_metadata(req)?;
     let required_cap = if req.allow_terminal {
         SandboxCapability::MeshCommand
     } else {
@@ -710,13 +727,7 @@ async fn send_mesh_message_inner(
         return Err(AppError::Forbidden);
     }
 
-    let mut digest = Sha256::new();
-    digest.update(target.peer_id.as_bytes());
-    digest.update(b"\0");
-    digest.update(req.target_session.trim().as_bytes());
-    digest.update(b"\0");
-    digest.update(req.text.as_bytes());
-    let fingerprint = format!("{:x}", digest.finalize());
+    let fingerprint = events::fingerprint_send(&target.peer_id, req, report_status);
 
     let sender_key = if caller.is_local_peer {
         caller.peer_id.clone()
@@ -786,9 +797,59 @@ async fn send_mesh_message_inner(
         &req.text,
     );
 
-    let (delivery, initial_state, to_session_id, to_session_name, to_driver_id) = if req
-        .allow_terminal
-    {
+    let seq = state.mesh_peers.alloc_seq();
+    let (delivery, initial_state, to_session_id, to_session_name, to_driver_id) = if req.report {
+        if !target.online {
+            return Err(events::target_offline_error(format!(
+                "target peer '{}' is offline",
+                target.node_name
+            )));
+        }
+        let out = state
+            .mesh_peers
+            .dispatch_task(
+                &caller.org_id,
+                &target.peer_id,
+                proto::local_mesh_peer_task::Kind::DeliverMailbox(Box::new(
+                    LocalMeshDeliverMailboxTask {
+                        message_id: message_id.clone(),
+                        seq,
+                        from_peer_name: caller.node_name.clone(),
+                        from_session_id: notify_session.clone(),
+                        status: events::report_status_to_proto(report_status).into(),
+                        text: req.text.clone(),
+                        metadata: req.metadata.clone(),
+                        ..Default::default()
+                    },
+                )),
+                LOCAL_MESSAGE_TASK_TIMEOUT,
+            )
+            .await
+            .map_err(|err| match err {
+                AppError::Precondition(msg) | AppError::ServiceUnavailable(msg) => {
+                    events::target_offline_error(msg)
+                }
+                other => other,
+            })?;
+        let Some(proto::complete_local_mesh_peer_task_request::Output::DeliverMailbox(res)) = out
+        else {
+            return Err(AppError::ServiceUnavailable(
+                "invalid mailbox task response from peer".into(),
+            ));
+        };
+        if !res.delivered {
+            return Err(AppError::ServiceUnavailable(
+                "target peer refused passive mailbox delivery".into(),
+            ));
+        }
+        (
+            "mailbox",
+            "completed",
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    } else if req.allow_terminal {
         let out = state
             .mesh_peers
             .dispatch_task(
@@ -867,18 +928,26 @@ async fn send_mesh_message_inner(
         notify_sender_session: notify_session,
         delivery: delivery.to_owned(),
         state: initial_state.to_owned(),
+        report_status: report_status.to_owned(),
+        seq,
         fingerprint_sha256: fingerprint,
         hop_count,
-        reply_delivered: false,
+        reply_delivered: delivery == "mailbox",
         created_at: now,
         settled_at: (initial_state == "completed").then_some(now),
         wake: Arc::new(Notify::new()),
     };
-    let proto_msg = record.to_proto(String::new(), String::new());
+    let mut proto_msg = record.to_proto(String::new(), String::new());
+    if req.report {
+        proto_msg.metadata = req.metadata.clone();
+    }
+    let notify_target = record.to_peer_id.clone();
     state.mesh_peers.insert_message(&sender_key, record);
 
     if delivery == "managed" {
         spawn_managed_watcher(state.mesh_peers.clone(), caller.org_id, message_id);
+    } else if delivery == "mailbox" {
+        state.mesh_peers.notify_inbox(&notify_target);
     }
 
     Ok(proto_msg)
@@ -1215,6 +1284,12 @@ async fn read_self_inbox(
     ctx: RequestContext,
     req: ReadSelfInboxRequest,
 ) -> ServiceResult<ReadSelfInboxResponse> {
+    if !req.from_local_peer_id.trim().is_empty() {
+        let resp = events::read_self_inbox_inner(&state, &ctx, &req)
+            .await
+            .map_err(|e| rpc_app_error(&e, &ctx))?;
+        return connectrpc::Response::ok(resp);
+    }
     let cred = credential(&ctx).map_err(|e| rpc_app_error(&e, &ctx))?;
     state
         .product

@@ -18,9 +18,11 @@
 mod commands;
 #[cfg(test)]
 mod database_tests;
+mod events;
 mod host_managed;
 mod inbox;
 pub mod local_peers;
+mod mailbox;
 mod messages;
 mod peers;
 mod policy;
@@ -40,6 +42,7 @@ use super::ApiState;
 use crate::workspace_binding::MeshReplyTarget;
 
 pub use commands::{exec_mesh_peer_command, launch_mesh_peer_session};
+pub use events::{ack_self_inbox, wait_mesh_events};
 pub use inbox::read_self_inbox;
 pub use local_peers::{
     LocalMeshPeerHub, complete_local_mesh_peer_task, heartbeat_local_mesh_peer,

@@ -32,6 +32,15 @@ class MeshMessageState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     MESH_MESSAGE_STATE_ERROR: _ClassVar[MeshMessageState]
     MESH_MESSAGE_STATE_INTERRUPTED: _ClassVar[MeshMessageState]
     MESH_MESSAGE_STATE_UNKNOWN: _ClassVar[MeshMessageState]
+
+class MeshReportStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    MESH_REPORT_STATUS_UNSPECIFIED: _ClassVar[MeshReportStatus]
+    MESH_REPORT_STATUS_DONE: _ClassVar[MeshReportStatus]
+    MESH_REPORT_STATUS_BLOCKED: _ClassVar[MeshReportStatus]
+    MESH_REPORT_STATUS_WAITING: _ClassVar[MeshReportStatus]
+    MESH_REPORT_STATUS_PROGRESS: _ClassVar[MeshReportStatus]
+    MESH_REPORT_STATUS_FAILED: _ClassVar[MeshReportStatus]
 MESH_NETWORK_ACCESS_UNSPECIFIED: MeshNetworkAccess
 MESH_NETWORK_ACCESS_PORTS: MeshNetworkAccess
 MESH_NETWORK_ACCESS_MANAGED: MeshNetworkAccess
@@ -48,6 +57,12 @@ MESH_MESSAGE_STATE_COMPLETED: MeshMessageState
 MESH_MESSAGE_STATE_ERROR: MeshMessageState
 MESH_MESSAGE_STATE_INTERRUPTED: MeshMessageState
 MESH_MESSAGE_STATE_UNKNOWN: MeshMessageState
+MESH_REPORT_STATUS_UNSPECIFIED: MeshReportStatus
+MESH_REPORT_STATUS_DONE: MeshReportStatus
+MESH_REPORT_STATUS_BLOCKED: MeshReportStatus
+MESH_REPORT_STATUS_WAITING: MeshReportStatus
+MESH_REPORT_STATUS_PROGRESS: MeshReportStatus
+MESH_REPORT_STATUS_FAILED: MeshReportStatus
 
 class MeshPeerSession(_message.Message):
     __slots__ = ("session_id", "name", "managed", "agent_kind", "state", "busy")
@@ -86,7 +101,14 @@ class MeshPeer(_message.Message):
     def __init__(self, peer_id: _Optional[str] = ..., node_name: _Optional[str] = ..., placement: _Optional[_Union[MeshPeerPlacement, str]] = ..., host_name: _Optional[str] = ..., online: bool = ..., is_self: bool = ..., effective_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., sessions: _Optional[_Iterable[_Union[MeshPeerSession, _Mapping]]] = ...) -> None: ...
 
 class MeshPeerMessage(_message.Message):
-    __slots__ = ("message_id", "request_id", "from_peer_id", "from_peer_name", "from_session_id", "to_peer_id", "to_peer_name", "to_session_id", "to_session_name", "delivery", "state", "reply_text", "error_reason", "hop_count", "created_at", "settled_at")
+    __slots__ = ("message_id", "request_id", "from_peer_id", "from_peer_name", "from_session_id", "to_peer_id", "to_peer_name", "to_session_id", "to_session_name", "delivery", "state", "reply_text", "error_reason", "hop_count", "created_at", "settled_at", "status", "metadata", "seq", "acked")
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     MESSAGE_ID_FIELD_NUMBER: _ClassVar[int]
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     FROM_PEER_ID_FIELD_NUMBER: _ClassVar[int]
@@ -103,6 +125,10 @@ class MeshPeerMessage(_message.Message):
     HOP_COUNT_FIELD_NUMBER: _ClassVar[int]
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     SETTLED_AT_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    METADATA_FIELD_NUMBER: _ClassVar[int]
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    ACKED_FIELD_NUMBER: _ClassVar[int]
     message_id: str
     request_id: str
     from_peer_id: str
@@ -119,10 +145,21 @@ class MeshPeerMessage(_message.Message):
     hop_count: int
     created_at: _timestamp_pb2.Timestamp
     settled_at: _timestamp_pb2.Timestamp
-    def __init__(self, message_id: _Optional[str] = ..., request_id: _Optional[str] = ..., from_peer_id: _Optional[str] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., to_peer_id: _Optional[str] = ..., to_peer_name: _Optional[str] = ..., to_session_id: _Optional[str] = ..., to_session_name: _Optional[str] = ..., delivery: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., hop_count: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., settled_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    status: MeshReportStatus
+    metadata: _containers.ScalarMap[str, str]
+    seq: int
+    acked: bool
+    def __init__(self, message_id: _Optional[str] = ..., request_id: _Optional[str] = ..., from_peer_id: _Optional[str] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., to_peer_id: _Optional[str] = ..., to_peer_name: _Optional[str] = ..., to_session_id: _Optional[str] = ..., to_session_name: _Optional[str] = ..., delivery: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., hop_count: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., settled_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., status: _Optional[_Union[MeshReportStatus, str]] = ..., metadata: _Optional[_Mapping[str, str]] = ..., seq: _Optional[int] = ..., acked: bool = ...) -> None: ...
 
 class MeshInboxEntry(_message.Message):
-    __slots__ = ("message_id", "action", "state", "from_peer_name", "from_session_id", "text", "reply_text", "error_reason", "created_at", "updated_at")
+    __slots__ = ("message_id", "action", "state", "from_peer_name", "from_session_id", "text", "reply_text", "error_reason", "created_at", "updated_at", "status", "metadata", "seq", "acked")
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     MESSAGE_ID_FIELD_NUMBER: _ClassVar[int]
     ACTION_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
@@ -133,6 +170,10 @@ class MeshInboxEntry(_message.Message):
     ERROR_REASON_FIELD_NUMBER: _ClassVar[int]
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    METADATA_FIELD_NUMBER: _ClassVar[int]
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    ACKED_FIELD_NUMBER: _ClassVar[int]
     message_id: str
     action: str
     state: MeshMessageState
@@ -143,7 +184,11 @@ class MeshInboxEntry(_message.Message):
     error_reason: str
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, message_id: _Optional[str] = ..., action: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., text: _Optional[str] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    status: MeshReportStatus
+    metadata: _containers.ScalarMap[str, str]
+    seq: int
+    acked: bool
+    def __init__(self, message_id: _Optional[str] = ..., action: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., text: _Optional[str] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., status: _Optional[_Union[MeshReportStatus, str]] = ..., metadata: _Optional[_Mapping[str, str]] = ..., seq: _Optional[int] = ..., acked: bool = ...) -> None: ...
 
 class ListMeshPeersRequest(_message.Message):
     __slots__ = ("org_id", "network_id", "page_size", "page_token", "from_local_peer_id")
@@ -172,7 +217,14 @@ class ListMeshPeersResponse(_message.Message):
     def __init__(self, network_id: _Optional[str] = ..., network_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., peers: _Optional[_Iterable[_Union[MeshPeer, _Mapping]]] = ..., next_page_token: _Optional[str] = ...) -> None: ...
 
 class SendMeshMessageRequest(_message.Message):
-    __slots__ = ("org_id", "target_peer", "target_session", "text", "request_id", "reply_to", "notify_sender_session", "allow_terminal", "from_local_peer_id")
+    __slots__ = ("org_id", "target_peer", "target_session", "text", "request_id", "reply_to", "notify_sender_session", "allow_terminal", "from_local_peer_id", "report", "status", "metadata")
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     TARGET_PEER_FIELD_NUMBER: _ClassVar[int]
     TARGET_SESSION_FIELD_NUMBER: _ClassVar[int]
@@ -182,6 +234,9 @@ class SendMeshMessageRequest(_message.Message):
     NOTIFY_SENDER_SESSION_FIELD_NUMBER: _ClassVar[int]
     ALLOW_TERMINAL_FIELD_NUMBER: _ClassVar[int]
     FROM_LOCAL_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    REPORT_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    METADATA_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     target_peer: str
     target_session: str
@@ -191,7 +246,10 @@ class SendMeshMessageRequest(_message.Message):
     notify_sender_session: str
     allow_terminal: bool
     from_local_peer_id: str
-    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., target_session: _Optional[str] = ..., text: _Optional[str] = ..., request_id: _Optional[str] = ..., reply_to: _Optional[str] = ..., notify_sender_session: _Optional[str] = ..., allow_terminal: bool = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
+    report: bool
+    status: MeshReportStatus
+    metadata: _containers.ScalarMap[str, str]
+    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., target_session: _Optional[str] = ..., text: _Optional[str] = ..., request_id: _Optional[str] = ..., reply_to: _Optional[str] = ..., notify_sender_session: _Optional[str] = ..., allow_terminal: bool = ..., from_local_peer_id: _Optional[str] = ..., report: bool = ..., status: _Optional[_Union[MeshReportStatus, str]] = ..., metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class SendMeshMessageResponse(_message.Message):
     __slots__ = ("message",)
@@ -236,24 +294,94 @@ class ListSelfSessionsResponse(_message.Message):
     def __init__(self, sessions: _Optional[_Iterable[_Union[MeshPeerSession, _Mapping]]] = ..., next_page_token: _Optional[str] = ...) -> None: ...
 
 class ReadSelfInboxRequest(_message.Message):
-    __slots__ = ("org_id", "session_id", "limit")
+    __slots__ = ("org_id", "session_id", "limit", "unread_only", "all_sessions", "status_filter", "from_peer_filter", "from_local_peer_id")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     LIMIT_FIELD_NUMBER: _ClassVar[int]
+    UNREAD_ONLY_FIELD_NUMBER: _ClassVar[int]
+    ALL_SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FILTER_FIELD_NUMBER: _ClassVar[int]
+    FROM_PEER_FILTER_FIELD_NUMBER: _ClassVar[int]
+    FROM_LOCAL_PEER_ID_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     session_id: str
     limit: int
-    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., limit: _Optional[int] = ...) -> None: ...
+    unread_only: bool
+    all_sessions: bool
+    status_filter: MeshReportStatus
+    from_peer_filter: str
+    from_local_peer_id: str
+    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., limit: _Optional[int] = ..., unread_only: bool = ..., all_sessions: bool = ..., status_filter: _Optional[_Union[MeshReportStatus, str]] = ..., from_peer_filter: _Optional[str] = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
 
 class ReadSelfInboxResponse(_message.Message):
-    __slots__ = ("session_id", "session_name", "entries")
+    __slots__ = ("session_id", "session_name", "entries", "acked_through_seq")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     SESSION_NAME_FIELD_NUMBER: _ClassVar[int]
     ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    ACKED_THROUGH_SEQ_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     session_name: str
     entries: _containers.RepeatedCompositeFieldContainer[MeshInboxEntry]
-    def __init__(self, session_id: _Optional[str] = ..., session_name: _Optional[str] = ..., entries: _Optional[_Iterable[_Union[MeshInboxEntry, _Mapping]]] = ...) -> None: ...
+    acked_through_seq: int
+    def __init__(self, session_id: _Optional[str] = ..., session_name: _Optional[str] = ..., entries: _Optional[_Iterable[_Union[MeshInboxEntry, _Mapping]]] = ..., acked_through_seq: _Optional[int] = ...) -> None: ...
+
+class WaitMeshEventsRequest(_message.Message):
+    __slots__ = ("org_id", "message_ids", "watch_inbox", "all_sessions", "session_id", "status_filter", "from_peer_filter", "wait_up_to_seconds", "from_local_peer_id")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_IDS_FIELD_NUMBER: _ClassVar[int]
+    WATCH_INBOX_FIELD_NUMBER: _ClassVar[int]
+    ALL_SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FILTER_FIELD_NUMBER: _ClassVar[int]
+    FROM_PEER_FILTER_FIELD_NUMBER: _ClassVar[int]
+    WAIT_UP_TO_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    FROM_LOCAL_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    message_ids: _containers.RepeatedScalarFieldContainer[str]
+    watch_inbox: bool
+    all_sessions: bool
+    session_id: str
+    status_filter: MeshReportStatus
+    from_peer_filter: str
+    wait_up_to_seconds: int
+    from_local_peer_id: str
+    def __init__(self, org_id: _Optional[str] = ..., message_ids: _Optional[_Iterable[str]] = ..., watch_inbox: bool = ..., all_sessions: bool = ..., session_id: _Optional[str] = ..., status_filter: _Optional[_Union[MeshReportStatus, str]] = ..., from_peer_filter: _Optional[str] = ..., wait_up_to_seconds: _Optional[int] = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
+
+class WaitMeshEventsResponse(_message.Message):
+    __slots__ = ("settled_messages", "inbox_entries", "timed_out")
+    SETTLED_MESSAGES_FIELD_NUMBER: _ClassVar[int]
+    INBOX_ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    TIMED_OUT_FIELD_NUMBER: _ClassVar[int]
+    settled_messages: _containers.RepeatedCompositeFieldContainer[MeshPeerMessage]
+    inbox_entries: _containers.RepeatedCompositeFieldContainer[MeshInboxEntry]
+    timed_out: bool
+    def __init__(self, settled_messages: _Optional[_Iterable[_Union[MeshPeerMessage, _Mapping]]] = ..., inbox_entries: _Optional[_Iterable[_Union[MeshInboxEntry, _Mapping]]] = ..., timed_out: bool = ...) -> None: ...
+
+class AckSelfInboxRequest(_message.Message):
+    __slots__ = ("org_id", "session_id", "all_sessions", "message_ids", "ack_all", "through_seq", "from_local_peer_id")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    ALL_SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_IDS_FIELD_NUMBER: _ClassVar[int]
+    ACK_ALL_FIELD_NUMBER: _ClassVar[int]
+    THROUGH_SEQ_FIELD_NUMBER: _ClassVar[int]
+    FROM_LOCAL_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    session_id: str
+    all_sessions: bool
+    message_ids: _containers.RepeatedScalarFieldContainer[str]
+    ack_all: bool
+    through_seq: int
+    from_local_peer_id: str
+    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., all_sessions: bool = ..., message_ids: _Optional[_Iterable[str]] = ..., ack_all: bool = ..., through_seq: _Optional[int] = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
+
+class AckSelfInboxResponse(_message.Message):
+    __slots__ = ("acked_through_seq", "acked_count")
+    ACKED_THROUGH_SEQ_FIELD_NUMBER: _ClassVar[int]
+    ACKED_COUNT_FIELD_NUMBER: _ClassVar[int]
+    acked_through_seq: int
+    acked_count: int
+    def __init__(self, acked_through_seq: _Optional[int] = ..., acked_count: _Optional[int] = ...) -> None: ...
 
 class ExecMeshPeerCommandRequest(_message.Message):
     __slots__ = ("org_id", "target_peer", "command", "working_dir", "timeout_seconds", "from_local_peer_id")
@@ -424,7 +552,7 @@ class PollLocalMeshPeerTaskResponse(_message.Message):
     def __init__(self, task: _Optional[_Union[LocalMeshPeerTask, _Mapping]] = ...) -> None: ...
 
 class LocalMeshPeerTask(_message.Message):
-    __slots__ = ("task_id", "deliver_managed", "send_terminal", "read_managed_record", "deliver_reply", "exec_command", "launch_session")
+    __slots__ = ("task_id", "deliver_managed", "send_terminal", "read_managed_record", "deliver_reply", "exec_command", "launch_session", "deliver_mailbox", "read_mailbox")
     TASK_ID_FIELD_NUMBER: _ClassVar[int]
     DELIVER_MANAGED_FIELD_NUMBER: _ClassVar[int]
     SEND_TERMINAL_FIELD_NUMBER: _ClassVar[int]
@@ -432,6 +560,8 @@ class LocalMeshPeerTask(_message.Message):
     DELIVER_REPLY_FIELD_NUMBER: _ClassVar[int]
     EXEC_COMMAND_FIELD_NUMBER: _ClassVar[int]
     LAUNCH_SESSION_FIELD_NUMBER: _ClassVar[int]
+    DELIVER_MAILBOX_FIELD_NUMBER: _ClassVar[int]
+    READ_MAILBOX_FIELD_NUMBER: _ClassVar[int]
     task_id: str
     deliver_managed: LocalMeshDeliverManagedTask
     send_terminal: LocalMeshSendTerminalTask
@@ -439,7 +569,9 @@ class LocalMeshPeerTask(_message.Message):
     deliver_reply: LocalMeshDeliverReplyTask
     exec_command: LocalMeshExecCommandTask
     launch_session: LocalMeshLaunchSessionTask
-    def __init__(self, task_id: _Optional[str] = ..., deliver_managed: _Optional[_Union[LocalMeshDeliverManagedTask, _Mapping]] = ..., send_terminal: _Optional[_Union[LocalMeshSendTerminalTask, _Mapping]] = ..., read_managed_record: _Optional[_Union[LocalMeshReadManagedRecordTask, _Mapping]] = ..., deliver_reply: _Optional[_Union[LocalMeshDeliverReplyTask, _Mapping]] = ..., exec_command: _Optional[_Union[LocalMeshExecCommandTask, _Mapping]] = ..., launch_session: _Optional[_Union[LocalMeshLaunchSessionTask, _Mapping]] = ...) -> None: ...
+    deliver_mailbox: LocalMeshDeliverMailboxTask
+    read_mailbox: LocalMeshReadMailboxTask
+    def __init__(self, task_id: _Optional[str] = ..., deliver_managed: _Optional[_Union[LocalMeshDeliverManagedTask, _Mapping]] = ..., send_terminal: _Optional[_Union[LocalMeshSendTerminalTask, _Mapping]] = ..., read_managed_record: _Optional[_Union[LocalMeshReadManagedRecordTask, _Mapping]] = ..., deliver_reply: _Optional[_Union[LocalMeshDeliverReplyTask, _Mapping]] = ..., exec_command: _Optional[_Union[LocalMeshExecCommandTask, _Mapping]] = ..., launch_session: _Optional[_Union[LocalMeshLaunchSessionTask, _Mapping]] = ..., deliver_mailbox: _Optional[_Union[LocalMeshDeliverMailboxTask, _Mapping]] = ..., read_mailbox: _Optional[_Union[LocalMeshReadMailboxTask, _Mapping]] = ...) -> None: ...
 
 class LocalMeshDeliverManagedTask(_message.Message):
     __slots__ = ("message_id", "target_session", "framed_text")
@@ -499,8 +631,43 @@ class LocalMeshLaunchSessionTask(_message.Message):
     pty: bool
     def __init__(self, name: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: bool = ...) -> None: ...
 
+class LocalMeshDeliverMailboxTask(_message.Message):
+    __slots__ = ("message_id", "seq", "from_peer_name", "from_session_id", "status", "text", "metadata")
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    MESSAGE_ID_FIELD_NUMBER: _ClassVar[int]
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    FROM_PEER_NAME_FIELD_NUMBER: _ClassVar[int]
+    FROM_SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    TEXT_FIELD_NUMBER: _ClassVar[int]
+    METADATA_FIELD_NUMBER: _ClassVar[int]
+    message_id: str
+    seq: int
+    from_peer_name: str
+    from_session_id: str
+    status: MeshReportStatus
+    text: str
+    metadata: _containers.ScalarMap[str, str]
+    def __init__(self, message_id: _Optional[str] = ..., seq: _Optional[int] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., status: _Optional[_Union[MeshReportStatus, str]] = ..., text: _Optional[str] = ..., metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class LocalMeshReadMailboxTask(_message.Message):
+    __slots__ = ("limit", "status_filter", "from_peer_filter")
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FILTER_FIELD_NUMBER: _ClassVar[int]
+    FROM_PEER_FILTER_FIELD_NUMBER: _ClassVar[int]
+    limit: int
+    status_filter: MeshReportStatus
+    from_peer_filter: str
+    def __init__(self, limit: _Optional[int] = ..., status_filter: _Optional[_Union[MeshReportStatus, str]] = ..., from_peer_filter: _Optional[str] = ...) -> None: ...
+
 class CompleteLocalMeshPeerTaskRequest(_message.Message):
-    __slots__ = ("org_id", "peer_id", "session_id", "task_id", "error", "deliver_managed", "send_terminal", "read_managed_record", "deliver_reply", "exec_command", "launch_session")
+    __slots__ = ("org_id", "peer_id", "session_id", "task_id", "error", "deliver_managed", "send_terminal", "read_managed_record", "deliver_reply", "exec_command", "launch_session", "deliver_mailbox", "read_mailbox")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
@@ -512,6 +679,8 @@ class CompleteLocalMeshPeerTaskRequest(_message.Message):
     DELIVER_REPLY_FIELD_NUMBER: _ClassVar[int]
     EXEC_COMMAND_FIELD_NUMBER: _ClassVar[int]
     LAUNCH_SESSION_FIELD_NUMBER: _ClassVar[int]
+    DELIVER_MAILBOX_FIELD_NUMBER: _ClassVar[int]
+    READ_MAILBOX_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     peer_id: str
     session_id: str
@@ -523,7 +692,9 @@ class CompleteLocalMeshPeerTaskRequest(_message.Message):
     deliver_reply: LocalMeshDeliverReplyResult
     exec_command: ExecMeshPeerCommandResponse
     launch_session: LaunchMeshPeerSessionResponse
-    def __init__(self, org_id: _Optional[str] = ..., peer_id: _Optional[str] = ..., session_id: _Optional[str] = ..., task_id: _Optional[str] = ..., error: _Optional[str] = ..., deliver_managed: _Optional[_Union[LocalMeshDeliverManagedResult, _Mapping]] = ..., send_terminal: _Optional[_Union[LocalMeshSendTerminalResult, _Mapping]] = ..., read_managed_record: _Optional[_Union[LocalMeshReadManagedRecordResult, _Mapping]] = ..., deliver_reply: _Optional[_Union[LocalMeshDeliverReplyResult, _Mapping]] = ..., exec_command: _Optional[_Union[ExecMeshPeerCommandResponse, _Mapping]] = ..., launch_session: _Optional[_Union[LaunchMeshPeerSessionResponse, _Mapping]] = ...) -> None: ...
+    deliver_mailbox: LocalMeshDeliverMailboxResult
+    read_mailbox: LocalMeshReadMailboxResult
+    def __init__(self, org_id: _Optional[str] = ..., peer_id: _Optional[str] = ..., session_id: _Optional[str] = ..., task_id: _Optional[str] = ..., error: _Optional[str] = ..., deliver_managed: _Optional[_Union[LocalMeshDeliverManagedResult, _Mapping]] = ..., send_terminal: _Optional[_Union[LocalMeshSendTerminalResult, _Mapping]] = ..., read_managed_record: _Optional[_Union[LocalMeshReadManagedRecordResult, _Mapping]] = ..., deliver_reply: _Optional[_Union[LocalMeshDeliverReplyResult, _Mapping]] = ..., exec_command: _Optional[_Union[ExecMeshPeerCommandResponse, _Mapping]] = ..., launch_session: _Optional[_Union[LaunchMeshPeerSessionResponse, _Mapping]] = ..., deliver_mailbox: _Optional[_Union[LocalMeshDeliverMailboxResult, _Mapping]] = ..., read_mailbox: _Optional[_Union[LocalMeshReadMailboxResult, _Mapping]] = ...) -> None: ...
 
 class LocalMeshDeliverManagedResult(_message.Message):
     __slots__ = ("session_id", "session_name", "driver_id")
@@ -560,6 +731,20 @@ class LocalMeshDeliverReplyResult(_message.Message):
     DELIVERED_FIELD_NUMBER: _ClassVar[int]
     delivered: bool
     def __init__(self, delivered: bool = ...) -> None: ...
+
+class LocalMeshDeliverMailboxResult(_message.Message):
+    __slots__ = ("delivered", "already_present")
+    DELIVERED_FIELD_NUMBER: _ClassVar[int]
+    ALREADY_PRESENT_FIELD_NUMBER: _ClassVar[int]
+    delivered: bool
+    already_present: bool
+    def __init__(self, delivered: bool = ..., already_present: bool = ...) -> None: ...
+
+class LocalMeshReadMailboxResult(_message.Message):
+    __slots__ = ("entries",)
+    ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    entries: _containers.RepeatedCompositeFieldContainer[MeshInboxEntry]
+    def __init__(self, entries: _Optional[_Iterable[_Union[MeshInboxEntry, _Mapping]]] = ...) -> None: ...
 
 class CompleteLocalMeshPeerTaskResponse(_message.Message):
     __slots__ = ()

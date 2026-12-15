@@ -1467,12 +1467,19 @@ other. A page learns that a node or an attachment changed from the live event
 stream, never by polling; those events are part of #5115 and #5118, and none
 exists yet.
 
-Target, not shipped (#7478): **Mesh peer messaging and commands** (`MeshPeerService`)
+Target, not shipped (#7478, #7785): **Mesh peer messaging, passive reports, and commands** (`MeshPeerService`)
 extend a Mesh Network beyond L4 published ports (`cw network connect`) so peers on
 one Mesh Network — Cloud Sandboxes, BYOM Host VMs, Local VMs, and Trusted Local
 Hosts — can discover each other (`cw network nodes`), send durable messages to
 managed agent conversations (`cw msg`, `cw inbox`, `cw wait --message`) with
-automatic reply-to-inbox delivery, and (when permitted) launch sessions or run
+automatic reply-to-inbox delivery, send passive worker-to-coordinator status
+reports (`cw report` -> `SendMeshMessage(report=true)` with optional status and
+bounded `k=v` metadata, delivered to the target's owner-private passive mailbox
+ring buffer without waking an agent or requiring `commands`), filter and
+explicitly acknowledge unread inbox items (`ReadSelfInbox`, `AckSelfInbox`),
+fan in across multiple in-flight messages and/or unread inbox entries
+(`WaitMeshEvents` powering `cw wait --any --message` and `cw wait --inbox`),
+and (when permitted) launch sessions or run
 commands (`cw run`, `cw exec`, terminal `cw msg`), without placing any user
 credential or bearer token inside a guest VM. Each Mesh Network carries a peer
 access policy (`ports`, `managed` by default, or `commands`); an environment may
@@ -1482,14 +1489,18 @@ to peer B is `min(network_access, target_access)`, and cross-user calls on a
 shared organization Mesh Network require `A.creator == B.creator` or an explicit
 `operator`/`owner` grant on B. `codewire-orchestration` enforces live membership,
 revocation, rate (`30/min`, burst `10`), payload (`64 KiB`), in-flight (`16` per
-pair), and reply-chain (`hop_count <= 16`) bounds, stores routing metadata and a
-SHA-256 digest only (never message bodies), and attests sender identity
+pair), and reply-chain (`hop_count <= 16`) bounds, stores routing metadata,
+sequence numbers, cursor watermarks, and a
+SHA-256 digest only (never message bodies or metadata key/value maps), and attests sender identity
 server-side. Cloud `standard` Sandboxes and BYOM Host VMs authenticate over
 `/codewire/run/cw-api.sock` with host-injected `cwsb_` capabilities
 (`MeshMessage` / `MeshCommand`); Mesh-attached Local VMs (`cw --local create
---network … [--network-access …]`) serve self-only `ListSelfSessions` and
-`ReadSelfInbox` locally in the supervisor and proxy outbound and inbound
-`MeshPeerService` operations through a host-side Mesh peer bridge process so
+--network … [--network-access …]`) serve self-only `ListSelfSessions`,
+`ReadSelfInbox`, `AckSelfInbox`, and inbox-only `WaitMeshEvents` locally in the
+supervisor (proxying Mesh-wide cursor/mailbox operations through the host bridge
+when attached) and proxy outbound and inbound
+`MeshPeerService` operations (including passive mailbox delivery/reads) through
+a host-side Mesh peer bridge process so
 neither the guest VM nor the supervisor holds the owner's bearer credential;
 Mesh-attached Trusted Local Hosts (`cw create --local --type host --name …
 --network … --access ports|managed|commands`, requiring an explicit local
@@ -1498,8 +1509,8 @@ enforce their local `--access` ceiling on inbound peer tasks, and expose an
 owner-only `cw-api.sock` (`CODEWIRE_SANDBOX_API_SOCKET`) in their private state
 directory so sessions inside the host environment use the same peer commands;
 and the standalone local Mesh service (`cw mesh up`) serves `MeshPeerService` in
-memory so Local VMs and Trusted Local Hosts discover and message each other
-offline as well as on Codewire Cloud Mesh; the journey is
+memory so Local VMs and Trusted Local Hosts discover, message, report, and
+fan in offline as well as on Codewire Cloud Mesh; the journey is
 [docs/journeys/agent-mesh.md](docs/journeys/agent-mesh.md).
 
 ### Credentials on the host

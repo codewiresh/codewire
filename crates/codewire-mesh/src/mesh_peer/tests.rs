@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codewire_client::{
-    ClientConfig, CodewireClient, CompleteLocalMeshPeerTaskRequest, ErrorCode,
+    AckSelfInboxRequest, ClientConfig, CodewireClient, CompleteLocalMeshPeerTaskRequest, ErrorCode,
     ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest,
     GetMeshNetworkPolicyRequest, HeartbeatLocalMeshPeerRequest, LaunchMeshPeerSessionRequest,
-    LaunchMeshPeerSessionResponse, ListMeshPeersRequest, LocalMeshDeliverManagedResult,
-    LocalMeshDeliverReplyResult, LocalMeshReadManagedRecordResult, MeshMessageState,
-    MeshNetworkAccess, MeshPeerPlacement, MeshPeerSession, PollLocalMeshPeerTaskRequest,
-    SendMeshMessageRequest, StaticTokenProvider, UpdateMeshNetworkPolicyRequest,
+    LaunchMeshPeerSessionResponse, ListMeshPeersRequest, LocalMeshDeliverMailboxResult,
+    LocalMeshDeliverManagedResult, LocalMeshDeliverReplyResult, LocalMeshReadMailboxResult,
+    LocalMeshReadManagedRecordResult, MeshInboxEntry, MeshMessageState, MeshNetworkAccess,
+    MeshPeerPlacement, MeshPeerSession, MeshReportStatus, PollLocalMeshPeerTaskRequest,
+    ReadSelfInboxRequest, SendMeshMessageRequest, StaticTokenProvider,
+    UpdateMeshNetworkPolicyRequest, WaitMeshEventsRequest,
 };
 use codewire_proto::codewire::v1::{
     CreateMeshNetworkRequest, MeshNetworkServiceClient, complete_local_mesh_peer_task_request,
@@ -488,5 +490,288 @@ async fn standalone_offline_mesh_peer_messaging_commands_and_access_ladder() {
 
     vm_worker.abort();
     host_worker.abort();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn standalone_offline_mesh_phase2_report_inbox_ack_and_wait_events() {
+    let (base_url, server_handle) = spawn_standalone_mesh().await;
+    create_network(&base_url, TEST_NET).await;
+    let client = build_client(&base_url);
+
+    let coord_peer_id = Uuid::new_v4().hyphenated().to_string();
+    let coord_session_id = Uuid::new_v4().hyphenated().to_string();
+    client
+        .heartbeat_local_mesh_peer(HeartbeatLocalMeshPeerRequest {
+            org_id: TEST_ORG.to_owned(),
+            network_id: TEST_NET.to_owned(),
+            peer_id: coord_peer_id.clone(),
+            node_name: "coordinator".to_owned(),
+            placement: MeshPeerPlacement::Host.into(),
+            network_access: MeshNetworkAccess::Managed.into(),
+            session_id: coord_session_id.clone(),
+            generation: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let worker_peer_id = Uuid::new_v4().hyphenated().to_string();
+    let worker_session_id = Uuid::new_v4().hyphenated().to_string();
+    client
+        .heartbeat_local_mesh_peer(HeartbeatLocalMeshPeerRequest {
+            org_id: TEST_ORG.to_owned(),
+            network_id: TEST_NET.to_owned(),
+            peer_id: worker_peer_id.clone(),
+            node_name: "worker-1".to_owned(),
+            placement: MeshPeerPlacement::LocalVm.into(),
+            network_access: MeshNetworkAccess::Managed.into(),
+            session_id: worker_session_id.clone(),
+            generation: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Coordinator bridge worker storing passive mailbox entries in memory.
+    let mailbox_store: Arc<Mutex<Vec<MeshInboxEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let coord_client = client.clone();
+    let coord_id_loop = coord_peer_id.clone();
+    let coord_sess_loop = coord_session_id.clone();
+    let mailbox_loop = Arc::clone(&mailbox_store);
+    let coord_worker = tokio::spawn(async move {
+        while let Ok(resp) = coord_client
+            .poll_local_mesh_peer_task(PollLocalMeshPeerTaskRequest {
+                org_id: TEST_ORG.to_owned(),
+                peer_id: coord_id_loop.clone(),
+                session_id: coord_sess_loop.clone(),
+                wait_up_to_seconds: 5,
+                ..Default::default()
+            })
+            .await
+        {
+            let Some(task) = resp.task.into_option() else {
+                continue;
+            };
+            let output = match task.kind {
+                Some(local_mesh_peer_task::Kind::DeliverMailbox(req)) => {
+                    mailbox_loop
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(MeshInboxEntry {
+                            message_id: req.message_id,
+                            from_peer_name: req.from_peer_name,
+                            action: "mailbox".to_owned(),
+                            state: MeshMessageState::Completed.into(),
+                            text: req.text,
+                            status: req.status,
+                            metadata: req.metadata,
+                            seq: req.seq,
+                            ..Default::default()
+                        });
+                    Some(
+                        complete_local_mesh_peer_task_request::Output::DeliverMailbox(Box::new(
+                            LocalMeshDeliverMailboxResult {
+                                delivered: true,
+                                already_present: false,
+                                ..Default::default()
+                            },
+                        )),
+                    )
+                }
+                Some(local_mesh_peer_task::Kind::ReadMailbox(_req)) => {
+                    let entries = mailbox_loop
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    Some(complete_local_mesh_peer_task_request::Output::ReadMailbox(
+                        Box::new(LocalMeshReadMailboxResult {
+                            entries,
+                            ..Default::default()
+                        }),
+                    ))
+                }
+                _ => None,
+            };
+            let _ = coord_client
+                .complete_local_mesh_peer_task(CompleteLocalMeshPeerTaskRequest {
+                    org_id: TEST_ORG.to_owned(),
+                    peer_id: coord_id_loop.clone(),
+                    session_id: coord_sess_loop.clone(),
+                    task_id: task.task_id,
+                    output,
+                    ..Default::default()
+                })
+                .await;
+        }
+    });
+
+    // Validation: status without report=true is rejected.
+    let bad_status = client
+        .send_mesh_message(SendMeshMessageRequest {
+            org_id: TEST_ORG.to_owned(),
+            target_peer: "coordinator".to_owned(),
+            text: "not a report".to_owned(),
+            status: MeshReportStatus::Done.into(),
+            from_local_peer_id: worker_peer_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("status without report=true must fail");
+    assert_eq!(bad_status.code(), ErrorCode::InvalidArgument);
+
+    // 1. Worker sends a structured report to coordinator's passive mailbox.
+    let mut std_meta = std::collections::HashMap::new();
+    std_meta.insert("pr".to_owned(), "7785".to_owned());
+    let meta = std_meta.into_iter().collect();
+
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.send_mesh_message(SendMeshMessageRequest {
+            org_id: TEST_ORG.to_owned(),
+            target_peer: "coordinator".to_owned(),
+            text: "waiting on review".to_owned(),
+            request_id: Uuid::new_v4().hyphenated().to_string(),
+            from_local_peer_id: worker_peer_id.clone(),
+            report: true,
+            status: MeshReportStatus::Blocked.into(),
+            metadata: meta,
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("send report timeout")
+    .expect("send report ok")
+    .message
+    .into_option()
+    .expect("message present");
+    assert_eq!(sent.delivery, "mailbox");
+    assert_eq!(sent.state.as_known(), Some(MeshMessageState::Completed));
+    assert_eq!(sent.status.as_known(), Some(MeshReportStatus::Blocked));
+    assert!(sent.seq >= 1);
+
+    // 2. Coordinator reads filtered unread inbox.
+    let inbox = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.read_self_inbox(ReadSelfInboxRequest {
+            org_id: TEST_ORG.to_owned(),
+            unread_only: true,
+            status_filter: MeshReportStatus::Blocked.into(),
+            from_peer_filter: "worker-1".to_owned(),
+            from_local_peer_id: coord_peer_id.clone(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("read inbox timeout")
+    .expect("read inbox ok");
+    assert_eq!(inbox.entries.len(), 1);
+    assert_eq!(inbox.entries[0].message_id, sent.message_id);
+    assert!(!inbox.entries[0].acked);
+    assert_eq!(
+        inbox.entries[0].metadata.get("pr").map(String::as_str),
+        Some("7785")
+    );
+
+    // 3. Level-triggered WaitMeshEvents(watch_inbox=true) returns immediately.
+    let ev = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.wait_mesh_events(WaitMeshEventsRequest {
+            org_id: TEST_ORG.to_owned(),
+            watch_inbox: true,
+            wait_up_to_seconds: 1,
+            from_local_peer_id: coord_peer_id.clone(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("wait events timeout")
+    .expect("wait events ok");
+    assert_eq!(ev.inbox_entries.len(), 1);
+    assert_eq!(ev.inbox_entries[0].message_id, sent.message_id);
+
+    // 4. Explicit AckSelfInbox advances the cursor; unread inbox is now empty.
+    let acked = client
+        .ack_self_inbox(AckSelfInboxRequest {
+            org_id: TEST_ORG.to_owned(),
+            ack_all: true,
+            from_local_peer_id: coord_peer_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("ack_self_inbox ok");
+    assert!(acked.acked_through_seq >= sent.seq);
+
+    let after_ack_unread = client
+        .read_self_inbox(ReadSelfInboxRequest {
+            org_id: TEST_ORG.to_owned(),
+            unread_only: true,
+            from_local_peer_id: coord_peer_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("read unread after ack ok");
+    assert!(after_ack_unread.entries.is_empty());
+
+    let after_ack_all = client
+        .read_self_inbox(ReadSelfInboxRequest {
+            org_id: TEST_ORG.to_owned(),
+            unread_only: false,
+            from_local_peer_id: coord_peer_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("read all after ack ok");
+    assert_eq!(after_ack_all.entries.len(), 1);
+    assert!(after_ack_all.entries[0].acked);
+
+    // 5. Blocking WaitMeshEvents wakes up as soon as a new report arrives.
+    let wait_client = client.clone();
+    let wait_coord_id = coord_peer_id.clone();
+    let waiter = tokio::spawn(async move {
+        wait_client
+            .wait_mesh_events(WaitMeshEventsRequest {
+                org_id: TEST_ORG.to_owned(),
+                watch_inbox: true,
+                wait_up_to_seconds: 5,
+                from_local_peer_id: wait_coord_id,
+                ..Default::default()
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let sent2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.send_mesh_message(SendMeshMessageRequest {
+            org_id: TEST_ORG.to_owned(),
+            target_peer: "coordinator".to_owned(),
+            text: "all green".to_owned(),
+            request_id: Uuid::new_v4().hyphenated().to_string(),
+            from_local_peer_id: worker_peer_id.clone(),
+            report: true,
+            status: MeshReportStatus::Done.into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("send report2 timeout")
+    .expect("send report2 ok")
+    .message
+    .into_option()
+    .expect("message2 present");
+
+    let woke = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter timeout")
+        .expect("waiter join")
+        .expect("waiter rpc ok");
+    assert_eq!(woke.inbox_entries.len(), 1);
+    assert_eq!(woke.inbox_entries[0].message_id, sent2.message_id);
+    assert_eq!(
+        woke.inbox_entries[0].status.as_known(),
+        Some(MeshReportStatus::Done)
+    );
+
+    coord_worker.abort();
     server_handle.abort();
 }

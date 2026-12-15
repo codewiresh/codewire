@@ -55,6 +55,7 @@ pub mod login_cleanup;
 #[cfg(target_os = "linux")]
 mod login_hotsync;
 pub mod login_readiness;
+pub mod mesh_mailbox;
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod nss_trust;

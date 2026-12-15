@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/mesh_peer.proto.
  */
 export const file_codewire_v1_mesh_peer: GenFile = /*@__PURE__*/
-  fileDesc("Chtjb2Rld2lyZS92MS9tZXNoX3BlZXIucHJvdG8SC2NvZGV3aXJlLnYxInUKD01lc2hQZWVyU2Vzc2lvbhISCgpzZXNzaW9uX2lkGAEgASgJEgwKBG5hbWUYAiABKAkSDwoHbWFuYWdlZBgDIAEoCBISCgphZ2VudF9raW5kGAQgASgJEg0KBXN0YXRlGAUgASgJEgwKBGJ1c3kYBiABKAgi/wEKCE1lc2hQZWVyEg8KB3BlZXJfaWQYASABKAkSEQoJbm9kZV9uYW1lGAIgASgJEjEKCXBsYWNlbWVudBgDIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hQZWVyUGxhY2VtZW50EhEKCWhvc3RfbmFtZRgEIAEoCRIOCgZvbmxpbmUYBSABKAgSDwoHaXNfc2VsZhgGIAEoCBI4ChBlZmZlY3RpdmVfYWNjZXNzGAcgASgOMh4uY29kZXdpcmUudjEuTWVzaE5ldHdvcmtBY2Nlc3MSLgoIc2Vzc2lvbnMYCCADKAsyHC5jb2Rld2lyZS52MS5NZXNoUGVlclNlc3Npb24itwMKD01lc2hQZWVyTWVzc2FnZRISCgptZXNzYWdlX2lkGAEgASgJEhIKCnJlcXVlc3RfaWQYAiABKAkSFAoMZnJvbV9wZWVyX2lkGAMgASgJEhYKDmZyb21fcGVlcl9uYW1lGAQgASgJEhcKD2Zyb21fc2Vzc2lvbl9pZBgFIAEoCRISCgp0b19wZWVyX2lkGAYgASgJEhQKDHRvX3BlZXJfbmFtZRgHIAEoCRIVCg10b19zZXNzaW9uX2lkGAggASgJEhcKD3RvX3Nlc3Npb25fbmFtZRgJIAEoCRIQCghkZWxpdmVyeRgKIAEoCRIsCgVzdGF0ZRgLIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hNZXNzYWdlU3RhdGUSEgoKcmVwbHlfdGV4dBgMIAEoCRIUCgxlcnJvcl9yZWFzb24YDSABKAkSEQoJaG9wX2NvdW50GA4gASgNEi4KCmNyZWF0ZWRfYXQYDyABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEi4KCnNldHRsZWRfYXQYECABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIqsCCg5NZXNoSW5ib3hFbnRyeRISCgptZXNzYWdlX2lkGAEgASgJEg4KBmFjdGlvbhgCIAEoCRIsCgVzdGF0ZRgDIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hNZXNzYWdlU3RhdGUSFgoOZnJvbV9wZWVyX25hbWUYBCABKAkSFwoPZnJvbV9zZXNzaW9uX2lkGAUgASgJEgwKBHRleHQYBiABKAkSEgoKcmVwbHlfdGV4dBgHIAEoCRIUCgxlcnJvcl9yZWFzb24YCCABKAkSLgoKY3JlYXRlZF9hdBgJIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASLgoKdXBkYXRlZF9hdBgKIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAifQoUTGlzdE1lc2hQZWVyc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhIKCm5ldHdvcmtfaWQYAiABKAkSEQoJcGFnZV9zaXplGAMgASgFEhIKCnBhZ2VfdG9rZW4YBCABKAkSGgoSZnJvbV9sb2NhbF9wZWVyX2lkGAUgASgJIqIBChVMaXN0TWVzaFBlZXJzUmVzcG9uc2USEgoKbmV0d29ya19pZBgBIAEoCRI2Cg5uZXR3b3JrX2FjY2VzcxgCIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzEiQKBXBlZXJzGAMgAygLMhUuY29kZXdpcmUudjEuTWVzaFBlZXISFwoPbmV4dF9wYWdlX3Rva2VuGAQgASgJIo0CChZTZW5kTWVzaE1lc3NhZ2VSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgt0YXJnZXRfcGVlchgCIAEoCRIWCg50YXJnZXRfc2Vzc2lvbhgDIAEoCRIMCgR0ZXh0GAQgASgJEhIKCnJlcXVlc3RfaWQYBSABKAkSFQoIcmVwbHlfdG8YBiABKAlIAIgBARIiChVub3RpZnlfc2VuZGVyX3Nlc3Npb24YByABKAlIAYgBARIWCg5hbGxvd190ZXJtaW5hbBgIIAEoCBIaChJmcm9tX2xvY2FsX3BlZXJfaWQYCSABKAlCCwoJX3JlcGx5X3RvQhgKFl9ub3RpZnlfc2VuZGVyX3Nlc3Npb24iSAoXU2VuZE1lc2hNZXNzYWdlUmVzcG9uc2USLQoHbWVzc2FnZRgBIAEoCzIcLmNvZGV3aXJlLnYxLk1lc2hQZWVyTWVzc2FnZSJzChVHZXRNZXNoTWVzc2FnZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhIKCm1lc3NhZ2VfaWQYAiABKAkSGgoSd2FpdF91cF90b19zZWNvbmRzGAMgASgNEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgEIAEoCSJHChZHZXRNZXNoTWVzc2FnZVJlc3BvbnNlEi0KB21lc3NhZ2UYASABKAsyHC5jb2Rld2lyZS52MS5NZXNoUGVlck1lc3NhZ2UiUAoXTGlzdFNlbGZTZXNzaW9uc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJImMKGExpc3RTZWxmU2Vzc2lvbnNSZXNwb25zZRIuCghzZXNzaW9ucxgBIAMoCzIcLmNvZGV3aXJlLnYxLk1lc2hQZWVyU2Vzc2lvbhIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAkiSQoUUmVhZFNlbGZJbmJveFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhIKCnNlc3Npb25faWQYAiABKAkSDQoFbGltaXQYAyABKA0ibwoVUmVhZFNlbGZJbmJveFJlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSFAoMc2Vzc2lvbl9uYW1lGAIgASgJEiwKB2VudHJpZXMYAyADKAsyGy5jb2Rld2lyZS52MS5NZXNoSW5ib3hFbnRyeSKcAQoaRXhlY01lc2hQZWVyQ29tbWFuZFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhMKC3RhcmdldF9wZWVyGAIgASgJEg8KB2NvbW1hbmQYAyADKAkSEwoLd29ya2luZ19kaXIYBCABKAkSFwoPdGltZW91dF9zZWNvbmRzGAUgASgNEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgGIAEoCSJjChtFeGVjTWVzaFBlZXJDb21tYW5kUmVzcG9uc2USEQoJZXhpdF9jb2RlGAEgASgFEg4KBnN0ZG91dBgCIAEoDBIOCgZzdGRlcnIYAyABKAwSEQoJdHJ1bmNhdGVkGAQgASgIIqABChxMYXVuY2hNZXNoUGVlclNlc3Npb25SZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgt0YXJnZXRfcGVlchgCIAEoCRIMCgRuYW1lGAMgASgJEg8KB2NvbW1hbmQYBCADKAkSEwoLd29ya2luZ19kaXIYBSABKAkSCwoDcHR5GAYgASgIEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgHIAEoCSJOCh1MYXVuY2hNZXNoUGVlclNlc3Npb25SZXNwb25zZRItCgdzZXNzaW9uGAEgASgLMhwuY29kZXdpcmUudjEuTWVzaFBlZXJTZXNzaW9uIkEKG0dldE1lc2hOZXR3b3JrUG9saWN5UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSEgoKbmV0d29ya19pZBgCIAEoCSJ3ChxHZXRNZXNoTmV0d29ya1BvbGljeVJlc3BvbnNlEg4KBm9yZ19pZBgBIAEoCRISCgpuZXR3b3JrX2lkGAIgASgJEjMKC3BlZXJfYWNjZXNzGAMgASgOMh4uY29kZXdpcmUudjEuTWVzaE5ldHdvcmtBY2Nlc3MieQoeVXBkYXRlTWVzaE5ldHdvcmtQb2xpY3lSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRISCgpuZXR3b3JrX2lkGAIgASgJEjMKC3BlZXJfYWNjZXNzGAMgASgOMh4uY29kZXdpcmUudjEuTWVzaE5ldHdvcmtBY2Nlc3MiegofVXBkYXRlTWVzaE5ldHdvcmtQb2xpY3lSZXNwb25zZRIOCgZvcmdfaWQYASABKAkSEgoKbmV0d29ya19pZBgCIAEoCRIzCgtwZWVyX2FjY2VzcxgDIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzIosBChJNZXNoTmV0d29ya1N1bW1hcnkSEgoKbmV0d29ya19pZBgBIAEoCRIzCgtwZWVyX2FjY2VzcxgCIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzEhYKDmF0dGFjaGVkX2NvdW50GAMgASgNEhQKDG9ubGluZV9jb3VudBgEIAEoDSIxCh9MaXN0TWVzaE5ldHdvcmtTdW1tYXJpZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCSJlCiBMaXN0TWVzaE5ldHdvcmtTdW1tYXJpZXNSZXNwb25zZRIOCgZvcmdfaWQYASABKAkSMQoIbmV0d29ya3MYAiADKAsyHy5jb2Rld2lyZS52MS5NZXNoTmV0d29ya1N1bW1hcnkivgIKHUhlYXJ0YmVhdExvY2FsTWVzaFBlZXJSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRISCgpuZXR3b3JrX2lkGAIgASgJEg8KB3BlZXJfaWQYAyABKAkSEQoJbm9kZV9uYW1lGAQgASgJEjEKCXBsYWNlbWVudBgFIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hQZWVyUGxhY2VtZW50EhIKCnNlc3Npb25faWQYBiABKAkSEgoKZ2VuZXJhdGlvbhgHIAEoBBI2Cg5uZXR3b3JrX2FjY2VzcxgIIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzEi4KCHNlc3Npb25zGAkgAygLMhwuY29kZXdpcmUudjEuTWVzaFBlZXJTZXNzaW9uEhIKCmRpc2Nvbm5lY3QYCiABKAgiqAEKHkhlYXJ0YmVhdExvY2FsTWVzaFBlZXJSZXNwb25zZRI2Cg5uZXR3b3JrX2FjY2VzcxgBIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzEjgKEGVmZmVjdGl2ZV9hY2Nlc3MYAiABKA4yHi5jb2Rld2lyZS52MS5NZXNoTmV0d29ya0FjY2VzcxIUCgxjYXBhYmlsaXRpZXMYAyADKAkibwocUG9sbExvY2FsTWVzaFBlZXJUYXNrUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDwoHcGVlcl9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJEhoKEndhaXRfdXBfdG9fc2Vjb25kcxgEIAEoDSJNCh1Qb2xsTG9jYWxNZXNoUGVlclRhc2tSZXNwb25zZRIsCgR0YXNrGAEgASgLMh4uY29kZXdpcmUudjEuTG9jYWxNZXNoUGVlclRhc2siwQMKEUxvY2FsTWVzaFBlZXJUYXNrEg8KB3Rhc2tfaWQYASABKAkSQwoPZGVsaXZlcl9tYW5hZ2VkGAIgASgLMiguY29kZXdpcmUudjEuTG9jYWxNZXNoRGVsaXZlck1hbmFnZWRUYXNrSAASPwoNc2VuZF90ZXJtaW5hbBgDIAEoCzImLmNvZGV3aXJlLnYxLkxvY2FsTWVzaFNlbmRUZXJtaW5hbFRhc2tIABJKChNyZWFkX21hbmFnZWRfcmVjb3JkGAQgASgLMisuY29kZXdpcmUudjEuTG9jYWxNZXNoUmVhZE1hbmFnZWRSZWNvcmRUYXNrSAASPwoNZGVsaXZlcl9yZXBseRgFIAEoCzImLmNvZGV3aXJlLnYxLkxvY2FsTWVzaERlbGl2ZXJSZXBseVRhc2tIABI9CgxleGVjX2NvbW1hbmQYBiABKAsyJS5jb2Rld2lyZS52MS5Mb2NhbE1lc2hFeGVjQ29tbWFuZFRhc2tIABJBCg5sYXVuY2hfc2Vzc2lvbhgHIAEoCzInLmNvZGV3aXJlLnYxLkxvY2FsTWVzaExhdW5jaFNlc3Npb25UYXNrSABCBgoEa2luZCJeChtMb2NhbE1lc2hEZWxpdmVyTWFuYWdlZFRhc2sSEgoKbWVzc2FnZV9pZBgBIAEoCRIWCg50YXJnZXRfc2Vzc2lvbhgCIAEoCRITCgtmcmFtZWRfdGV4dBgDIAEoCSJIChlMb2NhbE1lc2hTZW5kVGVybWluYWxUYXNrEhYKDnRhcmdldF9zZXNzaW9uGAEgASgJEhMKC2ZyYW1lZF90ZXh0GAIgASgJIlsKHkxvY2FsTWVzaFJlYWRNYW5hZ2VkUmVjb3JkVGFzaxISCgptZXNzYWdlX2lkGAEgASgJEhIKCnNlc3Npb25faWQYAiABKAkSEQoJZHJpdmVyX2lkGAMgASgJIkwKGUxvY2FsTWVzaERlbGl2ZXJSZXBseVRhc2sSEgoKc2Vzc2lvbl9pZBgBIAEoCRIbChNmcmFtZWRfbm90aWZpY2F0aW9uGAIgASgJIlkKGExvY2FsTWVzaEV4ZWNDb21tYW5kVGFzaxIPCgdjb21tYW5kGAEgAygJEhMKC3dvcmtpbmdfZGlyGAIgASgJEhcKD3RpbWVvdXRfc2Vjb25kcxgDIAEoDSJdChpMb2NhbE1lc2hMYXVuY2hTZXNzaW9uVGFzaxIMCgRuYW1lGAEgASgJEg8KB2NvbW1hbmQYAiADKAkSEwoLd29ya2luZ19kaXIYAyABKAkSCwoDcHR5GAQgASgIIqQECiBDb21wbGV0ZUxvY2FsTWVzaFBlZXJUYXNrUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDwoHcGVlcl9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJEg8KB3Rhc2tfaWQYBCABKAkSDQoFZXJyb3IYBSABKAkSRQoPZGVsaXZlcl9tYW5hZ2VkGAYgASgLMiouY29kZXdpcmUudjEuTG9jYWxNZXNoRGVsaXZlck1hbmFnZWRSZXN1bHRIABJBCg1zZW5kX3Rlcm1pbmFsGAcgASgLMiguY29kZXdpcmUudjEuTG9jYWxNZXNoU2VuZFRlcm1pbmFsUmVzdWx0SAASTAoTcmVhZF9tYW5hZ2VkX3JlY29yZBgIIAEoCzItLmNvZGV3aXJlLnYxLkxvY2FsTWVzaFJlYWRNYW5hZ2VkUmVjb3JkUmVzdWx0SAASQQoNZGVsaXZlcl9yZXBseRgJIAEoCzIoLmNvZGV3aXJlLnYxLkxvY2FsTWVzaERlbGl2ZXJSZXBseVJlc3VsdEgAEkAKDGV4ZWNfY29tbWFuZBgKIAEoCzIoLmNvZGV3aXJlLnYxLkV4ZWNNZXNoUGVlckNvbW1hbmRSZXNwb25zZUgAEkQKDmxhdW5jaF9zZXNzaW9uGAsgASgLMiouY29kZXdpcmUudjEuTGF1bmNoTWVzaFBlZXJTZXNzaW9uUmVzcG9uc2VIAEIICgZvdXRwdXQiXAodTG9jYWxNZXNoRGVsaXZlck1hbmFnZWRSZXN1bHQSEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxzZXNzaW9uX25hbWUYAiABKAkSEQoJZHJpdmVyX2lkGAMgASgJIkcKG0xvY2FsTWVzaFNlbmRUZXJtaW5hbFJlc3VsdBISCgpzZXNzaW9uX2lkGAEgASgJEhQKDHNlc3Npb25fbmFtZRgCIAEoCSKJAQogTG9jYWxNZXNoUmVhZE1hbmFnZWRSZWNvcmRSZXN1bHQSDQoFZm91bmQYASABKAgSLAoFc3RhdGUYAiABKA4yHS5jb2Rld2lyZS52MS5NZXNoTWVzc2FnZVN0YXRlEhIKCnJlcGx5X3RleHQYAyABKAkSFAoMZXJyb3JfcmVhc29uGAQgASgJIjAKG0xvY2FsTWVzaERlbGl2ZXJSZXBseVJlc3VsdBIRCglkZWxpdmVyZWQYASABKAgiIwohQ29tcGxldGVMb2NhbE1lc2hQZWVyVGFza1Jlc3BvbnNlKpoBChFNZXNoTmV0d29ya0FjY2VzcxIjCh9NRVNIX05FVFdPUktfQUNDRVNTX1VOU1BFQ0lGSUVEEAASHQoZTUVTSF9ORVRXT1JLX0FDQ0VTU19QT1JUUxABEh8KG01FU0hfTkVUV09SS19BQ0NFU1NfTUFOQUdFRBACEiAKHE1FU0hfTkVUV09SS19BQ0NFU1NfQ09NTUFORFMQAyq4AQoRTWVzaFBlZXJQbGFjZW1lbnQSIwofTUVTSF9QRUVSX1BMQUNFTUVOVF9VTlNQRUNJRklFRBAAEh0KGU1FU0hfUEVFUl9QTEFDRU1FTlRfQ0xPVUQQARIfChtNRVNIX1BFRVJfUExBQ0VNRU5UX0hPU1RfVk0QAhIgChxNRVNIX1BFRVJfUExBQ0VNRU5UX0xPQ0FMX1ZNEAMSHAoYTUVTSF9QRUVSX1BMQUNFTUVOVF9IT1NUEAQq+wEKEE1lc2hNZXNzYWdlU3RhdGUSIgoeTUVTSF9NRVNTQUdFX1NUQVRFX1VOU1BFQ0lGSUVEEAASHwobTUVTSF9NRVNTQUdFX1NUQVRFX0FDQ0VQVEVEEAESHgoaTUVTSF9NRVNTQUdFX1NUQVRFX1JVTk5JTkcQAhIgChxNRVNIX01FU1NBR0VfU1RBVEVfQ09NUExFVEVEEAMSHAoYTUVTSF9NRVNTQUdFX1NUQVRFX0VSUk9SEAQSIgoeTUVTSF9NRVNTQUdFX1NUQVRFX0lOVEVSUlVQVEVEEAUSHgoaTUVTSF9NRVNTQUdFX1NUQVRFX1VOS05PV04QBjKOCwoPTWVzaFBlZXJTZXJ2aWNlElsKDUxpc3RNZXNoUGVlcnMSIS5jb2Rld2lyZS52MS5MaXN0TWVzaFBlZXJzUmVxdWVzdBoiLmNvZGV3aXJlLnYxLkxpc3RNZXNoUGVlcnNSZXNwb25zZSIDkAIBElwKD1NlbmRNZXNoTWVzc2FnZRIjLmNvZGV3aXJlLnYxLlNlbmRNZXNoTWVzc2FnZVJlcXVlc3QaJC5jb2Rld2lyZS52MS5TZW5kTWVzaE1lc3NhZ2VSZXNwb25zZRJeCg5HZXRNZXNoTWVzc2FnZRIiLmNvZGV3aXJlLnYxLkdldE1lc2hNZXNzYWdlUmVxdWVzdBojLmNvZGV3aXJlLnYxLkdldE1lc2hNZXNzYWdlUmVzcG9uc2UiA5ACARJkChBMaXN0U2VsZlNlc3Npb25zEiQuY29kZXdpcmUudjEuTGlzdFNlbGZTZXNzaW9uc1JlcXVlc3QaJS5jb2Rld2lyZS52MS5MaXN0U2VsZlNlc3Npb25zUmVzcG9uc2UiA5ACARJbCg1SZWFkU2VsZkluYm94EiEuY29kZXdpcmUudjEuUmVhZFNlbGZJbmJveFJlcXVlc3QaIi5jb2Rld2lyZS52MS5SZWFkU2VsZkluYm94UmVzcG9uc2UiA5ACARJoChNFeGVjTWVzaFBlZXJDb21tYW5kEicuY29kZXdpcmUudjEuRXhlY01lc2hQZWVyQ29tbWFuZFJlcXVlc3QaKC5jb2Rld2lyZS52MS5FeGVjTWVzaFBlZXJDb21tYW5kUmVzcG9uc2USbgoVTGF1bmNoTWVzaFBlZXJTZXNzaW9uEikuY29kZXdpcmUudjEuTGF1bmNoTWVzaFBlZXJTZXNzaW9uUmVxdWVzdBoqLmNvZGV3aXJlLnYxLkxhdW5jaE1lc2hQZWVyU2Vzc2lvblJlc3BvbnNlEnAKFEdldE1lc2hOZXR3b3JrUG9saWN5EiguY29kZXdpcmUudjEuR2V0TWVzaE5ldHdvcmtQb2xpY3lSZXF1ZXN0GikuY29kZXdpcmUudjEuR2V0TWVzaE5ldHdvcmtQb2xpY3lSZXNwb25zZSIDkAIBEnQKF1VwZGF0ZU1lc2hOZXR3b3JrUG9saWN5EisuY29kZXdpcmUudjEuVXBkYXRlTWVzaE5ldHdvcmtQb2xpY3lSZXF1ZXN0GiwuY29kZXdpcmUudjEuVXBkYXRlTWVzaE5ldHdvcmtQb2xpY3lSZXNwb25zZRJ8ChhMaXN0TWVzaE5ldHdvcmtTdW1tYXJpZXMSLC5jb2Rld2lyZS52MS5MaXN0TWVzaE5ldHdvcmtTdW1tYXJpZXNSZXF1ZXN0Gi0uY29kZXdpcmUudjEuTGlzdE1lc2hOZXR3b3JrU3VtbWFyaWVzUmVzcG9uc2UiA5ACARJxChZIZWFydGJlYXRMb2NhbE1lc2hQZWVyEiouY29kZXdpcmUudjEuSGVhcnRiZWF0TG9jYWxNZXNoUGVlclJlcXVlc3QaKy5jb2Rld2lyZS52MS5IZWFydGJlYXRMb2NhbE1lc2hQZWVyUmVzcG9uc2USbgoVUG9sbExvY2FsTWVzaFBlZXJUYXNrEikuY29kZXdpcmUudjEuUG9sbExvY2FsTWVzaFBlZXJUYXNrUmVxdWVzdBoqLmNvZGV3aXJlLnYxLlBvbGxMb2NhbE1lc2hQZWVyVGFza1Jlc3BvbnNlEnoKGUNvbXBsZXRlTG9jYWxNZXNoUGVlclRhc2sSLS5jb2Rld2lyZS52MS5Db21wbGV0ZUxvY2FsTWVzaFBlZXJUYXNrUmVxdWVzdBouLmNvZGV3aXJlLnYxLkNvbXBsZXRlTG9jYWxNZXNoUGVlclRhc2tSZXNwb25zZUKwAQoPY29tLmNvZGV3aXJlLnYxQg1NZXNoUGVlclByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
+  fileDesc("Chtjb2Rld2lyZS92MS9tZXNoX3BlZXIucHJvdG8SC2NvZGV3aXJlLnYxInUKD01lc2hQZWVyU2Vzc2lvbhISCgpzZXNzaW9uX2lkGAEgASgJEgwKBG5hbWUYAiABKAkSDwoHbWFuYWdlZBgDIAEoCBISCgphZ2VudF9raW5kGAQgASgJEg0KBXN0YXRlGAUgASgJEgwKBGJ1c3kYBiABKAgi/wEKCE1lc2hQZWVyEg8KB3BlZXJfaWQYASABKAkSEQoJbm9kZV9uYW1lGAIgASgJEjEKCXBsYWNlbWVudBgDIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hQZWVyUGxhY2VtZW50EhEKCWhvc3RfbmFtZRgEIAEoCRIOCgZvbmxpbmUYBSABKAgSDwoHaXNfc2VsZhgGIAEoCBI4ChBlZmZlY3RpdmVfYWNjZXNzGAcgASgOMh4uY29kZXdpcmUudjEuTWVzaE5ldHdvcmtBY2Nlc3MSLgoIc2Vzc2lvbnMYCCADKAsyHC5jb2Rld2lyZS52MS5NZXNoUGVlclNlc3Npb24i8QQKD01lc2hQZWVyTWVzc2FnZRISCgptZXNzYWdlX2lkGAEgASgJEhIKCnJlcXVlc3RfaWQYAiABKAkSFAoMZnJvbV9wZWVyX2lkGAMgASgJEhYKDmZyb21fcGVlcl9uYW1lGAQgASgJEhcKD2Zyb21fc2Vzc2lvbl9pZBgFIAEoCRISCgp0b19wZWVyX2lkGAYgASgJEhQKDHRvX3BlZXJfbmFtZRgHIAEoCRIVCg10b19zZXNzaW9uX2lkGAggASgJEhcKD3RvX3Nlc3Npb25fbmFtZRgJIAEoCRIQCghkZWxpdmVyeRgKIAEoCRIsCgVzdGF0ZRgLIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hNZXNzYWdlU3RhdGUSEgoKcmVwbHlfdGV4dBgMIAEoCRIUCgxlcnJvcl9yZWFzb24YDSABKAkSEQoJaG9wX2NvdW50GA4gASgNEi4KCmNyZWF0ZWRfYXQYDyABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEi4KCnNldHRsZWRfYXQYECABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEi0KBnN0YXR1cxgRIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hSZXBvcnRTdGF0dXMSPAoIbWV0YWRhdGEYEiADKAsyKi5jb2Rld2lyZS52MS5NZXNoUGVlck1lc3NhZ2UuTWV0YWRhdGFFbnRyeRILCgNzZXEYEyABKAQSDQoFYWNrZWQYFCABKAgaLwoNTWV0YWRhdGFFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIuQDCg5NZXNoSW5ib3hFbnRyeRISCgptZXNzYWdlX2lkGAEgASgJEg4KBmFjdGlvbhgCIAEoCRIsCgVzdGF0ZRgDIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hNZXNzYWdlU3RhdGUSFgoOZnJvbV9wZWVyX25hbWUYBCABKAkSFwoPZnJvbV9zZXNzaW9uX2lkGAUgASgJEgwKBHRleHQYBiABKAkSEgoKcmVwbHlfdGV4dBgHIAEoCRIUCgxlcnJvcl9yZWFzb24YCCABKAkSLgoKY3JlYXRlZF9hdBgJIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASLgoKdXBkYXRlZF9hdBgKIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASLQoGc3RhdHVzGAsgASgOMh0uY29kZXdpcmUudjEuTWVzaFJlcG9ydFN0YXR1cxI7CghtZXRhZGF0YRgMIAMoCzIpLmNvZGV3aXJlLnYxLk1lc2hJbmJveEVudHJ5Lk1ldGFkYXRhRW50cnkSCwoDc2VxGA0gASgEEg0KBWFja2VkGA4gASgIGi8KDU1ldGFkYXRhRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASJ9ChRMaXN0TWVzaFBlZXJzUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSEgoKbmV0d29ya19pZBgCIAEoCRIRCglwYWdlX3NpemUYAyABKAUSEgoKcGFnZV90b2tlbhgEIAEoCRIaChJmcm9tX2xvY2FsX3BlZXJfaWQYBSABKAkiogEKFUxpc3RNZXNoUGVlcnNSZXNwb25zZRISCgpuZXR3b3JrX2lkGAEgASgJEjYKDm5ldHdvcmtfYWNjZXNzGAIgASgOMh4uY29kZXdpcmUudjEuTWVzaE5ldHdvcmtBY2Nlc3MSJAoFcGVlcnMYAyADKAsyFS5jb2Rld2lyZS52MS5NZXNoUGVlchIXCg9uZXh0X3BhZ2VfdG9rZW4YBCABKAkiwgMKFlNlbmRNZXNoTWVzc2FnZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhMKC3RhcmdldF9wZWVyGAIgASgJEhYKDnRhcmdldF9zZXNzaW9uGAMgASgJEgwKBHRleHQYBCABKAkSEgoKcmVxdWVzdF9pZBgFIAEoCRIVCghyZXBseV90bxgGIAEoCUgAiAEBEiIKFW5vdGlmeV9zZW5kZXJfc2Vzc2lvbhgHIAEoCUgBiAEBEhYKDmFsbG93X3Rlcm1pbmFsGAggASgIEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgJIAEoCRIOCgZyZXBvcnQYCiABKAgSLQoGc3RhdHVzGAsgASgOMh0uY29kZXdpcmUudjEuTWVzaFJlcG9ydFN0YXR1cxJDCghtZXRhZGF0YRgMIAMoCzIxLmNvZGV3aXJlLnYxLlNlbmRNZXNoTWVzc2FnZVJlcXVlc3QuTWV0YWRhdGFFbnRyeRovCg1NZXRhZGF0YUVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAFCCwoJX3JlcGx5X3RvQhgKFl9ub3RpZnlfc2VuZGVyX3Nlc3Npb24iSAoXU2VuZE1lc2hNZXNzYWdlUmVzcG9uc2USLQoHbWVzc2FnZRgBIAEoCzIcLmNvZGV3aXJlLnYxLk1lc2hQZWVyTWVzc2FnZSJzChVHZXRNZXNoTWVzc2FnZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhIKCm1lc3NhZ2VfaWQYAiABKAkSGgoSd2FpdF91cF90b19zZWNvbmRzGAMgASgNEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgEIAEoCSJHChZHZXRNZXNoTWVzc2FnZVJlc3BvbnNlEi0KB21lc3NhZ2UYASABKAsyHC5jb2Rld2lyZS52MS5NZXNoUGVlck1lc3NhZ2UiUAoXTGlzdFNlbGZTZXNzaW9uc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhEKCXBhZ2Vfc2l6ZRgCIAEoBRISCgpwYWdlX3Rva2VuGAMgASgJImMKGExpc3RTZWxmU2Vzc2lvbnNSZXNwb25zZRIuCghzZXNzaW9ucxgBIAMoCzIcLmNvZGV3aXJlLnYxLk1lc2hQZWVyU2Vzc2lvbhIXCg9uZXh0X3BhZ2VfdG9rZW4YAiABKAki4AEKFFJlYWRTZWxmSW5ib3hSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRISCgpzZXNzaW9uX2lkGAIgASgJEg0KBWxpbWl0GAMgASgNEhMKC3VucmVhZF9vbmx5GAQgASgIEhQKDGFsbF9zZXNzaW9ucxgFIAEoCBI0Cg1zdGF0dXNfZmlsdGVyGAYgASgOMh0uY29kZXdpcmUudjEuTWVzaFJlcG9ydFN0YXR1cxIYChBmcm9tX3BlZXJfZmlsdGVyGAcgASgJEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgIIAEoCSKKAQoVUmVhZFNlbGZJbmJveFJlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSFAoMc2Vzc2lvbl9uYW1lGAIgASgJEiwKB2VudHJpZXMYAyADKAsyGy5jb2Rld2lyZS52MS5NZXNoSW5ib3hFbnRyeRIZChFhY2tlZF90aHJvdWdoX3NlcRgEIAEoBCKDAgoVV2FpdE1lc2hFdmVudHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgttZXNzYWdlX2lkcxgCIAMoCRITCgt3YXRjaF9pbmJveBgDIAEoCBIUCgxhbGxfc2Vzc2lvbnMYBCABKAgSEgoKc2Vzc2lvbl9pZBgFIAEoCRI0Cg1zdGF0dXNfZmlsdGVyGAYgASgOMh0uY29kZXdpcmUudjEuTWVzaFJlcG9ydFN0YXR1cxIYChBmcm9tX3BlZXJfZmlsdGVyGAcgASgJEhoKEndhaXRfdXBfdG9fc2Vjb25kcxgIIAEoDRIaChJmcm9tX2xvY2FsX3BlZXJfaWQYCSABKAkilwEKFldhaXRNZXNoRXZlbnRzUmVzcG9uc2USNgoQc2V0dGxlZF9tZXNzYWdlcxgBIAMoCzIcLmNvZGV3aXJlLnYxLk1lc2hQZWVyTWVzc2FnZRIyCg1pbmJveF9lbnRyaWVzGAIgAygLMhsuY29kZXdpcmUudjEuTWVzaEluYm94RW50cnkSEQoJdGltZWRfb3V0GAMgASgIIqYBChNBY2tTZWxmSW5ib3hSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRISCgpzZXNzaW9uX2lkGAIgASgJEhQKDGFsbF9zZXNzaW9ucxgDIAEoCBITCgttZXNzYWdlX2lkcxgEIAMoCRIPCgdhY2tfYWxsGAUgASgIEhMKC3Rocm91Z2hfc2VxGAYgASgEEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgHIAEoCSJGChRBY2tTZWxmSW5ib3hSZXNwb25zZRIZChFhY2tlZF90aHJvdWdoX3NlcRgBIAEoBBITCgthY2tlZF9jb3VudBgCIAEoDSKcAQoaRXhlY01lc2hQZWVyQ29tbWFuZFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhMKC3RhcmdldF9wZWVyGAIgASgJEg8KB2NvbW1hbmQYAyADKAkSEwoLd29ya2luZ19kaXIYBCABKAkSFwoPdGltZW91dF9zZWNvbmRzGAUgASgNEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgGIAEoCSJjChtFeGVjTWVzaFBlZXJDb21tYW5kUmVzcG9uc2USEQoJZXhpdF9jb2RlGAEgASgFEg4KBnN0ZG91dBgCIAEoDBIOCgZzdGRlcnIYAyABKAwSEQoJdHJ1bmNhdGVkGAQgASgIIqABChxMYXVuY2hNZXNoUGVlclNlc3Npb25SZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgt0YXJnZXRfcGVlchgCIAEoCRIMCgRuYW1lGAMgASgJEg8KB2NvbW1hbmQYBCADKAkSEwoLd29ya2luZ19kaXIYBSABKAkSCwoDcHR5GAYgASgIEhoKEmZyb21fbG9jYWxfcGVlcl9pZBgHIAEoCSJOCh1MYXVuY2hNZXNoUGVlclNlc3Npb25SZXNwb25zZRItCgdzZXNzaW9uGAEgASgLMhwuY29kZXdpcmUudjEuTWVzaFBlZXJTZXNzaW9uIkEKG0dldE1lc2hOZXR3b3JrUG9saWN5UmVxdWVzdBIOCgZvcmdfaWQYASABKAkSEgoKbmV0d29ya19pZBgCIAEoCSJ3ChxHZXRNZXNoTmV0d29ya1BvbGljeVJlc3BvbnNlEg4KBm9yZ19pZBgBIAEoCRISCgpuZXR3b3JrX2lkGAIgASgJEjMKC3BlZXJfYWNjZXNzGAMgASgOMh4uY29kZXdpcmUudjEuTWVzaE5ldHdvcmtBY2Nlc3MieQoeVXBkYXRlTWVzaE5ldHdvcmtQb2xpY3lSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRISCgpuZXR3b3JrX2lkGAIgASgJEjMKC3BlZXJfYWNjZXNzGAMgASgOMh4uY29kZXdpcmUudjEuTWVzaE5ldHdvcmtBY2Nlc3MiegofVXBkYXRlTWVzaE5ldHdvcmtQb2xpY3lSZXNwb25zZRIOCgZvcmdfaWQYASABKAkSEgoKbmV0d29ya19pZBgCIAEoCRIzCgtwZWVyX2FjY2VzcxgDIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzIosBChJNZXNoTmV0d29ya1N1bW1hcnkSEgoKbmV0d29ya19pZBgBIAEoCRIzCgtwZWVyX2FjY2VzcxgCIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzEhYKDmF0dGFjaGVkX2NvdW50GAMgASgNEhQKDG9ubGluZV9jb3VudBgEIAEoDSIxCh9MaXN0TWVzaE5ldHdvcmtTdW1tYXJpZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCSJlCiBMaXN0TWVzaE5ldHdvcmtTdW1tYXJpZXNSZXNwb25zZRIOCgZvcmdfaWQYASABKAkSMQoIbmV0d29ya3MYAiADKAsyHy5jb2Rld2lyZS52MS5NZXNoTmV0d29ya1N1bW1hcnkivgIKHUhlYXJ0YmVhdExvY2FsTWVzaFBlZXJSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRISCgpuZXR3b3JrX2lkGAIgASgJEg8KB3BlZXJfaWQYAyABKAkSEQoJbm9kZV9uYW1lGAQgASgJEjEKCXBsYWNlbWVudBgFIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hQZWVyUGxhY2VtZW50EhIKCnNlc3Npb25faWQYBiABKAkSEgoKZ2VuZXJhdGlvbhgHIAEoBBI2Cg5uZXR3b3JrX2FjY2VzcxgIIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzEi4KCHNlc3Npb25zGAkgAygLMhwuY29kZXdpcmUudjEuTWVzaFBlZXJTZXNzaW9uEhIKCmRpc2Nvbm5lY3QYCiABKAgiqAEKHkhlYXJ0YmVhdExvY2FsTWVzaFBlZXJSZXNwb25zZRI2Cg5uZXR3b3JrX2FjY2VzcxgBIAEoDjIeLmNvZGV3aXJlLnYxLk1lc2hOZXR3b3JrQWNjZXNzEjgKEGVmZmVjdGl2ZV9hY2Nlc3MYAiABKA4yHi5jb2Rld2lyZS52MS5NZXNoTmV0d29ya0FjY2VzcxIUCgxjYXBhYmlsaXRpZXMYAyADKAkibwocUG9sbExvY2FsTWVzaFBlZXJUYXNrUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDwoHcGVlcl9pZBgCIAEoCRISCgpzZXNzaW9uX2lkGAMgASgJEhoKEndhaXRfdXBfdG9fc2Vjb25kcxgEIAEoDSJNCh1Qb2xsTG9jYWxNZXNoUGVlclRhc2tSZXNwb25zZRIsCgR0YXNrGAEgASgLMh4uY29kZXdpcmUudjEuTG9jYWxNZXNoUGVlclRhc2sixQQKEUxvY2FsTWVzaFBlZXJUYXNrEg8KB3Rhc2tfaWQYASABKAkSQwoPZGVsaXZlcl9tYW5hZ2VkGAIgASgLMiguY29kZXdpcmUudjEuTG9jYWxNZXNoRGVsaXZlck1hbmFnZWRUYXNrSAASPwoNc2VuZF90ZXJtaW5hbBgDIAEoCzImLmNvZGV3aXJlLnYxLkxvY2FsTWVzaFNlbmRUZXJtaW5hbFRhc2tIABJKChNyZWFkX21hbmFnZWRfcmVjb3JkGAQgASgLMisuY29kZXdpcmUudjEuTG9jYWxNZXNoUmVhZE1hbmFnZWRSZWNvcmRUYXNrSAASPwoNZGVsaXZlcl9yZXBseRgFIAEoCzImLmNvZGV3aXJlLnYxLkxvY2FsTWVzaERlbGl2ZXJSZXBseVRhc2tIABI9CgxleGVjX2NvbW1hbmQYBiABKAsyJS5jb2Rld2lyZS52MS5Mb2NhbE1lc2hFeGVjQ29tbWFuZFRhc2tIABJBCg5sYXVuY2hfc2Vzc2lvbhgHIAEoCzInLmNvZGV3aXJlLnYxLkxvY2FsTWVzaExhdW5jaFNlc3Npb25UYXNrSAASQwoPZGVsaXZlcl9tYWlsYm94GAggASgLMiguY29kZXdpcmUudjEuTG9jYWxNZXNoRGVsaXZlck1haWxib3hUYXNrSAASPQoMcmVhZF9tYWlsYm94GAkgASgLMiUuY29kZXdpcmUudjEuTG9jYWxNZXNoUmVhZE1haWxib3hUYXNrSABCBgoEa2luZCJeChtMb2NhbE1lc2hEZWxpdmVyTWFuYWdlZFRhc2sSEgoKbWVzc2FnZV9pZBgBIAEoCRIWCg50YXJnZXRfc2Vzc2lvbhgCIAEoCRITCgtmcmFtZWRfdGV4dBgDIAEoCSJIChlMb2NhbE1lc2hTZW5kVGVybWluYWxUYXNrEhYKDnRhcmdldF9zZXNzaW9uGAEgASgJEhMKC2ZyYW1lZF90ZXh0GAIgASgJIlsKHkxvY2FsTWVzaFJlYWRNYW5hZ2VkUmVjb3JkVGFzaxISCgptZXNzYWdlX2lkGAEgASgJEhIKCnNlc3Npb25faWQYAiABKAkSEQoJZHJpdmVyX2lkGAMgASgJIkwKGUxvY2FsTWVzaERlbGl2ZXJSZXBseVRhc2sSEgoKc2Vzc2lvbl9pZBgBIAEoCRIbChNmcmFtZWRfbm90aWZpY2F0aW9uGAIgASgJIlkKGExvY2FsTWVzaEV4ZWNDb21tYW5kVGFzaxIPCgdjb21tYW5kGAEgAygJEhMKC3dvcmtpbmdfZGlyGAIgASgJEhcKD3RpbWVvdXRfc2Vjb25kcxgDIAEoDSJdChpMb2NhbE1lc2hMYXVuY2hTZXNzaW9uVGFzaxIMCgRuYW1lGAEgASgJEg8KB2NvbW1hbmQYAiADKAkSEwoLd29ya2luZ19kaXIYAyABKAkSCwoDcHR5GAQgASgIIqcCChtMb2NhbE1lc2hEZWxpdmVyTWFpbGJveFRhc2sSEgoKbWVzc2FnZV9pZBgBIAEoCRILCgNzZXEYAiABKAQSFgoOZnJvbV9wZWVyX25hbWUYAyABKAkSFwoPZnJvbV9zZXNzaW9uX2lkGAQgASgJEi0KBnN0YXR1cxgFIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hSZXBvcnRTdGF0dXMSDAoEdGV4dBgGIAEoCRJICghtZXRhZGF0YRgHIAMoCzI2LmNvZGV3aXJlLnYxLkxvY2FsTWVzaERlbGl2ZXJNYWlsYm94VGFzay5NZXRhZGF0YUVudHJ5Gi8KDU1ldGFkYXRhRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASJ5ChhMb2NhbE1lc2hSZWFkTWFpbGJveFRhc2sSDQoFbGltaXQYASABKA0SNAoNc3RhdHVzX2ZpbHRlchgCIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hSZXBvcnRTdGF0dXMSGAoQZnJvbV9wZWVyX2ZpbHRlchgDIAEoCSKsBQogQ29tcGxldGVMb2NhbE1lc2hQZWVyVGFza1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEg8KB3BlZXJfaWQYAiABKAkSEgoKc2Vzc2lvbl9pZBgDIAEoCRIPCgd0YXNrX2lkGAQgASgJEg0KBWVycm9yGAUgASgJEkUKD2RlbGl2ZXJfbWFuYWdlZBgGIAEoCzIqLmNvZGV3aXJlLnYxLkxvY2FsTWVzaERlbGl2ZXJNYW5hZ2VkUmVzdWx0SAASQQoNc2VuZF90ZXJtaW5hbBgHIAEoCzIoLmNvZGV3aXJlLnYxLkxvY2FsTWVzaFNlbmRUZXJtaW5hbFJlc3VsdEgAEkwKE3JlYWRfbWFuYWdlZF9yZWNvcmQYCCABKAsyLS5jb2Rld2lyZS52MS5Mb2NhbE1lc2hSZWFkTWFuYWdlZFJlY29yZFJlc3VsdEgAEkEKDWRlbGl2ZXJfcmVwbHkYCSABKAsyKC5jb2Rld2lyZS52MS5Mb2NhbE1lc2hEZWxpdmVyUmVwbHlSZXN1bHRIABJACgxleGVjX2NvbW1hbmQYCiABKAsyKC5jb2Rld2lyZS52MS5FeGVjTWVzaFBlZXJDb21tYW5kUmVzcG9uc2VIABJECg5sYXVuY2hfc2Vzc2lvbhgLIAEoCzIqLmNvZGV3aXJlLnYxLkxhdW5jaE1lc2hQZWVyU2Vzc2lvblJlc3BvbnNlSAASRQoPZGVsaXZlcl9tYWlsYm94GAwgASgLMiouY29kZXdpcmUudjEuTG9jYWxNZXNoRGVsaXZlck1haWxib3hSZXN1bHRIABI/CgxyZWFkX21haWxib3gYDSABKAsyJy5jb2Rld2lyZS52MS5Mb2NhbE1lc2hSZWFkTWFpbGJveFJlc3VsdEgAQggKBm91dHB1dCJcCh1Mb2NhbE1lc2hEZWxpdmVyTWFuYWdlZFJlc3VsdBISCgpzZXNzaW9uX2lkGAEgASgJEhQKDHNlc3Npb25fbmFtZRgCIAEoCRIRCglkcml2ZXJfaWQYAyABKAkiRwobTG9jYWxNZXNoU2VuZFRlcm1pbmFsUmVzdWx0EhIKCnNlc3Npb25faWQYASABKAkSFAoMc2Vzc2lvbl9uYW1lGAIgASgJIokBCiBMb2NhbE1lc2hSZWFkTWFuYWdlZFJlY29yZFJlc3VsdBINCgVmb3VuZBgBIAEoCBIsCgVzdGF0ZRgCIAEoDjIdLmNvZGV3aXJlLnYxLk1lc2hNZXNzYWdlU3RhdGUSEgoKcmVwbHlfdGV4dBgDIAEoCRIUCgxlcnJvcl9yZWFzb24YBCABKAkiMAobTG9jYWxNZXNoRGVsaXZlclJlcGx5UmVzdWx0EhEKCWRlbGl2ZXJlZBgBIAEoCCJLCh1Mb2NhbE1lc2hEZWxpdmVyTWFpbGJveFJlc3VsdBIRCglkZWxpdmVyZWQYASABKAgSFwoPYWxyZWFkeV9wcmVzZW50GAIgASgIIkoKGkxvY2FsTWVzaFJlYWRNYWlsYm94UmVzdWx0EiwKB2VudHJpZXMYASADKAsyGy5jb2Rld2lyZS52MS5NZXNoSW5ib3hFbnRyeSIjCiFDb21wbGV0ZUxvY2FsTWVzaFBlZXJUYXNrUmVzcG9uc2UqmgEKEU1lc2hOZXR3b3JrQWNjZXNzEiMKH01FU0hfTkVUV09SS19BQ0NFU1NfVU5TUEVDSUZJRUQQABIdChlNRVNIX05FVFdPUktfQUNDRVNTX1BPUlRTEAESHwobTUVTSF9ORVRXT1JLX0FDQ0VTU19NQU5BR0VEEAISIAocTUVTSF9ORVRXT1JLX0FDQ0VTU19DT01NQU5EUxADKrgBChFNZXNoUGVlclBsYWNlbWVudBIjCh9NRVNIX1BFRVJfUExBQ0VNRU5UX1VOU1BFQ0lGSUVEEAASHQoZTUVTSF9QRUVSX1BMQUNFTUVOVF9DTE9VRBABEh8KG01FU0hfUEVFUl9QTEFDRU1FTlRfSE9TVF9WTRACEiAKHE1FU0hfUEVFUl9QTEFDRU1FTlRfTE9DQUxfVk0QAxIcChhNRVNIX1BFRVJfUExBQ0VNRU5UX0hPU1QQBCr7AQoQTWVzaE1lc3NhZ2VTdGF0ZRIiCh5NRVNIX01FU1NBR0VfU1RBVEVfVU5TUEVDSUZJRUQQABIfChtNRVNIX01FU1NBR0VfU1RBVEVfQUNDRVBURUQQARIeChpNRVNIX01FU1NBR0VfU1RBVEVfUlVOTklORxACEiAKHE1FU0hfTUVTU0FHRV9TVEFURV9DT01QTEVURUQQAxIcChhNRVNIX01FU1NBR0VfU1RBVEVfRVJST1IQBBIiCh5NRVNIX01FU1NBR0VfU1RBVEVfSU5URVJSVVBURUQQBRIeChpNRVNIX01FU1NBR0VfU1RBVEVfVU5LTk9XThAGKtMBChBNZXNoUmVwb3J0U3RhdHVzEiIKHk1FU0hfUkVQT1JUX1NUQVRVU19VTlNQRUNJRklFRBAAEhsKF01FU0hfUkVQT1JUX1NUQVRVU19ET05FEAESHgoaTUVTSF9SRVBPUlRfU1RBVFVTX0JMT0NLRUQQAhIeChpNRVNIX1JFUE9SVF9TVEFUVVNfV0FJVElORxADEh8KG01FU0hfUkVQT1JUX1NUQVRVU19QUk9HUkVTUxAEEh0KGU1FU0hfUkVQT1JUX1NUQVRVU19GQUlMRUQQBTLDDAoPTWVzaFBlZXJTZXJ2aWNlElsKDUxpc3RNZXNoUGVlcnMSIS5jb2Rld2lyZS52MS5MaXN0TWVzaFBlZXJzUmVxdWVzdBoiLmNvZGV3aXJlLnYxLkxpc3RNZXNoUGVlcnNSZXNwb25zZSIDkAIBElwKD1NlbmRNZXNoTWVzc2FnZRIjLmNvZGV3aXJlLnYxLlNlbmRNZXNoTWVzc2FnZVJlcXVlc3QaJC5jb2Rld2lyZS52MS5TZW5kTWVzaE1lc3NhZ2VSZXNwb25zZRJeCg5HZXRNZXNoTWVzc2FnZRIiLmNvZGV3aXJlLnYxLkdldE1lc2hNZXNzYWdlUmVxdWVzdBojLmNvZGV3aXJlLnYxLkdldE1lc2hNZXNzYWdlUmVzcG9uc2UiA5ACARJkChBMaXN0U2VsZlNlc3Npb25zEiQuY29kZXdpcmUudjEuTGlzdFNlbGZTZXNzaW9uc1JlcXVlc3QaJS5jb2Rld2lyZS52MS5MaXN0U2VsZlNlc3Npb25zUmVzcG9uc2UiA5ACARJbCg1SZWFkU2VsZkluYm94EiEuY29kZXdpcmUudjEuUmVhZFNlbGZJbmJveFJlcXVlc3QaIi5jb2Rld2lyZS52MS5SZWFkU2VsZkluYm94UmVzcG9uc2UiA5ACARJeCg5XYWl0TWVzaEV2ZW50cxIiLmNvZGV3aXJlLnYxLldhaXRNZXNoRXZlbnRzUmVxdWVzdBojLmNvZGV3aXJlLnYxLldhaXRNZXNoRXZlbnRzUmVzcG9uc2UiA5ACARJTCgxBY2tTZWxmSW5ib3gSIC5jb2Rld2lyZS52MS5BY2tTZWxmSW5ib3hSZXF1ZXN0GiEuY29kZXdpcmUudjEuQWNrU2VsZkluYm94UmVzcG9uc2USaAoTRXhlY01lc2hQZWVyQ29tbWFuZBInLmNvZGV3aXJlLnYxLkV4ZWNNZXNoUGVlckNvbW1hbmRSZXF1ZXN0GiguY29kZXdpcmUudjEuRXhlY01lc2hQZWVyQ29tbWFuZFJlc3BvbnNlEm4KFUxhdW5jaE1lc2hQZWVyU2Vzc2lvbhIpLmNvZGV3aXJlLnYxLkxhdW5jaE1lc2hQZWVyU2Vzc2lvblJlcXVlc3QaKi5jb2Rld2lyZS52MS5MYXVuY2hNZXNoUGVlclNlc3Npb25SZXNwb25zZRJwChRHZXRNZXNoTmV0d29ya1BvbGljeRIoLmNvZGV3aXJlLnYxLkdldE1lc2hOZXR3b3JrUG9saWN5UmVxdWVzdBopLmNvZGV3aXJlLnYxLkdldE1lc2hOZXR3b3JrUG9saWN5UmVzcG9uc2UiA5ACARJ0ChdVcGRhdGVNZXNoTmV0d29ya1BvbGljeRIrLmNvZGV3aXJlLnYxLlVwZGF0ZU1lc2hOZXR3b3JrUG9saWN5UmVxdWVzdBosLmNvZGV3aXJlLnYxLlVwZGF0ZU1lc2hOZXR3b3JrUG9saWN5UmVzcG9uc2USfAoYTGlzdE1lc2hOZXR3b3JrU3VtbWFyaWVzEiwuY29kZXdpcmUudjEuTGlzdE1lc2hOZXR3b3JrU3VtbWFyaWVzUmVxdWVzdBotLmNvZGV3aXJlLnYxLkxpc3RNZXNoTmV0d29ya1N1bW1hcmllc1Jlc3BvbnNlIgOQAgEScQoWSGVhcnRiZWF0TG9jYWxNZXNoUGVlchIqLmNvZGV3aXJlLnYxLkhlYXJ0YmVhdExvY2FsTWVzaFBlZXJSZXF1ZXN0GisuY29kZXdpcmUudjEuSGVhcnRiZWF0TG9jYWxNZXNoUGVlclJlc3BvbnNlEm4KFVBvbGxMb2NhbE1lc2hQZWVyVGFzaxIpLmNvZGV3aXJlLnYxLlBvbGxMb2NhbE1lc2hQZWVyVGFza1JlcXVlc3QaKi5jb2Rld2lyZS52MS5Qb2xsTG9jYWxNZXNoUGVlclRhc2tSZXNwb25zZRJ6ChlDb21wbGV0ZUxvY2FsTWVzaFBlZXJUYXNrEi0uY29kZXdpcmUudjEuQ29tcGxldGVMb2NhbE1lc2hQZWVyVGFza1JlcXVlc3QaLi5jb2Rld2lyZS52MS5Db21wbGV0ZUxvY2FsTWVzaFBlZXJUYXNrUmVzcG9uc2VCsAEKD2NvbS5jb2Rld2lyZS52MUINTWVzaFBlZXJQcm90b1ABWkFnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvdjE7Y29kZXdpcmV2MaICA0NYWKoCC0NvZGV3aXJlLlYxygILQ29kZXdpcmVcVjHiAhdDb2Rld2lyZVxWMVxHUEJNZXRhZGF0YeoCDENvZGV3aXJlOjpWMWIGcHJvdG8z", [file_google_protobuf_timestamp]);
 
 /**
  * @generated from message codewire.v1.MeshPeerSession
@@ -158,7 +158,7 @@ export type MeshPeerMessage = Message<"codewire.v1.MeshPeerMessage"> & {
   toSessionName: string;
 
   /**
-   * "managed" or "terminal".
+   * "managed", "terminal", or "mailbox".
    *
    * @generated from field: string delivery = 10;
    */
@@ -193,6 +193,26 @@ export type MeshPeerMessage = Message<"codewire.v1.MeshPeerMessage"> & {
    * @generated from field: google.protobuf.Timestamp settled_at = 16;
    */
   settledAt?: Timestamp | undefined;
+
+  /**
+   * @generated from field: codewire.v1.MeshReportStatus status = 17;
+   */
+  status: MeshReportStatus;
+
+  /**
+   * @generated from field: map<string, string> metadata = 18;
+   */
+  metadata: { [key: string]: string };
+
+  /**
+   * @generated from field: uint64 seq = 19;
+   */
+  seq: bigint;
+
+  /**
+   * @generated from field: bool acked = 20;
+   */
+  acked: boolean;
 };
 
 /**
@@ -255,6 +275,26 @@ export type MeshInboxEntry = Message<"codewire.v1.MeshInboxEntry"> & {
    * @generated from field: google.protobuf.Timestamp updated_at = 10;
    */
   updatedAt?: Timestamp | undefined;
+
+  /**
+   * @generated from field: codewire.v1.MeshReportStatus status = 11;
+   */
+  status: MeshReportStatus;
+
+  /**
+   * @generated from field: map<string, string> metadata = 12;
+   */
+  metadata: { [key: string]: string };
+
+  /**
+   * @generated from field: uint64 seq = 13;
+   */
+  seq: bigint;
+
+  /**
+   * @generated from field: bool acked = 14;
+   */
+  acked: boolean;
 };
 
 /**
@@ -402,6 +442,29 @@ export type SendMeshMessageRequest = Message<"codewire.v1.SendMeshMessageRequest
    * @generated from field: string from_local_peer_id = 9;
    */
   fromLocalPeerId: string;
+
+  /**
+   * When true, appends a passive report into the target environment's mailbox
+   * without waking a managed turn or writing to a PTY (`delivery = "mailbox"`, #7785).
+   *
+   * @generated from field: bool report = 10;
+   */
+  report: boolean;
+
+  /**
+   * Structured status for reports (required when report=true, optional otherwise).
+   *
+   * @generated from field: codewire.v1.MeshReportStatus status = 11;
+   */
+  status: MeshReportStatus;
+
+  /**
+   * Optional bounded key=value metadata (<= 16 entries, key <= 64 B, value <= 512 B,
+   * total <= 4 KiB). Delivered to the target mailbox only; never persisted in PG.
+   *
+   * @generated from field: map<string, string> metadata = 12;
+   */
+  metadata: { [key: string]: string };
 };
 
 /**
@@ -540,7 +603,8 @@ export type ReadSelfInboxRequest = Message<"codewire.v1.ReadSelfInboxRequest"> &
   orgId: string;
 
   /**
-   * Optional session name or ID; omitted selects the sole managed conversation.
+   * Optional session name or ID; omitted selects the sole managed conversation
+   * (or environment mailbox when all_sessions is true or no managed session exists).
    *
    * @generated from field: string session_id = 2;
    */
@@ -550,6 +614,33 @@ export type ReadSelfInboxRequest = Message<"codewire.v1.ReadSelfInboxRequest"> &
    * @generated from field: uint32 limit = 3;
    */
   limit: number;
+
+  /**
+   * @generated from field: bool unread_only = 4;
+   */
+  unreadOnly: boolean;
+
+  /**
+   * @generated from field: bool all_sessions = 5;
+   */
+  allSessions: boolean;
+
+  /**
+   * @generated from field: codewire.v1.MeshReportStatus status_filter = 6;
+   */
+  statusFilter: MeshReportStatus;
+
+  /**
+   * @generated from field: string from_peer_filter = 7;
+   */
+  fromPeerFilter: string;
+
+  /**
+   * Active local peer ID when forwarded by a host-side Mesh peer bridge.
+   *
+   * @generated from field: string from_local_peer_id = 8;
+   */
+  fromLocalPeerId: string;
 };
 
 /**
@@ -577,6 +668,11 @@ export type ReadSelfInboxResponse = Message<"codewire.v1.ReadSelfInboxResponse">
    * @generated from field: repeated codewire.v1.MeshInboxEntry entries = 3;
    */
   entries: MeshInboxEntry[];
+
+  /**
+   * @generated from field: uint64 acked_through_seq = 4;
+   */
+  ackedThroughSeq: bigint;
 };
 
 /**
@@ -585,6 +681,179 @@ export type ReadSelfInboxResponse = Message<"codewire.v1.ReadSelfInboxResponse">
  */
 export const ReadSelfInboxResponseSchema: GenMessage<ReadSelfInboxResponse> = /*@__PURE__*/
   messageDesc(file_codewire_v1_mesh_peer, 13);
+
+/**
+ * @generated from message codewire.v1.WaitMeshEventsRequest
+ */
+export type WaitMeshEventsRequest = Message<"codewire.v1.WaitMeshEventsRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * Up to 32 message IDs previously sent by the caller (requires MeshMessage).
+   *
+   * @generated from field: repeated string message_ids = 2;
+   */
+  messageIds: string[];
+
+  /**
+   * When true, wakes level-triggered on unread self-inbox entries (requires SelfRead).
+   *
+   * @generated from field: bool watch_inbox = 3;
+   */
+  watchInbox: boolean;
+
+  /**
+   * When watch_inbox is true, include environment mailbox plus all self sessions.
+   *
+   * @generated from field: bool all_sessions = 4;
+   */
+  allSessions: boolean;
+
+  /**
+   * Optional specific session name or ID when watch_inbox is true.
+   *
+   * @generated from field: string session_id = 5;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: codewire.v1.MeshReportStatus status_filter = 6;
+   */
+  statusFilter: MeshReportStatus;
+
+  /**
+   * @generated from field: string from_peer_filter = 7;
+   */
+  fromPeerFilter: string;
+
+  /**
+   * Bounded server-side long-poll duration (0..=10 seconds).
+   *
+   * @generated from field: uint32 wait_up_to_seconds = 8;
+   */
+  waitUpToSeconds: number;
+
+  /**
+   * Active local peer ID when forwarded by a host-side Mesh peer bridge.
+   *
+   * @generated from field: string from_local_peer_id = 9;
+   */
+  fromLocalPeerId: string;
+};
+
+/**
+ * Describes the message codewire.v1.WaitMeshEventsRequest.
+ * Use `create(WaitMeshEventsRequestSchema)` to create a new message.
+ */
+export const WaitMeshEventsRequestSchema: GenMessage<WaitMeshEventsRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 14);
+
+/**
+ * @generated from message codewire.v1.WaitMeshEventsResponse
+ */
+export type WaitMeshEventsResponse = Message<"codewire.v1.WaitMeshEventsResponse"> & {
+  /**
+   * @generated from field: repeated codewire.v1.MeshPeerMessage settled_messages = 1;
+   */
+  settledMessages: MeshPeerMessage[];
+
+  /**
+   * @generated from field: repeated codewire.v1.MeshInboxEntry inbox_entries = 2;
+   */
+  inboxEntries: MeshInboxEntry[];
+
+  /**
+   * @generated from field: bool timed_out = 3;
+   */
+  timedOut: boolean;
+};
+
+/**
+ * Describes the message codewire.v1.WaitMeshEventsResponse.
+ * Use `create(WaitMeshEventsResponseSchema)` to create a new message.
+ */
+export const WaitMeshEventsResponseSchema: GenMessage<WaitMeshEventsResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 15);
+
+/**
+ * @generated from message codewire.v1.AckSelfInboxRequest
+ */
+export type AckSelfInboxRequest = Message<"codewire.v1.AckSelfInboxRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * Optional session scope; omitted or all_sessions=true targets the environment-wide scope.
+   *
+   * @generated from field: string session_id = 2;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: bool all_sessions = 3;
+   */
+  allSessions: boolean;
+
+  /**
+   * Individual message IDs to acknowledge out of order.
+   *
+   * @generated from field: repeated string message_ids = 4;
+   */
+  messageIds: string[];
+
+  /**
+   * Advance the monotonic ack cursor through through_seq (or current max seq when 0).
+   *
+   * @generated from field: bool ack_all = 5;
+   */
+  ackAll: boolean;
+
+  /**
+   * @generated from field: uint64 through_seq = 6;
+   */
+  throughSeq: bigint;
+
+  /**
+   * Active local peer ID when forwarded by a host-side Mesh peer bridge.
+   *
+   * @generated from field: string from_local_peer_id = 7;
+   */
+  fromLocalPeerId: string;
+};
+
+/**
+ * Describes the message codewire.v1.AckSelfInboxRequest.
+ * Use `create(AckSelfInboxRequestSchema)` to create a new message.
+ */
+export const AckSelfInboxRequestSchema: GenMessage<AckSelfInboxRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 16);
+
+/**
+ * @generated from message codewire.v1.AckSelfInboxResponse
+ */
+export type AckSelfInboxResponse = Message<"codewire.v1.AckSelfInboxResponse"> & {
+  /**
+   * @generated from field: uint64 acked_through_seq = 1;
+   */
+  ackedThroughSeq: bigint;
+
+  /**
+   * @generated from field: uint32 acked_count = 2;
+   */
+  ackedCount: number;
+};
+
+/**
+ * Describes the message codewire.v1.AckSelfInboxResponse.
+ * Use `create(AckSelfInboxResponseSchema)` to create a new message.
+ */
+export const AckSelfInboxResponseSchema: GenMessage<AckSelfInboxResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 17);
 
 /**
  * @generated from message codewire.v1.ExecMeshPeerCommandRequest
@@ -628,7 +897,7 @@ export type ExecMeshPeerCommandRequest = Message<"codewire.v1.ExecMeshPeerComman
  * Use `create(ExecMeshPeerCommandRequestSchema)` to create a new message.
  */
 export const ExecMeshPeerCommandRequestSchema: GenMessage<ExecMeshPeerCommandRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 14);
+  messageDesc(file_codewire_v1_mesh_peer, 18);
 
 /**
  * @generated from message codewire.v1.ExecMeshPeerCommandResponse
@@ -660,7 +929,7 @@ export type ExecMeshPeerCommandResponse = Message<"codewire.v1.ExecMeshPeerComma
  * Use `create(ExecMeshPeerCommandResponseSchema)` to create a new message.
  */
 export const ExecMeshPeerCommandResponseSchema: GenMessage<ExecMeshPeerCommandResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 15);
+  messageDesc(file_codewire_v1_mesh_peer, 19);
 
 /**
  * @generated from message codewire.v1.LaunchMeshPeerSessionRequest
@@ -709,7 +978,7 @@ export type LaunchMeshPeerSessionRequest = Message<"codewire.v1.LaunchMeshPeerSe
  * Use `create(LaunchMeshPeerSessionRequestSchema)` to create a new message.
  */
 export const LaunchMeshPeerSessionRequestSchema: GenMessage<LaunchMeshPeerSessionRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 16);
+  messageDesc(file_codewire_v1_mesh_peer, 20);
 
 /**
  * @generated from message codewire.v1.LaunchMeshPeerSessionResponse
@@ -726,7 +995,7 @@ export type LaunchMeshPeerSessionResponse = Message<"codewire.v1.LaunchMeshPeerS
  * Use `create(LaunchMeshPeerSessionResponseSchema)` to create a new message.
  */
 export const LaunchMeshPeerSessionResponseSchema: GenMessage<LaunchMeshPeerSessionResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 17);
+  messageDesc(file_codewire_v1_mesh_peer, 21);
 
 /**
  * @generated from message codewire.v1.GetMeshNetworkPolicyRequest
@@ -748,7 +1017,7 @@ export type GetMeshNetworkPolicyRequest = Message<"codewire.v1.GetMeshNetworkPol
  * Use `create(GetMeshNetworkPolicyRequestSchema)` to create a new message.
  */
 export const GetMeshNetworkPolicyRequestSchema: GenMessage<GetMeshNetworkPolicyRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 18);
+  messageDesc(file_codewire_v1_mesh_peer, 22);
 
 /**
  * @generated from message codewire.v1.GetMeshNetworkPolicyResponse
@@ -775,7 +1044,7 @@ export type GetMeshNetworkPolicyResponse = Message<"codewire.v1.GetMeshNetworkPo
  * Use `create(GetMeshNetworkPolicyResponseSchema)` to create a new message.
  */
 export const GetMeshNetworkPolicyResponseSchema: GenMessage<GetMeshNetworkPolicyResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 19);
+  messageDesc(file_codewire_v1_mesh_peer, 23);
 
 /**
  * @generated from message codewire.v1.UpdateMeshNetworkPolicyRequest
@@ -802,7 +1071,7 @@ export type UpdateMeshNetworkPolicyRequest = Message<"codewire.v1.UpdateMeshNetw
  * Use `create(UpdateMeshNetworkPolicyRequestSchema)` to create a new message.
  */
 export const UpdateMeshNetworkPolicyRequestSchema: GenMessage<UpdateMeshNetworkPolicyRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 20);
+  messageDesc(file_codewire_v1_mesh_peer, 24);
 
 /**
  * @generated from message codewire.v1.UpdateMeshNetworkPolicyResponse
@@ -829,7 +1098,7 @@ export type UpdateMeshNetworkPolicyResponse = Message<"codewire.v1.UpdateMeshNet
  * Use `create(UpdateMeshNetworkPolicyResponseSchema)` to create a new message.
  */
 export const UpdateMeshNetworkPolicyResponseSchema: GenMessage<UpdateMeshNetworkPolicyResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 21);
+  messageDesc(file_codewire_v1_mesh_peer, 25);
 
 /**
  * @generated from message codewire.v1.MeshNetworkSummary
@@ -861,7 +1130,7 @@ export type MeshNetworkSummary = Message<"codewire.v1.MeshNetworkSummary"> & {
  * Use `create(MeshNetworkSummarySchema)` to create a new message.
  */
 export const MeshNetworkSummarySchema: GenMessage<MeshNetworkSummary> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 22);
+  messageDesc(file_codewire_v1_mesh_peer, 26);
 
 /**
  * @generated from message codewire.v1.ListMeshNetworkSummariesRequest
@@ -878,7 +1147,7 @@ export type ListMeshNetworkSummariesRequest = Message<"codewire.v1.ListMeshNetwo
  * Use `create(ListMeshNetworkSummariesRequestSchema)` to create a new message.
  */
 export const ListMeshNetworkSummariesRequestSchema: GenMessage<ListMeshNetworkSummariesRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 23);
+  messageDesc(file_codewire_v1_mesh_peer, 27);
 
 /**
  * @generated from message codewire.v1.ListMeshNetworkSummariesResponse
@@ -900,7 +1169,7 @@ export type ListMeshNetworkSummariesResponse = Message<"codewire.v1.ListMeshNetw
  * Use `create(ListMeshNetworkSummariesResponseSchema)` to create a new message.
  */
 export const ListMeshNetworkSummariesResponseSchema: GenMessage<ListMeshNetworkSummariesResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 24);
+  messageDesc(file_codewire_v1_mesh_peer, 28);
 
 /**
  * @generated from message codewire.v1.HeartbeatLocalMeshPeerRequest
@@ -964,7 +1233,7 @@ export type HeartbeatLocalMeshPeerRequest = Message<"codewire.v1.HeartbeatLocalM
  * Use `create(HeartbeatLocalMeshPeerRequestSchema)` to create a new message.
  */
 export const HeartbeatLocalMeshPeerRequestSchema: GenMessage<HeartbeatLocalMeshPeerRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 25);
+  messageDesc(file_codewire_v1_mesh_peer, 29);
 
 /**
  * @generated from message codewire.v1.HeartbeatLocalMeshPeerResponse
@@ -991,7 +1260,7 @@ export type HeartbeatLocalMeshPeerResponse = Message<"codewire.v1.HeartbeatLocal
  * Use `create(HeartbeatLocalMeshPeerResponseSchema)` to create a new message.
  */
 export const HeartbeatLocalMeshPeerResponseSchema: GenMessage<HeartbeatLocalMeshPeerResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 26);
+  messageDesc(file_codewire_v1_mesh_peer, 30);
 
 /**
  * @generated from message codewire.v1.PollLocalMeshPeerTaskRequest
@@ -1025,7 +1294,7 @@ export type PollLocalMeshPeerTaskRequest = Message<"codewire.v1.PollLocalMeshPee
  * Use `create(PollLocalMeshPeerTaskRequestSchema)` to create a new message.
  */
 export const PollLocalMeshPeerTaskRequestSchema: GenMessage<PollLocalMeshPeerTaskRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 27);
+  messageDesc(file_codewire_v1_mesh_peer, 31);
 
 /**
  * @generated from message codewire.v1.PollLocalMeshPeerTaskResponse
@@ -1042,7 +1311,7 @@ export type PollLocalMeshPeerTaskResponse = Message<"codewire.v1.PollLocalMeshPe
  * Use `create(PollLocalMeshPeerTaskResponseSchema)` to create a new message.
  */
 export const PollLocalMeshPeerTaskResponseSchema: GenMessage<PollLocalMeshPeerTaskResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 28);
+  messageDesc(file_codewire_v1_mesh_peer, 32);
 
 /**
  * @generated from message codewire.v1.LocalMeshPeerTask
@@ -1092,6 +1361,18 @@ export type LocalMeshPeerTask = Message<"codewire.v1.LocalMeshPeerTask"> & {
      */
     value: LocalMeshLaunchSessionTask;
     case: "launchSession";
+  } | {
+    /**
+     * @generated from field: codewire.v1.LocalMeshDeliverMailboxTask deliver_mailbox = 8;
+     */
+    value: LocalMeshDeliverMailboxTask;
+    case: "deliverMailbox";
+  } | {
+    /**
+     * @generated from field: codewire.v1.LocalMeshReadMailboxTask read_mailbox = 9;
+     */
+    value: LocalMeshReadMailboxTask;
+    case: "readMailbox";
   } | { case: undefined; value?: undefined };
 };
 
@@ -1100,7 +1381,7 @@ export type LocalMeshPeerTask = Message<"codewire.v1.LocalMeshPeerTask"> & {
  * Use `create(LocalMeshPeerTaskSchema)` to create a new message.
  */
 export const LocalMeshPeerTaskSchema: GenMessage<LocalMeshPeerTask> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 29);
+  messageDesc(file_codewire_v1_mesh_peer, 33);
 
 /**
  * @generated from message codewire.v1.LocalMeshDeliverManagedTask
@@ -1127,7 +1408,7 @@ export type LocalMeshDeliverManagedTask = Message<"codewire.v1.LocalMeshDeliverM
  * Use `create(LocalMeshDeliverManagedTaskSchema)` to create a new message.
  */
 export const LocalMeshDeliverManagedTaskSchema: GenMessage<LocalMeshDeliverManagedTask> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 30);
+  messageDesc(file_codewire_v1_mesh_peer, 34);
 
 /**
  * @generated from message codewire.v1.LocalMeshSendTerminalTask
@@ -1149,7 +1430,7 @@ export type LocalMeshSendTerminalTask = Message<"codewire.v1.LocalMeshSendTermin
  * Use `create(LocalMeshSendTerminalTaskSchema)` to create a new message.
  */
 export const LocalMeshSendTerminalTaskSchema: GenMessage<LocalMeshSendTerminalTask> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 31);
+  messageDesc(file_codewire_v1_mesh_peer, 35);
 
 /**
  * @generated from message codewire.v1.LocalMeshReadManagedRecordTask
@@ -1176,7 +1457,7 @@ export type LocalMeshReadManagedRecordTask = Message<"codewire.v1.LocalMeshReadM
  * Use `create(LocalMeshReadManagedRecordTaskSchema)` to create a new message.
  */
 export const LocalMeshReadManagedRecordTaskSchema: GenMessage<LocalMeshReadManagedRecordTask> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 32);
+  messageDesc(file_codewire_v1_mesh_peer, 36);
 
 /**
  * @generated from message codewire.v1.LocalMeshDeliverReplyTask
@@ -1198,7 +1479,7 @@ export type LocalMeshDeliverReplyTask = Message<"codewire.v1.LocalMeshDeliverRep
  * Use `create(LocalMeshDeliverReplyTaskSchema)` to create a new message.
  */
 export const LocalMeshDeliverReplyTaskSchema: GenMessage<LocalMeshDeliverReplyTask> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 33);
+  messageDesc(file_codewire_v1_mesh_peer, 37);
 
 /**
  * @generated from message codewire.v1.LocalMeshExecCommandTask
@@ -1225,7 +1506,7 @@ export type LocalMeshExecCommandTask = Message<"codewire.v1.LocalMeshExecCommand
  * Use `create(LocalMeshExecCommandTaskSchema)` to create a new message.
  */
 export const LocalMeshExecCommandTaskSchema: GenMessage<LocalMeshExecCommandTask> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 34);
+  messageDesc(file_codewire_v1_mesh_peer, 38);
 
 /**
  * @generated from message codewire.v1.LocalMeshLaunchSessionTask
@@ -1257,7 +1538,81 @@ export type LocalMeshLaunchSessionTask = Message<"codewire.v1.LocalMeshLaunchSes
  * Use `create(LocalMeshLaunchSessionTaskSchema)` to create a new message.
  */
 export const LocalMeshLaunchSessionTaskSchema: GenMessage<LocalMeshLaunchSessionTask> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 35);
+  messageDesc(file_codewire_v1_mesh_peer, 39);
+
+/**
+ * @generated from message codewire.v1.LocalMeshDeliverMailboxTask
+ */
+export type LocalMeshDeliverMailboxTask = Message<"codewire.v1.LocalMeshDeliverMailboxTask"> & {
+  /**
+   * @generated from field: string message_id = 1;
+   */
+  messageId: string;
+
+  /**
+   * @generated from field: uint64 seq = 2;
+   */
+  seq: bigint;
+
+  /**
+   * @generated from field: string from_peer_name = 3;
+   */
+  fromPeerName: string;
+
+  /**
+   * @generated from field: string from_session_id = 4;
+   */
+  fromSessionId: string;
+
+  /**
+   * @generated from field: codewire.v1.MeshReportStatus status = 5;
+   */
+  status: MeshReportStatus;
+
+  /**
+   * @generated from field: string text = 6;
+   */
+  text: string;
+
+  /**
+   * @generated from field: map<string, string> metadata = 7;
+   */
+  metadata: { [key: string]: string };
+};
+
+/**
+ * Describes the message codewire.v1.LocalMeshDeliverMailboxTask.
+ * Use `create(LocalMeshDeliverMailboxTaskSchema)` to create a new message.
+ */
+export const LocalMeshDeliverMailboxTaskSchema: GenMessage<LocalMeshDeliverMailboxTask> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 40);
+
+/**
+ * @generated from message codewire.v1.LocalMeshReadMailboxTask
+ */
+export type LocalMeshReadMailboxTask = Message<"codewire.v1.LocalMeshReadMailboxTask"> & {
+  /**
+   * @generated from field: uint32 limit = 1;
+   */
+  limit: number;
+
+  /**
+   * @generated from field: codewire.v1.MeshReportStatus status_filter = 2;
+   */
+  statusFilter: MeshReportStatus;
+
+  /**
+   * @generated from field: string from_peer_filter = 3;
+   */
+  fromPeerFilter: string;
+};
+
+/**
+ * Describes the message codewire.v1.LocalMeshReadMailboxTask.
+ * Use `create(LocalMeshReadMailboxTaskSchema)` to create a new message.
+ */
+export const LocalMeshReadMailboxTaskSchema: GenMessage<LocalMeshReadMailboxTask> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 41);
 
 /**
  * @generated from message codewire.v1.CompleteLocalMeshPeerTaskRequest
@@ -1327,6 +1682,18 @@ export type CompleteLocalMeshPeerTaskRequest = Message<"codewire.v1.CompleteLoca
      */
     value: LaunchMeshPeerSessionResponse;
     case: "launchSession";
+  } | {
+    /**
+     * @generated from field: codewire.v1.LocalMeshDeliverMailboxResult deliver_mailbox = 12;
+     */
+    value: LocalMeshDeliverMailboxResult;
+    case: "deliverMailbox";
+  } | {
+    /**
+     * @generated from field: codewire.v1.LocalMeshReadMailboxResult read_mailbox = 13;
+     */
+    value: LocalMeshReadMailboxResult;
+    case: "readMailbox";
   } | { case: undefined; value?: undefined };
 };
 
@@ -1335,7 +1702,7 @@ export type CompleteLocalMeshPeerTaskRequest = Message<"codewire.v1.CompleteLoca
  * Use `create(CompleteLocalMeshPeerTaskRequestSchema)` to create a new message.
  */
 export const CompleteLocalMeshPeerTaskRequestSchema: GenMessage<CompleteLocalMeshPeerTaskRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 36);
+  messageDesc(file_codewire_v1_mesh_peer, 42);
 
 /**
  * @generated from message codewire.v1.LocalMeshDeliverManagedResult
@@ -1362,7 +1729,7 @@ export type LocalMeshDeliverManagedResult = Message<"codewire.v1.LocalMeshDelive
  * Use `create(LocalMeshDeliverManagedResultSchema)` to create a new message.
  */
 export const LocalMeshDeliverManagedResultSchema: GenMessage<LocalMeshDeliverManagedResult> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 37);
+  messageDesc(file_codewire_v1_mesh_peer, 43);
 
 /**
  * @generated from message codewire.v1.LocalMeshSendTerminalResult
@@ -1384,7 +1751,7 @@ export type LocalMeshSendTerminalResult = Message<"codewire.v1.LocalMeshSendTerm
  * Use `create(LocalMeshSendTerminalResultSchema)` to create a new message.
  */
 export const LocalMeshSendTerminalResultSchema: GenMessage<LocalMeshSendTerminalResult> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 38);
+  messageDesc(file_codewire_v1_mesh_peer, 44);
 
 /**
  * @generated from message codewire.v1.LocalMeshReadManagedRecordResult
@@ -1416,7 +1783,7 @@ export type LocalMeshReadManagedRecordResult = Message<"codewire.v1.LocalMeshRea
  * Use `create(LocalMeshReadManagedRecordResultSchema)` to create a new message.
  */
 export const LocalMeshReadManagedRecordResultSchema: GenMessage<LocalMeshReadManagedRecordResult> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 39);
+  messageDesc(file_codewire_v1_mesh_peer, 45);
 
 /**
  * @generated from message codewire.v1.LocalMeshDeliverReplyResult
@@ -1433,7 +1800,46 @@ export type LocalMeshDeliverReplyResult = Message<"codewire.v1.LocalMeshDeliverR
  * Use `create(LocalMeshDeliverReplyResultSchema)` to create a new message.
  */
 export const LocalMeshDeliverReplyResultSchema: GenMessage<LocalMeshDeliverReplyResult> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 40);
+  messageDesc(file_codewire_v1_mesh_peer, 46);
+
+/**
+ * @generated from message codewire.v1.LocalMeshDeliverMailboxResult
+ */
+export type LocalMeshDeliverMailboxResult = Message<"codewire.v1.LocalMeshDeliverMailboxResult"> & {
+  /**
+   * @generated from field: bool delivered = 1;
+   */
+  delivered: boolean;
+
+  /**
+   * @generated from field: bool already_present = 2;
+   */
+  alreadyPresent: boolean;
+};
+
+/**
+ * Describes the message codewire.v1.LocalMeshDeliverMailboxResult.
+ * Use `create(LocalMeshDeliverMailboxResultSchema)` to create a new message.
+ */
+export const LocalMeshDeliverMailboxResultSchema: GenMessage<LocalMeshDeliverMailboxResult> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 47);
+
+/**
+ * @generated from message codewire.v1.LocalMeshReadMailboxResult
+ */
+export type LocalMeshReadMailboxResult = Message<"codewire.v1.LocalMeshReadMailboxResult"> & {
+  /**
+   * @generated from field: repeated codewire.v1.MeshInboxEntry entries = 1;
+   */
+  entries: MeshInboxEntry[];
+};
+
+/**
+ * Describes the message codewire.v1.LocalMeshReadMailboxResult.
+ * Use `create(LocalMeshReadMailboxResultSchema)` to create a new message.
+ */
+export const LocalMeshReadMailboxResultSchema: GenMessage<LocalMeshReadMailboxResult> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_mesh_peer, 48);
 
 /**
  * @generated from message codewire.v1.CompleteLocalMeshPeerTaskResponse
@@ -1446,7 +1852,7 @@ export type CompleteLocalMeshPeerTaskResponse = Message<"codewire.v1.CompleteLoc
  * Use `create(CompleteLocalMeshPeerTaskResponseSchema)` to create a new message.
  */
 export const CompleteLocalMeshPeerTaskResponseSchema: GenMessage<CompleteLocalMeshPeerTaskResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_mesh_peer, 41);
+  messageDesc(file_codewire_v1_mesh_peer, 49);
 
 /**
  * MeshNetworkAccess bounds what peers on one Mesh network may do to each other
@@ -1571,6 +1977,49 @@ export const MeshMessageStateSchema: GenEnum<MeshMessageState> = /*@__PURE__*/
   enumDesc(file_codewire_v1_mesh_peer, 2);
 
 /**
+ * Structured status for passive worker-to-coordinator reports (`cw report`, #7785).
+ *
+ * @generated from enum codewire.v1.MeshReportStatus
+ */
+export enum MeshReportStatus {
+  /**
+   * @generated from enum value: MESH_REPORT_STATUS_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: MESH_REPORT_STATUS_DONE = 1;
+   */
+  DONE = 1,
+
+  /**
+   * @generated from enum value: MESH_REPORT_STATUS_BLOCKED = 2;
+   */
+  BLOCKED = 2,
+
+  /**
+   * @generated from enum value: MESH_REPORT_STATUS_WAITING = 3;
+   */
+  WAITING = 3,
+
+  /**
+   * @generated from enum value: MESH_REPORT_STATUS_PROGRESS = 4;
+   */
+  PROGRESS = 4,
+
+  /**
+   * @generated from enum value: MESH_REPORT_STATUS_FAILED = 5;
+   */
+  FAILED = 5,
+}
+
+/**
+ * Describes the enum codewire.v1.MeshReportStatus.
+ */
+export const MeshReportStatusSchema: GenEnum<MeshReportStatus> = /*@__PURE__*/
+  enumDesc(file_codewire_v1_mesh_peer, 3);
+
+/**
  * MeshPeerService provides peer discovery, managed agent messaging, and
  * policy-gated peer commands across environments on one Codewire Mesh network
  * (#7478). Sandbox callers authenticate via `/codewire/run/cw-api.sock`
@@ -1626,7 +2075,8 @@ export const MeshPeerService: GenService<{
     output: typeof ListSelfSessionsResponseSchema;
   },
   /**
-   * Reads the inbox of one managed conversation inside the calling sandbox.
+   * Reads the inbox of one managed conversation (or environment passive mailbox)
+   * inside the calling sandbox.
    *
    * @generated from rpc codewire.v1.MeshPeerService.ReadSelfInbox
    */
@@ -1634,6 +2084,28 @@ export const MeshPeerService: GenService<{
     methodKind: "unary";
     input: typeof ReadSelfInboxRequestSchema;
     output: typeof ReadSelfInboxResponseSchema;
+  },
+  /**
+   * Bounded long-poll (0..=10s) waiting level-triggered for either settled
+   * messages (max 32, single-sender isolation) or unread self-inbox entries (#7785).
+   *
+   * @generated from rpc codewire.v1.MeshPeerService.WaitMeshEvents
+   */
+  waitMeshEvents: {
+    methodKind: "unary";
+    input: typeof WaitMeshEventsRequestSchema;
+    output: typeof WaitMeshEventsResponseSchema;
+  },
+  /**
+   * Explicitly acknowledges self-inbox entries by message ID or advances the
+   * monotonic unread cursor (#7785). Never auto-acks on read.
+   *
+   * @generated from rpc codewire.v1.MeshPeerService.AckSelfInbox
+   */
+  ackSelfInbox: {
+    methodKind: "unary";
+    input: typeof AckSelfInboxRequestSchema;
+    output: typeof AckSelfInboxResponseSchema;
   },
   /**
    * Runs a bounded non-interactive command on a peer when effective access is

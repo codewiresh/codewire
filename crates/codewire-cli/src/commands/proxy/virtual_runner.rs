@@ -775,4 +775,18 @@ impl DaemonService for VirtualDaemonRpc {
     ) -> Result<Response<daemon_v1::ReadlinkResponse>, Status> {
         Err(Status::unimplemented("virtual proxy daemon"))
     }
+
+    async fn append_mesh_mailbox(
+        &self,
+        _request: Request<daemon_v1::AppendMeshMailboxRequest>,
+    ) -> Result<Response<daemon_v1::AppendMeshMailboxResponse>, Status> {
+        Err(Status::unimplemented("virtual proxy daemon"))
+    }
+
+    async fn read_mesh_mailbox(
+        &self,
+        _request: Request<daemon_v1::ReadMeshMailboxRequest>,
+    ) -> Result<Response<daemon_v1::ReadMeshMailboxResponse>, Status> {
+        Err(Status::unimplemented("virtual proxy daemon"))
+    }
 }

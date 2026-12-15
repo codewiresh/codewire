@@ -6,6 +6,7 @@
 //! between the requesting RPC and the active host-side Mesh peer bridge.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,8 @@ pub(in crate::api::mesh_peer) struct LocalTargetMessage {
     pub(in crate::api::mesh_peer) notify_sender_session: String,
     pub(in crate::api::mesh_peer) delivery: String,
     pub(in crate::api::mesh_peer) state: String,
+    pub(in crate::api::mesh_peer) report_status: String,
+    pub(in crate::api::mesh_peer) seq: u64,
     pub(in crate::api::mesh_peer) fingerprint_sha256: String,
     pub(in crate::api::mesh_peer) hop_count: i32,
     pub(in crate::api::mesh_peer) reply_delivered: bool,
@@ -107,6 +110,9 @@ impl LocalTargetMessage {
             hop_count: u32::try_from(self.hop_count).unwrap_or(0),
             created_at: Some(timestamp_from_dt(self.created_at)).into(),
             settled_at: self.settled_at.map(timestamp_from_dt).into(),
+            status: crate::api::mesh_peer::mailbox::report_status_to_proto(&self.report_status)
+                .into(),
+            seq: self.seq,
             ..Default::default()
         }
     }
@@ -128,12 +134,15 @@ struct HubInner {
     local_sender_sql_idempotency: HashMap<(String, String, String), String>,
     /// Sliding 60-second send timestamps per `peer_id` for rate-limiting.
     send_timestamps: HashMap<String, VecDeque<Instant>>,
+    /// Per-target inbox arrival wakeups for `WaitMeshEvents`.
+    inbox_wakes: HashMap<String, Arc<Notify>>,
 }
 
 #[derive(Clone)]
 pub struct LocalMeshPeerHub {
     inner: Arc<Mutex<HubInner>>,
     offline_after: Duration,
+    next_seq: Arc<AtomicU64>,
 }
 
 impl Default for LocalMeshPeerHub {
@@ -151,6 +160,50 @@ impl LocalMeshPeerHub {
         Self {
             inner: Arc::new(Mutex::new(HubInner::default())),
             offline_after,
+            next_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub(in crate::api::mesh_peer) fn alloc_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(in crate::api::mesh_peer) fn max_seq_for_target(&self, target_peer_id: &str) -> u64 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .local_messages
+            .values()
+            .filter(|m| m.to_peer_id == target_peer_id)
+            .map(|m| m.seq)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(in crate::api::mesh_peer) fn inbox_wake_for(&self, peer_id: &str) -> Arc<Notify> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .inbox_wakes
+            .entry(peer_id.to_owned())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    pub(in crate::api::mesh_peer) fn notify_inbox(&self, peer_id: &str) {
+        let wake = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.inbox_wakes.get(peer_id).cloned()
+        };
+        if let Some(wake) = wake {
+            wake.notify_waiters();
         }
     }
 

@@ -990,6 +990,10 @@ stub_guest_daemon!(
         -> codewire_daemon_proto::daemon::v1::OperationStatus,
     readlink(codewire_daemon_proto::daemon::v1::ReadlinkRequest)
         -> codewire_daemon_proto::daemon::v1::ReadlinkResponse,
+    append_mesh_mailbox(codewire_daemon_proto::daemon::v1::AppendMeshMailboxRequest)
+        -> codewire_daemon_proto::daemon::v1::AppendMeshMailboxResponse,
+    read_mesh_mailbox(codewire_daemon_proto::daemon::v1::ReadMeshMailboxRequest)
+        -> codewire_daemon_proto::daemon::v1::ReadMeshMailboxResponse,
 );
 
 async fn answer_daemon_grpc_tunnel(
