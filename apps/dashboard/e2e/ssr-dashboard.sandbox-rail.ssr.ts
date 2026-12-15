@@ -1656,3 +1656,209 @@ test("sidebar more menu Edit Sandbox loads settings cleanly for both active and 
     `/example-org/${otherId}/_fragments/sandbox-settings`,
   ]);
 });
+
+test("persistent shell preloads on hover, swaps only main while keeping sidebar mounted, and restores Back from SWR cache (#7903)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const shellNavJs = readFileSync(new URL("../../../packages/codewire-design/shell-nav.js", import.meta.url), "utf8");
+  const fetched: Array<{ path: string; shellHeader: string | null }> = [];
+
+  const renderPage = (title: string, route: string, heading: string, orgSlug = "example-org", extra = "") => `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="cw-shell-swap" content="1">
+    <title>${title}</title>
+    <script src="/__test__/shell-nav.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="${route}">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false">
+      <aside class="cw-sidebar-slot">
+        <nav class="cw-sidebar" data-account-id="acct-1">
+          <section data-rail-slug="${orgSlug}">
+            <a href="/example-org/members/">Members</a>
+            <a href="/example-org/snapshots/">Snapshots</a>
+            <a href="/example-org/billing/">Billing</a>
+            <a href="/other-org/members/">Other Org</a>
+            <form action="/settings/_actions/sign-out" method="post" data-sign-out><button type="submit">Sign out</button></form>
+          </section>
+        </nav>
+      </aside>
+      <main class="cw-main"><h1>${heading}</h1>${extra}</main>
+    </div>
+  </body>
+</html>`;
+
+  await page.route(`${origin}/__test__/shell-nav.js`, (route) =>
+    route.fulfill({ status: 200, contentType: "application/javascript", body: shellNavJs }));
+  await page.route(`${origin}/example-org/members/`, (route) => {
+    fetched.push({ path: "/example-org/members/", shellHeader: route.request().headers()["x-codewire-shell"] ?? null });
+    return route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      headers: { "x-codewire-shell-swap": "1" },
+      body: renderPage("Members · Codewire", "org-members", "Members"),
+    });
+  });
+  await page.route(`${origin}/example-org/snapshots/`, (route) => {
+    fetched.push({ path: "/example-org/snapshots/", shellHeader: route.request().headers()["x-codewire-shell"] ?? null });
+    return route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      headers: { "x-codewire-shell-swap": "1" },
+      body: renderPage("Snapshots · Codewire", "org-snapshots", "Snapshots"),
+    });
+  });
+
+  await page.goto(`${origin}/example-org/members/`, { waitUntil: "domcontentloaded" });
+  await expect(page.locator("main.cw-main h1")).toHaveText("Members");
+  await page.evaluate(() => {
+    Object.assign(window, {
+      __shellMarker: "alive",
+      __initialSidebar: document.querySelector(".cw-sidebar-slot"),
+      __afterSwapTargets: [] as string[],
+    });
+    document.addEventListener("htmx:afterSwap", (event) => {
+      const target = event.target instanceof Element ? event.target.tagName.toLowerCase() : "";
+      (window as unknown as { __afterSwapTargets: string[] }).__afterSwapTargets.push(target);
+    });
+  });
+
+  // Hover prefetches Snapshots once with X-Codewire-Shell: 1.
+  await page.getByRole("link", { name: "Snapshots" }).hover();
+  await expect.poll(() => fetched.filter((f) => f.path === "/example-org/snapshots/").length).toBe(1);
+  expect(fetched.find((f) => f.path === "/example-org/snapshots/")?.shellHeader).toBe("1");
+
+  // Click swaps immediately from cache with 0 additional fetches and preserves sidebar identity.
+  const countBeforeClick = fetched.length;
+  await page.getByRole("link", { name: "Snapshots" }).click();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Snapshots");
+  await expect(page).toHaveTitle("Snapshots · Codewire");
+  expect(fetched.length).toBe(countBeforeClick);
+  const preserved = await page.evaluate(() => {
+    const w = window as unknown as { __shellMarker?: string; __initialSidebar?: Element | null; __afterSwapTargets?: string[] };
+    return {
+      marker: w.__shellMarker,
+      sameSidebar: document.querySelector(".cw-sidebar-slot") === w.__initialSidebar,
+      route: document.body.dataset.route,
+      active: document.querySelector('.cw-sidebar-slot a[href="/example-org/snapshots/"]')?.getAttribute("aria-current"),
+      afterSwapTargets: w.__afterSwapTargets,
+    };
+  });
+  expect(preserved).toEqual({
+    marker: "alive",
+    sameSidebar: true,
+    route: "org-snapshots",
+    active: "page",
+    afterSwapTargets: ["main"],
+  });
+
+  // Back restores Members from SWR cache without full document reload.
+  await page.goBack();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Members");
+  const afterBack = await page.evaluate(() => {
+    const w = window as unknown as { __shellMarker?: string; __initialSidebar?: Element | null };
+    return {
+      marker: w.__shellMarker,
+      sameSidebar: document.querySelector(".cw-sidebar-slot") === w.__initialSidebar,
+    };
+  });
+  expect(afterBack).toEqual({ marker: "alive", sameSidebar: true });
+});
+
+test("persistent shell falls back to native navigation on CSP-divergent Billing and cross-org pages (#7903)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const shellNavJs = readFileSync(new URL("../../../packages/codewire-design/shell-nav.js", import.meta.url), "utf8");
+
+  const renderPage = (title: string, heading: string, orgSlug: string, shellMeta = true, actor = "acct-1") => `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    ${shellMeta ? '<meta name="cw-shell-swap" content="1">' : ""}
+    <title>${title}</title>
+    <script src="/__test__/shell-nav.js" defer></script>
+  </head>
+  <body class="cw-body">
+    <div class="cw-app" data-dashboard-app>
+      <aside class="cw-sidebar-slot">
+        <nav class="cw-sidebar"${actor ? ` data-account-id="${actor}"` : ""}>
+          <section data-rail-slug="${orgSlug}">
+            <a href="/example-org/members/">Members</a>
+            <a href="/example-org/snapshots/">Snapshots</a>
+            <a href="/example-org/billing/">Billing</a>
+            <a href="/other-org/members/">Other Org</a>
+          </section>
+        </nav>
+      </aside>
+      <main class="cw-main"><h1>${heading}</h1></main>
+    </div>
+  </body>
+</html>`;
+
+  let snapshotsStatus = 200;
+  await page.route(`${origin}/__test__/shell-nav.js`, (route) =>
+    route.fulfill({ status: 200, contentType: "application/javascript", body: shellNavJs }));
+  await page.route(`${origin}/example-org/members/`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    headers: { "x-codewire-shell-swap": "1" },
+    body: renderPage("Members", "Members", "example-org", true),
+  }));
+  await page.route(`${origin}/example-org/snapshots/`, (route) => {
+    if (snapshotsStatus === 401) {
+      return route.fulfill({ status: 401, contentType: "text/html; charset=utf-8", body: "<h1>Sign in required</h1>" });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      headers: { "x-codewire-shell-swap": "1" },
+      body: renderPage("Snapshots", "Snapshots", "example-org", true),
+    });
+  });
+  // Billing omits both meta and x-codewire-shell-swap (Stripe CSP boundary).
+  await page.route(`${origin}/example-org/billing/`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: renderPage("Billing", "Billing", "example-org", false),
+  }));
+  // Different organization carries x-codewire-shell-swap: 1 but different data-rail-slug.
+  await page.route(`${origin}/other-org/members/`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    headers: { "x-codewire-shell-swap": "1" },
+    body: renderPage("Other Members", "Other Members", "other-org", true),
+  }));
+
+  await page.goto(`${origin}/example-org/members/`, { waitUntil: "domcontentloaded" });
+  await page.evaluate(() => Object.assign(window, { __shellMarker: "initial" }));
+  await page.getByRole("link", { name: "Billing" }).click();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Billing");
+  // Hard navigation cleared the prior window marker.
+  expect(await page.evaluate(() => (window as unknown as { __shellMarker?: string }).__shellMarker)).toBeUndefined();
+
+  // On CSP-divergent Billing (no cw-shell-swap meta), shell-nav.js must NOT
+  // activate or soft-swap strict-CSP pages into Billing's relaxed CSP document.
+  await page.evaluate(() => Object.assign(window, { __billingMarker: "relaxed" }));
+  await page.getByRole("link", { name: "Members" }).click();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Members");
+  expect(await page.evaluate(() => (window as unknown as { __billingMarker?: string }).__billingMarker)).toBeUndefined();
+
+  // Cross-org link triggers native navigation.
+  await page.evaluate(() => Object.assign(window, { __shellMarker: "initial" }));
+  await page.getByRole("link", { name: "Other Org" }).click();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Other Members");
+  expect(await page.evaluate(() => (window as unknown as { __shellMarker?: string }).__shellMarker)).toBeUndefined();
+
+  // Background SWR revalidation receiving 401 evicts cache and forces native navigation.
+  await page.goto(`${origin}/example-org/members/`, { waitUntil: "domcontentloaded" });
+  await page.getByRole("link", { name: "Snapshots" }).click();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Snapshots");
+  await page.goBack();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Members");
+  // Mark cache stale via SSE live event, revoke session (401), then click Snapshots.
+  await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
+  snapshotsStatus = 401;
+  await page.getByRole("link", { name: "Snapshots" }).click();
+  await expect(page.locator("h1")).toHaveText("Sign in required");
+});

@@ -16,6 +16,12 @@ use crate::{
 
 pub(crate) const HTMX_REQUEST: &str = "hx-request";
 const HTMX_REDIRECT: &str = "hx-redirect";
+/// Advertised strictly on HTTP 200 console pages rendered with the default
+/// strict CSP, a non-empty `data-account-id`, and without `hx-history="false"`,
+/// telling `shell-nav.js` it is safe to soft-swap `<main class="cw-main">` into
+/// the persistent app shell.
+const SHELL_SWAP_HEADER: &str = "x-codewire-shell-swap";
+const SHELL_SWAP_META: &str = r#"<meta name="cw-shell-swap" content="1">"#;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'";
 const PUBLIC_DEMO_FRAME_ORIGINS: &str = "https://app.cal.com https://cal.com";
 const PUBLIC_HOME_FRAME_ORIGINS: &str =
@@ -57,7 +63,7 @@ pub(crate) fn render_terminal_page(
 }
 
 pub(crate) fn render_page(template: impl Template) -> Response {
-    render_template(StatusCode::OK, template)
+    render_template_with_shell_swap(StatusCode::OK, template, true)
 }
 
 /// Public marketing pages share the booking dialog, which hosts Cal.com's
@@ -65,7 +71,7 @@ pub(crate) fn render_page(template: impl Template) -> Response {
 /// `'self'`; only `frame-src` adds Cal.com on these pages.
 pub(crate) fn render_public_page(template: impl Template) -> Response {
     with_frame_policy(
-        render_page(template),
+        render_template(StatusCode::OK, template),
         StatusCode::OK,
         PUBLIC_DEMO_FRAME_ORIGINS,
     )
@@ -75,7 +81,7 @@ pub(crate) fn render_public_page(template: impl Template) -> Response {
 /// `youtube-nocookie.com` alongside the booking dialog.
 pub(crate) fn render_public_home_page(template: impl Template) -> Response {
     with_frame_policy(
-        render_page(template),
+        render_template(StatusCode::OK, template),
         StatusCode::OK,
         PUBLIC_HOME_FRAME_ORIGINS,
     )
@@ -107,6 +113,7 @@ fn with_frame_policy(mut response: Response, status: StatusCode, frame_origins: 
             .headers_mut()
             .insert(header::CONTENT_SECURITY_POLICY, policy);
     }
+    response.headers_mut().remove(SHELL_SWAP_HEADER);
     response
 }
 
@@ -120,7 +127,7 @@ pub(crate) fn render_credential_settings_page_with_channels(
     template: impl Template,
     assistant_channels: bool,
 ) -> Response {
-    let mut response = render_page(template);
+    let mut response = render_template(StatusCode::OK, template);
     if response.status() == StatusCode::OK {
         // Chromium applies the initiating document's form-action policy to
         // the native authorization POST's cross-origin redirect chain as well.
@@ -139,6 +146,7 @@ pub(crate) fn render_credential_settings_page_with_channels(
             HeaderValue::from_str(&policy).expect("static credential form policy"),
         );
     }
+    response.headers_mut().remove(SHELL_SWAP_HEADER);
     response
 }
 
@@ -166,6 +174,7 @@ pub(crate) fn render_account_settings_page(
                 .insert(header::CONTENT_SECURITY_POLICY, policy);
         }
     }
+    response.headers_mut().remove(SHELL_SWAP_HEADER);
     response
 }
 
@@ -211,7 +220,7 @@ pub(crate) fn with_billing_referrer_policy(mut response: Response) -> Response {
 }
 
 pub(crate) fn render_billing_page(template: impl Template) -> Response {
-    let mut response = with_billing_referrer_policy(render_page(template));
+    let mut response = with_billing_referrer_policy(render_template(StatusCode::OK, template));
     if response.status() == StatusCode::OK {
         let mut policy = BILLING_POLICY
             .iter()
@@ -225,6 +234,7 @@ pub(crate) fn render_billing_page(template: impl Template) -> Response {
             HeaderValue::from_str(&policy).expect("static billing policy"),
         );
     }
+    response.headers_mut().remove(SHELL_SWAP_HEADER);
     response
 }
 
@@ -251,6 +261,7 @@ pub(crate) fn render_updates_page(
                 .insert(header::CONTENT_SECURITY_POLICY, policy);
         }
     }
+    response.headers_mut().remove(SHELL_SWAP_HEADER);
     response
 }
 
@@ -281,6 +292,7 @@ pub(crate) fn with_analytics_policy(
             .headers_mut()
             .insert(header::CONTENT_SECURITY_POLICY, policy);
     }
+    response.headers_mut().remove(SHELL_SWAP_HEADER);
     response
 }
 
@@ -292,8 +304,16 @@ pub(crate) fn render_page_with_connect_origin(
 }
 
 pub(crate) fn render_template(status: StatusCode, template: impl Template) -> Response {
+    render_template_with_shell_swap(status, template, false)
+}
+
+fn render_template_with_shell_swap(
+    status: StatusCode,
+    template: impl Template,
+    allow_shell_swap: bool,
+) -> Response {
     match template.render() {
-        Ok(body) => html_response(status, body, None),
+        Ok(body) => html_response_with_options(status, body, None, None, allow_shell_swap),
         Err(_) => render_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "The dashboard could not be rendered.",
@@ -449,7 +469,29 @@ fn html_response_with_terminal_styles(
     connect_origin: Option<&str>,
     nonce: Option<&TerminalStyleNonce>,
 ) -> Response {
-    let body = crate::assets::versioned(&body).unwrap_or(body);
+    html_response_with_options(status, body, connect_origin, nonce, false)
+}
+
+fn html_response_with_options(
+    status: StatusCode,
+    body: String,
+    connect_origin: Option<&str>,
+    nonce: Option<&TerminalStyleNonce>,
+    allow_shell_swap: bool,
+) -> Response {
+    let mut body = crate::assets::versioned(&body).unwrap_or(body);
+    let shell_swappable = allow_shell_swap
+        && status == StatusCode::OK
+        && connect_origin.is_none()
+        && nonce.is_none()
+        && body.contains("data-dashboard-app")
+        && body.contains(r#"<main class="cw-main">"#)
+        && body.contains(r#"data-account-id=""#)
+        && body.contains("</head>")
+        && !body.contains(r#"hx-history="false""#);
+    if shell_swappable {
+        body = body.replacen("</head>", &format!("  {SHELL_SWAP_META}\n  </head>"), 1);
+    }
     let mut response = (
         status,
         [
@@ -461,6 +503,11 @@ fn html_response_with_terminal_styles(
         body,
     )
         .into_response();
+    if shell_swappable {
+        response
+            .headers_mut()
+            .insert(SHELL_SWAP_HEADER, HeaderValue::from_static("1"));
+    }
     let mut policy = connect_origin.map_or_else(
         || CONTENT_SECURITY_POLICY.to_owned(),
         |origin| {
@@ -765,5 +812,100 @@ mod tests {
         let response = redirect("/dashboard".to_owned(), &HeaderMap::new());
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[tokio::test]
+    async fn shell_swap_header_is_emitted_only_for_default_csp_console_documents() {
+        use http_body_util::BodyExt as _;
+
+        #[derive(Template)]
+        #[template(
+            source = r#"<html><head><title>Console</title></head><body><div data-dashboard-app><nav data-account-id="acct-1"></nav><main class="cw-main">OK</main></div></body></html>"#,
+            ext = "html"
+        )]
+        struct ConsolePage;
+
+        #[derive(Template)]
+        #[template(
+            source = r#"<html><head><title>NoActor</title></head><body><div data-dashboard-app><main class="cw-main">OK</main></div></body></html>"#,
+            ext = "html"
+        )]
+        struct MissingActorPage;
+
+        #[derive(Template)]
+        #[template(
+            source = r#"<html><head><title>Secret</title></head><body hx-history="false"><div data-dashboard-app><nav data-account-id="acct-1"></nav><main class="cw-main">Secret</main></div></body></html>"#,
+            ext = "html"
+        )]
+        struct OneTimeKeyPage;
+
+        #[derive(Template)]
+        #[template(source = r#"<section>Fragment</section>"#, ext = "html")]
+        struct Fragment;
+
+        // Standard console page with default strict CSP and non-empty actor opts in.
+        let standard = render_page(ConsolePage);
+        assert_eq!(
+            standard
+                .headers()
+                .get(SHELL_SWAP_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let standard_body = String::from_utf8(
+            standard
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(standard_body.contains(SHELL_SWAP_META));
+
+        // Missing actor, one-time secret/API key pages, partial fragments,
+        // error statuses, and every CSP-divergent page must never advertise
+        // shell-swap in either header or meta tag.
+        let nonce = TerminalStyleNonce::new();
+        for excluded in [
+            render_page(MissingActorPage),
+            render_page(OneTimeKeyPage),
+            render_page(Fragment),
+            render_template(StatusCode::UNPROCESSABLE_ENTITY, ConsolePage),
+            render_billing_page(ConsolePage),
+            render_account_settings_page(StatusCode::OK, ConsolePage),
+            render_credential_settings_page(ConsolePage),
+            render_credential_settings_page_with_channels(ConsolePage, true),
+            render_terminal_page(ConsolePage, "wss://codewire.test", &nonce),
+            render_page_with_connect_origin(ConsolePage, "wss://codewire.test"),
+            render_public_page(ConsolePage),
+            render_public_home_page(ConsolePage),
+            render_updates_page(StatusCode::OK, ConsolePage, Some("https://media.test")),
+            with_analytics_policy(
+                render_template(StatusCode::OK, ConsolePage),
+                StatusCode::OK,
+                "https://analytics.test",
+            ),
+        ] {
+            assert!(
+                excluded.headers().get(SHELL_SWAP_HEADER).is_none(),
+                "CSP-divergent or non-cacheable response must not emit {SHELL_SWAP_HEADER}"
+            );
+            let body = String::from_utf8(
+                excluded
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                !body.contains(SHELL_SWAP_META),
+                "CSP-divergent or non-cacheable response must not emit {SHELL_SWAP_META}"
+            );
+        }
     }
 }
