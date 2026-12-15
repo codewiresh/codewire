@@ -1984,11 +1984,30 @@ pub(crate) async fn wait_agent_message(
         return Err(not_a_managed_message(&message_id));
     }
     let Some((environment, dir)) = find_message(&message_id)? else {
-        if native_host::recover_and_wait(globals, &message_id, timeout, output).await? {
+        if native_host::recover_and_wait(
+            globals,
+            &message_id,
+            expected_environment,
+            timeout,
+            output,
+        )
+        .await?
+        {
             return Ok(());
         }
         return Err(not_a_managed_message(&message_id));
     };
+    if let Some(expected) = expected_environment {
+        let matches = if uuid::Uuid::parse_str(expected).is_ok() {
+            environment.id.eq_ignore_ascii_case(expected)
+        } else {
+            environment.name == expected || environment.id == expected
+        };
+        anyhow::ensure!(
+            matches,
+            "selected platform or environment differs from saved managed message"
+        );
+    }
     let (record, end) = wait_for_message(&environment, &dir, &message_id, timeout).await?;
     print_message_result(&record, output)?;
     match wait_failure(&record, &end).or_else(|| message_failure(&record)) {

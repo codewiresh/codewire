@@ -537,6 +537,7 @@ async fn try_handle_sandbox_msg_with(
             &client,
             &self_ctx.org_id,
             &message.message_id,
+            None,
             DEFAULT_WAIT_TIMEOUT,
         )
         .await?;
@@ -552,6 +553,18 @@ pub(crate) async fn try_handle_sandbox_wait(
     args: &WaitArgs,
 ) -> anyhow::Result<bool> {
     try_handle_sandbox_wait_with(globals, args, &OsEnv).await
+}
+
+fn mesh_message_matches_environment(message: &MeshPeerMessage, expected: &str) -> bool {
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    if uuid::Uuid::parse_str(expected).is_ok() {
+        message.to_peer_id.eq_ignore_ascii_case(expected)
+    } else {
+        message.to_peer_name == expected || message.to_peer_id == expected
+    }
 }
 
 async fn try_handle_sandbox_wait_with(
@@ -589,6 +602,17 @@ async fn try_handle_sandbox_wait_with(
         "cannot wait on more than {} message IDs at once",
         super::report_types::MAX_WAIT_ANY_MESSAGES
     );
+    anyhow::ensure!(
+        args.session.is_none() && args.retired_session.is_empty(),
+        "a message ID already names its session; run `cw wait --message {}` without --session",
+        message_ids[0]
+    );
+    let expected_environment = super::flat::select_environment(
+        "wait",
+        args.environment.clone(),
+        args.in_environment.clone(),
+        &[],
+    )?;
     let timeout = codewire_client::parse_duration(&args.timeout).unwrap_or(DEFAULT_WAIT_TIMEOUT);
     let client = build_platform_client(&platform)?;
     if args.any || message_ids.len() > 1 {
@@ -598,7 +622,10 @@ async fn try_handle_sandbox_wait_with(
                 let client = client.clone();
                 let org_id = self_ctx.org_id.clone();
                 let id = id.clone();
-                Box::pin(async move { wait_for_mesh_message(&client, &org_id, &id, timeout).await })
+                let expected = expected_environment.clone();
+                Box::pin(async move {
+                    wait_for_mesh_message(&client, &org_id, &id, expected.as_deref(), timeout).await
+                })
             })
             .collect();
         let (settled, _idx, _rest) = futures::future::select_all(futures).await;
@@ -606,8 +633,14 @@ async fn try_handle_sandbox_wait_with(
         render_mesh_message(&message, args.output)?;
         return Ok(true);
     }
-    let message =
-        wait_for_mesh_message(&client, &self_ctx.org_id, &message_ids[0], timeout).await?;
+    let message = wait_for_mesh_message(
+        &client,
+        &self_ctx.org_id,
+        &message_ids[0],
+        expected_environment.as_deref(),
+        timeout,
+    )
+    .await?;
     render_mesh_message(&message, args.output)?;
     Ok(true)
 }
@@ -616,6 +649,7 @@ async fn wait_for_mesh_message(
     client: &codewire_client::CodewireClient,
     org_id: &str,
     message_id: &str,
+    expected_environment: Option<&str>,
     timeout: Duration,
 ) -> anyhow::Result<MeshPeerMessage> {
     let deadline = Instant::now() + timeout;
@@ -636,6 +670,12 @@ async fn wait_for_mesh_message(
             .message
             .into_option()
             .ok_or_else(|| anyhow::anyhow!("server returned empty Mesh message response"))?;
+        if let Some(expected) = expected_environment {
+            anyhow::ensure!(
+                mesh_message_matches_environment(&message, expected),
+                "selected platform or environment differs from saved managed message"
+            );
+        }
         let state = message
             .state
             .as_known()

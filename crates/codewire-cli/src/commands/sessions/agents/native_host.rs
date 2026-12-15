@@ -923,6 +923,7 @@ pub(super) async fn wait(
 pub(super) async fn recover_and_wait(
     globals: &Globals,
     message_id: &str,
+    expected_environment: Option<&str>,
     timeout: Duration,
     output: OutputFormat,
 ) -> anyhow::Result<bool> {
@@ -930,15 +931,17 @@ pub(super) async fn recover_and_wait(
         return Ok(false);
     }
     let paths = ResolvePaths::from_env(&OsEnv)?;
-    if selected_host_environment()?.is_some() {
-        return Ok(false);
+    if expected_environment.is_none() {
+        if selected_host_environment()?.is_some() {
+            return Ok(false);
+        }
+        if let Ok(current) = config::current_target(&paths.mesh_data_dir)
+            && current.kind != "local"
+        {
+            return Ok(false);
+        }
     }
-    if let Ok(current) = config::current_target(&paths.mesh_data_dir)
-        && current.kind != "local"
-    {
-        return Ok(false);
-    }
-    let target = resolve_environment_session_target(globals, None).await?;
+    let target = resolve_environment_session_target(globals, expected_environment).await?;
     if !matches!(target, EnvironmentSessionTarget::NativeLocal { .. }) {
         return Ok(false);
     }

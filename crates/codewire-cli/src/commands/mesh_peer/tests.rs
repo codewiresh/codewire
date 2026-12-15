@@ -622,3 +622,159 @@ fn mesh_message_json_pins_canonical_snake_case_key_set() {
         ))
     );
 }
+
+#[tokio::test]
+async fn sandbox_wait_message_validates_expected_environment_match_and_mismatch() {
+    use axum::{Router, routing::get};
+    use clap::Parser as _;
+    use codewire_proto::codewire::v1 as proto;
+    use connectrpc::{RequestContext, Router as ConnectRouter, handler_fn};
+    use tokio::net::UnixListener;
+
+    use crate::commands::{Cli, Command};
+    use crate::config::MapEnv;
+    use crate::sandbox_api_client::SANDBOX_API_SOCKET_ENV;
+
+    let org_id = "22222222-2222-4222-8222-222222222222";
+    let self_id = "33333333-3333-4333-8333-333333333333";
+    let w1_id = "44444444-4444-4444-8444-444444444444";
+    let msg_done_id = "55555555-5555-4555-8555-555555555555";
+    let msg_running_id = "66666666-6666-4666-8666-666666666666";
+
+    let router = ConnectRouter::new().route(
+        "codewire.v1.MeshPeerService",
+        "GetMeshMessage",
+        handler_fn(
+            move |_ctx: RequestContext, req: proto::GetMeshMessageRequest| async move {
+                let state = if req.message_id == msg_running_id {
+                    proto::MeshMessageState::Running
+                } else {
+                    proto::MeshMessageState::Completed
+                };
+                connectrpc::Response::ok(proto::GetMeshMessageResponse {
+                    message: Some(proto::MeshPeerMessage {
+                        message_id: req.message_id,
+                        request_id: "77777777-7777-4777-8777-777777777777".into(),
+                        from_peer_id: self_id.into(),
+                        from_peer_name: "lead".into(),
+                        to_peer_id: w1_id.into(),
+                        to_peer_name: "w1".into(),
+                        to_session_id: "session-w1".into(),
+                        delivery: "managed".into(),
+                        state: state.into(),
+                        reply_text: "pong".into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+            },
+        ),
+    );
+    let service = connectrpc::ConnectRpcService::new(router);
+    let app = Router::new()
+        .route(
+            codewire_daemon_proto::SANDBOX_API_SELF_PATH,
+            get(move || async move {
+                axum::Json(SandboxSelfContext {
+                    environment_id: self_id.to_owned(),
+                    environment_name: Some("lead".to_owned()),
+                    org_id: org_id.to_owned(),
+                    server_url: "https://codewire.sh".to_owned(),
+                    capabilities: vec!["self-read".to_owned(), "mesh-message".to_owned()],
+                })
+            }),
+        )
+        .route_service("/codewire.v1.MeshPeerService/GetMeshMessage", service);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let sock = dir.path().join("cw-api.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let sock_str = sock.display().to_string();
+    let cfg_str = cfg_dir.display().to_string();
+    let data_str = data_dir.display().to_string();
+    let env = MapEnv::new([
+        (SANDBOX_API_SOCKET_ENV, sock_str.as_str()),
+        ("XDG_CONFIG_HOME", cfg_str.as_str()),
+        ("XDG_DATA_HOME", data_str.as_str()),
+    ]);
+    let globals = Globals {
+        server: None,
+        org: None,
+        placement: None,
+    };
+
+    let run = |argv: &[&str]| {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Command::Wait(args) = cli.command else {
+            panic!("expected Wait");
+        };
+        let globals = globals.clone();
+        let env = env.clone();
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                try_handle_sandbox_wait_with(&globals, &args, &env),
+            )
+            .await
+            .expect("sandbox wait must not hang")
+        }
+    };
+
+    // Omitted ENV succeeds.
+    assert!(
+        run(&["cw", "wait", "--message", msg_done_id])
+            .await
+            .unwrap()
+    );
+    // Matching peer name via --in and positional succeeds.
+    assert!(
+        run(&["cw", "wait", "--message", msg_done_id, "--in", "w1"])
+            .await
+            .unwrap()
+    );
+    assert!(
+        run(&["cw", "wait", "w1", "--message", msg_done_id])
+            .await
+            .unwrap()
+    );
+    // Matching peer UUID succeeds.
+    assert!(
+        run(&["cw", "wait", "--message", msg_done_id, "--in", w1_id])
+            .await
+            .unwrap()
+    );
+
+    // Negative cases: mismatched ENV is refused immediately with the host's error.
+    for argv in [
+        &["cw", "wait", "--message", msg_done_id, "--in", "w2"][..],
+        &["cw", "wait", "w2", "--message", msg_done_id][..],
+        &[
+            "cw",
+            "wait",
+            "--message",
+            msg_running_id,
+            "--in",
+            "w2",
+            "--timeout",
+            "30s",
+        ][..],
+    ] {
+        let err = run(argv).await.expect_err("mismatched ENV must be refused");
+        assert!(
+            format!("{err:#}")
+                .contains("selected platform or environment differs from saved managed message"),
+            "{err:#}"
+        );
+    }
+
+    server.abort();
+}
