@@ -323,7 +323,9 @@ async fn record_and_upload(
         r#"SELECT c.click_kind, c.click_id
            FROM org_members m
            JOIN user_ad_clicks c ON c.user_id = m.user_id
-           WHERE m.org_id = $1 AND m.role = 'owner'
+           WHERE m.org_id = $1
+             AND m.role = 'owner'
+             AND c.created_at >= NOW() - INTERVAL '90 days'
            ORDER BY m.created_at ASC
            LIMIT 1"#,
     )

@@ -1,7 +1,11 @@
 use axum::http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 
-use crate::{error::WebError, security::canonical_cookie, state::AppState};
+use crate::{
+    error::WebError,
+    security::{canonical_cookie, cookie_value},
+    state::AppState,
+};
 
 #[derive(Debug, Deserialize)]
 struct IdentityEnvelope {
@@ -106,7 +110,7 @@ pub(crate) async fn authenticated_identity(
             state.identity_origin_string
         ))
         .headers(crate::transport::trace_context())
-        .header(header::COOKIE, cookie)
+        .header(header::COOKIE, cookie.clone())
         .send()
         .await
         .map_err(|_| WebError::IdentityUnavailable)?;
@@ -122,7 +126,40 @@ pub(crate) async fn authenticated_identity(
         .map_err(|_| WebError::IdentityUnavailable)?;
     let user = identity_from_envelope(envelope)?;
     crate::analytics::record_authenticated_user(&user.id);
+    if let Some(raw_ad_click) = cookie_value(
+        headers,
+        codewire_server_core::ad_click::AD_CLICK_COOKIE_NAME,
+    ) && codewire_server_core::ad_click::parse_ad_click(raw_ad_click).is_some()
+    {
+        persist_session_ad_click(state, &cookie, raw_ad_click).await;
+    }
     Ok(user)
+}
+
+async fn persist_session_ad_click(
+    state: &AppState,
+    cookie: &header::HeaderValue,
+    raw_ad_click: &str,
+) {
+    let url = format!(
+        "{}/api/auth/ad-click",
+        state.identity_origin_string.trim_end_matches('/')
+    );
+    let Ok(response) = state
+        .http
+        .post(url)
+        .headers(crate::transport::trace_context())
+        .header(header::COOKIE, cookie.clone())
+        .header(header::ORIGIN, &state.public_origin)
+        .json(&serde_json::json!({ "ad_click": raw_ad_click }))
+        .send()
+        .await
+    else {
+        return;
+    };
+    if response.status().is_success() {
+        crate::analytics::mark_ad_click_captured();
+    }
 }
 
 fn identity_from_envelope(envelope: Option<IdentityEnvelope>) -> Result<IdentityUser, WebError> {

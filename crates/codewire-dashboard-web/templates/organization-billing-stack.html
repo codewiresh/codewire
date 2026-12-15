@@ -112,7 +112,7 @@
                   </fieldset>
                   <label class="cw-sr-only" for="add-credit-amount">Other amount in dollars</label>
                   <input class="cw-input cw-add-credit-other" id="add-credit-amount" type="text" name="amount" inputmode="decimal" pattern="[0-9]{1,4}(\.[0-9]{1,2})?" placeholder="Other $" data-add-credit-other>
-                  <button class="cw-button" type="submit" data-add-credit-submit>Pay</button>
+                  <button class="cw-button" type="submit" data-add-credit-submit data-umami-event="billing-add-credit-click">Pay</button>
                 </div>
                 <p class="cw-payment-status" role="status" aria-live="polite" data-add-credit-status hidden><span class="cw-spinner" aria-hidden="true"></span><span data-add-credit-status-text></span></p>
                 <p class="cw-field-error" role="alert" data-add-credit-error hidden></p>

@@ -17,6 +17,32 @@
   const cardReturn = returned.get("card_return") === "1" && returned.has("redirect_status");
   if (cardReturn) window.history.replaceState(null, "", window.location.pathname);
 
+  // Client-side Umami billing funnel completion events (in the browser session,
+  // complementing server-side `stripe-invoice-paid` revenue attribution).
+  const trackBillingEvent = (name, data) => {
+    const fire = () => {
+      if (window.umami && typeof window.umami.track === "function") {
+        window.umami.track(name, data);
+      }
+    };
+    if (window.umami && typeof window.umami.track === "function") {
+      fire();
+    } else {
+      window.addEventListener("load", fire, { once: true });
+    }
+  };
+  const billingMessage = returned.get("message") || "";
+  if (billingMessage === "credit-added") {
+    trackBillingEvent("billing-credit-added", { source: "saved-card" });
+  } else if (billingMessage === "card-credit-added") {
+    trackBillingEvent("billing-card-saved", { source: "add-credit" });
+    trackBillingEvent("billing-credit-added", { source: "new-card" });
+  } else if (billingMessage === "card-saved") {
+    trackBillingEvent("billing-card-saved", { source: "add-card" });
+  } else if (billingMessage === "plan-switched") {
+    trackBillingEvent("billing-plan-switched");
+  }
+
   const setup = document.querySelector("[data-card-setup]");
   if (!(setup instanceof HTMLElement)) return;
   const csrf = () => setup.querySelector('[name="_csrf"]')?.value || "";

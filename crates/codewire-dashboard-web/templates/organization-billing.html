@@ -66,7 +66,7 @@
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="pro">
-                  <button class="cw-button cw-button--outline cw-button--small" type="submit"{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %}Current{% else %}Choose Pro{% endif %}</button>
+                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="pro"{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %}Current{% else %}Choose Pro{% endif %}</button>
                 </form>
               </div>
               <div class="cw-plan-switch-row cw-plan-switch-row--featured">
@@ -77,7 +77,7 @@
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="max">
-                  <button class="cw-button cw-button--success cw-button--small" type="submit"{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %}Current{% else %}Choose Max{% endif %}</button>
+                  <button class="cw-button cw-button--success cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="max"{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %}Current{% else %}Choose Max{% endif %}</button>
                 </form>
               </div>
               <div class="cw-plan-switch-row">
@@ -88,7 +88,7 @@
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="ultra">
-                  <button class="cw-button cw-button--outline cw-button--small" type="submit"{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %}Current{% else %}Choose Ultra{% endif %}</button>
+                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="ultra"{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %}Current{% else %}Choose Ultra{% endif %}</button>
                 </form>
               </div>
               <div class="cw-plan-switch-row">
@@ -99,7 +99,7 @@
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="payg">
-                  <button class="cw-button cw-button--outline cw-button--small" type="submit"{% if billing.plan_is_active && billing.plan_key == "payg" %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "payg" %}Current{% else %}Choose PAYG{% endif %}</button>
+                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="payg"{% if billing.plan_is_active && billing.plan_key == "payg" %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "payg" %}Current{% else %}Choose PAYG{% endif %}</button>
                 </form>
               </div>
             </div>

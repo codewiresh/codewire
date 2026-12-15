@@ -56,6 +56,7 @@ struct AnalyticsTag<'a> {
 
 tokio::task_local! {
     static AUTHENTICATED_USER: Mutex<Option<String>>;
+    static AD_CLICK_CAPTURED: Mutex<bool>;
 }
 
 /// Records the authenticated account's immutable identifier for the active
@@ -69,6 +70,14 @@ pub(crate) fn record_authenticated_user(user_id: &str) {
     // no task-local slot is bound and discarding the AccessError is expected.
     let _ = AUTHENTICATED_USER.try_with(|slot| {
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(user_id.to_owned());
+    });
+}
+
+/// Marks that `cw_ad_click` was persisted to the identity service during the
+/// active request so `tag_pages` clears the cookie on the response.
+pub(crate) fn mark_ad_click_captured() {
+    let _ = AD_CLICK_CAPTURED.try_with(|slot| {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = true;
     });
 }
 
@@ -121,18 +130,32 @@ pub(crate) async fn tag_pages(
             .map(MatchedPath::as_str),
     );
     let track = state.analytics.is_some() && !fragment;
-    let (response, user_id) = if track && route.is_some() {
-        AUTHENTICATED_USER
-            .scope(Mutex::new(None), async {
-                let response = next.run(request).await;
-                let user_id = AUTHENTICATED_USER
-                    .with(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-                (response, user_id)
-            })
-            .await
-    } else {
-        (next.run(request).await, None)
-    };
+    let (mut response, user_id, ad_click_captured) = AD_CLICK_CAPTURED
+        .scope(Mutex::new(false), async {
+            let (response, user_id) = if track && route.is_some() {
+                AUTHENTICATED_USER
+                    .scope(Mutex::new(None), async {
+                        let response = next.run(request).await;
+                        let user_id = AUTHENTICATED_USER.with(|slot| {
+                            slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+                        });
+                        (response, user_id)
+                    })
+                    .await
+            } else {
+                (next.run(request).await, None)
+            };
+            let captured =
+                AD_CLICK_CAPTURED.with(|slot| *slot.lock().unwrap_or_else(PoisonError::into_inner));
+            (response, user_id, captured)
+        })
+        .await;
+    if ad_click_captured && !is_publicly_cacheable(&response) {
+        let clear_cookie = clear_ad_click_cookie(&state.public_origin);
+        if let Ok(value) = header::HeaderValue::from_str(&clear_cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
     let Some(analytics) = state.analytics.as_ref().filter(|_| !fragment) else {
         return response;
     };
@@ -161,6 +184,18 @@ pub(crate) async fn tag_pages(
         }
         None => Response::from_parts(parts, Body::from(body)),
     }
+}
+
+fn clear_ad_click_cookie(public_origin: &str) -> String {
+    let secure = if public_origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}",
+        codewire_server_core::ad_click::AD_CLICK_COOKIE_NAME
+    )
 }
 
 fn is_publicly_cacheable(response: &Response) -> bool {

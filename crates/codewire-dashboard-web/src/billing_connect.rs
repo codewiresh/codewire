@@ -1952,7 +1952,7 @@ mod tests {
         assert!(add.contains(r#"placeholder="Other $" data-add-credit-other>"#));
         // Without script the button says what it does without an amount.
         assert!(add.contains(
-            r#"<button class="cw-button" type="submit" data-add-credit-submit>Pay</button>"#
+            r#"<button class="cw-button" type="submit" data-add-credit-submit data-umami-event="billing-add-credit-click">Pay</button>"#
         ));
         assert!(!add.contains("data-card-form"));
         // With no card yet, Stripe's form opens under it in the page.

@@ -82,6 +82,8 @@ const TURNSTILE_CSP: &str = "default-src 'self'; base-uri 'none'; connect-src 's
 struct CredentialsRequest<'a> {
     email: &'a str,
     password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ad_click: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -390,6 +392,10 @@ pub(super) async fn login_action(
         )
         .await;
     }
+    let ad_click = cookie_value(
+        &headers,
+        codewire_server_core::ad_click::AD_CLICK_COOKIE_NAME,
+    );
     let identity = match post_json::<_, SignInResponse>(
         &state,
         "/api/auth/sign-in",
@@ -397,6 +403,7 @@ pub(super) async fn login_action(
         &CredentialsRequest {
             email: form.email.trim(),
             password: &form.password,
+            ad_click,
         },
     )
     .await
@@ -1652,6 +1659,25 @@ mod tests {
 
         assert_eq!(body["turnstile_token"], "challenge-marker");
         assert!(body.get("turnstileToken").is_none());
+    }
+
+    #[test]
+    fn credentials_request_serializes_ad_click_only_when_present() {
+        let without = serde_json::to_value(CredentialsRequest {
+            email: "person@example.test",
+            password: "CorrectHorse9#xy",
+            ad_click: None,
+        })
+        .expect("serialize credentials without ad_click");
+        assert!(without.get("ad_click").is_none());
+
+        let with = serde_json::to_value(CredentialsRequest {
+            email: "person@example.test",
+            password: "CorrectHorse9#xy",
+            ad_click: Some("gclid:CjwKCAiA_test"),
+        })
+        .expect("serialize credentials with ad_click");
+        assert_eq!(with["ad_click"], "gclid:CjwKCAiA_test");
     }
 
     #[test]

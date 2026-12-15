@@ -157,6 +157,9 @@ pub(crate) struct SignUpRequest {
 pub(crate) struct SignInRequest {
     email: String,
     password: String,
+    /// Optional first-party Google Ads click identifier (`<kind>:<id>`).
+    #[serde(default)]
+    pub(crate) ad_click: Option<String>,
 }
 
 /// Mirrors `auth.UserResponse` field-for-field (JSON names + nullability).
@@ -1103,6 +1106,8 @@ async fn sign_in_checked(
         None => {}
     }
 
+    record_ad_click(&state.pool, &user.id, req.ad_click.as_deref()).await;
+
     // 2FA challenge branch: no session, no cookie. A password a reset has
     // since replaced grants nothing, here or below (#4481).
     if user.two_factor_enabled.unwrap_or(false) {
@@ -1500,6 +1505,90 @@ async fn set_preferred_locale_inner(
     }))
 }
 
+/// Upserts a validated first-party Google Ads click identifier (`gclid`,
+/// `gbraid`, or `wbraid`) for `user_id` using last-click attribution so both
+/// new sign-ups and returning users who arrive via a fresh ad click are
+/// attributed within Google Ads' 90-day conversion window.
+pub(crate) async fn record_ad_click(pool: &PgPool, user_id: &str, raw: Option<&str>) {
+    let Some(click) = raw.and_then(codewire_server_core::ad_click::parse_ad_click) else {
+        return;
+    };
+    if let Err(error) = sqlx::query(
+        r#"
+        INSERT INTO user_ad_clicks (user_id, click_kind, click_id, created_at)
+        VALUES ($1, $2, $3, NOW())
+        ON CONFLICT (user_id) DO UPDATE
+           SET click_kind = EXCLUDED.click_kind,
+               click_id = EXCLUDED.click_id,
+               created_at = NOW()
+        "#,
+    )
+    .bind(user_id)
+    .bind(click.kind.as_str())
+    .bind(&click.id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(%error, user_id = %user_id, "failed to record ad click");
+    }
+}
+
+#[derive(Deserialize)]
+struct RecordAdClickRequest {
+    ad_click: String,
+}
+
+#[derive(Serialize)]
+struct RecordAdClickBody {
+    recorded: bool,
+}
+
+/// `POST /api/auth/ad-click` (browser session + exact `Origin`): persists a
+/// first-party Google Ads click identifier for an already-signed-in user.
+async fn record_session_ad_click(
+    State(state): State<SessionAuthState>,
+    headers: HeaderMap,
+    Json(body): Json<RecordAdClickRequest>,
+) -> Response {
+    session_inventory::private(record_session_ad_click_inner(&state, &headers, body).await)
+}
+
+async fn record_session_ad_click_inner(
+    state: &SessionAuthState,
+    headers: &HeaderMap,
+    body: RecordAdClickRequest,
+) -> Result<Json<RecordAdClickBody>, AppError> {
+    session_inventory::exact_origin(headers, &state.frontend_url)?;
+    if codewire_server_core::ad_click::parse_ad_click(&body.ad_click).is_none() {
+        return Err(AppError::BadRequest("Invalid ad click identifier".into()));
+    }
+    let token = session_cookie(headers).ok_or(AppError::Unauthorized)?;
+    let token_hash = hash_session_token(&token);
+    let user_id: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT s.user_id
+          FROM sessions s
+          JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = $1
+           AND s.expires_at > NOW()
+           AND u.enabled
+           AND (u.locked_until IS NULL OR u.locked_until <= NOW())
+        "#,
+    )
+    .bind(&token_hash)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "failed to resolve session for ad-click");
+        AppError::InternalMsg("Failed to record ad click".into())
+    })?;
+    let Some(user_id) = user_id else {
+        return Err(AppError::Unauthorized);
+    };
+    record_ad_click(&state.pool, &user_id, Some(&body.ad_click)).await;
+    Ok(Json(RecordAdClickBody { recorded: true }))
+}
+
 /// Attach a `Set-Cookie` header to a JSON response. Falls back to the
 /// bare body if the cookie string somehow isn't a valid header value
 /// (it always is — ASCII only).
@@ -1645,6 +1734,7 @@ fn router_with_state(state: SessionAuthState) -> Router {
         .route("/api/auth/get-session", get(get_session))
         .route("/api/auth/complete-onboarding", post(complete_onboarding))
         .route("/api/auth/preferred-locale", post(set_preferred_locale))
+        .route("/api/auth/ad-click", post(record_session_ad_click))
         .merge(session_inventory::router())
         .merge(user_token_inventory::router())
         .with_state(state)
