@@ -35,10 +35,40 @@ esac
 [ -n "${CARGO_BUILD_JOBS:-}" ] || unset CARGO_BUILD_JOBS
 
 # warm: the builder's per-target Cargo target directory, kept between main
-# builds. cold: a fresh one inside this step, discarded with it.
+# builds, plus local disk sccache and Zig caches (so mtime touches below never
+# force unchanged workspace crates to recompile from scratch, #7909).
+# cold: a fresh target directory inside this step, discarded with it, with
+# compiler caching disabled.
+sccache_active=0
 case "${CW_RELEASE_TARGET_CACHE:-}" in
-  warm) export CARGO_TARGET_DIR="${CW_RELEASE_WARM_TARGET:-/cargo-target}" ;;
-  cold) CARGO_TARGET_DIR="$(mktemp -d)/cw-release-target"; export CARGO_TARGET_DIR ;;
+  warm)
+    export CARGO_TARGET_DIR="${CW_RELEASE_WARM_TARGET:-/cargo-target}"
+    if [ -x /usr/local/bin/sccache ] && [ -d /var/cache/sccache ] && [ -w /var/cache/sccache ]; then
+      # Strictly local disk-only sccache on the protected BuildKit builder:
+      # never allow ambient S3/R2 cache variables to reach a remote cache.
+      unset SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_USE_SSL
+      unset SCCACHE_S3_KEY_PREFIX SCCACHE_MULTILEVEL_CHAIN
+      unset AWS_SHARED_CREDENTIALS_FILE AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+      export AWS_EC2_METADATA_DISABLED=true
+      export RUSTC_WRAPPER=/usr/local/bin/sccache
+      export SCCACHE_DIR=/var/cache/sccache
+      export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
+      export SCCACHE_SERVER_UDS=/tmp/codewire-sccache.sock
+      export SCCACHE_BASEDIRS="$src"
+      export SCCACHE_DIRECT=false
+      export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+      export CARGO_INCREMENTAL=0
+      sccache_active=1
+    fi
+    if [ -d /var/cache/zig ] && [ -w /var/cache/zig ]; then
+      export ZIG_GLOBAL_CACHE_DIR=/var/cache/zig
+    fi
+    ;;
+  cold)
+    CARGO_TARGET_DIR="$(mktemp -d)/cw-release-target"
+    export CARGO_TARGET_DIR
+    unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+    ;;
   *) die "CW_RELEASE_TARGET_CACHE must be warm or cold" ;;
 esac
 
@@ -54,6 +84,9 @@ find "$src" -path "$src/.git" -prune -o -exec touch -h {} +
 log="$(mktemp)"
 CW_RELEASE_BUILD_CMD='cargo zigbuild' CW_RELEASE_TARGETS="$target" \
   "$scripts/ci/release/package-cw-release.sh" "$version" | tee "$log"
+if [ "$sccache_active" -eq 1 ]; then
+  /usr/local/bin/sccache --show-stats 2>/dev/null || true
+fi
 admitted="$(grep -E "^cw-release: admitted target=$target version=$version " "$log")" ||
   die "package-cw-release.sh reported no admission for $target $version"
 [ "$(printf '%s\n' "$admitted" | wc -l)" -eq 1 ] || die "more than one admission for $target"

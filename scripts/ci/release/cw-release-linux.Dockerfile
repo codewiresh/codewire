@@ -62,6 +62,8 @@ RUN --mount=type=bind,from=workflow-scripts,target=/workflow/scripts \
     --mount=type=cache,id=cw-release-cargo-registry-x86_64-unknown-linux-musl,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cw-release-cargo-git-x86_64-unknown-linux-musl,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=cw-release-target-x86_64-unknown-linux-musl,target=/cargo-target,sharing=locked \
+    --mount=type=cache,id=cw-release-sccache-x86_64-unknown-linux-musl,target=/var/cache/sccache,sharing=locked \
+    --mount=type=cache,id=cw-release-zig-x86_64-unknown-linux-musl,target=/var/cache/zig,sharing=locked \
     /workflow/scripts/ci/release/cw-release-linux-build.sh
 
 # Native linux/arm64 toolchain on ci-arm64-builder (#7840): same pinned Rust
@@ -75,12 +77,19 @@ ARG TOOLS_CARGO_BUILD_JOBS
 ADD --checksum=sha256:01bf9d08808c7f96678b63f4bd8efa559bb4f83d5a7a270d5edaf507f9d5d9cf \
   https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-aarch_64.zip \
   /tmp/protoc.zip
+ADD --checksum=sha256:821a86343191aa1cbab74bd42f9e93c9a63bf85e4742945f40d3ae84193c1c77 \
+  https://github.com/mozilla/sccache/releases/download/v0.17.0/sccache-v0.17.0-aarch64-unknown-linux-musl.tar.gz \
+  /tmp/sccache.tar.gz
 RUN set -eu; \
     test -n "$ZIG_VERSION" && test -n "$ZIG_AARCH64_LINUX_SHA256" && test -n "$CARGO_ZIGBUILD_VERSION"; \
     test "$(rustc --version)" = 'rustc 1.100.0 (0ef1bc386 2026-11-09)'; \
     unzip -q /tmp/protoc.zip -d /opt/protoc; \
     rm /tmp/protoc.zip; \
     test "$(/opt/protoc/bin/protoc --version)" = 'libprotoc 35.1'; \
+    tar -xzf /tmp/sccache.tar.gz -C /tmp; \
+    install -m 0755 /tmp/sccache-v0.17.0-aarch64-unknown-linux-musl/sccache /usr/local/bin/sccache; \
+    rm -rf /tmp/sccache.tar.gz /tmp/sccache-v0.17.0-aarch64-unknown-linux-musl; \
+    test "$(/usr/local/bin/sccache --version)" = 'sccache 0.17.0'; \
     rustup component add clippy rustfmt; \
     curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
       --retry 5 --retry-all-errors --connect-timeout 20 \
@@ -116,6 +125,8 @@ RUN --mount=type=bind,from=workflow-scripts,target=/workflow/scripts \
     --mount=type=cache,id=cw-release-cargo-registry-aarch64-unknown-linux-gnu,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cw-release-cargo-git-aarch64-unknown-linux-gnu,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=cw-release-target-aarch64-unknown-linux-gnu,target=/cargo-target,sharing=locked \
+    --mount=type=cache,id=cw-release-sccache-aarch64-unknown-linux-gnu,target=/var/cache/sccache,sharing=locked \
+    --mount=type=cache,id=cw-release-zig-aarch64-unknown-linux-gnu,target=/var/cache/zig,sharing=locked \
     /workflow/scripts/ci/release/cw-release-linux-build.sh
 
 # Each target has its own locked Cargo registry, git and target caches, and the

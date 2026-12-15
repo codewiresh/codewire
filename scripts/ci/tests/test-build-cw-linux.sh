@@ -335,7 +335,7 @@ done
 # target, so no locked mount makes one compile wait for the other. Each runs
 # at the cw compile's own Cargo job bound.
 ids="$(grep -o -- '--mount=type=cache,id=[^,]*' "$DOCKERFILE" | sed 's/.*id=//')"
-[ "$(printf '%s\n' "$ids" | wc -l)" -eq 6 ] || fail "the two build stages do not keep exactly three caches each"
+[ "$(printf '%s\n' "$ids" | wc -l)" -eq 10 ] || fail "the two build stages do not keep exactly five caches each"
 for id in $ids; do
   case "$id" in
     *-x86_64-unknown-linux-musl | *-aarch64-unknown-linux-gnu) ;;
@@ -345,7 +345,7 @@ done
 [ -z "$(printf '%s\n' "$ids" | sort | uniq -d)" ] || fail "the two cw compiles share a builder cache"
 grep -Fq 'CARGO_BUILD_JOBS          = CW_RELEASE_CARGO_BUILD_JOBS' "$HCL" || fail "the cw compile does not take its own Cargo job bound"
 grep -q 'type=cache' "$DOCKERFILE" || fail "the release build keeps no builder cache"
-if grep -Eq 'cache-(to|from)|sccache' "$HCL" "$DOCKERFILE"; then
+if grep -Eq 'cache-(to|from)|SCCACHE_BUCKET|SCCACHE_ENDPOINT|SCCACHE_S3_|sccache-r2' "$HCL" "$DOCKERFILE"; then
   fail "the release build reaches a cache other than the builder's"
 fi
 # The in-job protoc pin is rust-base.Dockerfile's.
