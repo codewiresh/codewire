@@ -147,8 +147,12 @@
           } else if (imageLocked) {
             summary.textContent = "Codewire workspace";
           } else {
-            const chosen = [...imageChoices.querySelectorAll("[data-image]")].find((choice) => choice.dataset.image === image.value);
-            summary.textContent = chosen?.firstElementChild.textContent || image.value || "From repository";
+            const currentImage = (image?.value || "").trim();
+            const defaultImage = (image?.placeholder || "").trim();
+            const chosen = [...imageChoices.querySelectorAll("[data-image]")].find((choice) => choice.dataset.image === currentImage);
+            summary.textContent = !currentImage || currentImage === defaultImage
+              ? "Codewire workspace"
+              : (chosen?.firstElementChild.textContent || currentImage);
           }
         }
         if (opener.dataset.sandboxOpen === "runtime") {
@@ -192,6 +196,12 @@
       }
       for (const choice of imageChoices.querySelectorAll("button")) {
         choice.setAttribute("aria-pressed", String(choice.dataset.image === image.value));
+      }
+      const registryHint = form.querySelector("[data-custom-image-registry-hint]");
+      if (registryHint instanceof HTMLElement && image) {
+        const currentImage = image.value.trim();
+        const defaultImage = (image.placeholder || "").trim();
+        registryHint.hidden = imageLocked || !currentImage || currentImage === defaultImage;
       }
     }
 
@@ -452,7 +462,12 @@
         return;
       }
       const openButton = event.target.closest("[data-sandbox-open]");
-      if (openButton && form.contains(openButton)) show(openButton.dataset.sandboxOpen);
+      if (openButton && form.contains(openButton)) {
+        show(openButton.dataset.sandboxOpen);
+        return;
+      }
+      const jumpButton = event.target.closest("[data-sandbox-jump]");
+      if (jumpButton && form.contains(jumpButton)) show(jumpButton.dataset.sandboxJump);
     });
     presetName?.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {

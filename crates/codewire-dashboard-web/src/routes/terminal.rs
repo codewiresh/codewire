@@ -58,15 +58,22 @@ pub(super) async fn page(
             Err(response) => return response,
         };
     timing.mark("shell");
-    let (environment, credit) = tokio::join!(
+    let (environment, credit, image) = tokio::join!(
         environment_connect::environment(&state, cookie.clone(), &organization.id, &environment_id),
         crate::billing_connect::credit_facts(&state, cookie.clone(), &organization.id),
+        environment_connect::environment_image(
+            &state,
+            cookie.clone(),
+            &organization.id,
+            &environment_id
+        ),
     );
     timing.mark("reads");
     let mut environment = match environment {
         Ok(environment) => environment,
         Err(error) => return connect_page_error(error, &continuation, &headers),
     };
+    environment.image = image;
     // Its rate at the organization's rate card (#5186).
     if let Some(facts) = &credit {
         crate::billing_banner::price_sandbox(facts, &mut environment);
@@ -284,6 +291,7 @@ mod tests {
                 idle_hibernate_seconds: 0,
                 hibernate_fallback_reason: String::new(),
                 preset_name: String::new(),
+                image: String::new(),
                 region: String::new(),
                 isolation_tier: "standard",
                 last_event: String::new(),

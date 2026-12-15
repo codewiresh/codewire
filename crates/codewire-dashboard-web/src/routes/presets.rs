@@ -343,10 +343,6 @@ async fn render_preset_form_error(
     let Some(preset) = presets.iter_mut().find(|preset| preset.id == preset_id) else {
         return error_page(crate::error::WebError::NotFound);
     };
-    let mut form = form;
-    if form.image.trim().is_empty() {
-        form.image = preset.image.clone();
-    }
     preset.form = form;
     preset.form.expanded = true;
     let page = PresetsPageView {
@@ -441,6 +437,12 @@ fn validate_preset_form(
     if form.name.trim().is_empty() || form.name.len() > 128 {
         form.name_error = "Name is required and must be at most 128 characters".to_owned();
     }
+    let image = form.image.trim();
+    if !image.is_empty()
+        && let Err(error) = codewire_project::validate_oci_image_ref(image)
+    {
+        form.image_error = error.to_string();
+    }
     (cpu, memory, disk, ttl)
 }
 
@@ -452,12 +454,11 @@ fn apply_preset_project_updates(
     disk: Option<i32>,
 ) -> Result<(), codewire_project::ProjectError> {
     let image = form.image.trim();
-    if !image.is_empty() {
-        project_spec.image = image.to_owned();
-    } else if project_spec.image.trim().is_empty() {
-        project_spec.image =
-            codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned();
-    }
+    project_spec.image = if image.is_empty() {
+        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned()
+    } else {
+        image.to_owned()
+    };
     project_spec.install_command = form.install_command.clone();
     project_spec.startup_script = form.startup_script.clone();
     project_spec.resources = ResourceSpec {
@@ -481,6 +482,7 @@ fn parse_positive_i32(value: &str, label: &str, error: &mut String) -> Option<i3
 fn preset_form_has_errors(form: &PresetFormView) -> bool {
     !form.name_error.is_empty()
         || !form.slug_error.is_empty()
+        || !form.image_error.is_empty()
         || !form.cpu_error.is_empty()
         || !form.memory_error.is_empty()
         || !form.disk_error.is_empty()
@@ -493,6 +495,7 @@ fn apply_preset_error(form: &mut PresetFormView, error: &ConnectError, creating:
         match field.trim_start_matches('/') {
             "name" => form.name_error = description,
             "slug" => form.slug_error = description,
+            "project_spec.image" => form.image_error = description,
             "project_spec.resources.cpu_millicores" => form.cpu_error = description,
             "project_spec.resources.memory_mib" => form.memory_error = description,
             "project_spec.resources.disk_gib" => form.disk_error = description,

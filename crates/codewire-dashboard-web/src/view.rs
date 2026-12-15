@@ -1512,6 +1512,7 @@ pub(crate) struct EnvironmentRow {
     /// cold from disks (processes lost, files kept), naming the reason (#6647).
     pub(crate) hibernate_fallback_reason: String,
     pub(crate) preset_name: String,
+    pub(crate) image: String,
     pub(crate) region: String,
     pub(crate) isolation_tier: &'static str,
     pub(crate) last_event: String,
@@ -1575,6 +1576,23 @@ pub(crate) struct EnvironmentRow {
 }
 
 impl EnvironmentRow {
+    pub(crate) fn is_custom_image(&self) -> bool {
+        let trimmed = self.image.trim();
+        !trimmed.is_empty()
+            && trimmed != codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+            && !trimmed.starts_with("ghcr.io/codewiresh/workspace@")
+            && !trimmed.starts_with("ghcr.io/codewiresh/workspace-systemd@")
+    }
+
+    pub(crate) fn image_display(&self) -> &str {
+        let trimmed = self.image.trim();
+        if trimmed.is_empty() || !self.is_custom_image() {
+            "Codewire workspace"
+        } else {
+            trimmed
+        }
+    }
+
     /// A start is in flight or setup still owns this running Sandbox, so the
     /// page follows its live setup stages. A failed setup is a banner over
     /// the terminal instead (#4767). Presentation only.
@@ -2191,7 +2209,6 @@ mod sandbox_list_context_tests {
 pub(crate) struct EnvironmentPresetOption {
     pub(crate) id: String,
     pub(crate) name: String,
-    // Retained while custom workspace image selection is disabled in the UI.
     #[allow(dead_code)]
     pub(crate) description: String,
     pub(crate) image: String,
@@ -2204,7 +2221,6 @@ pub(crate) struct EnvironmentPresetOption {
     pub(crate) default_app_ports: Vec<EnvironmentAppPortFormRow>,
     pub(crate) has_repositories: bool,
     pub(crate) uses_protected_secret_bindings: bool,
-    // Retained while custom workspace image selection is disabled in the UI.
     #[allow(dead_code)]
     pub(crate) official: bool,
 }
@@ -2517,8 +2533,6 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) tailscale_accept_routes: bool,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
     pub(crate) visibility: String,
-    // Retained while custom workspace image selection is disabled in the UI.
-    #[allow(dead_code)]
     pub(crate) image: String,
     pub(crate) repositories: Vec<EnvironmentRepositoryFormRow>,
     pub(crate) install_command: String,
@@ -2574,6 +2588,23 @@ impl EnvironmentCreateFormView {
     /// deployment's configured repository.
     pub(crate) fn default_image(&self) -> &'static str {
         codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+    }
+
+    pub(crate) fn uses_custom_image(&self) -> bool {
+        let trimmed = self.image.trim();
+        !trimmed.is_empty() && trimmed != self.default_image()
+    }
+
+    pub(crate) fn image_summary(&self) -> &str {
+        if !self.source_snapshot_id.trim().is_empty() {
+            return "From snapshot";
+        }
+        let trimmed = self.image.trim();
+        if trimmed.is_empty() || trimmed == self.default_image() {
+            "Codewire workspace"
+        } else {
+            trimmed
+        }
     }
 
     pub(crate) fn repository_limit(&self) -> usize {
@@ -3665,6 +3696,7 @@ pub(crate) struct PresetFormView {
     pub(crate) startup_script: String,
     pub(crate) name_error: String,
     pub(crate) slug_error: String,
+    pub(crate) image_error: String,
     pub(crate) cpu_error: String,
     pub(crate) memory_error: String,
     pub(crate) disk_error: String,

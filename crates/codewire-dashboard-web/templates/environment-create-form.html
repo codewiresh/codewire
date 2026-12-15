@@ -202,7 +202,7 @@
           </button>
           {% endif %}
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image">
-            <span class="cw-sandbox-section-name">Workspace image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span>
+            <span class="cw-sandbox-section-name">Workspace image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{{ form.image_summary() }}</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="runtime">
@@ -217,12 +217,12 @@
           {% endif %}
         </div>
       <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
-        <div class="cw-field-label-row"><label class="cw-label" for="environment-image">Workspace image</label><span class="cw-badge" data-tone="info">Coming soon</span></div>
-        <input type="hidden" name="image" value="{{ form.default_image() }}">
-        <div class="cw-field"><div class="cw-input-group cw-mono"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><input id="environment-image" value="{{ form.default_image() }}" placeholder="{{ form.default_image() }}" disabled data-advanced-image aria-describedby="environment-image-notice{% if !form.image_error.is_empty() %} environment-image-error{% endif %}"{% if !form.image_error.is_empty() %} aria-invalid="true"{% endif %}></div></div>
-        <datalist id="workspace-image-options" data-create-image-options></datalist>
+        <label class="cw-label" for="environment-image">Workspace image</label>
+        <div class="cw-field"><div class="cw-input-group cw-mono"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><input id="environment-image" name="image" value="{{ form.image }}" placeholder="{{ form.default_image() }}" list="workspace-image-options" autocapitalize="none" spellcheck="false" autocomplete="off" data-advanced-image aria-describedby="environment-image-help{% if !form.image_error.is_empty() %} environment-image-error{% endif %}"{% if !form.image_error.is_empty() %} aria-invalid="true"{% endif %}><button class="cw-button cw-button--ghost cw-button--small" type="button" data-reset-workspace-image>Use default</button></div></div>
+        <datalist id="workspace-image-options" data-create-image-options>{% for preset in form.presets %}{% if !preset.image.is_empty() %}<option value="{{ preset.image }}" label="{{ preset.name }}"></option>{% endif %}{% endfor %}</datalist>
         {% if !form.image_error.is_empty() %}<p class="cw-field-error" id="environment-image-error" role="alert">{{ form.image_error }}</p>{% endif %}
-        <p class="cw-alert cw-alert--info" id="environment-image-notice">Custom workspace images are coming soon. Hosted Sandboxes currently use the default Codewire workspace image.</p>
+        <p class="cw-field-help" id="environment-image-help">Defaults to the standard Codewire workspace image. Enter any public or private OCI image reference (for example, <code>python:3.12-slim</code> or <code>ghcr.io/org/image:tag</code>).</p>
+        <p class="cw-alert cw-alert--info" id="environment-image-registry-hint" data-custom-image-registry-hint{% if !form.uses_custom_image() %} hidden{% endif %}>Private registry images pull using a registry credential in the selected Credential profile. <button class="cw-text-action" type="button" data-sandbox-jump="sources">Select credential profile</button> or <a href="/settings/credentials/{% if !creation_draft_parameter.is_empty() %}?{{ creation_draft_parameter }}{% endif %}"{% if !creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>manage registry credentials</a>.</p>
         <ul class="cw-sandbox-option-list" aria-label="Available workspace images" data-sandbox-image-choices hidden></ul>
       </section>
       <details class="cw-create-panel cw-runtime-options cw-create-disclosure cw-disclosure" data-create-runtime data-sandbox-detail="runtime"{% if !form.form_error.is_empty() || !form.install_command.is_empty() || !form.startup_script.is_empty() %} open{% endif %}>

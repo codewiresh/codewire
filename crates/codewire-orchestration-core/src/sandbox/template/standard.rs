@@ -58,7 +58,6 @@ pub const STANDARD_ARBITRARY_IMAGES_ENV: &str = "SANDBOX_STANDARD_ARBITRARY_IMAG
 pub(crate) const OCI_PULL_IMAGE_HEADROOM_GIB: i64 = 22;
 /// Maximum byte length of `CODEWIRE_WORKSPACE_IMAGE` accepted for `oci-pull`
 /// (matching the admission policy bound).
-const MAX_OCI_PULL_IMAGE_REF_BYTES: usize = 512;
 /// The one device a `standard` Pod is given, by the node's device plugin.
 pub(crate) const KVM_DEVICE_RESOURCE: &str = "codewire.sh/kvm";
 /// Bounds normal power-off (45 s) and SIGTERM hibernation across the full
@@ -475,107 +474,11 @@ enum StandardImageMode<'a> {
     OciPull,
 }
 
-/// Validates that `image` is a bounded, safe OCI image reference acceptable to
-/// both the `warm-pool-authz` admission CEL regex and `pod-runtime`'s Phase 1
-/// OCI puller (`RegistryReference::parse_normalized`).
+/// Validates that `image` is a bounded, safe public OCI image reference
+/// acceptable to both the `warm-pool-authz` admission CEL regex and
+/// `pod-runtime`'s Phase 1 OCI puller (`RegistryReference::parse_normalized`).
 pub fn is_valid_oci_pull_image_ref(image: &str) -> bool {
-    let raw = image.trim();
-    if raw.is_empty()
-        || raw.len() > MAX_OCI_PULL_IMAGE_REF_BYTES
-        || raw.contains("://")
-        || raw.contains("..")
-        || raw.contains("//")
-        || raw.starts_with('/')
-        || raw.ends_with('/')
-        || !raw.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
-        })
-    {
-        return false;
-    }
-    let before_digest = match raw.split_once('@') {
-        Some((prefix, digest)) => {
-            if prefix.is_empty() || digest.contains('@') {
-                return false;
-            }
-            let Some(hex) = digest.strip_prefix("sha256:") else {
-                return false;
-            };
-            if !lowercase_hex(hex, 64) {
-                return false;
-            }
-            prefix
-        }
-        None => raw,
-    };
-    let last_slash = before_digest.rfind('/');
-    let (repo_part, tag) = match before_digest.rfind(':') {
-        Some(colon) if last_slash.is_none_or(|slash| colon > slash) => {
-            (&before_digest[..colon], Some(&before_digest[colon + 1..]))
-        }
-        _ => (before_digest, None),
-    };
-    if let Some(tag) = tag
-        && (tag.is_empty()
-            || tag.len() > 128
-            || tag.starts_with('.')
-            || tag.starts_with('-')
-            || !tag
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')))
-    {
-        return false;
-    }
-    if repo_part.is_empty() || repo_part.starts_with('/') || repo_part.ends_with('/') {
-        return false;
-    }
-    let segments: Vec<&str> = repo_part.split('/').collect();
-    let path_segments = if segments.len() >= 2
-        && (segments[0].contains('.') || segments[0].contains(':') || segments[0] == "localhost")
-    {
-        if !valid_registry_host(segments[0]) {
-            return false;
-        }
-        &segments[1..]
-    } else {
-        &segments[..]
-    };
-    !path_segments.is_empty()
-        && path_segments.iter().all(|segment| {
-            !segment.is_empty()
-                && segment.bytes().all(|byte| {
-                    byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b'.' | b'_' | b'-')
-                })
-        })
-}
-
-fn valid_registry_host(host: &str) -> bool {
-    let (name, port) = match host.split_once(':') {
-        Some((name, port)) => (name, Some(port)),
-        None => (host, None),
-    };
-    if name.is_empty()
-        || name.starts_with('.')
-        || name.ends_with('.')
-        || name.starts_with('-')
-        || name.ends_with('-')
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-    {
-        return false;
-    }
-    if let Some(port) = port {
-        let Ok(parsed) = port.parse::<u16>() else {
-            return false;
-        };
-        if parsed == 0 {
-            return false;
-        }
-    }
-    true
+    codewire_project::is_valid_oci_image_ref(image)
 }
 
 /// The runtime profile a per-environment Pod of `image` renders on, on a

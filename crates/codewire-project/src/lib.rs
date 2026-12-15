@@ -20,6 +20,7 @@ mod idle_stop;
 mod idle_suspend;
 pub mod labels;
 mod normalize;
+mod oci_image;
 mod overrides;
 mod platform_projection;
 mod repository;
@@ -47,6 +48,10 @@ pub use idle_stop::{
 pub use idle_suspend::{
     IDLE_SUSPEND_FIELD, IDLE_SUSPEND_ON_SECONDS, format_idle_suspend, parse_idle_suspend,
     validate_idle_suspend_seconds,
+};
+pub use oci_image::{
+    MAX_OCI_IMAGE_REF_BYTES, OciImageRefError, is_valid_oci_image_ref, registry_host_of,
+    validate_oci_image_ref,
 };
 pub use overrides::{ProjectYamlFile, merge_project_files};
 pub use platform_projection::{

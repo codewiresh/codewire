@@ -297,6 +297,34 @@ pub(crate) async fn environment(
         .map(environment_row)
 }
 
+/// Reads the saved workspace image for an environment from its ProjectSpec.
+/// Returns empty string when unavailable so detail views degrade gracefully.
+pub(crate) async fn environment_image(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    environment_id: &str,
+) -> String {
+    match environment_client(state, cookie)
+        .get_environment_project_spec(
+            codewire_proto::codewire::v1::GetEnvironmentProjectSpecRequest {
+                org_id: org_id.to_owned(),
+                environment_id: environment_id.to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(response) => response
+            .into_owned()
+            .project_spec
+            .into_option()
+            .map(|spec| spec.image.trim().to_owned())
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
 pub(crate) async fn environment_data(
     state: &AppState,
     cookie: HeaderValue,
@@ -1240,6 +1268,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         idle_hibernate_seconds: environment.idle_hibernate_seconds,
         hibernate_fallback_reason: environment.hibernate_fallback_reason.trim().to_owned(),
         preset_name: environment.preset_name,
+        image: String::new(),
         region: environment.region,
         isolation_tier: match environment.isolation_tier.as_known() {
             Some(codewire_proto::codewire::v1::IsolationTier::Confidential) => "confidential",

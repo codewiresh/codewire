@@ -73,6 +73,8 @@ pub(super) struct CreateSubmission {
     action_input: String,
     #[serde(default)]
     preset_id: String,
+    #[serde(default)]
+    image: String,
     #[serde(default = "default_cadence")]
     cadence: String,
     #[serde(default)]
@@ -97,6 +99,8 @@ pub(super) struct UpdateSubmission {
     preset_id: String,
     #[serde(default)]
     apply_preset: Option<String>,
+    #[serde(default)]
+    image: String,
     #[serde(default = "default_cadence")]
     cadence: String,
     #[serde(default)]
@@ -139,6 +143,8 @@ pub(crate) struct CreateAutomationForm {
     pub(crate) action_agent: String,
     pub(crate) action_input: String,
     pub(crate) preset_id: String,
+    pub(crate) image: String,
+    pub(crate) image_error: String,
     pub(crate) cadence: String,
     pub(crate) weekday: String,
     pub(crate) local_time: String,
@@ -155,10 +161,31 @@ impl Default for CreateAutomationForm {
             action_agent: "Codex".to_owned(),
             action_input: String::new(),
             preset_id: String::new(),
+            image: String::new(),
+            image_error: String::new(),
             cadence: default_cadence(),
             weekday: "1".to_owned(),
             local_time: default_local_time(),
             timezone: default_timezone(),
+            error: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EditAutomationForm {
+    pub(crate) open: bool,
+    pub(crate) image: String,
+    pub(crate) image_error: String,
+    pub(crate) error: String,
+}
+
+impl EditAutomationForm {
+    fn from_automation(automation: &AutomationRow) -> Self {
+        Self {
+            open: false,
+            image: automation.image.clone(),
+            image_error: String::new(),
             error: String::new(),
         }
     }
@@ -174,6 +201,12 @@ pub(crate) struct AutomationsListPageView {
     pub(crate) create: CreateAutomationForm,
 }
 
+impl AutomationsListPageView {
+    pub(crate) fn default_image(&self) -> &'static str {
+        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+    }
+}
+
 pub(crate) struct AutomationDetailPageView {
     pub(crate) automation: AutomationRow,
     pub(crate) runs: Vec<AutomationRunRow>,
@@ -184,6 +217,13 @@ pub(crate) struct AutomationDetailPageView {
     pub(crate) csrf_token: String,
     pub(crate) message: &'static str,
     pub(crate) error: &'static str,
+    pub(crate) edit: EditAutomationForm,
+}
+
+impl AutomationDetailPageView {
+    pub(crate) fn default_image(&self) -> &'static str {
+        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+    }
 }
 
 pub(crate) struct AutomationRunPageView {
@@ -337,7 +377,7 @@ async fn render_list(
         .await
         .unwrap_or_default();
     let token = page_csrf_token(headers);
-    let status = if create.error.is_empty() {
+    let status = if create.error.is_empty() && create.image_error.is_empty() {
         StatusCode::OK
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
@@ -406,6 +446,8 @@ pub(super) async fn create(
         action_agent: submission.action_agent.trim().to_owned(),
         action_input: submission.action_input.clone(),
         preset_id: submission.preset_id.trim().to_owned(),
+        image: submission.image.trim().to_owned(),
+        image_error: String::new(),
         cadence: submission.cadence.trim().to_owned(),
         weekday: submission.weekday.trim().to_owned(),
         local_time: submission.local_time.trim().to_owned(),
@@ -462,6 +504,50 @@ pub(super) async fn create(
         }
     };
 
+    if !form.image.is_empty()
+        && let Err(error) = codewire_project::validate_oci_image_ref(&form.image)
+    {
+        form.image_error = error.to_string();
+        return render_list(
+            &state,
+            &headers,
+            &dashboard,
+            &organization,
+            cookie,
+            ("", ""),
+            form,
+        )
+        .await;
+    }
+
+    let project_spec = if form.image.is_empty() {
+        None
+    } else {
+        let mut spec = if !form.preset_id.is_empty() {
+            match secrets_presets_connect::preset_project_spec(
+                &state,
+                cookie.clone(),
+                organization.id.clone(),
+                form.preset_id.clone(),
+            )
+            .await
+            {
+                Ok(spec) => spec,
+                Err(_) => codewire_project::ProjectSpec {
+                    schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
+                    ..Default::default()
+                },
+            }
+        } else {
+            codewire_project::ProjectSpec {
+                schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
+                ..Default::default()
+            }
+        };
+        spec.image = form.image.clone();
+        Some(spec)
+    };
+
     let input = CreateAutomationInput {
         name: form.name.clone(),
         action_kind,
@@ -472,6 +558,7 @@ pub(super) async fn create(
         },
         action_input: form.action_input.clone(),
         preset_id: (!form.preset_id.is_empty()).then(|| form.preset_id.clone()),
+        project_spec,
         cadence,
         weekday,
         local_time: form.local_time.clone(),
@@ -540,6 +627,7 @@ pub(super) async fn detail_page(
         !dashboard.account_id.is_empty() && automation.owner_user_id == dashboard.account_id;
     let can_delete = is_owner || organization.can_admin;
     let token = page_csrf_token(&headers);
+    let edit = EditAutomationForm::from_automation(&automation);
     let page = AutomationDetailPageView {
         automation,
         runs,
@@ -550,6 +638,7 @@ pub(super) async fn detail_page(
         csrf_token: token.clone(),
         message: message_text(&query.message),
         error: error_text(&query.error),
+        edit,
     };
     with_csrf_cookie(
         render_page(OrganizationAutomationDetailTemplate {
@@ -571,7 +660,7 @@ pub(super) async fn update(
         return error_page(WebError::NotFound);
     }
     let continuation = detail_path(&slug, &automation_id);
-    let (_dashboard, organization, cookie) = match automations_action_context(
+    let (dashboard, organization, cookie) = match automations_action_context(
         &state,
         &headers,
         &slug,
@@ -584,6 +673,27 @@ pub(super) async fn update(
         Err(response) => return *response,
     };
 
+    let image_trimmed = submission.image.trim().to_owned();
+    if !image_trimmed.is_empty()
+        && let Err(error) = codewire_project::validate_oci_image_ref(&image_trimmed)
+    {
+        return render_detail_edit_error(
+            &state,
+            &headers,
+            &dashboard,
+            &organization,
+            cookie,
+            &automation_id,
+            EditAutomationForm {
+                open: true,
+                image: image_trimmed,
+                image_error: error.to_string(),
+                error: String::new(),
+            },
+        )
+        .await;
+    }
+
     let Ok(action_kind) = parse_action_kind(&submission.action_kind) else {
         return mutation_redirect(continuation, "", "invalid", &headers);
     };
@@ -595,6 +705,32 @@ pub(super) async fn update(
     };
 
     let preset_trimmed = submission.preset_id.trim().to_owned();
+    let apply_preset = submission.apply_preset.is_some();
+    let project_spec = if apply_preset {
+        None
+    } else {
+        let mut spec = match automations_connect::get(
+            &state,
+            cookie.clone(),
+            &organization.id,
+            &automation_id,
+        )
+        .await
+        {
+            Ok(current) => current
+                .project_spec
+                .unwrap_or_else(|| codewire_project::ProjectSpec {
+                    schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
+                    ..Default::default()
+                }),
+            Err(_) => codewire_project::ProjectSpec {
+                schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
+                ..Default::default()
+            },
+        };
+        spec.image = image_trimmed.clone();
+        Some(spec)
+    };
     let input = UpdateAutomationInput {
         name: Some(submission.name.trim().to_owned()),
         action_kind: Some(action_kind),
@@ -608,7 +744,8 @@ pub(super) async fn update(
         action_input: Some(submission.action_input),
         preset_id: (!preset_trimmed.is_empty()).then_some(preset_trimmed.clone()),
         clear_preset: preset_trimmed.is_empty(),
-        apply_preset: submission.apply_preset.is_some(),
+        apply_preset,
+        project_spec,
         cadence: Some(cadence),
         weekday,
         local_time: Some(submission.local_time.trim().to_owned()),
@@ -616,13 +753,96 @@ pub(super) async fn update(
         paused: Some(submission.paused.is_some()),
     };
 
-    match automations_connect::update(&state, cookie, &organization.id, &automation_id, input).await
+    match automations_connect::update(
+        &state,
+        cookie.clone(),
+        &organization.id,
+        &automation_id,
+        input,
+    )
+    .await
     {
         Ok(_) => mutation_redirect(continuation, "updated", "", &headers),
         Err(error) if error.code == ErrorCode::PermissionDenied => error_page(WebError::Forbidden),
         Err(error) if error.code == ErrorCode::NotFound => error_page(WebError::NotFound),
-        Err(_) => mutation_redirect(continuation, "", "invalid", &headers),
+        Err(error) => {
+            render_detail_edit_error(
+                &state,
+                &headers,
+                &dashboard,
+                &organization,
+                cookie,
+                &automation_id,
+                EditAutomationForm {
+                    open: true,
+                    image: image_trimmed,
+                    image_error: String::new(),
+                    error: refusal_message(&error),
+                },
+            )
+            .await
+        }
     }
+}
+
+async fn render_detail_edit_error(
+    state: &AppState,
+    headers: &HeaderMap,
+    dashboard: &DashboardView,
+    organization: &OrganizationContext,
+    cookie: HeaderValue,
+    automation_id: &str,
+    edit: EditAutomationForm,
+) -> Response {
+    let continuation = detail_path(&organization.slug, automation_id);
+    let automation = match automations_connect::get(
+        state,
+        cookie.clone(),
+        &organization.id,
+        automation_id,
+    )
+    .await
+    {
+        Ok(automation) => automation,
+        Err(error) => return connect_page_error(error, &continuation, headers),
+    };
+    let runs = match automations_connect::list_runs(
+        state,
+        cookie.clone(),
+        &organization.id,
+        automation_id,
+    )
+    .await
+    {
+        Ok(runs) => runs,
+        Err(error) => return connect_page_error(error, &continuation, headers),
+    };
+    let presets = secrets_presets_connect::presets(state, cookie, &organization.id)
+        .await
+        .unwrap_or_default();
+    let is_owner =
+        !dashboard.account_id.is_empty() && automation.owner_user_id == dashboard.account_id;
+    let can_delete = is_owner || organization.can_admin;
+    let token = page_csrf_token(headers);
+    let page = AutomationDetailPageView {
+        automation,
+        runs,
+        presets,
+        timezones: COMMON_TIMEZONES,
+        is_owner,
+        can_delete,
+        csrf_token: token.clone(),
+        message: "",
+        error: "",
+        edit,
+    };
+    let mut response = render_page(OrganizationAutomationDetailTemplate {
+        view: dashboard,
+        organization,
+        page: &page,
+    });
+    *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    with_csrf_cookie(response, csrf_cookie(&state.public_origin, &token))
 }
 
 pub(super) async fn delete(

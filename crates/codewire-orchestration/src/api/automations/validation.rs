@@ -294,6 +294,15 @@ pub(super) async fn validate_sandbox_references_in(
             error.to_string(),
         )
     })?;
+    if !project_spec.image.is_empty() {
+        codewire_project::validate_oci_image_ref(&project_spec.image).map_err(|error| {
+            coded_owned(
+                StatusCode::BAD_REQUEST,
+                "invalid_project_spec",
+                error.to_string(),
+            )
+        })?;
+    }
     ensure_no_secret_delivery(project_spec)?;
 
     if let Some(credentials) = project_spec.credentials.as_ref() {

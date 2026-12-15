@@ -331,6 +331,15 @@ pub(crate) fn ensure_current_platform_runtime_support(
     body: &CreateEnvironmentBody,
 ) -> AppResult<()> {
     let spec = &body.project_spec;
+    if !spec.image.is_empty() {
+        codewire_project::validate_oci_image_ref(&spec.image).map_err(|error| {
+            super::environments::coded_owned(
+                StatusCode::BAD_REQUEST,
+                "invalid_project_spec",
+                error.to_string(),
+            )
+        })?;
+    }
     super::ports::validate_application_previews(spec)?;
     for repository in &spec.repositories {
         if codewire_project::parse_repository_ssh_host(&repository.source)

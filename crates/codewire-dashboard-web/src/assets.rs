@@ -1276,6 +1276,7 @@ mod tests {
                 idle_hibernate_seconds: 0,
                 hibernate_fallback_reason: String::new(),
                 preset_name: String::new(),
+                image: String::new(),
                 region: String::new(),
                 isolation_tier: "standard",
                 last_event: String::new(),

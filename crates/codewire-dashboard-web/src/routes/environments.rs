@@ -494,6 +494,15 @@ impl EnvironmentSubmission {
                 None
             }
         };
+        if self.source_snapshot_id.is_empty() {
+            let trimmed_image = self.input.image.trim();
+            if !trimmed_image.is_empty()
+                && form.image_error.is_empty()
+                && let Err(error) = codewire_project::validate_oci_image_ref(trimmed_image)
+            {
+                form.image_error = error.to_string();
+            }
+        }
         if require_sources && (self.agent_secret_supplied || self.sources.is_err()) {
             form.form_error = PROTECTED_SECRET_ACCESS_UNAVAILABLE.to_owned();
         }
@@ -3234,7 +3243,7 @@ mod tests {
             .render()
             .unwrap();
             let hrefs = setup_hrefs(&html);
-            assert_eq!(hrefs.len(), 5);
+            assert_eq!(hrefs.len(), 6);
             for href in hrefs {
                 // Only the GitHub setup link names a dialog after the draft.
                 let href = href.trim_end_matches("&#38;dialog=connect-github#connect-github");
@@ -4006,6 +4015,7 @@ mod tests {
                 idle_hibernate_seconds: 0,
                 hibernate_fallback_reason: String::new(),
                 preset_name: String::new(),
+                image: String::new(),
                 region: String::new(),
                 isolation_tier: "confidential",
                 last_event: String::new(),
@@ -4111,6 +4121,7 @@ mod tests {
             idle_hibernate_seconds: 0,
             hibernate_fallback_reason: String::new(),
             preset_name: String::new(),
+            image: String::new(),
             region: String::new(),
             isolation_tier: "standard",
             last_event: String::new(),
@@ -5791,7 +5802,7 @@ mod tests {
                 id: "preset-id".to_owned(),
                 name: "Preset".to_owned(),
                 description: String::new(),
-                image: "example.test/workspace@sha256:abc".to_owned(),
+                image: "example.test/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
                 default_cpu_millicores: Some(500),
                 default_memory_mib: Some(1_024),
                 default_disk_gib: Some(5),
@@ -5821,7 +5832,10 @@ mod tests {
         assert_eq!(submission.input.memory, "1024");
         assert_eq!(submission.input.disk, "5");
         assert_eq!(submission.input.ttl, "1h");
-        assert_eq!(submission.input.image, "example.test/workspace@sha256:abc");
+        assert_eq!(
+            submission.input.image,
+            "example.test/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        );
         assert_eq!(submission.input.install_command, "install-dependencies");
         assert_eq!(submission.input.startup_script, "start-services");
         let sources = submission.sources.as_ref().ok().unwrap();
@@ -6416,7 +6430,7 @@ mod tests {
     }
 
     #[test]
-    fn create_sandbox_disables_custom_workspace_image_with_coming_soon_notice() {
+    fn create_sandbox_allows_custom_workspace_image_validates_refs_and_surfaces_registry_hint() {
         let organization = test_organization();
         let mut form = default_create_form("csrf-token".to_owned(), true);
         form.presets = vec![crate::view::EnvironmentPresetOption {
@@ -6443,36 +6457,79 @@ mod tests {
         .render()
         .expect("environment form");
 
-        assert!(html.contains(&format!(
-            "<input type=\"hidden\" name=\"image\" value=\"{default_image}\">"
-        )));
         let visible_image_input = html
             .split("<input id=\"environment-image\"")
             .nth(1)
             .and_then(|tail| tail.split('>').next())
             .expect("visible workspace image input");
-        assert!(visible_image_input.contains(" disabled"));
+        assert!(!visible_image_input.contains(" disabled"));
+        assert!(visible_image_input.contains("name=\"image\""));
         assert!(visible_image_input.contains(&format!("value=\"{default_image}\"")));
-        assert!(!visible_image_input.contains("name=\"image\""));
-        assert!(visible_image_input.contains("aria-describedby=\"environment-image-notice\""));
-        assert!(!html.contains("data-reset-workspace-image"));
+        assert!(html.contains("data-reset-workspace-image"));
         assert!(html.contains(
-            "<datalist id=\"workspace-image-options\" data-create-image-options></datalist>"
+            "<option value=\"ghcr.io/example/custom:1\" label=\"Custom Team Image\"></option>"
         ));
-        assert!(!html.contains("ghcr.io/example/custom:1"));
-        assert!(html.contains("<span class=\"cw-badge\" data-tone=\"info\">Coming soon</span>"));
-        assert!(html.contains(
-            "Custom workspace images are coming soon. Hosted Sandboxes currently use the default Codewire workspace image."
-        ));
+        assert!(!html.contains("Custom workspace images are coming soon"));
+        assert!(html.contains("data-custom-image-registry-hint hidden"));
 
-        let sandbox_settings_script =
-            include_str!("../../../../packages/codewire-design/sandbox-settings.js");
-        assert!(sandbox_settings_script.contains("const imageLocked = Boolean(image?.disabled);"));
-        let environments_script =
-            include_str!("../../../../packages/codewire-design/environments.js");
-        assert!(environments_script.contains(
-            "if (name === \"image\" && (field.type === \"hidden\" || field.disabled)) continue;"
-        ));
+        // Entering a custom image reveals the registry credential hint and updates summary.
+        form.image = "ghcr.io/org/private-app:v2".to_owned();
+        let custom_html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &form,
+        }
+        .render()
+        .expect("custom image form");
+        assert!(custom_html.contains("ghcr.io/org/private-app:v2"));
+        assert!(custom_html.contains("data-custom-image-registry-hint>"));
+        assert!(custom_html.contains("data-sandbox-jump=\"sources\""));
+
+        // Valid public and private-registry OCI refs pass validation.
+        for valid in ["python:3.12-slim", "ghcr.io/org/image:tag"] {
+            let body =
+                format!("image={valid}&cpu=2000&memory=8192&disk=120&isolation_tier=standard");
+            let submission = EnvironmentSubmission::parse(body.as_bytes()).expect("submission");
+            let mut f = submission.form_view("csrf".into());
+            let draft = submission
+                .validate_and_draft("org-test", &mut f)
+                .expect("valid custom image");
+            assert!(f.image_error.is_empty(), "{valid}");
+            assert_eq!(draft.project_spec.as_option().unwrap().image, valid);
+        }
+
+        // Malformed and private/internal SSRF registry refs are rejected inline.
+        for invalid in [
+            "https://ghcr.io/org/image:tag",
+            "ubuntu:24.04; id",
+            "localhost:5000/org/app:latest",
+            "127.0.0.1:5000/org/app:latest",
+            "169.254.169.254/latest/meta-data:1",
+            "registry.internal/org/app:latest",
+        ] {
+            let body =
+                format!("image={invalid}&cpu=2000&memory=8192&disk=120&isolation_tier=standard");
+            let submission = EnvironmentSubmission::parse(body.as_bytes()).expect("submission");
+            let mut f = submission.form_view("csrf".into());
+            assert!(
+                submission.validate_and_draft("org-test", &mut f).is_none(),
+                "expected refusal for {invalid}"
+            );
+            assert!(
+                !f.image_error.is_empty(),
+                "expected inline image_error for {invalid}"
+            );
+        }
+
+        // Sandbox details view renders custom image clearly and default cleanly.
+        let mut custom_env = resize_test_row("env-custom-img", 2000, 8192);
+        custom_env.image = "python:3.12-slim".into();
+        assert!(custom_env.is_custom_image());
+        assert_eq!(custom_env.image_display(), "python:3.12-slim");
+
+        let mut default_env = resize_test_row("env-default-img", 2000, 8192);
+        default_env.image = default_image.into();
+        assert!(!default_env.is_custom_image());
+        assert_eq!(default_env.image_display(), "Codewire workspace");
     }
 
     #[test]
@@ -6499,6 +6556,7 @@ mod tests {
                 idle_hibernate_seconds: 0,
                 hibernate_fallback_reason: String::new(),
                 preset_name: String::new(),
+                image: String::new(),
                 region: String::new(),
                 isolation_tier: "standard",
                 last_event: String::new(),

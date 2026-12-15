@@ -119,6 +119,15 @@ fn validate_preset_project_spec(spec: &codewire_project::ProjectSpec) -> AppResu
             error.to_string(),
         )
     })?;
+    if !spec.image.is_empty() {
+        codewire_project::validate_oci_image_ref(&spec.image).map_err(|error| {
+            coded_owned(
+                StatusCode::BAD_REQUEST,
+                "invalid_project_spec",
+                error.to_string(),
+            )
+        })?;
+    }
     if !spec.preset.is_empty() {
         return Err(coded(
             StatusCode::BAD_REQUEST,

@@ -67,6 +67,7 @@
             <header class="cw-card-header"><h2 class="cw-card-title" id="automation-config-title">Run configuration</h2></header>
             <dl class="cw-card-content">
               <div><dt>Action</dt><dd><strong>{{ page.automation.action_label }}{% if !page.automation.action_agent.is_empty() %} · {{ page.automation.action_agent }}{% endif %}</strong><pre>{{ page.automation.action_input }}</pre></dd></div>
+              <div><dt>Workspace image</dt><dd>{% if page.automation.is_custom_image() %}<code>{{ page.automation.image }}</code>{% else %}{{ page.automation.image_display() }}{% endif %}</dd></div>
               <div><dt>Sandbox setup</dt><dd>{{ page.automation.sandbox_summary }}</dd></div>
             </dl>
           </section>
@@ -105,10 +106,11 @@
           </section>
 
           {% if page.is_owner %}
-          <dialog class="cw-dialog" data-dialog id="edit-automation" aria-labelledby="edit-automation-title">
+          <dialog class="cw-dialog" data-dialog id="edit-automation" aria-labelledby="edit-automation-title"{% if page.edit.open %} data-dialog-auto-open{% endif %}>
             <header class="cw-dialog-header"><h2 id="edit-automation-title">Edit automation</h2></header>
             <form class="cw-dialog-body cw-form" id="edit-automation-form" method="post" action="/{{ organization.slug }}/automations/{{ page.automation.id }}/_actions/update">
               <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              {% if !page.edit.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.edit.error }}</p>{% endif %}
               <div class="cw-field">
                 <label class="cw-label" for="edit-automation-name">Name</label>
                 <input class="cw-input" id="edit-automation-name" name="name" value="{{ page.automation.name }}" maxlength="100" required>
@@ -143,6 +145,12 @@
                   {% endfor %}
                 </select>
                 <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="apply_preset" value="on"> Apply current preset settings</label>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="edit-automation-image">Workspace image <span class="cw-label-optional">(optional)</span></label>
+                <input class="cw-input cw-mono" id="edit-automation-image" name="image" value="{{ page.edit.image }}" placeholder="{{ page.default_image() }}" autocapitalize="none" spellcheck="false" autocomplete="off" aria-describedby="edit-automation-image-help{% if !page.edit.image_error.is_empty() %} edit-automation-image-error{% endif %}"{% if !page.edit.image_error.is_empty() %} aria-invalid="true"{% endif %}>
+                {% if !page.edit.image_error.is_empty() %}<p class="cw-field-error" id="edit-automation-image-error" role="alert">{{ page.edit.image_error }}</p>{% endif %}
+                <p class="cw-field-help" id="edit-automation-image-help">Leave blank to use the default Codewire workspace image, or enter a custom OCI image reference (for example, <code>python:3.12-slim</code> or <code>ghcr.io/org/image:tag</code>). Private registry images use registry credentials from your Credential profile (<a href="/settings/credentials/">manage registry credentials</a>).</p>
               </div>
               <div class="cw-field-row">
                 <div class="cw-field">

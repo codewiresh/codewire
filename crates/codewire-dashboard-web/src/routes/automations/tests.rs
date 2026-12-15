@@ -13,10 +13,11 @@ use axum::{
 use buffa::Message as _;
 use codewire_proto::codewire::v1::{
     Automation, AutomationActionKind, AutomationCadence, AutomationRun, AutomationRunStatus,
-    AutomationRunTrigger, GetAutomationResponse, GetAutomationRunResponse,
-    ListAutomationRunsResponse, ListAutomationsResponse, ListEnvironmentsResponse,
-    ListOrganizationsResponse, ListPresetsResponse, OrgRole, Organization, OrganizationMembership,
-    RunAutomationResponse,
+    AutomationRunTrigger, CreateAutomationRequest, CreateAutomationResponse, GetAutomationResponse,
+    GetAutomationRunResponse, ListAutomationRunsResponse, ListAutomationsResponse,
+    ListEnvironmentsResponse, ListOrganizationsResponse, ListPresetsResponse, OrgRole,
+    Organization, OrganizationMembership, ProjectSpec, RunAutomationResponse,
+    UpdateAutomationResponse,
 };
 
 use super::*;
@@ -97,7 +98,7 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                 }))
                 .into_response();
             }
-            let _body = to_bytes(request.into_body(), 16 * 1024).await.unwrap();
+            let body = to_bytes(request.into_body(), 16 * 1024).await.unwrap();
             let proto_response = |bytes: Vec<u8>| {
                 (
                     StatusCode::OK,
@@ -162,6 +163,12 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                         name: "Nightly smoke".into(),
                         action_kind: AutomationActionKind::AUTOMATION_ACTION_KIND_COMMAND.into(),
                         action_input: "echo automation-smoke".into(),
+                        project_spec: Some(ProjectSpec {
+                            schema_version: 1,
+                            image: "ghcr.io/org/custom-auto:1".into(),
+                            ..Default::default()
+                        })
+                        .into(),
                         cadence: AutomationCadence::AUTOMATION_CADENCE_DAILY.into(),
                         local_time: "09:00".into(),
                         timezone: "UTC".into(),
@@ -194,7 +201,67 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                 .encode_to_vec();
                 return proto_response(bytes);
             }
-            if path.ends_with("/RunAutomation") || path.ends_with("/UpdateAutomation") {
+            if path.ends_with("/CreateAutomation") {
+                let req = CreateAutomationRequest::decode_from_slice(&body).unwrap();
+                let image = req
+                    .project_spec
+                    .as_option()
+                    .map(|spec| spec.image.clone())
+                    .unwrap_or_default();
+                let bytes = CreateAutomationResponse {
+                    automation: Some(Automation {
+                        id: "auto-created".into(),
+                        org_id: "org-enabled".into(),
+                        owner_user_id: scenario.viewer_id.into(),
+                        name: req.name,
+                        action_kind: req.action_kind,
+                        action_input: req.action_input,
+                        project_spec: Some(ProjectSpec {
+                            schema_version: 1,
+                            image,
+                            ..Default::default()
+                        })
+                        .into(),
+                        cadence: req.cadence,
+                        local_time: req.local_time,
+                        timezone: req.timezone,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return proto_response(bytes);
+            }
+            if path.ends_with("/UpdateAutomation") {
+                if scenario.deny_mutations {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"code":"permission_denied","message":"only the automation owner can edit this automation"}"#,
+                    )
+                        .into_response();
+                }
+                let bytes = UpdateAutomationResponse {
+                    automation: Some(Automation {
+                        id: "auto-1".into(),
+                        org_id: "org-enabled".into(),
+                        owner_user_id: scenario.automation_owner_id.into(),
+                        name: "Nightly smoke".into(),
+                        action_kind: AutomationActionKind::AUTOMATION_ACTION_KIND_COMMAND.into(),
+                        action_input: "echo automation-smoke".into(),
+                        cadence: AutomationCadence::AUTOMATION_CADENCE_DAILY.into(),
+                        local_time: "09:00".into(),
+                        timezone: "UTC".into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return proto_response(bytes);
+            }
+            if path.ends_with("/RunAutomation") {
                 if scenario.deny_mutations {
                     return (
                         StatusCode::FORBIDDEN,
@@ -485,4 +552,112 @@ async fn enabled_org_shows_owner_only_controls_and_refuses_non_owner_mutations()
         .await
         .unwrap();
     assert_eq!(peer_edit.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn automations_allow_valid_custom_image_reject_invalid_inline_and_display_configured_image() {
+    let (upstream, calls) = fake_upstream(UpstreamScenario {
+        viewer_id: "user-owner",
+        automation_owner_id: "user-owner",
+        deny_mutations: false,
+    })
+    .await;
+    let app = serve(crate::app(config(&upstream.origin))).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let csrf = crate::security::new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic-session; codewire_ssr_csrf={csrf}");
+
+    // Detail page displays configured custom image and edit input.
+    let detail = client
+        .get(format!("{}/org-on/automations/auto-1/", app.origin))
+        .header(header::COOKIE, cookie.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail_html = detail.text().await.unwrap();
+    assert!(detail_html.contains("<code>ghcr.io/org/custom-auto:1</code>"));
+    assert!(detail_html.contains("id=\"edit-automation-image\""));
+    assert!(detail_html.contains("value=\"ghcr.io/org/custom-auto:1\""));
+
+    // Create with valid custom image succeeds and redirects.
+    let created = client
+        .post(format!("{}/org-on/automations/_actions/create", app.origin))
+        .header(header::COOKIE, cookie.as_str())
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("name", "Python lint"),
+            ("action_kind", "command"),
+            ("action_input", "pytest"),
+            ("image", "python:3.12-slim"),
+            ("cadence", "daily"),
+            ("local_time", "09:00"),
+            ("timezone", "UTC"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.ends_with("/CreateAutomation"))
+    );
+
+    // Create with private/internal SSRF image returns 422 with inline error.
+    let bad_create = client
+        .post(format!("{}/org-on/automations/_actions/create", app.origin))
+        .header(header::COOKIE, cookie.as_str())
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("name", "Bad image"),
+            ("action_kind", "command"),
+            ("action_input", "echo hi"),
+            ("image", "169.254.169.254/org/app:1"),
+            ("cadence", "daily"),
+            ("local_time", "09:00"),
+            ("timezone", "UTC"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_create_html = bad_create.text().await.unwrap();
+    assert!(bad_create_html.contains("id=\"automation-image-error\""));
+    assert!(bad_create_html.contains("Private, loopback, IP-address, or internal registry hosts"));
+
+    // Edit with invalid OCI image returns 422 with inline error and reopens edit dialog.
+    let bad_edit = client
+        .post(format!(
+            "{}/org-on/automations/auto-1/_actions/update",
+            app.origin
+        ))
+        .header(header::COOKIE, cookie.as_str())
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("name", "Nightly smoke"),
+            ("action_kind", "command"),
+            ("action_input", "echo automation-smoke"),
+            ("image", "https://ghcr.io/org/app:1"),
+            ("cadence", "daily"),
+            ("local_time", "09:00"),
+            ("timezone", "UTC"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_edit.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_edit_html = bad_edit.text().await.unwrap();
+    assert!(bad_edit_html.contains("id=\"edit-automation-image-error\""));
+    assert!(bad_edit_html.contains("id=\"edit-automation\""));
+    assert!(bad_edit_html.contains("data-dialog-auto-open"));
 }

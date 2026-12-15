@@ -742,6 +742,7 @@
 "sandbox.edit_loading" = "正在加载沙箱设置…"
 "sandbox.edit_error" = "无法刷新沙箱设置。请重新打开此对话框以确认当前状态后再试。"
 "sandbox.details.preset" = "预设"
+"sandbox.details.image" = "镜像"
 "sandbox.details.custom" = "自定义"
 "sandbox.details.usage" = "用量"
 "sandbox.details.cred_profile" = "凭据配置"

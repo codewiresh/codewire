@@ -514,7 +514,7 @@ async fn non_admin_member_cannot_see_or_submit_add_preset() {
 }
 
 #[test]
-fn presets_page_disables_custom_image_inputs_with_coming_soon_notice() {
+fn presets_page_enables_custom_image_inputs_and_validates_refs() {
     let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
     let organization = crate::view::OrganizationContext {
         id: "org-safe".into(),
@@ -535,13 +535,15 @@ fn presets_page_disables_custom_image_inputs_with_coming_soon_notice() {
         billing_url: "/safe/billing/".into(),
         i18n: Default::default(),
     };
+    let mut create_form = default_preset_create_form();
+    create_form.image_error = "Enter a valid OCI image reference.".into();
     let page = PresetsPageView {
         presets: vec![crate::view::PresetRow {
             id: "preset-1".into(),
-            name: "Team preset".into(),
-            slug: "team".into(),
-            description: "Default resources".into(),
-            image: default_image.into(),
+            name: "Python preset".into(),
+            slug: "python".into(),
+            description: "Python custom image".into(),
+            image: "python:3.12-slim".into(),
             cpu: "2 vCPU".into(),
             memory: "8 GiB".into(),
             disk: "120 GB".into(),
@@ -549,15 +551,15 @@ fn presets_page_disables_custom_image_inputs_with_coming_soon_notice() {
             official: false,
             organization_owned: true,
             form: PresetFormView {
-                name: "Team preset".into(),
-                image: default_image.into(),
+                name: "Python preset".into(),
+                image: "python:3.12-slim".into(),
                 cpu: "2000".into(),
                 memory: "8192".into(),
                 disk: "120".into(),
                 ..Default::default()
             },
         }],
-        create_form: default_preset_create_form(),
+        create_form,
         csrf_token: "csrf-token".into(),
         message: String::new(),
         error: String::new(),
@@ -575,30 +577,61 @@ fn presets_page_disables_custom_image_inputs_with_coming_soon_notice() {
         .nth(1)
         .and_then(|tail| tail.split('>').next())
         .expect("edit preset image input");
-    assert!(edit_input.contains(" disabled"));
-    assert!(edit_input.contains(&format!("value=\"{default_image}\"")));
-    assert!(!edit_input.contains("name=\"image\""));
+    assert!(!edit_input.contains(" disabled"));
+    assert!(edit_input.contains("name=\"image\""));
+    assert!(edit_input.contains("value=\"python:3.12-slim\""));
 
     let create_input = html
         .split("<input class=\"cw-input cw-mono\" id=\"create-preset-image\"")
         .nth(1)
         .and_then(|tail| tail.split('>').next())
         .expect("create preset image input");
-    assert!(create_input.contains(" disabled"));
+    assert!(!create_input.contains(" disabled"));
+    assert!(create_input.contains("name=\"image\""));
     assert!(create_input.contains(&format!("value=\"{default_image}\"")));
-    assert!(!create_input.contains("name=\"image\""));
+    assert!(create_input.contains("aria-invalid=\"true\""));
+    assert!(html.contains("id=\"create-preset-image-error\""));
+    assert!(html.contains("<code>python:3.12-slim</code>"));
+    assert!(!html.contains("Custom workspace images are coming soon"));
 
-    assert!(html.contains(&format!(
-        "<input type=\"hidden\" name=\"image\" value=\"{default_image}\">"
-    )));
-    assert!(html.contains("<span class=\"cw-badge\" data-tone=\"info\">Coming soon</span>"));
-    assert!(html.contains(
-        "Custom workspace images are coming soon. Presets currently use the default Codewire workspace image."
-    ));
+    // Valid custom image passes form validation.
+    let mut valid_form = PresetFormView {
+        name: "Python".into(),
+        image: "ghcr.io/org/python:3.12".into(),
+        cpu: "2000".into(),
+        memory: "8192".into(),
+        disk: "120".into(),
+        ..Default::default()
+    };
+    validate_preset_form(&mut valid_form);
+    assert!(!preset_form_has_errors(&valid_form));
+
+    // Malformed and private/internal registry refs are rejected inline.
+    for invalid in [
+        "https://ghcr.io/org/app:1",
+        "localhost:5000/org/app:1",
+        "127.0.0.1/org/app:1",
+        "registry.local/org/app:1",
+    ] {
+        let mut bad_form = PresetFormView {
+            name: "Bad".into(),
+            image: invalid.into(),
+            cpu: "2000".into(),
+            memory: "8192".into(),
+            disk: "120".into(),
+            ..Default::default()
+        };
+        validate_preset_form(&mut bad_form);
+        assert!(
+            !bad_form.image_error.is_empty(),
+            "expected image_error for {invalid}"
+        );
+        assert!(preset_form_has_errors(&bad_form));
+    }
 }
 
 #[test]
-fn apply_preset_project_updates_preserves_existing_image_and_defaults_empty_image() {
+fn apply_preset_project_updates_sets_custom_image_and_defaults_empty_image() {
     let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
     let empty_image_form = PresetFormView {
         install_command: "cargo build".to_owned(),
@@ -606,7 +639,7 @@ fn apply_preset_project_updates_preserves_existing_image_and_defaults_empty_imag
     };
 
     let mut existing = codewire_project::ProjectSpec {
-        image: "example.test/existing@sha256:abc".to_owned(),
+        image: "python:3.12-slim".to_owned(),
         ..Default::default()
     };
     apply_preset_project_updates(
@@ -616,19 +649,23 @@ fn apply_preset_project_updates_preserves_existing_image_and_defaults_empty_imag
         Some(8_192),
         Some(120),
     )
-    .expect("preserve existing image on edit");
-    assert_eq!(existing.image, "example.test/existing@sha256:abc");
+    .expect("clearing image resets to default workspace image");
+    assert_eq!(existing.image, default_image);
 
+    let custom_image_form = PresetFormView {
+        image: "ghcr.io/org/custom:2".to_owned(),
+        ..Default::default()
+    };
     let mut fresh = codewire_project::ProjectSpec::default();
     apply_preset_project_updates(
         &mut fresh,
-        &empty_image_form,
+        &custom_image_form,
         Some(2_000),
         Some(8_192),
         Some(120),
     )
-    .expect("default empty image on create");
-    assert_eq!(fresh.image, default_image);
+    .expect("custom image stored on preset");
+    assert_eq!(fresh.image, "ghcr.io/org/custom:2");
 }
 
 #[tokio::test]

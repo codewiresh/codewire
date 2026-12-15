@@ -25,6 +25,8 @@ pub(crate) struct AutomationRow {
     pub(crate) action_agent: String,
     pub(crate) action_input: String,
     pub(crate) preset_id: String,
+    pub(crate) image: String,
+    pub(crate) project_spec: Option<codewire_project::ProjectSpec>,
     pub(crate) sandbox_summary: String,
     pub(crate) cadence: &'static str,
     pub(crate) weekday: Option<i32>,
@@ -68,6 +70,24 @@ impl AutomationRow {
     pub(crate) fn weekday_value(&self) -> i32 {
         self.weekday.unwrap_or(1)
     }
+
+    pub(crate) fn default_image(&self) -> &'static str {
+        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+    }
+
+    pub(crate) fn is_custom_image(&self) -> bool {
+        let trimmed = self.image.trim();
+        !trimmed.is_empty() && trimmed != self.default_image()
+    }
+
+    pub(crate) fn image_display(&self) -> &str {
+        let trimmed = self.image.trim();
+        if trimmed.is_empty() || trimmed == self.default_image() {
+            "Codewire workspace (default)"
+        } else {
+            trimmed
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +113,7 @@ pub(crate) struct CreateAutomationInput {
     pub(crate) action_agent: String,
     pub(crate) action_input: String,
     pub(crate) preset_id: Option<String>,
+    pub(crate) project_spec: Option<codewire_project::ProjectSpec>,
     pub(crate) cadence: AutomationCadence,
     pub(crate) weekday: Option<i32>,
     pub(crate) local_time: String,
@@ -108,6 +129,7 @@ pub(crate) struct UpdateAutomationInput {
     pub(crate) preset_id: Option<String>,
     pub(crate) clear_preset: bool,
     pub(crate) apply_preset: bool,
+    pub(crate) project_spec: Option<codewire_project::ProjectSpec>,
     pub(crate) cadence: Option<AutomationCadence>,
     pub(crate) weekday: Option<i32>,
     pub(crate) local_time: Option<String>,
@@ -180,6 +202,10 @@ pub(crate) async fn create(
             action_agent: input.action_agent,
             action_input: input.action_input,
             preset_id: input.preset_id,
+            project_spec: input
+                .project_spec
+                .map(codewire_project_proto::to_proto)
+                .into(),
             cadence: input.cadence.into(),
             weekday: input.weekday,
             local_time: input.local_time,
@@ -213,6 +239,10 @@ pub(crate) async fn update(
             preset_id: input.preset_id,
             clear_preset: input.clear_preset,
             apply_preset: input.apply_preset,
+            project_spec: input
+                .project_spec
+                .map(codewire_project_proto::to_proto)
+                .into(),
             cadence: input.cadence.map(Into::into),
             weekday: input.weekday,
             local_time: input.local_time,
@@ -392,6 +422,15 @@ fn map_automation(automation: Automation) -> AutomationRow {
             .unwrap_or_else(|| "Pending".to_owned())
     };
     let summary = sandbox_summary(&automation);
+    let image = automation
+        .project_spec
+        .as_option()
+        .map(|spec| spec.image.trim().to_owned())
+        .unwrap_or_default();
+    let project_spec = automation
+        .project_spec
+        .into_option()
+        .and_then(|spec| codewire_project_proto::from_proto(spec).ok());
     let latest_run = automation.latest_run.into_option().map(map_run);
     AutomationRow {
         id: automation.id,
@@ -403,6 +442,8 @@ fn map_automation(automation: Automation) -> AutomationRow {
         action_agent: automation.action_agent,
         action_input: automation.action_input,
         preset_id: automation.preset_id.unwrap_or_default(),
+        image,
+        project_spec,
         sandbox_summary: summary,
         cadence,
         weekday: automation.weekday,

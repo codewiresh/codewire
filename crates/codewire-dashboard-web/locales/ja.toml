@@ -743,6 +743,7 @@
 "sandbox.edit_loading" = "サンドボックス設定を読み込み中…"
 "sandbox.edit_error" = "サンドボックス設定を更新できませんでした。ダイアログを開き直して現在の状態を確認してください。"
 "sandbox.details.preset" = "プリセット"
+"sandbox.details.image" = "イメージ"
 "sandbox.details.custom" = "カスタム"
 "sandbox.details.usage" = "使用状況"
 "sandbox.details.cred_profile" = "認証プロファイル"

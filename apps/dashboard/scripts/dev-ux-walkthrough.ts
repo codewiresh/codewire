@@ -989,8 +989,7 @@ async function createFailingSetup(page: Page, slug: string, owned: OwnedUxSandbo
   await page.getByLabel("Delete after", { exact: true }).fill("1h");
   await returnToSandboxOverview(page, "Resources");
   await openSandboxSection(page, "Workspace image");
-  await expect(page.getByRole("textbox", { name: "Workspace image", exact: true })).toBeDisabled();
-  await expect(page.locator("#environment-image-notice")).toContainText(/coming soon/i);
+  await page.locator("[data-reset-workspace-image]").click();
   await returnToSandboxOverview(page, "Workspace image");
   await expect(form).toHaveAttribute("data-create-options-loading", "false", { timeout: 30_000 });
   await openSandboxSection(page, "Credentials & secrets");
@@ -1274,10 +1273,8 @@ export async function runDevUxWalkthrough(page: Page, options: {
     // Use the product's configured default image. Never inherit a saved source
     // selection or attach the dedicated account's existing secrets/providers.
     await openSandboxSection(page, "Workspace image");
-    const imageInput = page.getByRole("textbox", { name: "Workspace image", exact: true });
-    await expect(imageInput).toBeDisabled();
-    expect(await imageInput.inputValue()).not.toBe("");
-    await expect(page.locator("#environment-image-notice")).toContainText(/coming soon/i);
+    await page.locator("[data-reset-workspace-image]").click();
+    expect(await page.getByRole("textbox", { name: "Workspace image", exact: true }).inputValue()).not.toBe("");
     await returnToSandboxOverview(page, "Workspace image");
     await openSandboxSection(page, "Credentials & secrets");
     await page.getByLabel("Credential profile", { exact: true }).selectOption("");

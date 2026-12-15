@@ -742,6 +742,7 @@
 "sandbox.edit_loading" = "Loading Sandbox settings…"
 "sandbox.edit_error" = "The Sandbox settings could not be refreshed. Reopen this dialog to check the current state before trying again."
 "sandbox.details.preset" = "Preset"
+"sandbox.details.image" = "Image"
 "sandbox.details.custom" = "Custom"
 "sandbox.details.usage" = "Usage"
 "sandbox.details.cred_profile" = "Credential profile"
