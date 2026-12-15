@@ -38,43 +38,59 @@ pub(crate) async fn organizations(
     state: &AppState,
     cookie: HeaderValue,
 ) -> Result<Vec<OrganizationRow>, WebError> {
-    let client =
-        OrganizationServiceClient::new(transport(state, Some(cookie)), client_config(state));
-    let response = client
-        .list_organizations(ListOrganizationsRequest::default())
-        .await
-        .map_err(WebError::Connect)?
-        .into_owned();
+    let key = crate::singleflight::cookie_flight_key(cookie.as_bytes());
+    state
+        .organizations_flight
+        .run(key, || {
+            let cookie = cookie.clone();
+            async move {
+                let client = OrganizationServiceClient::new(
+                    transport(state, Some(cookie)),
+                    client_config(state),
+                );
+                let response = client
+                    .list_organizations(ListOrganizationsRequest::default())
+                    .await
+                    .map_err(|err| {
+                        crate::singleflight::CoalescedError::from(&WebError::Connect(err))
+                    })?
+                    .into_owned();
 
-    Ok(response
-        .organizations
-        .into_iter()
-        .filter_map(|membership| {
-            let organization = membership.organization.into_option()?;
-            let role = role_name(membership.role.to_i32());
-            Some(OrganizationRow {
-                id: organization.id,
-                name: organization.name,
-                slug: organization.slug.clone(),
-                role,
-                can_admin: matches!(role, "Owner" | "Admin")
-                    || membership
-                        .assignments
-                        .iter()
-                        .any(|assignment| assignment == "super_admin"),
-                billing_plan: membership.billing_plan,
-                url: format!("/{}/", organization.slug),
-                joined: joined_date(membership.joined_at.into_option().map(|at| at.seconds)),
-                only_owner: membership.only_owner,
-                agent_chat: organization.agent_chat,
-                automations: organization.automations,
-                gvisor_environments: organization.gvisor_environments,
-                tailscale: organization.tailscale,
-                cloud_activation_pending: organization.cloud_activation_pending,
-                assistant_channels: organization.assistant_channels,
-            })
+                Ok(response
+                    .organizations
+                    .into_iter()
+                    .filter_map(|membership| {
+                        let organization = membership.organization.into_option()?;
+                        let role = role_name(membership.role.to_i32());
+                        Some(OrganizationRow {
+                            id: organization.id,
+                            name: organization.name,
+                            slug: organization.slug.clone(),
+                            role,
+                            can_admin: matches!(role, "Owner" | "Admin")
+                                || membership
+                                    .assignments
+                                    .iter()
+                                    .any(|assignment| assignment == "super_admin"),
+                            billing_plan: membership.billing_plan,
+                            url: format!("/{}/", organization.slug),
+                            joined: joined_date(
+                                membership.joined_at.into_option().map(|at| at.seconds),
+                            ),
+                            only_owner: membership.only_owner,
+                            agent_chat: organization.agent_chat,
+                            automations: organization.automations,
+                            gvisor_environments: organization.gvisor_environments,
+                            tailscale: organization.tailscale,
+                            cloud_activation_pending: organization.cloud_activation_pending,
+                            assistant_channels: organization.assistant_channels,
+                        })
+                    })
+                    .collect())
+            }
         })
-        .collect())
+        .await
+        .map_err(WebError::from)
 }
 
 /// "Nov 13, 2026" for the account page (#4519); empty when unknown.

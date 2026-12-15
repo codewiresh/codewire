@@ -37,6 +37,20 @@ pub(crate) struct AppState {
     pub(crate) signup_mode: std::sync::Arc<crate::raw_auth::SignupModeCache>,
     /// What each person's GitHub permission check last found (#5206).
     pub(crate) github_checks: std::sync::Arc<crate::github_check::GithubChecks>,
+    /// Zero-staleness in-flight coalescing for concurrent `get-session` bursts (#7903).
+    pub(crate) identity_flight: std::sync::Arc<
+        crate::singleflight::SingleFlight<
+            crate::auth::IdentityUser,
+            crate::singleflight::CoalescedError,
+        >,
+    >,
+    /// Zero-staleness in-flight coalescing for concurrent `ListOrganizations` bursts (#7903).
+    pub(crate) organizations_flight: std::sync::Arc<
+        crate::singleflight::SingleFlight<
+            Vec<crate::view::OrganizationRow>,
+            crate::singleflight::CoalescedError,
+        >,
+    >,
     /// The public Updates page's source; `None` turns the page off.
     pub(crate) updates: Option<std::sync::Arc<crate::updates_connect::Updates>>,
     /// The public pages' analytics tag; `None` leaves them untagged.
@@ -76,25 +90,34 @@ impl AppState {
             github_app_client_id: config.github_app_client_id,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(32)
                 .build()
                 .expect("static dashboard HTTP client configuration"),
             credential_http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(16)
                 .build()
                 .expect("static dashboard credential HTTP client configuration"),
             session_http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(80))
                 .redirect(reqwest::redirect::Policy::none())
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(16)
                 .build()
                 .expect("static dashboard session HTTP client configuration"),
             account_http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(6))
                 .redirect(reqwest::redirect::Policy::none())
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(16)
                 .build()
                 .expect("static dashboard account HTTP client configuration"),
             stream_http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
+                .tcp_nodelay(true)
                 .build()
                 .expect("static dashboard stream HTTP client configuration"),
             bidi_http,
@@ -103,6 +126,8 @@ impl AppState {
             oauth_providers: std::sync::Arc::default(),
             signup_mode: std::sync::Arc::default(),
             github_checks: std::sync::Arc::default(),
+            identity_flight: std::sync::Arc::default(),
+            organizations_flight: std::sync::Arc::default(),
             updates: config
                 .updates_site
                 .map(|site| std::sync::Arc::new(crate::updates_connect::Updates::new(site))),

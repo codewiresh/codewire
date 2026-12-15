@@ -22,7 +22,7 @@ fn default_cloud_activated() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct IdentityUser {
     pub(crate) id: String,
     email: String,
@@ -103,28 +103,39 @@ pub(crate) async fn authenticated_identity(
     headers: &HeaderMap,
 ) -> Result<IdentityUser, WebError> {
     let cookie = canonical_cookie(headers).map_err(|()| WebError::Unauthorized)?;
-    let response = state
-        .http
-        .get(format!(
-            "{}/api/auth/get-session",
-            state.identity_origin_string
-        ))
-        .headers(crate::transport::trace_context())
-        .header(header::COOKIE, cookie.clone())
-        .send()
+    let key = crate::singleflight::cookie_flight_key(cookie.as_bytes());
+    let user = state
+        .identity_flight
+        .run(key, || {
+            let cookie = cookie.clone();
+            async move {
+                let response = state
+                    .http
+                    .get(format!(
+                        "{}/api/auth/get-session",
+                        state.identity_origin_string
+                    ))
+                    .headers(crate::transport::trace_context())
+                    .header(header::COOKIE, cookie)
+                    .send()
+                    .await
+                    .map_err(|_| crate::singleflight::CoalescedError::IdentityUnavailable)?;
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    return Err(crate::singleflight::CoalescedError::Unauthorized);
+                }
+                if !response.status().is_success() {
+                    return Err(crate::singleflight::CoalescedError::IdentityUnavailable);
+                }
+                let envelope = response
+                    .json::<Option<IdentityEnvelope>>()
+                    .await
+                    .map_err(|_| crate::singleflight::CoalescedError::IdentityUnavailable)?;
+                identity_from_envelope(envelope)
+                    .map_err(|err| crate::singleflight::CoalescedError::from(&err))
+            }
+        })
         .await
-        .map_err(|_| WebError::IdentityUnavailable)?;
-    if response.status() == StatusCode::UNAUTHORIZED {
-        return Err(WebError::Unauthorized);
-    }
-    if !response.status().is_success() {
-        return Err(WebError::IdentityUnavailable);
-    }
-    let envelope = response
-        .json::<Option<IdentityEnvelope>>()
-        .await
-        .map_err(|_| WebError::IdentityUnavailable)?;
-    let user = identity_from_envelope(envelope)?;
+        .map_err(WebError::from)?;
     crate::analytics::record_authenticated_user(&user.id);
     if let Some(raw_ad_click) = cookie_value(
         headers,
