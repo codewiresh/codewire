@@ -97,6 +97,9 @@ pub(crate) const SCHIBSTED_GROTESK_LATIN_PATH: &str =
 pub(crate) const SCHIBSTED_GROTESK_LATIN_EXT_PATH: &str =
     "/assets/codewire/fonts/schibsted-grotesk-latin-ext-5.3.0.woff2";
 pub(crate) const GEIST_MONO_PATH: &str = "/assets/codewire/fonts/geist-mono-1.9.0.woff2";
+/// Browser-native Speculation Ruleset (moderate-eagerness HTML prefetch only,
+/// zero inline script) for instant hard-nav CSP boundary transitions (#7903).
+pub(crate) const SPECULATION_RULES_PATH: &str = "/assets/codewire/speculation-v1.json";
 
 const HTMX: &str = include_str!("../assets/htmx-2.0.10.min.js");
 const UMAMI_TRACKER: &str = include_str!("../assets/umami-tracker-3.5.0.js");
@@ -208,11 +211,13 @@ const SCHIBSTED_GROTESK_LATIN: &[u8] =
 const SCHIBSTED_GROTESK_LATIN_EXT: &[u8] =
     include_bytes!("../assets/fonts/SchibstedGrotesk-latin-ext-5.3.0.woff2");
 const GEIST_MONO: &[u8] = include_bytes!("../assets/fonts/GeistMono-Variable-1.9.0.woff2");
+const SPECULATION_RULES: &str = include_str!("speculation.json");
 
 const JS: &str = "application/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const SVG: &str = "image/svg+xml";
 const WOFF2: &str = "font/woff2";
+const SPECULATION_JSON: &str = "application/speculationrules+json; charset=utf-8";
 
 /// Every embedded asset at its stable path. Pages link each one with its
 /// content hash (`?h=`), so browsers and the CDN keep those bytes for a year
@@ -379,6 +384,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     (REX_ICON_PATH, "image/png", REX_ICON),
     (SHARE_IMAGE_PATH, "image/png", SHARE_IMAGE),
     (APPLE_TOUCH_ICON_PATH, "image/png", APPLE_TOUCH_ICON),
+    (
+        SPECULATION_RULES_PATH,
+        SPECULATION_JSON,
+        SPECULATION_RULES.as_bytes(),
+    ),
 ];
 
 const ASSET_PREFIX: &str = "/assets/codewire/";
@@ -1655,6 +1665,23 @@ mod tests {
             ) && terminal_html
                 .contains(r#"rel="preload" href="/assets/codewire/fonts/geist-mono-1.9.0.woff2""#),
             "terminal.html must preload primary sans and mono fonts"
+        );
+    }
+
+    #[test]
+    fn speculation_rules_asset_is_valid_prefetch_only_json() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(SPECULATION_RULES).expect("speculation.json must be valid JSON");
+        assert!(parsed.get("prefetch").is_some());
+        assert!(
+            parsed.get("prerender").is_none(),
+            "speculation rules must only prefetch HTML, never prerender with side effects"
+        );
+        let res = asset_response(&HeaderMap::new(), SPECULATION_RULES_PATH, None);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            SPECULATION_JSON
         );
     }
 }

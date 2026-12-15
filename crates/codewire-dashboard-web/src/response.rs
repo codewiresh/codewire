@@ -22,6 +22,8 @@ const HTMX_REDIRECT: &str = "hx-redirect";
 /// the persistent app shell.
 const SHELL_SWAP_HEADER: &str = "x-codewire-shell-swap";
 const SHELL_SWAP_META: &str = r#"<meta name="cw-shell-swap" content="1">"#;
+const SPECULATION_RULES_HEADER: &str = "speculation-rules";
+const SPECULATION_RULES_HEADER_VALUE: &str = r#""/assets/codewire/speculation-v1.json""#;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'";
 const PUBLIC_DEMO_FRAME_ORIGINS: &str = "https://app.cal.com https://cal.com";
 const PUBLIC_HOME_FRAME_ORIGINS: &str =
@@ -480,11 +482,11 @@ fn html_response_with_options(
     allow_shell_swap: bool,
 ) -> Response {
     let mut body = crate::assets::versioned(&body).unwrap_or(body);
+    let console_document = status == StatusCode::OK && body.contains("data-dashboard-app");
     let shell_swappable = allow_shell_swap
-        && status == StatusCode::OK
+        && console_document
         && connect_origin.is_none()
         && nonce.is_none()
-        && body.contains("data-dashboard-app")
         && body.contains(r#"<main class="cw-main">"#)
         && body.contains(r#"data-account-id=""#)
         && body.contains("</head>")
@@ -507,6 +509,12 @@ fn html_response_with_options(
         response
             .headers_mut()
             .insert(SHELL_SWAP_HEADER, HeaderValue::from_static("1"));
+    }
+    if console_document {
+        response.headers_mut().insert(
+            SPECULATION_RULES_HEADER,
+            HeaderValue::from_static(SPECULATION_RULES_HEADER_VALUE),
+        );
     }
     let mut policy = connect_origin.map_or_else(
         || CONTENT_SECURITY_POLICY.to_owned(),
@@ -907,5 +915,29 @@ mod tests {
                 "CSP-divergent or non-cacheable response must not emit {SHELL_SWAP_META}"
             );
         }
+    }
+
+    #[test]
+    fn speculation_rules_header_is_emitted_on_console_documents_only() {
+        let console = html_response(
+            StatusCode::OK,
+            r#"<div data-dashboard-app><main class="cw-main">OK</main></div>"#.to_owned(),
+            None,
+        );
+        assert_eq!(
+            console
+                .headers()
+                .get(SPECULATION_RULES_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(SPECULATION_RULES_HEADER_VALUE)
+        );
+        let fragment = html_response(StatusCode::OK, "<section>row</section>".to_owned(), None);
+        assert!(fragment.headers().get(SPECULATION_RULES_HEADER).is_none());
+        let err = html_response(
+            StatusCode::FORBIDDEN,
+            r#"<div data-dashboard-app>denied</div>"#.to_owned(),
+            None,
+        );
+        assert!(err.headers().get(SPECULATION_RULES_HEADER).is_none());
     }
 }

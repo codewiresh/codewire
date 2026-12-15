@@ -1,0 +1,31 @@
+{
+  "prefetch": [
+    {
+      "where": {
+        "and": [
+          { "href_matches": "/*" },
+          { "not": { "href_matches": "/_actions/*" } },
+          { "not": { "href_matches": "/*/_actions/*" } },
+          { "not": { "href_matches": "/*/*/_actions/*" } },
+          { "not": { "href_matches": "/_fragments/*" } },
+          { "not": { "href_matches": "/*/_fragments/*" } },
+          { "not": { "href_matches": "/*/*/_fragments/*" } },
+          { "not": { "href_matches": "/_events/*" } },
+          { "not": { "href_matches": "/*/_events/*" } },
+          { "not": { "href_matches": "/*/*/_events/*" } },
+          { "not": { "href_matches": "/api/*" } },
+          { "not": { "href_matches": "/assets/*" } },
+          { "not": { "href_matches": "/login*" } },
+          { "not": { "href_matches": "/signup*" } },
+          { "not": { "href_matches": "/logout*" } },
+          {
+            "not": {
+              "selector_matches": "[download], [rel~=external], [href*='org='], [hx-post], [hx-delete], [hx-put], [hx-patch]"
+            }
+          }
+        ]
+      },
+      "eagerness": "moderate"
+    }
+  ]
+}
