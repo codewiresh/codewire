@@ -2738,6 +2738,15 @@ above.
   `SSL_CERT_FILE` is never set: it replaces a trust store for every tool, so a
   CA the user adds after boot would silently stop being trusted. The
   `SSL_CERT_DIR` below adds to the store instead.
+  For Chromium and other NSS-backed browsers on Linux (which ignore
+  `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, and `REQUESTS_CA_BUNDLE`), the hosted
+  workspace daemon also synchronizes a single managed entry
+  (`Codewire egress CA - <sha256-prefix>`, trust `C,,`) in
+  `$HOME/.pki/nssdb` via `certutil` (`libnss3-tools` in the workspace image)
+  at startup and after hibernate restore (#7894): replacing stale Codewire
+  entries across restarts, removing them when a Sandbox boots without an
+  egress CA, preserving user-managed NSS entries, and skipping cleanly if
+  `certutil` is absent in a custom image.
   Nothing is mounted over the image's trust store and its layer is never
   written. A restored boot publishes from its own seed before the workspace
   thaws.

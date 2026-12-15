@@ -304,6 +304,11 @@ case "${FAKE_CHROMIUM:-starts}" in
 esac
 EOF
 chmod +x "$work/bin/chromium"
+cat >"$work/bin/certutil" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$work/bin/certutil"
 cat >"$work/bin/scrot" <<'EOF'
 #!/bin/sh
 [ "${DISPLAY:-}" = :1 ] && [ "$#" -eq 1 ] || exit 99

@@ -473,7 +473,7 @@ RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
       tigervnc-tools=1.13.1+dfsg-2build2 \
       xfce4-session=4.18.3-1build2 \
       xfwm4 xfce4-panel xfdesktop4 xfce4-settings xfconf thunar xfce4-terminal \
-      adwaita-icon-theme dbus-x11 debian-archive-keyring fonts-dejavu-core librsvg2-common \
+      adwaita-icon-theme dbus-x11 debian-archive-keyring fonts-dejavu-core libnss3-tools librsvg2-common \
       scrot x11-xserver-utils xdotool && \
     rm -rf /var/lib/apt/lists/*
 COPY --chown=0:0 --chmod=0755 images/workspace/desktop/ /opt/codewire/desktop/

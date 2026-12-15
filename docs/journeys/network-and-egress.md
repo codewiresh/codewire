@@ -2857,7 +2857,12 @@ Synthetic API-key and token-shape checks observed on Dev `77066b9dfb`
     requests python3 -c "import requests; requests.get(...)"`) reach an
     intercepted or host-bound host with no extra flags, and that host's issuer
     is the Sandbox's CA (Python `requests` + post-boot `update-ca-certificates`
-    + explicit `REQUESTS_CA_BUNDLE` override not yet observed). A Sandbox that
+    + explicit `REQUESTS_CA_BUNDLE` override not yet observed). When
+    `certutil` (`libnss3-tools`) is present in the image, the hosted daemon
+    also installs the CA into `$HOME/.pki/nssdb` (`C,,`) so Chromium verifies
+    intercepted hosts such as `https://github.com` without
+    `ERR_CERT_AUTHORITY_INVALID` (#7894; post-rollout Dev observation not yet
+    observed). A Sandbox that
     is not intercepted has a comment there and names nothing. An image's or
     project's own `NODE_EXTRA_CA_CERTS` or `REQUESTS_CA_BUNDLE` is kept (#6072,
     #7611);

@@ -728,6 +728,8 @@ where
         _ => Vec::new(),
     };
     #[cfg(target_os = "linux")]
+    crate::nss_trust::sync_for_config(&hotsync_config);
+    #[cfg(target_os = "linux")]
     let _trust_bundle_watcher = crate::trust_bundle::TrustBundleTarget::for_config(&hotsync_config)
         .map(|target| {
             AbortOnDropHandle::new(tokio::spawn(crate::trust_bundle::watch_target(

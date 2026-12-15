@@ -468,6 +468,7 @@ test -f "$themes_root/Codewire/gtk-3.0/gtk.css" || desktop_fail 'the image lacks
 # sandbox off, and the Debian archive it came from is no longer a source.
 check_version chromium chromium --version
 test -x "$system_bin_root/chromium" || desktop_fail 'the image lacks chromium'
+test -x "$system_bin_root/certutil" || desktop_fail 'the image lacks certutil (libnss3-tools)'
 setuid_helper="$(find "$chromium_root" -xdev -perm /6000 -print -quit)"
 test -z "$setuid_helper" || desktop_fail "Chromium ships a setuid helper: $setuid_helper"
 test -f "$chromium_flags" || desktop_fail 'the image lacks its Chromium defaults'

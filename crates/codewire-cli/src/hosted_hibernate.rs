@@ -297,6 +297,15 @@ impl HostedHibernate {
                 .then(|| codewire_access::Interception::new(None));
             hosted_egress::install_trust(&trust, &mut interception)
                 .map_err(|error| format!("install restored egress trust: {error:#}"))?;
+            codewire_daemon::nss_trust::sync_hosted_nss_trust(
+                &self.config.home_root,
+                interception
+                    .as_ref()
+                    .is_some_and(codewire_access::Interception::hosted_ca_installed)
+                    .then_some(std::path::Path::new(
+                        codewire_daemon_proto::HOSTED_EGRESS_TRUST_CA_PATH,
+                    )),
+            );
         }
         self.config
             .paths
