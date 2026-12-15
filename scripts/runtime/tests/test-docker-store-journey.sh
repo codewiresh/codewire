@@ -103,7 +103,7 @@ cw_with_timeout() {
     '--cloud rm --yes '*)
       printf 'removing\n' >"$TEST_TMP/env-$4"
       ;;
-    'report '* )
+    'trust '* )
       id="$2"; state=running
       if [[ -f "$TEST_TMP/env-$id" ]]; then state="$(cat "$TEST_TMP/env-$id")"; fi
       if [[ "$state" == removing ]]; then

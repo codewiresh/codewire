@@ -163,12 +163,12 @@ export class OwnedUxSandbox {
     return { id: row.id, state: detail.state };
   }
 
-  // `cw report` resolves an exact ID with GetEnvironment, which, unlike
+  // `cw trust` resolves an exact ID with GetEnvironment, which, unlike
   // info's name resolution, includes destroying and destroyed environments.
   // It takes no placement flag. Only states the live list omits are accepted:
   // anything else moved between the two reads, so read once more.
   private async terminal(deadline: number, retryBound: boolean): Promise<OwnedEnvironment | undefined> {
-    const value = await this.command(["report", this.id, "--output", "json"], deadline);
+    const value = await this.command(["trust", this.id, "--output", "json"], deadline);
     const environment = value && typeof value === "object" && !Array.isArray(value)
       ? (value as Record<string, unknown>).environment as Record<string, unknown> | null | undefined
       : undefined;

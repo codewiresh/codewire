@@ -137,7 +137,7 @@ cw_with_timeout() {
       if [[ "$INVENTORY_STATE" == absent || "$INVENTORY_STATE" == destroyed ]]; then printf '[]\n'; else
         jq -n --arg id "$ENVIRONMENT_ID" --arg name "$SMOKE_NAME" --arg state "$INVENTORY_STATE" \
           '[{id:$id,name:$name,state:$state}]'; fi ;;
-    'report '*' --output json')
+    'trust '*' --output json')
       [[ "$2" == "$ENVIRONMENT_ID" && "$INVENTORY_STATE" != absent ]] || return 1
       jq -n --arg id "$ENVIRONMENT_ID" --arg state "$INVENTORY_STATE" '{environment:{id:$id,state:$state}}' ;;
     '--cloud rm --yes '*)

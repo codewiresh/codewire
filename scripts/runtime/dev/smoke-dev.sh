@@ -2285,9 +2285,9 @@ run_application_secrets_smoke() {
 application_environment_destroyed() {
   local state
   # info deliberately resolves only live environments, and absence is not
-  # terminal cleanup proof. report reads this exact ID, deleted or not, so the
+  # terminal cleanup proof. trust reads this exact ID, deleted or not, so the
   # check never depends on the size of the organization's deleted history.
-  cw_with_timeout 30 report "$ENV_ID" --output json \
+  cw_with_timeout 30 trust "$ENV_ID" --output json \
     >"$TMPDIR_SMOKE/app-cleanup-environment.json" 2>/dev/null || return 1
   state="$(jq -ers --arg id "$ENV_ID" '
     if length != 1 or (.[0].environment | type) != "object" then error("expected one environment report") else .[0].environment end |

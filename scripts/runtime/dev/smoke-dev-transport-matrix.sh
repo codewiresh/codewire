@@ -478,13 +478,13 @@ wait_for_environment_destroyed() {
   local report_json
 
   # info resolves only live environments, so it fails once removal completes,
-  # and absence is not proof of removal. report reads this exact ID, deleted
+  # and absence is not proof of removal. trust reads this exact ID, deleted
   # or not.
   while ((SECONDS < deadline)); do
     if report_json="$({
       CODEWIRE_API_KEY="$CODEWIRE_DEV_SMOKE_API_KEY" \
         CW_CONFIG_DIR="${INITIAL_EVIDENCE_DIR:-$MATRIX_DIR}/cw-config" \
-        timeout 60 "$MATRIX_CLI" --server "$CODEWIRE_SERVER_URL" report "$ENV_ID" --output json
+        timeout 60 "$MATRIX_CLI" --server "$CODEWIRE_SERVER_URL" trust "$ENV_ID" --output json
     } 2>/dev/null)" &&
       jq -e --arg id "$ENV_ID" '.environment.id == $id and .environment.state == "destroyed"' \
         >/dev/null <<<"$report_json"; then

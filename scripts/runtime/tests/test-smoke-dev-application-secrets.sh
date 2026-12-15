@@ -157,7 +157,7 @@ cw() {
           jq -Rsc 'split("\n")[:-1] | map({key:.,created_at:"now",updated_at:"now",binding:null})'
       else printf '[{"key":"DATABASE_URL"},{"key":"CW_DEV_PRECEDENCE"}]\n'; fi ;;
     '--cloud ls --output json') jq 'map(select(.state != "destroying" and .state != "destroyed"))' "$TMPDIR_SMOKE/environments.db" ;;
-    'report '*' --output json')
+    'trust '*' --output json')
       jq -e --arg id "$2" 'any(.[]; .id == $id)' "$TMPDIR_SMOKE/environments.db" >/dev/null || return 1
       jq --arg id "$2" '{environment: (.[] | select(.id == $id))}' "$TMPDIR_SMOKE/environments.db" ;;
     'create --cloud --file '*)
@@ -753,7 +753,7 @@ cleanup_application_secrets
 pass
 expect_failure terminal-info-hidden cw --cloud info "$ENV_ID" --output json
 application_environment_destroyed
-grep -Fq "report $ENV_ID --output json" "$TMPDIR_SMOKE/calls"
+grep -Fq "trust $ENV_ID --output json" "$TMPDIR_SMOKE/calls"
 if grep -Fq -- '--all' "$TMPDIR_SMOKE/calls"; then fail 'smoke listed deleted environments'; fi
 pass
 

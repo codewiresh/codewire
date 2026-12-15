@@ -301,7 +301,7 @@ case " $* " in
   *" --cloud ls --all --output json "*)
     printf 'list-all\\n' >>"${directory}/audit"
     "${process.execPath}" -e "$list_rows" all ;;
-  *" report "*)
+  *" trust "*)
     "${process.execPath}" -e 'const rows=JSON.parse(require("node:fs").readFileSync(process.env.CW_CONFIG_DIR+"/ux-resource.json","utf8")); const row=rows.find(row=>row.id===process.argv[1]); if(!row)process.exit(92); console.log(JSON.stringify({environment:{id:row.id,org_id:row.org_id,type:"sandbox",state:row.state,isolation_tier:"standard"}},null,2));' "$4" ;;
   *" --cloud info "*)
     "${process.execPath}" -e 'const rows=JSON.parse(require("node:fs").readFileSync(process.env.CW_CONFIG_DIR+"/ux-resource.json","utf8")); const row=rows.find(row=>row.id===process.argv[1]); if(!row||["destroying","destroyed"].includes(row.state))process.exit(92); console.log(JSON.stringify(row));' "$5" ;;

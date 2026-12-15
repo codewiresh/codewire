@@ -15,7 +15,7 @@ const listed = (rows: Record<string, unknown>[]) => rows.map((row) => ({
 }));
 
 // Mirrors the server: `ls` without `--all` omits destroying and destroyed
-// rows; `report` resolves one exact ID in any state.
+// rows; `trust` resolves one exact ID in any state.
 function fixture(options: { history?: Record<string, unknown>[]; liveIncludesTerminal?: boolean } = {}) {
   let rows: unknown = [];
   let detailOverride: unknown;
@@ -32,7 +32,7 @@ function fixture(options: { history?: Record<string, unknown>[]; liveIncludesTer
       rows = [{ ...row(), state: "destroyed" }];
       return "";
     }
-    if (args.includes("report")) {
+    if (args.includes("trust")) {
       if (overrideReport) return reportOverride;
       const matched = Array.isArray(all) ? all.find((row) => row.id === args[1]) : undefined;
       if (!matched) throw new Error("not found");
@@ -150,7 +150,7 @@ test("terminal rows cannot establish ownership and local placement is rejected",
     const f = fixture(); await f.owned.admit(deadline()); f.owned.beforeCreate();
     f.set([{ ...f.row(), state }]);
     await expect(f.owned.cleanup(deadline())).rejects.toThrow("ux-cleanup-create-unconfirmed");
-    expect(f.calls.some((args) => args.includes("rm") || args.includes("report"))).toBe(false);
+    expect(f.calls.some((args) => args.includes("rm") || args.includes("trust"))).toBe(false);
   }
   // Should a list ever return them, info still refuses to bind them.
   for (const change of [{ state: "destroying" }, { state: "destroyed" }, { placement: "local" }]) {
@@ -169,7 +169,7 @@ test("bound terminal cleanup does not call info or repeat deletion", async () =>
   await f.owned.cleanup(deadline());
   expect(f.calls.slice(calls)).toEqual([
     ["--cloud", "ls", "--output", "json"],
-    ["report", ID, "--output", "json"],
+    ["trust", ID, "--output", "json"],
   ]);
 });
 
@@ -202,7 +202,7 @@ test("a destroyed history too large for one private output never enters admit, c
   expect(await f.owned.createdId(deadline())).toBe(ID);
   await f.owned.cleanup(deadline());
   expect(f.calls.filter((args) => args.includes("rm"))).toEqual([["--cloud", "rm", "--yes", ID]]);
-  expect(f.calls.at(-1)).toEqual(["report", ID, "--output", "json"]);
+  expect(f.calls.at(-1)).toEqual(["trust", ID, "--output", "json"]);
   expect(f.calls.some((args) => args.includes("--all"))).toBe(false);
   expect(f.largestList()).toBeLessThan(1024);
 });
@@ -215,7 +215,7 @@ test("a cleanup after the walkthrough's own delete waits on the exact ID's repor
   setTimeout(() => f.set([{ ...f.row(), state: "destroyed" }]), 100);
   await pending;
   expect(f.calls.some((args) => args.includes("rm"))).toBe(false);
-  expect(f.calls.filter((args) => args.includes("report")).length).toBeGreaterThanOrEqual(2);
+  expect(f.calls.filter((args) => args.includes("trust")).length).toBeGreaterThanOrEqual(2);
 });
 
 test("the terminal report must name the bound ID and organization", async () => {
@@ -239,7 +239,7 @@ test("a live state in the terminal report rereads once, then fails closed", asyn
   await expect(f.owned.cleanup(deadline())).rejects.toThrow("ux-owned-resource-mismatch");
   const calls = f.calls.slice(before);
   expect(calls.filter((args) => args.includes("ls"))).toHaveLength(2);
-  expect(calls.filter((args) => args.includes("report"))).toHaveLength(2);
+  expect(calls.filter((args) => args.includes("trust"))).toHaveLength(2);
   expect(calls.some((args) => args.includes("rm"))).toBe(false);
 });
 

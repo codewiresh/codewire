@@ -98,7 +98,7 @@ EOF
 chmod 0755 "$FAKE_ROOT/scripts/runtime/dev/smoke-dev-candidate.sh"
 
 # cw, answering as the real one does: `info` resolves only live environments,
-# so it fails once `rm` has run, and `report` reads the exact ID, deleted or not
+# so it fails once `rm` has run, and `trust` reads the exact ID, deleted or not
 # (its environment has no desired_state). Any other command fails the run.
 # FAKE_CW_RM_FAILS refuses `rm`; FAKE_CW_NEVER_DESTROYED keeps the report short
 # of destroyed.
@@ -119,7 +119,7 @@ case "$1" in
     fi
     printf '{"state":"running","desired_state":"running"}\n'
     ;;
-  report)
+  trust)
     if [[ -s "$state/cw-rm" && "${FAKE_CW_NEVER_DESTROYED:-0}" != 1 ]]; then
       printf '{"environment":{"id":"%s","state":"destroyed"}}\n' "$2"
     else
