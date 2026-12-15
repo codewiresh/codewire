@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -90,7 +88,7 @@ class Organization(_message.Message):
     gvisor_environments: bool
     assistant_channels: bool
     tailscale: bool
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_state: _Optional[_Union[OrganizationDeletionState, str]] = ..., deletion_operation_id: _Optional[str] = ..., deletion_failure_code: _Optional[str] = ..., agent_chat: _Optional[bool] = ..., automations: _Optional[bool] = ..., cloud_activation_pending: _Optional[bool] = ..., gvisor_environments: _Optional[bool] = ..., assistant_channels: _Optional[bool] = ..., tailscale: _Optional[bool] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_state: _Optional[_Union[OrganizationDeletionState, str]] = ..., deletion_operation_id: _Optional[str] = ..., deletion_failure_code: _Optional[str] = ..., agent_chat: bool = ..., automations: bool = ..., cloud_activation_pending: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ...) -> None: ...
 
 class OrganizationMembership(_message.Message):
     __slots__ = ("organization", "role", "assignments", "billing_plan", "billing_status", "trial_ends_at", "joined_at", "only_owner")
@@ -110,7 +108,7 @@ class OrganizationMembership(_message.Message):
     trial_ends_at: _timestamp_pb2.Timestamp
     joined_at: _timestamp_pb2.Timestamp
     only_owner: bool
-    def __init__(self, organization: _Optional[_Union[Organization, _Mapping]] = ..., role: _Optional[_Union[OrgRole, str]] = ..., assignments: _Optional[_Iterable[str]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., trial_ends_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., joined_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., only_owner: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization: _Optional[_Union[Organization, _Mapping]] = ..., role: _Optional[_Union[OrgRole, str]] = ..., assignments: _Optional[_Iterable[str]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., trial_ends_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., joined_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., only_owner: bool = ...) -> None: ...
 
 class OrgMember(_message.Message):
     __slots__ = ("id", "org_id", "user_id", "role", "email", "name", "image", "assignments", "created_at")
@@ -132,7 +130,7 @@ class OrgMember(_message.Message):
     image: str
     assignments: _containers.RepeatedScalarFieldContainer[str]
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., user_id: _Optional[str] = ..., role: _Optional[_Union[OrgRole, str]] = ..., email: _Optional[str] = ..., name: _Optional[str] = ..., image: _Optional[str] = ..., assignments: _Optional[_Iterable[str]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., user_id: _Optional[str] = ..., role: _Optional[_Union[OrgRole, str]] = ..., email: _Optional[str] = ..., name: _Optional[str] = ..., image: _Optional[str] = ..., assignments: _Optional[_Iterable[str]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class OrgInvitation(_message.Message):
     __slots__ = ("id", "org_id", "org_name", "email", "role", "invited_by", "inviter_name", "status", "expires_at", "created_at", "accepted_at", "org_slug", "assignments", "email_status", "email_error")
@@ -166,7 +164,7 @@ class OrgInvitation(_message.Message):
     assignments: _containers.RepeatedScalarFieldContainer[str]
     email_status: InvitationEmailStatus
     email_error: str
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., org_name: _Optional[str] = ..., email: _Optional[str] = ..., role: _Optional[_Union[OrgRole, str]] = ..., invited_by: _Optional[str] = ..., inviter_name: _Optional[str] = ..., status: _Optional[_Union[InvitationStatus, str]] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., accepted_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., org_slug: _Optional[str] = ..., assignments: _Optional[_Iterable[str]] = ..., email_status: _Optional[_Union[InvitationEmailStatus, str]] = ..., email_error: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., org_name: _Optional[str] = ..., email: _Optional[str] = ..., role: _Optional[_Union[OrgRole, str]] = ..., invited_by: _Optional[str] = ..., inviter_name: _Optional[str] = ..., status: _Optional[_Union[InvitationStatus, str]] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., accepted_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., org_slug: _Optional[str] = ..., assignments: _Optional[_Iterable[str]] = ..., email_status: _Optional[_Union[InvitationEmailStatus, str]] = ..., email_error: _Optional[str] = ...) -> None: ...
 
 class ListOrganizationsRequest(_message.Message):
     __slots__ = ("page_size", "page_token")

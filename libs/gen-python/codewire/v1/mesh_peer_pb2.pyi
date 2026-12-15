@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -65,7 +63,7 @@ class MeshPeerSession(_message.Message):
     agent_kind: str
     state: str
     busy: bool
-    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., managed: _Optional[bool] = ..., agent_kind: _Optional[str] = ..., state: _Optional[str] = ..., busy: _Optional[bool] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., managed: bool = ..., agent_kind: _Optional[str] = ..., state: _Optional[str] = ..., busy: bool = ...) -> None: ...
 
 class MeshPeer(_message.Message):
     __slots__ = ("peer_id", "node_name", "placement", "host_name", "online", "is_self", "effective_access", "sessions")
@@ -85,7 +83,7 @@ class MeshPeer(_message.Message):
     is_self: bool
     effective_access: MeshNetworkAccess
     sessions: _containers.RepeatedCompositeFieldContainer[MeshPeerSession]
-    def __init__(self, peer_id: _Optional[str] = ..., node_name: _Optional[str] = ..., placement: _Optional[_Union[MeshPeerPlacement, str]] = ..., host_name: _Optional[str] = ..., online: _Optional[bool] = ..., is_self: _Optional[bool] = ..., effective_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., sessions: _Optional[_Iterable[_Union[MeshPeerSession, _Mapping]]] = ...) -> None: ...
+    def __init__(self, peer_id: _Optional[str] = ..., node_name: _Optional[str] = ..., placement: _Optional[_Union[MeshPeerPlacement, str]] = ..., host_name: _Optional[str] = ..., online: bool = ..., is_self: bool = ..., effective_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., sessions: _Optional[_Iterable[_Union[MeshPeerSession, _Mapping]]] = ...) -> None: ...
 
 class MeshPeerMessage(_message.Message):
     __slots__ = ("message_id", "request_id", "from_peer_id", "from_peer_name", "from_session_id", "to_peer_id", "to_peer_name", "to_session_id", "to_session_name", "delivery", "state", "reply_text", "error_reason", "hop_count", "created_at", "settled_at")
@@ -121,7 +119,7 @@ class MeshPeerMessage(_message.Message):
     hop_count: int
     created_at: _timestamp_pb2.Timestamp
     settled_at: _timestamp_pb2.Timestamp
-    def __init__(self, message_id: _Optional[str] = ..., request_id: _Optional[str] = ..., from_peer_id: _Optional[str] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., to_peer_id: _Optional[str] = ..., to_peer_name: _Optional[str] = ..., to_session_id: _Optional[str] = ..., to_session_name: _Optional[str] = ..., delivery: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., hop_count: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., settled_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, message_id: _Optional[str] = ..., request_id: _Optional[str] = ..., from_peer_id: _Optional[str] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., to_peer_id: _Optional[str] = ..., to_peer_name: _Optional[str] = ..., to_session_id: _Optional[str] = ..., to_session_name: _Optional[str] = ..., delivery: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., hop_count: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., settled_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class MeshInboxEntry(_message.Message):
     __slots__ = ("message_id", "action", "state", "from_peer_name", "from_session_id", "text", "reply_text", "error_reason", "created_at", "updated_at")
@@ -145,7 +143,7 @@ class MeshInboxEntry(_message.Message):
     error_reason: str
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, message_id: _Optional[str] = ..., action: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., text: _Optional[str] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, message_id: _Optional[str] = ..., action: _Optional[str] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., from_peer_name: _Optional[str] = ..., from_session_id: _Optional[str] = ..., text: _Optional[str] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListMeshPeersRequest(_message.Message):
     __slots__ = ("org_id", "network_id", "page_size", "page_token", "from_local_peer_id")
@@ -193,7 +191,7 @@ class SendMeshMessageRequest(_message.Message):
     notify_sender_session: str
     allow_terminal: bool
     from_local_peer_id: str
-    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., target_session: _Optional[str] = ..., text: _Optional[str] = ..., request_id: _Optional[str] = ..., reply_to: _Optional[str] = ..., notify_sender_session: _Optional[str] = ..., allow_terminal: _Optional[bool] = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., target_session: _Optional[str] = ..., text: _Optional[str] = ..., request_id: _Optional[str] = ..., reply_to: _Optional[str] = ..., notify_sender_session: _Optional[str] = ..., allow_terminal: bool = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
 
 class SendMeshMessageResponse(_message.Message):
     __slots__ = ("message",)
@@ -283,7 +281,7 @@ class ExecMeshPeerCommandResponse(_message.Message):
     stdout: bytes
     stderr: bytes
     truncated: bool
-    def __init__(self, exit_code: _Optional[int] = ..., stdout: _Optional[bytes] = ..., stderr: _Optional[bytes] = ..., truncated: _Optional[bool] = ...) -> None: ...
+    def __init__(self, exit_code: _Optional[int] = ..., stdout: _Optional[bytes] = ..., stderr: _Optional[bytes] = ..., truncated: bool = ...) -> None: ...
 
 class LaunchMeshPeerSessionRequest(_message.Message):
     __slots__ = ("org_id", "target_peer", "name", "command", "working_dir", "pty", "from_local_peer_id")
@@ -301,7 +299,7 @@ class LaunchMeshPeerSessionRequest(_message.Message):
     working_dir: str
     pty: bool
     from_local_peer_id: str
-    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., name: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: _Optional[bool] = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., name: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: bool = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
 
 class LaunchMeshPeerSessionResponse(_message.Message):
     __slots__ = ("session",)
@@ -395,7 +393,7 @@ class HeartbeatLocalMeshPeerRequest(_message.Message):
     network_access: MeshNetworkAccess
     sessions: _containers.RepeatedCompositeFieldContainer[MeshPeerSession]
     disconnect: bool
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., peer_id: _Optional[str] = ..., node_name: _Optional[str] = ..., placement: _Optional[_Union[MeshPeerPlacement, str]] = ..., session_id: _Optional[str] = ..., generation: _Optional[int] = ..., network_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., sessions: _Optional[_Iterable[_Union[MeshPeerSession, _Mapping]]] = ..., disconnect: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., peer_id: _Optional[str] = ..., node_name: _Optional[str] = ..., placement: _Optional[_Union[MeshPeerPlacement, str]] = ..., session_id: _Optional[str] = ..., generation: _Optional[int] = ..., network_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., sessions: _Optional[_Iterable[_Union[MeshPeerSession, _Mapping]]] = ..., disconnect: bool = ...) -> None: ...
 
 class HeartbeatLocalMeshPeerResponse(_message.Message):
     __slots__ = ("network_access", "effective_access", "capabilities")
@@ -499,7 +497,7 @@ class LocalMeshLaunchSessionTask(_message.Message):
     command: _containers.RepeatedScalarFieldContainer[str]
     working_dir: str
     pty: bool
-    def __init__(self, name: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: _Optional[bool] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: bool = ...) -> None: ...
 
 class CompleteLocalMeshPeerTaskRequest(_message.Message):
     __slots__ = ("org_id", "peer_id", "session_id", "task_id", "error", "deliver_managed", "send_terminal", "read_managed_record", "deliver_reply", "exec_command", "launch_session")
@@ -555,13 +553,13 @@ class LocalMeshReadManagedRecordResult(_message.Message):
     state: MeshMessageState
     reply_text: str
     error_reason: str
-    def __init__(self, found: _Optional[bool] = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ...) -> None: ...
+    def __init__(self, found: bool = ..., state: _Optional[_Union[MeshMessageState, str]] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ...) -> None: ...
 
 class LocalMeshDeliverReplyResult(_message.Message):
     __slots__ = ("delivered",)
     DELIVERED_FIELD_NUMBER: _ClassVar[int]
     delivered: bool
-    def __init__(self, delivered: _Optional[bool] = ...) -> None: ...
+    def __init__(self, delivered: bool = ...) -> None: ...
 
 class CompleteLocalMeshPeerTaskResponse(_message.Message):
     __slots__ = ()

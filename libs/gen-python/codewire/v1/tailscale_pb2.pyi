@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -97,7 +95,7 @@ class TailscaleConnection(_message.Message):
     environments_using: int
     created_at: _timestamp_pb2.Timestamp
     created_by: str
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., provider: _Optional[_Union[TailscaleProvider, str]] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[_Union[TailscaleAuthMode, str]] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., tag: _Optional[str] = ..., required_group: _Optional[str] = ..., accept_routes: _Optional[bool] = ..., environments_using: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_by: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., provider: _Optional[_Union[TailscaleProvider, str]] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[_Union[TailscaleAuthMode, str]] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., tag: _Optional[str] = ..., required_group: _Optional[str] = ..., accept_routes: bool = ..., environments_using: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_by: _Optional[str] = ...) -> None: ...
 
 class CreateTailscaleConnectionRequest(_message.Message):
     __slots__ = ("org_id", "name", "provider", "control_url", "auth_mode", "client_id", "audience", "tag", "required_group", "accept_routes")
@@ -121,7 +119,7 @@ class CreateTailscaleConnectionRequest(_message.Message):
     tag: str
     required_group: str
     accept_routes: bool
-    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ..., provider: _Optional[_Union[TailscaleProvider, str]] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[_Union[TailscaleAuthMode, str]] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., tag: _Optional[str] = ..., required_group: _Optional[str] = ..., accept_routes: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ..., provider: _Optional[_Union[TailscaleProvider, str]] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[_Union[TailscaleAuthMode, str]] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., tag: _Optional[str] = ..., required_group: _Optional[str] = ..., accept_routes: bool = ...) -> None: ...
 
 class CreateTailscaleConnectionResponse(_message.Message):
     __slots__ = ("connection",)
@@ -145,7 +143,7 @@ class ListTailscaleConnectionsResponse(_message.Message):
     oidc_issuer_url: str
     oidc_subject_pattern: str
     sandbox_identity_enabled: bool
-    def __init__(self, connections: _Optional[_Iterable[_Union[TailscaleConnection, _Mapping]]] = ..., oidc_issuer_url: _Optional[str] = ..., oidc_subject_pattern: _Optional[str] = ..., sandbox_identity_enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, connections: _Optional[_Iterable[_Union[TailscaleConnection, _Mapping]]] = ..., oidc_issuer_url: _Optional[str] = ..., oidc_subject_pattern: _Optional[str] = ..., sandbox_identity_enabled: bool = ...) -> None: ...
 
 class DeleteTailscaleConnectionRequest(_message.Message):
     __slots__ = ("org_id", "connection_id")
@@ -169,7 +167,7 @@ class CreateEnvironmentTailscaleSelection(_message.Message):
     interactive: bool
     control_url: str
     accept_routes: bool
-    def __init__(self, connection_id: _Optional[str] = ..., interactive: _Optional[bool] = ..., control_url: _Optional[str] = ..., accept_routes: _Optional[bool] = ...) -> None: ...
+    def __init__(self, connection_id: _Optional[str] = ..., interactive: bool = ..., control_url: _Optional[str] = ..., accept_routes: bool = ...) -> None: ...
 
 class EnvironmentTailscaleStatus(_message.Message):
     __slots__ = ("enabled", "connection_id", "connection_name", "provider", "control_url", "auth_mode", "client_id", "tag", "accept_routes", "desired_state", "status", "tailnet_name", "tailscale_ip", "magic_dns", "auth_url", "transport", "error_code", "error_message", "updated_at")
@@ -211,7 +209,7 @@ class EnvironmentTailscaleStatus(_message.Message):
     error_code: str
     error_message: str
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, enabled: _Optional[bool] = ..., connection_id: _Optional[str] = ..., connection_name: _Optional[str] = ..., provider: _Optional[_Union[TailscaleProvider, str]] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[_Union[TailscaleAuthMode, str]] = ..., client_id: _Optional[str] = ..., tag: _Optional[str] = ..., accept_routes: _Optional[bool] = ..., desired_state: _Optional[_Union[TailscaleDesiredState, str]] = ..., status: _Optional[_Union[TailscaleRuntimeStatus, str]] = ..., tailnet_name: _Optional[str] = ..., tailscale_ip: _Optional[str] = ..., magic_dns: _Optional[str] = ..., auth_url: _Optional[str] = ..., transport: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, enabled: bool = ..., connection_id: _Optional[str] = ..., connection_name: _Optional[str] = ..., provider: _Optional[_Union[TailscaleProvider, str]] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[_Union[TailscaleAuthMode, str]] = ..., client_id: _Optional[str] = ..., tag: _Optional[str] = ..., accept_routes: bool = ..., desired_state: _Optional[_Union[TailscaleDesiredState, str]] = ..., status: _Optional[_Union[TailscaleRuntimeStatus, str]] = ..., tailnet_name: _Optional[str] = ..., tailscale_ip: _Optional[str] = ..., magic_dns: _Optional[str] = ..., auth_url: _Optional[str] = ..., transport: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class UpdateEnvironmentTailscaleRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "action", "connection_id", "control_url", "accept_routes")
@@ -227,7 +225,7 @@ class UpdateEnvironmentTailscaleRequest(_message.Message):
     connection_id: str
     control_url: str
     accept_routes: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., action: _Optional[_Union[UpdateEnvironmentTailscaleAction, str]] = ..., connection_id: _Optional[str] = ..., control_url: _Optional[str] = ..., accept_routes: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., action: _Optional[_Union[UpdateEnvironmentTailscaleAction, str]] = ..., connection_id: _Optional[str] = ..., control_url: _Optional[str] = ..., accept_routes: bool = ...) -> None: ...
 
 class UpdateEnvironmentTailscaleResponse(_message.Message):
     __slots__ = ("tailscale",)

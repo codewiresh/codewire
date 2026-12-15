@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -35,7 +33,7 @@ class SecretMetadata(_message.Message):
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
     binding: SecretBinding
-    def __init__(self, key: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ...) -> None: ...
+    def __init__(self, key: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ...) -> None: ...
 
 class SecretBinding(_message.Message):
     __slots__ = ("hosts", "header", "basic", "basic_user", "prefix", "preset", "binding_generation")
@@ -103,7 +101,7 @@ class SetSecretRequest(_message.Message):
     value: str
     binding: SecretBinding
     plain: bool
-    def __init__(self, org_id: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: bool = ...) -> None: ...
 
 class SetSecretResponse(_message.Message):
     __slots__ = ()
@@ -161,7 +159,7 @@ class SetUserSecretRequest(_message.Message):
     value: str
     binding: SecretBinding
     plain: bool
-    def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: _Optional[bool] = ...) -> None: ...
+    def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: bool = ...) -> None: ...
 
 class SetUserSecretResponse(_message.Message):
     __slots__ = ()
@@ -203,7 +201,7 @@ class SecretProject(_message.Message):
     secret_count: int
     created_at: _timestamp_pb2.Timestamp
     environment_count: int
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., secret_count: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., environment_count: _Optional[int] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., secret_count: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., environment_count: _Optional[int] = ...) -> None: ...
 
 class ListSecretProjectsRequest(_message.Message):
     __slots__ = ("org_id", "page_size", "page_token")
@@ -283,7 +281,7 @@ class SetProjectSecretRequest(_message.Message):
     value: str
     binding: SecretBinding
     plain: bool
-    def __init__(self, org_id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: bool = ...) -> None: ...
 
 class SetProjectSecretResponse(_message.Message):
     __slots__ = ()
@@ -345,7 +343,7 @@ class SecretProjectEnvironment(_message.Message):
     selected_by: _containers.RepeatedCompositeFieldContainer[SelectedByEnvironment]
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., secret_count: _Optional[int] = ..., selected_by: _Optional[_Iterable[_Union[SelectedByEnvironment, _Mapping]]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., secret_count: _Optional[int] = ..., selected_by: _Optional[_Iterable[_Union[SelectedByEnvironment, _Mapping]]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListSecretProjectEnvironmentsRequest(_message.Message):
     __slots__ = ("org_id", "secret_project_id", "page_size", "page_token")
@@ -411,7 +409,7 @@ class DeleteSecretProjectEnvironmentRequest(_message.Message):
     secret_project_id: str
     environment_id: str
     force: bool
-    def __init__(self, org_id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., force: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., force: bool = ...) -> None: ...
 
 class DeleteSecretProjectEnvironmentResponse(_message.Message):
     __slots__ = ()
@@ -455,7 +453,7 @@ class SetProjectEnvironmentSecretRequest(_message.Message):
     value: str
     binding: SecretBinding
     plain: bool
-    def __init__(self, org_id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., secret_project_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[str] = ..., binding: _Optional[_Union[SecretBinding, _Mapping]] = ..., plain: bool = ...) -> None: ...
 
 class SetProjectEnvironmentSecretResponse(_message.Message):
     __slots__ = ()
@@ -509,7 +507,7 @@ class PreviewWorkloadSecretResolutionRequest(_message.Message):
     user: bool
     explicit_environment_keys: _containers.RepeatedScalarFieldContainer[str]
     secret_project_environment_id: str
-    def __init__(self, org_id: _Optional[str] = ..., organization: _Optional[bool] = ..., secret_project_id: _Optional[str] = ..., user: _Optional[bool] = ..., explicit_environment_keys: _Optional[_Iterable[str]] = ..., secret_project_environment_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., organization: bool = ..., secret_project_id: _Optional[str] = ..., user: bool = ..., explicit_environment_keys: _Optional[_Iterable[str]] = ..., secret_project_environment_id: _Optional[str] = ...) -> None: ...
 
 class ResolvedWorkloadSecretMetadata(_message.Message):
     __slots__ = ("key", "source", "overridden_sources")

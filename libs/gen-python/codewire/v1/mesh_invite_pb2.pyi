@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import duration_pb2 as _duration_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -24,7 +22,7 @@ class MeshInvite(_message.Message):
     created_by_user_id: str
     expires_at: _timestamp_pb2.Timestamp
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., created_by_user_id: _Optional[str] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., created_by_user_id: _Optional[str] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListMeshInvitesRequest(_message.Message):
     __slots__ = ("org_id", "network_id", "page_size", "page_token")
@@ -54,7 +52,7 @@ class CreateMeshInviteRequest(_message.Message):
     org_id: str
     network_id: str
     ttl: _duration_pb2.Duration
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., ttl: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class CreateMeshInviteResponse(_message.Message):
     __slots__ = ("invite", "invite_code")

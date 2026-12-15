@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -60,7 +58,7 @@ class EnvironmentBrowserRunning(_message.Message):
     viewport_width: int
     viewport_height: int
     started_at: _timestamp_pb2.Timestamp
-    def __init__(self, port: _Optional[int] = ..., headless: _Optional[bool] = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, port: _Optional[int] = ..., headless: bool = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., started_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class StartBrowserRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "headless", "viewport_width", "viewport_height", "proxy_server")
@@ -76,7 +74,7 @@ class StartBrowserRequest(_message.Message):
     viewport_width: int
     viewport_height: int
     proxy_server: str
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., headless: _Optional[bool] = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., proxy_server: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., headless: bool = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., proxy_server: _Optional[str] = ...) -> None: ...
 
 class StartBrowserResponse(_message.Message):
     __slots__ = ("browser", "connect_url", "connect_url_expires_at")
@@ -86,7 +84,7 @@ class StartBrowserResponse(_message.Message):
     browser: EnvironmentBrowser
     connect_url: str
     connect_url_expires_at: _timestamp_pb2.Timestamp
-    def __init__(self, browser: _Optional[_Union[EnvironmentBrowser, _Mapping]] = ..., connect_url: _Optional[str] = ..., connect_url_expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, browser: _Optional[_Union[EnvironmentBrowser, _Mapping]] = ..., connect_url: _Optional[str] = ..., connect_url_expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetBrowserRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -116,7 +114,7 @@ class MintBrowserConnectUrlResponse(_message.Message):
     EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
     connect_url: str
     expires_at: _timestamp_pb2.Timestamp
-    def __init__(self, connect_url: _Optional[str] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, connect_url: _Optional[str] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class StopBrowserRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -161,7 +159,7 @@ class BrowserSession(_message.Message):
     expires_at: _timestamp_pb2.Timestamp
     ended_at: _timestamp_pb2.Timestamp
     labels: _containers.ScalarMap[str, str]
-    def __init__(self, session_id: _Optional[str] = ..., org_id: _Optional[str] = ..., status: _Optional[_Union[BrowserSessionStatus, str]] = ..., headless: _Optional[bool] = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., ended_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., labels: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., org_id: _Optional[str] = ..., status: _Optional[_Union[BrowserSessionStatus, str]] = ..., headless: bool = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., ended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., labels: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class CreateBrowserSessionRequest(_message.Message):
     __slots__ = ("org_id", "headless", "viewport_width", "viewport_height", "timeout_seconds", "proxy_server", "labels", "idempotency_key")
@@ -188,7 +186,7 @@ class CreateBrowserSessionRequest(_message.Message):
     proxy_server: str
     labels: _containers.ScalarMap[str, str]
     idempotency_key: str
-    def __init__(self, org_id: _Optional[str] = ..., headless: _Optional[bool] = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., timeout_seconds: _Optional[int] = ..., proxy_server: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., headless: bool = ..., viewport_width: _Optional[int] = ..., viewport_height: _Optional[int] = ..., timeout_seconds: _Optional[int] = ..., proxy_server: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class CreateBrowserSessionResponse(_message.Message):
     __slots__ = ("session", "connect_url", "connect_url_expires_at")
@@ -198,7 +196,7 @@ class CreateBrowserSessionResponse(_message.Message):
     session: BrowserSession
     connect_url: str
     connect_url_expires_at: _timestamp_pb2.Timestamp
-    def __init__(self, session: _Optional[_Union[BrowserSession, _Mapping]] = ..., connect_url: _Optional[str] = ..., connect_url_expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, session: _Optional[_Union[BrowserSession, _Mapping]] = ..., connect_url: _Optional[str] = ..., connect_url_expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetBrowserSessionRequest(_message.Message):
     __slots__ = ("org_id", "session_id", "include_connect_url")
@@ -208,7 +206,7 @@ class GetBrowserSessionRequest(_message.Message):
     org_id: str
     session_id: str
     include_connect_url: bool
-    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., include_connect_url: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., include_connect_url: bool = ...) -> None: ...
 
 class GetBrowserSessionResponse(_message.Message):
     __slots__ = ("session", "connect_url", "connect_url_expires_at")
@@ -218,7 +216,7 @@ class GetBrowserSessionResponse(_message.Message):
     session: BrowserSession
     connect_url: str
     connect_url_expires_at: _timestamp_pb2.Timestamp
-    def __init__(self, session: _Optional[_Union[BrowserSession, _Mapping]] = ..., connect_url: _Optional[str] = ..., connect_url_expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, session: _Optional[_Union[BrowserSession, _Mapping]] = ..., connect_url: _Optional[str] = ..., connect_url_expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListBrowserSessionsRequest(_message.Message):
     __slots__ = ("org_id", "include_ended")
@@ -226,7 +224,7 @@ class ListBrowserSessionsRequest(_message.Message):
     INCLUDE_ENDED_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     include_ended: bool
-    def __init__(self, org_id: _Optional[str] = ..., include_ended: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., include_ended: bool = ...) -> None: ...
 
 class ListBrowserSessionsResponse(_message.Message):
     __slots__ = ("sessions",)
@@ -262,4 +260,4 @@ class GetBrowserSessionConnectUrlResponse(_message.Message):
     EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
     connect_url: str
     expires_at: _timestamp_pb2.Timestamp
-    def __init__(self, connect_url: _Optional[str] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, connect_url: _Optional[str] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...

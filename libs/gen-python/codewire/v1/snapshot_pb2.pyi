@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -37,7 +35,7 @@ class SnapshotLiveCheckpoint(_message.Message):
     disk_gib: int
     restorable_live: bool
     live_restore_unavailable_reason: str
-    def __init__(self, memory_bytes: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., memory_mib: _Optional[int] = ..., disk_gib: _Optional[int] = ..., restorable_live: _Optional[bool] = ..., live_restore_unavailable_reason: _Optional[str] = ...) -> None: ...
+    def __init__(self, memory_bytes: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., memory_mib: _Optional[int] = ..., disk_gib: _Optional[int] = ..., restorable_live: bool = ..., live_restore_unavailable_reason: _Optional[str] = ...) -> None: ...
 
 class Snapshot(_message.Message):
     __slots__ = ("id", "org_id", "name", "source_environment_id", "state", "failure_code", "size_bytes", "created_at", "last_used_at", "has_live_checkpoint", "live_checkpoint", "region")
@@ -65,7 +63,7 @@ class Snapshot(_message.Message):
     has_live_checkpoint: bool
     live_checkpoint: SnapshotLiveCheckpoint
     region: str
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., state: _Optional[_Union[SnapshotState, str]] = ..., failure_code: _Optional[str] = ..., size_bytes: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., last_used_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., has_live_checkpoint: _Optional[bool] = ..., live_checkpoint: _Optional[_Union[SnapshotLiveCheckpoint, _Mapping]] = ..., region: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., state: _Optional[_Union[SnapshotState, str]] = ..., failure_code: _Optional[str] = ..., size_bytes: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., last_used_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., has_live_checkpoint: bool = ..., live_checkpoint: _Optional[_Union[SnapshotLiveCheckpoint, _Mapping]] = ..., region: _Optional[str] = ...) -> None: ...
 
 class CreateSnapshotRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "name")

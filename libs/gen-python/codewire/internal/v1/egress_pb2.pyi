@@ -41,7 +41,7 @@ class AdmitRequest(_message.Message):
     front_door_hosts: _containers.RepeatedCompositeFieldContainer[InterceptionBinding]
     bound_routes: bool
     image_pull: bool
-    def __init__(self, guest_token: _Optional[str] = ..., peer_ip: _Optional[str] = ..., front_door_hosts: _Optional[_Iterable[_Union[InterceptionBinding, _Mapping]]] = ..., bound_routes: _Optional[bool] = ..., image_pull: _Optional[bool] = ...) -> None: ...
+    def __init__(self, guest_token: _Optional[str] = ..., peer_ip: _Optional[str] = ..., front_door_hosts: _Optional[_Iterable[_Union[InterceptionBinding, _Mapping]]] = ..., bound_routes: bool = ..., image_pull: bool = ...) -> None: ...
 
 class AdmitResponse(_message.Message):
     __slots__ = ("pod_uid", "assignment", "pod_name", "ca_certificate_der")
@@ -63,7 +63,7 @@ class WatchAssignmentRequest(_message.Message):
     pod_uid: str
     pod_name: str
     image_pull: bool
-    def __init__(self, pod_uid: _Optional[str] = ..., pod_name: _Optional[str] = ..., image_pull: _Optional[bool] = ...) -> None: ...
+    def __init__(self, pod_uid: _Optional[str] = ..., pod_name: _Optional[str] = ..., image_pull: bool = ...) -> None: ...
 
 class WatchAssignmentResponse(_message.Message):
     __slots__ = ("assignment",)
@@ -99,7 +99,7 @@ class BoundAssignment(_message.Message):
     policy: EgressPolicyRevision
     interception: bool
     interception_bindings: _containers.RepeatedCompositeFieldContainer[InterceptionBinding]
-    def __init__(self, environment_id: _Optional[str] = ..., operation_generation: _Optional[int] = ..., policy: _Optional[_Union[EgressPolicyRevision, _Mapping]] = ..., interception: _Optional[bool] = ..., interception_bindings: _Optional[_Iterable[_Union[InterceptionBinding, _Mapping]]] = ...) -> None: ...
+    def __init__(self, environment_id: _Optional[str] = ..., operation_generation: _Optional[int] = ..., policy: _Optional[_Union[EgressPolicyRevision, _Mapping]] = ..., interception: bool = ..., interception_bindings: _Optional[_Iterable[_Union[InterceptionBinding, _Mapping]]] = ...) -> None: ...
 
 class InterceptionBinding(_message.Message):
     __slots__ = ("host", "port", "suffix")
@@ -109,7 +109,7 @@ class InterceptionBinding(_message.Message):
     host: str
     port: int
     suffix: bool
-    def __init__(self, host: _Optional[str] = ..., port: _Optional[int] = ..., suffix: _Optional[bool] = ...) -> None: ...
+    def __init__(self, host: _Optional[str] = ..., port: _Optional[int] = ..., suffix: bool = ...) -> None: ...
 
 class EgressPolicyRevision(_message.Message):
     __slots__ = ("reference", "revision", "document", "digest")
@@ -193,7 +193,7 @@ class EgressRecord(_message.Message):
     first_seen_unix_ms: int
     last_seen_unix_ms: int
     count: int
-    def __init__(self, name: _Optional[str] = ..., address_only: _Optional[str] = ..., withheld: _Optional[bool] = ..., address: _Optional[str] = ..., transport: _Optional[_Union[EgressTransport, str]] = ..., port: _Optional[int] = ..., refusal: _Optional[str] = ..., policy_reference: _Optional[str] = ..., policy_revision: _Optional[int] = ..., policy_digest: _Optional[bytes] = ..., first_seen_unix_ms: _Optional[int] = ..., last_seen_unix_ms: _Optional[int] = ..., count: _Optional[int] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., address_only: _Optional[str] = ..., withheld: bool = ..., address: _Optional[str] = ..., transport: _Optional[_Union[EgressTransport, str]] = ..., port: _Optional[int] = ..., refusal: _Optional[str] = ..., policy_reference: _Optional[str] = ..., policy_revision: _Optional[int] = ..., policy_digest: _Optional[bytes] = ..., first_seen_unix_ms: _Optional[int] = ..., last_seen_unix_ms: _Optional[int] = ..., count: _Optional[int] = ...) -> None: ...
 
 class FrontDoorSessionRequest(_message.Message):
     __slots__ = ("open", "bridge")

@@ -111,14 +111,19 @@ BUF ?= $(shell command -v buf 2>/dev/null || echo "$(HOME)/go/bin/buf")
 GO_BIN ?= $(shell go env GOPATH 2>/dev/null)/bin
 SUPPLYCHAIN ?= supplychain
 override SUPPLYCHAIN_REQUIRED_REVISION := 47a53e3
-# protoc is pinned because buf.gen.codewire.yaml uses protoc's built-in
-# python/pyi generators, whose output is protoc-version-dependent and
-# checked in (libs/gen-python). Keep version + checksum in lockstep with
-# the Lint job's "Install proto toolchain (pinned)" step in
-# .gitea/workflows/ci.yaml.
+# protoc is pinned for Rust/host tooling and CI parity. Keep version +
+# checksum in lockstep with .gitea/workflows/ci.yaml.
 PROTOC_VERSION := 35.1
 PROTOC_SHA256_LINUX_X86_64 := 6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7
 PROTOC_DIR := .proto-tools/protoc-$(PROTOC_VERSION)
+# Python protobuf gencode (libs/gen-python) uses a 6.x-era protoc so
+# generated *_pb2.py files pass ValidateProtobufRuntimeVersion on both
+# protobuf 6.x (>= 6.30.2) and protobuf 7.x per Google's cross-version
+# runtime guarantee. Keep version + checksum in lockstep with
+# install_contract_toolchain in scripts/ci/verify/run-product-verification.sh.
+PROTOC_PYTHON_VERSION := 30.2
+PROTOC_PYTHON_SHA256_LINUX_X86_64 := 327e9397c6fb3ea2a542513a3221334c6f76f7aa524a7d2561142b67b312a01f
+PROTOC_PYTHON_DIR := .proto-tools/protoc-$(PROTOC_PYTHON_VERSION)
 
 scan-supply-chain:
 	@command -v "$(SUPPLYCHAIN)" >/dev/null 2>&1 || { \
@@ -347,7 +352,8 @@ proto-tools:
 		-r proto/python-tools.lock
 	@if [ "$$(uname -s)-$$(uname -m)" != "Linux-x86_64" ]; then \
 		echo "proto-tools: pinned protoc download only wired for Linux x86_64;" \
-			"install protoc $(PROTOC_VERSION) at $(PROTOC_DIR)/bin/protoc manually" && exit 1; \
+			"install protoc $(PROTOC_VERSION) at $(PROTOC_DIR)/bin/protoc and" \
+			"protoc $(PROTOC_PYTHON_VERSION) at $(PROTOC_PYTHON_DIR)/bin/protoc manually" && exit 1; \
 	fi
 	@if [ ! -x $(PROTOC_DIR)/bin/protoc ]; then \
 		mkdir -p .proto-tools && \
@@ -356,7 +362,15 @@ proto-tools:
 		unzip -o -q .proto-tools/protoc.zip -d $(PROTOC_DIR) && \
 		rm .proto-tools/protoc.zip; \
 	fi
+	@if [ ! -x $(PROTOC_PYTHON_DIR)/bin/protoc ]; then \
+		mkdir -p .proto-tools && \
+		curl -fsSL -o .proto-tools/protoc-python.zip "https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_PYTHON_VERSION)/protoc-$(PROTOC_PYTHON_VERSION)-linux-x86_64.zip" && \
+		echo "$(PROTOC_PYTHON_SHA256_LINUX_X86_64)  .proto-tools/protoc-python.zip" | sha256sum -c - && \
+		unzip -o -q .proto-tools/protoc-python.zip -d $(PROTOC_PYTHON_DIR) && \
+		rm .proto-tools/protoc-python.zip; \
+	fi
 	@$(PROTOC_DIR)/bin/protoc --version
+	@$(PROTOC_PYTHON_DIR)/bin/protoc --version
 
 proto-lint:
 	cd proto && $(BUF) lint
@@ -366,9 +380,9 @@ proto-generate:
 		libs/gen-go/codewire \
 		libs/gen-python/codewire \
 		packages/codewire-proto-ts/src/gen/codewire
-	cd proto && PATH="$(abspath $(PROTOC_DIR))/bin:$(GO_BIN):$$PATH" $(BUF) generate --template buf.gen.codewire.yaml
+	cd proto && PATH="$(abspath $(PROTOC_PYTHON_DIR))/bin:$(GO_BIN):$$PATH" $(BUF) generate --template buf.gen.codewire.yaml
 	cd proto && $(BUF) generate --template buf.gen.google-rpc-ts.yaml
-	cd proto && PATH="$(abspath $(PROTOC_DIR))/bin:$(GO_BIN):$$PATH" $(BUF) generate --template buf.gen.google-rpc-python.yaml
+	cd proto && PATH="$(abspath $(PROTOC_PYTHON_DIR))/bin:$(GO_BIN):$$PATH" $(BUF) generate --template buf.gen.google-rpc-python.yaml
 
 # Fails if generated code is out of sync with proto/ definitions.
 proto-drift-check: proto-generate

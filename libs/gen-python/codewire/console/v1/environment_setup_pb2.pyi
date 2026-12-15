@@ -23,7 +23,7 @@ class GetEnvironmentCreateOptionsResponse(_message.Message):
     preview_base_domain: str
     confidential_available: bool
     regions: _containers.RepeatedCompositeFieldContainer[RegionOption]
-    def __init__(self, presets: _Optional[_Iterable[_Union[_preset_pb2.Preset, _Mapping]]] = ..., preview_base_domain: _Optional[str] = ..., confidential_available: _Optional[bool] = ..., regions: _Optional[_Iterable[_Union[RegionOption, _Mapping]]] = ...) -> None: ...
+    def __init__(self, presets: _Optional[_Iterable[_Union[_preset_pb2.Preset, _Mapping]]] = ..., preview_base_domain: _Optional[str] = ..., confidential_available: bool = ..., regions: _Optional[_Iterable[_Union[RegionOption, _Mapping]]] = ...) -> None: ...
 
 class RegionOption(_message.Message):
     __slots__ = ("id", "label", "preview_base_domain", "is_default")
@@ -35,7 +35,7 @@ class RegionOption(_message.Message):
     label: str
     preview_base_domain: str
     is_default: bool
-    def __init__(self, id: _Optional[str] = ..., label: _Optional[str] = ..., preview_base_domain: _Optional[str] = ..., is_default: _Optional[bool] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., label: _Optional[str] = ..., preview_base_domain: _Optional[str] = ..., is_default: bool = ...) -> None: ...
 
 class IssueTerminalTicketRequest(_message.Message):
     __slots__ = ()

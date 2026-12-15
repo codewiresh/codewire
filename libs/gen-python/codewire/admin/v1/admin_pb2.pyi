@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import duration_pb2 as _duration_pb2
 from google.protobuf import struct_pb2 as _struct_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
@@ -67,7 +65,7 @@ class Organization(_message.Message):
     gvisor_environments: bool
     assistant_channels: bool
     tailscale: bool
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: _Optional[bool] = ..., agent_chat: _Optional[bool] = ..., automations: _Optional[bool] = ..., gvisor_environments: _Optional[bool] = ..., assistant_channels: _Optional[bool] = ..., tailscale: _Optional[bool] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: bool = ..., agent_chat: bool = ..., automations: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ...) -> None: ...
 
 class ListOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -101,7 +99,7 @@ class OrganizationSandboxCounts(_message.Message):
     organization_id: str
     counts: SandboxCounts
     last_created_at: _timestamp_pb2.Timestamp
-    def __init__(self, organization_id: _Optional[str] = ..., counts: _Optional[_Union[SandboxCounts, _Mapping]] = ..., last_created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., counts: _Optional[_Union[SandboxCounts, _Mapping]] = ..., last_created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListOrganizationSandboxCountsRequest(_message.Message):
     __slots__ = ()
@@ -147,7 +145,7 @@ class AuditLogEntry(_message.Message):
     user_agent: str
     metadata: _struct_pb2.Struct
     severity: str
-    def __init__(self, id: _Optional[str] = ..., timestamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., action: _Optional[str] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., ip_address: _Optional[str] = ..., user_agent: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., severity: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., timestamp: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., action: _Optional[str] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., ip_address: _Optional[str] = ..., user_agent: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., severity: _Optional[str] = ...) -> None: ...
 
 class ListAuditLogsResponse(_message.Message):
     __slots__ = ("audit_logs",)
@@ -191,7 +189,7 @@ class FeedbackEntry(_message.Message):
     arch: str
     placement: str
     environment_id: str
-    def __init__(self, id: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., organization_id: _Optional[str] = ..., organization_name: _Optional[str] = ..., message: _Optional[str] = ..., cli_version: _Optional[str] = ..., os: _Optional[str] = ..., arch: _Optional[str] = ..., placement: _Optional[str] = ..., environment_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., organization_id: _Optional[str] = ..., organization_name: _Optional[str] = ..., message: _Optional[str] = ..., cli_version: _Optional[str] = ..., os: _Optional[str] = ..., arch: _Optional[str] = ..., placement: _Optional[str] = ..., environment_id: _Optional[str] = ...) -> None: ...
 
 class ListFeedbackResponse(_message.Message):
     __slots__ = ("feedback", "next_page_token")
@@ -235,7 +233,7 @@ class EnvironmentLifecycleJournalEntry(_message.Message):
     reason: str
     metadata: _struct_pb2.Value
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., kind: _Optional[str] = ..., actor: _Optional[str] = ..., phase: _Optional[str] = ..., status: _Optional[str] = ..., from_state: _Optional[str] = ..., to_state: _Optional[str] = ..., checkpoint: _Optional[str] = ..., reason: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Value, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., kind: _Optional[str] = ..., actor: _Optional[str] = ..., phase: _Optional[str] = ..., status: _Optional[str] = ..., from_state: _Optional[str] = ..., to_state: _Optional[str] = ..., checkpoint: _Optional[str] = ..., reason: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Value, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListEnvironmentLifecycleJournalResponse(_message.Message):
     __slots__ = ("entries",)
@@ -247,7 +245,7 @@ class GetEnvironmentStartupSummaryRequest(_message.Message):
     __slots__ = ("window",)
     WINDOW_FIELD_NUMBER: _ClassVar[int]
     window: _duration_pb2.Duration
-    def __init__(self, window: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, window: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class StartupPhaseSummary(_message.Message):
     __slots__ = ("phase", "sample_count", "p50", "p95")
@@ -259,7 +257,7 @@ class StartupPhaseSummary(_message.Message):
     sample_count: int
     p50: _duration_pb2.Duration
     p95: _duration_pb2.Duration
-    def __init__(self, phase: _Optional[str] = ..., sample_count: _Optional[int] = ..., p50: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., p95: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, phase: _Optional[str] = ..., sample_count: _Optional[int] = ..., p50: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., p95: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class GetEnvironmentStartupSummaryResponse(_message.Message):
     __slots__ = ("generated_at", "window", "starting_backlog_count", "starting_backlog_over_5m_count", "starting_backlog_over_10m_count", "running_without_access_ready_count", "phase_durations")
@@ -277,7 +275,7 @@ class GetEnvironmentStartupSummaryResponse(_message.Message):
     starting_backlog_over_10m_count: int
     running_without_access_ready_count: int
     phase_durations: _containers.RepeatedCompositeFieldContainer[StartupPhaseSummary]
-    def __init__(self, generated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., window: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., starting_backlog_count: _Optional[int] = ..., starting_backlog_over_5m_count: _Optional[int] = ..., starting_backlog_over_10m_count: _Optional[int] = ..., running_without_access_ready_count: _Optional[int] = ..., phase_durations: _Optional[_Iterable[_Union[StartupPhaseSummary, _Mapping]]] = ...) -> None: ...
+    def __init__(self, generated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., window: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., starting_backlog_count: _Optional[int] = ..., starting_backlog_over_5m_count: _Optional[int] = ..., starting_backlog_over_10m_count: _Optional[int] = ..., running_without_access_ready_count: _Optional[int] = ..., phase_durations: _Optional[_Iterable[_Union[StartupPhaseSummary, _Mapping]]] = ...) -> None: ...
 
 class GetEnvironmentStartupTimingsRequest(_message.Message):
     __slots__ = ("environment_id",)
@@ -299,7 +297,7 @@ class EnvironmentStartupTiming(_message.Message):
     duration: _duration_pb2.Duration
     metadata: _struct_pb2.Value
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, phase: _Optional[str] = ..., status: _Optional[str] = ..., message: _Optional[str] = ..., duration: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., metadata: _Optional[_Union[_struct_pb2.Value, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, phase: _Optional[str] = ..., status: _Optional[str] = ..., message: _Optional[str] = ..., duration: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., metadata: _Optional[_Union[_struct_pb2.Value, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetEnvironmentStartupTimingsResponse(_message.Message):
     __slots__ = ("environment_id", "created_at", "timings")
@@ -309,7 +307,7 @@ class GetEnvironmentStartupTimingsResponse(_message.Message):
     environment_id: str
     created_at: _timestamp_pb2.Timestamp
     timings: _containers.RepeatedCompositeFieldContainer[EnvironmentStartupTiming]
-    def __init__(self, environment_id: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., timings: _Optional[_Iterable[_Union[EnvironmentStartupTiming, _Mapping]]] = ...) -> None: ...
+    def __init__(self, environment_id: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., timings: _Optional[_Iterable[_Union[EnvironmentStartupTiming, _Mapping]]] = ...) -> None: ...
 
 class EnvironmentQuota(_message.Message):
     __slots__ = ("max_concurrent_environments", "max_concurrent_sandbox", "max_cpu_millicores", "max_memory_mb")
@@ -367,7 +365,7 @@ class ClearOrganizationEnvironmentQuotaResponse(_message.Message):
     CLEARED_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     cleared: bool
-    def __init__(self, organization_id: _Optional[str] = ..., cleared: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., cleared: bool = ...) -> None: ...
 
 class GetOrganizationOverviewRequest(_message.Message):
     __slots__ = ("organization_id",)
@@ -385,7 +383,7 @@ class OrganizationMember(_message.Message):
     email: str
     role: str
     joined_at: _timestamp_pb2.Timestamp
-    def __init__(self, user_id: _Optional[str] = ..., email: _Optional[str] = ..., role: _Optional[str] = ..., joined_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, user_id: _Optional[str] = ..., email: _Optional[str] = ..., role: _Optional[str] = ..., joined_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class OrganizationSubscription(_message.Message):
     __slots__ = ("kind", "plan", "status", "updated_at")
@@ -397,7 +395,7 @@ class OrganizationSubscription(_message.Message):
     plan: str
     status: str
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, kind: _Optional[str] = ..., plan: _Optional[str] = ..., status: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, kind: _Optional[str] = ..., plan: _Optional[str] = ..., status: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class OrganizationBilling(_message.Message):
     __slots__ = ("billing_plan", "billing_status", "billing_exempt", "effective_plan", "subscriptions", "rate_card", "credit_balance_nano_eur", "recent_credit", "auto_top_up_enabled", "auto_top_up_cents")
@@ -421,7 +419,7 @@ class OrganizationBilling(_message.Message):
     recent_credit: _containers.RepeatedCompositeFieldContainer[CreditLedgerEntry]
     auto_top_up_enabled: bool
     auto_top_up_cents: int
-    def __init__(self, billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., billing_exempt: _Optional[bool] = ..., effective_plan: _Optional[str] = ..., subscriptions: _Optional[_Iterable[_Union[OrganizationSubscription, _Mapping]]] = ..., rate_card: _Optional[str] = ..., credit_balance_nano_eur: _Optional[int] = ..., recent_credit: _Optional[_Iterable[_Union[CreditLedgerEntry, _Mapping]]] = ..., auto_top_up_enabled: _Optional[bool] = ..., auto_top_up_cents: _Optional[int] = ...) -> None: ...
+    def __init__(self, billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., billing_exempt: bool = ..., effective_plan: _Optional[str] = ..., subscriptions: _Optional[_Iterable[_Union[OrganizationSubscription, _Mapping]]] = ..., rate_card: _Optional[str] = ..., credit_balance_nano_eur: _Optional[int] = ..., recent_credit: _Optional[_Iterable[_Union[CreditLedgerEntry, _Mapping]]] = ..., auto_top_up_enabled: bool = ..., auto_top_up_cents: _Optional[int] = ...) -> None: ...
 
 class CreditLedgerEntry(_message.Message):
     __slots__ = ("kind", "amount_nano_eur", "created_at", "reason", "actor_user_id")
@@ -435,7 +433,7 @@ class CreditLedgerEntry(_message.Message):
     created_at: _timestamp_pb2.Timestamp
     reason: str
     actor_user_id: str
-    def __init__(self, kind: _Optional[str] = ..., amount_nano_eur: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., reason: _Optional[str] = ..., actor_user_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, kind: _Optional[str] = ..., amount_nano_eur: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., reason: _Optional[str] = ..., actor_user_id: _Optional[str] = ...) -> None: ...
 
 class OrganizationEnvironmentUsage(_message.Message):
     __slots__ = ("active_environments", "active_sandboxes", "cpu_millicores", "memory_mb")
@@ -461,7 +459,7 @@ class OrganizationApiKey(_message.Message):
     last_used_at: _timestamp_pb2.Timestamp
     disabled: bool
     expires_at: _timestamp_pb2.Timestamp
-    def __init__(self, name: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., last_used_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., disabled: _Optional[bool] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., last_used_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., disabled: bool = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetOrganizationOverviewResponse(_message.Message):
     __slots__ = ("organization", "members", "billing", "quota", "usage", "api_keys")
@@ -489,7 +487,7 @@ class GetDefaultEnvironmentQuotaResponse(_message.Message):
     STORED_FIELD_NUMBER: _ClassVar[int]
     quota: EnvironmentQuota
     stored: bool
-    def __init__(self, quota: _Optional[_Union[EnvironmentQuota, _Mapping]] = ..., stored: _Optional[bool] = ...) -> None: ...
+    def __init__(self, quota: _Optional[_Union[EnvironmentQuota, _Mapping]] = ..., stored: bool = ...) -> None: ...
 
 class SetDefaultEnvironmentQuotaRequest(_message.Message):
     __slots__ = ("quota",)
@@ -533,7 +531,7 @@ class GetClusterCapacityResponse(_message.Message):
     nodes: _containers.RepeatedCompositeFieldContainer[NodeCapacity]
     unplaced_sandboxes: int
     prometheus_configured: bool
-    def __init__(self, nodes: _Optional[_Iterable[_Union[NodeCapacity, _Mapping]]] = ..., unplaced_sandboxes: _Optional[int] = ..., prometheus_configured: _Optional[bool] = ...) -> None: ...
+    def __init__(self, nodes: _Optional[_Iterable[_Union[NodeCapacity, _Mapping]]] = ..., unplaced_sandboxes: _Optional[int] = ..., prometheus_configured: bool = ...) -> None: ...
 
 class NodeCapacity(_message.Message):
     __slots__ = ("name", "schedulable", "allocatable_cpu_millicores", "allocatable_memory_bytes", "allocatable_pods", "reserved", "used", "sandboxes", "idle_warm_members", "fits")
@@ -557,7 +555,7 @@ class NodeCapacity(_message.Message):
     sandboxes: int
     idle_warm_members: int
     fits: _containers.RepeatedCompositeFieldContainer[ShapeFit]
-    def __init__(self, name: _Optional[str] = ..., schedulable: _Optional[bool] = ..., allocatable_cpu_millicores: _Optional[int] = ..., allocatable_memory_bytes: _Optional[int] = ..., allocatable_pods: _Optional[int] = ..., reserved: _Optional[_Union[NodeReservedCapacity, _Mapping]] = ..., used: _Optional[_Union[NodeUsedCapacity, _Mapping]] = ..., sandboxes: _Optional[int] = ..., idle_warm_members: _Optional[int] = ..., fits: _Optional[_Iterable[_Union[ShapeFit, _Mapping]]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., schedulable: bool = ..., allocatable_cpu_millicores: _Optional[int] = ..., allocatable_memory_bytes: _Optional[int] = ..., allocatable_pods: _Optional[int] = ..., reserved: _Optional[_Union[NodeReservedCapacity, _Mapping]] = ..., used: _Optional[_Union[NodeUsedCapacity, _Mapping]] = ..., sandboxes: _Optional[int] = ..., idle_warm_members: _Optional[int] = ..., fits: _Optional[_Iterable[_Union[ShapeFit, _Mapping]]] = ...) -> None: ...
 
 class NodeReservedCapacity(_message.Message):
     __slots__ = ("cpu_millicores", "memory_bytes", "pods", "read_at")
@@ -569,7 +567,7 @@ class NodeReservedCapacity(_message.Message):
     memory_bytes: int
     pods: int
     read_at: _timestamp_pb2.Timestamp
-    def __init__(self, cpu_millicores: _Optional[int] = ..., memory_bytes: _Optional[int] = ..., pods: _Optional[int] = ..., read_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, cpu_millicores: _Optional[int] = ..., memory_bytes: _Optional[int] = ..., pods: _Optional[int] = ..., read_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class NodeUsedCapacity(_message.Message):
     __slots__ = ("cpu_millicores", "memory_bytes", "read_at")
@@ -579,7 +577,7 @@ class NodeUsedCapacity(_message.Message):
     cpu_millicores: int
     memory_bytes: int
     read_at: _timestamp_pb2.Timestamp
-    def __init__(self, cpu_millicores: _Optional[int] = ..., memory_bytes: _Optional[int] = ..., read_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, cpu_millicores: _Optional[int] = ..., memory_bytes: _Optional[int] = ..., read_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ShapeFit(_message.Message):
     __slots__ = ("shape", "more", "limit")
@@ -597,7 +595,7 @@ class SetOrganizationDedicatedCpuRequest(_message.Message):
     DEDICATED_CPU_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     dedicated_cpu: bool
-    def __init__(self, organization_id: _Optional[str] = ..., dedicated_cpu: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., dedicated_cpu: bool = ...) -> None: ...
 
 class SetOrganizationDedicatedCpuResponse(_message.Message):
     __slots__ = ("organization_id", "dedicated_cpu", "previous_dedicated_cpu")
@@ -607,7 +605,7 @@ class SetOrganizationDedicatedCpuResponse(_message.Message):
     organization_id: str
     dedicated_cpu: bool
     previous_dedicated_cpu: bool
-    def __init__(self, organization_id: _Optional[str] = ..., dedicated_cpu: _Optional[bool] = ..., previous_dedicated_cpu: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., dedicated_cpu: bool = ..., previous_dedicated_cpu: bool = ...) -> None: ...
 
 class SetOrganizationAgentChatRequest(_message.Message):
     __slots__ = ("organization_id", "agent_chat")
@@ -615,7 +613,7 @@ class SetOrganizationAgentChatRequest(_message.Message):
     AGENT_CHAT_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     agent_chat: bool
-    def __init__(self, organization_id: _Optional[str] = ..., agent_chat: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., agent_chat: bool = ...) -> None: ...
 
 class SetOrganizationAgentChatResponse(_message.Message):
     __slots__ = ("organization_id", "agent_chat", "previous_agent_chat")
@@ -625,7 +623,7 @@ class SetOrganizationAgentChatResponse(_message.Message):
     organization_id: str
     agent_chat: bool
     previous_agent_chat: bool
-    def __init__(self, organization_id: _Optional[str] = ..., agent_chat: _Optional[bool] = ..., previous_agent_chat: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., agent_chat: bool = ..., previous_agent_chat: bool = ...) -> None: ...
 
 class SetOrganizationAutomationsRequest(_message.Message):
     __slots__ = ("organization_id", "automations")
@@ -633,7 +631,7 @@ class SetOrganizationAutomationsRequest(_message.Message):
     AUTOMATIONS_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     automations: bool
-    def __init__(self, organization_id: _Optional[str] = ..., automations: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., automations: bool = ...) -> None: ...
 
 class SetOrganizationAutomationsResponse(_message.Message):
     __slots__ = ("organization_id", "automations", "previous_automations")
@@ -643,7 +641,7 @@ class SetOrganizationAutomationsResponse(_message.Message):
     organization_id: str
     automations: bool
     previous_automations: bool
-    def __init__(self, organization_id: _Optional[str] = ..., automations: _Optional[bool] = ..., previous_automations: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., automations: bool = ..., previous_automations: bool = ...) -> None: ...
 
 class SetOrganizationGvisorEnvironmentsRequest(_message.Message):
     __slots__ = ("organization_id", "gvisor_environments")
@@ -651,7 +649,7 @@ class SetOrganizationGvisorEnvironmentsRequest(_message.Message):
     GVISOR_ENVIRONMENTS_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     gvisor_environments: bool
-    def __init__(self, organization_id: _Optional[str] = ..., gvisor_environments: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., gvisor_environments: bool = ...) -> None: ...
 
 class SetOrganizationGvisorEnvironmentsResponse(_message.Message):
     __slots__ = ("organization_id", "gvisor_environments", "previous_gvisor_environments")
@@ -661,7 +659,7 @@ class SetOrganizationGvisorEnvironmentsResponse(_message.Message):
     organization_id: str
     gvisor_environments: bool
     previous_gvisor_environments: bool
-    def __init__(self, organization_id: _Optional[str] = ..., gvisor_environments: _Optional[bool] = ..., previous_gvisor_environments: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., gvisor_environments: bool = ..., previous_gvisor_environments: bool = ...) -> None: ...
 
 class SetOrganizationAssistantChannelsRequest(_message.Message):
     __slots__ = ("organization_id", "assistant_channels")
@@ -669,7 +667,7 @@ class SetOrganizationAssistantChannelsRequest(_message.Message):
     ASSISTANT_CHANNELS_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     assistant_channels: bool
-    def __init__(self, organization_id: _Optional[str] = ..., assistant_channels: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., assistant_channels: bool = ...) -> None: ...
 
 class SetOrganizationAssistantChannelsResponse(_message.Message):
     __slots__ = ("organization_id", "assistant_channels", "previous_assistant_channels")
@@ -679,7 +677,7 @@ class SetOrganizationAssistantChannelsResponse(_message.Message):
     organization_id: str
     assistant_channels: bool
     previous_assistant_channels: bool
-    def __init__(self, organization_id: _Optional[str] = ..., assistant_channels: _Optional[bool] = ..., previous_assistant_channels: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., assistant_channels: bool = ..., previous_assistant_channels: bool = ...) -> None: ...
 
 class SetOrganizationTailscaleRequest(_message.Message):
     __slots__ = ("organization_id", "tailscale")
@@ -687,7 +685,7 @@ class SetOrganizationTailscaleRequest(_message.Message):
     TAILSCALE_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     tailscale: bool
-    def __init__(self, organization_id: _Optional[str] = ..., tailscale: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., tailscale: bool = ...) -> None: ...
 
 class SetOrganizationTailscaleResponse(_message.Message):
     __slots__ = ("organization_id", "tailscale", "previous_tailscale")
@@ -697,7 +695,7 @@ class SetOrganizationTailscaleResponse(_message.Message):
     organization_id: str
     tailscale: bool
     previous_tailscale: bool
-    def __init__(self, organization_id: _Optional[str] = ..., tailscale: _Optional[bool] = ..., previous_tailscale: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., tailscale: bool = ..., previous_tailscale: bool = ...) -> None: ...
 
 class ListStandardRuntimeOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -725,7 +723,7 @@ class SetOrganizationStandardRuntimeRequest(_message.Message):
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     enabled: bool
-    def __init__(self, organization_id: _Optional[str] = ..., enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., enabled: bool = ...) -> None: ...
 
 class SetOrganizationStandardRuntimeResponse(_message.Message):
     __slots__ = ("organization_id", "enabled", "previous_enabled")
@@ -735,7 +733,7 @@ class SetOrganizationStandardRuntimeResponse(_message.Message):
     organization_id: str
     enabled: bool
     previous_enabled: bool
-    def __init__(self, organization_id: _Optional[str] = ..., enabled: _Optional[bool] = ..., previous_enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., enabled: bool = ..., previous_enabled: bool = ...) -> None: ...
 
 class AdjustOrganizationCreditRequest(_message.Message):
     __slots__ = ("organization_id", "amount_nano_eur", "reason", "idempotency_key", "confirmed_balance_nano_eur")
@@ -759,7 +757,7 @@ class AdjustOrganizationCreditResponse(_message.Message):
     organization_id: str
     balance_nano_eur: int
     applied: bool
-    def __init__(self, organization_id: _Optional[str] = ..., balance_nano_eur: _Optional[int] = ..., applied: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., balance_nano_eur: _Optional[int] = ..., applied: bool = ...) -> None: ...
 
 class SuspendAccountRequest(_message.Message):
     __slots__ = ("account_id", "reason")
@@ -835,7 +833,7 @@ class NodeMaintenanceRun(_message.Message):
     sandboxes: _containers.RepeatedCompositeFieldContainer[NodeMaintenanceSandbox]
     remaining_node_pods: int
     remaining_warm_pool_pods: int
-    def __init__(self, run_id: _Optional[str] = ..., node_name: _Optional[str] = ..., state: _Optional[str] = ..., estimated_minutes: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., completed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., sandboxes: _Optional[_Iterable[_Union[NodeMaintenanceSandbox, _Mapping]]] = ..., remaining_node_pods: _Optional[int] = ..., remaining_warm_pool_pods: _Optional[int] = ...) -> None: ...
+    def __init__(self, run_id: _Optional[str] = ..., node_name: _Optional[str] = ..., state: _Optional[str] = ..., estimated_minutes: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., completed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., sandboxes: _Optional[_Iterable[_Union[NodeMaintenanceSandbox, _Mapping]]] = ..., remaining_node_pods: _Optional[int] = ..., remaining_warm_pool_pods: _Optional[int] = ...) -> None: ...
 
 class PrepareNodeMaintenanceRequest(_message.Message):
     __slots__ = ("node_name", "estimated_minutes")
@@ -903,7 +901,7 @@ class GlobalRateLimit(_message.Message):
     override_max: int
     updated_by: str
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, name: _Optional[str] = ..., key_prefix: _Optional[str] = ..., window_secs: _Optional[int] = ..., default_max: _Optional[int] = ..., paid_default_max: _Optional[int] = ..., per_user: _Optional[bool] = ..., override_max: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., key_prefix: _Optional[str] = ..., window_secs: _Optional[int] = ..., default_max: _Optional[int] = ..., paid_default_max: _Optional[int] = ..., per_user: bool = ..., override_max: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class UserRateLimitOverride(_message.Message):
     __slots__ = ("user_id", "user_email", "user_name", "name", "max_requests", "updated_by", "updated_at")
@@ -921,7 +919,7 @@ class UserRateLimitOverride(_message.Message):
     max_requests: int
     updated_by: str
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., user_name: _Optional[str] = ..., name: _Optional[str] = ..., max_requests: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., user_name: _Optional[str] = ..., name: _Optional[str] = ..., max_requests: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class RateLimitUserMatch(_message.Message):
     __slots__ = ("user_id", "email", "name")
@@ -955,7 +953,7 @@ class ActiveRateLimitWindow(_message.Message):
     cap_source: str
     window_secs: int
     resets_at: _timestamp_pb2.Timestamp
-    def __init__(self, key: _Optional[str] = ..., limit_name: _Optional[str] = ..., subject: _Optional[str] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., count: _Optional[int] = ..., effective_cap: _Optional[int] = ..., cap_source: _Optional[str] = ..., window_secs: _Optional[int] = ..., resets_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, key: _Optional[str] = ..., limit_name: _Optional[str] = ..., subject: _Optional[str] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., count: _Optional[int] = ..., effective_cap: _Optional[int] = ..., cap_source: _Optional[str] = ..., window_secs: _Optional[int] = ..., resets_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetRateLimitsResponse(_message.Message):
     __slots__ = ("global_limits", "user_overrides", "active_windows", "matching_users")
@@ -995,7 +993,7 @@ class ClearGlobalRateLimitResponse(_message.Message):
     CLEARED_FIELD_NUMBER: _ClassVar[int]
     name: str
     cleared: bool
-    def __init__(self, name: _Optional[str] = ..., cleared: _Optional[bool] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., cleared: bool = ...) -> None: ...
 
 class SetUserRateLimitOverrideRequest(_message.Message):
     __slots__ = ("user_id", "name", "max_requests")
@@ -1029,4 +1027,4 @@ class ClearUserRateLimitOverrideResponse(_message.Message):
     user_id: str
     name: str
     cleared: bool
-    def __init__(self, user_id: _Optional[str] = ..., name: _Optional[str] = ..., cleared: _Optional[bool] = ...) -> None: ...
+    def __init__(self, user_id: _Optional[str] = ..., name: _Optional[str] = ..., cleared: bool = ...) -> None: ...

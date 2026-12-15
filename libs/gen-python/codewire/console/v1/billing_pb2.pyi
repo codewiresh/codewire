@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import struct_pb2 as _struct_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -81,7 +79,7 @@ class OrgPlan(_message.Message):
     storage_gb: int
     is_contact_us: bool
     archived: bool
-    def __init__(self, display_name: _Optional[str] = ..., price_cents: _Optional[int] = ..., included_devs: _Optional[int] = ..., max_concurrent_ws: _Optional[int] = ..., max_team_members: _Optional[int] = ..., storage_gb: _Optional[int] = ..., is_contact_us: _Optional[bool] = ..., archived: _Optional[bool] = ...) -> None: ...
+    def __init__(self, display_name: _Optional[str] = ..., price_cents: _Optional[int] = ..., included_devs: _Optional[int] = ..., max_concurrent_ws: _Optional[int] = ..., max_team_members: _Optional[int] = ..., storage_gb: _Optional[int] = ..., is_contact_us: bool = ..., archived: bool = ...) -> None: ...
 
 class ListResourcePlansRequest(_message.Message):
     __slots__ = ("resource_type",)
@@ -134,7 +132,7 @@ class ResourcePlan(_message.Message):
     cpu_overage_millicents: int
     mem_overage_millicents: int
     disk_overage_millicents: int
-    def __init__(self, display_name: _Optional[str] = ..., price_cents: _Optional[int] = ..., included_devs: _Optional[int] = ..., max_concurrent_ws: _Optional[int] = ..., max_team_members: _Optional[int] = ..., storage_gb: _Optional[int] = ..., is_contact_us: _Optional[bool] = ..., is_admin_only: _Optional[bool] = ..., archived: _Optional[bool] = ..., included_cpu_hours: _Optional[int] = ..., included_mem_gb_hours: _Optional[int] = ..., included_disk_gb_hours: _Optional[int] = ..., cpu_overage_millicents: _Optional[int] = ..., mem_overage_millicents: _Optional[int] = ..., disk_overage_millicents: _Optional[int] = ...) -> None: ...
+    def __init__(self, display_name: _Optional[str] = ..., price_cents: _Optional[int] = ..., included_devs: _Optional[int] = ..., max_concurrent_ws: _Optional[int] = ..., max_team_members: _Optional[int] = ..., storage_gb: _Optional[int] = ..., is_contact_us: bool = ..., is_admin_only: bool = ..., archived: bool = ..., included_cpu_hours: _Optional[int] = ..., included_mem_gb_hours: _Optional[int] = ..., included_disk_gb_hours: _Optional[int] = ..., cpu_overage_millicents: _Optional[int] = ..., mem_overage_millicents: _Optional[int] = ..., disk_overage_millicents: _Optional[int] = ...) -> None: ...
 
 class GetSignupCreditRequest(_message.Message):
     __slots__ = ()
@@ -276,7 +274,7 @@ class GetBillingOverviewResponse(_message.Message):
     max_team_members: int
     pending_plan: str
     cloud_activation_pending: bool
-    def __init__(self, billing_enabled: _Optional[bool] = ..., has_payment_method: _Optional[bool] = ..., plan: _Optional[str] = ..., plan_display_name: _Optional[str] = ..., status: _Optional[str] = ..., trial_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., trial_days: _Optional[int] = ..., seat_count: _Optional[int] = ..., included_devs: _Optional[int] = ..., extra_seat_price_cents: _Optional[int] = ..., limits: _Optional[_Union[BillingLimits, _Mapping]] = ..., current_period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., active_subscriptions: _Optional[int] = ..., total_monthly_cost_cents: _Optional[int] = ..., current_month_usage: _Optional[_Union[UsageSummary, _Mapping]] = ..., credit_balance_nano_eur: _Optional[int] = ..., rates: _Optional[_Union[CreditRates, _Mapping]] = ..., unmetered: _Optional[bool] = ..., auto_top_up_enabled: _Optional[bool] = ..., auto_top_up_cents: _Optional[int] = ..., credit_exhausted_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., month_usage_nano_eur: _Optional[int] = ..., default_card: _Optional[_Union[PaymentCard, _Mapping]] = ..., top_up_charging_cents: _Optional[int] = ..., credit_enforced: _Optional[bool] = ..., plan_price_cents: _Optional[int] = ..., allowance_granted_nano_usd: _Optional[int] = ..., allowance_drawn_nano_usd: _Optional[int] = ..., allowance_period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., cancel_at_period_end: _Optional[bool] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_team_members: _Optional[int] = ..., pending_plan: _Optional[str] = ..., cloud_activation_pending: _Optional[bool] = ...) -> None: ...
+    def __init__(self, billing_enabled: bool = ..., has_payment_method: bool = ..., plan: _Optional[str] = ..., plan_display_name: _Optional[str] = ..., status: _Optional[str] = ..., trial_end: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., trial_days: _Optional[int] = ..., seat_count: _Optional[int] = ..., included_devs: _Optional[int] = ..., extra_seat_price_cents: _Optional[int] = ..., limits: _Optional[_Union[BillingLimits, _Mapping]] = ..., current_period_end: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., active_subscriptions: _Optional[int] = ..., total_monthly_cost_cents: _Optional[int] = ..., current_month_usage: _Optional[_Union[UsageSummary, _Mapping]] = ..., credit_balance_nano_eur: _Optional[int] = ..., rates: _Optional[_Union[CreditRates, _Mapping]] = ..., unmetered: bool = ..., auto_top_up_enabled: bool = ..., auto_top_up_cents: _Optional[int] = ..., credit_exhausted_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., month_usage_nano_eur: _Optional[int] = ..., default_card: _Optional[_Union[PaymentCard, _Mapping]] = ..., top_up_charging_cents: _Optional[int] = ..., credit_enforced: bool = ..., plan_price_cents: _Optional[int] = ..., allowance_granted_nano_usd: _Optional[int] = ..., allowance_drawn_nano_usd: _Optional[int] = ..., allowance_period_end: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cancel_at_period_end: bool = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_team_members: _Optional[int] = ..., pending_plan: _Optional[str] = ..., cloud_activation_pending: bool = ...) -> None: ...
 
 class PaymentCard(_message.Message):
     __slots__ = ("brand", "last4", "exp_month", "exp_year")
@@ -308,7 +306,7 @@ class UpdateAutoTopUpRequest(_message.Message):
     org_id: str
     enabled: bool
     amount_cents: int
-    def __init__(self, org_id: _Optional[str] = ..., enabled: _Optional[bool] = ..., amount_cents: _Optional[int] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., enabled: bool = ..., amount_cents: _Optional[int] = ...) -> None: ...
 
 class UpdateAutoTopUpResponse(_message.Message):
     __slots__ = ("enabled", "amount_cents")
@@ -316,7 +314,7 @@ class UpdateAutoTopUpResponse(_message.Message):
     AMOUNT_CENTS_FIELD_NUMBER: _ClassVar[int]
     enabled: bool
     amount_cents: int
-    def __init__(self, enabled: _Optional[bool] = ..., amount_cents: _Optional[int] = ...) -> None: ...
+    def __init__(self, enabled: bool = ..., amount_cents: _Optional[int] = ...) -> None: ...
 
 class AddCreditRequest(_message.Message):
     __slots__ = ("org_id", "amount_cents", "request_id", "success_url", "cancel_url")
@@ -380,7 +378,7 @@ class BeginCardSetupRequest(_message.Message):
     auto_top_up_enabled: bool
     auto_top_up_cents: int
     credit_cents: int
-    def __init__(self, org_id: _Optional[str] = ..., auto_top_up_enabled: _Optional[bool] = ..., auto_top_up_cents: _Optional[int] = ..., credit_cents: _Optional[int] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., auto_top_up_enabled: bool = ..., auto_top_up_cents: _Optional[int] = ..., credit_cents: _Optional[int] = ...) -> None: ...
 
 class BeginCardSetupResponse(_message.Message):
     __slots__ = ("client_secret",)
@@ -404,7 +402,7 @@ class FinishCardSetupResponse(_message.Message):
     settlement: CardSetupSettlement
     credit: AddCreditResponse
     auto_top_up_enabled: bool
-    def __init__(self, settlement: _Optional[_Union[CardSetupSettlement, str]] = ..., credit: _Optional[_Union[AddCreditResponse, _Mapping]] = ..., auto_top_up_enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, settlement: _Optional[_Union[CardSetupSettlement, str]] = ..., credit: _Optional[_Union[AddCreditResponse, _Mapping]] = ..., auto_top_up_enabled: bool = ...) -> None: ...
 
 class SetDefaultPaymentMethodRequest(_message.Message):
     __slots__ = ("org_id", "payment_method_id")
@@ -494,7 +492,7 @@ class Invoice(_message.Message):
     period_start: _timestamp_pb2.Timestamp
     period_end: _timestamp_pb2.Timestamp
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., stripe_invoice_id: _Optional[str] = ..., status: _Optional[str] = ..., amount_due: _Optional[int] = ..., amount_paid: _Optional[int] = ..., currency: _Optional[str] = ..., hosted_invoice_url: _Optional[str] = ..., invoice_pdf: _Optional[str] = ..., period_start: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., stripe_invoice_id: _Optional[str] = ..., status: _Optional[str] = ..., amount_due: _Optional[int] = ..., amount_paid: _Optional[int] = ..., currency: _Optional[str] = ..., hosted_invoice_url: _Optional[str] = ..., invoice_pdf: _Optional[str] = ..., period_start: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., period_end: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListBillingEventsRequest(_message.Message):
     __slots__ = ("org_id",)
@@ -526,7 +524,7 @@ class BillingEvent(_message.Message):
     stripe_item_id: str
     metadata: _struct_pb2.Struct
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[int] = ..., event_type: _Optional[str] = ..., org_id: _Optional[str] = ..., amount_cents: _Optional[int] = ..., currency: _Optional[str] = ..., stripe_item_id: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[int] = ..., event_type: _Optional[str] = ..., org_id: _Optional[str] = ..., amount_cents: _Optional[int] = ..., currency: _Optional[str] = ..., stripe_item_id: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetEnvironmentUsageRequest(_message.Message):
     __slots__ = ("org_id",)
@@ -574,7 +572,7 @@ class EnvironmentUsageHour(_message.Message):
     mem_gb_hours: float
     cost_cents: int
     cost_nano_eur: int
-    def __init__(self, hour: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., cpu_hours: _Optional[float] = ..., mem_gb_hours: _Optional[float] = ..., cost_cents: _Optional[int] = ..., cost_nano_eur: _Optional[int] = ...) -> None: ...
+    def __init__(self, hour: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cpu_hours: _Optional[float] = ..., mem_gb_hours: _Optional[float] = ..., cost_cents: _Optional[int] = ..., cost_nano_eur: _Optional[int] = ...) -> None: ...
 
 class EnvironmentUsageEntry(_message.Message):
     __slots__ = ("id", "name", "running_seconds", "cost_cents", "cpu_millicores", "memory_mb", "hourly_cents", "cost_nano_eur", "hourly_nano_eur")
@@ -634,7 +632,7 @@ class ReconcilePlanCheckoutSessionResponse(_message.Message):
     status: str
     current_period_end: _timestamp_pb2.Timestamp
     allowance_granted_nano_usd: int
-    def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ..., current_period_end: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., allowance_granted_nano_usd: _Optional[int] = ...) -> None: ...
+    def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ..., current_period_end: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., allowance_granted_nano_usd: _Optional[int] = ...) -> None: ...
 
 class ActivatePaygPlanRequest(_message.Message):
     __slots__ = ("org_id",)
@@ -678,7 +676,7 @@ class ActivatePendingPlanResponse(_message.Message):
     plan: str
     status: str
     payment_action_required: bool
-    def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ..., payment_action_required: _Optional[bool] = ...) -> None: ...
+    def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ..., payment_action_required: bool = ...) -> None: ...
 
 class SwitchOrganizationPlanRequest(_message.Message):
     __slots__ = ("org_id", "plan", "success_url", "cancel_url")
@@ -702,7 +700,7 @@ class SwitchOrganizationPlanResponse(_message.Message):
     status: str
     checkout_url: str
     cancel_at_period_end: bool
-    def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ..., checkout_url: _Optional[str] = ..., cancel_at_period_end: _Optional[bool] = ...) -> None: ...
+    def __init__(self, plan: _Optional[str] = ..., status: _Optional[str] = ..., checkout_url: _Optional[str] = ..., cancel_at_period_end: bool = ...) -> None: ...
 
 class CreatePortalSessionRequest(_message.Message):
     __slots__ = ("org_id", "return_url")

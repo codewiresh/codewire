@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import duration_pb2 as _duration_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -24,7 +22,7 @@ class MeshNode(_message.Message):
     peer_url: str
     connected: bool
     last_seen_at: _timestamp_pb2.Timestamp
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., name: _Optional[str] = ..., peer_url: _Optional[str] = ..., connected: _Optional[bool] = ..., last_seen_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., name: _Optional[str] = ..., peer_url: _Optional[str] = ..., connected: bool = ..., last_seen_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class MeshNodeEnrollment(_message.Message):
     __slots__ = ("id", "org_id", "network_id", "node_name", "owner_user_id", "issued_by_user_id", "expires_at", "created_at", "redeemed_at")
@@ -46,7 +44,7 @@ class MeshNodeEnrollment(_message.Message):
     expires_at: _timestamp_pb2.Timestamp
     created_at: _timestamp_pb2.Timestamp
     redeemed_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., node_name: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., issued_by_user_id: _Optional[str] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., redeemed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., node_name: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., issued_by_user_id: _Optional[str] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., redeemed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListMeshNodesRequest(_message.Message):
     __slots__ = ("org_id", "network_id", "page_size", "page_token")
@@ -92,7 +90,7 @@ class CreateMeshNodeEnrollmentRequest(_message.Message):
     network_id: str
     node_name: str
     ttl: _duration_pb2.Duration
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., node_name: _Optional[str] = ..., ttl: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., node_name: _Optional[str] = ..., ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class CreateMeshNodeEnrollmentResponse(_message.Message):
     __slots__ = ("enrollment", "enrollment_code")

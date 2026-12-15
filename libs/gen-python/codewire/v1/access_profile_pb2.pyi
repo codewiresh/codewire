@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf import descriptor as _descriptor
@@ -29,7 +27,7 @@ class AccessProfile(_message.Message):
     revision: int
     entries: _containers.RepeatedCompositeFieldContainer[AccessProfileEntry]
     is_default: bool
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., entries: _Optional[_Iterable[_Union[AccessProfileEntry, _Mapping]]] = ..., is_default: _Optional[bool] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., entries: _Optional[_Iterable[_Union[AccessProfileEntry, _Mapping]]] = ..., is_default: bool = ...) -> None: ...
 
 class ListAccessProfilesRequest(_message.Message):
     __slots__ = ("page_size", "page_token")
@@ -171,7 +169,7 @@ class AccessProfileRevision(_message.Message):
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     access_profile: AccessProfile
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, access_profile: _Optional[_Union[AccessProfile, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, access_profile: _Optional[_Union[AccessProfile, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListAccessProfileRevisionsResponse(_message.Message):
     __slots__ = ("revisions", "next_page_token")
@@ -203,4 +201,4 @@ class GetEnvironmentAccessProfileResponse(_message.Message):
     PERSONAL_CREDENTIALS_CONFIRMED_FIELD_NUMBER: _ClassVar[int]
     binding: EnvironmentAccessProfileBinding
     personal_credentials_confirmed: bool
-    def __init__(self, binding: _Optional[_Union[EnvironmentAccessProfileBinding, _Mapping]] = ..., personal_credentials_confirmed: _Optional[bool] = ...) -> None: ...
+    def __init__(self, binding: _Optional[_Union[EnvironmentAccessProfileBinding, _Mapping]] = ..., personal_credentials_confirmed: bool = ...) -> None: ...

@@ -108,7 +108,7 @@ class GithubRepository(_message.Message):
     is_private: bool
     archived: bool
     disabled: bool
-    def __init__(self, repository_id: _Optional[str] = ..., full_name: _Optional[str] = ..., default_branch: _Optional[str] = ..., clone_url: _Optional[str] = ..., is_private: _Optional[bool] = ..., archived: _Optional[bool] = ..., disabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, repository_id: _Optional[str] = ..., full_name: _Optional[str] = ..., default_branch: _Optional[str] = ..., clone_url: _Optional[str] = ..., is_private: bool = ..., archived: bool = ..., disabled: bool = ...) -> None: ...
 
 class ListGithubRepositoriesResponse(_message.Message):
     __slots__ = ("repositories", "next_page_token")
@@ -256,7 +256,7 @@ class EnrollCodexRequest(_message.Message):
     credential_id: str
     expected_revocation_generation: int
     accepts_heartbeats: bool
-    def __init__(self, name: _Optional[str] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ..., accepts_heartbeats: _Optional[bool] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ..., accepts_heartbeats: bool = ...) -> None: ...
 
 class EnrollGithubRequest(_message.Message):
     __slots__ = ("name", "credential_id", "expected_revocation_generation", "accepts_heartbeats")
@@ -268,7 +268,7 @@ class EnrollGithubRequest(_message.Message):
     credential_id: str
     expected_revocation_generation: int
     accepts_heartbeats: bool
-    def __init__(self, name: _Optional[str] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ..., accepts_heartbeats: _Optional[bool] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ..., accepts_heartbeats: bool = ...) -> None: ...
 
 class EnrollmentHeartbeat(_message.Message):
     __slots__ = ()
@@ -386,7 +386,7 @@ class StartGmailSignInRequest(_message.Message):
     access_mode: str
     calendar_enabled: bool
     drive_enabled: bool
-    def __init__(self, access_mode: _Optional[str] = ..., calendar_enabled: _Optional[bool] = ..., drive_enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, access_mode: _Optional[str] = ..., calendar_enabled: bool = ..., drive_enabled: bool = ...) -> None: ...
 
 class StartGmailSignInResponse(_message.Message):
     __slots__ = ("authorize_url", "sign_in", "expires_at_unix")
@@ -518,7 +518,7 @@ class VerifySendblueContactResponse(_message.Message):
     __slots__ = ("accepted",)
     ACCEPTED_FIELD_NUMBER: _ClassVar[int]
     accepted: bool
-    def __init__(self, accepted: _Optional[bool] = ...) -> None: ...
+    def __init__(self, accepted: bool = ...) -> None: ...
 
 class AddRegistryCredentialRequest(_message.Message):
     __slots__ = ("name", "registry_hosts", "username", "token_endpoint", "preset", "password", "expires_at_unix")
@@ -714,7 +714,7 @@ class DeleteCredentialRequest(_message.Message):
     credential_id: str
     expected_revocation_generation: int
     revoke_first: bool
-    def __init__(self, credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ..., revoke_first: _Optional[bool] = ...) -> None: ...
+    def __init__(self, credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ..., revoke_first: bool = ...) -> None: ...
 
 class DeleteCredentialResponse(_message.Message):
     __slots__ = ("provider_revocation",)

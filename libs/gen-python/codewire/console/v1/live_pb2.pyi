@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
@@ -40,7 +38,7 @@ class LiveHeartbeat(_message.Message):
     __slots__ = ("sent_at",)
     SENT_AT_FIELD_NUMBER: _ClassVar[int]
     sent_at: _timestamp_pb2.Timestamp
-    def __init__(self, sent_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, sent_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class SandboxChanged(_message.Message):
     __slots__ = ("org_id", "environment_id")

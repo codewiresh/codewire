@@ -1,5 +1,3 @@
-import datetime
-
 from codewire.v1 import common_pb2 as _common_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -91,7 +89,7 @@ class Automation(_message.Message):
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
     latest_run: AutomationRun
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., name: _Optional[str] = ..., action_kind: _Optional[_Union[AutomationActionKind, str]] = ..., action_agent: _Optional[str] = ..., action_input: _Optional[str] = ..., preset_id: _Optional[str] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., cadence: _Optional[_Union[AutomationCadence, str]] = ..., weekday: _Optional[int] = ..., local_time: _Optional[str] = ..., timezone: _Optional[str] = ..., paused: _Optional[bool] = ..., next_run_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., latest_run: _Optional[_Union[AutomationRun, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., name: _Optional[str] = ..., action_kind: _Optional[_Union[AutomationActionKind, str]] = ..., action_agent: _Optional[str] = ..., action_input: _Optional[str] = ..., preset_id: _Optional[str] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., cadence: _Optional[_Union[AutomationCadence, str]] = ..., weekday: _Optional[int] = ..., local_time: _Optional[str] = ..., timezone: _Optional[str] = ..., paused: bool = ..., next_run_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., latest_run: _Optional[_Union[AutomationRun, _Mapping]] = ...) -> None: ...
 
 class AutomationRun(_message.Message):
     __slots__ = ("id", "org_id", "automation_id", "owner_user_id", "trigger", "occurrence_key", "status", "environment_id", "output", "error_code", "error_message", "started_at", "finished_at", "created_at")
@@ -123,7 +121,7 @@ class AutomationRun(_message.Message):
     started_at: _timestamp_pb2.Timestamp
     finished_at: _timestamp_pb2.Timestamp
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., automation_id: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., trigger: _Optional[_Union[AutomationRunTrigger, str]] = ..., occurrence_key: _Optional[str] = ..., status: _Optional[_Union[AutomationRunStatus, str]] = ..., environment_id: _Optional[str] = ..., output: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., automation_id: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., trigger: _Optional[_Union[AutomationRunTrigger, str]] = ..., occurrence_key: _Optional[str] = ..., status: _Optional[_Union[AutomationRunStatus, str]] = ..., environment_id: _Optional[str] = ..., output: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ..., started_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListAutomationsRequest(_message.Message):
     __slots__ = ("org_id",)
@@ -215,7 +213,7 @@ class UpdateAutomationRequest(_message.Message):
     local_time: str
     timezone: str
     paused: bool
-    def __init__(self, org_id: _Optional[str] = ..., automation_id: _Optional[str] = ..., name: _Optional[str] = ..., action_kind: _Optional[_Union[AutomationActionKind, str]] = ..., action_agent: _Optional[str] = ..., action_input: _Optional[str] = ..., preset_id: _Optional[str] = ..., clear_preset: _Optional[bool] = ..., apply_preset: _Optional[bool] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., cadence: _Optional[_Union[AutomationCadence, str]] = ..., weekday: _Optional[int] = ..., local_time: _Optional[str] = ..., timezone: _Optional[str] = ..., paused: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., automation_id: _Optional[str] = ..., name: _Optional[str] = ..., action_kind: _Optional[_Union[AutomationActionKind, str]] = ..., action_agent: _Optional[str] = ..., action_input: _Optional[str] = ..., preset_id: _Optional[str] = ..., clear_preset: bool = ..., apply_preset: bool = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., cadence: _Optional[_Union[AutomationCadence, str]] = ..., weekday: _Optional[int] = ..., local_time: _Optional[str] = ..., timezone: _Optional[str] = ..., paused: bool = ...) -> None: ...
 
 class UpdateAutomationResponse(_message.Message):
     __slots__ = ("automation",)

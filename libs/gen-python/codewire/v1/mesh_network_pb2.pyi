@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf import descriptor as _descriptor
@@ -21,7 +19,7 @@ class MeshNetwork(_message.Message):
     created_at: _timestamp_pb2.Timestamp
     node_count: int
     invite_count: int
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., node_count: _Optional[int] = ..., invite_count: _Optional[int] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., node_count: _Optional[int] = ..., invite_count: _Optional[int] = ...) -> None: ...
 
 class ListMeshNetworksRequest(_message.Message):
     __slots__ = ("org_id", "page_size", "page_token")

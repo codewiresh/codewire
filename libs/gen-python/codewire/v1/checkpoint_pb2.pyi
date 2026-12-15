@@ -1,5 +1,3 @@
-import datetime
-
 from codewire.v1 import snapshot_pb2 as _snapshot_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -63,7 +61,7 @@ class Checkpoint(_message.Message):
     live_checkpoint: _snapshot_pb2.SnapshotLiveCheckpoint
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[CheckpointState, str]] = ..., failure_code: _Optional[str] = ..., size_bytes: _Optional[int] = ..., live_checkpoint: _Optional[_Union[_snapshot_pb2.SnapshotLiveCheckpoint, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[CheckpointState, str]] = ..., failure_code: _Optional[str] = ..., size_bytes: _Optional[int] = ..., live_checkpoint: _Optional[_Union[_snapshot_pb2.SnapshotLiveCheckpoint, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class CreateCheckpointRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "name")
@@ -157,7 +155,7 @@ class CheckpointRestoreOperation(_message.Message):
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
     completed_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., checkpoint_id: _Optional[str] = ..., state: _Optional[_Union[CheckpointRestoreState, str]] = ..., previous_state: _Optional[str] = ..., allow_cold_fallback: _Optional[bool] = ..., restored_live: _Optional[bool] = ..., fallback_reason: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., completed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., checkpoint_id: _Optional[str] = ..., state: _Optional[_Union[CheckpointRestoreState, str]] = ..., previous_state: _Optional[str] = ..., allow_cold_fallback: bool = ..., restored_live: bool = ..., fallback_reason: _Optional[str] = ..., error_code: _Optional[str] = ..., error_message: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., completed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class RestoreCheckpointRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "checkpoint_id", "confirm_discard_state", "allow_cold_fallback")
@@ -171,7 +169,7 @@ class RestoreCheckpointRequest(_message.Message):
     checkpoint_id: str
     confirm_discard_state: bool
     allow_cold_fallback: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., checkpoint_id: _Optional[str] = ..., confirm_discard_state: _Optional[bool] = ..., allow_cold_fallback: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., checkpoint_id: _Optional[str] = ..., confirm_discard_state: bool = ..., allow_cold_fallback: bool = ...) -> None: ...
 
 class RestoreCheckpointResponse(_message.Message):
     __slots__ = ("operation",)

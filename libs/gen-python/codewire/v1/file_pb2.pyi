@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf import descriptor as _descriptor
@@ -43,7 +41,7 @@ class FileEntry(_message.Message):
     is_dir: bool
     mode: int
     mod_time: _timestamp_pb2.Timestamp
-    def __init__(self, name: _Optional[str] = ..., size: _Optional[int] = ..., is_dir: _Optional[bool] = ..., mode: _Optional[int] = ..., mod_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., size: _Optional[int] = ..., is_dir: bool = ..., mode: _Optional[int] = ..., mod_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class StatFileRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "path")
@@ -127,7 +125,7 @@ class UploadFilePartHeader(_message.Message):
     upload_id: str
     offset: int
     finish: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., path: _Optional[str] = ..., upload_id: _Optional[str] = ..., offset: _Optional[int] = ..., finish: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., path: _Optional[str] = ..., upload_id: _Optional[str] = ..., offset: _Optional[int] = ..., finish: bool = ...) -> None: ...
 
 class UploadFilePartResponse(_message.Message):
     __slots__ = ("path", "upload_id", "size", "finished")
@@ -139,7 +137,7 @@ class UploadFilePartResponse(_message.Message):
     upload_id: str
     size: int
     finished: bool
-    def __init__(self, path: _Optional[str] = ..., upload_id: _Optional[str] = ..., size: _Optional[int] = ..., finished: _Optional[bool] = ...) -> None: ...
+    def __init__(self, path: _Optional[str] = ..., upload_id: _Optional[str] = ..., size: _Optional[int] = ..., finished: bool = ...) -> None: ...
 
 class WriteFilesRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "files")
@@ -177,7 +175,7 @@ class MkdirRequest(_message.Message):
     path: str
     parents: bool
     mode: int
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., path: _Optional[str] = ..., parents: _Optional[bool] = ..., mode: _Optional[int] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., path: _Optional[str] = ..., parents: bool = ..., mode: _Optional[int] = ...) -> None: ...
 
 class MkdirResponse(_message.Message):
     __slots__ = ("path",)
@@ -197,7 +195,7 @@ class RemoveRequest(_message.Message):
     path: str
     recursive: bool
     force: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., path: _Optional[str] = ..., recursive: _Optional[bool] = ..., force: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., path: _Optional[str] = ..., recursive: bool = ..., force: bool = ...) -> None: ...
 
 class RemoveResponse(_message.Message):
     __slots__ = ()

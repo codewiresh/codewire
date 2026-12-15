@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
@@ -42,7 +40,7 @@ class EnvironmentDesktopRunning(_message.Message):
     port: int
     started_at: _timestamp_pb2.Timestamp
     viewer_password: str
-    def __init__(self, display: _Optional[str] = ..., port: _Optional[int] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., viewer_password: _Optional[str] = ...) -> None: ...
+    def __init__(self, display: _Optional[str] = ..., port: _Optional[int] = ..., started_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., viewer_password: _Optional[str] = ...) -> None: ...
 
 class StartDesktopRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")

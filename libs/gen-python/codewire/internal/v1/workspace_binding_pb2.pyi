@@ -64,7 +64,7 @@ class BindWorkspaceResponse(_message.Message):
     interception: bool
     host_key_recorded: bool
     build_cache: BuildCacheAttachment
-    def __init__(self, environment_id: _Optional[str] = ..., pod_uid: _Optional[str] = ..., operation_generation: _Optional[int] = ..., daemon_credential: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., managed_credential_clients: _Optional[str] = ..., access: _Optional[_Union[WorkspaceAccess, _Mapping]] = ..., working_directory: _Optional[str] = ..., defaults: _Optional[_Union[WorkspaceDefaults, _Mapping]] = ..., server_url: _Optional[str] = ..., interception: _Optional[bool] = ..., host_key_recorded: _Optional[bool] = ..., build_cache: _Optional[_Union[BuildCacheAttachment, _Mapping]] = ...) -> None: ...
+    def __init__(self, environment_id: _Optional[str] = ..., pod_uid: _Optional[str] = ..., operation_generation: _Optional[int] = ..., daemon_credential: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., managed_credential_clients: _Optional[str] = ..., access: _Optional[_Union[WorkspaceAccess, _Mapping]] = ..., working_directory: _Optional[str] = ..., defaults: _Optional[_Union[WorkspaceDefaults, _Mapping]] = ..., server_url: _Optional[str] = ..., interception: bool = ..., host_key_recorded: bool = ..., build_cache: _Optional[_Union[BuildCacheAttachment, _Mapping]] = ...) -> None: ...
 
 class BuildCacheAttachment(_message.Message):
     __slots__ = ("cache_origin", "org_id", "read_only")
@@ -74,7 +74,7 @@ class BuildCacheAttachment(_message.Message):
     cache_origin: str
     org_id: str
     read_only: bool
-    def __init__(self, cache_origin: _Optional[str] = ..., org_id: _Optional[str] = ..., read_only: _Optional[bool] = ...) -> None: ...
+    def __init__(self, cache_origin: _Optional[str] = ..., org_id: _Optional[str] = ..., read_only: bool = ...) -> None: ...
 
 class WorkspaceDefaults(_message.Message):
     __slots__ = ("environment", "git")
@@ -145,7 +145,7 @@ class WorkspaceTailscaleConfig(_message.Message):
     tag: str
     accept_routes: bool
     hostname: str
-    def __init__(self, desired_state: _Optional[str] = ..., generation: _Optional[int] = ..., provider: _Optional[str] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., tag: _Optional[str] = ..., accept_routes: _Optional[bool] = ..., hostname: _Optional[str] = ...) -> None: ...
+    def __init__(self, desired_state: _Optional[str] = ..., generation: _Optional[int] = ..., provider: _Optional[str] = ..., control_url: _Optional[str] = ..., auth_mode: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., tag: _Optional[str] = ..., accept_routes: bool = ..., hostname: _Optional[str] = ...) -> None: ...
 
 class WorkspaceIdentityFiles(_message.Message):
     __slots__ = ("files",)
@@ -205,7 +205,7 @@ class SelfCheckProbe(_message.Message):
     name: str
     target: str
     refused: bool
-    def __init__(self, name: _Optional[str] = ..., target: _Optional[str] = ..., refused: _Optional[bool] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., target: _Optional[str] = ..., refused: bool = ...) -> None: ...
 
 class RecordHostKeyResponse(_message.Message):
     __slots__ = ()
@@ -347,7 +347,7 @@ class DeliverMeshReplyResponse(_message.Message):
     __slots__ = ("delivered",)
     DELIVERED_FIELD_NUMBER: _ClassVar[int]
     delivered: bool
-    def __init__(self, delivered: _Optional[bool] = ...) -> None: ...
+    def __init__(self, delivered: bool = ...) -> None: ...
 
 class SnpReportMetadata(_message.Message):
     __slots__ = ("report_version", "vmpl", "guest_svn", "sig_algo", "policy", "plat_info", "cpuid_family", "cpuid_model", "cpuid_stepping", "firmware_current", "firmware_committed", "reported_tcb", "current_tcb", "committed_tcb")
@@ -407,4 +407,4 @@ class RecordConfidentialAttestationResponse(_message.Message):
     __slots__ = ("recorded",)
     RECORDED_FIELD_NUMBER: _ClassVar[int]
     recorded: bool
-    def __init__(self, recorded: _Optional[bool] = ...) -> None: ...
+    def __init__(self, recorded: bool = ...) -> None: ...

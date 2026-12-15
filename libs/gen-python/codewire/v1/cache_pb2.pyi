@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf import descriptor as _descriptor
@@ -25,7 +23,7 @@ class CacheOrgConfig(_message.Message):
     default_ttl_days: int
     policy_version: int
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, org_id: _Optional[str] = ..., enabled: _Optional[bool] = ..., quota_bytes: _Optional[int] = ..., protected_reserve_pct: _Optional[int] = ..., default_ttl_days: _Optional[int] = ..., policy_version: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., enabled: bool = ..., quota_bytes: _Optional[int] = ..., protected_reserve_pct: _Optional[int] = ..., default_ttl_days: _Optional[int] = ..., policy_version: _Optional[int] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class CacheOidcRule(_message.Message):
     __slots__ = ("id", "org_id", "priority", "name", "issuer", "match_claims", "read_scopes", "write_scope_template", "allowed_protocols", "max_ttl_secs", "created_by", "created_at")
@@ -60,7 +58,7 @@ class CacheOidcRule(_message.Message):
     max_ttl_secs: int
     created_by: str
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., priority: _Optional[int] = ..., name: _Optional[str] = ..., issuer: _Optional[str] = ..., match_claims: _Optional[_Mapping[str, str]] = ..., read_scopes: _Optional[_Iterable[str]] = ..., write_scope_template: _Optional[str] = ..., allowed_protocols: _Optional[_Iterable[str]] = ..., max_ttl_secs: _Optional[int] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., priority: _Optional[int] = ..., name: _Optional[str] = ..., issuer: _Optional[str] = ..., match_claims: _Optional[_Mapping[str, str]] = ..., read_scopes: _Optional[_Iterable[str]] = ..., write_scope_template: _Optional[str] = ..., allowed_protocols: _Optional[_Iterable[str]] = ..., max_ttl_secs: _Optional[int] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetCacheConfigRequest(_message.Message):
     __slots__ = ("org_id",)
@@ -86,7 +84,7 @@ class UpdateCacheConfigRequest(_message.Message):
     quota_bytes: int
     protected_reserve_pct: int
     default_ttl_days: int
-    def __init__(self, org_id: _Optional[str] = ..., enabled: _Optional[bool] = ..., quota_bytes: _Optional[int] = ..., protected_reserve_pct: _Optional[int] = ..., default_ttl_days: _Optional[int] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., enabled: bool = ..., quota_bytes: _Optional[int] = ..., protected_reserve_pct: _Optional[int] = ..., default_ttl_days: _Optional[int] = ...) -> None: ...
 
 class UpdateCacheConfigResponse(_message.Message):
     __slots__ = ("config",)
@@ -153,7 +151,7 @@ class DeleteCacheOidcRuleResponse(_message.Message):
     __slots__ = ("deleted",)
     DELETED_FIELD_NUMBER: _ClassVar[int]
     deleted: bool
-    def __init__(self, deleted: _Optional[bool] = ...) -> None: ...
+    def __init__(self, deleted: bool = ...) -> None: ...
 
 class PurgeCacheScopeRequest(_message.Message):
     __slots__ = ("org_id", "scope", "prefix")

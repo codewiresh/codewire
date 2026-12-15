@@ -1,5 +1,3 @@
-import datetime
-
 from codewire.v1 import common_pb2 as _common_pb2
 from codewire.v1 import mesh_peer_pb2 as _mesh_peer_pb2
 from codewire.v1 import network_policy_pb2 as _network_policy_pb2
@@ -349,7 +347,7 @@ class Environment(_message.Message):
     spawn_max_depth: int
     spawn_max_children: int
     region: str
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., created_by: _Optional[str] = ..., preset_id: _Optional[str] = ..., type: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[EnvironmentState, str]] = ..., desired_state: _Optional[_Union[DesiredState, str]] = ..., error_reason: _Optional[str] = ..., recoverable: _Optional[bool] = ..., state_changed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., retry_count: _Optional[int] = ..., setup_phase: _Optional[int] = ..., setup_complete: _Optional[bool] = ..., setup_error: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., shutdown_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., cpu_millicores: _Optional[int] = ..., memory_mb: _Optional[int] = ..., disk_gb: _Optional[int] = ..., total_running_seconds: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., stopped_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., destroyed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., protected: _Optional[bool] = ..., deletion_requested_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_grace_until: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., preset_name: _Optional[str] = ..., network: _Optional[str] = ..., ports: _Optional[_Iterable[_Union[_port_pb2.Port, _Mapping]]] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., operation_generation: _Optional[int] = ..., source_selection: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., network_state: _Optional[_Union[NetworkAttachmentState, str]] = ..., network_failure: _Optional[_Union[NetworkAttachmentFailure, str]] = ..., error_code: _Optional[str] = ..., network_policy: _Optional[_Union[_network_policy_pb2.EnvironmentNetworkPolicy, _Mapping]] = ..., stop_reason: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_stop_enforced: _Optional[bool] = ..., restarted_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., restart_cause: _Optional[str] = ..., host: _Optional[_Union[EnvironmentHost, _Mapping]] = ..., idle_suspend_seconds: _Optional[int] = ..., suspended_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., idle_hibernate_seconds: _Optional[int] = ..., hibernated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., hibernate_reason: _Optional[str] = ..., hibernate_fallback_reason: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.EnvironmentTailscaleStatus, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., parent_environment_id: _Optional[str] = ..., root_environment_id: _Optional[str] = ..., spawn_depth: _Optional[int] = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., created_by: _Optional[str] = ..., preset_id: _Optional[str] = ..., type: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[EnvironmentState, str]] = ..., desired_state: _Optional[_Union[DesiredState, str]] = ..., error_reason: _Optional[str] = ..., recoverable: bool = ..., state_changed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., retry_count: _Optional[int] = ..., setup_phase: _Optional[int] = ..., setup_complete: bool = ..., setup_error: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., shutdown_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cpu_millicores: _Optional[int] = ..., memory_mb: _Optional[int] = ..., disk_gb: _Optional[int] = ..., total_running_seconds: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., stopped_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., destroyed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., protected: bool = ..., deletion_requested_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_grace_until: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., preset_name: _Optional[str] = ..., network: _Optional[str] = ..., ports: _Optional[_Iterable[_Union[_port_pb2.Port, _Mapping]]] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., operation_generation: _Optional[int] = ..., source_selection: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., network_state: _Optional[_Union[NetworkAttachmentState, str]] = ..., network_failure: _Optional[_Union[NetworkAttachmentFailure, str]] = ..., error_code: _Optional[str] = ..., network_policy: _Optional[_Union[_network_policy_pb2.EnvironmentNetworkPolicy, _Mapping]] = ..., stop_reason: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_stop_enforced: bool = ..., restarted_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., restart_cause: _Optional[str] = ..., host: _Optional[_Union[EnvironmentHost, _Mapping]] = ..., idle_suspend_seconds: _Optional[int] = ..., suspended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., idle_hibernate_seconds: _Optional[int] = ..., hibernated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., hibernate_reason: _Optional[str] = ..., hibernate_fallback_reason: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.EnvironmentTailscaleStatus, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., parent_environment_id: _Optional[str] = ..., root_environment_id: _Optional[str] = ..., spawn_depth: _Optional[int] = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ...) -> None: ...
 
 class EnvironmentHost(_message.Message):
     __slots__ = ("id", "name")
@@ -386,7 +384,7 @@ class ListEnvironmentsRequest(_message.Message):
     include_failed_creates: bool
     labels: _containers.ScalarMap[str, str]
     region: str
-    def __init__(self, org_id: _Optional[str] = ..., type: _Optional[str] = ..., state: _Optional[_Union[EnvironmentState, str]] = ..., include_destroyed: _Optional[bool] = ..., page_size: _Optional[int] = ..., page_token: _Optional[str] = ..., include_failed_creates: _Optional[bool] = ..., labels: _Optional[_Mapping[str, str]] = ..., region: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., type: _Optional[str] = ..., state: _Optional[_Union[EnvironmentState, str]] = ..., include_destroyed: bool = ..., page_size: _Optional[int] = ..., page_token: _Optional[str] = ..., include_failed_creates: bool = ..., labels: _Optional[_Mapping[str, str]] = ..., region: _Optional[str] = ...) -> None: ...
 
 class ListEnvironmentsResponse(_message.Message):
     __slots__ = ("environments", "next_page_token", "poll_interval")
@@ -396,7 +394,7 @@ class ListEnvironmentsResponse(_message.Message):
     environments: _containers.RepeatedCompositeFieldContainer[Environment]
     next_page_token: str
     poll_interval: _duration_pb2.Duration
-    def __init__(self, environments: _Optional[_Iterable[_Union[Environment, _Mapping]]] = ..., next_page_token: _Optional[str] = ..., poll_interval: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, environments: _Optional[_Iterable[_Union[Environment, _Mapping]]] = ..., next_page_token: _Optional[str] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class CreateEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "preset_id", "name", "ttl_seconds", "isolation_tier", "project_spec", "expected_profile_revision", "confirm_personal_credentials", "confirm_personal_secrets", "omit_application_previews", "network", "source_snapshot_id", "organization", "network_policy", "placement", "request_id", "idle_stop_seconds", "idle_suspend_seconds", "idle_hibernate_seconds", "labels", "tailscale", "visibility", "network_access", "allow_spawn", "spawn_max_depth", "spawn_max_children", "region")
@@ -461,7 +459,7 @@ class CreateEnvironmentRequest(_message.Message):
     spawn_max_depth: int
     spawn_max_children: int
     region: str
-    def __init__(self, org_id: _Optional[str] = ..., preset_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: _Optional[bool] = ..., confirm_personal_secrets: _Optional[bool] = ..., omit_application_previews: _Optional[bool] = ..., network: _Optional[str] = ..., source_snapshot_id: _Optional[str] = ..., organization: _Optional[str] = ..., network_policy: _Optional[str] = ..., placement: _Optional[_Union[EnvironmentPlacement, _Mapping]] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.CreateEnvironmentTailscaleSelection, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., allow_spawn: _Optional[bool] = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., preset_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ..., omit_application_previews: bool = ..., network: _Optional[str] = ..., source_snapshot_id: _Optional[str] = ..., organization: _Optional[str] = ..., network_policy: _Optional[str] = ..., placement: _Optional[_Union[EnvironmentPlacement, _Mapping]] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.CreateEnvironmentTailscaleSelection, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., allow_spawn: bool = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ...) -> None: ...
 
 class EnvironmentPlacement(_message.Message):
     __slots__ = ("host", "region")
@@ -499,7 +497,7 @@ class UpdateEnvironmentSourcesRequest(_message.Message):
     allow_restart: bool
     confirm_personal_credentials: bool
     confirm_personal_secrets: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., expected_operation_generation: _Optional[int] = ..., expected: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., replacement: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., allow_restart: _Optional[bool] = ..., confirm_personal_credentials: _Optional[bool] = ..., confirm_personal_secrets: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., expected_operation_generation: _Optional[int] = ..., expected: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., replacement: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., allow_restart: bool = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ...) -> None: ...
 
 class UpdateEnvironmentSourcesResponse(_message.Message):
     __slots__ = ("environment_id", "operation_generation", "selection", "outcome")
@@ -533,7 +531,7 @@ class GetEnvironmentResponse(_message.Message):
     POLL_INTERVAL_FIELD_NUMBER: _ClassVar[int]
     environment: Environment
     poll_interval: _duration_pb2.Duration
-    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class GetEnvironmentProjectSpecRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -593,7 +591,7 @@ class EnvironmentResizePlan(_message.Message):
     active_sessions_will_be_terminated: bool
     reason: str
     warnings: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, previous_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., desired_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., execution_mode: _Optional[_Union[EnvironmentResizeExecutionMode, str]] = ..., active_session_count: _Optional[int] = ..., active_sessions_will_be_terminated: _Optional[bool] = ..., reason: _Optional[str] = ..., warnings: _Optional[_Iterable[str]] = ...) -> None: ...
+    def __init__(self, previous_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., desired_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., execution_mode: _Optional[_Union[EnvironmentResizeExecutionMode, str]] = ..., active_session_count: _Optional[int] = ..., active_sessions_will_be_terminated: bool = ..., reason: _Optional[str] = ..., warnings: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class EnvironmentResizeFailure(_message.Message):
     __slots__ = ("code", "message")
@@ -635,7 +633,7 @@ class EnvironmentResizeOperation(_message.Message):
     planned_mode: EnvironmentResizeExecutionMode
     applied_mode: EnvironmentResizeExecutionMode
     pod_replaced: bool
-    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., request_id: _Optional[str] = ..., previous_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., desired_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., last_applied_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., state: _Optional[_Union[EnvironmentResizeOperationState, str]] = ..., failure: _Optional[_Union[EnvironmentResizeFailure, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., completed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., disruption_policy: _Optional[_Union[EnvironmentResizeDisruptionPolicy, str]] = ..., planned_mode: _Optional[_Union[EnvironmentResizeExecutionMode, str]] = ..., applied_mode: _Optional[_Union[EnvironmentResizeExecutionMode, str]] = ..., pod_replaced: _Optional[bool] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., request_id: _Optional[str] = ..., previous_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., desired_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., last_applied_resources: _Optional[_Union[EnvironmentResources, _Mapping]] = ..., state: _Optional[_Union[EnvironmentResizeOperationState, str]] = ..., failure: _Optional[_Union[EnvironmentResizeFailure, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., completed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., disruption_policy: _Optional[_Union[EnvironmentResizeDisruptionPolicy, str]] = ..., planned_mode: _Optional[_Union[EnvironmentResizeExecutionMode, str]] = ..., applied_mode: _Optional[_Union[EnvironmentResizeExecutionMode, str]] = ..., pod_replaced: bool = ...) -> None: ...
 
 class PlanEnvironmentResizeRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "cpu_millicores", "memory_mb", "disk_gb")
@@ -677,7 +675,7 @@ class ResizeEnvironmentRequest(_message.Message):
     request_id: str
     force: bool
     disruption_policy: EnvironmentResizeDisruptionPolicy
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., cpu_millicores: _Optional[int] = ..., memory_mb: _Optional[int] = ..., disk_gb: _Optional[int] = ..., request_id: _Optional[str] = ..., force: _Optional[bool] = ..., disruption_policy: _Optional[_Union[EnvironmentResizeDisruptionPolicy, str]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., cpu_millicores: _Optional[int] = ..., memory_mb: _Optional[int] = ..., disk_gb: _Optional[int] = ..., request_id: _Optional[str] = ..., force: bool = ..., disruption_policy: _Optional[_Union[EnvironmentResizeDisruptionPolicy, str]] = ...) -> None: ...
 
 class ResizeEnvironmentResponse(_message.Message):
     __slots__ = ("operation", "environment", "poll_interval")
@@ -687,7 +685,7 @@ class ResizeEnvironmentResponse(_message.Message):
     operation: EnvironmentResizeOperation
     environment: Environment
     poll_interval: _duration_pb2.Duration
-    def __init__(self, operation: _Optional[_Union[EnvironmentResizeOperation, _Mapping]] = ..., environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, operation: _Optional[_Union[EnvironmentResizeOperation, _Mapping]] = ..., environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class GetEnvironmentResizeOperationRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "operation_id")
@@ -707,7 +705,7 @@ class GetEnvironmentResizeOperationResponse(_message.Message):
     operation: EnvironmentResizeOperation
     environment: Environment
     poll_interval: _duration_pb2.Duration
-    def __init__(self, operation: _Optional[_Union[EnvironmentResizeOperation, _Mapping]] = ..., environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, operation: _Optional[_Union[EnvironmentResizeOperation, _Mapping]] = ..., environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class DeleteEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -751,7 +749,7 @@ class StartEnvironmentResponse(_message.Message):
     status: str
     outcome: StartOutcome
     completes_with_log: bool
-    def __init__(self, status: _Optional[str] = ..., outcome: _Optional[_Union[StartOutcome, str]] = ..., completes_with_log: _Optional[bool] = ...) -> None: ...
+    def __init__(self, status: _Optional[str] = ..., outcome: _Optional[_Union[StartOutcome, str]] = ..., completes_with_log: bool = ...) -> None: ...
 
 class SuspendEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -917,7 +915,7 @@ class SetEnvironmentStartupScriptResponse(_message.Message):
     STATE_FIELD_NUMBER: _ClassVar[int]
     changed: bool
     state: EnvironmentState
-    def __init__(self, changed: _Optional[bool] = ..., state: _Optional[_Union[EnvironmentState, str]] = ...) -> None: ...
+    def __init__(self, changed: bool = ..., state: _Optional[_Union[EnvironmentState, str]] = ...) -> None: ...
 
 class UpdateEnvironmentLabelsRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "set", "remove", "replace")
@@ -938,7 +936,7 @@ class UpdateEnvironmentLabelsRequest(_message.Message):
     set: _containers.ScalarMap[str, str]
     remove: _containers.RepeatedScalarFieldContainer[str]
     replace: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., set: _Optional[_Mapping[str, str]] = ..., remove: _Optional[_Iterable[str]] = ..., replace: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., set: _Optional[_Mapping[str, str]] = ..., remove: _Optional[_Iterable[str]] = ..., replace: bool = ...) -> None: ...
 
 class UpdateEnvironmentLabelsResponse(_message.Message):
     __slots__ = ("labels",)
@@ -967,7 +965,7 @@ class AccessGrant(_message.Message):
     permission: AccessPermission
     granted_by: str
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., user_id: _Optional[str] = ..., permission: _Optional[_Union[AccessPermission, str]] = ..., granted_by: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., user_id: _Optional[str] = ..., permission: _Optional[_Union[AccessPermission, str]] = ..., granted_by: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListEnvironmentAccessRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "page_size", "page_token")
@@ -1079,7 +1077,7 @@ class TrustReportRuntime(_message.Message):
     runtime_class: str
     handler: str
     confidential: bool
-    def __init__(self, profile: _Optional[str] = ..., runtime_class: _Optional[str] = ..., handler: _Optional[str] = ..., confidential: _Optional[bool] = ...) -> None: ...
+    def __init__(self, profile: _Optional[str] = ..., runtime_class: _Optional[str] = ..., handler: _Optional[str] = ..., confidential: bool = ...) -> None: ...
 
 class TrustReportPlacement(_message.Message):
     __slots__ = ("namespace", "workspace_pod", "pod_ip", "node", "zone", "region")
@@ -1150,7 +1148,7 @@ class TrustReportAttestation(_message.Message):
     report_available: bool
     report_source: str
     metadata: _containers.ScalarMap[str, str]
-    def __init__(self, status: _Optional[str] = ..., tee: _Optional[str] = ..., report_available: _Optional[bool] = ..., report_source: _Optional[str] = ..., metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    def __init__(self, status: _Optional[str] = ..., tee: _Optional[str] = ..., report_available: bool = ..., report_source: _Optional[str] = ..., metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class TrustReportTrustee(_message.Message):
     __slots__ = ("status", "resource_uri", "reference_values", "policy", "evidence_issues")
@@ -1174,7 +1172,7 @@ class TrustReportSummary(_message.Message):
     trust_level: str
     production_verified: bool
     warnings: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, trust_level: _Optional[str] = ..., production_verified: _Optional[bool] = ..., warnings: _Optional[_Iterable[str]] = ...) -> None: ...
+    def __init__(self, trust_level: _Optional[str] = ..., production_verified: bool = ..., warnings: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class WatchEnvironmentCreateRequest(_message.Message):
     __slots__ = ("org_id", "draft")
@@ -1240,7 +1238,7 @@ class StreamLogsRequest(_message.Message):
     environment_id: str
     follow: bool
     after_log_id: str
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., follow: _Optional[bool] = ..., after_log_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., follow: bool = ..., after_log_id: _Optional[str] = ...) -> None: ...
 
 class StreamLogsResponse(_message.Message):
     __slots__ = ("log", "heartbeat")
@@ -1254,7 +1252,7 @@ class StreamHeartbeat(_message.Message):
     __slots__ = ("sent_at",)
     SENT_AT_FIELD_NUMBER: _ClassVar[int]
     sent_at: _timestamp_pb2.Timestamp
-    def __init__(self, sent_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, sent_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class EnvironmentLog(_message.Message):
     __slots__ = ("id", "environment_id", "phase", "status", "message", "metadata", "created_at")
@@ -1272,7 +1270,7 @@ class EnvironmentLog(_message.Message):
     message: str
     metadata: _struct_pb2.Struct
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., phase: _Optional[str] = ..., status: _Optional[str] = ..., message: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., environment_id: _Optional[str] = ..., phase: _Optional[str] = ..., status: _Optional[str] = ..., message: _Optional[str] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class EnvironmentDaemonDiagnostic(_message.Message):
     __slots__ = ("name", "healthy", "message")
@@ -1282,7 +1280,7 @@ class EnvironmentDaemonDiagnostic(_message.Message):
     name: str
     healthy: bool
     message: str
-    def __init__(self, name: _Optional[str] = ..., healthy: _Optional[bool] = ..., message: _Optional[str] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., healthy: bool = ..., message: _Optional[str] = ...) -> None: ...
 
 class EnvironmentDaemonStatus(_message.Message):
     __slots__ = ("state", "protocol_version", "minimum_protocol_version", "daemon_version", "capabilities", "message", "diagnostics", "pod_name")
@@ -1356,7 +1354,7 @@ class RetryEnvironmentSetupRequest(_message.Message):
     org_id: str
     environment_id: str
     confirm_reclone: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., confirm_reclone: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., confirm_reclone: bool = ...) -> None: ...
 
 class RetryEnvironmentSetupResponse(_message.Message):
     __slots__ = ()
@@ -1489,7 +1487,7 @@ class ForkEnvironmentRequest(_message.Message):
     labels: _containers.ScalarMap[str, str]
     visibility: EnvironmentVisibility
     region: str
-    def __init__(self, org_id: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: _Optional[bool] = ..., confirm_personal_secrets: _Optional[bool] = ..., omit_application_previews: _Optional[bool] = ..., network: _Optional[str] = ..., network_policy: _Optional[str] = ..., organization: _Optional[str] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., region: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ..., omit_application_previews: bool = ..., network: _Optional[str] = ..., network_policy: _Optional[str] = ..., organization: _Optional[str] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., region: _Optional[str] = ...) -> None: ...
 
 class ForkEnvironmentResponse(_message.Message):
     __slots__ = ("environment",)

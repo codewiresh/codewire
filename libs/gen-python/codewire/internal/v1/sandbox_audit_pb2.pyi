@@ -55,7 +55,7 @@ class CredentialUse(_message.Message):
     first_unix_ms: int
     last_unix_ms: int
     count: int
-    def __init__(self, credential_id: _Optional[str] = ..., provider: _Optional[str] = ..., host: _Optional[str] = ..., host_withheld: _Optional[bool] = ..., first_unix_ms: _Optional[int] = ..., last_unix_ms: _Optional[int] = ..., count: _Optional[int] = ...) -> None: ...
+    def __init__(self, credential_id: _Optional[str] = ..., provider: _Optional[str] = ..., host: _Optional[str] = ..., host_withheld: bool = ..., first_unix_ms: _Optional[int] = ..., last_unix_ms: _Optional[int] = ..., count: _Optional[int] = ...) -> None: ...
 
 class ReportCredentialUsesResponse(_message.Message):
     __slots__ = ()

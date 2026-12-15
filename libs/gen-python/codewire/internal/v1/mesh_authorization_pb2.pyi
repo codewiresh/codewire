@@ -69,7 +69,7 @@ class MeshAuthorizationContext(_message.Message):
     organization_deleting: bool
     api_key_permissions: _api_key_pb2.ApiKeyPermissionList
     carried_admission: MeshCarriedAdmission
-    def __init__(self, principal_id: _Optional[str] = ..., principal_kind: _Optional[_Union[MeshAuthorizationPrincipalKind, str]] = ..., org_id: _Optional[str] = ..., role: _Optional[_Union[_organization_pb2.OrgRole, str]] = ..., credential_kind: _Optional[_Union[MeshAuthorizationCredentialKind, str]] = ..., organization_deleting: _Optional[bool] = ..., api_key_permissions: _Optional[_Union[_api_key_pb2.ApiKeyPermissionList, _Mapping]] = ..., carried_admission: _Optional[_Union[MeshCarriedAdmission, _Mapping]] = ...) -> None: ...
+    def __init__(self, principal_id: _Optional[str] = ..., principal_kind: _Optional[_Union[MeshAuthorizationPrincipalKind, str]] = ..., org_id: _Optional[str] = ..., role: _Optional[_Union[_organization_pb2.OrgRole, str]] = ..., credential_kind: _Optional[_Union[MeshAuthorizationCredentialKind, str]] = ..., organization_deleting: bool = ..., api_key_permissions: _Optional[_Union[_api_key_pb2.ApiKeyPermissionList, _Mapping]] = ..., carried_admission: _Optional[_Union[MeshCarriedAdmission, _Mapping]] = ...) -> None: ...
 
 class MeshCarriedAdmission(_message.Message):
     __slots__ = ("user_id", "org_id", "credential_kind", "authority_id", "client_id", "through")

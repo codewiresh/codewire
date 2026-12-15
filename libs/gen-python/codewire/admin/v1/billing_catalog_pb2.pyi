@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import struct_pb2 as _struct_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -54,7 +52,7 @@ class PlanSpec(_message.Message):
     cpu_overage_cents: float
     mem_overage_cents: float
     disk_overage_cents: float
-    def __init__(self, display_name: _Optional[str] = ..., price_cents: _Optional[int] = ..., included_devs: _Optional[int] = ..., max_concurrent_ws: _Optional[int] = ..., max_team_members: _Optional[int] = ..., storage_gb: _Optional[int] = ..., is_contact_us: _Optional[bool] = ..., is_admin_only: _Optional[bool] = ..., included_cpu_hours: _Optional[int] = ..., included_mem_gb_hours: _Optional[int] = ..., included_disk_gb_hours: _Optional[int] = ..., cpu_overage_cents: _Optional[float] = ..., mem_overage_cents: _Optional[float] = ..., disk_overage_cents: _Optional[float] = ...) -> None: ...
+    def __init__(self, display_name: _Optional[str] = ..., price_cents: _Optional[int] = ..., included_devs: _Optional[int] = ..., max_concurrent_ws: _Optional[int] = ..., max_team_members: _Optional[int] = ..., storage_gb: _Optional[int] = ..., is_contact_us: bool = ..., is_admin_only: bool = ..., included_cpu_hours: _Optional[int] = ..., included_mem_gb_hours: _Optional[int] = ..., included_disk_gb_hours: _Optional[int] = ..., cpu_overage_cents: _Optional[float] = ..., mem_overage_cents: _Optional[float] = ..., disk_overage_cents: _Optional[float] = ...) -> None: ...
 
 class CatalogPlan(_message.Message):
     __slots__ = ("resource_type", "plan_key", "plan", "archived")
@@ -66,7 +64,7 @@ class CatalogPlan(_message.Message):
     plan_key: str
     plan: PlanSpec
     archived: bool
-    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., plan: _Optional[_Union[PlanSpec, _Mapping]] = ..., archived: _Optional[bool] = ...) -> None: ...
+    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., plan: _Optional[_Union[PlanSpec, _Mapping]] = ..., archived: bool = ...) -> None: ...
 
 class CatalogPrice(_message.Message):
     __slots__ = ("resource_type", "plan_key", "stripe_mode", "price_kind", "stripe_price_id", "archived")
@@ -82,7 +80,7 @@ class CatalogPrice(_message.Message):
     price_kind: str
     stripe_price_id: str
     archived: bool
-    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., stripe_mode: _Optional[str] = ..., price_kind: _Optional[str] = ..., stripe_price_id: _Optional[str] = ..., archived: _Optional[bool] = ...) -> None: ...
+    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., stripe_mode: _Optional[str] = ..., price_kind: _Optional[str] = ..., stripe_price_id: _Optional[str] = ..., archived: bool = ...) -> None: ...
 
 class CatalogSetting(_message.Message):
     __slots__ = ("setting_key", "int_value")
@@ -128,7 +126,7 @@ class SetPlanArchivedRequest(_message.Message):
     resource_type: str
     plan_key: str
     archived: bool
-    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., archived: _Optional[bool] = ...) -> None: ...
+    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., archived: bool = ...) -> None: ...
 
 class SetPlanArchivedResponse(_message.Message):
     __slots__ = ()
@@ -182,7 +180,7 @@ class SetPriceArchivedRequest(_message.Message):
     stripe_mode: str
     price_kind: str
     archived: bool
-    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., stripe_mode: _Optional[str] = ..., price_kind: _Optional[str] = ..., archived: _Optional[bool] = ...) -> None: ...
+    def __init__(self, resource_type: _Optional[str] = ..., plan_key: _Optional[str] = ..., stripe_mode: _Optional[str] = ..., price_kind: _Optional[str] = ..., archived: bool = ...) -> None: ...
 
 class SetPriceArchivedResponse(_message.Message):
     __slots__ = ()
@@ -288,7 +286,7 @@ class MigrationRun(_message.Message):
     created_by: str
     created_at: _timestamp_pb2.Timestamp
     metadata: _struct_pb2.Struct
-    def __init__(self, id: _Optional[str] = ..., resource_type: _Optional[str] = ..., source_plan_key: _Optional[str] = ..., target_plan_key: _Optional[str] = ..., target_stripe_price_id: _Optional[str] = ..., proration_behavior: _Optional[str] = ..., migrated_count: _Optional[int] = ..., skipped_count: _Optional[int] = ..., failed_count: _Optional[int] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., resource_type: _Optional[str] = ..., source_plan_key: _Optional[str] = ..., target_plan_key: _Optional[str] = ..., target_stripe_price_id: _Optional[str] = ..., proration_behavior: _Optional[str] = ..., migrated_count: _Optional[int] = ..., skipped_count: _Optional[int] = ..., failed_count: _Optional[int] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., metadata: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class RunSubscriptionMigrationResponse(_message.Message):
     __slots__ = ("migration",)
@@ -314,7 +312,7 @@ class SetOrganizationBillingExemptionRequest(_message.Message):
     BILLING_EXEMPT_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     billing_exempt: bool
-    def __init__(self, organization_id: _Optional[str] = ..., billing_exempt: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., billing_exempt: bool = ...) -> None: ...
 
 class SetOrganizationBillingExemptionResponse(_message.Message):
     __slots__ = ("organization_id", "billing_exempt")
@@ -322,7 +320,7 @@ class SetOrganizationBillingExemptionResponse(_message.Message):
     BILLING_EXEMPT_FIELD_NUMBER: _ClassVar[int]
     organization_id: str
     billing_exempt: bool
-    def __init__(self, organization_id: _Optional[str] = ..., billing_exempt: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_id: _Optional[str] = ..., billing_exempt: bool = ...) -> None: ...
 
 class ListConfidentialOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -350,7 +348,7 @@ class SetOrganizationConfidentialEnvironmentsRequest(_message.Message):
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     organization_slug: str
     enabled: bool
-    def __init__(self, organization_slug: _Optional[str] = ..., enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_slug: _Optional[str] = ..., enabled: bool = ...) -> None: ...
 
 class SetOrganizationConfidentialEnvironmentsResponse(_message.Message):
     __slots__ = ("organization", "enabled")
@@ -358,7 +356,7 @@ class SetOrganizationConfidentialEnvironmentsResponse(_message.Message):
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     organization: ConfidentialOrganization
     enabled: bool
-    def __init__(self, organization: _Optional[_Union[ConfidentialOrganization, _Mapping]] = ..., enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization: _Optional[_Union[ConfidentialOrganization, _Mapping]] = ..., enabled: bool = ...) -> None: ...
 
 class ListSystemdOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -386,7 +384,7 @@ class SetOrganizationSystemdEnvironmentsRequest(_message.Message):
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     organization_slug: str
     enabled: bool
-    def __init__(self, organization_slug: _Optional[str] = ..., enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization_slug: _Optional[str] = ..., enabled: bool = ...) -> None: ...
 
 class SetOrganizationSystemdEnvironmentsResponse(_message.Message):
     __slots__ = ("organization", "enabled")
@@ -394,7 +392,7 @@ class SetOrganizationSystemdEnvironmentsResponse(_message.Message):
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     organization: SystemdOrganization
     enabled: bool
-    def __init__(self, organization: _Optional[_Union[SystemdOrganization, _Mapping]] = ..., enabled: _Optional[bool] = ...) -> None: ...
+    def __init__(self, organization: _Optional[_Union[SystemdOrganization, _Mapping]] = ..., enabled: bool = ...) -> None: ...
 
 class GetOrganizationDefaultCardRequest(_message.Message):
     __slots__ = ("organization_id",)
@@ -438,7 +436,7 @@ class RateCard(_message.Message):
     parked_storage_nano_eur_per_gib_hour: int
     updated_at: _timestamp_pb2.Timestamp
     gvisor_compute_multiplier_bps: int
-    def __init__(self, rate_card: _Optional[str] = ..., display_name: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
+    def __init__(self, rate_card: _Optional[str] = ..., display_name: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
 
 class ListRateCardsResponse(_message.Message):
     __slots__ = ("rate_cards",)
@@ -462,7 +460,7 @@ class UpdateRateCardRequest(_message.Message):
     parked_storage_nano_eur_per_gib_hour: int
     expected_updated_at: _timestamp_pb2.Timestamp
     gvisor_compute_multiplier_bps: int
-    def __init__(self, rate_card: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., expected_updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
+    def __init__(self, rate_card: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., expected_updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
 
 class UpdateRateCardResponse(_message.Message):
     __slots__ = ("rate_card",)
@@ -502,7 +500,7 @@ class PlanDefinition(_message.Message):
     max_creates_per_minute: int
     max_creates_per_hour: int
     max_starts_per_minute: int
-    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
+    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
 
 class ListPlanDefinitionsResponse(_message.Message):
     __slots__ = ("plans",)
@@ -532,7 +530,7 @@ class UpdatePlanDefinitionRequest(_message.Message):
     max_creates_per_minute: int
     max_creates_per_hour: int
     max_starts_per_minute: int
-    def __init__(self, plan_key: _Optional[str] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., expected_updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
+    def __init__(self, plan_key: _Optional[str] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., expected_updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
 
 class UpdatePlanDefinitionResponse(_message.Message):
     __slots__ = ("plan",)

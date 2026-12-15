@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf import descriptor as _descriptor
@@ -61,7 +59,7 @@ class EnvironmentCwRuntimeIncarnation(_message.Message):
     projection_selection_sha256: str
     managed_credential_clients: str
     binding_bound_at: _timestamp_pb2.Timestamp
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., environment_generation: _Optional[int] = ..., namespace: _Optional[str] = ..., pod_name: _Optional[str] = ..., pod_uid: _Optional[str] = ..., claim_uid: _Optional[str] = ..., sandbox_uid: _Optional[str] = ..., workspace_pvc_uid: _Optional[str] = ..., binding_generation: _Optional[int] = ..., projection_selection_sha256: _Optional[str] = ..., managed_credential_clients: _Optional[str] = ..., binding_bound_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., environment_generation: _Optional[int] = ..., namespace: _Optional[str] = ..., pod_name: _Optional[str] = ..., pod_uid: _Optional[str] = ..., claim_uid: _Optional[str] = ..., sandbox_uid: _Optional[str] = ..., workspace_pvc_uid: _Optional[str] = ..., binding_generation: _Optional[int] = ..., projection_selection_sha256: _Optional[str] = ..., managed_credential_clients: _Optional[str] = ..., binding_bound_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class EnvironmentCwRuntimeExpectation(_message.Message):
     __slots__ = ("generation", "current_sha256", "previous_sha256")
@@ -87,7 +85,7 @@ class EnvironmentCwRuntimeSelection(_message.Message):
     pending: bool
     consistent: bool
     retained_count: int
-    def __init__(self, generation: _Optional[int] = ..., current: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., previous: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., pending: _Optional[bool] = ..., consistent: _Optional[bool] = ..., retained_count: _Optional[int] = ...) -> None: ...
+    def __init__(self, generation: _Optional[int] = ..., current: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., previous: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., pending: bool = ..., consistent: bool = ..., retained_count: _Optional[int] = ...) -> None: ...
 
 class GetEnvironmentCwRuntimeRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -107,7 +105,7 @@ class GetEnvironmentCwRuntimeResponse(_message.Message):
     supported_image: bool
     bootstrap_identity: EnvironmentCwRuntimeIdentity
     selection: EnvironmentCwRuntimeSelection
-    def __init__(self, incarnation: _Optional[_Union[EnvironmentCwRuntimeIncarnation, _Mapping]] = ..., supported_image: _Optional[bool] = ..., bootstrap_identity: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., selection: _Optional[_Union[EnvironmentCwRuntimeSelection, _Mapping]] = ...) -> None: ...
+    def __init__(self, incarnation: _Optional[_Union[EnvironmentCwRuntimeIncarnation, _Mapping]] = ..., supported_image: bool = ..., bootstrap_identity: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., selection: _Optional[_Union[EnvironmentCwRuntimeSelection, _Mapping]] = ...) -> None: ...
 
 class UpdateEnvironmentCwRuntimeHeader(_message.Message):
     __slots__ = ("org_id", "environment_id", "request_id", "expected_incarnation", "expected_selection", "identity", "bootstrap_identity")
@@ -197,7 +195,7 @@ class EnvironmentCwRuntimeSelected(_message.Message):
     generation: int
     previous_sha256: str
     changed: bool
-    def __init__(self, sha256: _Optional[str] = ..., generation: _Optional[int] = ..., previous_sha256: _Optional[str] = ..., changed: _Optional[bool] = ...) -> None: ...
+    def __init__(self, sha256: _Optional[str] = ..., generation: _Optional[int] = ..., previous_sha256: _Optional[str] = ..., changed: bool = ...) -> None: ...
 
 class EnvironmentCwRuntimeCleaned(_message.Message):
     __slots__ = ()
@@ -247,4 +245,4 @@ class EnvironmentCwRuntimeOperation(_message.Message):
     admitted_at: _timestamp_pb2.Timestamp
     issued_at: _timestamp_pb2.Timestamp
     terminal_at: _timestamp_pb2.Timestamp
-    def __init__(self, request_id: _Optional[str] = ..., incarnation: _Optional[_Union[EnvironmentCwRuntimeIncarnation, _Mapping]] = ..., action: _Optional[str] = ..., phase: _Optional[str] = ..., checkpoint: _Optional[int] = ..., issued_effect: _Optional[str] = ..., expected_selection: _Optional[_Union[EnvironmentCwRuntimeExpectation, _Mapping]] = ..., identity: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., bootstrap_identity: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., acknowledgements: _Optional[_Iterable[_Union[EnvironmentCwRuntimeAcknowledgement, _Mapping]]] = ..., error_code: _Optional[str] = ..., admitted_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., issued_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., terminal_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, request_id: _Optional[str] = ..., incarnation: _Optional[_Union[EnvironmentCwRuntimeIncarnation, _Mapping]] = ..., action: _Optional[str] = ..., phase: _Optional[str] = ..., checkpoint: _Optional[int] = ..., issued_effect: _Optional[str] = ..., expected_selection: _Optional[_Union[EnvironmentCwRuntimeExpectation, _Mapping]] = ..., identity: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., bootstrap_identity: _Optional[_Union[EnvironmentCwRuntimeIdentity, _Mapping]] = ..., acknowledgements: _Optional[_Iterable[_Union[EnvironmentCwRuntimeAcknowledgement, _Mapping]]] = ..., error_code: _Optional[str] = ..., admitted_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., issued_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., terminal_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...

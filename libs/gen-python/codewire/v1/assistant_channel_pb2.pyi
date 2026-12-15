@@ -36,7 +36,7 @@ class EnvironmentInboundChannels(_message.Message):
     messaging_webhook_secret_configured: bool
     messaging_verified_sender: str
     messaging_default: bool
-    def __init__(self, environment_id: _Optional[str] = ..., enabled: _Optional[bool] = ..., agent: _Optional[str] = ..., wake_on_event: _Optional[bool] = ..., gmail_enabled: _Optional[bool] = ..., gmail_filter: _Optional[str] = ..., slack_enabled: _Optional[bool] = ..., slack_channel_ids: _Optional[_Iterable[str]] = ..., messaging_enabled: _Optional[bool] = ..., messaging_allowed_senders: _Optional[_Iterable[str]] = ..., messaging_webhook_path: _Optional[str] = ..., messaging_webhook_secret_configured: _Optional[bool] = ..., messaging_verified_sender: _Optional[str] = ..., messaging_default: _Optional[bool] = ...) -> None: ...
+    def __init__(self, environment_id: _Optional[str] = ..., enabled: bool = ..., agent: _Optional[str] = ..., wake_on_event: bool = ..., gmail_enabled: bool = ..., gmail_filter: _Optional[str] = ..., slack_enabled: bool = ..., slack_channel_ids: _Optional[_Iterable[str]] = ..., messaging_enabled: bool = ..., messaging_allowed_senders: _Optional[_Iterable[str]] = ..., messaging_webhook_path: _Optional[str] = ..., messaging_webhook_secret_configured: bool = ..., messaging_verified_sender: _Optional[str] = ..., messaging_default: bool = ...) -> None: ...
 
 class GetEnvironmentInboundChannelsRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")

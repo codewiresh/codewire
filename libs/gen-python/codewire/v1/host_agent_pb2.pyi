@@ -227,7 +227,7 @@ class HostCredentialBridgeBoot(_message.Message):
     intercept: bool
     bound_credential_hosts: _containers.RepeatedScalarFieldContainer[str]
     bound_secrets: _containers.RepeatedCompositeFieldContainer[HostBoundSecret]
-    def __init__(self, managed_credential_clients: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., intercept: _Optional[bool] = ..., bound_credential_hosts: _Optional[_Iterable[str]] = ..., bound_secrets: _Optional[_Iterable[_Union[HostBoundSecret, _Mapping]]] = ...) -> None: ...
+    def __init__(self, managed_credential_clients: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., intercept: bool = ..., bound_credential_hosts: _Optional[_Iterable[str]] = ..., bound_secrets: _Optional[_Iterable[_Union[HostBoundSecret, _Mapping]]] = ...) -> None: ...
 
 class HostBoundSecret(_message.Message):
     __slots__ = ("path", "key", "binding_id", "binding_generation", "prefix", "hosts")
@@ -471,7 +471,7 @@ class HostAccessRefusal(_message.Message):
     request_id: str
     code: str
     retryable: bool
-    def __init__(self, request_id: _Optional[str] = ..., code: _Optional[str] = ..., retryable: _Optional[bool] = ...) -> None: ...
+    def __init__(self, request_id: _Optional[str] = ..., code: _Optional[str] = ..., retryable: bool = ...) -> None: ...
 
 class HostSandboxApiTokenRequest(_message.Message):
     __slots__ = ("request_id", "environment_id", "local_environment_id", "generation")

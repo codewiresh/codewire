@@ -12,9 +12,10 @@ version: v2
 #                                           package.json devDependencies)
 #   protoc-gen-connectrpc                   `make proto-tools` (pinned pip
 #                                           install into repo-root .venv-proto)
-#   python / pyi                            protoc built-ins (pinned protoc via
-#                                           `make proto-tools`; output is
-#                                           protoc-version-dependent)
+#   python / pyi                            protoc built-ins (pinned 6.x-era
+#                                           protoc via `make proto-tools` so
+#                                           libs/gen-python runs on both
+#                                           protobuf 6.x and 7.x)
 #
 # Rust is intentionally absent: crates/codewire-proto compiles these protos
 # at build time via connectrpc-build (no checked-in Rust codegen).

@@ -57,7 +57,7 @@ class RevocationLogSync(_message.Message):
     newest_seq: int
     through: int
     retention_gap: bool
-    def __init__(self, oldest_seq: _Optional[int] = ..., newest_seq: _Optional[int] = ..., through: _Optional[int] = ..., retention_gap: _Optional[bool] = ...) -> None: ...
+    def __init__(self, oldest_seq: _Optional[int] = ..., newest_seq: _Optional[int] = ..., through: _Optional[int] = ..., retention_gap: bool = ...) -> None: ...
 
 class WatchCredentialRevocationsResponse(_message.Message):
     __slots__ = ("sync", "row")

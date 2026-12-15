@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -46,7 +44,7 @@ class MeshGroup(_message.Message):
     created_by_user_id: str
     members: _containers.RepeatedCompositeFieldContainer[MeshGroupMember]
     policy: MeshGroupPolicy
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., name: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_by_user_id: _Optional[str] = ..., members: _Optional[_Iterable[_Union[MeshGroupMember, _Mapping]]] = ..., policy: _Optional[_Union[MeshGroupPolicy, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., name: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_by_user_id: _Optional[str] = ..., members: _Optional[_Iterable[_Union[MeshGroupMember, _Mapping]]] = ..., policy: _Optional[_Union[MeshGroupPolicy, _Mapping]] = ...) -> None: ...
 
 class MeshGroupMember(_message.Message):
     __slots__ = ("org_id", "network_id", "group_name", "node_name", "session_name", "created_at")
@@ -62,7 +60,7 @@ class MeshGroupMember(_message.Message):
     node_name: str
     session_name: str
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., group_name: _Optional[str] = ..., node_name: _Optional[str] = ..., session_name: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., group_name: _Optional[str] = ..., node_name: _Optional[str] = ..., session_name: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class MeshGroupPolicy(_message.Message):
     __slots__ = ("org_id", "network_id", "group_name", "messages_policy", "debug_policy", "updated_at")
@@ -78,7 +76,7 @@ class MeshGroupPolicy(_message.Message):
     messages_policy: MeshGroupMessagesPolicy
     debug_policy: MeshGroupDebugPolicy
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., group_name: _Optional[str] = ..., messages_policy: _Optional[_Union[MeshGroupMessagesPolicy, str]] = ..., debug_policy: _Optional[_Union[MeshGroupDebugPolicy, str]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., group_name: _Optional[str] = ..., messages_policy: _Optional[_Union[MeshGroupMessagesPolicy, str]] = ..., debug_policy: _Optional[_Union[MeshGroupDebugPolicy, str]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListMeshGroupsRequest(_message.Message):
     __slots__ = ("org_id", "network_id", "page_size", "page_token")

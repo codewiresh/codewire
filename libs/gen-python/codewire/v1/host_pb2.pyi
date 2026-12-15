@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -74,7 +72,7 @@ class Host(_message.Message):
     created_at: _timestamp_pb2.Timestamp
     last_seen_at: _timestamp_pb2.Timestamp
     revoked_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., name: _Optional[str] = ..., platform: _Optional[_Union[HostPlatform, str]] = ..., capability_version: _Optional[int] = ..., public_key: _Optional[bytes] = ..., state: _Optional[_Union[HostState, str]] = ..., provide: _Optional[bool] = ..., limits: _Optional[_Union[HostLimits, _Mapping]] = ..., organization_grant: _Optional[bool] = ..., granted_user_ids: _Optional[_Iterable[str]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., last_seen_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., revoked_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., name: _Optional[str] = ..., platform: _Optional[_Union[HostPlatform, str]] = ..., capability_version: _Optional[int] = ..., public_key: _Optional[bytes] = ..., state: _Optional[_Union[HostState, str]] = ..., provide: bool = ..., limits: _Optional[_Union[HostLimits, _Mapping]] = ..., organization_grant: bool = ..., granted_user_ids: _Optional[_Iterable[str]] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., last_seen_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., revoked_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class EnrollHostRequest(_message.Message):
     __slots__ = ("org_id", "name", "platform", "capability_version", "public_key", "enrollment_signature")
@@ -140,7 +138,7 @@ class UpdateHostProvideRequest(_message.Message):
     host_id: str
     provide: bool
     limits: HostLimits
-    def __init__(self, org_id: _Optional[str] = ..., host_id: _Optional[str] = ..., provide: _Optional[bool] = ..., limits: _Optional[_Union[HostLimits, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., host_id: _Optional[str] = ..., provide: bool = ..., limits: _Optional[_Union[HostLimits, _Mapping]] = ...) -> None: ...
 
 class UpdateHostProvideResponse(_message.Message):
     __slots__ = ("host",)
@@ -158,7 +156,7 @@ class GrantHostRequest(_message.Message):
     host_id: str
     user_id: str
     organization: bool
-    def __init__(self, org_id: _Optional[str] = ..., host_id: _Optional[str] = ..., user_id: _Optional[str] = ..., organization: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., host_id: _Optional[str] = ..., user_id: _Optional[str] = ..., organization: bool = ...) -> None: ...
 
 class GrantHostResponse(_message.Message):
     __slots__ = ("host",)
@@ -176,7 +174,7 @@ class RevokeHostGrantRequest(_message.Message):
     host_id: str
     user_id: str
     organization: bool
-    def __init__(self, org_id: _Optional[str] = ..., host_id: _Optional[str] = ..., user_id: _Optional[str] = ..., organization: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., host_id: _Optional[str] = ..., user_id: _Optional[str] = ..., organization: bool = ...) -> None: ...
 
 class RevokeHostGrantResponse(_message.Message):
     __slots__ = ("host",)

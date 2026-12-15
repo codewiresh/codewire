@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import empty_pb2 as _empty_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -70,7 +68,7 @@ class EnvironmentSessionProgramStatus(_message.Message):
     title: str
     message: str
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, state: _Optional[_Union[EnvironmentSessionProgramStatusState, str]] = ..., app: _Optional[str] = ..., kind: _Optional[str] = ..., title: _Optional[str] = ..., message: _Optional[str] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, state: _Optional[_Union[EnvironmentSessionProgramStatusState, str]] = ..., app: _Optional[str] = ..., kind: _Optional[str] = ..., title: _Optional[str] = ..., message: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class EnvironmentSession(_message.Message):
     __slots__ = ("session_id", "state", "command", "working_dir", "pty", "created_at", "started_at", "finished_at", "exit_code", "output_end_offset", "status_message", "output_start_offset", "name", "parent_session_id", "cleanup_unknown", "launch_generation", "end_after_detached_seconds", "input_end_offset", "program_status")
@@ -112,7 +110,7 @@ class EnvironmentSession(_message.Message):
     end_after_detached_seconds: int
     input_end_offset: int
     program_status: EnvironmentSessionProgramStatus
-    def __init__(self, session_id: _Optional[str] = ..., state: _Optional[_Union[EnvironmentSessionState, str]] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: _Optional[bool] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., exit_code: _Optional[int] = ..., output_end_offset: _Optional[int] = ..., status_message: _Optional[str] = ..., output_start_offset: _Optional[int] = ..., name: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., cleanup_unknown: _Optional[bool] = ..., launch_generation: _Optional[int] = ..., end_after_detached_seconds: _Optional[int] = ..., input_end_offset: _Optional[int] = ..., program_status: _Optional[_Union[EnvironmentSessionProgramStatus, _Mapping]] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., state: _Optional[_Union[EnvironmentSessionState, str]] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., pty: bool = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., exit_code: _Optional[int] = ..., output_end_offset: _Optional[int] = ..., status_message: _Optional[str] = ..., output_start_offset: _Optional[int] = ..., name: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., cleanup_unknown: bool = ..., launch_generation: _Optional[int] = ..., end_after_detached_seconds: _Optional[int] = ..., input_end_offset: _Optional[int] = ..., program_status: _Optional[_Union[EnvironmentSessionProgramStatus, _Mapping]] = ...) -> None: ...
 
 class EnvironmentSessionOutputChunk(_message.Message):
     __slots__ = ("offset", "next_offset", "stream", "data")
@@ -159,7 +157,7 @@ class LaunchSessionRequest(_message.Message):
     name: str
     parent_session_id: str
     end_after_detached_seconds: int
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., pty: _Optional[bool] = ..., term: _Optional[str] = ..., columns: _Optional[int] = ..., rows: _Optional[int] = ..., name: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., end_after_detached_seconds: _Optional[int] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., pty: bool = ..., term: _Optional[str] = ..., columns: _Optional[int] = ..., rows: _Optional[int] = ..., name: _Optional[str] = ..., parent_session_id: _Optional[str] = ..., end_after_detached_seconds: _Optional[int] = ...) -> None: ...
 
 class LaunchSessionResponse(_message.Message):
     __slots__ = ("session",)
@@ -261,7 +259,7 @@ class ReadSessionOutputRequest(_message.Message):
     offset: int
     limit: int
     allow_history_gap: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., session_id: _Optional[str] = ..., offset: _Optional[int] = ..., limit: _Optional[int] = ..., allow_history_gap: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., session_id: _Optional[str] = ..., offset: _Optional[int] = ..., limit: _Optional[int] = ..., allow_history_gap: bool = ...) -> None: ...
 
 class ReadSessionOutputResponse(_message.Message):
     __slots__ = ("chunks", "next_offset", "eof", "retained_start_offset", "history_gap")
@@ -275,7 +273,7 @@ class ReadSessionOutputResponse(_message.Message):
     eof: bool
     retained_start_offset: int
     history_gap: bool
-    def __init__(self, chunks: _Optional[_Iterable[_Union[EnvironmentSessionOutputChunk, _Mapping]]] = ..., next_offset: _Optional[int] = ..., eof: _Optional[bool] = ..., retained_start_offset: _Optional[int] = ..., history_gap: _Optional[bool] = ...) -> None: ...
+    def __init__(self, chunks: _Optional[_Iterable[_Union[EnvironmentSessionOutputChunk, _Mapping]]] = ..., next_offset: _Optional[int] = ..., eof: bool = ..., retained_start_offset: _Optional[int] = ..., history_gap: bool = ...) -> None: ...
 
 class AttachSessionOpen(_message.Message):
     __slots__ = ("org_id", "environment_id", "session_id", "output_offset", "input_stream", "input_offset")

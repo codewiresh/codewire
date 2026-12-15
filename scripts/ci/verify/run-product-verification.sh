@@ -1156,6 +1156,8 @@ readonly BUF_VERSION='1.50.0'
 readonly BUF_URL="https://github.com/bufbuild/buf/releases/download/v${BUF_VERSION}/buf-Linux-x86_64"
 readonly BUF_SHA256='154ea883ce098eac4fa106ff9ee4e4964bb97f809dd8ec9c34a432b466ce1494'
 readonly PROTOC_SHA256='6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7'
+readonly PROTOC_PYTHON_VERSION='30.2'
+readonly PROTOC_PYTHON_SHA256='327e9397c6fb3ea2a542513a3221334c6f76f7aa524a7d2561142b67b312a01f'
 readonly PROTOC_GEN_GO_VERSION='v1.36.5'
 readonly PROTOC_GEN_CONNECT_GO_VERSION='v1.18.1'
 
@@ -1227,6 +1229,22 @@ install_contract_toolchain() {
   mkdir -p "$HOME/.proto-tools/protoc"
   unzip -o -q "$protoc_zip" -d "$HOME/.proto-tools/protoc"
 
+  local cached_protoc_py="${cache:+$cache/protoc-$PROTOC_PYTHON_SHA256.zip}" protoc_py_zip=/tmp/protoc-python.zip
+  if [ -n "$cached_protoc_py" ] && [ -f "$cached_protoc_py" ] \
+      && [ "$(sha256sum "$cached_protoc_py" | cut -d' ' -f1)" = "$PROTOC_PYTHON_SHA256" ]; then
+    protoc_py_zip="$cached_protoc_py"
+  else
+    scripts/ci/release/fetch-pinned.sh "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_PYTHON_VERSION}/protoc-${PROTOC_PYTHON_VERSION}-linux-x86_64.zip" \
+      "$PROTOC_PYTHON_SHA256" /tmp/protoc-python.zip
+    if [ -n "$cached_protoc_py" ]; then
+      cp -f -- /tmp/protoc-python.zip "$cached_protoc_py.partial.$$"
+      mv -f -- "$cached_protoc_py.partial.$$" "$cached_protoc_py"
+    fi
+  fi
+  rm -rf "$HOME/.proto-tools/protoc-python"
+  mkdir -p "$HOME/.proto-tools/protoc-python"
+  unzip -o -q "$protoc_py_zip" -d "$HOME/.proto-tools/protoc-python"
+
   local go_bin
   go_bin="$(go env GOPATH)/bin"
   export PATH="$HOME/.proto-tools/protoc/bin:$HOME/.proto-tools/bin:$go_bin:$PATH"
@@ -1274,9 +1292,9 @@ run_contracts_proto() {
       ../libs/gen-go/codewire \
       ../libs/gen-python/codewire \
       ../packages/codewire-proto-ts/src/gen/codewire
-    buf generate --template buf.gen.codewire.yaml
+    PATH="$HOME/.proto-tools/protoc-python/bin:$PATH" buf generate --template buf.gen.codewire.yaml
     buf generate --template buf.gen.google-rpc-ts.yaml
-    buf generate --template buf.gen.google-rpc-python.yaml
+    PATH="$HOME/.proto-tools/protoc-python/bin:$PATH" buf generate --template buf.gen.google-rpc-python.yaml
   )
   git diff --exit-code \
     libs/gen-go libs/gen-python packages/codewire-proto-ts/src/gen

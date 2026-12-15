@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -91,7 +89,7 @@ class ReportEnvironmentStateRequest(_message.Message):
     error_reason: str
     recoverable: bool
     observed_at: _timestamp_pb2.Timestamp
-    def __init__(self, environment_id: _Optional[str] = ..., operation_generation: _Optional[int] = ..., state: _Optional[_Union[CellEnvironmentState, str]] = ..., error_reason: _Optional[str] = ..., recoverable: _Optional[bool] = ..., observed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, environment_id: _Optional[str] = ..., operation_generation: _Optional[int] = ..., state: _Optional[_Union[CellEnvironmentState, str]] = ..., error_reason: _Optional[str] = ..., recoverable: bool = ..., observed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ReportEnvironmentStateResponse(_message.Message):
     __slots__ = ("current_state", "operation_generation", "applied")
@@ -101,7 +99,7 @@ class ReportEnvironmentStateResponse(_message.Message):
     current_state: CellEnvironmentState
     operation_generation: int
     applied: bool
-    def __init__(self, current_state: _Optional[_Union[CellEnvironmentState, str]] = ..., operation_generation: _Optional[int] = ..., applied: _Optional[bool] = ...) -> None: ...
+    def __init__(self, current_state: _Optional[_Union[CellEnvironmentState, str]] = ..., operation_generation: _Optional[int] = ..., applied: bool = ...) -> None: ...
 
 class LookupEnvironmentExistenceRequest(_message.Message):
     __slots__ = ("environment_ids",)
@@ -139,13 +137,13 @@ class ReportSnapshotMetadataRequest(_message.Message):
     size_bytes: int
     failure_code: str
     observed_at: _timestamp_pb2.Timestamp
-    def __init__(self, snapshot_id: _Optional[str] = ..., state: _Optional[_Union[CellArtifactState, str]] = ..., size_bytes: _Optional[int] = ..., failure_code: _Optional[str] = ..., observed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, snapshot_id: _Optional[str] = ..., state: _Optional[_Union[CellArtifactState, str]] = ..., size_bytes: _Optional[int] = ..., failure_code: _Optional[str] = ..., observed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ReportSnapshotMetadataResponse(_message.Message):
     __slots__ = ("applied",)
     APPLIED_FIELD_NUMBER: _ClassVar[int]
     applied: bool
-    def __init__(self, applied: _Optional[bool] = ...) -> None: ...
+    def __init__(self, applied: bool = ...) -> None: ...
 
 class ReportCheckpointMetadataRequest(_message.Message):
     __slots__ = ("checkpoint_id", "state", "size_bytes", "failure_code", "live_checkpoint_record_json", "observed_at")
@@ -161,13 +159,13 @@ class ReportCheckpointMetadataRequest(_message.Message):
     failure_code: str
     live_checkpoint_record_json: str
     observed_at: _timestamp_pb2.Timestamp
-    def __init__(self, checkpoint_id: _Optional[str] = ..., state: _Optional[_Union[CellArtifactState, str]] = ..., size_bytes: _Optional[int] = ..., failure_code: _Optional[str] = ..., live_checkpoint_record_json: _Optional[str] = ..., observed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, checkpoint_id: _Optional[str] = ..., state: _Optional[_Union[CellArtifactState, str]] = ..., size_bytes: _Optional[int] = ..., failure_code: _Optional[str] = ..., live_checkpoint_record_json: _Optional[str] = ..., observed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ReportCheckpointMetadataResponse(_message.Message):
     __slots__ = ("applied",)
     APPLIED_FIELD_NUMBER: _ClassVar[int]
     applied: bool
-    def __init__(self, applied: _Optional[bool] = ...) -> None: ...
+    def __init__(self, applied: bool = ...) -> None: ...
 
 class CellUsageSample(_message.Message):
     __slots__ = ("environment_id", "running_seconds_delta", "observed_at", "idempotency_key")
@@ -179,7 +177,7 @@ class CellUsageSample(_message.Message):
     running_seconds_delta: int
     observed_at: _timestamp_pb2.Timestamp
     idempotency_key: str
-    def __init__(self, environment_id: _Optional[str] = ..., running_seconds_delta: _Optional[int] = ..., observed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
+    def __init__(self, environment_id: _Optional[str] = ..., running_seconds_delta: _Optional[int] = ..., observed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class ReportUsageLedgerRequest(_message.Message):
     __slots__ = ("samples",)

@@ -99,7 +99,7 @@ class EnvironmentAgentSupport(_message.Message):
     steer: bool
     interrupt: bool
     attachments: bool
-    def __init__(self, agent: _Optional[_Union[EnvironmentAgentKind, str]] = ..., provider_sha256: _Optional[bytes] = ..., provider_size: _Optional[int] = ..., provider_version: _Optional[str] = ..., proxy_only_qualified: _Optional[bool] = ..., steer: _Optional[bool] = ..., interrupt: _Optional[bool] = ..., attachments: _Optional[bool] = ...) -> None: ...
+    def __init__(self, agent: _Optional[_Union[EnvironmentAgentKind, str]] = ..., provider_sha256: _Optional[bytes] = ..., provider_size: _Optional[int] = ..., provider_version: _Optional[str] = ..., proxy_only_qualified: bool = ..., steer: bool = ..., interrupt: bool = ..., attachments: bool = ...) -> None: ...
 
 class GetEnvironmentAgentInfoRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -229,7 +229,7 @@ class EnvironmentAgentOperation(_message.Message):
     native_acknowledged: bool
     reason_code: str
     cleanup_of_request_id: str
-    def __init__(self, request_id: _Optional[str] = ..., scope: _Optional[_Union[EnvironmentAgentScope, _Mapping]] = ..., fingerprint_sha256: _Optional[bytes] = ..., phase: _Optional[_Union[EnvironmentAgentPhase, str]] = ..., session_id: _Optional[str] = ..., driver_id: _Optional[str] = ..., message_id: _Optional[str] = ..., launch_generation: _Optional[int] = ..., lifecycle: _Optional[_Union[_environment_session_pb2.EnvironmentSessionState, str]] = ..., exit_code: _Optional[int] = ..., cleanup_unknown: _Optional[bool] = ..., pipe_acknowledged: _Optional[bool] = ..., native_acknowledged: _Optional[bool] = ..., reason_code: _Optional[str] = ..., cleanup_of_request_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, request_id: _Optional[str] = ..., scope: _Optional[_Union[EnvironmentAgentScope, _Mapping]] = ..., fingerprint_sha256: _Optional[bytes] = ..., phase: _Optional[_Union[EnvironmentAgentPhase, str]] = ..., session_id: _Optional[str] = ..., driver_id: _Optional[str] = ..., message_id: _Optional[str] = ..., launch_generation: _Optional[int] = ..., lifecycle: _Optional[_Union[_environment_session_pb2.EnvironmentSessionState, str]] = ..., exit_code: _Optional[int] = ..., cleanup_unknown: bool = ..., pipe_acknowledged: bool = ..., native_acknowledged: bool = ..., reason_code: _Optional[str] = ..., cleanup_of_request_id: _Optional[str] = ...) -> None: ...
 
 class MutateEnvironmentAgentResponse(_message.Message):
     __slots__ = ("operation",)

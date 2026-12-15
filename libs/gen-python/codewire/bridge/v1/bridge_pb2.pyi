@@ -311,7 +311,7 @@ class CredentialBridgeRequest(_message.Message):
     streamed_body: bool
     destination_ip: str
     intercept_decision: bytes
-    def __init__(self, request_id: _Optional[str] = ..., method: _Optional[str] = ..., path: _Optional[str] = ..., query: _Optional[str] = ..., headers: _Optional[_Iterable[_Union[CredentialHttpHeader, _Mapping]]] = ..., body: _Optional[bytes] = ..., capability_slot: _Optional[str] = ..., route: _Optional[str] = ..., intercepted_host: _Optional[str] = ..., streamed_body: _Optional[bool] = ..., destination_ip: _Optional[str] = ..., intercept_decision: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, request_id: _Optional[str] = ..., method: _Optional[str] = ..., path: _Optional[str] = ..., query: _Optional[str] = ..., headers: _Optional[_Iterable[_Union[CredentialHttpHeader, _Mapping]]] = ..., body: _Optional[bytes] = ..., capability_slot: _Optional[str] = ..., route: _Optional[str] = ..., intercepted_host: _Optional[str] = ..., streamed_body: bool = ..., destination_ip: _Optional[str] = ..., intercept_decision: _Optional[bytes] = ...) -> None: ...
 
 class CredentialBridgeRequestBody(_message.Message):
     __slots__ = ("request_id", "data")

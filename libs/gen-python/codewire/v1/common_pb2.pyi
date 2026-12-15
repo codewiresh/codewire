@@ -61,7 +61,7 @@ class ProjectAgents(_message.Message):
     TOOLS_FIELD_NUMBER: _ClassVar[int]
     install: bool
     tools: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, install: _Optional[bool] = ..., tools: _Optional[_Iterable[str]] = ...) -> None: ...
+    def __init__(self, install: bool = ..., tools: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class ProjectSkillSelection(_message.Message):
     __slots__ = ("source", "reference", "agents")
@@ -93,7 +93,7 @@ class ProjectSecretBindings(_message.Message):
     organization: bool
     user: ProjectStoragePlacement
     environment: str
-    def __init__(self, project: _Optional[str] = ..., organization: _Optional[bool] = ..., user: _Optional[_Union[ProjectStoragePlacement, str]] = ..., environment: _Optional[str] = ...) -> None: ...
+    def __init__(self, project: _Optional[str] = ..., organization: bool = ..., user: _Optional[_Union[ProjectStoragePlacement, str]] = ..., environment: _Optional[str] = ...) -> None: ...
 
 class ProjectCredentialBinding(_message.Message):
     __slots__ = ("profile",)

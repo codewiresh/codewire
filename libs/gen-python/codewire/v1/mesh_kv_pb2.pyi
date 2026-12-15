@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import duration_pb2 as _duration_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -24,7 +22,7 @@ class MeshKeyValue(_message.Message):
     key: str
     value: bytes
     expires_at: _timestamp_pb2.Timestamp
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., namespace: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[bytes] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., namespace: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[bytes] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListMeshKeyValuesRequest(_message.Message):
     __slots__ = ("org_id", "network_id", "namespace", "prefix", "page_size", "page_token")
@@ -82,7 +80,7 @@ class SetMeshKeyValueRequest(_message.Message):
     key: str
     value: bytes
     ttl: _duration_pb2.Duration
-    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., namespace: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[bytes] = ..., ttl: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., namespace: _Optional[str] = ..., key: _Optional[str] = ..., value: _Optional[bytes] = ..., ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class SetMeshKeyValueResponse(_message.Message):
     __slots__ = ("entry",)

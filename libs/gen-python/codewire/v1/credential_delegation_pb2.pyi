@@ -125,7 +125,7 @@ class CredentialDelegationOpen(_message.Message):
     front_door: bool
     bound_secrets: LocalBootBoundSecrets
     project_environment_id: str
-    def __init__(self, runtime: _Optional[_Union[_bridge_pb2.CredentialBridgeOpen, _Mapping]] = ..., org_id: _Optional[str] = ..., selection_sha256: _Optional[bytes] = ..., project_id: _Optional[str] = ..., user_secrets: _Optional[bool] = ..., organization_secrets: _Optional[bool] = ..., profile: _Optional[_Union[CredentialDelegationProfile, _Mapping]] = ..., ordinary_environment_keys: _Optional[_Iterable[str]] = ..., reserved_environment_keys: _Optional[_Iterable[str]] = ..., front_door: _Optional[bool] = ..., bound_secrets: _Optional[_Union[LocalBootBoundSecrets, _Mapping]] = ..., project_environment_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, runtime: _Optional[_Union[_bridge_pb2.CredentialBridgeOpen, _Mapping]] = ..., org_id: _Optional[str] = ..., selection_sha256: _Optional[bytes] = ..., project_id: _Optional[str] = ..., user_secrets: bool = ..., organization_secrets: bool = ..., profile: _Optional[_Union[CredentialDelegationProfile, _Mapping]] = ..., ordinary_environment_keys: _Optional[_Iterable[str]] = ..., reserved_environment_keys: _Optional[_Iterable[str]] = ..., front_door: bool = ..., bound_secrets: _Optional[_Union[LocalBootBoundSecrets, _Mapping]] = ..., project_environment_id: _Optional[str] = ...) -> None: ...
 
 class CredentialDelegationKeepalive(_message.Message):
     __slots__ = ()
@@ -153,4 +153,4 @@ class DelegateCredentialsResponse(_message.Message):
     keepalive: CredentialDelegationKeepalive
     accepts_keepalive: bool
     front_door_epoch: bytes
-    def __init__(self, frame: _Optional[_Union[_bridge_pb2.CredentialBridgeHostMessage, _Mapping]] = ..., admitted: _Optional[_Union[CredentialDelegationOpen, _Mapping]] = ..., keepalive: _Optional[_Union[CredentialDelegationKeepalive, _Mapping]] = ..., accepts_keepalive: _Optional[bool] = ..., front_door_epoch: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, frame: _Optional[_Union[_bridge_pb2.CredentialBridgeHostMessage, _Mapping]] = ..., admitted: _Optional[_Union[CredentialDelegationOpen, _Mapping]] = ..., keepalive: _Optional[_Union[CredentialDelegationKeepalive, _Mapping]] = ..., accepts_keepalive: bool = ..., front_door_epoch: _Optional[bytes] = ...) -> None: ...

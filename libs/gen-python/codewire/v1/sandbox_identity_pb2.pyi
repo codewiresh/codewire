@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import duration_pb2 as _duration_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -36,7 +34,7 @@ class EnvironmentIdentityGroupGrant(_message.Message):
     expires_at: _timestamp_pb2.Timestamp
     granted_by: str
     granted_at: _timestamp_pb2.Timestamp
-    def __init__(self, group: _Optional[str] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., granted_by: _Optional[str] = ..., granted_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, group: _Optional[str] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., granted_by: _Optional[str] = ..., granted_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class EnvironmentIdentityGroups(_message.Message):
     __slots__ = ("environment_id", "groups", "version", "updated_at", "grants")
@@ -50,7 +48,7 @@ class EnvironmentIdentityGroups(_message.Message):
     version: int
     updated_at: _timestamp_pb2.Timestamp
     grants: _containers.RepeatedCompositeFieldContainer[EnvironmentIdentityGroupGrant]
-    def __init__(self, environment_id: _Optional[str] = ..., groups: _Optional[_Iterable[str]] = ..., version: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., grants: _Optional[_Iterable[_Union[EnvironmentIdentityGroupGrant, _Mapping]]] = ...) -> None: ...
+    def __init__(self, environment_id: _Optional[str] = ..., groups: _Optional[_Iterable[str]] = ..., version: _Optional[int] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., grants: _Optional[_Iterable[_Union[EnvironmentIdentityGroupGrant, _Mapping]]] = ...) -> None: ...
 
 class GetEnvironmentIdentityGroupsRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -96,7 +94,7 @@ class SetEnvironmentIdentityGroupsResponse(_message.Message):
     previous_groups: _containers.RepeatedScalarFieldContainer[str]
     changed: bool
     can_run_code: _containers.RepeatedCompositeFieldContainer[IdentityGroupUser]
-    def __init__(self, groups: _Optional[_Union[EnvironmentIdentityGroups, _Mapping]] = ..., previous_groups: _Optional[_Iterable[str]] = ..., changed: _Optional[bool] = ..., can_run_code: _Optional[_Iterable[_Union[IdentityGroupUser, _Mapping]]] = ...) -> None: ...
+    def __init__(self, groups: _Optional[_Union[EnvironmentIdentityGroups, _Mapping]] = ..., previous_groups: _Optional[_Iterable[str]] = ..., changed: bool = ..., can_run_code: _Optional[_Iterable[_Union[IdentityGroupUser, _Mapping]]] = ...) -> None: ...
 
 class GrantEnvironmentIdentityGroupRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "group", "ttl")
@@ -108,7 +106,7 @@ class GrantEnvironmentIdentityGroupRequest(_message.Message):
     environment_id: str
     group: str
     ttl: _duration_pb2.Duration
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., group: _Optional[str] = ..., ttl: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., group: _Optional[str] = ..., ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class GrantEnvironmentIdentityGroupResponse(_message.Message):
     __slots__ = ("groups", "grant", "changed", "can_run_code")
@@ -120,7 +118,7 @@ class GrantEnvironmentIdentityGroupResponse(_message.Message):
     grant: EnvironmentIdentityGroupGrant
     changed: bool
     can_run_code: _containers.RepeatedCompositeFieldContainer[IdentityGroupUser]
-    def __init__(self, groups: _Optional[_Union[EnvironmentIdentityGroups, _Mapping]] = ..., grant: _Optional[_Union[EnvironmentIdentityGroupGrant, _Mapping]] = ..., changed: _Optional[bool] = ..., can_run_code: _Optional[_Iterable[_Union[IdentityGroupUser, _Mapping]]] = ...) -> None: ...
+    def __init__(self, groups: _Optional[_Union[EnvironmentIdentityGroups, _Mapping]] = ..., grant: _Optional[_Union[EnvironmentIdentityGroupGrant, _Mapping]] = ..., changed: bool = ..., can_run_code: _Optional[_Iterable[_Union[IdentityGroupUser, _Mapping]]] = ...) -> None: ...
 
 class RevokeEnvironmentIdentityGroupRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "group")
@@ -138,7 +136,7 @@ class RevokeEnvironmentIdentityGroupResponse(_message.Message):
     CHANGED_FIELD_NUMBER: _ClassVar[int]
     groups: EnvironmentIdentityGroups
     changed: bool
-    def __init__(self, groups: _Optional[_Union[EnvironmentIdentityGroups, _Mapping]] = ..., changed: _Optional[bool] = ...) -> None: ...
+    def __init__(self, groups: _Optional[_Union[EnvironmentIdentityGroups, _Mapping]] = ..., changed: bool = ...) -> None: ...
 
 class ListIdentityAuditLogsRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "action", "limit", "offset")
@@ -176,7 +174,7 @@ class IdentityAuditLogEntry(_message.Message):
     operation: str
     expires_at: _timestamp_pb2.Timestamp
     metadata_json: str
-    def __init__(self, id: _Optional[str] = ..., timestamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., action: _Optional[str] = ..., actor_user_id: _Optional[str] = ..., actor_email: _Optional[str] = ..., environment_id: _Optional[str] = ..., group: _Optional[str] = ..., operation: _Optional[str] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., metadata_json: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., timestamp: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., action: _Optional[str] = ..., actor_user_id: _Optional[str] = ..., actor_email: _Optional[str] = ..., environment_id: _Optional[str] = ..., group: _Optional[str] = ..., operation: _Optional[str] = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., metadata_json: _Optional[str] = ...) -> None: ...
 
 class ListIdentityAuditLogsResponse(_message.Message):
     __slots__ = ("entries",)
@@ -212,7 +210,7 @@ class IdentityAudience(_message.Message):
     version: int
     created_by: str
     created_at: _timestamp_pb2.Timestamp
-    def __init__(self, org_id: _Optional[str] = ..., audience: _Optional[str] = ..., visible_groups: _Optional[_Union[IdentityAudienceGroups, _Mapping]] = ..., lifetime: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., claim_created_by: _Optional[bool] = ..., claim_environment_name: _Optional[bool] = ..., file_name: _Optional[str] = ..., version: _Optional[int] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., audience: _Optional[str] = ..., visible_groups: _Optional[_Union[IdentityAudienceGroups, _Mapping]] = ..., lifetime: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., claim_created_by: bool = ..., claim_environment_name: bool = ..., file_name: _Optional[str] = ..., version: _Optional[int] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class RegisterIdentityAudienceRequest(_message.Message):
     __slots__ = ("org_id", "audience", "visible_groups", "lifetime", "claim_created_by", "claim_environment_name", "file_name")
@@ -230,7 +228,7 @@ class RegisterIdentityAudienceRequest(_message.Message):
     claim_created_by: bool
     claim_environment_name: bool
     file_name: str
-    def __init__(self, org_id: _Optional[str] = ..., audience: _Optional[str] = ..., visible_groups: _Optional[_Union[IdentityAudienceGroups, _Mapping]] = ..., lifetime: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., claim_created_by: _Optional[bool] = ..., claim_environment_name: _Optional[bool] = ..., file_name: _Optional[str] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., audience: _Optional[str] = ..., visible_groups: _Optional[_Union[IdentityAudienceGroups, _Mapping]] = ..., lifetime: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., claim_created_by: bool = ..., claim_environment_name: bool = ..., file_name: _Optional[str] = ...) -> None: ...
 
 class RegisterIdentityAudienceResponse(_message.Message):
     __slots__ = ("audience",)
@@ -282,7 +280,7 @@ class StopIdentityMintingResponse(_message.Message):
     __slots__ = ("changed",)
     CHANGED_FIELD_NUMBER: _ClassVar[int]
     changed: bool
-    def __init__(self, changed: _Optional[bool] = ...) -> None: ...
+    def __init__(self, changed: bool = ...) -> None: ...
 
 class ResumeIdentityMintingRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -296,7 +294,7 @@ class ResumeIdentityMintingResponse(_message.Message):
     __slots__ = ("changed",)
     CHANGED_FIELD_NUMBER: _ClassVar[int]
     changed: bool
-    def __init__(self, changed: _Optional[bool] = ...) -> None: ...
+    def __init__(self, changed: bool = ...) -> None: ...
 
 class MintLocalIdentityTokenRequest(_message.Message):
     __slots__ = ("org_id", "vm_id", "resource", "environment_name")

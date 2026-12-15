@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -111,7 +109,7 @@ class ListAuditEventsRequest(_message.Message):
     limit: int
     cursor: str
     group_by_subject: bool
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., environment_name: _Optional[str] = ..., kinds: _Optional[_Iterable[_Union[AuditEventKind, str]]] = ..., since: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., until: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., limit: _Optional[int] = ..., cursor: _Optional[str] = ..., group_by_subject: _Optional[bool] = ...) -> None: ...
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., environment_name: _Optional[str] = ..., kinds: _Optional[_Iterable[_Union[AuditEventKind, str]]] = ..., since: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., until: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., limit: _Optional[int] = ..., cursor: _Optional[str] = ..., group_by_subject: bool = ...) -> None: ...
 
 class ListAuditEventsResponse(_message.Message):
     __slots__ = ("environment", "policy", "events", "next_cursor", "left_out")
@@ -135,7 +133,7 @@ class AuditEnvironment(_message.Message):
     id: str
     name: str
     deleted: bool
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., deleted: _Optional[bool] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., deleted: bool = ...) -> None: ...
 
 class AuditPolicyRevision(_message.Message):
     __slots__ = ("name", "revision")
@@ -171,7 +169,7 @@ class AuditEvent(_message.Message):
     refused: AuditRefusal
     credentials: AuditCredentials
     refused_overflow: AuditRefusalOverflow
-    def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[AuditEventKind, str]] = ..., first: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., last: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., count: _Optional[int] = ..., actor: _Optional[_Union[AuditActor, _Mapping]] = ..., access: _Optional[_Union[AuditAccess, _Mapping]] = ..., lifecycle: _Optional[_Union[AuditLifecycle, _Mapping]] = ..., policy: _Optional[_Union[AuditPolicyChange, _Mapping]] = ..., refused: _Optional[_Union[AuditRefusal, _Mapping]] = ..., credentials: _Optional[_Union[AuditCredentials, _Mapping]] = ..., refused_overflow: _Optional[_Union[AuditRefusalOverflow, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[AuditEventKind, str]] = ..., first: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., last: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., count: _Optional[int] = ..., actor: _Optional[_Union[AuditActor, _Mapping]] = ..., access: _Optional[_Union[AuditAccess, _Mapping]] = ..., lifecycle: _Optional[_Union[AuditLifecycle, _Mapping]] = ..., policy: _Optional[_Union[AuditPolicyChange, _Mapping]] = ..., refused: _Optional[_Union[AuditRefusal, _Mapping]] = ..., credentials: _Optional[_Union[AuditCredentials, _Mapping]] = ..., refused_overflow: _Optional[_Union[AuditRefusalOverflow, _Mapping]] = ...) -> None: ...
 
 class AuditActor(_message.Message):
     __slots__ = ("user", "api_key", "platform", "sandbox")
@@ -272,7 +270,7 @@ class AuditLifecycle(_message.Message):
     checkpoint: str
     restored_live: bool
     forked_from_environment: str
-    def __init__(self, action: _Optional[_Union[AuditLifecycle.Action, str]] = ..., reason: _Optional[_Union[AuditPlatformReason, str]] = ..., preset: _Optional[str] = ..., from_snapshot: _Optional[str] = ..., to: _Optional[_Union[AuditSize, _Mapping]] = ..., snapshot: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., checkpoint: _Optional[str] = ..., restored_live: _Optional[bool] = ..., forked_from_environment: _Optional[str] = ..., **kwargs) -> None: ...
+    def __init__(self, action: _Optional[_Union[AuditLifecycle.Action, str]] = ..., reason: _Optional[_Union[AuditPlatformReason, str]] = ..., preset: _Optional[str] = ..., from_snapshot: _Optional[str] = ..., to: _Optional[_Union[AuditSize, _Mapping]] = ..., snapshot: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., checkpoint: _Optional[str] = ..., restored_live: bool = ..., forked_from_environment: _Optional[str] = ..., **kwargs) -> None: ...
 
 class AuditPolicyChange(_message.Message):
     __slots__ = ("action", "to", "policy", "from_revision", "to_revision", "added", "removed", "revision", "failure_code")
@@ -331,7 +329,7 @@ class AuditRefusal(_message.Message):
     policy: str
     revision: int
     allowed_since_revision: int
-    def __init__(self, destination: _Optional[str] = ..., withheld: _Optional[bool] = ..., address: _Optional[str] = ..., port: _Optional[int] = ..., protocol: _Optional[_Union[AuditProtocol, str]] = ..., reason: _Optional[str] = ..., source: _Optional[str] = ..., policy: _Optional[str] = ..., revision: _Optional[int] = ..., allowed_since_revision: _Optional[int] = ...) -> None: ...
+    def __init__(self, destination: _Optional[str] = ..., withheld: bool = ..., address: _Optional[str] = ..., port: _Optional[int] = ..., protocol: _Optional[_Union[AuditProtocol, str]] = ..., reason: _Optional[str] = ..., source: _Optional[str] = ..., policy: _Optional[str] = ..., revision: _Optional[int] = ..., allowed_since_revision: _Optional[int] = ...) -> None: ...
 
 class AuditRefusalOverflow(_message.Message):
     __slots__ = ("subjects", "at_least")
@@ -339,7 +337,7 @@ class AuditRefusalOverflow(_message.Message):
     AT_LEAST_FIELD_NUMBER: _ClassVar[int]
     subjects: int
     at_least: bool
-    def __init__(self, subjects: _Optional[int] = ..., at_least: _Optional[bool] = ...) -> None: ...
+    def __init__(self, subjects: _Optional[int] = ..., at_least: bool = ...) -> None: ...
 
 class AuditCredentials(_message.Message):
     __slots__ = ("action", "provider", "name", "host", "withheld")
@@ -363,4 +361,4 @@ class AuditCredentials(_message.Message):
     name: str
     host: str
     withheld: bool
-    def __init__(self, action: _Optional[_Union[AuditCredentials.Action, str]] = ..., provider: _Optional[str] = ..., name: _Optional[str] = ..., host: _Optional[str] = ..., withheld: _Optional[bool] = ...) -> None: ...
+    def __init__(self, action: _Optional[_Union[AuditCredentials.Action, str]] = ..., provider: _Optional[str] = ..., name: _Optional[str] = ..., host: _Optional[str] = ..., withheld: bool = ...) -> None: ...

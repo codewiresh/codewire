@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codewire"
-version = "0.1.0"
+version = "0.2.0"
 description = "Codewire SDK — environment-first cloud development"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "LICENSE-APACHE"]
 requires-python = ">=3.10"
 dependencies = [
-    "connectrpc==0.11.1",
-    "protobuf==7.35.1",
+    "connectrpc>=0.11.1,<0.12",
+    "protobuf>=6.30.2,<8",
 ]
 keywords = ["codewire", "sandbox", "environment", "sdk"]
 

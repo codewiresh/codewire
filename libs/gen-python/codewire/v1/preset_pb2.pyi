@@ -1,5 +1,3 @@
-import datetime
-
 from codewire.v1 import common_pb2 as _common_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
@@ -36,7 +34,7 @@ class Preset(_message.Message):
     default_ttl_seconds: int
     created_at: _timestamp_pb2.Timestamp
     project_spec: _common_pb2.ProjectSpec
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., language: _Optional[str] = ..., official: _Optional[bool] = ..., description: _Optional[str] = ..., build_status: _Optional[str] = ..., build_error: _Optional[str] = ..., default_ttl_seconds: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., language: _Optional[str] = ..., official: bool = ..., description: _Optional[str] = ..., build_status: _Optional[str] = ..., build_error: _Optional[str] = ..., default_ttl_seconds: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ...) -> None: ...
 
 class ListPresetsRequest(_message.Message):
     __slots__ = ("org_id", "page_size", "page_token")

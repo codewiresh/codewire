@@ -1,5 +1,3 @@
-import datetime
-
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -61,7 +59,7 @@ class NetworkPolicy(_message.Message):
     digest: str
     created_at: _timestamp_pb2.Timestamp
     created_by: str
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., current_revision: _Optional[int] = ..., rules: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., digest: _Optional[str] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., created_by: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., current_revision: _Optional[int] = ..., rules: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., digest: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_by: _Optional[str] = ...) -> None: ...
 
 class CreateNetworkPolicyRequest(_message.Message):
     __slots__ = ("org_id", "name", "allow")
@@ -94,7 +92,7 @@ class ListNetworkPoliciesResponse(_message.Message):
     policies: _containers.RepeatedCompositeFieldContainer[NetworkPolicy]
     usage: _containers.RepeatedCompositeFieldContainer[NetworkPolicyUsage]
     hosted_policies_enforced: bool
-    def __init__(self, policies: _Optional[_Iterable[_Union[NetworkPolicy, _Mapping]]] = ..., usage: _Optional[_Iterable[_Union[NetworkPolicyUsage, _Mapping]]] = ..., hosted_policies_enforced: _Optional[bool] = ...) -> None: ...
+    def __init__(self, policies: _Optional[_Iterable[_Union[NetworkPolicy, _Mapping]]] = ..., usage: _Optional[_Iterable[_Union[NetworkPolicyUsage, _Mapping]]] = ..., hosted_policies_enforced: bool = ...) -> None: ...
 
 class NetworkPolicyUsage(_message.Message):
     __slots__ = ("policy_id", "builtin", "environments", "names")
@@ -124,7 +122,7 @@ class GetNetworkPolicyResponse(_message.Message):
     HOSTED_POLICIES_ENFORCED_FIELD_NUMBER: _ClassVar[int]
     policy: NetworkPolicy
     hosted_policies_enforced: bool
-    def __init__(self, policy: _Optional[_Union[NetworkPolicy, _Mapping]] = ..., hosted_policies_enforced: _Optional[bool] = ...) -> None: ...
+    def __init__(self, policy: _Optional[_Union[NetworkPolicy, _Mapping]] = ..., hosted_policies_enforced: bool = ...) -> None: ...
 
 class UpdateNetworkPolicyRequest(_message.Message):
     __slots__ = ("org_id", "policy", "allow", "remove", "expected_revision")
@@ -196,4 +194,4 @@ class EnvironmentNetworkPolicy(_message.Message):
     enforced_digest: str
     enforced_at: _timestamp_pb2.Timestamp
     failure_code: str
-    def __init__(self, reference: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., digest: _Optional[str] = ..., enforcement: _Optional[_Union[NetworkPolicyEnforcement, str]] = ..., enforced_revision: _Optional[int] = ..., enforced_digest: _Optional[str] = ..., enforced_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., failure_code: _Optional[str] = ...) -> None: ...
+    def __init__(self, reference: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., digest: _Optional[str] = ..., enforcement: _Optional[_Union[NetworkPolicyEnforcement, str]] = ..., enforced_revision: _Optional[int] = ..., enforced_digest: _Optional[str] = ..., enforced_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., failure_code: _Optional[str] = ...) -> None: ...
