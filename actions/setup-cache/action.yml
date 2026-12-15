@@ -1,0 +1,52 @@
+name: Setup Codewire Cache
+description: Configure Codewire Cache via OIDC for sccache and remote build tools with zero static credentials.
+branding:
+  icon: zap
+  color: blue
+
+inputs:
+  org-id:
+    description: Immutable Codewire organization UUID.
+    required: true
+  origin:
+    description: Codewire Cache service origin (https://...).
+    required: false
+    default: https://cache.codewire.sh
+  tools:
+    description: Comma-separated tool integrations to configure (currently sccache).
+    required: false
+    default: sccache
+  install-sccache:
+    description: Install checksum-pinned sccache 0.17.0 on Linux x86_64/arm64 if missing or older than 0.17.0.
+    required: false
+    default: "true"
+  write-scope:
+    description: Optional write scope narrowing requested during OIDC exchange (omit to use the OIDC rule default; use read-only for read-only sessions).
+    required: false
+    default: ""
+  read-only:
+    description: Request a read-only Cache Token (sends write_scope="" during OIDC exchange).
+    required: false
+    default: "false"
+  read-scopes:
+    description: Optional comma-separated read scopes narrowing requested during OIDC exchange.
+    required: false
+    default: ""
+  fail-on-error:
+    description: Fail the workflow step if cache setup fails. Defaults to false so cache outages degrade to a cold build.
+    required: false
+    default: "false"
+
+outputs:
+  cache-enabled:
+    description: '"true" when Codewire Cache was configured successfully, otherwise "false".'
+  write-scope:
+    description: Granted write scope from /v1/auth/oidc/exchange, or empty for read-only sessions.
+  read-scopes:
+    description: JSON array of granted read scopes from /v1/auth/oidc/exchange.
+
+runs:
+  using: node24
+  main: main.mjs
+  post: post.mjs
+  post-if: always()
