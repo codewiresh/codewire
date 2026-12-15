@@ -894,8 +894,109 @@ fn logs_output_filter_renders_managed_agent_events_across_chunks_and_strips_ansi
     let text = String::from_utf8(rendered).expect("utf-8");
     assert_eq!(
         text,
-        "cw agent driver: ready\nHello world\ncw agent driver: says: ok\n!\n[tool] Ran cargo test\n[tool error] Ran build: exit 1\n"
+        "cw agent driver: ready\nHello world!\n[tool] Ran cargo test\n[tool error] Ran build: exit 1\n"
     );
+}
+
+#[test]
+fn logs_output_filter_prints_managed_reply_once_across_full_turn() {
+    let raw = concat!(
+        "cw agent driver: message 11111111-1111-4111-8111-111111111111 running: [Mesh message]\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"turn_start\",\"msg\":\"11111111-1111-4111-8111-111111111111\"}\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"11111111-1111-4111-8111-111111111111\",\"text\":\"pong\"}\n",
+        "cw agent driver: says: pong\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"turn_end\",\"msg\":\"11111111-1111-4111-8111-111111111111\",\"state\":\"completed\"}\n",
+        "cw agent driver: message 11111111-1111-4111-8111-111111111111 completed\n",
+        "pong\n",
+    );
+
+    // Whole-buffer pass and 1-byte chunked pass must produce identical output with `pong` once.
+    for chunk_size in [raw.len(), 1] {
+        let mut filter = crate::commands::sessions::LogsOutputFilter::default();
+        let mut rendered = Vec::new();
+        for chunk in raw.as_bytes().chunks(chunk_size) {
+            rendered.extend_from_slice(&filter.process(chunk));
+        }
+        rendered.extend_from_slice(&filter.finish());
+        let text = String::from_utf8(rendered).expect("utf-8");
+        assert_eq!(
+            text,
+            concat!(
+                "cw agent driver: message 11111111-1111-4111-8111-111111111111 running: [Mesh message]\n",
+                "pong\n",
+                "cw agent driver: message 11111111-1111-4111-8111-111111111111 completed\n",
+            ),
+            "chunk_size={chunk_size}"
+        );
+        assert_eq!(text.matches("pong").count(), 1, "chunk_size={chunk_size}: {text}");
+    }
+
+    // Legacy logs without CW_AGENT_V1 events keep driver lines intact.
+    let mut legacy = crate::commands::sessions::LogsOutputFilter::default();
+    let legacy_raw = b"cw agent driver: says: legacy reply\nlegacy reply\n";
+    let mut legacy_out = legacy.process(legacy_raw);
+    legacy_out.extend_from_slice(&legacy.finish());
+    assert_eq!(
+        String::from_utf8(legacy_out).unwrap(),
+        "cw agent driver: says: legacy reply\nlegacy reply\n"
+    );
+}
+
+#[test]
+fn logs_output_filter_dedupes_multiline_pty_crlf_trailing_reply() {
+    let raw = concat!(
+        "cw agent driver: message 22222222-2222-4222-8222-222222222222 running: [Mesh message]\r\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"turn_start\",\"msg\":\"22222222-2222-4222-8222-222222222222\"}\r\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"22222222-2222-4222-8222-222222222222\",\"text\":\"line one\\nline two\"}\r\n",
+        "cw agent driver: says: line one line two\r\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"turn_end\",\"msg\":\"22222222-2222-4222-8222-222222222222\",\"state\":\"completed\"}\r\n",
+        "cw agent driver: message 22222222-2222-4222-8222-222222222222 completed\r\n",
+        "line one\r\nline two\r\n",
+    );
+
+    for chunk_size in [raw.len(), 1] {
+        let mut filter = crate::commands::sessions::LogsOutputFilter::default();
+        let mut rendered = Vec::new();
+        for chunk in raw.as_bytes().chunks(chunk_size) {
+            rendered.extend_from_slice(&filter.process(chunk));
+        }
+        rendered.extend_from_slice(&filter.finish());
+        let text = String::from_utf8(rendered).expect("utf-8");
+        assert_eq!(text.matches("line one").count(), 1, "chunk_size={chunk_size}: {text}");
+        assert_eq!(text.matches("line two").count(), 1, "chunk_size={chunk_size}: {text}");
+        assert!(!text.contains("cw agent driver: says:"), "chunk_size={chunk_size}: {text}");
+    }
+}
+
+#[test]
+fn logs_output_filter_dedupes_stderr_before_stdout_reordered_turn() {
+    // Reproduces real PTY stdout/stderr interleaving where stderr `completed`
+    // and legacy `eprintln!("{reply}")` arrive before buffered stdout
+    // `CW_AGENT_V1` events flush.
+    let raw = concat!(
+        "cw agent driver: message 33333333-3333-4333-8333-333333333333 running: [Mesh message]\r\n",
+        "cw agent driver: message 33333333-3333-4333-8333-333333333333 completed\r\n",
+        "RESULT:[Mesh message 3333]\r\nmesh-pong\r\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"turn_start\",\"msg\":\"33333333-3333-4333-8333-333333333333\"}\r\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"33333333-3333-4333-8333-333333333333\",\"text\":\"RESULT:[Mesh message 3333]\\nmesh-pong\"}\r\n",
+        "\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"turn_end\",\"msg\":\"33333333-3333-4333-8333-333333333333\",\"state\":\"completed\"}\r\n",
+    );
+
+    for chunk_size in [raw.len(), 1] {
+        let mut filter = crate::commands::sessions::LogsOutputFilter::default();
+        let mut rendered = Vec::new();
+        for chunk in raw.as_bytes().chunks(chunk_size) {
+            rendered.extend_from_slice(&filter.process(chunk));
+        }
+        rendered.extend_from_slice(&filter.finish());
+        let text = String::from_utf8(rendered).expect("utf-8");
+        assert_eq!(
+            text.matches("RESULT:[Mesh message 3333]").count(),
+            1,
+            "chunk_size={chunk_size}: {text}"
+        );
+        assert_eq!(text.matches("mesh-pong").count(), 1, "chunk_size={chunk_size}: {text}");
+    }
 }
 
 /// A Mac host cannot be a member: Codewire has no public macOS API to keep

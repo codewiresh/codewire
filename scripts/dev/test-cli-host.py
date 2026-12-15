@@ -1205,7 +1205,8 @@ class Journey:
         assert driver["capabilities"]["steer"] and driver["capabilities"]["interrupt"], driver
         session = driver["native_thread_id"]
         assert "[faux/echo] Hello" in self.call("inbox", env, "--session", "noel-lead").stdout
-        assert "says: [faux/echo] Hello" in self.call("logs", env, "--session", "noel-lead").stdout
+        logs_out = self.call("logs", env, "--session", "noel-lead").stdout
+        assert logs_out.count("[faux/echo] Hello") == 1, logs_out
         trace = self.noel_trace("noel-lead")
         skill, _ = self.delegation_skill("noel-lead")
         assert trace[0]["event"] == "start" and trace[0]["argv"] == [

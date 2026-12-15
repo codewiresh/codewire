@@ -4701,11 +4701,6 @@ impl Driver {
                 }
                 if params.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage")
                     && let Some(text) = params.pointer("/item/text").and_then(Value::as_str)
-                {
-                    log(format!("says: {}", preview(text)));
-                }
-                if params.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage")
-                    && let Some(text) = params.pointer("/item/text").and_then(Value::as_str)
                     && let Some(active) = self.active.as_mut()
                 {
                     let turn = params.get("turnId").and_then(Value::as_str);
@@ -5170,13 +5165,6 @@ impl Driver {
             main.usage.as_ref(),
         );
         log(format!("message {} {}", main.id, main.state.name()));
-        if let Some(reply) = main
-            .result
-            .as_deref()
-            .filter(|reply| !reply.trim().is_empty())
-        {
-            eprintln!("{reply}");
-        }
         self.notify_parent(&main).await;
         Ok(())
     }
