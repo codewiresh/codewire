@@ -151,7 +151,9 @@ impl CacheLoopbackProxy {
         config: CacheProxyConfig,
         identity: Arc<IdentityTokens<S>>,
     ) -> io::Result<Self> {
+        let tls = codewire_tls::pq_client_config(true).map_err(io::Error::other)?;
         let http = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
@@ -487,5 +489,19 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
 
         upstream_task.abort();
+    }
+
+    #[test]
+    fn proxy_tls_prefers_post_quantum_x25519mlkem768() {
+        let provider = codewire_tls::pq_crypto_provider();
+        assert_eq!(
+            provider
+                .kx_groups
+                .first()
+                .map(|g| format!("{:?}", g.name())),
+            Some("X25519MLKEM768".to_owned()),
+            "CacheLoopbackProxy must prefer X25519MLKEM768 first"
+        );
+        assert!(codewire_tls::pq_client_config(true).is_ok());
     }
 }

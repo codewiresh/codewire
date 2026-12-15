@@ -1531,6 +1531,7 @@ dependencies = [
  "chrono",
  "codewire-egress-policy",
  "codewire-server-core",
+ "codewire-tls",
  "codewire-workspace-hack",
  "ed25519-dalek 2.2.0",
  "futures",
@@ -1928,6 +1929,7 @@ dependencies = [
  "codewire-credential-bridge",
  "codewire-daemon-proto",
  "codewire-ext4-scrub",
+ "codewire-tls",
  "codewire-workload-secrets",
  "codewire-workspace-hack",
  "filetime",
@@ -2945,6 +2947,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "ml-kem",
  "rcgen",
  "reqwest",
  "rustls",
@@ -2956,6 +2959,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "url",
+ "webpki-roots 1.0.10",
  "zeroize",
 ]
 

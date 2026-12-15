@@ -94,7 +94,10 @@ pub struct S3ObjectStore {
 
 impl S3ObjectStore {
     pub fn new(config: S3Config) -> anyhow::Result<Self> {
+        let tls = codewire_tls::pq_client_config(true)?;
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self { config, client })
@@ -277,5 +280,20 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .expect("authorization header present");
         assert!(auth.contains("x-amz-content-sha256"));
+    }
+
+    #[test]
+    fn outbound_tls_prefers_post_quantum_x25519mlkem768() {
+        let provider = codewire_tls::pq_crypto_provider();
+        assert_eq!(
+            provider
+                .kx_groups
+                .first()
+                .map(|g| format!("{:?}", g.name())),
+            Some("X25519MLKEM768".to_owned()),
+            "codewire-tls PQ provider must prefer X25519MLKEM768 first"
+        );
+        assert!(codewire_tls::pq_client_config(true).is_ok());
+        assert!(codewire_tls::pq_client_config(false).is_ok());
     }
 }

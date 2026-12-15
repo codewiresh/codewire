@@ -13,9 +13,11 @@ mod connect;
 mod files;
 mod incoming;
 mod peer;
+mod pq;
 
 pub use client::ClientTlsEndpoint;
 pub use connect::{ConnectOriginTransport, PeerDial, is_tls_failure};
+pub use pq::{pq_client_config, pq_crypto_provider};
 
 #[cfg(feature = "test-support")]
 pub mod test_support;

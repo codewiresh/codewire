@@ -25,6 +25,7 @@ bytes.workspace = true
 chrono.workspace = true
 codewire-egress-policy.workspace = true
 codewire-server-core.workspace = true
+codewire-tls.workspace = true
 futures.workspace = true
 hmac.workspace = true
 http.workspace = true

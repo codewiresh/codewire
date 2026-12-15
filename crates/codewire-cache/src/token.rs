@@ -17,6 +17,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_TOKEN_TTL_SECS: i64 = 1800;
 pub const MAX_TOKEN_TTL_SECS: i64 = 3600;
+/// 256-bit minimum symmetric key length for HMAC-SHA256 (128-bit post-quantum
+/// security margin under Grover's algorithm).
+pub const MIN_SIGNING_KEY_BYTES: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheTokenClaims {
@@ -77,8 +80,8 @@ impl SigningKeyRing {
         if kid.trim().is_empty() {
             bail!("signing key id must not be empty");
         }
-        if secret.len() < 16 {
-            bail!("signing key must be at least 16 bytes");
+        if secret.len() < MIN_SIGNING_KEY_BYTES {
+            bail!("signing key must be at least {MIN_SIGNING_KEY_BYTES} bytes");
         }
         let mut keys = HashMap::new();
         keys.insert(kid.clone(), secret.to_vec());
@@ -99,8 +102,8 @@ impl SigningKeyRing {
                 .decode(b64.trim())
                 .or_else(|_| base64::engine::general_purpose::STANDARD.decode(b64.trim()))
                 .with_context(|| format!("decode signing key {kid}"))?;
-            if bytes.len() < 16 {
-                bail!("signing key {kid} must be at least 16 bytes");
+            if bytes.len() < MIN_SIGNING_KEY_BYTES {
+                bail!("signing key {kid} must be at least {MIN_SIGNING_KEY_BYTES} bytes");
             }
             keys.insert(kid, bytes);
         }
@@ -169,5 +172,25 @@ impl SigningKeyRing {
             return Err(TokenError::Expired);
         }
         Ok(claims)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_keyring_enforces_256_bit_minimum() {
+        assert!(SigningKeyRing::single("k1".to_owned(), &[0u8; 16]).is_err());
+        assert!(SigningKeyRing::single("k1".to_owned(), &[0u8; 31]).is_err());
+        assert!(SigningKeyRing::single("k1".to_owned(), &[0u8; 32]).is_ok());
+
+        let short_b64 = URL_SAFE_NO_PAD.encode([7u8; 16]);
+        let short_json = format!(r#"{{"active_kid":"k1","keys":{{"k1":"{short_b64}"}}}}"#);
+        assert!(SigningKeyRing::from_json(&short_json).is_err());
+
+        let good_b64 = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let good_json = format!(r#"{{"active_kid":"k1","keys":{{"k1":"{good_b64}"}}}}"#);
+        assert!(SigningKeyRing::from_json(&good_json).is_ok());
     }
 }

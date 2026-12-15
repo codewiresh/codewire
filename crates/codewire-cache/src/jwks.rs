@@ -199,7 +199,10 @@ impl HttpJwksProvider {
             }
         }
 
+        let tls = codewire_tls::pq_client_config(false)
+            .map_err(|e| JwksError::FetchFailed(e.to_string()))?;
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(JWKS_TIMEOUT)
             .resolve_to_addrs(&host, &resolved)

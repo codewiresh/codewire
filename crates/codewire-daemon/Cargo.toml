@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cache-proxy = ["dep:reqwest"]
+cache-proxy = ["dep:codewire-tls", "dep:reqwest"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -21,6 +21,7 @@ axum = { workspace = true }
 codewire-access = { workspace = true }
 codewire-credential-bridge = { workspace = true }
 codewire-daemon-proto = { workspace = true }
+codewire-tls = { workspace = true, optional = true }
 codewire-workload-secrets = { workspace = true }
 filetime = { workspace = true }
 portable-pty = { workspace = true }
