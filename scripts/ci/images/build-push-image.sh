@@ -1040,6 +1040,11 @@ else
     output_args=(--push --tag "$source_tag")
     if [ -n "$image_platform" ]; then
       output_args=(--output "type=image,name=$canonical_repository,push-by-digest=true,name-canonical=true,push=true")
+    elif [ "$image_name" = workspace-disk ]; then
+      # The 7+ GiB ext4 workspace-disk layer spent ~190 s in single-threaded
+      # gzip export on BuildKit (#7909). Level-1 zstd is parallel, smaller, and
+      # natively supported by Harbor, cosign, and Talos containerd.
+      output_args=(--output "type=image,name=$source_tag,push=true,compression=zstd,compression-level=1,force-compression=true")
     fi
     image_command=(docker buildx build --builder "$buildx_builder" --progress plain
       --provenance="$provenance" \
