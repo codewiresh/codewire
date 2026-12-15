@@ -11,6 +11,16 @@ const cwI18nStrings = {
     discardChanges: "Discard changes",
     discardDraft: "Discard draft",
     loadingSandboxSettings: "Loading Sandbox settings…",
+    paymentSubmitting: "Submitting payment…",
+    paymentWaiting: "Waiting for payment confirmation…",
+    paymentUpdatingBalance: "Updating your balance…",
+    paymentRedirecting: "Redirecting to confirm payment…",
+    paymentTimeout: "Payment is taking longer than expected. Refresh the page to check your balance before trying again.",
+    paymentUnavailable: "The billing service is temporarily unavailable. Try again in a moment.",
+    paymentButtonSubmitting: "Submitting…",
+    paymentButtonWaiting: "Waiting…",
+    paymentButtonUpdating: "Updating…",
+    paymentBalanceUpdated: "Your balance has been updated.",
   },
   ja: {
     copied: "コピーしました",
@@ -22,6 +32,16 @@ const cwI18nStrings = {
     discardChanges: "変更を破棄",
     discardDraft: "下書きを破棄",
     loadingSandboxSettings: "サンドボックス設定を読み込み中…",
+    paymentSubmitting: "お支払いを送信中…",
+    paymentWaiting: "お支払いの確認を待っています…",
+    paymentUpdatingBalance: "残高を更新しています…",
+    paymentRedirecting: "お支払い確認ページへ移動しています…",
+    paymentTimeout: "お支払いの確認に時間がかかっています。再試行する前にページを更新して残高をご確認ください。",
+    paymentUnavailable: "請求サービスが一時的に利用できません。しばらくしてからもう一度お試しください。",
+    paymentButtonSubmitting: "送信中…",
+    paymentButtonWaiting: "確認中…",
+    paymentButtonUpdating: "更新中…",
+    paymentBalanceUpdated: "残高が更新されました。",
   },
   "zh-CN": {
     copied: "已复制",
@@ -33,6 +53,16 @@ const cwI18nStrings = {
     discardChanges: "放弃更改",
     discardDraft: "放弃草稿",
     loadingSandboxSettings: "正在加载沙箱设置…",
+    paymentSubmitting: "正在提交付款…",
+    paymentWaiting: "正在等待付款确认…",
+    paymentUpdatingBalance: "正在更新您的余额…",
+    paymentRedirecting: "正在跳转以确认付款…",
+    paymentTimeout: "付款确认耗时超出预期。重试前请刷新页面查看余额。",
+    paymentUnavailable: "账单服务暂时不可用。请稍后重试。",
+    paymentButtonSubmitting: "提交中…",
+    paymentButtonWaiting: "确认中…",
+    paymentButtonUpdating: "更新中…",
+    paymentBalanceUpdated: "您的余额已更新。",
   },
 };
 
@@ -134,6 +164,7 @@ function cwT(key) {
     return cents % 100 === 0 ? String(cents / 100) : (cents / 100).toFixed(2);
   };
   const syncAddCredit = (form, changed) => {
+    if (form.dataset.submitting === "true" || form.getAttribute("aria-busy") === "true") return;
     const other = form.querySelector("[data-add-credit-other]");
     const chips = form.querySelectorAll('input[name="choice"]');
     if (changed === other && other.value.trim()) chips.forEach((chip) => { chip.checked = false; });
@@ -144,21 +175,105 @@ function cwT(key) {
     const submit = form.querySelector("[data-add-credit-submit]");
     if (submit) submit.textContent = euros ? `Pay $${euros}` : "Pay";
   };
+  const setPaymentButtonBusy = (button, text, busy) => {
+    if (!button) return;
+    if (busy) {
+      button.setAttribute("aria-disabled", "true");
+      button.setAttribute("aria-busy", "true");
+      const spinner = document.createElement("span");
+      spinner.className = "cw-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = text;
+      button.replaceChildren(spinner, label);
+    } else {
+      button.removeAttribute("aria-disabled");
+      button.removeAttribute("aria-busy");
+    }
+  };
+  const setAddCreditStatus = (form, text) => {
+    const status = form.querySelector("[data-add-credit-status]");
+    if (!status) return;
+    const label = status.querySelector("[data-add-credit-status-text]");
+    status.hidden = !text;
+    if (label) label.textContent = text || "";
+    else status.textContent = text || "";
+  };
+  const setAddCreditError = (form, text) => {
+    const error = form.querySelector("[data-add-credit-error]");
+    if (!error) return;
+    error.hidden = !text;
+    error.textContent = text || "";
+  };
+  const safeAddCreditLocation = (location) => {
+    if (typeof location !== "string" || !location) return null;
+    try {
+      const url = new URL(location, window.location.origin);
+      if (url.origin === window.location.origin) return url.href;
+      if (url.protocol === "https:" && (url.hostname === "invoice.stripe.com" || url.hostname === "checkout.stripe.com")) {
+        return url.href;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+  const addCreditTimers = new WeakMap();
+  const clearAddCreditTimers = (form) => {
+    const state = addCreditTimers.get(form);
+    if (!state) return;
+    if (state.stageTimer) window.clearTimeout(state.stageTimer);
+    if (state.timeoutTimer) window.clearTimeout(state.timeoutTimer);
+    if (state.controller) state.controller.abort();
+    addCreditTimers.delete(form);
+  };
+  const setAddCreditControlsDisabled = (form, disabled) => {
+    form.querySelectorAll('input[name="choice"], [data-add-credit-other]').forEach((control) => {
+      if (control instanceof HTMLInputElement) control.disabled = disabled;
+    });
+  };
+  const restoreAddCreditForm = (form) => {
+    clearAddCreditTimers(form);
+    delete form.dataset.submitting;
+    form.removeAttribute("aria-busy");
+    setAddCreditControlsDisabled(form, false);
+    setPaymentButtonBusy(form.querySelector("[data-add-credit-submit]"), "", false);
+    setAddCreditStatus(form, "");
+    syncAddCredit(form);
+  };
   const addCreditForms = () => document.querySelectorAll("form[data-add-credit]");
   addCreditForms().forEach(syncAddCredit);
   // A live refresh swaps the Billing stack in with the button's no-script
-  // text, so the button names the amount again (#6159).
-  document.addEventListener("htmx:afterSwap", () => addCreditForms().forEach((form) => syncAddCredit(form)));
+  // text, so the button names the amount again (#6159), and completes any
+  // pending credit toast once the stack has refreshed.
+  document.addEventListener("htmx:afterSwap", (event) => {
+    addCreditForms().forEach((form) => syncAddCredit(form));
+    if (event.detail?.target?.id === "billing-stack" || event.detail?.elt?.id === "billing-stack") {
+      const pending = document.querySelector("[data-billing-pending-toast]");
+      if (pending instanceof HTMLElement) {
+        pending.removeAttribute("data-billing-pending-toast");
+        pending.classList.remove("cw-toast--pending");
+        pending.textContent = cwT("paymentBalanceUpdated");
+      }
+    }
+  });
   for (const type of ["change", "input"]) {
     document.addEventListener(type, (event) => {
       const form = event.target instanceof Element ? event.target.closest("form[data-add-credit]") : null;
       if (form instanceof HTMLFormElement) syncAddCredit(form, event.target);
     });
   }
+  document.addEventListener("click", (event) => {
+    const submit = event.target instanceof Element ? event.target.closest("form[data-add-credit] [data-add-credit-submit]") : null;
+    if (submit instanceof HTMLElement && submit.getAttribute("aria-disabled") === "true") {
+      event.preventDefault();
+    }
+  });
   // One purchase per click: a second submit while the first is on its way is
-  // dropped (billing also never charges a resubmitted form twice). Coming
-  // back from Stripe restores the form.
-  document.addEventListener("submit", (event) => {
+  // dropped (billing also never charges a resubmitted form twice). Enhanced
+  // submission keeps keyboard focus on Pay, shows staged progress copy and a
+  // spinner, and recovers cleanly on timeout or error.
+  document.addEventListener("submit", async (event) => {
     const form = event.target;
     // With no card yet, billing-cards.js owns the form: Stripe's card form
     // opens under it first.
@@ -167,15 +282,92 @@ function cwT(key) {
       event.preventDefault();
       return;
     }
+    const action = form.getAttribute("action") || "";
+    if (!action || action.startsWith("#")) return;
+    event.preventDefault();
+    const fields = new URLSearchParams();
+    for (const [key, value] of new FormData(form).entries()) {
+      if (typeof value === "string") fields.append(key, value);
+    }
+    const submit = form.querySelector("[data-add-credit-submit]");
     form.dataset.submitting = "true";
     form.setAttribute("aria-busy", "true");
+    setAddCreditError(form, "");
+    setAddCreditControlsDisabled(form, true);
+    setPaymentButtonBusy(submit, cwT("paymentButtonSubmitting"), true);
+    setAddCreditStatus(form, cwT("paymentSubmitting"));
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const state = {
+      controller,
+      stageTimer: window.setTimeout(() => {
+        if (form.dataset.submitting !== "true") return;
+        setPaymentButtonBusy(submit, cwT("paymentButtonWaiting"), true);
+        setAddCreditStatus(form, cwT("paymentWaiting"));
+      }, 1500),
+      timeoutTimer: window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 30000),
+    };
+    addCreditTimers.set(form, state);
+
+    let navigating = false;
+    try {
+      const response = await fetch(action, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
+        headers: { Accept: "application/json" },
+        body: fields,
+      });
+      const json = (response.headers.get("content-type") || "").startsWith("application/json");
+      const answer = json ? await response.json().catch(() => ({})) : {};
+      if (typeof answer.next_request === "string" && answer.next_request) {
+        const requestInput = form.querySelector('input[name="request"]');
+        if (requestInput instanceof HTMLInputElement) requestInput.value = answer.next_request;
+      }
+      if (!response.ok || typeof answer.error === "string") {
+        const loginNext = response.status === 401 ? safeAddCreditLocation(answer.location) : null;
+        if (loginNext) {
+          navigating = true;
+          window.location.assign(loginNext);
+          return;
+        }
+        throw new Error(answer.error || cwT("paymentUnavailable"));
+      }
+      const next = safeAddCreditLocation(answer.location);
+      if (!next) throw new Error(cwT("paymentUnavailable"));
+      window.clearTimeout(state.stageTimer);
+      window.clearTimeout(state.timeoutTimer);
+      if (answer.external) {
+        setPaymentButtonBusy(submit, cwT("paymentButtonWaiting"), true);
+        setAddCreditStatus(form, cwT("paymentRedirecting"));
+      } else {
+        setPaymentButtonBusy(submit, cwT("paymentButtonUpdating"), true);
+        setAddCreditStatus(form, cwT("paymentUpdatingBalance"));
+      }
+      navigating = true;
+      window.location.assign(next);
+    } catch (error) {
+      const message = timedOut
+        ? cwT("paymentTimeout")
+        : (error instanceof Error && error.message && error.name !== "AbortError" ? error.message : cwT("paymentUnavailable"));
+      setAddCreditError(form, message);
+    } finally {
+      if (!navigating) {
+        restoreAddCreditForm(form);
+      } else {
+        state.controller = null;
+        clearAddCreditTimers(form);
+      }
+    }
   });
   window.addEventListener("pageshow", () => {
-    addCreditForms().forEach((form) => {
-      delete form.dataset.submitting;
-      form.removeAttribute("aria-busy");
-      syncAddCredit(form);
-    });
+    addCreditForms().forEach(restoreAddCreditForm);
   });
   document.addEventListener("pointerover", (event) => {
     if (event.pointerType !== "mouse" || !(event.target instanceof Element)) return;

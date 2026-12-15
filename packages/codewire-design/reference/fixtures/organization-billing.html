@@ -20,6 +20,7 @@
 <h3 id="settings-admin-title" class="cw-section-label">Admin</h3><ul aria-labelledby="settings-admin-title"><li><a class="cw-nav-link" href="admin-overview.html">Overview</a></li><li><a class="cw-nav-link" href="admin-accounts.html">Accounts</a></li><li><a class="cw-nav-link" href="admin-organizations.html">Organizations</a></li><li><a class="cw-nav-link" href="admin-rate-limits.html">Rate limits</a></li><li><a class="cw-nav-link" href="#admin-billing">Billing catalog</a></li><li><a class="cw-nav-link" href="admin-pricing.html">Pricing</a></li><li><a class="cw-nav-link" href="#admin-audit">Audit log</a></li><li><a class="cw-nav-link" href="#admin-feedback">Feedback</a></li></ul>
 </nav></aside><div class="cw-context-main">
     <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">Billing</h1></div><p class="cw-page-description">Compute credit, usage, invoices, and recent billing activity.</p></header>
+    <p class="cw-payment-status cw-payment-status--banner" role="status" aria-live="polite" data-card-return-status hidden><span class="cw-spinner" aria-hidden="true"></span><span data-card-return-status-text></span></p>
     <div class="cw-billing-stack" id="billing-stack" hx-get="/example-org/_fragments/billing" hx-trigger="codewire:live:credit from:body, codewire:live:resync from:body" hx-swap="outerHTML">
           <header class="cw-balance-head" aria-label="Compute credit">
             <div><p class="cw-muted">Compute credit</p><p class="cw-balance">$42.18</p></div>
@@ -111,7 +112,7 @@
 
           <section class="cw-section" aria-labelledby="billing-stack-add-credit-heading">
             <header class="cw-section-header"><div class="cw-billing-heading-help"><h2 id="billing-stack-add-credit-heading" class="cw-section-title">Add credit</h2><button class="cw-field-help-trigger" id="billing-stack-add-credit-help-trigger" type="button" popovertarget="billing-stack-add-credit-help" popovertargetaction="show" aria-label="About adding credit" data-field-help-trigger>i</button><p class="cw-field-help-popover" id="billing-stack-add-credit-help" popover="auto" role="tooltip" data-field-help-popover>A one-off payment, charged to Visa •••• 4242. From $5 to $1,000. Separate from automatic top-up.</p></div></header>
-              <form class="cw-add-credit" method="post" action="#add-credit" aria-labelledby="billing-stack-add-credit-heading" data-add-credit>
+              <form class="cw-add-credit" method="post" action="/example-org/billing/_actions/add-credit" aria-labelledby="billing-stack-add-credit-heading" data-add-credit>
                 <input type="hidden" name="_csrf" value="design-fixture-only">
                 <input type="hidden" name="request" value="design-fixture-request-0001">
                 <div class="cw-add-credit-row">
@@ -123,6 +124,8 @@
                   <input class="cw-input cw-add-credit-other" id="billing-stack-add-credit-amount" type="text" name="amount" inputmode="decimal" pattern="[0-9]{1,4}(\.[0-9]{1,2})?" placeholder="Other $" data-add-credit-other>
                   <button class="cw-button" type="submit" data-add-credit-submit>Pay</button>
                 </div>
+                <p class="cw-payment-status" role="status" aria-live="polite" data-add-credit-status hidden><span class="cw-spinner" aria-hidden="true"></span><span data-add-credit-status-text></span></p>
+                <p class="cw-field-error" role="alert" data-add-credit-error hidden></p>
 
               </form>
           </section>
@@ -196,6 +199,8 @@
                   <input class="cw-input cw-add-credit-other" id="billing-stack-empty-add-credit-amount" type="text" name="amount" inputmode="decimal" pattern="[0-9]{1,4}(\.[0-9]{1,2})?" placeholder="Other $" data-add-credit-other>
                   <button class="cw-button" type="submit" data-add-credit-submit>Pay</button>
                 </div>
+                <p class="cw-payment-status" role="status" aria-live="polite" data-add-credit-status hidden><span class="cw-spinner" aria-hidden="true"></span><span data-add-credit-status-text></span></p>
+                <p class="cw-field-error" role="alert" data-add-credit-error hidden></p>
                 <div class="cw-card-form" id="billing-stack-empty-add-credit-card" data-card-form hidden>
                   <div class="cw-card-element" data-card-element></div>
                   <p class="cw-field-error" role="alert" data-card-error hidden></p>

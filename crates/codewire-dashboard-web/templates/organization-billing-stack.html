@@ -114,6 +114,8 @@
                   <input class="cw-input cw-add-credit-other" id="add-credit-amount" type="text" name="amount" inputmode="decimal" pattern="[0-9]{1,4}(\.[0-9]{1,2})?" placeholder="Other $" data-add-credit-other>
                   <button class="cw-button" type="submit" data-add-credit-submit>Pay</button>
                 </div>
+                <p class="cw-payment-status" role="status" aria-live="polite" data-add-credit-status hidden><span class="cw-spinner" aria-hidden="true"></span><span data-add-credit-status-text></span></p>
+                <p class="cw-field-error" role="alert" data-add-credit-error hidden></p>
                 {% if !billing.has_payment_method %}<div class="cw-card-form" id="add-credit-card" data-card-form hidden>
                   <div class="cw-card-element" data-card-element></div>
                   <p class="cw-field-error" role="alert" data-card-error hidden></p>

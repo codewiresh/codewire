@@ -108,6 +108,11 @@ dl.cw-stat-grid { margin: 0; }
 .cw-add-credit-amounts { margin: 0; padding: 0; border: 0; min-width: 0; }
 .cw-add-credit-other { width: var(--control-width-sm); }
 .cw-add-credit-row .cw-button { margin-left: auto; }
+/* Active payment progress: spinner beside live status text during top-up submission, confirmation, or return. */
+.cw-payment-status { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--fg-secondary); font-size: var(--text-secondary); line-height: var(--leading-body); }
+.cw-payment-status[hidden] { display: none; }
+.cw-payment-status--banner { margin-bottom: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); color: var(--fg-primary); }
+.cw-toast--pending { display: flex; align-items: center; gap: var(--space-2); }
 .cw-card-form { display: grid; gap: var(--space-3); }
 .cw-card-form > p { margin: 0; }
 .cw-card-element { min-height: var(--control-height); }

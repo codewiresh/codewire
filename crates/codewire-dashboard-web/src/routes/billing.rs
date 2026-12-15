@@ -104,6 +104,32 @@ pub(super) struct AutoTopUpSubmission {
     amount: String,
 }
 
+/// What an enhanced Add credit submission reads back when it asks for JSON:
+/// where to navigate next, or an inline error with a fresh attempt key when
+/// retrying should start a new purchase attempt.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub(super) struct AddCreditAnswer {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    location: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    error: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    next_request: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    external: bool,
+}
+
+fn wants_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/json"))
+}
+
+fn is_pending_billing_message(value: &str) -> bool {
+    matches!(value, "card-top-up-pending" | "credit-paid")
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct AddCreditSubmission {
     #[serde(rename = "_csrf")]
@@ -207,6 +233,8 @@ async fn page_answer(
     {
         Ok(mut billing) => {
             billing.message = billing_message(&query.message, &query.amount, &billing.default_card);
+            billing.message_pending =
+                !billing.message.is_empty() && is_pending_billing_message(&query.message);
             billing
         }
         Err(error) => return connect_page_error(error, &continuation, &headers),
@@ -501,16 +529,31 @@ pub(super) async fn add_credit(
     Form(submission): Form<AddCreditSubmission>,
 ) -> Response {
     let path = billing_path(&slug);
+    let json = wants_json(&headers);
     let (_, organization, cookie) =
         match action_context(&state, &headers, &slug, &submission.csrf, path.clone()).await {
             Ok(context) => context,
             Err(response) => return response,
         };
     if !organization.can_admin {
-        return mutation_redirect(path, "", "not-authorized", &headers);
+        return add_credit_error_response(
+            json,
+            StatusCode::FORBIDDEN,
+            path,
+            "not-authorized",
+            false,
+            &headers,
+        );
     }
     let Some(amount_cents) = credit_cents(&submission.choice, &submission.amount) else {
-        return mutation_redirect(path, "", "invalid-credit", &headers);
+        return add_credit_error_response(
+            json,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            path,
+            "invalid-credit",
+            false,
+            &headers,
+        );
     };
     let return_url = format!("{}{}", state.public_origin, organization.billing_url);
     let result = billing_connect::add_credit(
@@ -525,34 +568,122 @@ pub(super) async fn add_credit(
     let response = match result {
         Ok(response) => response,
         Err(error) if error.code == ErrorCode::Unauthenticated => {
+            if json {
+                let login = crate::response::login_redirect(&path, &headers)
+                    .headers()
+                    .get(axum::http::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("/login")
+                    .to_owned();
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(AddCreditAnswer {
+                        location: login,
+                        ..Default::default()
+                    }),
+                )
+                    .into_response();
+            }
             return login_redirect(&path, &headers);
         }
-        Err(error) => return mutation_redirect(path, "", mutation_error(&error), &headers),
+        Err(error) => {
+            return add_credit_error_response(
+                json,
+                StatusCode::BAD_GATEWAY,
+                path,
+                mutation_error(&error),
+                false,
+                &headers,
+            );
+        }
     };
     match response.outcome.as_known() {
-        Some(AddCreditOutcome::Paid) => with_csrf_cookie(
-            redirect(
-                format!("{path}?message=credit-added&amount={amount_cents}"),
-                &headers,
-            ),
-            csrf_cookie(&state.public_origin, &new_csrf_token()),
-        ),
+        Some(AddCreditOutcome::Paid) => {
+            let location = format!("{path}?message=credit-added&amount={amount_cents}");
+            let cookie = csrf_cookie(&state.public_origin, &new_csrf_token());
+            if json {
+                with_csrf_cookie(
+                    Json(AddCreditAnswer {
+                        location,
+                        ..Default::default()
+                    })
+                    .into_response(),
+                    cookie,
+                )
+            } else {
+                with_csrf_cookie(redirect(location, &headers), cookie)
+            }
+        }
         Some(AddCreditOutcome::ActionRequired) => {
             let url = billing_connect::safe_stripe_url(response.payment_url);
             if url.is_empty() {
-                mutation_redirect(path, "", "invalid-redirect", &headers)
+                add_credit_error_response(
+                    json,
+                    StatusCode::BAD_GATEWAY,
+                    path,
+                    "invalid-redirect",
+                    true,
+                    &headers,
+                )
+            } else if json {
+                Json(AddCreditAnswer {
+                    location: url,
+                    external: true,
+                    ..Default::default()
+                })
+                .into_response()
             } else {
                 redirect(url, &headers)
             }
         }
         Some(AddCreditOutcome::Refused) => {
-            let error = match response.refusal.as_known() {
-                Some(AddCreditRefusal::InProgress) => "credit-in-progress",
-                _ => credit_decline(&response.decline_code),
+            let (status, error, rotate_request) = match response.refusal.as_known() {
+                Some(AddCreditRefusal::InProgress) => {
+                    (StatusCode::CONFLICT, "credit-in-progress", false)
+                }
+                _ => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    credit_decline(&response.decline_code),
+                    true,
+                ),
             };
-            mutation_redirect(path, "", error, &headers)
+            add_credit_error_response(json, status, path, error, rotate_request, &headers)
         }
-        _ => mutation_redirect(path, "", "unavailable", &headers),
+        _ => add_credit_error_response(
+            json,
+            StatusCode::BAD_GATEWAY,
+            path,
+            "unavailable",
+            false,
+            &headers,
+        ),
+    }
+}
+
+fn add_credit_error_response(
+    json: bool,
+    status: StatusCode,
+    path: String,
+    code: &str,
+    rotate_request: bool,
+    headers: &HeaderMap,
+) -> Response {
+    if json {
+        (
+            status,
+            Json(AddCreditAnswer {
+                error: billing_error(code).to_owned(),
+                next_request: if rotate_request {
+                    new_csrf_token()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            }),
+        )
+            .into_response()
+    } else {
+        mutation_redirect(path, "", code, headers)
     }
 }
 
@@ -1072,6 +1203,42 @@ mod tests {
         ] {
             assert_eq!(card_declined(&nothing), "");
         }
+    }
+
+    #[test]
+    fn add_credit_json_helpers_distinguish_accept_pending_and_error_responses() {
+        let mut headers = HeaderMap::new();
+        assert!(!wants_json(&headers));
+        headers.insert(
+            axum::http::header::ACCEPT,
+            "application/json".parse().unwrap(),
+        );
+        assert!(wants_json(&headers));
+
+        assert!(is_pending_billing_message("card-top-up-pending"));
+        assert!(is_pending_billing_message("credit-paid"));
+        assert!(!is_pending_billing_message("credit-added"));
+        assert!(!is_pending_billing_message("card-saved"));
+
+        let json_response = add_credit_error_response(
+            true,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "/acme/billing/".into(),
+            "credit-declined",
+            true,
+            &headers,
+        );
+        assert_eq!(json_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let redirect_response = add_credit_error_response(
+            false,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "/acme/billing/".into(),
+            "credit-declined",
+            true,
+            &HeaderMap::new(),
+        );
+        assert_eq!(redirect_response.status(), StatusCode::SEE_OTHER);
     }
 }
 

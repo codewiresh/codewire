@@ -337,3 +337,126 @@ test("Billing sections and stat grids draw no boxes in the content area (#6350)"
   expect(boxedSections).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 });
+
+test("saved-card Add credit shows staged waiting UI, prevents double-submit, preserves focus, and recovers on error (#7896)", async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  const form = page.locator("#billing-stack form[data-add-credit]");
+  const pay = form.locator("[data-add-credit-submit]");
+  const status = form.locator("[data-add-credit-status]");
+  const error = form.locator("[data-add-credit-error]");
+  const requestInput = form.locator('input[name="request"]');
+
+  let attempts = 0;
+  let releaseFirst: (() => void) | null = null;
+  await page.route("**/example-org/billing/_actions/add-credit", async (route) => {
+    attempts += 1;
+    if (attempts === 1) {
+      await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      await route.fulfill({
+        status: 422,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: "Your card was declined, so no credit was added. Try again, or add another card.",
+          next_request: "design-fixture-request-0002",
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        location: `${process.env.CODEWIRE_DESIGN_ORIGIN}/reference/fixtures/organization-billing.html?message=credit-added&amount=10000`,
+      }),
+    });
+  });
+
+  // Activate via keyboard to verify focus stays on Pay throughout the request.
+  await pay.focus();
+  await page.keyboard.press("Enter");
+
+  await expect(form).toHaveAttribute("aria-busy", "true");
+  await expect(pay).toHaveAttribute("aria-disabled", "true");
+  await expect(pay).toHaveAttribute("aria-busy", "true");
+  await expect(pay.locator(".cw-spinner")).toHaveCount(1);
+  await expect(pay).toHaveText("Submitting…");
+  await expect(status).toBeVisible();
+  await expect(status).toContainText("Submitting payment…");
+  await expect(pay).toBeFocused();
+
+  // Clicking again while in flight does not fire a second POST (force bypasses
+  // Playwright's aria-disabled actionability wait to prove our JS guard holds).
+  await pay.click({ force: true });
+  await page.keyboard.press("Enter");
+  expect(attempts).toBe(1);
+
+  // Staged status transitions after 1.5 s while waiting for Stripe confirmation.
+  await page.clock.fastForward(1_600);
+  await expect(pay).toHaveText("Waiting…");
+  await expect(status).toContainText("Waiting for payment confirmation…");
+
+  // Error response restores form controls, rotates attempt key, and shows alert.
+  releaseFirst!();
+  await expect(error).toBeVisible();
+  await expect(error).toHaveText("Your card was declined, so no credit was added. Try again, or add another card.");
+  await expect(status).toBeHidden();
+  await expect(form).not.toHaveAttribute("aria-busy");
+  await expect(pay).not.toHaveAttribute("aria-disabled");
+  await expect(pay.locator(".cw-spinner")).toHaveCount(0);
+  await expect(pay).toHaveText("Pay $100");
+  await expect(pay).toBeFocused();
+  await expect(requestInput).toHaveValue("design-fixture-request-0002");
+
+  // Second attempt succeeds and navigates to the updated Billing URL.
+  await pay.click();
+  await expect(page).toHaveURL(/\?message=credit-added&amount=10000$/);
+  expect(attempts).toBe(2);
+});
+
+test("saved-card Add credit recovers cleanly on request timeout (#7896)", async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  const form = page.locator("#billing-stack form[data-add-credit]");
+  const pay = form.locator("[data-add-credit-submit]");
+  const status = form.locator("[data-add-credit-status]");
+  const error = form.locator("[data-add-credit-error]");
+
+  await page.route("**/example-org/billing/_actions/add-credit", async () => {
+    // Intentionally never fulfill to exercise the 30 s client timeout.
+    await new Promise(() => {});
+  });
+
+  await pay.click();
+  await expect(status).toContainText("Submitting payment…");
+  await page.clock.fastForward(30_100);
+
+  await expect(error).toBeVisible();
+  await expect(error).toContainText("Payment is taking longer than expected.");
+  await expect(status).toBeHidden();
+  await expect(pay).not.toHaveAttribute("aria-disabled");
+  await expect(pay).toHaveText("Pay $100");
+});
+
+test("3DS bank return shows waiting banner while finishing setup (#7896)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  const fixture = `${origin}/reference/fixtures/organization-billing.html`;
+  let releaseFinish: (() => void) | null = null;
+  await page.route(fixture, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    await new Promise<void>((resolve) => { releaseFinish = resolve; });
+    return route.fulfill({ json: { location: `${fixture}?message=card-credit-added&amount=10000` } });
+  });
+
+  await page.goto(
+    `${fixture}?card_return=1&setup_intent=seti_return1111111111111111&redirect_status=succeeded`,
+  );
+  const banner = page.locator("[data-card-return-status]");
+  await expect(banner).toBeVisible();
+  await expect(banner.locator(".cw-spinner")).toHaveCount(1);
+  await expect(banner).toContainText("Waiting for payment confirmation…");
+
+  releaseFinish!();
+  await expect(page).toHaveURL(/\?message=card-credit-added&amount=10000$/);
+});

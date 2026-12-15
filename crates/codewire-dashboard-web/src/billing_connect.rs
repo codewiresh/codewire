@@ -405,6 +405,7 @@ pub(crate) struct BillingPageView {
     pub(crate) events: Vec<BillingEventRow>,
     pub(crate) csrf_token: String,
     pub(crate) message: String,
+    pub(crate) message_pending: bool,
     pub(crate) error: String,
 }
 
@@ -801,6 +802,7 @@ pub(crate) async fn billing_page(
             .collect(),
         csrf_token,
         message,
+        message_pending: false,
         error,
     })
 }

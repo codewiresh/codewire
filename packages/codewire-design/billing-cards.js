@@ -20,20 +20,31 @@
   const setup = document.querySelector("[data-card-setup]");
   if (!(setup instanceof HTMLElement)) return;
   const csrf = () => setup.querySelector('[name="_csrf"]')?.value || "";
-  const UNAVAILABLE = "The billing service is temporarily unavailable. Try again in a moment.";
+  const t = (key, fallback) => (typeof window.cwT === "function" ? window.cwT(key) : fallback);
+  const UNAVAILABLE = t("paymentUnavailable", "The billing service is temporarily unavailable. Try again in a moment.");
+  const TIMEOUT = t("paymentTimeout", "Payment is taking longer than expected. Refresh the page to check your balance before trying again.");
   const OFF = "Adding a card isn't available right now. Try again later.";
 
   // Same-origin form posts that answer JSON; any other answer is a failure.
-  const post = async (url, fields) => {
+  const post = async (url, fields, timeoutMs = 30000) => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     let response;
     try {
       response = await fetch(url, {
         method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+        signal: controller.signal,
         headers: { Accept: "application/json" },
         body: new URLSearchParams({ _csrf: csrf(), ...fields }),
       });
     } catch {
-      throw new Error(UNAVAILABLE);
+      throw new Error(timedOut ? TIMEOUT : UNAVAILABLE);
+    } finally {
+      window.clearTimeout(timer);
     }
     const json = (response.headers.get("content-type") || "").startsWith("application/json");
     const answer = json ? await response.json().catch(() => ({})) : {};
@@ -82,6 +93,8 @@
         error: region.querySelector("[data-card-error]"),
         declined: region.querySelector("[data-card-declined]"),
         status: region.querySelector("[data-card-status]"),
+        creditStatus: owner ? owner.querySelector("[data-add-credit-status]") : null,
+        creditStatusText: owner ? owner.querySelector("[data-add-credit-status-text]") : null,
         topUp: region.querySelector("[data-card-top-up]"),
         amount: region.querySelector("[data-card-top-up-amount]"),
         submit: owner ? owner.querySelector("[data-add-credit-submit]") : region.querySelector("[data-card-submit]"),
@@ -95,6 +108,16 @@
   };
 
   const say = (form, text) => {
+    if (form.owner && form.creditStatus) {
+      form.creditStatus.hidden = !text;
+      if (form.creditStatusText) form.creditStatusText.textContent = text || "";
+      else form.creditStatus.textContent = text || "";
+      if (form.status) {
+        form.status.hidden = true;
+        form.status.textContent = "";
+      }
+      return;
+    }
     if (!form.status) return;
     form.status.hidden = !text;
     form.status.textContent = text || "";
@@ -119,14 +142,28 @@
   };
   const busy = (form, on, label) => {
     form.region.setAttribute("aria-busy", on ? "true" : "false");
+    if (form.owner) {
+      if (on) {
+        form.owner.dataset.submitting = "true";
+        form.owner.setAttribute("aria-busy", "true");
+      } else {
+        delete form.owner.dataset.submitting;
+        form.owner.removeAttribute("aria-busy");
+      }
+      form.owner.querySelectorAll('input[name="choice"], [data-add-credit-other]').forEach((control) => {
+        if (control instanceof HTMLInputElement) control.disabled = on;
+      });
+    }
     if (form.submit) {
       if (on) {
         if (!form.idleLabel) form.idleLabel = form.submit.textContent || "";
-        form.submit.disabled = true;
+        if (form.owner) form.submit.setAttribute("aria-disabled", "true");
+        else form.submit.disabled = true;
         form.submit.setAttribute("aria-busy", "true");
         if (label) setSubmitLabel(form.submit, label, true);
       } else {
-        form.submit.disabled = false;
+        if (form.owner) form.submit.removeAttribute("aria-disabled");
+        else form.submit.disabled = false;
         form.submit.removeAttribute("aria-busy");
         if (!form.done && form.idleLabel) {
           setSubmitLabel(form.submit, form.idleLabel, false);
@@ -232,8 +269,9 @@
     if (form.saving) return;
     form.saving = true;
     fail(form, "");
-    busy(form, true, "Saving card…");
-    say(form, "Saving your card…");
+    const isCreditPurchase = Boolean(form.owner);
+    busy(form, true, isCreditPurchase ? t("paymentButtonSubmitting", "Submitting…") : "Saving card…");
+    say(form, isCreditPurchase ? t("paymentSubmitting", "Submitting payment…") : "Saving your card…");
     let navigating = false;
     const dialog = form.region.closest("dialog");
     const wasModal = Boolean(dialog?.open && dialog.matches(":modal"));
@@ -259,7 +297,7 @@
           fail(form, `${submitted.error.message || "The card wasn't accepted."} Nothing was saved or charged.`);
           return;
         }
-        say(form, "Saving your card with Stripe…");
+        say(form, isCreditPurchase ? t("paymentSubmitting", "Submitting payment…") : "Saving your card with Stripe…");
         const begun = await post(setup.dataset.cardBegin, choices(form));
         if (typeof begun.client_secret !== "string") throw new Error(UNAVAILABLE);
         // A modal dialog sits in the browser's top layer, above anything
@@ -275,8 +313,10 @@
           dialog.close();
           dialog.show();
         }
-        setSubmitLabel(form.submit, "Verifying card…", true);
-        say(form, "Verifying your card — complete any bank check if prompted…");
+        setSubmitLabel(form.submit, isCreditPurchase ? t("paymentButtonWaiting", "Waiting…") : "Verifying card…", true);
+        say(form, isCreditPurchase
+          ? t("paymentWaiting", "Waiting for payment confirmation…")
+          : "Verifying your card — complete any bank check if prompted…");
         const { error, setupIntent } = await form.stripe.confirmSetup({
           elements: form.elements, clientSecret: begun.client_secret, redirect: "if_required",
           confirmParams: { return_url: returnUrl(form) },
@@ -291,14 +331,30 @@
         }
         form.confirmed = setupIntent.id;
       }
-      setSubmitLabel(form.submit, "Finishing…", true);
-      say(form, "Finishing…");
+      setSubmitLabel(form.submit, isCreditPurchase ? t("paymentButtonUpdating", "Updating…") : "Finishing…", true);
+      say(form, isCreditPurchase ? t("paymentWaiting", "Waiting for payment confirmation…") : "Finishing…");
+      const finishStageTimer = isCreditPurchase
+        ? window.setTimeout(() => {
+            if (form.saving) say(form, t("paymentUpdatingBalance", "Updating your balance…"));
+          }, 1500)
+        : 0;
       const planInput = form.region.querySelector("[data-card-plan-input]");
       const finishFields = { setup_intent: form.confirmed };
       if (planInput && planInput.value) finishFields.plan = planInput.value;
-      const answer = await post(setup.dataset.cardFinish, finishFields);
+      let answer;
+      try {
+        answer = await post(setup.dataset.cardFinish, finishFields);
+      } finally {
+        if (finishStageTimer) window.clearTimeout(finishStageTimer);
+      }
       const next = safeLocation(answer.location);
       if (!next) throw new Error(UNAVAILABLE);
+      if (isCreditPurchase) {
+        const external = new URL(next).origin !== window.location.origin;
+        say(form, external
+          ? t("paymentRedirecting", "Redirecting to confirm payment…")
+          : t("paymentUpdatingBalance", "Updating your balance…"));
+      }
       if (typeof answer.declined === "string" && answer.declined && form.submit && !form.owner) {
         // The card is saved but its charge was declined (#6502): the dialog
         // stays open to say so, and Done goes on to Billing.
@@ -346,13 +402,14 @@
   // left open doesn't keep the balance stale until a reload.
   let refreshOwed = false;
   const inUse = () => document.querySelector("dialog[open]") !== null ||
+    document.querySelector('form[data-add-credit][data-submitting="true"]') !== null ||
     [...document.querySelectorAll("[data-card-form]")].some((region) => {
       const form = forms.get(region);
       if (!form) return false;
-      // A confirmed card waits for its finish wherever its form is; the form
-      // under Add credit is in use while a card is typed in, the dialog's
-      // while it's open.
-      return Boolean(form.confirmed) || (!region.closest("dialog") && Boolean(form.typed) && !region.hidden);
+      // A confirmed or saving card waits for its finish wherever its form is;
+      // the form under Add credit is in use while a card is typed in, the
+      // dialog's while it's open.
+      return Boolean(form.saving) || Boolean(form.confirmed) || (!region.closest("dialog") && Boolean(form.typed) && !region.hidden);
     });
   const refresh = () => document.body.dispatchEvent(new CustomEvent("codewire:live:credit"));
   document.addEventListener("htmx:beforeRequest", (event) => {
@@ -423,15 +480,32 @@
   if (cardReturn) {
     const intent = returned.get("setup_intent") || "";
     const plan = returned.get("plan") || "";
+    const returnBanner = document.querySelector("[data-card-return-status]");
+    const returnBannerText = document.querySelector("[data-card-return-status-text]");
+    const showReturnStatus = (text) => {
+      if (!(returnBanner instanceof HTMLElement)) return;
+      returnBanner.hidden = !text;
+      if (returnBannerText) returnBannerText.textContent = text || "";
+      else returnBanner.textContent = text || "";
+    };
     if (returned.get("redirect_status") === "succeeded" && /^seti_[A-Za-z0-9]{1,64}$/.test(intent)) {
+      showReturnStatus(t("paymentWaiting", "Waiting for payment confirmation…"));
+      const stageTimer = window.setTimeout(() => {
+        showReturnStatus(t("paymentUpdatingBalance", "Updating your balance…"));
+      }, 1500);
       const finishFields = { setup_intent: intent };
       if (plan === "pro" || plan === "max" || plan === "ultra" || plan === "payg") finishFields.plan = plan;
       post(setup.dataset.cardFinish, finishFields)
         .then((answer) => {
+          window.clearTimeout(stageTimer);
           const next = safeLocation(answer.location);
+          showReturnStatus(t("paymentUpdatingBalance", "Updating your balance…"));
           window.location.assign(next || `${window.location.pathname}?error=unavailable`);
         })
-        .catch(() => window.location.assign(`${window.location.pathname}?error=card-unfinished`));
+        .catch(() => {
+          window.clearTimeout(stageTimer);
+          window.location.assign(`${window.location.pathname}?error=card-unfinished`);
+        });
     } else {
       window.location.assign(`${window.location.pathname}?error=card-not-confirmed`);
     }

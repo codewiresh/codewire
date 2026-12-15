@@ -29,8 +29,9 @@
       <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "billing" %}{% include "console-header.html" %}<div class="cw-page cw-context-page">
         <div class="cw-context-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main">
         <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">{{ view.i18n.t("nav.billing") }}</h1></div><p class="cw-page-description">{{ view.i18n.t("org.billing.description") }}</p></header>
-        {% if !billing.message.is_empty() %}<p class="cw-toast" role="status">{{ billing.message }}</p>{% endif %}
+        {% if !billing.message.is_empty() %}<p class="cw-toast{% if billing.message_pending %} cw-toast--pending{% endif %}" role="status"{% if billing.message_pending %} data-billing-pending-toast{% endif %}>{% if billing.message_pending %}<span class="cw-spinner" aria-hidden="true"></span><span>{{ billing.message }}</span>{% else %}{{ billing.message }}{% endif %}</p>{% endif %}
         {% if !billing.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ billing.error }}</div>{% endif %}
+        <p class="cw-payment-status cw-payment-status--banner" role="status" aria-live="polite" data-card-return-status hidden><span class="cw-spinner" aria-hidden="true"></span><span data-card-return-status-text></span></p>
         {% include "organization-billing-stack.html" %}
         {% if billing.billing_enabled && billing.can_manage %}<dialog class="cw-dialog" id="add-card-dialog" data-dialog aria-labelledby="add-card-title">
           <form class="cw-card-form" method="dialog" data-card-form data-card-dialog>
