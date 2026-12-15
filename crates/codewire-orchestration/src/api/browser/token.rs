@@ -21,6 +21,7 @@ pub(crate) struct MintedConnectUrl {
 #[derive(sqlx::FromRow)]
 struct LiveBrowserTargetRow {
     pod_uid: String,
+    namespace: String,
     environment_operation_generation: i64,
     shutdown_at: Option<NaiveDateTime>,
 }
@@ -85,6 +86,7 @@ pub(crate) async fn mint_browser_connect_url_for_environment(
     let row: Option<LiveBrowserTargetRow> = sqlx::query_as(
         r#"
         SELECT b.pod_uid,
+               b.namespace,
                e.environment_operation_generation,
                e.shutdown_at
           FROM environments e
@@ -128,6 +130,13 @@ pub(crate) async fn mint_browser_connect_url_for_environment(
     let ws_origin = websocket_origin(&state.frontend_url)?;
     let expires_at = DateTime::from_timestamp(exp, 0)
         .ok_or_else(|| AppError::InternalMsg("browser connect token expiry out of range".into()))?;
+
+    super::cdp_stream::spawn_ws_path_warm_seed(
+        state.clone(),
+        row.namespace,
+        environment_id.to_owned(),
+        claims.pod,
+    );
 
     Ok(MintedConnectUrl {
         url: build_cdp_connect_url(&ws_origin, org_id, environment_id, &token),

@@ -286,39 +286,56 @@ async fn admit_cdp_connection(
         return Err((StatusCode::UNAUTHORIZED, "browser token scope mismatch"));
     }
 
-    let (user, credential) = resolve_browser_ticket_credential(&state.pool, &claims)
-        .await
-        .map_err(|refused| match refused {
-            Refused::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "browser is unavailable"),
-            _ => (StatusCode::UNAUTHORIZED, "browser authorization revoked"),
-        })?;
-
-    verify_live_environment_incarnation(&state.pool, &claims).await?;
-
-    let target = resolve_running_sandbox_target(state, &user, org_id, env_id).await?;
-    let admission = SocketAdmission::browser_ticket(user, credential.clone(), &claims);
-    let (user, revoked) = admission
-        .fence(
-            &state.auth,
-            &state.pool,
-            &state.revocation,
-            org_id,
-            site("browser", &target.environment_id),
-        )
-        .await
-        .map_err(|status| (status, "browser authorization revoked"))?;
-
     let runtime = state
         .runtime
         .as_deref()
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "browser is unavailable"))?;
-    require_sandbox_claim_ready(
-        runtime,
-        &Placement::new(&target.namespace),
-        &target.environment_id,
-    )
-    .await
-    .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "browser is unavailable"))?;
+
+    let ((user, credential), bound_namespace) = tokio::try_join!(
+        async {
+            resolve_browser_ticket_credential(&state.pool, &claims)
+                .await
+                .map_err(|refused| match refused {
+                    Refused::Unavailable => {
+                        (StatusCode::SERVICE_UNAVAILABLE, "browser is unavailable")
+                    }
+                    _ => (StatusCode::UNAUTHORIZED, "browser authorization revoked"),
+                })
+        },
+        verify_live_environment_incarnation(&state.pool, &claims),
+    )?;
+
+    let admission = SocketAdmission::browser_ticket(user.clone(), credential.clone(), &claims);
+    let (target, (user, revoked), ()) = tokio::try_join!(
+        resolve_running_sandbox_target(state, &user, org_id, env_id),
+        async {
+            admission
+                .fence(
+                    &state.auth,
+                    &state.pool,
+                    &state.revocation,
+                    org_id,
+                    site("browser", env_id),
+                )
+                .await
+                .map_err(|status| (status, "browser authorization revoked"))
+        },
+        async {
+            require_sandbox_claim_ready(runtime, &Placement::new(&bound_namespace), env_id)
+                .await
+                .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "browser is unavailable"))
+        },
+    )?;
+
+    if target.namespace != bound_namespace {
+        require_sandbox_claim_ready(
+            runtime,
+            &Placement::new(&target.namespace),
+            &target.environment_id,
+        )
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "browser is unavailable"))?;
+    }
 
     Ok(AdmittedCdp {
         target,
@@ -332,10 +349,10 @@ async fn admit_cdp_connection(
 async fn verify_live_environment_incarnation(
     pool: &PgPool,
     claims: &BrowserCdpTokenClaims,
-) -> Result<(), (StatusCode, &'static str)> {
-    let live: Option<i32> = sqlx::query_scalar(
+) -> Result<String, (StatusCode, &'static str)> {
+    let namespace: Option<String> = sqlx::query_scalar(
         r#"
-        SELECT 1
+        SELECT b.namespace
           FROM environments e
           JOIN sandbox_workspace_bindings b
             ON b.environment_id = e.id
@@ -359,10 +376,51 @@ async fn verify_live_environment_incarnation(
     .await
     .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "browser is unavailable"))?;
 
-    live.map(|_| ()).ok_or((
+    namespace.ok_or((
         StatusCode::UNAUTHORIZED,
         "browser token is no longer current for this environment",
     ))
+}
+
+/// Best-effort background probe to populate [`CdpWsPathCache`] right after
+/// minting a `cwb_` connect URL, so the client's first `connectOverCDP` skips
+/// the extra `/json/version` TCP forward round-trip (#7566).
+pub(crate) fn spawn_ws_path_warm_seed(
+    state: ApiState,
+    namespace: String,
+    env_id: String,
+    pod_uid: String,
+) {
+    if CdpWsPathCache::get(&env_id, &pod_uid).is_some() {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(client) = streaming_daemon_client(
+            &state.pool,
+            state.runtime.as_deref(),
+            &state.session_secret,
+            &state.environment_daemon_endpoints,
+            &namespace,
+            &env_id,
+        )
+        .await
+        else {
+            return;
+        };
+        let Ok(Ok(probe_stream)) = timeout(
+            GUEST_DISCOVERY_TIMEOUT,
+            client.forward_tcp(cdp_loopback_address()),
+        )
+        .await
+        else {
+            return;
+        };
+        if let Ok(Ok(ws_path)) =
+            timeout(GUEST_DISCOVERY_TIMEOUT, discover_cdp_ws_path(probe_stream)).await
+        {
+            CdpWsPathCache::insert(&env_id, &pod_uid, ws_path);
+        }
+    });
 }
 
 async fn open_guest_cdp_socket(

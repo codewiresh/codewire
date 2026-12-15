@@ -241,40 +241,40 @@ impl proto::BrowserSessionService for BrowserSessionConnectService {
 
         let session = async {
             require_org_member(&self.state.pool, &user, request.org_id).await?;
-            let existing =
+            let mut existing =
                 fetch_browser_session_row(&self.state.pool, request.org_id, request.session_id)
-                    .await?;
-            if existing.is_none() {
-                return Err(AppError::NotFound("browser session not found".into()));
-            }
-            require_environment_access(
-                &self.state.pool,
-                &user,
-                request.session_id,
-                request.org_id,
-                "owner",
-                "only environment owners can delete browser sessions",
-            )
-            .await?;
-
-            mark_browser_session_ended(&self.state.pool, request.session_id, "destroyed").await?;
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("browser session not found".into()))?;
 
             match delete_environment_core(&self.state, &user, request.org_id, request.session_id)
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    existing.env_state = "destroying".into();
+                }
                 Err(AppError::Coded {
                     code: "invalid_state",
                     ..
-                }) => {}
+                }) => {
+                    if existing.ended_at.is_none() {
+                        mark_browser_session_ended(
+                            &self.state.pool,
+                            request.session_id,
+                            "destroyed",
+                        )
+                        .await?;
+                    }
+                }
                 Err(error) => return Err(error),
             }
 
-            let updated =
-                fetch_browser_session_row(&self.state.pool, request.org_id, request.session_id)
-                    .await?
-                    .ok_or_else(|| AppError::NotFound("browser session not found".into()))?;
-            Ok::<_, AppError>(proto_browser_session(updated))
+            if existing.ended_at.is_none() {
+                existing.ended_at = Some(Utc::now());
+            }
+            if existing.end_reason.is_none() {
+                existing.end_reason = Some("destroyed".into());
+            }
+            Ok::<_, AppError>(proto_browser_session(existing))
         }
         .await
         .map_err(|error| render(&error, request_id(&ctx)))?;
