@@ -144,9 +144,9 @@ feedback without the organization. Only Codewire's platform admins can read
 feedback; it is never shown to other users. See
 [cw feedback](@/reference/cli/cw.md#cw-feedback).
 
-## Inspecting isolation evidence (`cw report`)
+## Inspecting isolation evidence (`cw trust`)
 
-Run `cw report ENV` (or `--output json`) on any cloud sandbox to inspect its runtime handler, isolation tier (`standard` or `confidential`), pinned image digests, and explicit warnings about what is and is not attested. Local VMs and trusted hosts do not emit a report.
+Run `cw trust ENV` (or `--output json`) on any cloud sandbox to inspect its runtime handler, isolation tier (`standard` or `confidential`), pinned image digests, and explicit warnings about what is and is not attested. Local VMs and trusted hosts do not emit a cloud trust report.
 
 ## What you still own
 

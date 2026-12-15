@@ -1,7 +1,7 @@
 ---
 title: Environments
-description: CLI reference for create, fork, ls, info, report, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup.
-updated: 2026-12-08
+description: CLI reference for create, fork, ls, info, trust, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup.
+updated: 2026-12-15
 weight: 2
 aliases: ["/cli/environments"]
 ---
@@ -62,13 +62,13 @@ Creates a direct ephemeral live fork of a running or suspended `standard` cloud 
 
 Stopped cloud Sandboxes fork from a disk snapshot (`cw --cloud snapshot create ENV` + `cw --cloud create --snapshot NAME`). Local VMs fork from a local checkpoint or snapshot (`cw create --local --checkpoint NAME` or `--snapshot NAME`).
 
-## cw ls, info, report
+## cw ls, info, trust
 
 ```sh
 cw ls [--type sandbox|host] [--state STATE] [--label KEY=VALUE]... [-a|--all] [--output json]   # alias: list
 cw ls ENV [--output json]
 cw info ENV
-cw report ENV                                    # isolation & digest evidence (cloud/host)
+cw trust ENV                                     # isolation & digest evidence (cloud/host)
 ```
 
 Lists all environments across placements (`›` marks `cw use`; `--all` includes destroyed cloud sandboxes). With `ENV`, lists sessions. If one location is unreachable, `cw ls` prints the rest, names the missing location, and exits non-zero.

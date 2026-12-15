@@ -159,7 +159,9 @@ pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> anyhow::Res
     Ok(())
 }
 
-fn read_private<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> anyhow::Result<T> {
+pub(crate) fn read_private<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> anyhow::Result<T> {
     use std::io::Read;
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -1002,7 +1004,7 @@ pub(crate) async fn handle_host_environment_command(
 ) -> anyhow::Result<bool> {
     let requested = match command {
         EnvCommand::Info(a) => a.environment.as_deref(),
-        EnvCommand::Report(a) => Some(a.environment.as_str()),
+        EnvCommand::Trust(a) => Some(a.environment.as_str()),
         EnvCommand::Start(EnvStartArgs { target: a, .. })
         | EnvCommand::Stop(a)
         | EnvCommand::Restart(a)
@@ -1037,7 +1039,7 @@ pub(crate) async fn handle_host_environment_command(
             };
             print_host_environment_info(&environment, a.output, attention.as_ref())?
         }
-        EnvCommand::Report(a) => {
+        EnvCommand::Trust(a) => {
             let report = serde_json::json!({"id":environment.id,"name":environment.name,
                 "type":"host","placement":"local","isolation":"trusted user execution",
                 "state":environment.state,"path":environment.path,

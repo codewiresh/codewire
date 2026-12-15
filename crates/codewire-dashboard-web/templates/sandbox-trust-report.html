@@ -46,5 +46,5 @@
     </dl>
   </section>
   {% endif %}
-  <p class="cw-field-help">Verify from the CLI: <code>cw report {% if !trust.environment_name.is_empty() %}{{ trust.environment_name }}{% else %}{{ trust.environment_id }}{% endif %}</code></p>
+  <p class="cw-field-help">Verify from the CLI: <code>cw trust {% if !trust.environment_name.is_empty() %}{{ trust.environment_name }}{% else %}{{ trust.environment_id }}{% endif %}</code></p>
 </div>

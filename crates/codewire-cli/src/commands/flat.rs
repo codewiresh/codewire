@@ -54,7 +54,7 @@ pub(crate) fn direct_environment_command(
         Command::Agent(args) => EnvCommand::Agent(args),
         Command::Daemon(args) => EnvCommand::Daemon(args),
         Command::Resize(args) => EnvCommand::Resize(args),
-        Command::Report(args) => EnvCommand::Report(args),
+        Command::Trust(args) => EnvCommand::Trust(args),
         Command::Extend(args) => EnvCommand::Extend(args),
         Command::Access(args) => EnvCommand::Access(args),
         Command::Share(args) => EnvCommand::Share(args),
@@ -521,7 +521,8 @@ pub(crate) fn retired_env_replacement(
         "upgrade" => "cw upgrade --vms".to_owned(),
         "logs" => format!("{prefix} logs{} --setup", quoted(rest)),
         "port" => retired_port_replacement(prefix, rest),
-        "agent" | "runtime" | "create" | "info" | "update" | "resize" | "report" | "stop"
+        "report" => format!("{prefix} trust{}", quoted(rest)),
+        "agent" | "runtime" | "create" | "info" | "update" | "resize" | "trust" | "stop"
         | "start" | "suspend" | "resume" | "restart" | "refresh-skills" | "rm" | "prune"
         | "nuke" | "cp" | "protect" | "unprotect" | "cancel-delete" | "extend" | "access"
         | "share" | "daemon" => {

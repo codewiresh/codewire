@@ -562,20 +562,52 @@ async fn try_handle_sandbox_wait_with(
     let Some((platform, self_ctx)) = sandbox_api_session_with(globals, env).await? else {
         return Ok(false);
     };
-    let Some(message_id) = args
+    if args.inbox {
+        anyhow::bail!(
+            "in-sandbox `cw wait --inbox` requires Phase 2 server-side `WaitMeshEvents` support"
+        );
+    }
+    let message_ids: Vec<String> = args
         .message
-        .as_deref()
-        .map(str::trim)
+        .iter()
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-    else {
+        .collect();
+    if message_ids.is_empty() {
         if args.session.is_some() || args.environment.is_some() || args.in_environment.is_some() {
             return Ok(false);
         }
         anyhow::bail!("inside a sandbox, specify `--message MESSAGE_ID` or `--session SESSION`");
-    };
+    }
+    if message_ids.len() > 1 && !args.any {
+        anyhow::bail!(
+            "pass --any to wait for multiple messages: `cw wait --any --message ID1 --message ID2`"
+        );
+    }
+    anyhow::ensure!(
+        message_ids.len() <= super::report_types::MAX_WAIT_ANY_MESSAGES,
+        "cannot wait on more than {} message IDs at once",
+        super::report_types::MAX_WAIT_ANY_MESSAGES
+    );
     let timeout = codewire_client::parse_duration(&args.timeout).unwrap_or(DEFAULT_WAIT_TIMEOUT);
     let client = build_platform_client(&platform)?;
-    let message = wait_for_mesh_message(&client, &self_ctx.org_id, message_id, timeout).await?;
+    if args.any || message_ids.len() > 1 {
+        let futures: Vec<_> = message_ids
+            .iter()
+            .map(|id| {
+                let client = client.clone();
+                let org_id = self_ctx.org_id.clone();
+                let id = id.clone();
+                Box::pin(async move { wait_for_mesh_message(&client, &org_id, &id, timeout).await })
+            })
+            .collect();
+        let (settled, _idx, _rest) = futures::future::select_all(futures).await;
+        let message = settled?;
+        render_mesh_message(&message, args.output)?;
+        return Ok(true);
+    }
+    let message =
+        wait_for_mesh_message(&client, &self_ctx.org_id, &message_ids[0], timeout).await?;
     render_mesh_message(&message, args.output)?;
     Ok(true)
 }
@@ -682,6 +714,11 @@ async fn try_handle_sandbox_inbox_with(
     if !targets_self_sandbox(explicit_env, &self_ctx, env) {
         anyhow::bail!(
             "a sandbox can only read its own inbox; use `cw wait --message MESSAGE_ID` to read a sent peer message"
+        );
+    }
+    if !args.ack.is_empty() || args.ack_all {
+        anyhow::bail!(
+            "in-sandbox `cw inbox --ack` / `--ack-all` requires Phase 2 server-side `AckSelfInbox` support"
         );
     }
     let client = build_platform_client(&platform)?;

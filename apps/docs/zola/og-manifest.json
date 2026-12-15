@@ -263,10 +263,10 @@
       "description": "version, install, upgrade, doctor, feedback, config and completion."
     },
     "/docs/reference/cli/environments": {
-      "file": "og/reference-cli-environments.53bff8289d.jpg",
-      "hash": "53bff8289d",
+      "file": "og/reference-cli-environments.fa40b1994c.jpg",
+      "hash": "fa40b1994c",
       "title": "Environments",
-      "description": "CLI reference for create, fork, ls, info, report, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup."
+      "description": "CLI reference for create, fork, ls, info, trust, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup."
     },
     "/docs/reference/cli/hosts": {
       "file": "og/reference-cli-hosts.853062b4a9.jpg",

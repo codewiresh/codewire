@@ -29,17 +29,23 @@ pub(super) mod host_control;
 mod host_mesh;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use host_mesh::*;
+mod mailbox;
 #[cfg(target_os = "linux")]
 mod native;
 mod native_host;
 mod noel;
+mod orchestration;
 mod pause;
 mod pi;
 pub(crate) use dispatch::{handle_inbox_command, handle_message_command};
+pub(crate) use orchestration::{
+    handle_report_command, handle_wait_any_messages, handle_wait_inbox,
+};
 #[cfg(target_os = "linux")]
 mod platform_control;
 pub(crate) mod platform_host;
 mod stream_events;
+mod terminal_verify;
 mod turn_failure;
 mod turn_heartbeat;
 use activity_lines::{claude_activity, codex_activity, codex_turn_outcome};

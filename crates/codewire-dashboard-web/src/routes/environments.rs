@@ -7090,7 +7090,7 @@ mod tests {
         assert!(html.contains("AMD SEV-SNP"));
         assert!(html.contains("VMPL 0 (report v5)"));
         assert!(html.contains("codewire-cpv-v2"));
-        assert!(html.contains("cw report keen-knoll"));
+        assert!(html.contains("cw trust keen-knoll"));
 
         let unverified = crate::view::EnvironmentTrustSummaryView {
             environment_id: "11111111-1111-4111-8111-111111111111".into(),

@@ -1121,6 +1121,30 @@ async fn moved(
         Ok(Some(_)) | Err(_) => Moved::No,
     }
 }
+pub(super) async fn wait_record_only(
+    globals: &Globals,
+    message: &str,
+    expected_environment: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<Option<MessageRecord>> {
+    if globals.placement == Some(EnvironmentPlacement::Local) {
+        return Ok(None);
+    }
+    let Some(location) = read_optional::<MessageLocation>(&location_path(message)?)? else {
+        return Ok(None);
+    };
+    let located = globals_for_message_placement(globals, EnvironmentPlacement::Platform);
+    let target_ref = expected_environment.unwrap_or(&location.environment_id);
+    let target = resolve_environment_session_target(&located, Some(target_ref)).await?;
+    let (org, env, client) = platform(&target)?;
+    anyhow::ensure!(
+        org == location.org_id && env == location.environment_id,
+        "selected platform or environment differs from saved managed message"
+    );
+    let record = await_location(&location, client, timeout, |r| r.state.is_terminal()).await?;
+    Ok(Some(record))
+}
+
 pub(super) async fn wait(
     globals: &Globals,
     message: &str,

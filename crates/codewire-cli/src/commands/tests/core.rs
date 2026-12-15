@@ -1949,11 +1949,11 @@ fn test_environment(id: &str, name: Option<&str>, state: &str) -> Environment {
 }
 
 #[test]
-fn env_report_command_parser_accepts_json_and_rejects_retired_names() {
-    let cli = Cli::try_parse_from(["cw", "report", "builder", "--output", "json"]).unwrap();
-    let (_, _, EnvCommand::Report(args)) = env_operation(cli)
+fn env_trust_command_parser_accepts_json_and_rejects_retired_names() {
+    let cli = Cli::try_parse_from(["cw", "trust", "builder", "--output", "json"]).unwrap();
+    let (_, _, EnvCommand::Trust(args)) = env_operation(cli)
     else {
-        panic!("expected env report command");
+        panic!("expected env trust command");
     };
     assert_eq!(args.environment, "builder");
     assert_eq!(args.output, OutputFormat::Json);

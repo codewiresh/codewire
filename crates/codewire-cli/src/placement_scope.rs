@@ -73,7 +73,7 @@ pub(crate) fn validate_placement_scope(
             | Command::Daemon(_)
             | Command::Resize(_)
             | Command::Label(_)
-            | Command::Report(_)
+            | Command::Trust(_)
             | Command::Extend(_)
             | Command::Access(_)
             | Command::Share(_)
@@ -94,7 +94,11 @@ pub(crate) fn validate_placement_scope(
     let reads = reads
         || matches!(
             command,
-            Command::Interrupt(_) | Command::Steer(_) | Command::Msg(_) | Command::Inbox(_)
+            Command::Interrupt(_)
+                | Command::Steer(_)
+                | Command::Msg(_)
+                | Command::Inbox(_)
+                | Command::Report(_)
         );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let reads = reads || matches!(command, Command::Proxy(_));

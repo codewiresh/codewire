@@ -93,6 +93,7 @@ const NOT_AN_ENVIRONMENT: &[&str] = &[
     // splits the argument.
     "msg positionals",
     "steer positionals",
+    "report positionals",
     // The hidden roles cw starts itself, given an ID by the process that runs
     // them; nobody types these.
     "__native-runner environment_id",
@@ -328,6 +329,7 @@ fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
         (&["send"], "session"),
         (&["wait"], "session"),
         (&["inbox"], "session"),
+        (&["report"], "session"),
         (&["run"], "parent"),
         // Credentials & profiles
         (&["credentials"], "profile"),

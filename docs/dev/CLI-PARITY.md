@@ -804,5 +804,5 @@ Classified from `--help` and one read-only probe with each flag; not walked.
 | This computer | `mesh`, `config`, `local-https`, `install` | `mesh`, `config` and `local-https` refuse both; `install` lists both in its help | local only: they configure this computer's `cw` |
 | Trusted host access | `control` | Needs `--environment`; not probed further | local only (Linux): grants on this host |
 | Environment runtime | `daemon`, `runtime`, `network` | Both accepted | both placements; not yet audited. `runtime info --local` with no local VM running prints a raw socket error ("Connect to existing native runtime publisher: filesystem operation failed for …/supervisor.sock …") |
-| Cloud environment evidence | `agent`, `report` | `--local` refused: "Cw agent requires a cloud environment", "`cw report` is available only for cloud environments" | cloud only for now; not yet audited |
+| Cloud environment evidence | `agent`, `trust` | `--local` refused: "Cw agent requires a cloud environment", "`cw trust` is available only for cloud environments" | cloud only for now; not yet audited |
 | Skills | `refresh-skills` | Help says local; `--cloud` also resolves a cloud environment | to audit |

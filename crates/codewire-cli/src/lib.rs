@@ -407,8 +407,8 @@ enum Command {
     )]
     Send(SendArgs),
     #[command(
-        about = "Wait for a session or managed message to finish",
-        long_about = "Wait for a session to finish, printing its output:\n  cw wait ENV --session SESSION\n  cw wait --session SESSION        (in the selected environment)\n\nWait for a managed message's result; its ID names its session:\n  cw wait --message MESSAGE_ID"
+        about = "Wait for a session, managed message(s), or unread inbox report",
+        long_about = "Wait for a session to finish, printing its output:\n  cw wait ENV --session SESSION\n  cw wait --session SESSION        (in the selected environment)\n\nWait for a managed message's result (or the first of several with --any):\n  cw wait --message MESSAGE_ID\n  cw wait --any --message ID1 --message ID2\n\nLevel-triggered wait for unread inbox reports (never mutates ack cursor):\n  cw wait --inbox [ENV] [--all] [--status blocked]"
     )]
     Wait(WaitArgs),
     #[command(
@@ -438,10 +438,16 @@ enum Command {
     Interrupt(SessionSelectorArgs),
     #[cfg(unix)]
     #[command(
-        about = "Show a managed conversation's messages and results",
-        long_about = "Show a managed agent conversation's messages and results:\n  cw inbox ENV --session SESSION\n\nA terminal session has no structured inbox; read it with `cw logs ENV --session SESSION` or `cw attach ENV --session SESSION`."
+        about = "Show an environment's inbox or a managed conversation's messages",
+        long_about = "Show unread reports and managed conversation messages in one environment:\n  cw inbox [ENV] --unread --all [--status blocked] [--from worker-b]\n  cw inbox [ENV] --ack MESSAGE_ID\n  cw inbox [ENV] --ack-all\n  cw inbox ENV --session SESSION\n\nReading with --unread never mutates the ack cursor; acknowledge explicitly with --ack or --ack-all."
     )]
     Inbox(InboxArgs),
+    #[cfg(unix)]
+    #[command(
+        about = "Push a passive status report into a coordinator's inbox",
+        long_about = "Push a passive status report into a coordinator's environment mailbox without interrupting its active turn or typing into its terminal:\n  cw report PEER --status done --meta pr=7712 \"PR ready for review\"\n  cw report --status blocked \"Waiting on CI runner\"\n\nFails fast with `target_offline` when the coordinator environment is not running; retry safely with the same `--request-id`."
+    )]
+    Report(ReportArgs),
     #[cfg(unix)]
     #[command(name = "_agent-driver", hide = true)]
     AgentDriver(AgentDriverArgs),
@@ -703,7 +709,7 @@ enum Command {
     )]
     Label(LabelArgs),
     #[command(about = "Show isolation, runtime, and trust evidence (cloud)")]
-    Report(EnvReportArgs),
+    Trust(EnvReportArgs),
     #[command(about = "Extend a cloud environment's TTL")]
     Extend(EnvExtendArgs),
     #[command(about = "Inspect or apply an environment access profile")]
@@ -1015,6 +1021,8 @@ where
             handle_inbox_command(&globals, args).await
         }
         #[cfg(unix)]
+        Command::Report(args) => handle_report_command(&globals, args).await,
+        #[cfg(unix)]
         Command::AgentDriver(args) => run_agent_driver(args).await,
         #[cfg(target_os = "linux")]
         Command::AgentControl(args) => run_agent_control(args).await,
@@ -1136,7 +1144,7 @@ where
         | Command::Agent(_)
         | Command::Daemon(_)
         | Command::Resize(_)
-        | Command::Report(_)
+        | Command::Trust(_)
         | Command::Extend(_)
         | Command::Access(_)
         | Command::Share(_)

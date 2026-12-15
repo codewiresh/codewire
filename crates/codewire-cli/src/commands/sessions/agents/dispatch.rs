@@ -195,11 +195,23 @@ async fn message_command(
     if !steer && args.turn_id.is_some() {
         anyhow::bail!("--turn-id applies only to `cw steer`");
     }
+    if steer && args.verify.is_some() {
+        anyhow::bail!("--verify applies only to terminal sessions via `cw msg`");
+    }
+    let verify_window = args
+        .verify
+        .as_deref()
+        .map(terminal_verify::parse_verify_window)
+        .transpose()?;
     let message = args.target();
     let (target, view) = message_session(globals, command, &message, args.output).await?;
     let text = message.text.as_str();
     let label = conversation_label(&target, &view);
     if is_managed_session(&view) {
+        anyhow::ensure!(
+            verify_window.is_none(),
+            "--verify applies only to terminal sessions; {label} is a managed conversation (use `cw wait --message ID`)"
+        );
         return deliver_managed(target, view, &args, text, steer, &label).await;
     }
     if steer {
@@ -209,6 +221,10 @@ async fn message_command(
         args.reply_to.is_none(),
         "--reply-to applies only to managed agent conversations; {label} is a terminal session"
     );
+    if let Some(window) = verify_window {
+        return write_terminal_message_verified(&target, &view, text, &label, window, args.output)
+            .await;
+    }
     write_terminal_message(&target, &view, text, &label, args.output).await
 }
 
@@ -389,6 +405,132 @@ async fn write_terminal_message(
     Ok(())
 }
 
+/// Writes the text and Enter once, then verifies post-Enter output growth
+/// across `verify_window`. Exits 0 on `active` and returns Err (exit 1) on
+/// unverified or write failure, always emitting `"written"` and a do-not-retry
+/// warning whenever input reached the terminal.
+async fn write_terminal_message_verified(
+    target: &EnvironmentSessionTarget,
+    view: &EnvironmentSessionView,
+    text: &str,
+    label: &str,
+    verify_window: Duration,
+    output: OutputFormat,
+) -> anyhow::Result<()> {
+    let message = terminal_message_bytes(text, view.pty)?;
+    anyhow::ensure!(
+        session_running(view),
+        "session {label} is {}; it cannot receive input. Start it with `cw restart {} --session {}`",
+        view.state.to_ascii_lowercase(),
+        environment_name(target),
+        session_name(view)
+    );
+    let (environment, session) = (environment_name(target), session_name(view));
+    let outcome = match terminal_verify::verify_terminal_message_with(
+        message,
+        view.pty,
+        TERMINAL_ENTER_DELAY,
+        verify_window,
+        terminal_verify::VERIFY_POLL_INTERVAL,
+        |data| target.send_input(&view.session_id, data),
+        || async {
+            let latest = target.get(&view.session_id).await?;
+            Ok(terminal_verify::SessionObservation::from_view(&latest))
+        },
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if matches!(output, OutputFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "delivery": "terminal",
+                        "environment": environment,
+                        "session": view.name,
+                        "session_id": view.session_id,
+                        "written": false,
+                        "submitted": false,
+                        "verified": false,
+                        "activity": "no_output",
+                        "output_delta_bytes": 0,
+                        "error": format!("{error:#}"),
+                    }))?
+                );
+            }
+            return Err(anyhow::anyhow!(
+                "the write to {label} was not confirmed ({error:#}); it may or may not have reached the terminal and was not retried. Check with `cw attach {environment} --session {session}` before resending."
+            ));
+        }
+    };
+
+    let verified = outcome.is_verified();
+    match output {
+        OutputFormat::Json => {
+            let mut payload = json!({
+                "delivery": "terminal",
+                "environment": environment,
+                "session": view.name,
+                "session_id": view.session_id,
+                "written": outcome.written,
+                "submitted": outcome.submitted,
+                "verified": verified,
+                "activity": outcome.activity,
+                "output_delta_bytes": outcome.output_delta_bytes,
+                "post_enter_delta_bytes": outcome.post_enter_delta_bytes,
+                "verify_window_ms": outcome.verify_window_ms,
+            });
+            if !verified && outcome.written {
+                payload["warning"] = json!(terminal_verify::DO_NOT_RETRY_WARNING);
+            }
+            if let Some(err) = &outcome.enter_error {
+                payload["enter_error"] = json!(err);
+            }
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        OutputFormat::Text if verified => {
+            let style = Capabilities::from_process(OutputMode::Text).stdout_style();
+            println!(
+                "{} Sent to terminal {label} ({}, +{} B output).",
+                style.status(Status::Done),
+                outcome.activity.as_str(),
+                outcome.output_delta_bytes,
+            );
+        }
+        OutputFormat::Text => {}
+    }
+
+    if verified {
+        return Ok(());
+    }
+    if let Some(enter_err) = outcome.enter_error {
+        let err = anyhow::anyhow!(
+            "text was written to {label} but Enter was not confirmed ({enter_err}); {}",
+            terminal_verify::DO_NOT_RETRY_WARNING
+        );
+        return Err(match output {
+            OutputFormat::Text => {
+                with_next_step(err, format!("cw attach {environment} --session {session}"))
+            }
+            OutputFormat::Json => err,
+        });
+    }
+    let err = anyhow::anyhow!(
+        "terminal session {label} remained unverified ({}, +{} B output within {}ms); {}",
+        outcome.activity.as_str(),
+        outcome.output_delta_bytes,
+        outcome.verify_window_ms,
+        terminal_verify::DO_NOT_RETRY_WARNING,
+    );
+    Err(match output {
+        OutputFormat::Text => {
+            with_next_step(err, format!("cw logs {environment} --session {session}"))
+        }
+        OutputFormat::Json => err,
+    })
+}
+
 /// The existing managed delivery for each placement.
 async fn deliver_managed(
     target: EnvironmentSessionTarget,
@@ -509,6 +651,9 @@ pub(super) fn format_managed_message(id: &str, state: Option<&str>, label: &str)
 }
 
 pub(crate) async fn handle_inbox_command(globals: &Globals, args: InboxArgs) -> anyhow::Result<()> {
+    if orchestration::inbox_uses_orchestration_mode(&args) {
+        return orchestration::handle_inbox_extended(globals, args).await;
+    }
     let selection = select_session(
         "inbox",
         args.environment.clone(),

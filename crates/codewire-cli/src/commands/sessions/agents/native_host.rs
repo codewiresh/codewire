@@ -842,6 +842,41 @@ async fn wait_record(
     }
 }
 
+pub(super) async fn wait_record_only(
+    globals: &Globals,
+    message_id: &str,
+    expected_environment: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<Option<(MessageRecord, WaitEnd)>> {
+    if globals.placement == Some(EnvironmentPlacement::Platform) {
+        return Ok(None);
+    }
+    let Some(location) = read_optional::<MessageLocation>(&location_path(message_id)?)? else {
+        return Ok(None);
+    };
+    if location.version != 1 || location.message_id != message_id {
+        anyhow::bail!("native message index identity is invalid");
+    }
+    canonical_uuid(&location.environment_id)?;
+    canonical_uuid(&location.driver_id)?;
+    let located = globals_for_message_placement(globals, EnvironmentPlacement::Local);
+    let target_ref = expected_environment.unwrap_or(&location.environment_id);
+    let target = resolve_environment_session_target(&located, Some(target_ref)).await?;
+    let guest = Guest::admit_retained(target, location.executable).await?;
+    if guest.id != location.environment_id {
+        anyhow::bail!("the managed message environment was replaced");
+    }
+    let (record, end) = wait_record(&guest, &location.driver_id, message_id, timeout).await?;
+    if location
+        .session_id
+        .as_ref()
+        .is_some_and(|id| record.target_session_id != *id)
+    {
+        anyhow::bail!("managed message session identity changed");
+    }
+    Ok(Some((record, end)))
+}
+
 pub(super) async fn wait(
     globals: &Globals,
     message_id: &str,

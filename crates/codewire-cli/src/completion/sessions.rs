@@ -31,6 +31,7 @@ const ENV_POSITIONAL_COMMANDS: &[&str] = &[
     "send",
     "wait",
     "inbox",
+    "report",
 ];
 
 /// Flags on session commands that take a separate following value token.
@@ -49,6 +50,11 @@ const VALUE_FLAGS: &[&str] = &[
     "--reply-to",
     "--turn-id",
     "--request-id",
+    "--status",
+    "--meta",
+    "--from",
+    "--ack",
+    "--limit",
     "--expected-launch-generation",
     "--cleanup-request-id",
     "--key",

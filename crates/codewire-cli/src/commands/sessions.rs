@@ -832,12 +832,38 @@ pub(crate) fn send_request(args: &SendArgs) -> anyhow::Result<SendRequest> {
     Ok(SendRequest { selection, data })
 }
 
-/// The session `cw wait` follows; `--message` alone names its own.
+/// The session `cw wait` follows; `--message` names its own and `--inbox`
+/// targets an environment inbox.
 pub(crate) fn wait_selection(args: &WaitArgs) -> anyhow::Result<Option<SessionSelector>> {
-    if let Some(message) = &args.message {
+    if args.inbox {
         anyhow::ensure!(
             args.session.is_none() && args.retired_session.is_empty(),
-            "a message ID already names its session; run `cw wait --message {message}` without --session"
+            "--inbox waits on an environment inbox; run `cw wait --inbox` without --session"
+        );
+        anyhow::ensure!(
+            args.message.is_empty() && !args.any,
+            "--inbox cannot be combined with --message or --any"
+        );
+        let _ = flat::select_environment(
+            "wait",
+            args.environment.clone(),
+            args.in_environment.clone(),
+            &[],
+        )?;
+        return Ok(None);
+    }
+    if args.any && args.message.is_empty() {
+        anyhow::bail!("--any requires at least one `--message ID`");
+    }
+    if !args.message.is_empty() {
+        anyhow::ensure!(
+            args.message.len() == 1 || args.any,
+            "pass --any to wait for multiple messages: `cw wait --any --message ID1 --message ID2`"
+        );
+        anyhow::ensure!(
+            args.session.is_none() && args.retired_session.is_empty(),
+            "a message ID already names its session; run `cw wait --message {}` without --session",
+            args.message[0]
         );
         // Validate that positional ENV and --in ENV are not both specified.
         let _ = flat::select_environment(
@@ -1098,7 +1124,13 @@ pub(crate) async fn handle_wait_command(globals: &Globals, args: WaitArgs) -> an
     if timeout.is_zero() {
         anyhow::bail!("wait timeout must be greater than zero");
     }
-    if let Some(message) = args.message {
+    if args.inbox {
+        #[cfg(unix)]
+        return agents::handle_wait_inbox(globals, &args, timeout).await;
+        #[cfg(not(unix))]
+        anyhow::bail!("inbox waiting currently requires Linux or macOS");
+    }
+    if !args.message.is_empty() {
         let expected_environment = flat::select_environment(
             "wait",
             args.environment.clone(),
@@ -1106,21 +1138,33 @@ pub(crate) async fn handle_wait_command(globals: &Globals, args: WaitArgs) -> an
             &[],
         )?;
         #[cfg(unix)]
-        return agents::wait_agent_message(
-            globals,
-            &message,
-            expected_environment.as_deref(),
-            timeout,
-            args.output,
-        )
-        .await;
+        {
+            if args.any || args.message.len() > 1 {
+                return agents::handle_wait_any_messages(
+                    globals,
+                    &args.message,
+                    expected_environment.as_deref(),
+                    timeout,
+                    args.output,
+                )
+                .await;
+            }
+            return agents::wait_agent_message(
+                globals,
+                &args.message[0],
+                expected_environment.as_deref(),
+                timeout,
+                args.output,
+            )
+            .await;
+        }
         #[cfg(not(unix))]
         {
             let _ = expected_environment;
             anyhow::bail!("managed message waiting currently requires Linux or macOS");
         }
     }
-    let selection = selection.context("wait needs --session or --message")?;
+    let selection = selection.context("wait needs --session, --message, or --inbox")?;
     let (target, initial) = resolve_selected_session(globals, &selection.values()).await?;
     let future = async {
         let mut offset = 0;

@@ -352,7 +352,7 @@ pub(crate) async fn handle_env_command(
 
 fn platform_only_command_name(command: &EnvCommand) -> &'static str {
     match command {
-        EnvCommand::Report(_) => "report",
+        EnvCommand::Trust(_) => "trust",
         EnvCommand::Prune(_) => "prune",
         EnvCommand::Nuke(_) => "nuke",
         EnvCommand::Protect(_) => "protect",
@@ -628,7 +628,7 @@ async fn handle_platform_env_command_with_created(
         EnvCommand::Info(args) => {
             info::platform_info(globals, &environment_client, &org_id, args).await?;
         }
-        EnvCommand::Report(args) => {
+        EnvCommand::Trust(args) => {
             let environment_id =
                 resolve_environment_id(&environment_client, &org_id, &args.environment).await?;
             let report = environment_client

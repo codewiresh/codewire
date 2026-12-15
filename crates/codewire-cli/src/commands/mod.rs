@@ -92,9 +92,11 @@ pub(crate) use proxy::{ProxyArgs, handle_proxy_command};
 mod labels;
 pub(crate) use labels::{LabelArgs, handle_label};
 pub(crate) mod mesh_peer;
+pub(crate) mod report_types;
 mod rex;
 mod run_args;
 mod servers;
+pub(crate) use report_types::ReportStatus;
 pub(crate) use rex::{RexState, RexStatus, handle_setup_rex_command, refresh_rex_selection};
 pub(crate) use run_args::EnvironmentRunArgs;
 pub(crate) use servers::*;
@@ -756,7 +758,7 @@ pub(crate) enum EnvCommand {
     Info(EnvInfoArgs),
     Update(EnvUpdateArgs),
     Resize(EnvResizeArgs),
-    Report(EnvReportArgs),
+    Trust(EnvReportArgs),
     Stop(EnvTargetArgs),
     Start(EnvStartArgs),
     Suspend(EnvTargetArgs),
@@ -1006,7 +1008,7 @@ pub(crate) struct EnvResizeArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct EnvReportArgs {
-    #[arg(value_name = "ID_OR_NAME")]
+    #[arg(value_name = "ID_OR_NAME", help = "Environment name or ID")]
     environment: String,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
@@ -1911,9 +1913,42 @@ pub(crate) struct WaitArgs {
     pub(crate) session: Option<String>,
     #[arg(
         long,
-        help = "Wait for a managed message's terminal result; the ID alone names its session"
+        value_name = "MESSAGE_ID",
+        action = clap::ArgAction::Append,
+        help = "Wait for a managed message's terminal result (repeatable with --any; max 32)"
     )]
-    pub(crate) message: Option<String>,
+    pub(crate) message: Vec<String>,
+    #[arg(
+        long,
+        help = "With multiple --message IDs, return as soon as the first message settles"
+    )]
+    pub(crate) any: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["session", "message", "any"],
+        help = "Level-triggered wait for unread entries in the target environment's inbox (never mutates ack cursor)"
+    )]
+    pub(crate) inbox: bool,
+    #[arg(
+        long,
+        requires = "inbox",
+        help = "With --inbox, also wake on unread managed session messages in this environment"
+    )]
+    pub(crate) all: bool,
+    #[arg(
+        long,
+        requires = "inbox",
+        value_enum,
+        help = "With --inbox, only wake on reports with this status"
+    )]
+    pub(crate) status: Option<ReportStatus>,
+    #[arg(
+        long,
+        requires = "inbox",
+        value_name = "PEER",
+        help = "With --inbox, only wake on reports from this peer"
+    )]
+    pub(crate) from: Option<String>,
     #[arg(
         long,
         default_value = "30m",
@@ -1960,11 +1995,64 @@ pub(crate) struct AgentMessageArgs {
     pub(crate) terminal: bool,
     #[arg(long, help = "Wait for the Mesh message reply before returning")]
     pub(crate) wait: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "5s",
+        value_name = "DURATION",
+        help = "For terminal sessions, verify output grows after Enter (default: 5s; override with --verify=10s)"
+    )]
+    pub(crate) verify: Option<String>,
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
     pub(crate) output: OutputFormat,
 }
 
-/// `cw inbox [ENV|--in ENV] --session SESSION`.
+/// `cw report [PEER|--in ENV] --status STATUS [--meta KEY=VALUE]... TEXT…`.
+#[derive(Debug, Args)]
+pub(crate) struct ReportArgs {
+    #[arg(
+        value_name = "ENV_AND_TEXT",
+        help = "[PEER] TEXT: target coordinator/environment (default: parent or selected environment), then report text"
+    )]
+    pub(crate) positionals: Vec<String>,
+    #[arg(
+        long = "in",
+        value_name = "ENV",
+        help = "Target coordinator environment name or ID (same as PEER)"
+    )]
+    pub(crate) in_environment: Option<String>,
+    #[arg(
+        long,
+        value_name = "SESSION",
+        help = "Optional target session scope inside the coordinator environment"
+    )]
+    pub(crate) session: Option<String>,
+    #[arg(long, value_enum, help = "Structured status of this passive report")]
+    pub(crate) status: ReportStatus,
+    #[arg(
+        long = "meta",
+        value_name = "KEY=VALUE",
+        action = clap::ArgAction::Append,
+        help = "Structured metadata pair (repeatable; <= 16 keys, key <= 64B [a-z0-9_.-], value <= 512B, total <= 4 KiB)"
+    )]
+    pub(crate) meta: Vec<String>,
+    #[arg(
+        long,
+        value_name = "PEER",
+        help = "Override sender peer label (defaults to $CW_ENVIRONMENT or local)"
+    )]
+    pub(crate) from: Option<String>,
+    #[arg(
+        long,
+        help = "Idempotency request UUID for safe retry after target_offline"
+    )]
+    pub(crate) request_id: Option<String>,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
+    pub(crate) output: OutputFormat,
+}
+
+/// `cw inbox [ENV|--in ENV] [--session SESSION | --all] [--unread] [--ack ID | --ack-all]`.
 #[derive(Debug, Args)]
 pub(crate) struct InboxArgs {
     #[arg(
@@ -1983,6 +2071,37 @@ pub(crate) struct InboxArgs {
     pub(crate) in_environment: Option<String>,
     #[arg(long, value_name = "SESSION", help = "The session whose inbox to show")]
     pub(crate) session: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "session",
+        help = "Show passive reports and all managed session messages in this one environment"
+    )]
+    pub(crate) all: bool,
+    #[arg(
+        long,
+        help = "Show only unacknowledged entries (never mutates ack cursor)"
+    )]
+    pub(crate) unread: bool,
+    #[arg(long, value_enum, help = "Filter reports by structured status")]
+    pub(crate) status: Option<ReportStatus>,
+    #[arg(long, value_name = "PEER", help = "Filter entries by sender peer")]
+    pub(crate) from: Option<String>,
+    #[arg(
+        long,
+        value_name = "MESSAGE_ID",
+        action = clap::ArgAction::Append,
+        conflicts_with = "ack_all",
+        help = "Explicitly acknowledge one or more inbox entry IDs (out-of-order supported)"
+    )]
+    pub(crate) ack: Vec<String>,
+    #[arg(
+        long,
+        conflicts_with = "ack",
+        help = "Advance the ack cursor monotonically across all currently visible inbox entries"
+    )]
+    pub(crate) ack_all: bool,
+    #[arg(long, help = "Maximum number of entries to show (1–100; default 20)")]
+    pub(crate) limit: Option<usize>,
     #[arg(long, help = "Exact positive member session generation")]
     pub(crate) expected_launch_generation: Option<u64>,
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
