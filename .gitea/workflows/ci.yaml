@@ -951,6 +951,7 @@ jobs:
       archive_packages_2_sha256: ${{ steps.publish.outputs.archive_packages_2_sha256 }}
       archive_packages_3_sha256: ${{ steps.publish.outputs.archive_packages_3_sha256 }}
       archive_packages_4_sha256: ${{ steps.publish.outputs.archive_packages_4_sha256 }}
+      archive_features_workspace_sha256: ${{ steps.publish.outputs.archive_features_workspace_sha256 }}
       archive_database_sha256: ${{ steps.publish.outputs.archive_database_sha256 }}
       archive_services_sha256: ${{ steps.publish.outputs.archive_services_sha256 }}
       database_sha256: ${{ steps.publish.outputs.database_sha256 }}
@@ -1454,6 +1455,7 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.rust_features_expected == 'true' }}
         env:
           ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.features_sha256 }}
+          FEATURES_WORKSPACE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_features_workspace_sha256 || needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
         run: |
@@ -1463,7 +1465,7 @@ jobs:
           trap 'rm -f "$out_a" "$out_b"' EXIT
           GITHUB_OUTPUT="$out_a" scripts/ci/setup/fetch-test-archive.sh --or-build "$ARCHIVE_SHA256" "$tmp_root/features.tar"
           if grep -qx 'ready=true' "$out_a"; then
-            GITHUB_OUTPUT="$out_b" scripts/ci/setup/fetch-test-archive.sh --or-build "$COMPILE_ARCHIVE_SHA256" "$tmp_root/features-workspace.tar.zst"
+            GITHUB_OUTPUT="$out_b" scripts/ci/setup/fetch-test-archive.sh --or-build "$FEATURES_WORKSPACE_ARCHIVE_SHA256" "$tmp_root/features-workspace.tar.zst"
             cat "$out_b" >> "$GITHUB_OUTPUT"
           else
             cat "$out_a" >> "$GITHUB_OUTPUT"

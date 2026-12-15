@@ -192,7 +192,12 @@ class SliceWriter:
         assert self.proc.stdin is not None
         self.stream = self.proc.stdin
 
-    def write_bytes_member(self, info: tarfile.TarInfo, data: bytes) -> None:
+    def _normalized_header(self, info: tarfile.TarInfo, size: int | None = None) -> tarfile.TarInfo:
+        # Build a clean header without stale PAX/GNU-sparse metadata. Python's
+        # tarfile.extractfile() streams the logical expanded bytes of any
+        # regular (including GNUTYPE_SPARSE) member, so emitting a normal
+        # REGTYPE GNU-format header matches cargo-nextest's tar crate and never
+        # triggers "sparse entry type listed but not GNU header" (#7909).
         header = tarfile.TarInfo(info.name)
         header.mode = info.mode
         header.uid = info.uid
@@ -200,16 +205,29 @@ class SliceWriter:
         header.uname = info.uname
         header.gname = info.gname
         header.mtime = info.mtime
+        header.linkname = info.linkname
+        header.devmajor = info.devmajor
+        header.devminor = info.devminor
+        if info.isfile() or info.type == tarfile.GNUTYPE_SPARSE:
+            header.type = tarfile.REGTYPE
+            header.size = info.size if size is None else size
+        else:
+            header.type = info.type
+            header.size = 0 if size is None else size
+        return header
+
+    def write_bytes_member(self, info: tarfile.TarInfo, data: bytes) -> None:
+        header = self._normalized_header(info, size=len(data))
         header.type = tarfile.REGTYPE
-        header.size = len(data)
-        self.stream.write(header.tobuf(format=tarfile.PAX_FORMAT))
+        self.stream.write(header.tobuf(format=tarfile.GNU_FORMAT))
         self.stream.write(data)
         rem = len(data) % 512
         if rem:
             self.stream.write(b"\0" * (512 - rem))
 
     def write_header(self, info: tarfile.TarInfo) -> None:
-        self.stream.write(info.tobuf(format=tarfile.PAX_FORMAT))
+        header = self._normalized_header(info)
+        self.stream.write(header.tobuf(format=tarfile.GNU_FORMAT))
 
     def finish(self) -> None:
         self.stream.write(b"\0" * 1024)

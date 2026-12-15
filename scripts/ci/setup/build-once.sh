@@ -779,6 +779,13 @@ emit_slim_default_archives() {
       "$out/archive_packages_4.tar.zst=@shard:4/4"
     )
   fi
+  # Rust / transport feature graphs reads only codewire-cli-bin (host-interface
+  # refusal) and codewire-daemon (stock gh ingress) from the default-feature
+  # workspace archive; give it its own slim slice so full-workspace runs never
+  # upload or download the 2.5 GiB archive.tar.zst (#7909).
+  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ] && [[ "$selection" == *'|rust|'* ]]; then
+    slice_specs+=("$out/archive_features_workspace.tar.zst=codewire-cli-bin,codewire-daemon")
+  fi
   local -a db_pkgs=(
     codewire-billing codewire-credential-service codewire-mesh
     codewire-orchestration codewire-orchestration-core codewire-orchestration-worker codewire-platform-credentials
@@ -830,6 +837,14 @@ emit_slim_default_archives() {
   [ "${#slice_specs[@]}" -gt 0 ] || return 0
   phase 'slim default archives' python3 -I "$ROOT/scripts/ci/setup/slice-nextest-archive.py" \
     "$out/archive.tar.zst" "${slice_specs[@]}"
+  # On a full-workspace run where every selected consumer of archive.tar.zst
+  # received its own slim slice, keep archive_sha256 as the publish receipt
+  # (COMPILE_ARCHIVE_SHA256) and drop the unused 2.5 GiB archive.tar.zst so we
+  # cut archive-store upload time and bandwidth in half (#7909).
+  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
+    sha256sum "$out/archive.tar.zst" | cut -d' ' -f1 > "$out/.archive-sha256"
+    rm -f -- "$out/archive.tar.zst"
+  fi
 }
 
 leg_archive() {
@@ -1385,6 +1400,15 @@ publish() {
       echo "${name}_sha256=$digest" >> "$GITHUB_OUTPUT"
     fi
   done
+  # When a full-workspace build retired the unused archive.tar.zst upload in
+  # favor of per-consumer slim slices, still emit archive_sha256 so downstream
+  # jobs keep COMPILE_ARCHIVE_SHA256 as their compile-outputs receipt (#7909).
+  if [ ! -f "$out/archive.tar.zst" ] && [ -f "$out/.archive-sha256" ]; then
+    digest="$(cat "$out/.archive-sha256")"
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      echo "archive_sha256=$digest" >> "$GITHUB_OUTPUT"
+    fi
+  fi
 }
 
 checks() {

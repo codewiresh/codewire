@@ -758,7 +758,7 @@ cat > "$work/legs-archive/target/nextest/cargo-metadata.json" <<'JSON'
   {"id":"path+file:///ws/orch#codewire-orchestration@0.1.0","name":"codewire-orchestration"},
   {"id":"path+file:///ws/core#codewire-server-core@0.1.0","name":"codewire-server-core"},
   {"id":"path+file:///ws/idp#codewire-idp@0.1.0","name":"codewire-idp"},
-  {"id":"path+file:///ws/cli#codewire-cli@0.1.0","name":"codewire-cli"}
+  {"id":"path+file:///ws/cli-bin#codewire-cli-bin@0.1.0","name":"codewire-cli-bin"}
 ]}
 JSON
 cat > "$work/legs-archive/target/nextest/binaries-metadata.json" <<'JSON'
@@ -766,13 +766,13 @@ cat > "$work/legs-archive/target/nextest/binaries-metadata.json" <<'JSON'
   "target-directory":"/ws/target",
   "non-test-binaries":{
     "path+file:///ws/orch#codewire-orchestration@0.1.0":[{"name":"orch-bin","kind":"bin-exe","path":"debug/orch-bin"}],
-    "path+file:///ws/cli#codewire-cli@0.1.0":[{"name":"cw","kind":"bin-exe","path":"debug/cw"}]
+    "path+file:///ws/cli-bin#codewire-cli-bin@0.1.0":[{"name":"cw","kind":"bin-exe","path":"debug/cw"}]
   }
 },"rust-binaries":{
   "codewire-orchestration":{"binary-id":"codewire-orchestration","package-id":"path+file:///ws/orch#codewire-orchestration@0.1.0","binary-path":"/ws/target/debug/deps/orch-111"},
   "codewire-server-core":{"binary-id":"codewire-server-core","package-id":"path+file:///ws/core#codewire-server-core@0.1.0","binary-path":"/ws/target/debug/deps/core-222"},
   "codewire-idp":{"binary-id":"codewire-idp","package-id":"path+file:///ws/idp#codewire-idp@0.1.0","binary-path":"/ws/target/debug/deps/idp-333"},
-  "codewire-cli":{"binary-id":"codewire-cli","package-id":"path+file:///ws/cli#codewire-cli@0.1.0","binary-path":"/ws/target/debug/deps/cli-444"}
+  "codewire-cli-bin":{"binary-id":"codewire-cli-bin","package-id":"path+file:///ws/cli-bin#codewire-cli-bin@0.1.0","binary-path":"/ws/target/debug/deps/cli-444"}
 }}
 JSON
 printf 'orch-test' > "$work/legs-archive/target/debug/deps/orch-111"
@@ -805,11 +805,14 @@ legs_build() {
     "$SCRIPT" build "$work/legs-out" > "$work/legs.log" 2>&1
 }
 LEGS_SELECTION='|rust|' LEGS_BESIDE=features legs_build ok || fail "a cold build failed: $(cat "$work/legs.log")"
-# The archive leg hands on the archive cargo-nextest wrote, byte for byte.
-# The builds write no debug information, so nothing unpacks it, strips its
-# binaries and packs it again: that took 121-160 s of the leg (infra#1534).
-cmp -s "$work/legs-bin/archive.tar.zst" "$work/legs-out/archive.tar.zst" ||
-  fail 'the archive leg changed the archive cargo-nextest wrote'
+# On a full-workspace build with slim slices, leg_archive records the exact
+# SHA-256 of the archive cargo-nextest wrote (without stripping or repacking,
+# infra#1534) in .archive-sha256 and retires the unused full archive.tar.zst
+# in favor of the per-consumer slim slices (#7909).
+[ "$(cat "$work/legs-out/.archive-sha256")" = "$(sha256sum "$work/legs-bin/archive.tar.zst" | cut -d' ' -f1)" ] ||
+  fail 'the archive leg did not record the exact cargo-nextest archive digest'
+[ ! -f "$work/legs-out/archive.tar.zst" ] ||
+  fail 'the archive leg kept the unused full archive.tar.zst after emitting slim slices'
 # Every leg runs at once, the archive and the feature graphs here, and both
 # take their compilers from the one jobserver.
 at() { sed -n "s/^$1 //p" "$work/legs-state/times"; }
@@ -1016,11 +1019,17 @@ legs_build ok || fail "a build without the Rust checks failed: $(cat "$work/legs
 rm -rf "$work/store3"; mkdir -p "$work/store3/v1/archives"
 ARCHIVE_STORE_URL="file://$work/store3" LEGS_SELECTION='|rust|' LEGS_BESIDE=features legs_build ok ||
   fail "a build with an archive store failed: $(cat "$work/legs.log")"
-early_digest="$(sha256sum "$work/legs-out/archive.tar.zst" | cut -d' ' -f1)"
-grep -q "^archive.tar.zst $early_digest " "$work/legs-out/.published" || fail 'the archive leg did not record its upload'
-cmp -s "$work/legs-out/archive.tar.zst" "$work/store3/v1/archives/$early_digest" ||
+early_digest="$(sha256sum "$work/legs-out/archive_packages_1.tar.zst" | cut -d' ' -f1)"
+grep -q "^archive_packages_1.tar.zst $early_digest " "$work/legs-out/.published" || fail 'the archive leg did not record its upload'
+cmp -s "$work/legs-out/archive_packages_1.tar.zst" "$work/store3/v1/archives/$early_digest" ||
   fail 'the archive leg did not upload its output as it finished'
-grep -q "^build-once: published archive $early_digest " "$work/legs.log" || fail 'the early upload was not reported'
+grep -q "^build-once: published archive_packages_1 $early_digest " "$work/legs.log" || fail 'the early upload was not reported'
+[ ! -f "$work/legs-out/archive.tar.zst" ] || fail 'unused full archive.tar.zst was not retired on slim workspace build'
+pub_out="$work/store3-pub-out"
+ARCHIVE_STORE_URL="file://$work/store3" GITHUB_OUTPUT="$pub_out" "$SCRIPT" publish "$work/legs-out" >/dev/null ||
+  fail 'publish failed after slim workspace build'
+grep -qx "archive_sha256=$(cat "$work/legs-out/.archive-sha256")" "$pub_out" ||
+  fail "publish did not emit archive_sha256 from .archive-sha256: $(cat "$pub_out")"
 
 # When database and service families are selected on a workspace build,
 # leg_archive slices slim default-feature archives directly from archive.tar.zst
@@ -1032,7 +1041,7 @@ ARCHIVE_STORE_URL="file://$work/store4" LEGS_SELECTION='|valid:v3|rust|database|
   fail "a build with slim default archives failed: $(cat "$work/legs.log")"
 [ "$(wc -l < "$work/legs-state/calls")" -eq 1 ] ||
   fail "slim default archives invoked cargo again ($(wc -l < "$work/legs-state/calls") calls)"
-for slim in archive_packages_1 archive_packages_2 archive_packages_3 archive_packages_4 archive_database archive_services; do
+for slim in archive_packages_1 archive_packages_2 archive_packages_3 archive_packages_4 archive_features_workspace archive_database archive_services; do
   [ -f "$work/legs-out/$slim.tar.zst" ] || fail "leg_archive did not write $slim.tar.zst"
   slim_digest="$(sha256sum "$work/legs-out/$slim.tar.zst" | cut -d' ' -f1)"
   grep -q "^$slim.tar.zst $slim_digest " "$work/legs-out/.published" ||
@@ -1040,6 +1049,11 @@ for slim in archive_packages_1 archive_packages_2 archive_packages_3 archive_pac
   cmp -s "$work/legs-out/$slim.tar.zst" "$work/store4/v1/archives/$slim_digest" ||
     fail "leg_archive did not upload $slim.tar.zst to the archive store"
 done
+feat_members="$(tar --zstd -tf "$work/legs-out/archive_features_workspace.tar.zst")"
+echo "$feat_members" | grep -qx 'target/debug/deps/cli-444' || fail 'archive_features_workspace missing cli-bin test binary'
+echo "$feat_members" | grep -qx 'target/debug/cw' || fail 'archive_features_workspace missing cw non-test binary'
+! echo "$feat_members" | grep -qx 'target/debug/deps/orch-111' || fail 'archive_features_workspace kept unrelated orchestration test binary'
+! echo "$feat_members" | grep -qx 'target/debug/deps/idp-333' || fail 'archive_features_workspace kept unrelated idp test binary'
 all_pkg_bins=""
 for shard in 1 2 3 4; do
   shard_bins="$(tar --zstd -xOf "$work/legs-out/archive_packages_${shard}.tar.zst" target/nextest/binaries-metadata.json | python3 -c 'import json,sys; print("\n".join(sorted(json.load(sys.stdin)["rust-binaries"])))')"
@@ -1233,7 +1247,7 @@ attempts="$(sed -n 's/^attempts=//p' "$work/http-state/stats" 2>/dev/null || tru
   cat "$work/http-state/stats" "$work/legs.log" >&2 || true
   fail "upload_output did not retry HTTP 507 (peak=${peak:-empty} attempts=${attempts:-empty})"
 }
-for name in archive archive_packages_1 archive_packages_2 archive_packages_3 archive_packages_4 archive_database archive_services; do
+for name in archive_packages_1 archive_packages_2 archive_packages_3 archive_packages_4 archive_features_workspace archive_database archive_services; do
   digest="$(sha256sum "$work/legs-out/$name.tar.zst" | cut -d' ' -f1)"
   [ -f "$work/http-state/store/$digest" ] || fail "$name was not stored after parallel upload + 507 retry"
   grep -q "^$name.tar.zst $digest " "$work/legs-out/.published" || fail "$name was not recorded in .published"
