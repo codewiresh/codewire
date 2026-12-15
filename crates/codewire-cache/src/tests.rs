@@ -399,6 +399,19 @@ async fn github_oidc_and_sandbox_cloud_and_local_tokens_work() -> anyhow::Result
     assert_eq!(sb_tok["write_scope"], json!("sandbox/env-123"));
     assert_eq!(sb_tok["read_scopes"], json!(["sandbox/env-123", "main"]));
 
+    // sccache 0.17.0 (opendal webdav) issues MKCOL on the bare root `/v1/webdav/`
+    // during its startup write check before writing `.sccache_check`.
+    let sb_bearer = sb_tok["token"].as_str().unwrap();
+    for root_uri in ["/v1/webdav", "/v1/webdav/"] {
+        let mkcol_req = Request::builder()
+            .method("MKCOL")
+            .uri(root_uri)
+            .header("authorization", format!("Bearer {sb_bearer}"))
+            .body(Body::empty())?;
+        let mkcol_resp = h.app.clone().oneshot(mkcol_req).await?;
+        assert_eq!(mkcol_resp.status(), StatusCode::CREATED, "uri={root_uri}");
+    }
+
     // Local VM gets RO main, RW user/<uid>.
     let local_jwt = sign_eddsa_jwt(
         "sb-1",

@@ -36,6 +36,8 @@ pub fn build_router(state: Arc<CacheAppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/auth/oidc/exchange", post(handle_oidc_exchange))
+        .route("/v1/webdav", any(handle_webdav_root))
+        .route("/v1/webdav/", any(handle_webdav_root))
         .route("/v1/webdav/{*path}", any(handle_webdav))
         .route("/v1/cas/{sha256}", any(handle_cas))
         .with_state(state)
@@ -127,6 +129,26 @@ async fn read_bounded_body(body: Body, max_bytes: u64) -> Result<Bytes, StatusCo
         buf.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(buf))
+}
+
+async fn handle_webdav_root(
+    State(state): State<Arc<CacheAppState>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let claims = match authenticate_bearer(&state, &headers, "webdav").await {
+        Ok(claims) => claims,
+        Err(status) => return status.into_response(),
+    };
+
+    if method.as_str() == "MKCOL" {
+        if claims.write_scope.is_none() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return StatusCode::CREATED.into_response();
+    }
+
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
 async fn handle_webdav(
