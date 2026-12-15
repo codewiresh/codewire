@@ -112,6 +112,15 @@ impl AttemptError {
     }
 }
 
+/// Validated build-cache attachment from `BindWorkspaceResponse` (#5935).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildCacheBinding {
+    pub cache_origin: String,
+    pub org_id: String,
+    pub read_only: bool,
+}
+
 /// A binding the daemon accepted, with its access grant when the listener
 /// issued one.
 #[derive(Debug)]
@@ -124,6 +133,32 @@ pub(crate) struct BoundWorkspace {
     /// The bind recorded the host key this client sent with it (#6790).
     #[cfg(target_os = "linux")]
     pub host_key_recorded: bool,
+    /// Build cache attachment for the loopback proxy (#5935).
+    #[cfg(target_os = "linux")]
+    pub build_cache: Option<BuildCacheBinding>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_build_cache(
+    cache: &codewire_proto::codewire::internal::v1::BuildCacheAttachment,
+) -> Option<BuildCacheBinding> {
+    let origin = codewire_daemon_proto::sandbox_server_origin(&cache.cache_origin);
+    let org_id = cache.org_id.trim();
+    match (origin, !org_id.is_empty()) {
+        (Some(cache_origin), true) => Some(BuildCacheBinding {
+            cache_origin: cache_origin.to_owned(),
+            org_id: org_id.to_owned(),
+            read_only: cache.read_only,
+        }),
+        _ => {
+            tracing::warn!(
+                origin_present = !cache.cache_origin.is_empty(),
+                org_present = !org_id.is_empty(),
+                "ignoring invalid build_cache attachment from bind response"
+            );
+            None
+        }
+    }
 }
 
 /// The daemon's form of the binding's saved project defaults and Git author.
@@ -338,6 +373,8 @@ impl BindingClient {
             defaults: response.defaults.as_option().map(workspace_defaults),
             #[cfg(target_os = "linux")]
             host_key_recorded: response.host_key_recorded,
+            #[cfg(target_os = "linux")]
+            build_cache: response.build_cache.as_option().and_then(parse_build_cache),
         })
     }
 

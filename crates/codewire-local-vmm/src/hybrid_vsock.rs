@@ -450,6 +450,7 @@ mod tests {
                     launch_projection: None,
                     session_working_dir: None,
                     sandbox_server_url: None,
+                    cache_env: Vec::new(),
                 },
                 tokio_stream::wrappers::ReceiverStream::new(incoming_rx),
                 async {
@@ -542,6 +543,7 @@ mod tests {
                     launch_projection: None,
                     session_working_dir: None,
                     sandbox_server_url: None,
+                    cache_env: Vec::new(),
                 },
                 tokio_stream::once(Ok::<_, io::Error>(stream)),
                 async {

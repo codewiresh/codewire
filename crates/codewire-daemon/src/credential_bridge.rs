@@ -1197,6 +1197,7 @@ mod tests {
                 managed_credential_clients: Default::default(),
                 session_working_dir: None,
                 sandbox_server_url: None,
+                cache_env: Vec::new(),
             };
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let server = tokio::spawn(async move {

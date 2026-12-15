@@ -1755,6 +1755,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let (rotation, requests) = crate::auth_rotation::rotation_channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -2324,6 +2325,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         (
             temp,
@@ -2359,6 +2361,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let health = |outcome| {
             let service = DaemonServiceImpl::with_runtime_state(
@@ -2412,6 +2415,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let store = temp.path().join(".codewire/daemon/sessions");
         std::fs::create_dir_all(store.parent().unwrap()).unwrap();
@@ -2485,6 +2489,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         // A daemon that serves no tailnet refuses the push.
         let unbound = DaemonServiceImpl::new(config.clone());
@@ -3321,6 +3326,7 @@ mod tests {
             }),
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let (app_ports, current_ports) =
             tokio::sync::watch::channel(crate::app_ports::AppPorts::from([8080]));
@@ -3526,6 +3532,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         tokio::spawn(async move {

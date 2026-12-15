@@ -548,6 +548,7 @@ mod tests {
             credential_bridge: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let codex_home = codewire_daemon::codex_home::CodexHome::native(
             dir.path().join("codex"),

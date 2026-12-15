@@ -165,6 +165,8 @@ impl CacheLoopbackProxy {
         });
 
         let app = Router::new()
+            .route("/v1/webdav", any(forward_request::<S>))
+            .route("/v1/webdav/", any(forward_request::<S>))
             .route("/v1/webdav/{*path}", any(forward_request::<S>))
             .route("/v1/cas/{sha256}", any(forward_request::<S>))
             .with_state(state);
@@ -410,6 +412,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(put_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // MKCOL on WebDAV root is also refused locally under read_only.
+        let mkcol = reqwest::Method::from_bytes(b"MKCOL").unwrap();
+        let mkcol_resp = client
+            .request(mkcol.clone(), format!("{}/", proxy.webdav_endpoint()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mkcol_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_webdav_root_mkcol_when_writable() {
+        let upstream = Router::new()
+            .route(
+                "/v1/auth/oidc/exchange",
+                post(|| async move {
+                    Json(serde_json::json!({
+                        "token": "cache-bearer-rw",
+                        "expires_at": unix_now() + 1800,
+                    }))
+                }),
+            )
+            .route(
+                "/v1/webdav/",
+                any(|req: Request| async move {
+                    if req.method().as_str() == "MKCOL"
+                        && req
+                            .headers()
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer cache-bearer-rw")
+                    {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let source = FakeSource {
+            calls: AtomicUsize::new(0),
+        };
+        let identity = Arc::new(IdentityTokens::new(source));
+
+        let proxy = CacheLoopbackProxy::spawn(
+            CacheProxyConfig {
+                cache_origin: format!("http://{upstream_addr}"),
+                org_id: "org-1".to_owned(),
+                read_only: false,
+                read_scopes: None,
+            },
+            identity,
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let mkcol = reqwest::Method::from_bytes(b"MKCOL").unwrap();
+        let resp = client
+            .request(mkcol, format!("{}/", proxy.webdav_endpoint()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
 
         upstream_task.abort();
     }

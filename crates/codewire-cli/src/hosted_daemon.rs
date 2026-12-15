@@ -706,7 +706,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
             .unwrap_or_default(),
     );
     #[cfg(target_os = "linux")]
-    {
+    let _cache_proxy = {
         // Idle stop's activity (#3384): inbound traffic through the access
         // server, and the Sandbox's CPU each minute. A daemon that starts, or
         // restarts mid-build, counts as use, so its restart never ends the
@@ -791,8 +791,43 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
             // hibernate is not installed.
             std::mem::forget(access_shutdown);
         }
+        let cache_proxy = match bound.build_cache.as_ref() {
+            Some(cache) => {
+                let proxy_config = codewire_daemon::cache_proxy::CacheProxyConfig {
+                    cache_origin: cache.cache_origin.clone(),
+                    org_id: cache.org_id.clone(),
+                    read_only: cache.read_only,
+                    read_scopes: None,
+                };
+                match codewire_daemon::cache_proxy::CacheLoopbackProxy::spawn(
+                    proxy_config,
+                    identity_tokens.clone(),
+                )
+                .await
+                {
+                    Ok(proxy) => {
+                        daemon_config.cache_env = proxy.session_env_vars();
+                        tracing::info!(
+                            addr = %proxy.local_addr(),
+                            read_only = cache.read_only,
+                            "build cache loopback proxy started"
+                        );
+                        Some(proxy)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "failed to start build cache loopback proxy; serving without cache"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         crate::hosted_identity::spawn(&paths.identity_socket, identity_tokens);
-    }
+        cache_proxy
+    };
     // Only the Linux access server uses the connector, paths and client.
     #[cfg(not(target_os = "linux"))]
     drop((connector, paths, client));

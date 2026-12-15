@@ -723,6 +723,7 @@ mod tests {
                 codewire_access::ManagedCredentialClients::from_profile_slots(["codex"]).unwrap(),
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let mut origin = Origin {
             version: 1,
@@ -819,6 +820,7 @@ mod tests {
                     .unwrap(),
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let origin = Origin {
             version: 1,

@@ -53,6 +53,7 @@ fn test_hosted_config(home: PathBuf, workspace: PathBuf, env_id: uuid::Uuid) -> 
         host: None,
         session_working_dir: None,
         sandbox_server_url: Some("https://codewire-dev.sh".to_owned()),
+        cache_env: Vec::new(),
     }
 }
 

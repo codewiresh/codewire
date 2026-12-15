@@ -40,6 +40,7 @@ fn config(directory: &Path) -> Config {
         }),
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     }
 }
 

@@ -960,6 +960,7 @@ fn a_daemon_with_a_bridge_and_codex_selected_runs_the_writer_for_its_own_placeme
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     };
     let hosted = CodexHome::at("/nonexistent/.codex");
     let native = CodexHome::native(

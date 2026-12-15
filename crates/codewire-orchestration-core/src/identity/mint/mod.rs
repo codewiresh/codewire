@@ -174,6 +174,30 @@ impl IdentityMinting {
         self
     }
 
+    /// Returns `(cache_origin, org_id)` when `CODEWIRE_CACHE_ORIGIN` is
+    /// configured and the sandbox's organization has build cache enabled.
+    /// Returns `None` on any disabled org, stopped org, or transient lookup
+    /// error so workspace binding never fails on cache configuration.
+    pub(crate) async fn build_cache_attachment(
+        &self,
+        environment_id: &str,
+    ) -> Option<(String, String)> {
+        let origin = self.cache_origin.as_ref()?;
+        let subject = self
+            .store
+            .subject(environment_id, Utc::now())
+            .await
+            .ok()??;
+        if subject.stopped || subject.access_suspended {
+            return None;
+        }
+        self.store
+            .cache_org_policy_version(&subject.org_id)
+            .await
+            .ok()??;
+        Some((origin.as_str().to_owned(), subject.org_id))
+    }
+
     async fn resolve_registration(
         &self,
         org_id: &str,

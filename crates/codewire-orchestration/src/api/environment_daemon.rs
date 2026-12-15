@@ -1186,6 +1186,7 @@ mod tests {
                 launch_projection: None,
                 session_working_dir: None,
                 sandbox_server_url: None,
+                cache_env: Vec::new(),
             };
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let task = tokio::spawn(async move {
@@ -1241,6 +1242,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let mut daemon = codewire_daemon::service::DaemonServiceImpl::new(config);
         if let Some(app_ports) = app_ports {

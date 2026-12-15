@@ -140,6 +140,24 @@ message BindWorkspaceResponse {
   // this Pod in the same round trip, so the daemon need not follow up with
   // RecordHostKey.
   bool host_key_recorded = 12;
+  // Build cache attachment for this sandbox (#5935), present only when the
+  // deployment configures CODEWIRE_CACHE_ORIGIN and the sandbox's organization
+  // has build cache enabled. Carries no credentials or tokens; the daemon's
+  // loopback proxy mints short-lived Sandbox OIDC tokens on demand.
+  BuildCacheAttachment build_cache = 13;
+}
+
+// BuildCacheAttachment describes the deployment cache endpoint and org scope
+// for a sandbox's in-daemon loopback proxy (#5935).
+message BuildCacheAttachment {
+  // Absolute https origin of the build cache service.
+  string cache_origin = 1;
+  // Immutable organization UUID owning the sandbox.
+  string org_id = 2;
+  // True when the sandbox's network policy forbids writable cache attachment
+  // (e.g. built-in locked policy); the loopback proxy refuses writes and
+  // requests a read-only Cache Token.
+  bool read_only = 3;
 }
 
 // WorkspaceDefaults is the configuration the bound daemon writes into the

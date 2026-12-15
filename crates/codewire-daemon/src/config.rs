@@ -87,6 +87,10 @@ pub struct Config {
     /// Hosted only: the server origin from the binding, which every session
     /// gets as [`codewire_daemon_proto::SANDBOX_SERVER_URL_ENV`] (#5100).
     pub sandbox_server_url: Option<String>,
+    /// Managed build-cache loopback proxy environment variables (#5935),
+    /// projected into `/codewire/run/env.sh`, `systemd --user`, and managed
+    /// sessions. Empty when build cache is not attached.
+    pub cache_env: Vec<(String, String)>,
 }
 
 /// One of the environment's own live mounts below `workspace_root`, and the
@@ -340,6 +344,7 @@ impl HostedPlacement {
             listen_addr: self.listen_addr,
             session_working_dir: Some(self.workspace_root.clone()),
             sandbox_server_url: None,
+            cache_env: Vec::new(),
             workspace_root: self.workspace_root,
             home_root: self.home_root,
             mount_roots: Vec::new(),
@@ -990,6 +995,7 @@ mod tests {
             // Hosted placement starts unlisted sessions in the workspace root.
             session_working_dir: Some(DEFAULT_WORKSPACE_ROOT.into()),
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         }
     }
 
@@ -1927,6 +1933,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
 
         let debug = format!("{config:?}");

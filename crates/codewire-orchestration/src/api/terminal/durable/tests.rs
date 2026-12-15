@@ -1279,6 +1279,7 @@ async fn live_daemon_pty_osc7501_emits_status_and_triggers_browser_relay_notific
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     };
     let daemon = DaemonServiceImpl::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

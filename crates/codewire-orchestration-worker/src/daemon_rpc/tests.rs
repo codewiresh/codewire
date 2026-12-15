@@ -474,6 +474,7 @@ impl LiveDaemonHarness {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {

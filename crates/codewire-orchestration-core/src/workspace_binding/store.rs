@@ -206,6 +206,16 @@ pub trait BindingStore: Send + Sync {
         Err(BindingStoreUnavailable)
     }
 
+    /// Returns `true` when `environment_id` is assigned the built-in `locked`
+    /// egress policy, under which build-cache attachment must be read-only
+    /// (#5935).
+    async fn is_locked_network_policy(
+        &self,
+        _environment_id: &str,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        Ok(false)
+    }
+
     /// Canonical hosts (registry hosts plus any token endpoint host) bound by
     /// active Docker/OCI registry credentials on `environment_id`'s pinned
     /// profile revision (#5967). Defaults to empty for test stores without
@@ -1327,6 +1337,25 @@ impl BindingStore for PgBindingStore {
                 .then_some(row.notify_sender_session),
             already_delivered: row.already_delivered,
         }))
+    }
+
+    async fn is_locked_network_policy(
+        &self,
+        environment_id: &str,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM platform_environment_network_policies \
+                  WHERE environment_id = $1 AND builtin = 'locked' \
+             )",
+        )
+        .bind(environment_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error, "locked network policy lookup failed");
+            BindingStoreUnavailable
+        })
     }
 }
 

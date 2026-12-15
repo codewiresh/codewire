@@ -328,6 +328,7 @@ fn service(root: &Path) -> crate::service::DaemonServiceImpl {
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
         interception: None,
     })
 }

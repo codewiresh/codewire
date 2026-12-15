@@ -741,6 +741,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let service = Service {
             inner: Arc::new(Inner {
@@ -906,6 +907,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         // Only the in-memory admission predicate, not availability, Info,
         // original channel or actual provider launch, is under test here.

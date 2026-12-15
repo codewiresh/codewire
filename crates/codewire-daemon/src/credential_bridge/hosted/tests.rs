@@ -350,6 +350,7 @@ fn hosted_config(bridge: &CredentialBridge, interception: bool) -> crate::Config
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     }
 }
 

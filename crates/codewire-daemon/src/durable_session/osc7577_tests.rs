@@ -19,6 +19,7 @@ fn test_config(root: &Path) -> Config {
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     }
 }
 

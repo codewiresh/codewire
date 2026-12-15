@@ -184,6 +184,7 @@ async fn spawn_daemon_ssh_with_access(ready: bool) -> DaemonSsh {
         managed_credential_clients: Default::default(),
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     };
     let (connector, local) = local_transport();
     let (shutdown, shutdown_rx) = watch::channel(false);

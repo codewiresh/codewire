@@ -1402,6 +1402,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         (temp, config, workspace)
     }
@@ -1983,6 +1984,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
 
         let via_ws = opt.join("root-link/workspace");
@@ -2088,6 +2090,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
 
         let dst = fake_root.join("moved");
@@ -2310,6 +2313,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
 
         let stop = Arc::new(AtomicBool::new(false));

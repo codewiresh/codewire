@@ -164,6 +164,9 @@ pub fn projected_sandbox_env_in(
     if let Some(origin) = &config.sandbox_server_url {
         projected.insert(SANDBOX_SERVER_URL_ENV.to_owned(), origin.clone());
     }
+    for (name, value) in &config.cache_env {
+        projected.insert(name.clone(), value.clone());
+    }
     let is_already_set = |name: &str| {
         inherited.iter().any(|(key, _)| key == name)
             || environment_names(&persisted).any(|key| key == name)
@@ -358,6 +361,19 @@ fn build_managed_process_env_from(
                 .is_none_or(|(name, _)| name != SANDBOX_SERVER_URL_ENV)
         });
         persisted.push(format!("{SANDBOX_SERVER_URL_ENV}={origin}"));
+    }
+    if !config.cache_env.is_empty() {
+        persisted.retain(|entry| {
+            entry.split_once('=').is_none_or(|(name, _)| {
+                !config
+                    .cache_env
+                    .iter()
+                    .any(|(cache_name, _)| cache_name == name)
+            })
+        });
+        for (name, value) in &config.cache_env {
+            persisted.push(format!("{name}={value}"));
+        }
     }
     if config
         .interception
@@ -762,6 +778,7 @@ mod tests {
             launch_projection: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         }
     }
 
@@ -2329,5 +2346,53 @@ mod tests {
             build_process_env_in(&non_pty_config, &[], "", [("TERM".into(), "linux".into())])
                 .unwrap();
         assert_eq!(term_entries(&non_pty_inherited.entries), ["TERM=linux"]);
+    }
+
+    #[test]
+    fn cache_env_is_projected_and_overridable_per_command() {
+        let mut config = test_config(PathBuf::from("/nonexistent-home-for-cache-env-test"));
+        config.cache_env = vec![
+            ("CODEWIRE_CACHE_URL".into(), "http://127.0.0.1:41234".into()),
+            (
+                "SCCACHE_WEBDAV_ENDPOINT".into(),
+                "http://127.0.0.1:41234/v1/webdav".into(),
+            ),
+            ("SCCACHE_WEBDAV_DISABLE_CREATE_DIR".into(), "true".into()),
+            ("RUSTC_WRAPPER".into(), "sccache".into()),
+            ("CARGO_INCREMENTAL".into(), "0".into()),
+        ];
+
+        // Projected into /codewire/run/env.sh & systemd --user surface.
+        let projected = projected_sandbox_env_in(&config, Vec::new()).unwrap();
+        assert_eq!(
+            projected.get("CODEWIRE_CACHE_URL").map(String::as_str),
+            Some("http://127.0.0.1:41234")
+        );
+        assert_eq!(
+            projected.get("SCCACHE_WEBDAV_ENDPOINT").map(String::as_str),
+            Some("http://127.0.0.1:41234/v1/webdav")
+        );
+        assert_eq!(
+            projected.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("sccache")
+        );
+
+        // Injected into managed process sessions.
+        let env = build_process_env_in(&config, &[], "", Vec::new()).unwrap();
+        let map = env_map(&env.entries);
+        assert_eq!(
+            map.get("SCCACHE_WEBDAV_ENDPOINT").map(String::as_str),
+            Some("http://127.0.0.1:41234/v1/webdav")
+        );
+        assert_eq!(map.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+
+        // Explicit per-command override still wins.
+        let overridden =
+            build_process_env_in(&config, &["RUSTC_WRAPPER=".into()], "", Vec::new()).unwrap();
+        let overridden_map = env_map(&overridden.entries);
+        assert_eq!(
+            overridden_map.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("")
+        );
     }
 }

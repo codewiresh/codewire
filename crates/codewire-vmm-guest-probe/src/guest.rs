@@ -679,6 +679,7 @@ pub async fn run_daemon() -> Result<()> {
         }),
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     };
 
     // While Codex is selected the guest daemon also keeps Codex's own ChatGPT

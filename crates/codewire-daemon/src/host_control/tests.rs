@@ -28,6 +28,7 @@ pub(crate) fn config(root: &Path) -> crate::Config {
         }),
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     }
 }
 

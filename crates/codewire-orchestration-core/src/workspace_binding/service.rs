@@ -14,14 +14,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::http::HeaderMap;
 use codewire_proto::codewire::internal::v1::{
     AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest,
-    BindWorkspaceResponse, GitIdentity, IssueIdentityTokenRequest, IssueIdentityTokenResponse,
-    IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, IssueSandboxApiTokenRequest,
-    IssueSandboxApiTokenResponse, MeshAttachmentReport as ProtoMeshAttachmentReport,
-    RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse,
-    ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest,
-    ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse, WorkspaceAccess,
-    WorkspaceBindingService, WorkspaceDefaults, WorkspaceIdentityFile, WorkspaceIdentityFiles,
-    WorkspaceMeshAttachment, WorkspaceTailscaleConfig,
+    BindWorkspaceResponse, BuildCacheAttachment, GitIdentity, IssueIdentityTokenRequest,
+    IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse,
+    IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse,
+    MeshAttachmentReport as ProtoMeshAttachmentReport, RecordHostKeyRequest, RecordHostKeyResponse,
+    RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest,
+    ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse,
+    ReportWakeRequest, ReportWakeResponse, WorkspaceAccess, WorkspaceBindingService,
+    WorkspaceDefaults, WorkspaceIdentityFile, WorkspaceIdentityFiles, WorkspaceMeshAttachment,
+    WorkspaceTailscaleConfig,
 };
 use codewire_server_core::bounded_http1::PeerAddr;
 use codewire_server_core::peer_token::{self, PEER_TOKEN_LIFETIME_SECS};
@@ -843,6 +844,31 @@ impl WorkspaceBindingState {
             Some(key) => self.record_bind_host_key(&member, &binding, &key).await?,
             None => false,
         };
+        let build_cache = match &self.identity {
+            Some(identity) => match identity
+                .build_cache_attachment(&binding.environment_id)
+                .await
+            {
+                Some((cache_origin, org_id)) => {
+                    let read_only = if binding.has_network_policy_assignment {
+                        self.store
+                            .is_locked_network_policy(&binding.environment_id)
+                            .await
+                            .unwrap_or(true)
+                    } else {
+                        false
+                    };
+                    Some(BuildCacheAttachment {
+                        cache_origin,
+                        org_id,
+                        read_only,
+                        ..Default::default()
+                    })
+                }
+                None => None,
+            },
+            None => None,
+        };
         let mut response = respond(
             &self.session_secret,
             &caller.identity,
@@ -852,6 +878,7 @@ impl WorkspaceBindingState {
         )?;
         response.server_url.clone_from(&self.server_url);
         response.host_key_recorded = host_key_recorded;
+        response.build_cache = build_cache.into();
         drop(caller);
         if host_key_recorded {
             self.host_key_recorded(&response.environment_id);

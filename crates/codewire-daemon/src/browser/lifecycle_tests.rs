@@ -104,6 +104,7 @@ pub(super) fn config(home: &Path) -> Config {
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
     }
 }
 

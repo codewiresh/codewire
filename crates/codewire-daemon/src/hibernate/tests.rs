@@ -132,6 +132,7 @@ fn service(
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
         interception: None,
     })
 }
@@ -502,6 +503,7 @@ async fn live_fork_rebind_clears_source_projection_when_fork_has_no_credentials(
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
         interception: Some(codewire_access::Interception::new(None)),
     };
     source_config.apply_hosted_projection(
@@ -608,6 +610,7 @@ async fn rebind_updates_launch_projection_identity_and_enables_bridge_from_no_pr
         launch_projection: None,
         session_working_dir: None,
         sandbox_server_url: None,
+        cache_env: Vec::new(),
         interception: None,
     };
 

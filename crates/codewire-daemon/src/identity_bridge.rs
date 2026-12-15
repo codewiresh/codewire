@@ -437,6 +437,7 @@ mod tests {
             credential_bridge: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
         let server = tokio::spawn(crate::server::serve_local_identity_for_tests(
             config,

@@ -604,6 +604,7 @@ mod tests {
             host: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
 
         let bridge = CredentialBridge::new(env_id, generation).unwrap();
@@ -880,6 +881,7 @@ mod tests {
             host: None,
             session_working_dir: None,
             sandbox_server_url: None,
+            cache_env: Vec::new(),
         };
 
         let bridge = CredentialBridge::new(env_id, generation).unwrap();
