@@ -485,9 +485,14 @@ cw_runtime() {
   # orphan-scratch sweeps cannot race before .pid files are written.
   stage="$work/stage-cw-runtime-$target"
   mkdir -m 0700 "$stage"
+  local -a sccache_args=()
+  if [ -f "$work/sccache.tar.gz" ]; then
+    sccache_args=(--sccache "$work/sccache.tar.gz")
+  fi
   "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
     --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
     --cargo-cache "$work/rust-cache/cargo-home" --zigbuild-tools "$work/rust-cache/tools" \
+    ${sccache_args[@]+"${sccache_args[@]}"} \
     --output "$stage/$(basename "$dir")" --jobs "$jobs" ${job_container_args[@]+"${job_container_args[@]}"}
   mv "$stage/$(basename "$dir")" "$dir"
   rmdir "$stage"
@@ -579,6 +584,10 @@ linux() {
   done
   fetch "$(pin guest_root_builder protoc url)" "$(pin guest_root_builder protoc sha256)" "$work/protoc.zip"
   fetch "$(pin cw_runtime_builder zig url)" "$(pin cw_runtime_builder zig sha256)" "$work/zig.tar.xz"
+  if [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = r2 ] && [ -n "${CODEWIRE_SCCACHE_CREDENTIALS_FILE:-}" ] \
+      && [ -f "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ] && [ -s "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ]; then
+    fetch "$(pin cw_runtime_builder sccache url)" "$(pin cw_runtime_builder sccache sha256)" "$work/sccache.tar.gz"
+  fi
   if [[ " ${linux_parts_missing[*]} " == *" cloud-hypervisor-x86_64 "* ]]; then
     fetch "$(pin linux_runtime cloud_hypervisor url)" "$(pin linux_runtime cloud_hypervisor sha256)" \
       "$work/cloud-hypervisor-src.tar.xz"

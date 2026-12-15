@@ -107,6 +107,7 @@ def load_pins(path=PINS):
                         f"Linux runtime {name} source-build features pin is invalid")
     builder = pins["cw_runtime_builder"]
     require(isinstance(builder, dict) and https_pin(builder.get("zig", {}))
+            and ("sccache" not in builder or https_pin(builder.get("sccache", {})))
             and release._runtime_text(builder.get("cargo_zigbuild"), "."), "cw runtime builder pins are invalid")
     sources = pins["sources"]
     require(set(sources) == {name for names in SIDES.values() for name in names}, "pinned sources are not the set")

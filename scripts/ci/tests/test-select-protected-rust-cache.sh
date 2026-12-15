@@ -196,12 +196,12 @@ for job_header in '  build-support-amd64:' '  build-support-arm64:'; do
 done
 
 # Only the protected builds reference the protected compiler cache: the two
-# runtime halves and the cw-egress build, which builds and signs beside them
-# but is never delivered. The publishing job, the cw-egress sign job and
-# deploy selection never do.
-readonly -a protected_cache_jobs=('  build-service-images:' '  build-daemon-image:' '  build-egress-image:')
+# runtime halves, the cw-egress build, and the standard pod-runtime build
+# (which compiles cw on the protected runner tier). The publishing job, the
+# signing jobs and deploy selection never do.
+readonly -a protected_cache_jobs=('  build-service-images:' '  build-daemon-image:' '  build-egress-image:' '  build-pod-runtime-image:')
 outside_build_jobs="$(awk '
-  /^  [A-Za-z0-9_-]+:$/ { capture = ($0 != "  build-service-images:" && $0 != "  build-daemon-image:" && $0 != "  build-egress-image:") }
+  /^  [A-Za-z0-9_-]+:$/ { capture = ($0 != "  build-service-images:" && $0 != "  build-daemon-image:" && $0 != "  build-egress-image:" && $0 != "  build-pod-runtime-image:") }
   capture { print }
 ' "$DEPLOY_WORKFLOW")"
 for marker in "${protected_markers[@]}"; do

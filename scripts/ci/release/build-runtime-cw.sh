@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 usage: build-runtime-cw.sh --target TARGET --version VERSION --rust-std FILE --rust-std FILE
                            --protoc-zip FILE --zig FILE --output DIR [--jobs N]
-                           [--cargo-cache DIR] [--zigbuild-tools DIR]
+                           [--cargo-cache DIR] [--zigbuild-tools DIR] [--sccache FILE]
                            [--job-container CONTAINER]
 
 Builds a sealed cw runtime, DIR/cw-runtime.lock.json and DIR/runtime.pack, for
@@ -41,7 +41,7 @@ die() {
 }
 
 target="" version="" protoc_zip="" zig="" output="" jobs=4 job_container=""
-cargo_cache="" zigbuild_tools=""
+cargo_cache="" zigbuild_tools="" sccache_tarball=""
 rust_std=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,6 +54,7 @@ while [ $# -gt 0 ]; do
     --jobs) jobs="${2:-}"; shift 2 ;;
     --cargo-cache) cargo_cache="${2:-}"; shift 2 ;;
     --zigbuild-tools) zigbuild_tools="${2:-}"; shift 2 ;;
+    --sccache) sccache_tarball="${2:-}"; shift 2 ;;
     --job-container) job_container="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -86,6 +87,9 @@ if [ -n "$zigbuild_tools" ]; then
   absolute_dir zigbuild-tools "$zigbuild_tools"
   [ -x "$zigbuild_tools/bin/cargo-zigbuild" ] && [ ! -L "$zigbuild_tools/bin/cargo-zigbuild" ] ||
     die "--zigbuild-tools does not contain bin/cargo-zigbuild"
+fi
+if [ -n "$sccache_tarball" ]; then
+  absolute_file sccache "$sccache_tarball"
 fi
 [ ! -e "$output" ] || die "output already exists"
 parent="$(dirname "$output")"
@@ -129,6 +133,12 @@ done
   die "the protoc zip differs from its pin"
 [ "$(sha256sum "$zig" | cut -c1-64)" = "$(pin cw_runtime_builder zig sha256)" ] ||
   die "the zig tarball differs from its pin"
+sccache_version=""
+if [ -n "$sccache_tarball" ]; then
+  [ "$(sha256sum "$sccache_tarball" | cut -c1-64)" = "$(pin cw_runtime_builder sccache sha256)" ] ||
+    die "the sccache tarball differs from its pin"
+  sccache_version="$(pin cw_runtime_builder sccache version)"
+fi
 image="$(pin guest_root_builder image)"
 zigbuild="$(pin cw_runtime_builder cargo_zigbuild)"
 uid="$(id -u)" gid="$(id -g)"
@@ -201,6 +211,9 @@ cleanup() {
   if [ "$rc" -ne 0 ]; then
     log_disk_usage failure
   fi
+  if [ -f "$scratch/sccache-r2.aws" ] && [ ! -L "$scratch/sccache-r2.aws" ]; then
+    shred -u -- "$scratch/sccache-r2.aws" 2>/dev/null || rm -f -- "$scratch/sccache-r2.aws"
+  fi
   chmod -R u+w "$scratch" 2>/dev/null || true
   rm -rf "$scratch"
   log_disk_usage end
@@ -208,6 +221,20 @@ cleanup() {
 trap cleanup EXIT
 if [ -n "$cargo_cache" ]; then
   seed_cargo_home_cache "$cargo_cache" "$scratch/cargo-home"
+fi
+sccache_r2_active=0
+if [ -n "$sccache_tarball" ] && [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = r2 ]; then
+  if [ -n "${SCCACHE_BUCKET:-}" ] && [[ "${SCCACHE_ENDPOINT:-}" == https://* ]] \
+      && [ -n "${CODEWIRE_SCCACHE_PREFIX:-}" ] \
+      && [ -n "${CODEWIRE_SCCACHE_CREDENTIALS_FILE:-}" ] \
+      && [ -f "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ] \
+      && [ ! -L "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ] \
+      && [ -s "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ]; then
+    install -m 0600 "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" "$scratch/sccache-r2.aws"
+    sccache_r2_active=1
+  else
+    echo "build-runtime-cw: warning: R2 sccache inputs incomplete; compiling without sccache" >&2
+  fi
 fi
 
 # Everything inside runs from this one script; the host passes values only.
@@ -226,11 +253,18 @@ rmdir /tmp/rust-std-extract
 mkdir /opt/protoc /opt/zig
 unzip -q "$PROTOC_ZIP" -d /opt/protoc
 tar -xJf "$ZIG" -C /opt/zig --strip-components=1
+if [ "${SCCACHE_R2_ACTIVE:-0}" = 1 ]; then
+  mkdir -p /tmp/sccache-extract
+  tar -xzf "$SCCACHE_TARBALL" -C /tmp/sccache-extract
+  install -m 0755 "/tmp/sccache-extract/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache
+  rm -rf /tmp/sccache-extract
+  test "$(/usr/local/bin/sccache --version)" = "sccache $SCCACHE_VERSION"
+fi
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 # A CI job runs as root, which the image already has.
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
-mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools"
-chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools"
+mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools" "$SCRATCH/sccache"
+chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools" "$SCRATCH/sccache"
 tools_path="$SCRATCH/tools/bin"
 if [ -n "${ZIGBUILD_TOOLS:-}" ]; then
   tools_path="$ZIGBUILD_TOOLS/bin"
@@ -252,21 +286,55 @@ fi
 if [ -z \"\${CARGO_CACHE_SEEDED:-}\" ]; then
   cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
 fi
-exec python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$TARGET\" --version \"\$VERSION\" \
+if [ \"\${SCCACHE_R2_ACTIVE:-0}\" = 1 ]; then
+  export RUSTC_WRAPPER=/usr/local/bin/sccache
+  export SCCACHE_DIR=\"\$SCRATCH/sccache\"
+  export SCCACHE_CACHE_SIZE=30G
+  export SCCACHE_SERVER_UDS=/tmp/codewire-sccache.sock
+  export SCCACHE_BASEDIRS=\"\$REPO\"
+  export SCCACHE_DIRECT=false
+  export SCCACHE_REGION=auto
+  export SCCACHE_S3_USE_SSL=true
+  export SCCACHE_S3_KEY_PREFIX=\"\$CODEWIRE_SCCACHE_PREFIX\"
+  export SCCACHE_MULTILEVEL_CHAIN=disk,s3
+  export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore
+  export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+  export AWS_SHARED_CREDENTIALS_FILE=\"\$SCRATCH/sccache-r2.aws\"
+  export AWS_PROFILE=default
+  export AWS_EC2_METADATA_DISABLED=true
+fi
+rc=0
+python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$TARGET\" --version \"\$VERSION\" \
   --rust-tools \"\$SYSROOT/bin\" --protoc /opt/protoc/bin/protoc --output \"\$SCRATCH/build\" \
-  --target-dir \"\$SCRATCH/target\" --cargo-cache \"\$SCRATCH/cargo-home\" --jobs \"\$JOBS\"
+  --target-dir \"\$SCRATCH/target\" --cargo-cache \"\$SCRATCH/cargo-home\" --jobs \"\$JOBS\" || rc=\$?
+if [ \"\${SCCACHE_R2_ACTIVE:-0}\" = 1 ]; then
+  /usr/local/bin/sccache --show-stats 2>/dev/null || true
+fi
+exit \"\$rc\"
 "
 '
 # shellcheck source=scripts/ci/release/runtime-container.sh
 . "$repo/scripts/ci/release/runtime-container.sh"
 ro_mounts=("$repo" "$git_common" "${rust_std[@]}" "$protoc_zip" "$zig")
 [ -z "$zigbuild_tools" ] || ro_mounts+=("$zigbuild_tools")
+[ -z "$sccache_tarball" ] || ro_mounts+=("$sccache_tarball")
 runtime_container_mounts "$job_container" "${ro_mounts[@]}" -- "$parent" ||
   die "the build's paths cannot be mounted"
 # shellcheck source=scripts/dev/cpu-slice.sh
 . "$repo/scripts/dev/cpu-slice.sh"
 cpu_slice_docker_args
 started="$(date +%s)"
+sccache_docker_env=()
+if [ "$sccache_r2_active" -eq 1 ]; then
+  sccache_docker_env=(
+    -e SCCACHE_R2_ACTIVE=1
+    -e SCCACHE_TARBALL="$sccache_tarball"
+    -e SCCACHE_VERSION="$sccache_version"
+    -e SCCACHE_BUCKET
+    -e SCCACHE_ENDPOINT
+    -e CODEWIRE_SCCACHE_PREFIX
+  )
+fi
 # The job's bounded cargo network settings (cli-release.yaml), when set,
 # reach the dependency fetches too (#2691).
 docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
@@ -275,17 +343,24 @@ docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"}
   -e CARGO_CACHE_SEEDED="${cargo_cache:+1}" -e ZIGBUILD_TOOLS="$zigbuild_tools" \
   -e TARGET="$target" -e VERSION="$version" -e JOBS="$jobs" \
   -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY \
+  ${sccache_docker_env[@]+"${sccache_docker_env[@]}"} \
   "$image" bash -c "$inner" || {
+  if [ -f "$scratch/sccache-r2.aws" ] && [ ! -L "$scratch/sccache-r2.aws" ]; then
+    shred -u -- "$scratch/sccache-r2.aws" 2>/dev/null || rm -f -- "$scratch/sccache-r2.aws"
+  fi
   # The scratch goes with this script; keep the compiler's last words.
   tail -n 60 "$scratch/build/build.log" >&2 2>/dev/null || true
   die "the $target cw build failed"
 }
+if [ -f "$scratch/sccache-r2.aws" ] && [ ! -L "$scratch/sccache-r2.aws" ]; then
+  shred -u -- "$scratch/sccache-r2.aws" 2>/dev/null || rm -f -- "$scratch/sccache-r2.aws"
+fi
 
 # Reclaim this arch's Rust target/, Zig cache ($scratch/build/home), and
 # unpacked Cargo scratch immediately after the admitted cw binary is extracted
 # into $scratch/build (#7308).
-chmod -R u+w "${scratch:?}/target" "${scratch:?}/cargo-home" "${scratch:?}/tools" "${scratch:?}/home" "${scratch:?}/build/home" 2>/dev/null || true
-rm -rf "${scratch:?}/target" "${scratch:?}/cargo-home" "${scratch:?}/tools" "${scratch:?}/home" "${scratch:?}/build/home"
+chmod -R u+w "${scratch:?}/target" "${scratch:?}/cargo-home" "${scratch:?}/tools" "${scratch:?}/home" "${scratch:?}/build/home" "${scratch:?}/sccache" 2>/dev/null || true
+rm -rf "${scratch:?}/target" "${scratch:?}/cargo-home" "${scratch:?}/tools" "${scratch:?}/home" "${scratch:?}/build/home" "${scratch:?}/sccache"
 
 # The image and its pack, from exactly the admitted bytes; then the release
 # checks of the result.

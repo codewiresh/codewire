@@ -111,6 +111,31 @@ def compiler_route(target, path, private_home):
     return ["zigbuild"], {"HOME": str(private_home)}
 
 
+COMPILER_CACHE_ENV_KEYS = frozenset({
+    "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_SERVER_UDS",
+    "SCCACHE_BASEDIRS", "SCCACHE_DIRECT", "SCCACHE_BUCKET", "SCCACHE_ENDPOINT",
+    "SCCACHE_REGION", "SCCACHE_S3_USE_SSL", "SCCACHE_S3_KEY_PREFIX",
+    "SCCACHE_MULTILEVEL_CHAIN", "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY",
+    "SCCACHE_IGNORE_SERVER_IO_ERROR", "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_PROFILE", "AWS_EC2_METADATA_DISABLED",
+})
+
+
+def compiler_cache_environment(source_env=None):
+    """Allowlist only the established sccache compiler-cache projection.
+
+    Mirrors scripts/ci/images/finalize-cw-runtime-source.py: Git overrides,
+    signing credentials, proxies, and arbitrary host variables never reach Cargo.
+    """
+    env = os.environ if source_env is None else source_env
+    wrapper = env.get("RUSTC_WRAPPER")
+    if not wrapper:
+        return {}
+    if wrapper != "/usr/local/bin/sccache":
+        raise RuntimeError(f"unsupported RUSTC_WRAPPER for managed-agent build: {wrapper}")
+    return {key: value for key, value in env.items() if key in COMPILER_CACHE_ENV_KEYS}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -149,6 +174,7 @@ def main():
         "CARGO_HOME": str(public_cargo), "CARGO_TARGET_DIR": str(target_dir),
         "CARGO_BUILD_JOBS": str(args.jobs), "CARGO_INCREMENTAL": "0", "LC_ALL": "C",
         "PROTOC": str(protoc), "SOURCE_DATE_EPOCH": "0", "TZ": "UTC", **route,
+        **compiler_cache_environment(),
         # The build record embeds exactly these explicit inputs.
         **release.build_environment(version, revision, before),
     }

@@ -1014,6 +1014,13 @@ jobs:
           echo "pod-runtime image for fingerprint $CODEWIRE_POD_RUNTIME_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
 
+      - name: Select the protected R2 compiler cache
+        id: compiler-cache
+        if: ${{ steps.existing.outputs.state == 'absent' }}
+        run: |
+          scripts/ci/setup/select-protected-rust-cache.sh \
+            "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"
+
       # The release's own Linux side, from this commit: the guest root and the
       # sealed cw runtime built here in their pinned Rust containers (never on
       # the runner's toolchain), the kernels only from the parts cache
@@ -1028,6 +1035,12 @@ jobs:
       - name: Build the local runtime's Linux side
         id: runtime
         if: ${{ steps.existing.outputs.state == 'absent' }}
+        env:
+          CODEWIRE_SCCACHE_MODE: ${{ steps.compiler-cache.outputs.mode == 'r2' && 'r2' || 'local' }}
+          SCCACHE_BUCKET: ${{ vars.CODEWIRE_CI_SCCACHE_BUCKET_PROTECTED }}
+          SCCACHE_ENDPOINT: ${{ vars.CODEWIRE_R2_CACHE_ENDPOINT }}
+          CODEWIRE_SCCACHE_PREFIX: protected/codewire/v1
+          CODEWIRE_SCCACHE_CREDENTIALS_FILE: ${{ runner.temp }}/codewire-sccache-r2-protected.aws
         run: |
           set -euo pipefail
           work="$GITHUB_WORKSPACE/.local-runtime"
@@ -1044,6 +1057,12 @@ jobs:
           fi
           [ "$status" -eq 0 ] || exit "$status"
           echo 'built=true' >>"$GITHUB_OUTPUT"
+
+      - name: Remove the protected R2 compiler-cache credential
+        if: ${{ always() }}
+        run: |
+          shred -u -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws" 2>/dev/null ||
+            rm -f -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"
 
       # The context sits inside this checkout, so the image's provenance names
       # this commit as every runtime image's does, under the ignored

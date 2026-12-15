@@ -123,6 +123,11 @@
       "url": "https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz",
       "sha256": "02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239"
     },
+    "sccache": {
+      "version": "0.17.0",
+      "url": "https://github.com/mozilla/sccache/releases/download/v0.17.0/sccache-v0.17.0-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "67c4a96dd237c1f518f6b36083f270f9976d516f1e57fce891755ea782e50006"
+    },
     "cargo_zigbuild": "0.23.0"
   },
   "sources": {

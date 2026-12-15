@@ -660,6 +660,32 @@ class SourceDigestTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not this build's public Cargo home"):
             native.public_cargo_home(target, cache)
 
+    def test_native_managed_build_allowlists_only_pinned_sccache_env(self):
+        spec = importlib.util.spec_from_file_location(
+            "build_native_managed_agent", ROOT / "scripts/dev/build-native-managed-agent.py")
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        self.assertEqual(native.compiler_cache_environment({}), {})
+        self.assertEqual(native.compiler_cache_environment({"SCCACHE_BUCKET": "ignored-without-wrapper"}), {})
+        projected = native.compiler_cache_environment({
+            "RUSTC_WRAPPER": "/usr/local/bin/sccache",
+            "SCCACHE_BUCKET": "ci-cache",
+            "SCCACHE_ENDPOINT": "https://r2.example.invalid",
+            "SCCACHE_S3_KEY_PREFIX": "protected/codewire/v1",
+            "AWS_SHARED_CREDENTIALS_FILE": "/tmp/r2.aws",
+            "GIT_DIR": "/tmp/leaked-git",
+            "HTTP_PROXY": "http://proxy.example.invalid",
+        })
+        self.assertEqual(projected, {
+            "RUSTC_WRAPPER": "/usr/local/bin/sccache",
+            "SCCACHE_BUCKET": "ci-cache",
+            "SCCACHE_ENDPOINT": "https://r2.example.invalid",
+            "SCCACHE_S3_KEY_PREFIX": "protected/codewire/v1",
+            "AWS_SHARED_CREDENTIALS_FILE": "/tmp/r2.aws",
+        })
+        with self.assertRaisesRegex(RuntimeError, "unsupported RUSTC_WRAPPER"):
+            native.compiler_cache_environment({"RUSTC_WRAPPER": "/tmp/fake-sccache"})
+
     def test_compiled_inputs_must_all_be_in_the_source_digest(self):
         base = self.base / "depinfo"
         base.mkdir()

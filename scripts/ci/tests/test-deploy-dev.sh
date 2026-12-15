@@ -728,6 +728,9 @@ grep -Fq "scripts/ci/images/pod-runtime-image-tag.sh exists" <<<"$pod_build_job"
   fail 'the pod-runtime build does not look for a signed image of its inputs first'
 grep -Fq 'LOCAL_RUNTIME_NO_BUILD=1' <<<"$pod_build_job" ||
   fail 'the pod-runtime build may build a kernel instead of skipping on a cache miss'
+grep -Fq 'select-protected-rust-cache.sh' <<<"$pod_build_job" &&
+  grep -Fq 'shred -u -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"' <<<"$pod_build_job" ||
+  fail 'the pod-runtime build does not select and remove the protected R2 compiler cache credential'
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$pod_build_job"; then
   fail 'the pod-runtime build signs, tags or dispatches'
 fi
