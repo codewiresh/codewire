@@ -2179,12 +2179,16 @@ run_application_secret_exec() {
       grep -qx application-secret-check-ok "$output" || die 'managed exec omitted application receipt'
       return 0
     fi
-    # Running/setup-complete precedes post-start configuration. Retry only its
-    # exact fixed guest failure, never projection, preservation or transport errors.
+    # Running/setup-complete precedes post-start configuration, and while
+    # post-start holds the setup lease LaunchSession refuses with the exact
+    # setup-not-ready precondition. Retry only those two exact post-start
+    # races, never projection, preservation or transport errors.
     if ! { [[ ! -s "$error" && "$(wc -c <"$output")" == 45 ]] &&
            grep -qx 'application check failed: startup-projection' "$output"; } &&
        ! { [[ ! -s "$output" && "$(wc -c <"$error")" == 45 ]] &&
-           grep -qx 'application check failed: startup-projection' "$error"; }; then
+           grep -qx 'application check failed: startup-projection' "$error"; } &&
+       ! { [[ ! -s "$output" ]] &&
+           grep -Fq 'environment setup is not ready; wait for setup to finish' "$error"; }; then
       die 'managed application-secret exec failed; output suppressed'
     fi
     (( $(seconds_now) < deadline )) || die 'timed out waiting for managed application startup projection; output suppressed'

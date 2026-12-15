@@ -1161,12 +1161,17 @@ pass
     printf 'attempt\n' >>"$TMPDIR_SMOKE/exec-attempts"
     local count
     count="$(wc -l <"$TMPDIR_SMOKE/exec-attempts")"
-    if [[ "$APP_FAILURE" == eventual && "$count" -gt 1 ]]; then
+    if [[ ( "$APP_FAILURE" == eventual || "$APP_FAILURE" == setup-not-ready-eventual ) && "$count" -gt 1 ]]; then
       printf 'application-secret-check-ok\n'; return 0
     fi
     case "$APP_FAILURE" in
       eventual|deadline) printf 'application check failed: startup-projection\n' ;;
       stderr) printf 'application check failed: startup-projection\n' >&2 ;;
+      setup-not-ready-eventual|setup-not-ready-deadline)
+        printf 'Error: environment setup is not ready; wait for setup to finish\n' >&2 ;;
+      setup-not-ready-mixed)
+        printf 'unexpected stdout\n'
+        printf 'Error: environment setup is not ready; wait for setup to finish\n' >&2 ;;
       unrelated) printf 'application check failed: current-projection\n' ;;
       mixed) printf 'application check failed: startup-projection\n'; printf 'transport failure\n' >&2 ;;
       malformed) printf 'application check failed: startup-projection\n\n' ;;
@@ -1179,12 +1184,17 @@ pass
   run_application_secret_exec true clear 106
   [[ "$(wc -l <"$TMPDIR_SMOKE/exec-attempts")" == 2 && "$(seconds_now)" == 105 ]] ||
     fail 'startup convergence did not retry the exact fixed failure'
-  for variant in deadline stderr unrelated mixed malformed; do
+  APP_FAILURE=setup-not-ready-eventual
+  : >"$TMPDIR_SMOKE/exec-attempts"
+  run_application_secret_exec true clear "$(( $(seconds_now) + 6 ))"
+  [[ "$(wc -l <"$TMPDIR_SMOKE/exec-attempts")" == 2 ]] ||
+    fail 'post-start setup-lease refusal did not retry until ready'
+  for variant in deadline stderr setup-not-ready-deadline setup-not-ready-mixed unrelated mixed malformed; do
     APP_FAILURE="$variant"
     : >"$TMPDIR_SMOKE/exec-attempts"
     expect_failure "$variant" run_application_secret_exec true clear "$(( $(seconds_now) + 1 ))"
     [[ "$(wc -l <"$TMPDIR_SMOKE/exec-attempts")" == 1 ]] || fail 'failure launched an extra managed check'
-    if [[ "$variant" == deadline || "$variant" == stderr ]]; then
+    if [[ "$variant" == deadline || "$variant" == stderr || "$variant" == setup-not-ready-deadline ]]; then
       grep -Fq 'timed out waiting for managed application startup projection' "$APP_TEST_ROOT/failure.err"
     else
       grep -Fq 'managed application-secret exec failed' "$APP_TEST_ROOT/failure.err"
