@@ -888,6 +888,9 @@ grep -Fq 'DISK_SHA256: ${{ needs.build-workspace-disk.outputs.disk_sha256 }}' <<
   grep -Fq 'scripts/ci/images/workspace-disk-source.py show harbor-image' <<<"$disk_publish_job" &&
   grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh workspace-disk' <<<"$disk_publish_job" ||
   fail 'the workspace disk is pushed without checking the sha256 the KVM job reported or naming its source via workspace-disk-source.py'
+grep -Fq 'select-protected-rust-cache.sh' <<<"$disk_inputs_job" &&
+  grep -Fq 'shred -u -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"' <<<"$disk_inputs_job" ||
+  fail 'prepare-workspace-disk-inputs does not select and remove the protected R2 compiler cache credential'
 git -C "$ROOT" check-ignore -q .local-runtime/workspace-disk-context/image.raw ||
   fail 'the workspace disk context path is not ignored, so a protected build would refuse it'
 grep -Fq "if: \${{ steps.verdict.outputs.verified == 'true' }}" <<<"$disk_sign_job" &&

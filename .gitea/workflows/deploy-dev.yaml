@@ -1248,12 +1248,35 @@ jobs:
           echo "$HOME/.proto-tools/protoc/bin" >> "$GITHUB_PATH"
           "$HOME/.proto-tools/protoc/bin/protoc" --version
 
+      - name: Select the protected R2 compiler cache
+        id: compiler-cache
+        if: ${{ steps.existing.outputs.state == 'absent' }}
+        run: |
+          scripts/ci/setup/select-protected-rust-cache.sh \
+            "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"
+
       - name: Build codewire-local-vmm-smoke
         if: ${{ steps.existing.outputs.state == 'absent' }}
+        env:
+          CODEWIRE_SCCACHE_MODE: ${{ steps.compiler-cache.outputs.mode == 'r2' && 'r2' || 'local' }}
+          SCCACHE_BUCKET: ${{ vars.CODEWIRE_CI_SCCACHE_BUCKET_PROTECTED }}
+          SCCACHE_ENDPOINT: ${{ vars.CODEWIRE_R2_CACHE_ENDPOINT }}
+          CODEWIRE_SCCACHE_PREFIX: protected/codewire/v1
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/codewire-sccache-r2-protected.aws
+          SCCACHE_DIR: ${{ runner.temp }}/codewire-sccache-disk
+          SCCACHE_SERVER_UDS: ${{ runner.temp }}/codewire-sccache-disk.sock
+          SCCACHE_BASEDIRS: ${{ github.workspace }}
         run: |
           set -euo pipefail
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.local-runtime/disk-target" CARGO_BUILD_JOBS=4 \
+            scripts/ci/images/run-rust-build.sh \
             cargo build --locked --profile runtime -p codewire-local-vmm --bin codewire-local-vmm-smoke
+
+      - name: Remove the protected R2 compiler-cache credential
+        if: ${{ always() }}
+        run: |
+          shred -u -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws" 2>/dev/null ||
+            rm -f -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"
 
       # The disk boots over the runtime of the signed pod-runtime image this
       # source pins, checked against main CI's signature before it is pulled,

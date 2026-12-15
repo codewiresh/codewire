@@ -196,12 +196,13 @@ for job_header in '  build-support-amd64:' '  build-support-arm64:'; do
 done
 
 # Only the protected builds reference the protected compiler cache: the two
-# runtime halves, the cw-egress build, and the standard pod-runtime build
-# (which compiles cw on the protected runner tier). The publishing job, the
-# signing jobs and deploy selection never do.
-readonly -a protected_cache_jobs=('  build-service-images:' '  build-daemon-image:' '  build-egress-image:' '  build-pod-runtime-image:')
+# runtime halves, the cw-egress build, the standard pod-runtime build, and
+# prepare-workspace-disk-inputs (which compiles codewire-local-vmm-smoke on
+# the protected runner tier). The publishing job, the signing jobs and deploy
+# selection never do.
+readonly -a protected_cache_jobs=('  build-service-images:' '  build-daemon-image:' '  build-egress-image:' '  build-pod-runtime-image:' '  prepare-workspace-disk-inputs:')
 outside_build_jobs="$(awk '
-  /^  [A-Za-z0-9_-]+:$/ { capture = ($0 != "  build-service-images:" && $0 != "  build-daemon-image:" && $0 != "  build-egress-image:" && $0 != "  build-pod-runtime-image:") }
+  /^  [A-Za-z0-9_-]+:$/ { capture = ($0 != "  build-service-images:" && $0 != "  build-daemon-image:" && $0 != "  build-egress-image:" && $0 != "  build-pod-runtime-image:" && $0 != "  prepare-workspace-disk-inputs:") }
   capture { print }
 ' "$DEPLOY_WORKFLOW")"
 for marker in "${protected_markers[@]}"; do
