@@ -2021,6 +2021,7 @@ dependencies = [
  "codewire-workload-secrets",
  "codewire-workspace-hack",
  "connectrpc",
+ "flate2",
  "http",
  "http-body-util",
  "qrcode",

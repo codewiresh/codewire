@@ -29,6 +29,7 @@ codewire-proto = { workspace = true, features = ["client"] }
 codewire-server-core = { workspace = true, features = ["otel"] }
 codewire-workload-secrets = { workspace = true }
 connectrpc = { workspace = true, features = ["client"] }
+flate2 = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 reqwest = { workspace = true }

@@ -386,7 +386,13 @@ struct ServedAsset {
     content_type: &'static str,
     body: Bytes,
     etag: String,
+    gzip_body: Option<Bytes>,
+    gzip_etag: Option<String>,
     version: String,
+}
+
+fn is_compressible_asset(content_type: &str) -> bool {
+    matches!(content_type, JS | CSS | SVG)
 }
 
 /// The bytes served at each stable path. A stylesheet or script that names
@@ -404,9 +410,18 @@ static SERVED: LazyLock<HashMap<&'static str, ServedAsset>> = LazyLock::new(|| {
                 .ok()
                 .and_then(|text| link(text, |name| raw.get(name).map(String::as_str)));
             let body = linked.map_or(Bytes::from_static(body), Bytes::from);
+            let etag = content_etag(&body);
+            let gzip_body = is_compressible_asset(content_type)
+                .then(|| crate::compression::gzip_bytes(&body, flate2::Compression::best()))
+                .flatten();
+            let gzip_etag = gzip_body
+                .as_ref()
+                .map(|_| format!("{}-gz\"", etag.trim_end_matches('"')));
             let served = ServedAsset {
                 content_type,
-                etag: content_etag(&body),
+                etag,
+                gzip_body,
+                gzip_etag,
                 version: content_version(&body),
                 body,
             };
@@ -467,16 +482,24 @@ fn asset_response(headers: &HeaderMap, path: &str, query: Option<&str>) -> Respo
             .split('&')
             .any(|pair| pair.strip_prefix("h=") == Some(asset.version.as_str()))
     });
+    let serve_gzip = asset.gzip_body.is_some() && crate::compression::accepts_gzip(headers);
+    let active_etag = if serve_gzip {
+        asset.gzip_etag.as_deref().unwrap_or(&asset.etag)
+    } else {
+        asset.etag.as_str()
+    };
     let not_modified = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
             value
                 .split(',')
-                .any(|candidate| matches!(candidate.trim(), "*") || candidate.trim() == asset.etag)
+                .any(|candidate| matches!(candidate.trim(), "*") || candidate.trim() == active_etag)
         });
     let mut response = if not_modified {
         StatusCode::NOT_MODIFIED.into_response()
+    } else if let Some(gzip) = asset.gzip_body.as_ref().filter(|_| serve_gzip) {
+        Response::new(Body::from(gzip.clone()))
     } else {
         Response::new(Body::from(asset.body.clone()))
     };
@@ -495,12 +518,18 @@ fn asset_response(headers: &HeaderMap, path: &str, query: Option<&str>) -> Respo
     );
     response_headers.insert(
         header::ETAG,
-        HeaderValue::from_str(&asset.etag).expect("asset ETag is valid"),
+        HeaderValue::from_str(active_etag).expect("asset ETag is valid"),
     );
     response_headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if asset.gzip_body.is_some() {
+        crate::compression::ensure_vary_accept_encoding(response_headers);
+        if serve_gzip {
+            response_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+    }
     response
 }
 
@@ -1566,6 +1595,63 @@ mod tests {
         assert!(
             SANDBOX_SETTINGS_SCRIPT.contains("window.htmx?.process(dialog);"),
             "sandbox-settings.js must ensure htmx processed #sandbox-ports before opening"
+        );
+    }
+
+    #[test]
+    fn text_assets_serve_precompressed_gzip_while_fonts_stay_uncompressed() {
+        let mut gzip_headers = HeaderMap::new();
+        gzip_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip"),
+        );
+
+        for path in [STYLE_PATH, SCRIPT_PATH, XTERM_SCRIPT_PATH] {
+            let asset = &SERVED[path];
+            let gz_body = asset
+                .gzip_body
+                .as_ref()
+                .expect("text asset must be precompressed");
+            assert!(
+                gz_body.len() * 3 < asset.body.len(),
+                "{path} gzip payload should be < 1/3 raw ({} vs {})",
+                gz_body.len(),
+                asset.body.len()
+            );
+            let res = asset_response(&gzip_headers, path, Some(&format!("h={}", asset.version)));
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+            assert_eq!(res.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+            let etag = res.headers().get(header::ETAG).unwrap().clone();
+            let mut conditional = gzip_headers.clone();
+            conditional.insert(header::IF_NONE_MATCH, etag);
+            let not_mod = asset_response(&conditional, path, Some(&format!("h={}", asset.version)));
+            assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        }
+
+        // Fonts are already WOFF2-compressed and must never be re-compressed.
+        let font_res = asset_response(&gzip_headers, SCHIBSTED_GROTESK_LATIN_PATH, None);
+        assert!(font_res.headers().get(header::CONTENT_ENCODING).is_none());
+    }
+
+    #[test]
+    fn terminal_template_lazy_loads_novnc_and_preloads_fonts() {
+        let terminal_html = include_str!("../templates/terminal.html");
+        assert!(
+            !terminal_html
+                .contains(r#"<script type="module" src="/assets/codewire/novnc-1.7.0.js""#),
+            "terminal.html must not eagerly load 381 KB novnc-1.7.0.js on every sandbox page load"
+        );
+        assert!(
+            terminal_html.contains(r#"data-desktop-novnc-src="/assets/codewire/novnc-1.7.0.js""#),
+            "terminal.html must pass versionable novnc asset path to desktop-viewer.js"
+        );
+        assert!(
+            terminal_html.contains(
+                r#"rel="preload" href="/assets/codewire/fonts/schibsted-grotesk-latin-5.3.0.woff2""#
+            ) && terminal_html
+                .contains(r#"rel="preload" href="/assets/codewire/fonts/geist-mono-1.9.0.woff2""#),
+            "terminal.html must preload primary sans and mono fonts"
         );
     }
 }

@@ -143,10 +143,35 @@
       }
     }
 
+    const NOVNC_ASSET_RE = /^\/assets\/codewire\/novnc-[0-9a-zA-Z._-]+\.js(?:\?h=[0-9a-f]{16})?$/;
+    let novncPromise = null;
+
     function viewerReady() {
       if (globalThis.CodewireNoVNC?.RFB) return Promise.resolve(globalThis.CodewireNoVNC.RFB);
-      return new Promise((resolve) => globalThis.addEventListener(
-        "codewire:novnc-ready", () => resolve(globalThis.CodewireNoVNC.RFB), { once: true }));
+      if (novncPromise) return novncPromise;
+      novncPromise = new Promise((resolve, reject) => {
+        const onReady = () => resolve(globalThis.CodewireNoVNC.RFB);
+        globalThis.addEventListener("codewire:novnc-ready", onReady, { once: true });
+        const src = (panel.dataset.desktopNovncSrc || "").trim();
+        if (src && NOVNC_ASSET_RE.test(src) && !document.querySelector("script[data-codewire-novnc]")) {
+          const script = document.createElement("script");
+          script.type = "module";
+          script.src = src;
+          const integrity = (panel.dataset.desktopNovncIntegrity || "").trim();
+          if (integrity) script.integrity = integrity;
+          const nonce = (panel.dataset.desktopNovncNonce || "").trim();
+          if (nonce) script.nonce = nonce;
+          script.dataset.codewireNovnc = "true";
+          script.addEventListener("error", () => {
+            globalThis.removeEventListener("codewire:novnc-ready", onReady);
+            script.remove();
+            novncPromise = null;
+            reject(new Error("novnc-load-failed"));
+          }, { once: true });
+          document.head.appendChild(script);
+        }
+      });
+      return novncPromise;
     }
 
     function streamUrl() {
@@ -166,7 +191,12 @@
       if (rfb || !password) return;
       clearTimeout(retry);
       show("connecting");
-      const RFB = await viewerReady();
+      let RFB;
+      try {
+        RFB = await viewerReady();
+      } catch {
+        return show("unknown");
+      }
       // The Sandbox may have stopped, or Stop been pressed, while the viewer loaded.
       if (rfb || !password || !sandboxRunning || !visible()) return;
       let socket;

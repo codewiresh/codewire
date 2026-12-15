@@ -477,6 +477,21 @@ test("an image without the desktop says so and offers no Start", async ({ page }
   expect(state.streams).toHaveLength(0);
 });
 
+test("novnc bundle is lazy-loaded only when the Desktop tab connects (#7903)", async ({ page }) => {
+  const state = await transport(page);
+  state.desktop = "running";
+  const novncRequests: string[] = [];
+  page.on("request", (req) => {
+    if (new URL(req.url()).pathname.includes("novnc-1.7.0.js")) novncRequests.push(req.url());
+  });
+  await openFixture(page);
+  await page.waitForTimeout(300);
+  expect(novncRequests).toHaveLength(0);
+  await showDesktop(page);
+  await connected(page, state);
+  expect(novncRequests).toHaveLength(1);
+});
+
 test("on a phone the connected panel fits the width", { tag: "@mobile" }, async ({ page }) => {
   const state = await transport(page);
   state.desktop = "running";

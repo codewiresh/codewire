@@ -22,7 +22,6 @@
   <script src="../../terminal-readiness.js" defer></script>
   <script src="../../setup-progress.js" defer></script>
   <script src="../../sandbox-resize.js" defer></script>
-  <script type="module" src="/assets/codewire/novnc-1.7.0.js" integrity="sha384-5u/fHlJf6l6AxZ6y95MnDCv1kJZFhIyRS9G7UdQbwrHLrcW5c53rQuqdK3eI2its"></script>
   <script src="../../desktop-viewer.js" defer></script>
 </head>
 <body class="cw-body cw-terminal-page" data-durable-terminal-page>
@@ -478,7 +477,7 @@
             </form>
           </dialog>
           <div class="cw-terminal-panels" data-terminal-panels hidden></div>
-          <section class="cw-desktop" id="desktop-tab-panel" role="tabpanel" aria-label="Sandbox desktop" data-desktop-panel data-desktop-org-slug="fixture-org" data-desktop-org-id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-desktop-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" data-desktop-sandbox-running="true" data-desktop-sandbox-suspended="false" hidden>
+          <section class="cw-desktop" id="desktop-tab-panel" role="tabpanel" aria-label="Sandbox desktop" data-desktop-panel data-desktop-org-slug="fixture-org" data-desktop-org-id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-desktop-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" data-desktop-sandbox-running="true" data-desktop-sandbox-suspended="false" data-desktop-novnc-src="/assets/codewire/novnc-1.7.0.js" data-desktop-novnc-integrity="sha384-5u/fHlJf6l6AxZ6y95MnDCv1kJZFhIyRS9G7UdQbwrHLrcW5c53rQuqdK3eI2its" hidden>
             <header class="cw-desktop-bar">
               <p class="cw-desktop-status" role="status" data-desktop-status>Checking the desktop…</p>
               <div class="cw-desktop-actions"><button class="cw-button cw-button--small" type="button" data-desktop-start hidden>Start desktop</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-reconnect hidden>Reconnect</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-paste hidden>Paste to desktop</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-copy hidden disabled>Copy from desktop</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-release hidden>Release keyboard</button><button class="cw-button cw-button--outline cw-button--small" type="button" data-desktop-stop hidden>Stop desktop</button></div>

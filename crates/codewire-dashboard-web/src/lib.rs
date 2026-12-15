@@ -23,6 +23,7 @@ mod automations_connect;
 mod billing_banner;
 mod billing_connect;
 mod checkpoint_connect;
+mod compression;
 mod config;
 mod connect;
 mod credentials_connect;
@@ -109,6 +110,7 @@ pub fn app(config: Config) -> Router {
         .layer(axum::middleware::map_response(
             security::mark_unmarked_responses_private,
         ))
+        .layer(axum::middleware::from_fn(compression::gzip_html))
         .layer(codewire_server_core::http::request_trace_layer())
 }
 
