@@ -7,11 +7,10 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::{
-    auth::{authenticated_identity, enforce_two_factor},
     environment_connect,
     error::WebError,
     response::{TerminalStyleNonce, error_page, render_terminal_page},
-    routes::organization_governance::{connect_page_error, get_context},
+    routes::organization_governance::{connect_page_error, get_context_without_rail},
     security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
     state::AppState,
     templates::TerminalTemplate,
@@ -47,21 +46,16 @@ pub(super) async fn page(
     {
         return error_page(WebError::NotFound);
     }
+    // The sidebar rail loads asynchronously via HTMX so opening a Sandbox page
+    // never blocks on listing every Sandbox in the organization.
+    // `get_context_without_rail` already authenticates the session and enforces
+    // two-factor auth, populating `dashboard.account_id` from the server-side
+    // identity check.
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
-    // Capture the immutable actor from this request's authenticated cookie,
-    // never from terminal inventory, display names or browser storage. Private
-    // Resize requests compare it with freshly authenticated identity again.
-    let identity = match authenticated_identity(&state, &headers).await {
-        Ok(identity) => identity,
-        Err(error) => return error_page(error),
-    };
-    if let Err(error) = enforce_two_factor(&identity) {
-        return error_page(error);
-    }
     let (environment, credit) = tokio::join!(
         environment_connect::environment(&state, cookie.clone(), &organization.id, &environment_id),
         crate::billing_connect::credit_facts(&state, cookie.clone(), &organization.id),
@@ -76,7 +70,7 @@ pub(super) async fn page(
     }
     super::environments::apply_confidential_visibility(&state, &mut environment);
     super::environments::apply_sandbox_visibility_presentation(
-        &identity.id,
+        &dashboard.account_id,
         organization.can_admin,
         &mut environment,
     );
@@ -92,7 +86,7 @@ pub(super) async fn page(
     let (message_code, message) =
         detail_action_message_for_environment(&query.message, &environment);
     let view = TerminalPageView {
-        account_id: identity.id,
+        account_id: dashboard.account_id.clone(),
         organization_id: organization.id.clone(),
         environment,
         websocket_origin,

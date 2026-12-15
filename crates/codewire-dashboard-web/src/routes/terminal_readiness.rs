@@ -271,21 +271,25 @@ pub(super) async fn get(
         return unavailable(StatusCode::BAD_REQUEST);
     };
     let continuation = super::terminal::terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match super::organization_governance::get_context(&state, &headers, &slug, &continuation)
-            .await
-        {
-            Ok(context) => context,
-            // Background reads must not follow redirects, return HTML, or
-            // rotate the page's current CSRF cookie.
-            Err(response) => {
-                return unavailable(if response.status().is_redirection() {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    response.status()
-                });
-            }
-        };
+    let (_, organization, cookie) = match super::organization_governance::get_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &continuation,
+    )
+    .await
+    {
+        Ok(context) => context,
+        // Background reads must not follow redirects, return HTML, or
+        // rotate the page's current CSRF cookie.
+        Err(response) => {
+            return unavailable(if response.status().is_redirection() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                response.status()
+            });
+        }
+    };
     let source = match environment_connect::environment_data(
         &state,
         cookie,

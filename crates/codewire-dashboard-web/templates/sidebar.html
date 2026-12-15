@@ -1,4 +1,4 @@
-<nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+<nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation"{% if !view.account_id.is_empty() %} data-account-id="{{ view.account_id }}"{% endif %}>
   <header class="cw-console-brand-row">
     <a class="cw-brand cw-console-brand" href="/dashboard/">
       <img src="/assets/codewire/console-logo-v1.svg" alt="">

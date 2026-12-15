@@ -85,3 +85,23 @@ test("Copy URL keeps keyboard focus while it copies and after", async ({ page })
   await expect(copy).toBeFocused();
   expect(await page.evaluate(() => (window as unknown as { copyCalls(): number }).copyCalls())).toBe(1);
 });
+
+test("Edit Sandbox Ports keeps Add port inside the narrow workspace settings dialog without horizontal overflow", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/terminal.html`);
+  await page.getByRole("button", { name: "Ports", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Ports · Example Sandbox", exact: true });
+  await expect(dialog.locator(".cw-port-form")).toBeVisible();
+  // Apply the narrow Edit Sandbox dialog class (--drawer-width-sm) to verify
+  // the two-row form layout keeps Add port completely inside the dialog bounds.
+  await dialog.evaluate((el) => el.classList.add("cw-sandbox-workspace-settings"));
+  const form = dialog.locator(".cw-port-form");
+  const add = form.getByRole("button", { name: "Add port", exact: true });
+  const dialogBox = (await dialog.boundingBox())!;
+  const addBox = (await add.boundingBox())!;
+  expect(addBox.x).toBeGreaterThanOrEqual(dialogBox.x - 1);
+  expect(addBox.x + addBox.width).toBeLessThanOrEqual(dialogBox.x + dialogBox.width + 1);
+  expect(await form.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+});

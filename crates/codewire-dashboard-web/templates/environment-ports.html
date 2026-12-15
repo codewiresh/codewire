@@ -4,12 +4,21 @@
 <ul class="cw-port-list">
   {% for port in panel.ports %}
   <li class="cw-port-row">
-    <div><strong>{{ port.label }}</strong><small>Internal port {{ port.port }} · {{ port.access }}</small>{% if let Some(mesh) = panel.mesh_network %}<small>Members of {{ mesh.network }} reach this port</small>{% endif %}{% if port.has_preview %}<a class="cw-port-preview-url" href="{{ port.preview_url }}" target="_blank" rel="noopener noreferrer">{{ port.preview_url }}</a><p class="cw-field-help" role="status" data-preview-copy-status></p>{% else %}<small>Preview URL unavailable on this deployment.</small>{% endif %}</div>
-    {% if port.has_preview %}<ul class="cw-port-actions" aria-label="{{ port.label }} preview actions"><li><a href="{{ port.preview_url }}" target="_blank" rel="noopener noreferrer">Open preview</a></li><li><button class="cw-button cw-button--outline cw-button--small" type="button" data-copy-preview>Copy URL</button></li></ul>{% endif %}
-    <form method="post" action="/{{ organization.slug }}/_actions/sandboxes/ports/delete"{% if in_dialog %} hx-post="/{{ organization.slug }}/_actions/sandboxes/ports/delete" hx-target="#sandbox-ports-content"{% endif %}>
-      <input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="environment_id" value="{{ panel.environment_id }}"><input type="hidden" name="port_id" value="{{ port.id }}"><input type="hidden" name="dialog" value="{{ in_dialog }}">
-      <button class="cw-button cw-button--outline cw-button--small cw-danger-button" type="submit" aria-label="Remove {{ port.label }} preview">Remove</button>
-    </form>
+    <div class="cw-port-row-info">
+      <div class="cw-port-row-head">
+        <strong>{{ port.label }}</strong>
+        <small class="cw-port-row-meta">Internal port {{ port.port }} · {{ port.access }}</small>
+      </div>
+      {% if let Some(mesh) = panel.mesh_network %}<small>Members of {{ mesh.network }} reach this port</small>{% endif %}
+      {% if port.has_preview %}<a class="cw-port-preview-url" href="{{ port.preview_url }}" target="_blank" rel="noopener noreferrer">{{ port.preview_url }}</a><p class="cw-field-help cw-port-copy-status" role="status" data-preview-copy-status></p>{% else %}<small>Preview URL unavailable on this deployment.</small>{% endif %}
+    </div>
+    <div class="cw-port-row-controls">
+      {% if port.has_preview %}<ul class="cw-port-actions" aria-label="{{ port.label }} preview actions"><li><a class="cw-button cw-button--outline cw-button--small" href="{{ port.preview_url }}" target="_blank" rel="noopener noreferrer">Open preview</a></li><li><button class="cw-button cw-button--outline cw-button--small" type="button" data-copy-preview>Copy URL</button></li></ul>{% endif %}
+      <form class="cw-port-remove-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/ports/delete"{% if in_dialog %} hx-post="/{{ organization.slug }}/_actions/sandboxes/ports/delete" hx-target="#sandbox-ports-content"{% endif %}>
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="environment_id" value="{{ panel.environment_id }}"><input type="hidden" name="port_id" value="{{ port.id }}"><input type="hidden" name="dialog" value="{{ in_dialog }}">
+        <button class="cw-button cw-button--outline cw-button--small cw-danger-button" type="submit" aria-label="Remove {{ port.label }} preview">Remove</button>
+      </form>
+    </div>
   </li>
   {% endfor %}
 </ul>

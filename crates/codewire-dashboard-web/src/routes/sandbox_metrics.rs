@@ -214,19 +214,23 @@ pub(super) async fn events(
         return http_status(StatusCode::BAD_REQUEST);
     };
     let continuation = super::terminal::terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match super::organization_governance::get_context(&state, &headers, &slug, &continuation)
-            .await
-        {
-            Ok(context) => context,
-            Err(response) => {
-                return http_status(if response.status().is_redirection() {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    response.status()
-                });
-            }
-        };
+    let (_, organization, cookie) = match super::organization_governance::get_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &continuation,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => {
+            return http_status(if response.status().is_redirection() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                response.status()
+            });
+        }
+    };
 
     // Check authorization and lifecycle state before opening a daemon-backed
     // stream so suspended or stopped Sandboxes answer cleanly without waking

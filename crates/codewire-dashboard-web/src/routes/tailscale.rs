@@ -309,7 +309,11 @@ pub(super) async fn workspace_indicator_fragment(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) = match get_context(&state, &headers, &slug, &path).await {
+    let (_, organization, cookie) = match super::organization_governance::get_context_without_rail(
+        &state, &headers, &slug, &path,
+    )
+    .await
+    {
         Ok(context) => context,
         Err(response) => return response,
     };

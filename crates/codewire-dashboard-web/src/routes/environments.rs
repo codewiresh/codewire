@@ -1652,11 +1652,11 @@ pub(super) async fn resize_operation_fragment(
     headers: HeaderMap,
 ) -> Response {
     let continuation = environments_path(&slug);
-    let (_, organization, cookie) = match get_context(&state, &headers, &slug, &continuation).await
-    {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let (_, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
     if !valid_identifier(&query.resize_environment) || !valid_identifier(&query.resize_operation) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -1829,11 +1829,11 @@ pub(super) async fn port_fragment(
         return error_page(WebError::NotFound);
     }
     let continuation = super::terminal::terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) = match get_context(&state, &headers, &slug, &continuation).await
-    {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let (_, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
     render_port_dialog(
         &state,
         &headers,
@@ -4974,7 +4974,7 @@ mod tests {
         for expected in [
             "<dt>Credential profile</dt><dd>None</dd>",
             "<dt>Secrets</dt><dd>None</dd>",
-            "<dt>Network policy</dt><dd>None</dd>",
+            "<dt>Network policy</dt><dd data-sandbox-network-policy>None</dd>",
         ] {
             assert_eq!(bare_html.matches(expected).count(), 2, "missing {expected}");
         }
@@ -5030,7 +5030,7 @@ mod tests {
             "<dt>Resources</dt><dd data-sandbox-resources>2 vCPU · 4 GiB · 20 GiB</dd>",
             "<dt>Credential profile</dt><dd>Work</dd>",
             "<dt>Secrets</dt><dd>backend-api · Personal · Organization</dd>",
-            "<dt>Network policy</dt><dd>docs-and-crates</dd>",
+            "<dt>Network policy</dt><dd data-sandbox-network-policy>docs-and-crates</dd>",
             "<dt>Running time</dt><dd>1h 1m</dd>",
             "<dt>Rate</dt><dd>$0.14487/h</dd>",
             &format!("<dt>ID</dt><dd>{ID}</dd>"),

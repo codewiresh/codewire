@@ -114,6 +114,7 @@
   {% let network_default = "hosted-default" %}
   {% let network_form_id = "workspace-network-policy" %}
   {% include "sandbox-network-policy-options.html" %}
+  <p class="cw-alert" role="status" data-workspace-network-status hidden></p>
   <form class="cw-sandbox-inline-actions" id="workspace-network-policy" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/network-policy">
     <input type="hidden" name="_csrf" value="{{ csrf_token }}">
     <button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-network-save>Save network policy</button>

@@ -33,6 +33,26 @@
     return taken;
   };
 
+  const NETWORK_POLICY_COPY = {
+    en: {
+      saved: "Network policy saved.",
+      failed: "The network policy could not be saved. Open Edit again to review the current policy.",
+    },
+    ja: {
+      saved: "ネットワークポリシーを保存しました。",
+      failed: "ネットワークポリシーを保存できませんでした。編集を再度開いて現在のポリシーを確認してください。",
+    },
+    "zh-CN": {
+      saved: "网络策略已保存。",
+      failed: "无法保存网络策略。请重新打开编辑以查看当前策略。",
+    },
+  };
+  const networkPolicyCopy = () => {
+    const lang = (document.documentElement.lang || "en").trim();
+    if (lang.startsWith("ja")) return NETWORK_POLICY_COPY.ja;
+    if (lang.startsWith("zh")) return NETWORK_POLICY_COPY["zh-CN"];
+    return NETWORK_POLICY_COPY.en;
+  };
   const portsSummary = (count) => count === 0 ? "No preview ports" : `${count} preview port${count === 1 ? "" : "s"}`;
   const setSpriteIcon = (useEl, iconId) => {
     if (!useEl) return;
@@ -523,7 +543,9 @@
     const network = details.find((detail) => detail.dataset.workspaceDetail === "network");
     const sources = details.find((detail) => detail.dataset.workspaceDetail === "sources");
     const sourcesValue = overview.querySelector("[data-workspace-sources-summary]");
-    const initial = network?.querySelector('[name="network_policy"]:checked')?.value;
+    let initial = network?.querySelector('[name="network_policy"]:checked')?.value;
+    const networkForm = network?.querySelector("#workspace-network-policy");
+    const networkStatus = network?.querySelector("[data-workspace-network-status]");
     const opener = (key) => overview.querySelector(`[data-workspace-detail-open="${key}"]`);
     const resizeDialog = document.getElementById("sandbox-resize");
     const resizeSlot = content.querySelector("[data-workspace-resize-slot]");
@@ -623,8 +645,94 @@
     });
     network?.addEventListener("change", (event) => {
       if (event.target.name !== "network_policy") return;
+      if (networkStatus) {
+        networkStatus.hidden = true;
+        networkStatus.textContent = "";
+      }
       if (save) save.hidden = event.target.value === initial;
       if (summary) summary.textContent = event.target.closest("label").querySelector(".cw-sandbox-policy-copy span").textContent;
+    });
+    // Save network policy in place so open terminal/agent/desktop tabs on the
+    // Sandbox page are never reloaded or torn down by a 303 form navigation.
+    networkForm?.addEventListener("submit", async (event) => {
+      if (!(networkForm instanceof HTMLFormElement)) return;
+      event.preventDefault();
+      if (save?.getAttribute("aria-disabled") === "true") return;
+      let endpoint;
+      try {
+        endpoint = new URL(networkForm.action, window.location.origin);
+      } catch {
+        return;
+      }
+      if (endpoint.origin !== window.location.origin) return;
+      const checked = network?.querySelector('[name="network_policy"]:checked');
+      const selectedValue = checked instanceof HTMLInputElement ? checked.value : "";
+      const selectedLabel = checked?.closest("label")?.querySelector(".cw-sandbox-policy-copy span")?.textContent?.trim() || "";
+      const copy = networkPolicyCopy();
+      if (save) save.setAttribute("aria-disabled", "true");
+      if (networkStatus) {
+        networkStatus.hidden = true;
+        networkStatus.textContent = "";
+      }
+      try {
+        const body = new URLSearchParams();
+        for (const [key, value] of new FormData(networkForm).entries()) {
+          if (typeof value === "string") body.append(key, value);
+        }
+        const response = await fetch(endpoint.href, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          },
+          body,
+        });
+        if (response.status === 401) {
+          const target = new URL("/login", window.location.origin);
+          target.searchParams.set("return_to", `${window.location.pathname}${window.location.search}`);
+          window.location.replace(target.href);
+          return;
+        }
+        let payload = null;
+        try {
+          payload = await response.json();
+        } catch {
+          payload = null;
+        }
+        if (response.ok && payload?.ok) {
+          initial = selectedValue;
+          if (save) save.hidden = true;
+          if (summary && selectedLabel) summary.textContent = selectedLabel;
+          if (selectedLabel) {
+            document.querySelectorAll("[data-sandbox-network-policy]").forEach((node) => {
+              node.textContent = selectedLabel;
+            });
+          }
+          if (networkStatus) {
+            networkStatus.className = "cw-alert";
+            networkStatus.setAttribute("role", "status");
+            networkStatus.textContent = copy.saved;
+            networkStatus.hidden = false;
+          }
+          return;
+        }
+        if (networkStatus) {
+          networkStatus.className = "cw-alert cw-alert--error";
+          networkStatus.setAttribute("role", "alert");
+          networkStatus.textContent = copy.failed;
+          networkStatus.hidden = false;
+        }
+      } catch {
+        if (networkStatus) {
+          networkStatus.className = "cw-alert cw-alert--error";
+          networkStatus.setAttribute("role", "alert");
+          networkStatus.textContent = copy.failed;
+          networkStatus.hidden = false;
+        }
+      } finally {
+        save?.removeAttribute("aria-disabled");
+      }
     });
     const privacy = details.find((detail) => detail.dataset.workspaceDetail === "privacy");
     const privacySave = privacy?.querySelector("[data-workspace-privacy-save]");

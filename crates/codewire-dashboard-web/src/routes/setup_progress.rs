@@ -552,20 +552,24 @@ pub(super) async fn events(
         return status(StatusCode::BAD_REQUEST);
     };
     let continuation = super::terminal::terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match super::organization_governance::get_context(&state, &headers, &slug, &continuation)
-            .await
-        {
-            Ok(context) => context,
-            // An event stream must not follow redirects or return HTML.
-            Err(response) => {
-                return status(if response.status().is_redirection() {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    response.status()
-                });
-            }
-        };
+    let (_, organization, cookie) = match super::organization_governance::get_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &continuation,
+    )
+    .await
+    {
+        Ok(context) => context,
+        // An event stream must not follow redirects or return HTML.
+        Err(response) => {
+            return status(if response.status().is_redirection() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                response.status()
+            });
+        }
+    };
     // Confirm the viewer may read this Sandbox before committing to a stream,
     // so a refusal is an HTTP status the page's EventSource will not retry.
     match environment_connect::environment_data(

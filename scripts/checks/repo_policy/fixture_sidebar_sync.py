@@ -412,6 +412,7 @@ class SandboxRow:
 @dataclass
 class SidebarFixtureSpec:
     organizations: list[OrganizationRow]
+    account_id: str = ""
     selected_organization_name: str = ""
     selected_organization_slug: str = ""
     has_selected_organization: bool = True

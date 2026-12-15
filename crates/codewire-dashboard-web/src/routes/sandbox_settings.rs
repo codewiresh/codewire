@@ -1,8 +1,8 @@
 use axum::{
-    Form,
+    Form, Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse as _, Response},
 };
 use codewire_proto::codewire::v1::{EnvironmentVisibility, UpdateEnvironmentNetworkPolicyRequest};
 use connectrpc::ErrorCode;
@@ -12,7 +12,10 @@ use super::{
     environments::{
         apply_confidential_visibility, apply_sandbox_visibility_presentation, edit_sources_view,
     },
-    organization_governance::{action_context, connect_page_error, get_context, mutation_redirect},
+    organization_governance::{
+        action_context_without_rail, connect_page_error, get_context_without_rail,
+        mutation_redirect,
+    },
     terminal::{canonical_environment_id, terminal_path},
 };
 use crate::{
@@ -37,11 +40,11 @@ pub(super) async fn fragment(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (dashboard, organization, cookie) = match get_context(&state, &headers, &slug, &path).await
-    {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let (dashboard, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &path).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
     let mut environment = match environment_connect::environment(
         &state,
         cookie.clone(),
@@ -133,32 +136,97 @@ pub(super) struct PolicySubmission {
     network_policy: String,
 }
 
+fn accepts_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/json"))
+}
+
 pub(super) async fn update_network_policy(
     State(state): State<AppState>,
     Path((slug, environment_id)): Path<(String, String)>,
     headers: HeaderMap,
     Form(form): Form<PolicySubmission>,
 ) -> Response {
+    let want_json = accepts_json(&headers);
     if !canonical_environment_id(&environment_id)
         || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
     {
-        return error_page(WebError::NotFound);
+        return if want_json {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": "Sandbox not found." })),
+            )
+                .into_response()
+        } else {
+            error_page(WebError::NotFound)
+        };
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
+    let (_, organization, cookie) = match action_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &form.csrf,
+        path.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => {
+            if want_json {
+                let status = if response.status().is_redirection() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    response.status()
+                };
+                let error = if status == StatusCode::UNAUTHORIZED {
+                    "unauthenticated"
+                } else {
+                    "The network policy could not be saved. Open Edit again to review the current policy."
+                };
+                return (
+                    status,
+                    Json(serde_json::json!({ "ok": false, "error": error })),
+                )
+                    .into_response();
+            }
+            return response;
+        }
+    };
+    let selected_policy = form.network_policy;
     let request = UpdateEnvironmentNetworkPolicyRequest {
         org_id: organization.id,
         environment_id,
-        network_policy: form.network_policy,
+        network_policy: selected_policy.clone(),
         ..Default::default()
     };
     match network_policies_connect::update_sandbox(&state, cookie, request).await {
+        Ok(()) if want_json => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "network_policy": selected_policy,
+                "message": "Network policy saved.",
+            })),
+        )
+            .into_response(),
         Ok(()) => mutation_redirect(path, "network-policy-updated", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated && want_json => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "unauthenticated" })),
+        )
+            .into_response(),
         Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(_) if want_json => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "The network policy could not be saved. Open Edit again to review the current policy.",
+            })),
+        )
+            .into_response(),
         Err(_) => mutation_redirect(path, "", "network-policy-change-failed", &headers),
     }
 }
@@ -174,10 +242,11 @@ pub(super) async fn inbound_channels_fragment(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) = match get_context(&state, &headers, &slug, &path).await {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let (_, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &path).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
     if !organization.assistant_channels {
         return error_page(WebError::Forbidden);
     }
@@ -243,11 +312,18 @@ pub(super) async fn update_inbound_channels(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
+    let (_, organization, cookie) = match action_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &form.csrf,
+        path.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
     if !organization.assistant_channels {
         return error_page(WebError::Forbidden);
     }
@@ -305,11 +381,18 @@ pub(super) async fn update_visibility(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
+    let (_, organization, cookie) = match action_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &form.csrf,
+        path.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
     let visibility = match form.visibility.trim() {
         "private" => EnvironmentVisibility::Private,
         "organization" => EnvironmentVisibility::Organization,
@@ -354,11 +437,18 @@ pub(super) async fn grant_identity_group(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
+    let (_, organization, cookie) = match action_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &form.csrf,
+        path.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
     if !organization.can_admin {
         return mutation_redirect(path, "", "identity-groups-not-authorized", &headers);
     }
@@ -416,11 +506,18 @@ pub(super) async fn revoke_identity_group(
         return error_page(WebError::NotFound);
     }
     let path = terminal_path(&slug, &environment_id);
-    let (_, organization, cookie) =
-        match action_context(&state, &headers, &slug, &form.csrf, path.clone()).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
+    let (_, organization, cookie) = match action_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &form.csrf,
+        path.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
     if !organization.can_admin {
         return mutation_redirect(path, "", "identity-groups-not-authorized", &headers);
     }
@@ -702,6 +799,90 @@ mod tests {
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
             Some(format!("/login?return_to=%2Fsynthetic%2F{ENV_ID}%2F").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn update_network_policy_returns_json_without_reload_or_org_inventory() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = calls.clone();
+        let upstream = serve(Router::new().fallback(any(move |request: axum::extract::Request| {
+            let calls = recorded.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                calls.lock().unwrap().push(path.clone());
+                if path == "/api/auth/get-session" {
+                    return Json(serde_json::json!({"user": {"id": "synthetic-account", "email": "synthetic@example.test", "two_factor_enabled": true}})).into_response();
+                }
+                if path.ends_with("/UpdateEnvironmentNetworkPolicy") {
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/proto")],
+                        Vec::<u8>::new(),
+                    )
+                        .into_response();
+                }
+                let bytes = if path.ends_with("/ListOrganizations") {
+                    ListOrganizationsResponse {
+                        organizations: vec![OrganizationMembership {
+                            organization: Some(Organization {
+                                id: ORG.into(),
+                                name: "Synthetic".into(),
+                                slug: "synthetic".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            role: OrgRole::Admin.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                } else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response()
+            }
+        })))
+        .await;
+
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+
+        let saved = client
+            .post(format!(
+                "{}/synthetic/{ENV_ID}/_actions/network-policy",
+                dashboard.origin
+            ))
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[("_csrf", CSRF), ("network_policy", "web")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let body: serde_json::Value = saved.json().await.unwrap();
+        assert_eq!(body["ok"], serde_json::json!(true));
+        assert_eq!(body["network_policy"], serde_json::json!("web"));
+        let recorded_calls = calls.lock().unwrap().clone();
+        assert!(
+            !recorded_calls
+                .iter()
+                .any(|path| path.ends_with("/ListEnvironments")),
+            "updating network policy must not list org environments: {recorded_calls:?}"
         );
     }
 

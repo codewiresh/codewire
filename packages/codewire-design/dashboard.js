@@ -46,16 +46,17 @@ function cwT(key) {
   "use strict";
   document.addEventListener("submit", (event) => {
     if (!(event.target instanceof HTMLFormElement) || !event.target.matches("form#sign-out, form[data-sign-out-current], form[data-sign-out]")) return;
-    try {
-      const storage = window.sessionStorage;
-      const keys = [];
-      for (let index = 0; index < storage.length; index += 1) {
-        const key = storage.key(index);
-        if (key?.startsWith("codewire.create-selections.v1:") || key?.startsWith("codewire.swr.v1:")) keys.push(key);
-      }
-      keys.forEach((key) => storage.removeItem(key));
-      storage.removeItem("codewire.create-draft-actor.v1");
-    } catch { /* Signing out must remain possible when storage is denied. */ }
+    for (const storage of [window.sessionStorage, window.localStorage]) {
+      try {
+        const keys = [];
+        for (let index = 0; index < storage.length; index += 1) {
+          const key = storage.key(index);
+          if (key?.startsWith("codewire.create-selections.v1:") || key?.startsWith("codewire.swr.v1:")) keys.push(key);
+        }
+        keys.forEach((key) => storage.removeItem(key));
+        storage.removeItem("codewire.create-draft-actor.v1");
+      } catch { /* Signing out must remain possible when storage is denied. */ }
+    }
   }, true);
   // An acknowledged Create lands on the Sandboxes list or on the new
   // Sandbox's page with ?message=environment-created. Remove exactly the
@@ -695,12 +696,55 @@ document.addEventListener("htmx:afterSwap", (event) => {
 (() => {
   "use strict";
   const THROTTLE_MS = 1000;
-  const SWR_PREFIX = "codewire.swr.v1:rail:";
-  const SWR_TTL_MS = 5 * 60 * 1000;
+  const SWR_ROOT_PREFIX = "codewire.swr.v1:";
+  const SWR_TTL_MS = 24 * 60 * 60 * 1000;
   const SWR_MAX_BYTES = 128 * 1024;
   const rails = () => Array.from(document.querySelectorAll("[data-sandbox-rail]"));
   const stale = (rail) => rail.dataset.railLoading === "true" || rail.dataset.railStale === "true";
   const railSlug = (rail) => rail.closest(".cw-console-sandboxes")?.dataset.railSlug || "";
+  const currentActor = () =>
+    (document.querySelector("[data-account-id]")?.getAttribute("data-account-id")
+      || document.querySelector("[data-create-draft-actor]")?.getAttribute("data-create-draft-actor")
+      || "").trim();
+  const swrRailKey = (slug, actor) =>
+    actor ? `${SWR_ROOT_PREFIX}actor:${actor}:rail:${slug}` : `${SWR_ROOT_PREFIX}rail:${slug}`;
+  // Evict any SWR entries belonging to a different actor (or legacy unscoped
+  // keys) before hydrating so a shared browser never leaks private sandboxes
+  // across accounts if a prior tab closed without signing out.
+  const evictOtherActors = (actor) => {
+    if (!actor) return;
+    const allowedPrefix = `${SWR_ROOT_PREFIX}actor:${actor}:`;
+    for (const storage of [window.sessionStorage, window.localStorage]) {
+      try {
+        const staleKeys = [];
+        for (let index = 0; index < storage.length; index += 1) {
+          const key = storage.key(index);
+          if (key?.startsWith(SWR_ROOT_PREFIX) && !key.startsWith(allowedPrefix)) staleKeys.push(key);
+        }
+        staleKeys.forEach((key) => storage.removeItem(key));
+      } catch { /* Storage denial is non-fatal. */ }
+    }
+  };
+  const swrStorages = (actor) => (actor ? [window.sessionStorage, window.localStorage] : [window.sessionStorage]);
+  const readSwrEntry = (key, actor) => {
+    for (const storage of swrStorages(actor)) {
+      try {
+        const raw = storage.getItem(key);
+        if (raw) return raw;
+      } catch { /* Optional SWR cache. */ }
+    }
+    return null;
+  };
+  const writeSwrEntry = (key, payload, actor) => {
+    for (const storage of swrStorages(actor)) {
+      try { storage.setItem(key, payload); } catch { /* Storage quota or denial is non-fatal. */ }
+    }
+  };
+  const removeSwrEntry = (key, actor) => {
+    for (const storage of swrStorages(actor)) {
+      try { storage.removeItem(key); } catch { /* Storage denial is non-fatal. */ }
+    }
+  };
   const parseSafeFragment = (html) => {
     if (typeof html !== "string" || !html || html.length > SWR_MAX_BYTES) return null;
     const doc = new DOMParser().parseFromString(html, "text/html");
@@ -711,8 +755,9 @@ document.addEventListener("htmx:afterSwap", (event) => {
     if (rail.dataset.railLoading !== "true") return;
     const slug = railSlug(rail);
     if (!slug) return;
+    const actor = currentActor();
     try {
-      const raw = window.sessionStorage.getItem(`${SWR_PREFIX}${slug}`);
+      const raw = readSwrEntry(swrRailKey(slug, actor), actor);
       if (!raw) return;
       const entry = JSON.parse(raw);
       if (!entry || typeof entry.html !== "string" || typeof entry.at !== "number") return;
@@ -726,23 +771,28 @@ document.addEventListener("htmx:afterSwap", (event) => {
   const saveRailToCache = (rail) => {
     const slug = railSlug(rail);
     if (!slug || rail.dataset.railLoading === "true") return;
-    const key = `${SWR_PREFIX}${slug}`;
+    const actor = currentActor();
+    const key = swrRailKey(slug, actor);
     if (!rail.querySelector(".cw-rail-list")) {
       // Empty rail ("No Sandboxes yet") has no role="status"; loading and
       // unavailable states carry role="status" and must not evict valid cache.
       if (rail.querySelector('.cw-rail-status:not([role="status"])')) {
-        try { window.sessionStorage.removeItem(key); } catch { /* Storage denial is non-fatal. */ }
+        removeSwrEntry(key, actor);
       }
       return;
     }
     try {
       const html = rail.innerHTML;
       if (html.length <= SWR_MAX_BYTES) {
-        window.sessionStorage.setItem(key, JSON.stringify({ html, at: Date.now() }));
+        writeSwrEntry(key, JSON.stringify({ html, at: Date.now() }), actor);
       }
     } catch { /* Storage quota or denial is non-fatal. */ }
   };
-  for (const rail of rails()) hydrateRailFromCache(rail);
+  evictOtherActors(currentActor());
+  for (const rail of rails()) {
+    hydrateRailFromCache(rail);
+    if (rail.dataset.railLoading !== "true") saveRailToCache(rail);
+  }
   document.addEventListener("htmx:afterSwap", (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (target?.matches("[data-sandbox-rail]")) saveRailToCache(target);

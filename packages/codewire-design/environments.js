@@ -671,16 +671,55 @@
     }
     inventory = next;
   };
-  const swrPrefix = "codewire.swr.v1:list:";
-  const swrTtlMs = 5 * 60 * 1000;
+  const swrRootPrefix = "codewire.swr.v1:";
+  const swrTtlMs = 24 * 60 * 60 * 1000;
   const swrMaxBytes = 256 * 1024;
-  const swrKey = (list) => {
+  const currentSwrActor = () =>
+    (document.querySelector("[data-account-id]")?.getAttribute("data-account-id")
+      || document.querySelector("[data-create-draft-actor]")?.getAttribute("data-create-draft-actor")
+      || "").trim();
+  const swrStorages = (actor) => (actor ? [window.sessionStorage, window.localStorage] : [window.sessionStorage]);
+  const evictOtherSwrActors = (actor) => {
+    if (!actor) return;
+    const allowedPrefix = `${swrRootPrefix}actor:${actor}:`;
+    for (const storage of [window.sessionStorage, window.localStorage]) {
+      try {
+        const staleKeys = [];
+        for (let index = 0; index < storage.length; index += 1) {
+          const key = storage.key(index);
+          if (key?.startsWith(swrRootPrefix) && !key.startsWith(allowedPrefix)) staleKeys.push(key);
+        }
+        staleKeys.forEach((key) => storage.removeItem(key));
+      } catch { /* Storage denial is non-fatal. */ }
+    }
+  };
+  const readSwrList = (key, actor) => {
+    for (const storage of swrStorages(actor)) {
+      try {
+        const raw = storage.getItem(key);
+        if (raw) return raw;
+      } catch { /* Optional SWR cache. */ }
+    }
+    return null;
+  };
+  const writeSwrList = (key, payload, actor) => {
+    for (const storage of swrStorages(actor)) {
+      try { storage.setItem(key, payload); } catch { /* Storage quota or denial is non-fatal. */ }
+    }
+  };
+  const removeSwrList = (key, actor) => {
+    for (const storage of swrStorages(actor)) {
+      try { storage.removeItem(key); } catch { /* Storage denial is non-fatal. */ }
+    }
+  };
+  const swrKey = (list, actor) => {
     const orgId = list?.dataset.organizationId || "";
     if (!orgId) return "";
     const filters = document.getElementById("environment-filters");
     const search = filters instanceof HTMLFormElement ? String(filters.elements.namedItem("search")?.value || "") : "";
     const state = filters instanceof HTMLFormElement ? String(filters.elements.namedItem("state")?.value || "all") : "all";
-    return `${swrPrefix}${orgId}:${search}\n${state}`;
+    const prefix = actor ? `${swrRootPrefix}actor:${actor}:list:` : `${swrRootPrefix}list:`;
+    return `${prefix}${orgId}:${search}\n${state}`;
   };
   const currentPageCsrf = () =>
     document.querySelector('[data-environment-form] input[name="_csrf"]')?.value
@@ -699,10 +738,11 @@
   };
   const hydrateListFromCache = (list) => {
     if (!list || list.dataset.environmentsLoading !== "true") return false;
-    const key = swrKey(list);
+    const actor = currentSwrActor();
+    const key = swrKey(list, actor);
     if (!key) return false;
     try {
-      const raw = window.sessionStorage.getItem(key);
+      const raw = readSwrList(key, actor);
       if (!raw) return false;
       const entry = JSON.parse(raw);
       if (!entry || typeof entry.html !== "string" || typeof entry.at !== "number") return false;
@@ -719,21 +759,23 @@
   };
   const saveListToCache = (list) => {
     if (!list || list.dataset.environmentsLoading === "true") return;
-    const key = swrKey(list);
+    const actor = currentSwrActor();
+    const key = swrKey(list, actor);
     if (!key) return;
     if (!list.querySelector(".cw-sandbox-table-shell")) {
       if (list.querySelector("[data-sandbox-start-state]")) {
-        try { window.sessionStorage.removeItem(key); } catch { /* Storage denial is non-fatal. */ }
+        removeSwrList(key, actor);
       }
       return;
     }
     try {
       const html = list.innerHTML;
       if (html.length <= swrMaxBytes) {
-        window.sessionStorage.setItem(key, JSON.stringify({ html, at: Date.now() }));
+        writeSwrList(key, JSON.stringify({ html, at: Date.now() }), actor);
       }
     } catch { /* Storage quota or denial is non-fatal. */ }
   };
+  evictOtherSwrActors(currentSwrActor());
   const initialList = document.getElementById("environment-list");
   if (initialList) {
     hydrateListFromCache(initialList);

@@ -15,8 +15,8 @@ use axum::{
 };
 use buffa::Message as _;
 use codewire_proto::codewire::v1::{
-    ListEnvironmentsResponse, ListOrganizationsResponse, OrgRole, Organization,
-    OrganizationMembership,
+    Environment, EnvironmentState, GetEnvironmentResponse, ListEnvironmentsResponse,
+    ListOrganizationsResponse, OrgRole, Organization, OrganizationMembership,
 };
 use tokio::sync::Barrier;
 
@@ -101,6 +101,19 @@ async fn upstream(wait: Duration) -> (TestServer, Calls) {
                 .encode_to_vec()
             } else if path.ends_with("/ListEnvironments") {
                 ListEnvironmentsResponse::default().encode_to_vec()
+            } else if path.ends_with("/GetEnvironment") {
+                GetEnvironmentResponse {
+                    environment: Some(Environment {
+                        id: "00000000-0000-4000-8000-000000000005".into(),
+                        org_id: ORG.into(),
+                        name: "Synthetic sandbox".into(),
+                        state: EnvironmentState::Running.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
             } else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
@@ -197,6 +210,34 @@ async fn the_organization_page_renders_its_shell_before_any_inventory() {
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn sandbox_detail_page_loads_without_listing_org_environments_or_duplicating_session() {
+    let path = "/synthetic/00000000-0000-4000-8000-000000000005/";
+    let (status, html, calls) = get(path).await;
+    assert_eq!(status, StatusCode::OK, "{path} {calls:?}");
+    // One session check (never duplicated), one organization lookup, one target
+    // environment fetch, and zero org-wide ListEnvironments calls on initial SSR.
+    assert_eq!(
+        count(&calls, "/api/auth/get-session"),
+        1,
+        "{path} should authenticate once: {calls:?}"
+    );
+    assert_eq!(
+        count(&calls, "/ListEnvironments"),
+        0,
+        "{path} must not block on org-wide ListEnvironments: {calls:?}"
+    );
+    assert_eq!(count(&calls, "/GetEnvironment"), 1, "{path} {calls:?}");
+    assert!(
+        html.contains(r#"data-rail-loading="true""#),
+        "{path} should load the sidebar rail asynchronously"
+    );
+    assert!(
+        html.contains(r#"data-account-id="synthetic-account""#),
+        "{path} should render the authenticated account id for actor-scoped SWR caching"
+    );
 }
 
 #[tokio::test]

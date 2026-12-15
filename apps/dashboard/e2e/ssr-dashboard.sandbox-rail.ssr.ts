@@ -1458,6 +1458,104 @@ test("sidebar rail SWR cache evicts stale entry when rail transitions to empty s
   });
 
   expect(await page.evaluate((k) => window.sessionStorage.getItem(k), key)).toBeNull();
+  expect(await page.evaluate((k) => window.localStorage.getItem(k), key)).toBeNull();
+});
+
+test("SSR sidebar rail seeds actor-scoped SWR cache, hydrates across new tabs, and isolates across accounts (#7893)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const dashboardJs = readFileSync(new URL("../../../packages/codewire-design/dashboard.js", import.meta.url), "utf8");
+  const slug = "synthetic-org";
+  const actorA = "acct-alice";
+  const actorB = "acct-bob";
+  const keyA = `codewire.swr.v1:actor:${actorA}:rail:${slug}`;
+  const legacyKey = `codewire.swr.v1:rail:${slug}`;
+
+  // 1. User A loads an SSR-rendered sidebar rail with data-account-id: seeds actor-scoped sessionStorage + localStorage.
+  await page.route(`${origin}/synthetic-swr-actor-a-ssr/`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: `<!doctype html><html><body>
+      <aside class="cw-sidebar-slot">
+        <nav class="cw-sidebar cw-console-sidebar" data-account-id="${actorA}">
+          <section class="cw-console-sandboxes" data-rail-slug="${slug}">
+            <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false">
+              <ul class="cw-rail-list">
+                <li class="cw-rail-item" data-rail-sandbox-id="sb-private-a" data-rail-sandbox-name="alice-private">
+                  <div class="cw-rail-sandbox-head"><a class="cw-rail-row" href="/${slug}/sb-private-a/"><span class="cw-rail-name">alice-private</span></a></div>
+                </li>
+              </ul>
+            </div>
+          </section>
+        </nav>
+      </aside>
+      <script>${dashboardJs}</script>
+    </body></html>`,
+  }));
+  await page.goto(`${origin}/synthetic-swr-actor-a-ssr/`, { waitUntil: "domcontentloaded" });
+  const seeded = await page.evaluate((k) => ({
+    session: Boolean(window.sessionStorage.getItem(k)),
+    local: Boolean(window.localStorage.getItem(k)),
+  }), keyA);
+  expect(seeded.session).toBe(true);
+  expect(seeded.local).toBe(true);
+
+  // 2. User A opens a new tab (empty sessionStorage, populated localStorage) on a shell-first page -> instant hydration.
+  await page.evaluate(() => window.sessionStorage.clear());
+  await page.route(`${origin}/synthetic-swr-actor-a-tab/`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: `<!doctype html><html><body>
+      <aside class="cw-sidebar-slot">
+        <nav class="cw-sidebar cw-console-sidebar" data-account-id="${actorA}">
+          <section class="cw-console-sandboxes" data-rail-slug="${slug}">
+            <div class="cw-console-rail" data-sandbox-rail data-rail-loading="true">
+              <p class="cw-rail-status" role="status">Loading Sandboxes…</p>
+            </div>
+          </section>
+        </nav>
+      </aside>
+      <script>${dashboardJs}</script>
+    </body></html>`,
+  }));
+  await page.goto(`${origin}/synthetic-swr-actor-a-tab/`, { waitUntil: "domcontentloaded" });
+  await expect(page.locator(".cw-sidebar-slot .cw-rail-list .cw-rail-item")).toContainText("alice-private");
+  await expect(page.locator(".cw-sidebar-slot [data-sandbox-rail]")).not.toContainText("Loading Sandboxes…");
+
+  // 3. Cross-actor isolation: User A closes without signing out; User B signs in on the same shared browser.
+  //    User B must NEVER see User A's private sandboxes, and both User A's and any legacy unscoped keys are evicted.
+  await page.evaluate((lk) => {
+    window.localStorage.setItem(lk, JSON.stringify({ html: '<ul class="cw-rail-list"><li>legacy-leak</li></ul>', at: Date.now() }));
+  }, legacyKey);
+  await page.route(`${origin}/synthetic-swr-actor-b-tab/`, (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    body: `<!doctype html><html><body>
+      <aside class="cw-sidebar-slot">
+        <nav class="cw-sidebar cw-console-sidebar" data-account-id="${actorB}">
+          <section class="cw-console-sandboxes" data-rail-slug="${slug}">
+            <div class="cw-console-rail" data-sandbox-rail data-rail-loading="true">
+              <p class="cw-rail-status" role="status">Loading Sandboxes…</p>
+            </div>
+          </section>
+        </nav>
+      </aside>
+      <form data-sign-out action="/sign-out" method="post"><button type="submit">Sign out</button></form>
+      <script>${dashboardJs}</script>
+    </body></html>`,
+  }));
+  await page.goto(`${origin}/synthetic-swr-actor-b-tab/`, { waitUntil: "domcontentloaded" });
+  await expect(page.locator(".cw-sidebar-slot [data-sandbox-rail]")).not.toContainText("alice-private");
+  await expect(page.locator(".cw-sidebar-slot [data-sandbox-rail]")).not.toContainText("legacy-leak");
+  await expect(page.locator(".cw-sidebar-slot [data-sandbox-rail]")).toContainText("Loading Sandboxes…");
+  const leaked = await page.evaluate(({ a, lk }) => ({
+    localA: window.localStorage.getItem(a),
+    sessionA: window.sessionStorage.getItem(a),
+    localLegacy: window.localStorage.getItem(lk),
+  }), { a: keyA, lk: legacyKey });
+  expect(leaked.localA).toBeNull();
+  expect(leaked.sessionA).toBeNull();
+  expect(leaked.localLegacy).toBeNull();
 });
 
 test("sidebar more menu Edit Sandbox loads settings cleanly for both active and non-active Sandboxes (#7832)", async ({ page }) => {
