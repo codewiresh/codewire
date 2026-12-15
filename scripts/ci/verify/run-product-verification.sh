@@ -1271,6 +1271,49 @@ install_contract_toolchain() {
 
 run_contracts_proto() {
   local base_sha="${VERIFICATION_PR_BASE_SHA:-${VERIFICATION_PUSH_BEFORE_SHA:-}}"
+  local -a proto_packages=() package
+  local admin_in_proto_packages=false
+  for package in codewire-proto codewire-admin-proto; do
+    if rust_packages_shard_covers "$package"; then
+      echo "Contracts: $package's tests run in the Rust / transport packages shard of this run"
+    else
+      proto_packages+=(-p "$package")
+      [ "$package" != codewire-admin-proto ] || admin_in_proto_packages=true
+    fi
+  done
+
+  # Pre-compile the Rust proto test binaries in the background while buf, Go,
+  # TypeScript and Python contract checks run (~90-120 s). Cargo reads only
+  # proto/, Cargo.* and crates/, never the generated Go/TS/Python trees (#7909).
+  # Keep the pid and log path non-local so the RETURN trap still sees them
+  # under `set -u` after the function's local scope unwinds.
+  _contracts_prebuild_log="$(mktemp "${TMPDIR:-/tmp}/codewire-contracts-rust-prebuild.XXXXXX")"
+  _contracts_prebuild_pid=''
+  (
+    if [ "$admin_in_proto_packages" = true ]; then
+      CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --no-run "${proto_packages[@]}"
+    else
+      if [ "${#proto_packages[@]}" -gt 0 ]; then
+        CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --no-run "${proto_packages[@]}"
+      fi
+      CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --no-run -p codewire-admin-proto --test descriptor_parity
+    fi
+  ) >"$_contracts_prebuild_log" 2>&1 &
+  _contracts_prebuild_pid=$!
+
+  cleanup_contracts_prebuild() {
+    trap - RETURN
+    if [ -n "${_contracts_prebuild_pid:-}" ] && kill -0 "$_contracts_prebuild_pid" 2>/dev/null; then
+      kill "$_contracts_prebuild_pid" 2>/dev/null || true
+      wait "$_contracts_prebuild_pid" 2>/dev/null || true
+    fi
+    if [ -n "${_contracts_prebuild_log:-}" ]; then
+      rm -f -- "$_contracts_prebuild_log"
+    fi
+    unset _contracts_prebuild_pid _contracts_prebuild_log
+  }
+  trap cleanup_contracts_prebuild RETURN
+
   install_contract_toolchain
   if [ -z "$base_sha" ] || [[ "$base_sha" =~ ^0+$ ]]; then
     base_sha="$(git rev-parse HEAD^)"
@@ -1307,19 +1350,46 @@ run_contracts_proto() {
     return 1
   fi
 
-  (cd libs/gen-go && GOWORK=off go build ./... && GOWORK=off go vet ./...)
-  bun --filter @codewire/proto-ts typecheck
-  python3 scripts/checks/repo_checks.py proto-package-boundaries --self-test
-  local -a proto_packages=() package
-  local admin_in_proto_packages=false
-  for package in codewire-proto codewire-admin-proto; do
-    if rust_packages_shard_covers "$package"; then
-      echo "Contracts: $package's tests run in the Rust / transport packages shard of this run"
-    else
-      proto_packages+=(-p "$package")
-      [ "$package" != codewire-admin-proto ] || admin_in_proto_packages=true
-    fi
+  # Run independent Go, TypeScript, boundary-policy and Python checks in parallel.
+  local -a check_pids=()
+  local check_failed=0
+  (cd libs/gen-go && GOWORK=off go build ./... && GOWORK=off go vet ./...) &
+  check_pids+=("$!")
+  (bun --filter @codewire/proto-ts typecheck) &
+  check_pids+=("$!")
+  (python3 scripts/checks/repo_checks.py proto-package-boundaries --self-test) &
+  check_pids+=("$!")
+  (PYTHONPATH=libs/gen-python .venv-proto/bin/python - <<'PY'
+import py_compile
+from pathlib import Path
+
+root = Path("libs/gen-python")
+modules = [
+    ".".join(path.relative_to(root).with_suffix("").parts)
+    for path in sorted(root.rglob("*.py"))
+    if path.name.endswith("_pb2.py")
+]
+for module in modules:
+    __import__(module)
+stubs = sorted(root.rglob("*_connect.py"))
+for stub in stubs:
+    py_compile.compile(str(stub), doraise=True)
+print(f"generated Python message imports: {len(modules)}; Connect stubs compiled: {len(stubs)}")
+PY
+  ) &
+  check_pids+=("$!")
+  local pid
+  for pid in "${check_pids[@]}"; do
+    wait "$pid" || check_failed=1
   done
+  [ "$check_failed" -eq 0 ] || return 1
+
+  # Wait for the overlapped Rust proto pre-compile and surface its full output.
+  local rust_prebuild_status=0
+  wait "$_contracts_prebuild_pid" || rust_prebuild_status=$?
+  _contracts_prebuild_pid=''
+  cat "$_contracts_prebuild_log"
+  [ "$rust_prebuild_status" -eq 0 ] || return "$rust_prebuild_status"
 
   # The Rust descriptor sets are compiled from proto/ by the proto crates'
   # build scripts, not by buf (#4950). This holds them to the pinned buf's:
@@ -1347,24 +1417,6 @@ run_contracts_proto() {
   fi
   rm -f "$buf_descriptor_set"
   [ "$proto_test_status" -eq 0 ] || return "$proto_test_status"
-
-  PYTHONPATH=libs/gen-python .venv-proto/bin/python - <<'PY'
-import py_compile
-from pathlib import Path
-
-root = Path("libs/gen-python")
-modules = [
-    ".".join(path.relative_to(root).with_suffix("").parts)
-    for path in sorted(root.rglob("*.py"))
-    if path.name.endswith("_pb2.py")
-]
-for module in modules:
-    __import__(module)
-stubs = sorted(root.rglob("*_connect.py"))
-for stub in stubs:
-    py_compile.compile(str(stub), doraise=True)
-print(f"generated Python message imports: {len(modules)}; Connect stubs compiled: {len(stubs)}")
-PY
 }
 
 run_contracts() {

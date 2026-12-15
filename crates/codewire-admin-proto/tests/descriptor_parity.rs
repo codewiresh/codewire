@@ -145,7 +145,18 @@ fn the_built_descriptor_sets_generate_the_same_rust_as_the_pinned_bufs() {
     let reference = reference();
     for (crate_name, built, names) in BUILT {
         let names: Vec<&str> = names.split(',').collect();
-        let (from_built, from_pinned) = (generated(built, &names), generated(&reference, &names));
+        let (from_built, from_pinned) = std::thread::scope(|scope| {
+            let built_handle = scope.spawn(|| generated(built, &names));
+            let pinned_handle = scope.spawn(|| generated(&reference, &names));
+            (
+                built_handle
+                    .join()
+                    .expect("generate from built descriptor set"),
+                pinned_handle
+                    .join()
+                    .expect("generate from pinned buf descriptor set"),
+            )
+        });
         assert!(
             from_built.len() > names.len(),
             "{crate_name}: {} files were generated for {} protos",

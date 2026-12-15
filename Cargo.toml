@@ -392,6 +392,18 @@ opt-level = 3
 [profile.dev.package."blowfish@0.9.1"]
 opt-level = 3
 
+# Contract descriptor parity tests run connectrpc-build's codegen over the full
+# proto surface at test time (codewire#7909). Optimizing the codegen-only
+# crates keeps descriptor_parity to a few seconds instead of 34-72 s in debug.
+[profile.dev.package.connectrpc-build]
+opt-level = 2
+
+[profile.dev.package.connectrpc-codegen]
+opt-level = 2
+
+[profile.dev.package.buffa-codegen]
+opt-level = 2
+
 # In-process VMM RPC fixtures admit their own test executable. Omit linked
 # debug information so it fits the unchanged 256MiB executable bound.
 [profile.test.package.codewire-local-vmm]
