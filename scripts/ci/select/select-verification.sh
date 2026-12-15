@@ -1593,6 +1593,7 @@ if [ "$event_selected" = false ]; then
         recognized=true
         ;;
       .github/workflows/sdk-release.yml|scripts/ci/tests/test-sdk-release-workflow.py|\
+      scripts/ci/release/package-inspect-codewire.sh|\
       .github/workflows/scorecard.yml|scripts/ci/tests/test-scorecard-workflow.py|\
       .github/workflows/fuzz.yml|scripts/ci/tests/test-fuzz-workflow.py|fuzz/*|\
       .github/workflows/codeql.yml|scripts/ci/tests/test-codeql-workflow.py|\

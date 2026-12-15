@@ -47,11 +47,29 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github/workflows/sdk-release.yml"
-PUBLISHERS = {"npm": "typescript", "pypi": "python", "crates-io": "rust"}
+PUBLISHERS = {
+    "npm": "typescript",
+    "pypi": "python",
+    "pypi-inspect-codewire": "inspect-codewire",
+    "crates-io": "rust",
+}
+PUBLISHER_ENVIRONMENTS = {
+    "npm": "npm",
+    "pypi": "pypi",
+    "pypi-inspect-codewire": "pypi",
+    "crates-io": "crates-io",
+}
+DETECT_OUTPUT_KEYS = {
+    "typescript": "typescript",
+    "python": "python",
+    "inspect-codewire": "inspect_codewire",
+    "rust": "rust",
+}
 BUILD_JOBS = {f"build-{sdk}": sdk for sdk in PUBLISHERS.values()}
 PUSH_PATHS = [
     "libs/sdk-ts/package.json",
     "libs/sdk-python/pyproject.toml",
+    "integrations/inspect/pyproject.toml",
     "Cargo.toml",
     "crates/codewire/Cargo.toml",
     "crates/codewire-proto/Cargo.toml",
@@ -62,6 +80,8 @@ EXPECTED_DETECT_OUTPUTS = {
     "typescript_version",
     "python",
     "python_version",
+    "inspect_codewire",
+    "inspect_codewire_version",
     "rust",
     "rust_version",
     "publish",
@@ -108,7 +128,7 @@ def errors(text: str) -> list[str]:
             and inputs.get("sdk", {}).get("options") == list(PUBLISHERS.values())
             and inputs.get("version", {}).get("required") is True
             and inputs.get("publish", {}).get("default") is False,
-            "workflow_dispatch inputs must choose typescript, python or rust, require version, and default publish to false",
+            "workflow_dispatch inputs must choose typescript, python, inspect-codewire or rust, require version, and default publish to false",
         )
 
     need(workflow.get("permissions") == {}, "the workflow must hold no permission by default")
@@ -152,13 +172,14 @@ def errors(text: str) -> list[str]:
 
         if name in BUILD_JOBS:
             sdk = BUILD_JOBS[name]
+            out_key = DETECT_OUTPUT_KEYS[sdk]
             need(permissions == {"contents": "read"} and "environment" not in job,
                  f"{name} must read the repository only and hold no environment")
             need(job.get("needs") == "detect", f"{name} must depend on detect")
             job_if = normalize_expr(job.get("if"))
             for fragment in TRUST_GUARD_FRAGMENTS:
                 need(fragment in job_if, f"{name} if guard missing {fragment!r}")
-            need(f"needs.detect.outputs.{sdk} == 'true'" in job_if,
+            need(f"needs.detect.outputs.{out_key} == 'true'" in job_if,
                  f"{name} must run only when detect selects {sdk}")
             uploads = [s for s in job.get("steps", []) if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
             need(
@@ -171,21 +192,23 @@ def errors(text: str) -> list[str]:
 
         if name in PUBLISHERS:
             sdk = PUBLISHERS[name]
+            out_key = DETECT_OUTPUT_KEYS[sdk]
+            expected_env = PUBLISHER_ENVIRONMENTS[name]
             need(
                 permissions.get("id-token") == "write"
                 and not (set(permissions) - {"id-token", "contents"})
                 and permissions.get("contents", "read") == "read",
                 f"{name} may hold only id-token: write and contents: read",
             )
-            need(job.get("environment") == name,
-                 f"{name} must publish from the environment {name}, the one its registry trusts")
+            need(job.get("environment") == expected_env,
+                 f"{name} must publish from the environment {expected_env}, the one its registry trusts")
             need(job.get("needs") == ["detect", f"build-{sdk}"],
                  f"{name} must depend on detect and build-{sdk}")
             job_if = normalize_expr(job.get("if"))
             for fragment in TRUST_GUARD_FRAGMENTS:
                 need(fragment in job_if, f"{name} if guard missing {fragment!r}")
             need(
-                f"needs.detect.outputs.{sdk} == 'true'" in job_if
+                f"needs.detect.outputs.{out_key} == 'true'" in job_if
                 and "needs.detect.outputs.publish == 'true'" in job_if,
                 f"{name} must run only when detect selects {sdk} with publish true",
             )
@@ -223,6 +246,25 @@ def errors(text: str) -> list[str]:
     pypi_steps = "\n".join(step.get("run", "") for step in pypi_job.get("steps", []))
     need('codewire-$VERSION-py3-none-any.whl' in pypi_steps and 'codewire-$VERSION.tar.gz' in pypi_steps,
          "the pypi job must verify the exact wheel and sdist filenames")
+
+    pypi_inspect_job = jobs.get("pypi-inspect-codewire", {})
+    need(pypi_inspect_job.get("permissions") == {"id-token": "write"},
+         "the pypi-inspect-codewire job must hold only id-token: write")
+    pypi_inspect_steps = "\n".join(step.get("run", "") for step in pypi_inspect_job.get("steps", []))
+    need(
+        'inspect_codewire-$VERSION-py3-none-any.whl' in pypi_inspect_steps
+        and 'inspect_codewire-$VERSION.tar.gz' in pypi_inspect_steps,
+        "the pypi-inspect-codewire job must verify the exact wheel and sdist filenames",
+    )
+    pypi_inspect_downloads = [
+        s for s in pypi_inspect_job.get("steps", [])
+        if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    ]
+    need(
+        len(pypi_inspect_downloads) == 1
+        and pypi_inspect_downloads[0].get("with", {}).get("name") == "sdk-dist-inspect-codewire",
+        "the pypi-inspect-codewire job must download sdk-dist-inspect-codewire",
+    )
 
     crates = jobs.get("crates-io", {})
     crates_step_list = crates.get("steps", [])
@@ -277,6 +319,8 @@ MUTATIONS = {
     "pull_request_target trigger": lambda t: t.replace("  workflow_dispatch:\n", "  pull_request_target:\n  workflow_dispatch:\n", 1),
     "non-main push branch": lambda t: t.replace("branches: [main]", "branches: [main, release]", 1),
     "missing manifest path": lambda t: t.replace("      - Cargo.toml\n", "", 1),
+    "missing inspect manifest path": lambda t: t.replace("      - integrations/inspect/pyproject.toml\n", "", 1),
+    "inspect filename check weakened": lambda t: t.replace("inspect_codewire-$VERSION-py3-none-any.whl", "*.whl", 1),
     "publish default true": lambda t: t.replace("        default: false\n", "        default: true\n", 1),
     "cancel in progress": lambda t: t.replace("cancel-in-progress: false", "cancel-in-progress: true", 1),
     "direct npm publish": lambda t: t.replace("npm stage publish", "npm publish", 1),
@@ -320,6 +364,7 @@ def write_fake_repo(
     *,
     ts: str = "0.1.1",
     py: str = "0.1.0",
+    inspect: str = "0.1.0",
     ws_rust: str = "0.1.0",
     proto_version: str | None = None,
     sdk_version: str | None = None,
@@ -328,6 +373,11 @@ def write_fake_repo(
     (root / "libs/sdk-ts/package.json").write_text(json.dumps({"name": "@codewire/sdk", "version": ts}), encoding="utf-8")
     (root / "libs/sdk-python").mkdir(parents=True, exist_ok=True)
     (root / "libs/sdk-python/pyproject.toml").write_text(f'[project]\nname = "codewire"\nversion = "{py}"\n', encoding="utf-8")
+    (root / "integrations/inspect").mkdir(parents=True, exist_ok=True)
+    (root / "integrations/inspect/pyproject.toml").write_text(
+        f'[project]\nname = "inspect-codewire"\nversion = "{inspect}"\n',
+        encoding="utf-8",
+    )
     (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{ws_rust}"\n', encoding="utf-8")
     for crate, explicit in (("codewire-proto", proto_version), ("codewire", sdk_version)):
         (root / f"crates/{crate}").mkdir(parents=True, exist_ok=True)
@@ -409,11 +459,12 @@ def run_behavioral_tests(text: str) -> None:
     exec(compile(code, "sdk-release.yml:detect", "exec"), mod.__dict__)
     assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mod.read_ts_version(ROOT))
     assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mod.read_python_version(ROOT))
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mod.read_inspect_codewire_version(ROOT))
     assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mod.read_rust_version(ROOT))
 
     with tempfile.TemporaryDirectory() as tmp:
         repo = pathlib.Path(tmp)
-        write_fake_repo(repo, ts="0.2.0", py="0.1.0", ws_rust="0.1.0")
+        write_fake_repo(repo, ts="0.2.0", py="0.1.0", inspect="0.1.0", ws_rust="0.1.0")
 
         # 1. Push to main (mirror App actor): only TypeScript is unpublished.
         rc, out, log, urls = run_detect(
@@ -428,6 +479,7 @@ def run_behavioral_tests(text: str) -> None:
             {
                 "https://registry.npmjs.org/@codewire%2fsdk/0.2.0": [(404, "version not found")],
                 "https://pypi.org/pypi/codewire/0.1.0/json": [(200, {"info": {"name": "codewire", "version": "0.1.0"}, "urls": [{"filename": "a.whl"}]})],
+                "https://pypi.org/pypi/inspect-codewire/0.1.0/json": [(200, {"info": {"name": "inspect-codewire", "version": "0.1.0"}, "urls": [{"filename": "b.whl"}]})],
                 "https://crates.io/api/v1/crates/codewire-proto/0.1.0": [(200, {"version": {"crate": "codewire-proto", "num": "0.1.0"}})],
                 "https://crates.io/api/v1/crates/codewire/0.1.0": [(200, {"version": {"crate": "codewire", "num": "0.1.0"}})],
             },
@@ -438,13 +490,47 @@ def run_behavioral_tests(text: str) -> None:
             "typescript_version": "0.2.0",
             "python": "false",
             "python_version": "0.1.0",
+            "inspect_codewire": "false",
+            "inspect_codewire_version": "0.1.0",
             "rust": "false",
             "rust_version": "0.1.0",
             "publish": "true",
         }, f"unexpected outputs: {out}"
-        assert len(urls) == 4
+        assert len(urls) == 5
 
-        # 2. Push to main idempotency: all 3 already published -> all skipped.
+        # 1b. Push to main: only inspect-codewire is unpublished (independent of codewire).
+        rc, out, log, urls = run_detect(
+            code,
+            repo,
+            {
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_ACTOR": "codewire-releases[bot]",
+                "GITHUB_REPOSITORY": "codewiresh/codewire",
+            },
+            {
+                "https://registry.npmjs.org/@codewire%2fsdk/0.2.0": [(200, {"name": "@codewire/sdk", "version": "0.2.0"})],
+                "https://pypi.org/pypi/codewire/0.1.0/json": [(200, {"info": {"name": "codewire", "version": "0.1.0"}, "urls": [{"filename": "a.whl"}]})],
+                "https://pypi.org/pypi/inspect-codewire/0.1.0/json": [(404, {"message": "Not Found"})],
+                "https://crates.io/api/v1/crates/codewire-proto/0.1.0": [(200, {"version": {"crate": "codewire-proto", "num": "0.1.0"}})],
+                "https://crates.io/api/v1/crates/codewire/0.1.0": [(200, {"version": {"crate": "codewire", "num": "0.1.0"}})],
+            },
+        )
+        assert rc == 0, f"expected 0, got {rc}: {log}"
+        assert out == {
+            "typescript": "false",
+            "typescript_version": "0.2.0",
+            "python": "false",
+            "python_version": "0.1.0",
+            "inspect_codewire": "true",
+            "inspect_codewire_version": "0.1.0",
+            "rust": "false",
+            "rust_version": "0.1.0",
+            "publish": "true",
+        }, f"unexpected outputs: {out}"
+        assert len(urls) == 5
+
+        # 2. Push to main idempotency: all 4 already published -> all skipped.
         rc, out, log, _ = run_detect(
             code,
             repo,
@@ -457,15 +543,21 @@ def run_behavioral_tests(text: str) -> None:
             {
                 "https://registry.npmjs.org/@codewire%2fsdk/0.2.0": [(200, {"name": "@codewire/sdk", "version": "0.2.0"})],
                 "https://pypi.org/pypi/codewire/0.1.0/json": [(200, {"info": {"name": "codewire", "version": "0.1.0"}, "urls": [{"filename": "a.whl"}]})],
+                "https://pypi.org/pypi/inspect-codewire/0.1.0/json": [(200, {"info": {"name": "inspect-codewire", "version": "0.1.0"}, "urls": [{"filename": "b.whl"}]})],
                 "https://crates.io/api/v1/crates/codewire-proto/0.1.0": [(200, {"version": {"crate": "codewire-proto", "num": "0.1.0"}})],
                 "https://crates.io/api/v1/crates/codewire/0.1.0": [(200, {"version": {"crate": "codewire", "num": "0.1.0"}})],
             },
         )
         assert rc == 0, log
-        assert out["typescript"] == "false" and out["python"] == "false" and out["rust"] == "false"
+        assert (
+            out["typescript"] == "false"
+            and out["python"] == "false"
+            and out["inspect_codewire"] == "false"
+            and out["rust"] == "false"
+        )
 
         # 3. Push to main: multiple SDKs unpublished (Python empty urls + Rust 404).
-        write_fake_repo(repo, ts="0.2.0", py="0.3.0", ws_rust="0.1.0", proto_version="0.4.0", sdk_version="0.4.0")
+        write_fake_repo(repo, ts="0.2.0", py="0.3.0", inspect="0.1.0", ws_rust="0.1.0", proto_version="0.4.0", sdk_version="0.4.0")
         rc, out, log, _ = run_detect(
             code,
             repo,
@@ -478,6 +570,7 @@ def run_behavioral_tests(text: str) -> None:
             {
                 "https://registry.npmjs.org/@codewire%2fsdk/0.2.0": [(200, {"name": "@codewire/sdk", "version": "0.2.0"})],
                 "https://pypi.org/pypi/codewire/0.3.0/json": [(200, {"info": {"name": "codewire", "version": "0.3.0"}, "urls": []})],
+                "https://pypi.org/pypi/inspect-codewire/0.1.0/json": [(200, {"info": {"name": "inspect-codewire", "version": "0.1.0"}, "urls": [{"filename": "b.whl"}]})],
                 "https://crates.io/api/v1/crates/codewire-proto/0.4.0": [(404, {"errors": []})],
                 "https://crates.io/api/v1/crates/codewire/0.4.0": [(404, {"errors": []})],
             },
@@ -488,6 +581,8 @@ def run_behavioral_tests(text: str) -> None:
             "typescript_version": "0.2.0",
             "python": "true",
             "python_version": "0.3.0",
+            "inspect_codewire": "false",
+            "inspect_codewire_version": "0.1.0",
             "rust": "true",
             "rust_version": "0.4.0",
             "publish": "true",
@@ -506,6 +601,7 @@ def run_behavioral_tests(text: str) -> None:
             {
                 "https://registry.npmjs.org/@codewire%2fsdk/0.2.0": [(200, {"name": "@codewire/sdk", "version": "0.2.0"})],
                 "https://pypi.org/pypi/codewire/0.3.0/json": [(404, {})],
+                "https://pypi.org/pypi/inspect-codewire/0.1.0/json": [(200, {"info": {"name": "inspect-codewire", "version": "0.1.0"}, "urls": [{"filename": "b.whl"}]})],
                 "https://crates.io/api/v1/crates/codewire-proto/0.4.0": [(200, {"version": {"crate": "codewire-proto", "num": "0.4.0"}})],
                 "https://crates.io/api/v1/crates/codewire/0.4.0": [(404, {"errors": []})],
             },
@@ -528,6 +624,7 @@ def run_behavioral_tests(text: str) -> None:
                     (200, {"name": "@codewire/sdk", "version": "0.2.0"}),
                 ],
                 "https://pypi.org/pypi/codewire/0.3.0/json": [(200, {"info": {"name": "codewire", "version": "0.3.0"}, "urls": [{"filename": "a.whl"}]})],
+                "https://pypi.org/pypi/inspect-codewire/0.1.0/json": [(200, {"info": {"name": "inspect-codewire", "version": "0.1.0"}, "urls": [{"filename": "b.whl"}]})],
                 "https://crates.io/api/v1/crates/codewire-proto/0.4.0": [(200, {"version": {"crate": "codewire-proto", "num": "0.4.0"}})],
                 "https://crates.io/api/v1/crates/codewire/0.4.0": [(200, {"version": {"crate": "codewire", "num": "0.4.0"}})],
             },
@@ -615,9 +712,38 @@ def run_behavioral_tests(text: str) -> None:
             "typescript_version": "0.2.0",
             "python": "false",
             "python_version": "",
+            "inspect_codewire": "false",
+            "inspect_codewire_version": "",
             "rust": "false",
             "rust_version": "",
             "publish": "false",
+        }, out
+
+        rc, out, log, urls = run_detect(
+            code,
+            repo,
+            {
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_ACTOR": "noeljackson",
+                "GITHUB_REPOSITORY": "codewiresh/codewire",
+                "INPUT_SDK": "inspect-codewire",
+                "INPUT_VERSION": "0.1.0",
+                "INPUT_PUBLISH": "true",
+            },
+            {},
+        )
+        assert rc == 0 and not urls, (rc, log, urls)
+        assert out == {
+            "typescript": "false",
+            "typescript_version": "",
+            "python": "false",
+            "python_version": "",
+            "inspect_codewire": "true",
+            "inspect_codewire_version": "0.1.0",
+            "rust": "false",
+            "rust_version": "",
+            "publish": "true",
         }, out
 
         rc, out, log, urls = run_detect(
@@ -640,13 +766,15 @@ def run_behavioral_tests(text: str) -> None:
             "typescript_version": "",
             "python": "false",
             "python_version": "",
+            "inspect_codewire": "false",
+            "inspect_codewire_version": "",
             "rust": "true",
             "rust_version": "0.4.0",
             "publish": "true",
         }, out
 
         # 8. Rust crate version mismatch is refused.
-        write_fake_repo(repo, ts="0.2.0", py="0.3.0", ws_rust="0.1.0", proto_version="0.4.0", sdk_version="0.5.0")
+        write_fake_repo(repo, ts="0.2.0", py="0.3.0", inspect="0.1.0", ws_rust="0.1.0", proto_version="0.4.0", sdk_version="0.5.0")
         rc, _, log, _ = run_detect(
             code,
             repo,
@@ -659,6 +787,7 @@ def run_behavioral_tests(text: str) -> None:
             {
                 "https://registry.npmjs.org/@codewire%2fsdk/0.2.0": [(200, {"name": "@codewire/sdk", "version": "0.2.0"})],
                 "https://pypi.org/pypi/codewire/0.3.0/json": [(200, {"info": {"name": "codewire", "version": "0.3.0"}, "urls": [{"filename": "a.whl"}]})],
+                "https://pypi.org/pypi/inspect-codewire/0.1.0/json": [(200, {"info": {"name": "inspect-codewire", "version": "0.1.0"}, "urls": [{"filename": "b.whl"}]})],
             },
         )
         assert rc == 1 and "versions differ" in log, log
