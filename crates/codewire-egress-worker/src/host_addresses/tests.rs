@@ -300,3 +300,22 @@ async fn learned_addresses_are_bounded_oldest_first() {
     assert_eq!(public.len(), MAX_NETWORK_PUBLIC_ADDRESSES);
     assert!(!public.contains(&v4(87, 0, 1, 3)) && public.contains(&v4(87, 0, 1, learns - 1)));
 }
+
+#[tokio::test]
+async fn interfaces_only_skips_stun_and_does_not_warn() {
+    let source = SystemHostAddressSource::interfaces_only();
+    assert!(!source.stun_enabled());
+    assert_eq!(source.public().await, None);
+    let mut monitor = HostAddressMonitor {
+        source,
+        interfaces: vec![v4(10, 92, 4, 2)],
+        learned: VecDeque::new(),
+        warned: false,
+    };
+    monitor.learn().await;
+    assert!(!monitor.warned);
+    assert_eq!(
+        monitor.set().unwrap(),
+        HostAddressSet::new([v4(10, 92, 4, 2)], []).unwrap()
+    );
+}

@@ -3223,9 +3223,13 @@ async fn spawn_egress_broker_process(
         parent: mut control,
         inherited: inherited_control,
     } = egress_spawn::inherited_pair()?;
+    let address_source = if context.hosted_broker_network {
+        SystemHostAddressSource::interfaces_only()
+    } else {
+        SystemHostAddressSource::from_environment()
+    };
     let (monitor, host_addresses) =
-        HostAddressMonitor::start(SystemHostAddressSource::from_environment())
-            .map_err(|_| RunnerError::EgressBrokerSpawn)?;
+        HostAddressMonitor::start(address_source).map_err(|_| RunnerError::EgressBrokerSpawn)?;
     let control_fd = inherited_control.as_raw_fd();
     let handoff = egress_spawn::BrokerHandoff::prepare(&context.intercepts)?;
     let intercept_frame = egress_spawn::intercept_frame(&context.intercepts)?;

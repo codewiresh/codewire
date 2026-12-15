@@ -291,6 +291,10 @@ pub async fn stun_mapped_address(server: SocketAddr, timeout: Duration) -> Optio
 pub trait HostAddressSource: Send + Sync {
     fn interfaces(&self) -> io::Result<Vec<IpAddr>>;
     async fn public(&self) -> Option<IpAddr>;
+    /// Whether the monitor should query STUN to learn a public address.
+    fn stun_enabled(&self) -> bool {
+        true
+    }
 }
 
 pub struct SystemHostAddressSource {
@@ -313,12 +317,25 @@ impl SystemHostAddressSource {
         }
         Self { stun_servers }
     }
+
+    /// Track only the host's own interface addresses without STUN lookups.
+    /// Used in hosted Pods whose egress is routed through the cluster broker
+    /// and whose Pod DNS is intentionally blackholed (`192.0.2.1`).
+    pub fn interfaces_only() -> Self {
+        Self {
+            stun_servers: Vec::new(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl HostAddressSource for SystemHostAddressSource {
     fn interfaces(&self) -> io::Result<Vec<IpAddr>> {
         interface_addresses()
+    }
+
+    fn stun_enabled(&self) -> bool {
+        !self.stun_servers.is_empty()
     }
 
     async fn public(&self) -> Option<IpAddr> {
@@ -370,6 +387,9 @@ impl<S: HostAddressSource> HostAddressMonitor<S> {
     }
 
     async fn learn(&mut self) {
+        if !self.source.stun_enabled() {
+            return;
+        }
         match self.source.public().await {
             Some(address) => {
                 self.learned.retain(|known| *known != address);
