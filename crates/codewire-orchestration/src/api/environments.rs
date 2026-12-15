@@ -917,13 +917,61 @@ pub(crate) struct StartEnvironmentResult {
     pub(crate) outcome: StartOutcomeCore,
 }
 
+/// Lifecycle trigger via local Temporal SignalWithStart (when the environment
+/// belongs to `state.local_cell_id`) or mTLS remote-cell dispatch (when the
+/// environment belongs to a remote execution cell such as `us-1`, #7669).
+pub(crate) async fn trigger_environment_for_cell(
+    state: &ApiState,
+    env_id: &str,
+    cell_id: &str,
+    action: &str,
+) -> anyhow::Result<()> {
+    let trimmed_cell = cell_id.trim();
+    if trimmed_cell.is_empty() || trimmed_cell == state.local_cell_id.as_str() {
+        return state
+            .temporal_trigger
+            .trigger_environment(env_id, action)
+            .await;
+    }
+
+    let target_cell = codewire_orchestration_core::cell_control::CellId::parse(trimmed_cell)
+        .map_err(|error| anyhow::anyhow!("invalid target cell_id '{trimmed_cell}': {error}"))?;
+    let Some(dispatcher) = state.cell_dispatcher.as_deref() else {
+        anyhow::bail!(
+            "cannot dispatch '{action}' for environment '{env_id}' to remote cell '{}': \
+             no remote cell dispatcher is configured",
+            target_cell.as_str()
+        );
+    };
+    dispatcher
+        .dispatch_environment_command(&target_cell, env_id, action)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "remote cell '{}' dispatch failed for environment '{env_id}' ({action}): {error}",
+                target_cell.as_str()
+            )
+        })
+}
+
 /// Lifecycle trigger via Temporal SignalWithStart of the
-/// `environment/{id}` workflow. Temporal is the only orchestrator.
+/// `environment/{id}` workflow, automatically routing remote-cell environments
+/// over mTLS when multi-cell dispatch or multiple regions are configured.
 pub(crate) async fn trigger_environment(
     state: &ApiState,
     env_id: &str,
     action: &str,
 ) -> anyhow::Result<()> {
+    if state.cell_dispatcher.is_some() || state.regions.options().len() > 1 {
+        let cell_id: Option<String> =
+            sqlx::query_scalar("SELECT cell_id FROM environments WHERE id = $1")
+                .bind(env_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        if let Some(cell_id) = cell_id {
+            return trigger_environment_for_cell(state, env_id, &cell_id, action).await;
+        }
+    }
     state
         .temporal_trigger
         .trigger_environment(env_id, action)

@@ -69,7 +69,10 @@ pub use snapshot::{
     SnapshotAbandonment, SnapshotActivities, SnapshotCaptureWorkflow, SnapshotCommand,
     SnapshotDeleteWorkflow, snapshot_capture_workflow_id, snapshot_delete_workflow_id,
 };
-pub use worker::{run_temporal_worker, spawn_temporal_worker};
+pub use worker::{
+    run_temporal_worker, run_temporal_worker_for_role, spawn_temporal_worker,
+    spawn_temporal_worker_for_role,
+};
 
 pub const DEFAULT_TASK_QUEUE: &str = "codewire-lifecycle";
 
@@ -1553,6 +1556,23 @@ impl TemporalTrigger {
             .await
             .map_err(|error| anyhow::anyhow!("start account deletion workflow: {error}"))?;
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl codewire_orchestration_core::cell_control::CellCommandExecutor for TemporalTrigger {
+    async fn trigger_environment(
+        &self,
+        environment_id: &str,
+        action: &str,
+    ) -> Result<(), codewire_orchestration_core::cell_control::CellControlError> {
+        self.trigger_environment(environment_id, action)
+            .await
+            .map_err(|error| {
+                codewire_orchestration_core::cell_control::CellControlError::Unavailable(
+                    error.to_string(),
+                )
+            })
     }
 }
 

@@ -204,12 +204,13 @@ async fn run_direct_warm_pool_loop(
         }
         let result = match reconcile_direct_pools_once(
             &kube,
-            &ctx.pool,
+            &ctx.pool_db,
             runtime.as_ref(),
             &ctx.sandbox_cfg,
             &config.placement,
             &config.wanted,
             &mut state,
+            ctx.cell_control.as_deref(),
         )
         .await
         {

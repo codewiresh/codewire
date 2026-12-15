@@ -13,10 +13,12 @@ use super::identity::CellIdentityAuthorizer;
 use super::service::cell_control_app;
 use super::store::CellControlStore;
 use super::{
-    CellArtifactState, CellControlError, CellEnvironmentExistence, CellEnvironmentState, CellId,
-    CheckpointMetadataReport, EnvironmentExistenceRecord, EnvironmentStateOutcome,
-    EnvironmentStateReport, MAX_EXISTENCE_LOOKUP_IDS, MAX_USAGE_SAMPLES, SnapshotMetadataReport,
-    UsageLedgerSample,
+    CellArtifactState, CellCommandExecutor, CellConfig, CellControlError, CellDispatcher,
+    CellEnvironmentExistence, CellEnvironmentState, CellId, CellRole, CheckpointMetadataReport,
+    DEFAULT_PRIMARY_CELL_ID, EnvironmentExistenceRecord, EnvironmentStateOutcome,
+    EnvironmentStateReport, MAX_EXISTENCE_LOOKUP_IDS, MAX_USAGE_SAMPLES, MtlsCellDispatcher,
+    PRIMARY_ADVISORY_LOCK_ID, SnapshotMetadataReport, UsageLedgerSample, advisory_lock_id_for_cell,
+    cell_dispatch_app,
 };
 
 const SERVER_HOST: &str = "cell-control.internal.test";
@@ -768,4 +770,262 @@ async fn unreachable_eu_server_returns_transient_error_for_fail_closed_orphan_sw
         err.is_transient_or_unreachable(),
         "expected transient/unreachable error for fail-closed orphan sweeper, got {err:?}"
     );
+}
+
+#[test]
+fn cell_config_enforces_execution_role_invariants_and_loop_isolation() {
+    use std::collections::BTreeMap;
+
+    let map_lookup = |entries: &[(&str, &str)]| {
+        let map: BTreeMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    };
+
+    // Default primary mode: eu-1, legacy EU advisory lock, all loops allowed.
+    let primary = CellConfig::from_lookup(map_lookup(&[])).expect("default primary config");
+    assert_eq!(primary.role, CellRole::Primary);
+    assert_eq!(primary.cell_id.as_str(), DEFAULT_PRIMARY_CELL_ID);
+    assert_eq!(primary.advisory_lock_id(), PRIMARY_ADVISORY_LOCK_ID);
+    let all_loops: Vec<String> = [
+        "env-reconciler",
+        "sandbox-liveness",
+        "billing-session",
+        "image-cache",
+        "warm-pool",
+        "credential-relay",
+        "abandoned-leases",
+        "audit-log",
+        "automations",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let (allowed, disabled) = primary.filter_worker_loops(&all_loops);
+    assert_eq!(allowed, all_loops);
+    assert!(disabled.is_empty());
+
+    // Invalid role is rejected fail-closed.
+    assert!(CellConfig::from_lookup(map_lookup(&[("CODEWIRE_CELL_ROLE", "standby")])).is_err());
+
+    // Execution mode requires explicit CODEWIRE_CELL_ID, CELL_POOL_DATABASE_URL,
+    // and EU CellControlService mTLS client config.
+    assert!(CellConfig::from_lookup(map_lookup(&[("CODEWIRE_CELL_ROLE", "execution")])).is_err());
+    assert!(
+        CellConfig::from_lookup(map_lookup(&[
+            ("CODEWIRE_CELL_ROLE", "execution"),
+            ("CODEWIRE_CELL_ID", "us-1"),
+        ]))
+        .is_err()
+    );
+    assert!(
+        CellConfig::from_lookup(map_lookup(&[
+            ("CODEWIRE_CELL_ROLE", "execution"),
+            ("CODEWIRE_CELL_ID", "us-1"),
+            (
+                "CELL_POOL_DATABASE_URL",
+                "postgres://cell:pw@cell-pool-db.internal:5432/cell_pool"
+            ),
+        ]))
+        .is_err()
+    );
+
+    let us_exec = CellConfig::from_lookup(map_lookup(&[
+        ("CODEWIRE_CELL_ROLE", "execution"),
+        ("CODEWIRE_CELL_ID", "us-1"),
+        (
+            "CELL_POOL_DATABASE_URL",
+            "postgres://cell:pw@cell-pool-db.internal:5432/cell_pool",
+        ),
+        (
+            "CODEWIRE_CELL_CONTROL_URL",
+            "https://cell-control.internal:8091",
+        ),
+        ("CODEWIRE_CELL_CONTROL_CA_FILE", "/run/secrets/ca.pem"),
+        ("CODEWIRE_CELL_CONTROL_CERT_FILE", "/run/secrets/tls.crt"),
+        ("CODEWIRE_CELL_CONTROL_KEY_FILE", "/run/secrets/tls.key"),
+    ]))
+    .expect("valid execution cell config");
+    assert_eq!(us_exec.role, CellRole::Execution);
+    assert_eq!(us_exec.cell_id.as_str(), "us-1");
+    assert_ne!(us_exec.advisory_lock_id(), PRIMARY_ADVISORY_LOCK_ID);
+
+    let us_exec_2 = advisory_lock_id_for_cell(&CellId::parse("us-2").unwrap(), CellRole::Execution);
+    assert_ne!(us_exec.advisory_lock_id(), us_exec_2);
+
+    // Execution mode disables all global EU-only loops and keeps only cell-local loops.
+    let (exec_allowed, exec_disabled) = us_exec.filter_worker_loops(&all_loops);
+    assert_eq!(exec_allowed, vec!["image-cache", "warm-pool"]);
+    assert_eq!(
+        exec_disabled,
+        vec![
+            "env-reconciler",
+            "sandbox-liveness",
+            "billing-session",
+            "credential-relay",
+            "abandoned-leases",
+            "audit-log",
+            "automations",
+        ]
+    );
+
+    // Execution mode forbids EU CellControlServer config and remote-cell dispatch map.
+    assert!(
+        CellConfig::from_lookup(map_lookup(&[
+            ("CODEWIRE_CELL_ROLE", "execution"),
+            ("CODEWIRE_CELL_ID", "us-1"),
+            (
+                "CELL_POOL_DATABASE_URL",
+                "postgres://cell:pw@cell-pool-db.internal:5432/cell_pool",
+            ),
+            (
+                "CODEWIRE_CELL_CONTROL_URL",
+                "https://cell-control.internal:8091",
+            ),
+            ("CODEWIRE_CELL_CONTROL_CA_FILE", "/run/secrets/ca.pem"),
+            ("CODEWIRE_CELL_CONTROL_CERT_FILE", "/run/secrets/tls.crt"),
+            ("CODEWIRE_CELL_CONTROL_KEY_FILE", "/run/secrets/tls.key"),
+            (
+                "CODEWIRE_CELL_CONTROL_SERVER_CERT_FILE",
+                "/run/secrets/srv.crt"
+            ),
+            (
+                "CODEWIRE_CELL_CONTROL_SERVER_KEY_FILE",
+                "/run/secrets/srv.key"
+            ),
+            (
+                "CODEWIRE_CELL_CONTROL_CLIENT_CA_FILE",
+                "/run/secrets/client-ca.pem"
+            ),
+            (
+                "CODEWIRE_CELL_CONTROL_ALLOWED_CELLS",
+                "us-1=us-1.cell.example.test"
+            ),
+        ]))
+        .is_err()
+    );
+}
+
+#[derive(Default)]
+struct RecordingExecutor {
+    commands: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl CellCommandExecutor for RecordingExecutor {
+    async fn trigger_environment(
+        &self,
+        environment_id: &str,
+        action: &str,
+    ) -> Result<(), CellControlError> {
+        self.commands
+            .lock()
+            .expect("recording executor lock")
+            .push((environment_id.to_owned(), action.to_owned()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn mtls_eu_to_us_cell_dispatch_enforces_identity_and_triggers_local_executor() {
+    let pki = SyntheticPki::new(SERVER_HOST);
+    let executor = Arc::new(RecordingExecutor::default());
+    let primary_dns = format!("eu-primary.{CELL_DNS_SUFFIX}");
+    let authorizer = Arc::new(
+        CellIdentityAuthorizer::from_entries(vec![(
+            primary_dns.clone(),
+            CellId::parse("eu-1").expect("valid primary cell id"),
+        )])
+        .expect("authorizer"),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback dispatch listener");
+    let addr = listener.local_addr().expect("dispatch local addr");
+    let files = pki
+        .files
+        .clone()
+        .with_client_roots(pki.roots.clone())
+        .expect("attach client roots");
+    let peer_listener = PeerTlsListener::new(listener, files).expect("peer TLS listener");
+    let app = cell_dispatch_app(
+        CellId::parse("us-1").expect("valid us cell id"),
+        authorizer,
+        executor.clone(),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            peer_listener,
+            app.into_make_service_with_connect_info::<TlsPeer>(),
+        )
+        .await;
+    });
+
+    let origin = format!("https://{SERVER_HOST}:{}", addr.port());
+    let us_cell = CellId::parse("us-1").expect("us-1");
+
+    // 1. Authorized EU primary client cert dispatches cleanly to US executor.
+    let (eu_cert, eu_key) = pki.client_identity(&primary_dns);
+    let eu_transport = ConnectOriginTransport::for_origin(&origin, &pki.roots)
+        .expect("origin transport")
+        .with_client_identity(&eu_cert, &eu_key)
+        .expect("client identity")
+        .dialing(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let dispatcher = MtlsCellDispatcher::from_single_transport(
+        us_cell.clone(),
+        &origin,
+        eu_transport,
+        Duration::from_secs(5),
+    );
+    dispatcher
+        .dispatch_environment_command(&us_cell, "env-us-101", "create")
+        .await
+        .expect("authorized EU->US create dispatch");
+    dispatcher
+        .dispatch_environment_command(&us_cell, "env-us-101", "stop")
+        .await
+        .expect("authorized EU->US stop dispatch");
+
+    let recorded = executor.commands.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            ("env-us-101".to_owned(), "create".to_owned()),
+            ("env-us-101".to_owned(), "stop".to_owned()),
+        ]
+    );
+
+    // 2. Unconfigured target cell fails closed with Unavailable.
+    let unconfigured = CellId::parse("ap-1").expect("ap-1");
+    assert!(matches!(
+        dispatcher
+            .dispatch_environment_command(&unconfigured, "env-ap-1", "create")
+            .await,
+        Err(CellControlError::Unavailable(_))
+    ));
+
+    // 3. Unauthorized client cert (wrong SAN) is rejected with PermissionDenied.
+    let (rogue_cert, rogue_key) = pki.client_identity(&format!("rogue.{CELL_DNS_SUFFIX}"));
+    let rogue_transport = ConnectOriginTransport::for_origin(&origin, &pki.roots)
+        .expect("origin transport")
+        .with_client_identity(&rogue_cert, &rogue_key)
+        .expect("client identity")
+        .dialing(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let rogue_dispatcher = MtlsCellDispatcher::from_single_transport(
+        us_cell.clone(),
+        &origin,
+        rogue_transport,
+        Duration::from_secs(5),
+    );
+    assert!(matches!(
+        rogue_dispatcher
+            .dispatch_environment_command(&us_cell, "env-us-101", "destroy")
+            .await,
+        Err(CellControlError::PermissionDenied)
+    ));
+    // Executor saw no rogue command.
+    assert_eq!(executor.commands.lock().expect("lock").len(), 2);
 }

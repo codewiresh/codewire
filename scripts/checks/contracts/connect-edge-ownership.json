@@ -67,10 +67,18 @@
     "deployments/k8s/overlays/local-kind-static/ingress.yaml": "codewire-mesh",
     "tests/e2e/kind/ingress.yaml": "codewire-mesh"
   },
-  "pending": {
-    "codewire.internal.v1.CellControlService": "Internal mTLS cell-control service (#7669); dedicated PeerTlsListener wiring lands in Slice 2 and will move to unrouted."
-  },
+  "pending": {},
   "unrouted": {
+    "codewire.internal.v1.CellControlService": {
+      "binary": "orchestration",
+      "listener": "cell-control",
+      "port": 8091
+    },
+    "codewire.internal.v1.CellDispatchService": {
+      "binary": "orchestration",
+      "listener": "cell-dispatch",
+      "port": 8092
+    },
     "codewire.internal.v1.EgressService": {
       "binary": "orchestration",
       "listener": "internal-connect",

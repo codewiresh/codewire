@@ -1411,7 +1411,7 @@ pub async fn handle_environment_destroy(
         .as_ref()
         .is_none_or(|row| crate::sandbox::direct_pool::is_direct_claim_name(&row.claim_name))
     {
-        direct::cleanup_direct_slot_row(&ctx.pool, env_id).await;
+        direct::cleanup_direct_slot_row(&ctx.pool_db, env_id).await;
     }
 
     if env.isolation_tier == "confidential" {

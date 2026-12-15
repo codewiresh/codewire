@@ -20,15 +20,17 @@ use super::oci_cache::{
     configured_oci_cache_config, primary_standard_oci_warm_shape, render_seeded_oci_warm_pool_opts,
 };
 use super::oci_cache_store::{OciCacheState, list_oci_cache_entries};
+use super::orphan_sweeper::{CELL_ORPHAN_SWEEP_GRACE, select_orphan_leased_slots};
 use super::snapshot_prebind::{
     SNAPSHOT_PREBIND_MAX_WAIT, annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc,
     wait_for_snapshot_pvc_bound,
 };
 use super::store::{
     DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, delete_slot_row, insert_warming_slot,
-    list_reconciler_slots, mark_slot_draining, promote_slot_ready,
+    list_reconciler_slots, list_stale_leased_slots, mark_slot_draining, promote_slot_ready,
 };
 use super::{DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects};
+use crate::cell_control::{CellControlClient, MAX_EXISTENCE_LOOKUP_IDS};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools::{
     self, Budget, DesiredPool, RenderedPools, Reservation, available_pool_budget, clamp_members,
@@ -99,6 +101,7 @@ struct RenderedDirectPool {
 }
 
 /// Run one leader reconciliation pass for direct warm-Pod pools.
+#[allow(clippy::too_many_arguments)]
 pub async fn reconcile_once(
     client: &kube::Client,
     pool: &PgPool,
@@ -107,6 +110,7 @@ pub async fn reconcile_once(
     placement: &Placement,
     wanted: &WantedPools,
     state: &mut DirectPoolReconcilerState,
+    cell_control: Option<&dyn CellControlClient>,
 ) -> anyhow::Result<PoolPass> {
     let namespace = placement.namespace.as_str();
     let render_cfg = KubernetesRenderConfig::from(cfg);
@@ -355,15 +359,43 @@ pub async fn reconcile_once(
     }
 
     // 3. Tear down draining / orphaned leased slots strictly: Pod -> absent -> PVC -> absent -> DB row.
-    for slot in to_teardown.into_iter().take(MAX_TEARDOWNS_PER_PASS) {
+    let mut teardown_owned: Vec<WarmPoolSlotRow> = to_teardown.into_iter().cloned().collect();
+    if let Some(cell_control) = cell_control {
+        let lookup_limit = i64::try_from(MAX_EXISTENCE_LOOKUP_IDS).unwrap_or(256);
+        match list_stale_leased_slots(pool, namespace, CELL_ORPHAN_SWEEP_GRACE, lookup_limit).await
+        {
+            Ok(stale) if !stale.is_empty() => {
+                let confirmed_orphans = select_orphan_leased_slots(&stale, cell_control).await;
+                teardown_owned.extend(confirmed_orphans);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    namespace,
+                    error = %error,
+                    "direct warm pool: failed to query stale leased slots; skipping cell orphan sweep"
+                );
+            }
+        }
+    }
+    for slot in teardown_owned.iter().take(MAX_TEARDOWNS_PER_PASS) {
         if teardown_slot(&pods_api, &pvcs_api, pool, slot, &live_pods, &live_pvcs).await? {
             wrote = true;
         }
     }
 
     // 4. Sweep unrecorded orphan `cw-dpool-*` Pods and PVCs older than grace period.
+    let cell_pool_only = cell_control.is_some();
     if sweep_unrecorded_orphans(
-        &pods_api, &pvcs_api, pool, namespace, &slots, &live_pods, &live_pvcs, now,
+        &pods_api,
+        &pvcs_api,
+        pool,
+        namespace,
+        &slots,
+        &live_pods,
+        &live_pvcs,
+        now,
+        cell_pool_only,
     )
     .await?
     {
@@ -795,6 +827,7 @@ async fn sweep_unrecorded_orphans(
     live_pods: &BTreeMap<String, Pod>,
     live_pvcs: &BTreeMap<String, PersistentVolumeClaim>,
     now: Timestamp,
+    cell_pool_only: bool,
 ) -> anyhow::Result<bool> {
     let slot_pod_uids: BTreeSet<&str> = slots.iter().map(|s| s.pod_uid.as_str()).collect();
     let slot_pvc_uids: BTreeSet<&str> =
@@ -843,33 +876,56 @@ async fn sweep_unrecorded_orphans(
         return Ok(false);
     }
 
-    // Load all referenced direct Pod/PVC UIDs from `sandbox_environment_backend`
-    // and `warm_pool_slots` so we never touch any leased or stopped environment's PVC/Pod.
-    let known_pod_uids: BTreeSet<String> = sqlx::query_scalar(
-        r#"SELECT pod_uid FROM sandbox_environment_backend
-            WHERE namespace = $1 AND pod_uid IS NOT NULL
-           UNION
-           SELECT pod_uid FROM warm_pool_slots WHERE namespace = $1"#,
-    )
-    .bind(namespace)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
-
-    let known_pvc_uids: BTreeSet<String> = sqlx::query_scalar(
-        r#"SELECT workspace_pvc_uid FROM sandbox_environment_backend
-            WHERE namespace = $1 AND workspace_pvc_uid IS NOT NULL
-           UNION
-           SELECT workspace_pvc_uid FROM warm_pool_slots WHERE namespace = $1
-           UNION
-           SELECT pvc_uid FROM snapshot_standby_pvcs WHERE namespace = $1"#,
-    )
-    .bind(namespace)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
+    // Load all referenced direct Pod/PVC UIDs so we never touch any leased or
+    // stopped environment's PVC/Pod. In execution-cell mode (`cell_pool_only`),
+    // `cell-pool-db` does not hold EU-only tables (`sandbox_environment_backend`,
+    // `snapshot_standby_pvcs`), so we query only local pool tables.
+    let (known_pod_uids, known_pvc_uids): (BTreeSet<String>, BTreeSet<String>) = if cell_pool_only {
+        let pods: BTreeSet<String> =
+            sqlx::query_scalar("SELECT pod_uid FROM warm_pool_slots WHERE namespace = $1")
+                .bind(namespace)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .collect();
+        let pvcs: BTreeSet<String> = sqlx::query_scalar(
+            r#"SELECT workspace_pvc_uid FROM warm_pool_slots WHERE namespace = $1
+               UNION
+               SELECT pvc_uid FROM blank_pvc_slots WHERE namespace = $1"#,
+        )
+        .bind(namespace)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+        (pods, pvcs)
+    } else {
+        let pods: BTreeSet<String> = sqlx::query_scalar(
+            r#"SELECT pod_uid FROM sandbox_environment_backend
+                WHERE namespace = $1 AND pod_uid IS NOT NULL
+               UNION
+               SELECT pod_uid FROM warm_pool_slots WHERE namespace = $1"#,
+        )
+        .bind(namespace)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+        let pvcs: BTreeSet<String> = sqlx::query_scalar(
+            r#"SELECT workspace_pvc_uid FROM sandbox_environment_backend
+                WHERE namespace = $1 AND workspace_pvc_uid IS NOT NULL
+               UNION
+               SELECT workspace_pvc_uid FROM warm_pool_slots WHERE namespace = $1
+               UNION
+               SELECT pvc_uid FROM snapshot_standby_pvcs WHERE namespace = $1"#,
+        )
+        .bind(namespace)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+        (pods, pvcs)
+    };
 
     let mut wrote = false;
     for pod in candidate_pods.into_iter().take(MAX_TEARDOWNS_PER_PASS) {

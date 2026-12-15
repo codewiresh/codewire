@@ -99,6 +99,19 @@ pub struct JobPayload {
 /// Shared context for job handlers (the Rust analog of WorkerContext).
 pub struct WorkerContext {
     pub pool: PgPool,
+    /// Backing pool for cell-local ephemeral pool tables (`warm_pool_slots`,
+    /// `blank_pvc_slots`, `oci_image_cache_entries`). In [`CellRole::Primary`]
+    /// mode this aliases `pool` unless `CELL_POOL_DATABASE_URL` is set; in
+    /// [`CellRole::Execution`] mode this is the local `cell-pool-db`.
+    pub pool_db: PgPool,
+    /// Validated execution cell identifier (`CODEWIRE_CELL_ID`).
+    pub cell_id: codewire_orchestration_core::cell_control::CellId,
+    /// Deployment role (`primary` or `execution`).
+    pub cell_role: codewire_orchestration_core::cell_control::CellRole,
+    /// Outbound mTLS client to EU `CellControlService` in execution-cell mode;
+    /// `None` in primary mode.
+    pub cell_control:
+        Option<std::sync::Arc<dyn codewire_orchestration_core::cell_control::CellControlClient>>,
     pub cloudflare: Option<cloudflare::CloudflareClient>,
     pub preview_base_domain: String,
     /// Ambient kube client; None mirrors a nil sandbox backend in Go

@@ -23,6 +23,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// CellControlServiceName is the fully-qualified name of the CellControlService service.
 	CellControlServiceName = "codewire.internal.v1.CellControlService"
+	// CellDispatchServiceName is the fully-qualified name of the CellDispatchService service.
+	CellDispatchServiceName = "codewire.internal.v1.CellDispatchService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -48,6 +50,9 @@ const (
 	// CellControlServiceReportUsageLedgerProcedure is the fully-qualified name of the
 	// CellControlService's ReportUsageLedger RPC.
 	CellControlServiceReportUsageLedgerProcedure = "/codewire.internal.v1.CellControlService/ReportUsageLedger"
+	// CellDispatchServiceDispatchEnvironmentCommandProcedure is the fully-qualified name of the
+	// CellDispatchService's DispatchEnvironmentCommand RPC.
+	CellDispatchServiceDispatchEnvironmentCommandProcedure = "/codewire.internal.v1.CellDispatchService/DispatchEnvironmentCommand"
 )
 
 // CellControlServiceClient is a client for the codewire.internal.v1.CellControlService service.
@@ -254,4 +259,80 @@ func (UnimplementedCellControlServiceHandler) ReportCheckpointMetadata(context.C
 
 func (UnimplementedCellControlServiceHandler) ReportUsageLedger(context.Context, *connect.Request[v1.ReportUsageLedgerRequest]) (*connect.Response[v1.ReportUsageLedgerResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.CellControlService.ReportUsageLedger is not implemented"))
+}
+
+// CellDispatchServiceClient is a client for the codewire.internal.v1.CellDispatchService service.
+type CellDispatchServiceClient interface {
+	// Triggers an environment lifecycle workflow command on the target execution
+	// cell's local Temporal server.
+	DispatchEnvironmentCommand(context.Context, *connect.Request[v1.DispatchEnvironmentCommandRequest]) (*connect.Response[v1.DispatchEnvironmentCommandResponse], error)
+}
+
+// NewCellDispatchServiceClient constructs a client for the codewire.internal.v1.CellDispatchService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewCellDispatchServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) CellDispatchServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	cellDispatchServiceMethods := v1.File_codewire_internal_v1_cell_control_proto.Services().ByName("CellDispatchService").Methods()
+	return &cellDispatchServiceClient{
+		dispatchEnvironmentCommand: connect.NewClient[v1.DispatchEnvironmentCommandRequest, v1.DispatchEnvironmentCommandResponse](
+			httpClient,
+			baseURL+CellDispatchServiceDispatchEnvironmentCommandProcedure,
+			connect.WithSchema(cellDispatchServiceMethods.ByName("DispatchEnvironmentCommand")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// cellDispatchServiceClient implements CellDispatchServiceClient.
+type cellDispatchServiceClient struct {
+	dispatchEnvironmentCommand *connect.Client[v1.DispatchEnvironmentCommandRequest, v1.DispatchEnvironmentCommandResponse]
+}
+
+// DispatchEnvironmentCommand calls
+// codewire.internal.v1.CellDispatchService.DispatchEnvironmentCommand.
+func (c *cellDispatchServiceClient) DispatchEnvironmentCommand(ctx context.Context, req *connect.Request[v1.DispatchEnvironmentCommandRequest]) (*connect.Response[v1.DispatchEnvironmentCommandResponse], error) {
+	return c.dispatchEnvironmentCommand.CallUnary(ctx, req)
+}
+
+// CellDispatchServiceHandler is an implementation of the codewire.internal.v1.CellDispatchService
+// service.
+type CellDispatchServiceHandler interface {
+	// Triggers an environment lifecycle workflow command on the target execution
+	// cell's local Temporal server.
+	DispatchEnvironmentCommand(context.Context, *connect.Request[v1.DispatchEnvironmentCommandRequest]) (*connect.Response[v1.DispatchEnvironmentCommandResponse], error)
+}
+
+// NewCellDispatchServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewCellDispatchServiceHandler(svc CellDispatchServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	cellDispatchServiceMethods := v1.File_codewire_internal_v1_cell_control_proto.Services().ByName("CellDispatchService").Methods()
+	cellDispatchServiceDispatchEnvironmentCommandHandler := connect.NewUnaryHandler(
+		CellDispatchServiceDispatchEnvironmentCommandProcedure,
+		svc.DispatchEnvironmentCommand,
+		connect.WithSchema(cellDispatchServiceMethods.ByName("DispatchEnvironmentCommand")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/codewire.internal.v1.CellDispatchService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case CellDispatchServiceDispatchEnvironmentCommandProcedure:
+			cellDispatchServiceDispatchEnvironmentCommandHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedCellDispatchServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedCellDispatchServiceHandler struct{}
+
+func (UnimplementedCellDispatchServiceHandler) DispatchEnvironmentCommand(context.Context, *connect.Request[v1.DispatchEnvironmentCommandRequest]) (*connect.Response[v1.DispatchEnvironmentCommandResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.CellDispatchService.DispatchEnvironmentCommand is not implemented"))
 }

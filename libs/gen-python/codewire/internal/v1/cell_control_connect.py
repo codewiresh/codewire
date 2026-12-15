@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .cell_control_pb2 import LookupEnvironmentExistenceRequest, LookupEnvironmentExistenceResponse, ReportCheckpointMetadataRequest, ReportCheckpointMetadataResponse, ReportEnvironmentStateRequest, ReportEnvironmentStateResponse, ReportSnapshotMetadataRequest, ReportSnapshotMetadataResponse, ReportUsageLedgerRequest, ReportUsageLedgerResponse
+from .cell_control_pb2 import DispatchEnvironmentCommandRequest, DispatchEnvironmentCommandResponse, LookupEnvironmentExistenceRequest, LookupEnvironmentExistenceResponse, ReportCheckpointMetadataRequest, ReportCheckpointMetadataResponse, ReportEnvironmentStateRequest, ReportEnvironmentStateResponse, ReportSnapshotMetadataRequest, ReportSnapshotMetadataResponse, ReportUsageLedgerRequest, ReportUsageLedgerResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -462,6 +462,175 @@ class CellControlServiceClientSync(ConnectClientSync):
                 service_name="codewire.internal.v1.CellControlService",
                 input=ReportUsageLedgerRequest,
                 output=ReportUsageLedgerResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+class CellDispatchService(Protocol):
+    async def dispatch_environment_command(self, request: DispatchEnvironmentCommandRequest, ctx: RequestContext[DispatchEnvironmentCommandRequest, DispatchEnvironmentCommandResponse]) -> DispatchEnvironmentCommandResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+
+class CellDispatchServiceASGIApplication(ConnectASGIApplication[CellDispatchService]):
+    def __init__(
+        self,
+        service: CellDispatchService | AsyncGenerator[CellDispatchService],
+        *,
+        interceptors: Iterable[Interceptor] = (),
+        read_max_bytes: int | None = None,
+        compressions: Iterable[Compression] | None = None,
+        codecs: Iterable[Codec] | None = _DEFAULT_CODECS,
+    ) -> None:
+        super().__init__(
+            service=service,
+            endpoints=lambda svc: {
+                "/codewire.internal.v1.CellDispatchService/DispatchEnvironmentCommand": Endpoint.unary(
+                    method=MethodInfo(
+                        name="DispatchEnvironmentCommand",
+                        service_name="codewire.internal.v1.CellDispatchService",
+                        input=DispatchEnvironmentCommandRequest,
+                        output=DispatchEnvironmentCommandResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.dispatch_environment_command,
+                ),
+            },
+            interceptors=interceptors,
+            read_max_bytes=read_max_bytes,
+            compressions=compressions,
+            codecs=codecs,
+        )
+
+    @property
+    def path(self) -> str:
+        """Returns the URL path to mount the application to when serving multiple applications."""
+        return "/codewire.internal.v1.CellDispatchService"
+
+
+class CellDispatchServiceClient(ConnectClient):
+    def __init__(
+        self,
+        address: str,
+        *,
+        codec: Codec | None = _PROTO_BINARY_CODEC,
+        protocol: ProtocolType = ProtocolType.CONNECT,
+        accept_compression: Iterable[Compression] | None = None,
+        send_compression: Compression | None = _GZIP_COMPRESSION,
+        timeout_ms: int | None = None,
+        read_max_bytes: int | None = None,
+        interceptors: Iterable[Interceptor] = (),
+        http_client: Client | None = None,
+    ) -> None:
+        super().__init__(
+            address=address,
+            codec=codec,
+            protocol=protocol,
+            accept_compression=accept_compression,
+            send_compression=send_compression,
+            timeout_ms=timeout_ms,
+            read_max_bytes=read_max_bytes,
+            interceptors=interceptors,
+            http_client=http_client,
+        )
+    async def dispatch_environment_command(
+        self,
+        request: DispatchEnvironmentCommandRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DispatchEnvironmentCommandResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DispatchEnvironmentCommand",
+                service_name="codewire.internal.v1.CellDispatchService",
+                input=DispatchEnvironmentCommandRequest,
+                output=DispatchEnvironmentCommandResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+class CellDispatchServiceSync(Protocol):
+    def dispatch_environment_command(self, request: DispatchEnvironmentCommandRequest, ctx: RequestContext[DispatchEnvironmentCommandRequest, DispatchEnvironmentCommandResponse]) -> DispatchEnvironmentCommandResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+
+class CellDispatchServiceWSGIApplication(ConnectWSGIApplication):
+    def __init__(
+        self,
+        service: CellDispatchServiceSync,
+        interceptors: Iterable[InterceptorSync] = (),
+        read_max_bytes: int | None = None,
+        compressions: Iterable[Compression] | None = None,
+        codecs: Iterable[Codec] | None = _DEFAULT_CODECS,
+    ) -> None:
+        super().__init__(
+            endpoints={
+                "/codewire.internal.v1.CellDispatchService/DispatchEnvironmentCommand": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="DispatchEnvironmentCommand",
+                        service_name="codewire.internal.v1.CellDispatchService",
+                        input=DispatchEnvironmentCommandRequest,
+                        output=DispatchEnvironmentCommandResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.dispatch_environment_command,
+                ),
+            },
+            interceptors=interceptors,
+            read_max_bytes=read_max_bytes,
+            compressions=compressions,
+            codecs=codecs,
+        )
+
+    @property
+    def path(self) -> str:
+        """Returns the URL path to mount the application to when serving multiple applications."""
+        return "/codewire.internal.v1.CellDispatchService"
+
+
+class CellDispatchServiceClientSync(ConnectClientSync):
+    def __init__(
+        self,
+        address: str,
+        *,
+        codec: Codec | None = _PROTO_BINARY_CODEC,
+        protocol: ProtocolType = ProtocolType.CONNECT,
+        accept_compression: Iterable[Compression] | None = None,
+        send_compression: Compression | None = _GZIP_COMPRESSION,
+        timeout_ms: int | None = None,
+        read_max_bytes: int | None = None,
+        interceptors: Iterable[InterceptorSync] = (),
+        http_client: SyncClient | None = None,
+    ) -> None:
+        super().__init__(
+            address=address,
+            codec=codec,
+            protocol=protocol,
+            accept_compression=accept_compression,
+            send_compression=send_compression,
+            timeout_ms=timeout_ms,
+            read_max_bytes=read_max_bytes,
+            interceptors=interceptors,
+            http_client=http_client,
+        )
+    def dispatch_environment_command(
+        self,
+        request: DispatchEnvironmentCommandRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DispatchEnvironmentCommandResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DispatchEnvironmentCommand",
+                service_name="codewire.internal.v1.CellDispatchService",
+                input=DispatchEnvironmentCommandRequest,
+                output=DispatchEnvironmentCommandResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

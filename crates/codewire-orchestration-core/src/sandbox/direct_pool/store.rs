@@ -338,3 +338,33 @@ pub async fn load_slot_for_environment(
     .await?;
     Ok(row)
 }
+
+/// List `leased` slots with a non-null `leased_environment_id` that have not
+/// been updated for at least `min_age`, ordered oldest first and bounded to
+/// `limit`. Used by the execution-cell partition-safe orphan sweeper (#7669).
+pub async fn list_stale_leased_slots(
+    pool: &PgPool,
+    namespace: &str,
+    min_age: std::time::Duration,
+    limit: i64,
+) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
+    let min_age_secs = i64::try_from(min_age.as_secs()).unwrap_or(i64::MAX);
+    let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
+                  state, daemon_parked_at, leased_environment_id
+             FROM warm_pool_slots
+            WHERE namespace = $1
+              AND state = 'leased'
+              AND leased_environment_id IS NOT NULL
+              AND updated_at < now() - make_interval(secs => $2::double precision)
+            ORDER BY updated_at ASC
+            LIMIT $3"#,
+    )
+    .bind(namespace)
+    .bind(min_age_secs)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

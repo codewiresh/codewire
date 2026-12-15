@@ -7,8 +7,10 @@
 pub mod attest;
 pub mod blank_pvc;
 pub mod blank_pvc_store;
+pub mod cell_pool_db;
 pub mod oci_cache;
 pub mod oci_cache_store;
+pub mod orphan_sweeper;
 pub mod reconciler;
 pub mod snapshot_prebind;
 pub mod snapshot_standby;

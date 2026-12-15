@@ -20,6 +20,7 @@ pub mod browser;
 #[cfg(test)]
 mod browser_router_tests;
 pub mod cache;
+pub mod cell_server;
 pub mod checkpoints;
 pub mod create;
 pub mod cw_runtime;
@@ -103,6 +104,11 @@ pub struct ApiState {
     pub preview_base_domain: String,
     /// Configured execution regions and per-region cell / preview domain mapping (#7668).
     pub regions: regions::RegionRegistry,
+    /// Validated execution cell identifier owned by this process (`CODEWIRE_CELL_ID`).
+    pub local_cell_id: codewire_orchestration_core::cell_control::CellId,
+    /// Optional mTLS dispatcher forwarding remote-cell lifecycle commands from
+    /// EU primary to remote execution cells (#7669).
+    pub cell_dispatcher: Option<Arc<dyn codewire_orchestration_core::cell_control::CellDispatcher>>,
     /// FRONTEND_URL, used for private preview sign-in redirects.
     pub frontend_url: String,
     /// Reusable HTTP client for app preview reverse proxy requests.

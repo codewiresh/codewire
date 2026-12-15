@@ -520,9 +520,45 @@ impl SandboxWorkerCfg {
             stun_port: getenv("STUN_PORT", "3478"),
             stun_servers: getenv("STUN_SERVERS", ""),
             direct_udp_lb_enabled: getenv("CODEWIRE_DIRECT_UDP_LB_ENABLED", "false") == "true",
-            direct_udp_lb_ip: getenv("CODEWIRE_DIRECT_UDP_LB_IP", ""),
-            direct_udp_lb_port_start: getenv("CODEWIRE_DIRECT_UDP_LB_PORT_START", "32000"),
-            direct_udp_lb_port_end: getenv("CODEWIRE_DIRECT_UDP_LB_PORT_END", "60999"),
+            direct_udp_lb_ip: {
+                let explicit = getenv("CODEWIRE_DIRECT_UDP_LB_IP", "");
+                if !explicit.trim().is_empty() {
+                    explicit
+                } else {
+                    let zones_json = getenv("CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON", "");
+                    let zone_name = getenv("CODEWIRE_DIRECT_UDP_TRANSPORT_ZONE", "");
+                    let cell_id = std::env::var("CODEWIRE_CELL_ID").ok();
+                    resolve_zone_direct_udp_defaults(&zones_json, &zone_name, cell_id.as_deref())
+                        .map(|(vip, _, _)| vip)
+                        .unwrap_or_default()
+                }
+            },
+            direct_udp_lb_port_start: {
+                let explicit = getenv("CODEWIRE_DIRECT_UDP_LB_PORT_START", "");
+                if !explicit.trim().is_empty() {
+                    explicit
+                } else {
+                    let zones_json = getenv("CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON", "");
+                    let zone_name = getenv("CODEWIRE_DIRECT_UDP_TRANSPORT_ZONE", "");
+                    let cell_id = std::env::var("CODEWIRE_CELL_ID").ok();
+                    resolve_zone_direct_udp_defaults(&zones_json, &zone_name, cell_id.as_deref())
+                        .and_then(|(_, start, _)| start.map(|p| p.to_string()))
+                        .unwrap_or_else(|| "32000".to_owned())
+                }
+            },
+            direct_udp_lb_port_end: {
+                let explicit = getenv("CODEWIRE_DIRECT_UDP_LB_PORT_END", "");
+                if !explicit.trim().is_empty() {
+                    explicit
+                } else {
+                    let zones_json = getenv("CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON", "");
+                    let zone_name = getenv("CODEWIRE_DIRECT_UDP_TRANSPORT_ZONE", "");
+                    let cell_id = std::env::var("CODEWIRE_CELL_ID").ok();
+                    resolve_zone_direct_udp_defaults(&zones_json, &zone_name, cell_id.as_deref())
+                        .and_then(|(_, _, end)| end.map(|p| p.to_string()))
+                        .unwrap_or_else(|| "60999".to_owned())
+                }
+            },
             direct_udp_lb_class: getenv("CODEWIRE_DIRECT_UDP_LB_CLASS", "io.cilium/l2-announcer"),
             direct_udp_lb_sharing_key: getenv(
                 "CODEWIRE_DIRECT_UDP_LB_SHARING_KEY",
@@ -713,6 +749,50 @@ pub fn render_configured_warm_pool_for_profile_and_preload(
     )
 }
 
+/// Resolves per-zone direct-UDP VIP and port bounds from
+/// `CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON` when the legacy global
+/// `CODEWIRE_DIRECT_UDP_LB_IP` env var is unset (#7669).
+pub fn resolve_zone_direct_udp_defaults(
+    runtime_transport_zones_json: &str,
+    transport_zone: &str,
+    cell_id: Option<&str>,
+) -> Option<(String, Option<i32>, Option<i32>)> {
+    let raw = runtime_transport_zones_json.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let catalog = crate::runtime_transport::parse_catalog(raw).ok()?;
+    let zone_name = transport_zone.trim();
+    let cell_id = cell_id.map(str::trim).filter(|c| !c.is_empty());
+
+    let selected = if !zone_name.is_empty() {
+        catalog
+            .zones
+            .iter()
+            .find(|z| z.enabled && z.name.trim() == zone_name)
+    } else if let Some(cell) = cell_id {
+        catalog.zones.iter().find(|z| {
+            z.enabled
+                && z.cell_id.as_deref().map(str::trim) == Some(cell)
+                && z.direct_udp
+                    .as_ref()
+                    .and_then(|d| d.vip.as_deref())
+                    .is_some_and(|v| !v.trim().is_empty())
+        })
+    } else {
+        None
+    }?;
+
+    let direct_udp = selected.direct_udp.as_ref()?;
+    let vip = direct_udp
+        .vip
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?
+        .to_owned();
+    Some((vip, direct_udp.port_start, direct_udp.port_end))
+}
+
 /// Product tiers deliberately select the existing approved runtime profiles.
 /// The Environment row, not a mutable process-wide runtime setting, is the
 /// source of truth for a created environment's isolation.
@@ -786,5 +866,54 @@ impl From<&SandboxWorkerCfg> for KubernetesRenderConfig {
             kata_coco_test_resource_path: cfg.kata_coco_test_resource_path.clone(),
             debug_tailnet: cfg.debug_tailnet,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_zone_direct_udp_defaults;
+
+    #[test]
+    fn resolve_zone_direct_udp_defaults_selects_by_zone_and_cell_id() {
+        let catalog = r#"{
+            "version": 1,
+            "zones": [
+                {
+                    "name": "eu-nbg",
+                    "runtime_region": "prod-eu",
+                    "cell_id": "eu-1",
+                    "direct_udp": {"vip": "198.51.100.10", "port_start": 32000, "port_end": 40000}
+                },
+                {
+                    "name": "us-ewr",
+                    "runtime_region": "prod-us",
+                    "cell_id": "us-1",
+                    "direct_udp": {"vip": "203.0.113.20", "port_start": 33000, "port_end": 60000}
+                },
+                {
+                    "name": "us-disabled",
+                    "runtime_region": "prod-us",
+                    "cell_id": "us-2",
+                    "enabled": false,
+                    "direct_udp": {"vip": "203.0.113.99", "port_start": 33000, "port_end": 60000}
+                }
+            ]
+        }"#;
+
+        // Cell-scoped lookup selects US zone VIP + ports without global CODEWIRE_DIRECT_UDP_LB_IP.
+        assert_eq!(
+            resolve_zone_direct_udp_defaults(catalog, "", Some("us-1")),
+            Some(("203.0.113.20".to_owned(), Some(33000), Some(60000)))
+        );
+        // Explicit zone lookup selects matching zone.
+        assert_eq!(
+            resolve_zone_direct_udp_defaults(catalog, "eu-nbg", Some("us-1")),
+            Some(("198.51.100.10".to_owned(), Some(32000), Some(40000)))
+        );
+        // Disabled zones are ignored.
+        assert_eq!(
+            resolve_zone_direct_udp_defaults(catalog, "", Some("us-2")),
+            None
+        );
     }
 }

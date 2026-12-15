@@ -177,7 +177,7 @@ pub(super) async fn create_or_resume_direct_cold(
     let has_credentials = oci_cache_blocked_by_credentials(&env.project_spec);
     let oci_cache_hit = if !is_resume
         && let Some(cached_snapshot) =
-            resolve_oci_image_cache_snapshot(&ctx.pool, ns, &opts, has_credentials).await
+            resolve_oci_image_cache_snapshot(&ctx.pool_db, ns, &opts, has_credentials).await
     {
         tracing::info!(
             env = env_id,

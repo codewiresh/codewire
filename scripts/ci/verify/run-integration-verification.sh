@@ -1552,6 +1552,12 @@ database_lane_orchestration_admin() {
       'sandbox::standard_move::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "cell-pool-db schema and single-use trigger" cell-pool-db-schema \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-core --lib \
+      'sandbox::direct_pool::cell_pool_db::tests::cell_pool_db_schema_' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "first-bind bound secrets" first-bind-bound-secrets \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration-worker --lib \

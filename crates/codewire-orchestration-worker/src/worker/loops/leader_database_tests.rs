@@ -26,7 +26,14 @@ impl Replica {
             let leadership = leadership.clone();
             let draining = draining.clone();
             async move {
-                leader_loop(&database_url, leadership, Arc::new(Notify::new()), draining).await;
+                leader_loop(
+                    &database_url,
+                    super::ADVISORY_LOCK_ID,
+                    leadership,
+                    Arc::new(Notify::new()),
+                    draining,
+                )
+                .await;
             }
         });
         Self {

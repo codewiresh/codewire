@@ -18,6 +18,11 @@ pub(crate) async fn offline(pool: PgPool) -> ApiState {
         pool: pool.clone(),
         preview_base_domain: "preview.test".to_string(),
         regions: super::regions::RegionRegistry::default_single("preview.test"),
+        local_cell_id: codewire_orchestration_core::cell_control::CellId::parse(
+            codewire_orchestration_core::cell_control::DEFAULT_PRIMARY_CELL_ID,
+        )
+        .expect("default primary cell id"),
+        cell_dispatcher: None,
         frontend_url: "https://dashboard.example.test".to_string(),
         http_client: reqwest::Client::new(),
         preview_upstream: super::preview::PreviewUpstream::new(

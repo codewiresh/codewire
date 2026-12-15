@@ -12,6 +12,8 @@
 //! every operation.
 
 pub mod client;
+pub mod config;
+pub mod dispatch;
 pub mod identity;
 pub mod service;
 pub mod store;
@@ -25,6 +27,15 @@ use codewire_proto::codewire::internal::v1::{
 };
 
 pub use client::{CellControlClient, ConnectCellControlClient};
+pub use config::{
+    CellConfig, CellControlClientConfig, CellControlServerConfig, CellDispatchServerConfig,
+    CellRole, DEFAULT_PRIMARY_CELL_ID, EXECUTION_CELL_ALLOWED_LOOPS, PRIMARY_ADVISORY_LOCK_ID,
+    RemoteCellDispatchConfig, advisory_lock_id_for_cell,
+};
+pub use dispatch::{
+    CellCommandExecutor, CellDispatcher, MtlsCellDispatcher, cell_dispatch_app,
+    cell_dispatch_router,
+};
 pub use identity::CellIdentityAuthorizer;
 pub use service::{cell_control_app, cell_control_router};
 pub use store::{CellControlStore, PgCellControlStore};

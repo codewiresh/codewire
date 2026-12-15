@@ -58,16 +58,60 @@ const INCOMPLETE_EXTERNAL_CLEANUP_STATES: [&str; 3] = ["destroying", "destroyed"
 const RECOVERY_JOURNAL_KINDS: [&str; 4] =
     ["transition", "checkpoint", "error", "reconcile_request"];
 
-/// Launches the requested loops. Returns the shared [`Leadership`] handle so
-/// callers that own API state (such as `abandoned-leases` and `automations`)
-/// can attach leader-gated loops after API state is constructed.
+/// Launches the requested loops for a primary control-plane process.
 pub fn start_loops(
     ctx: Arc<WorkerContext>,
     database_url: String,
     loops: &[String],
     draining: CancellationToken,
 ) -> Option<Arc<Leadership>> {
-    if loops.is_empty() {
+    start_loops_for_cell(
+        ctx,
+        database_url,
+        ADVISORY_LOCK_ID,
+        codewire_orchestration_core::cell_control::CellRole::Primary,
+        loops,
+        draining,
+    )
+}
+
+/// Launches the requested loops scoped to a specific cell role and leader DB.
+///
+/// In [`CellRole::Execution`] mode, leader election runs against the local
+/// `cell-pool-db` using the cell-scoped `advisory_lock_id`, and global EU-only
+/// loops (`env-reconciler`, `sandbox-liveness`, `billing-session`,
+/// `credential-relay`, `abandoned-leases`, `audit-log`, `automations`) are
+/// disabled.
+pub fn start_loops_for_cell(
+    ctx: Arc<WorkerContext>,
+    leader_database_url: String,
+    advisory_lock_id: i64,
+    cell_role: codewire_orchestration_core::cell_control::CellRole,
+    loops: &[String],
+    draining: CancellationToken,
+) -> Option<Arc<Leadership>> {
+    use codewire_orchestration_core::cell_control::{CellRole, EXECUTION_CELL_ALLOWED_LOOPS};
+
+    let effective_loops: Vec<String> = match cell_role {
+        CellRole::Primary => loops.to_vec(),
+        CellRole::Execution => {
+            let mut allowed = Vec::new();
+            for name in loops {
+                if EXECUTION_CELL_ALLOWED_LOOPS.contains(&name.as_str()) {
+                    allowed.push(name.clone());
+                } else {
+                    tracing::info!(
+                        loop_name = name,
+                        cell_id = %ctx.cell_id,
+                        "worker: disabling EU-only loop in execution-cell mode"
+                    );
+                }
+            }
+            allowed
+        }
+    };
+
+    if effective_loops.is_empty() {
         return None;
     }
     let leadership = Arc::new(Leadership::default());
@@ -77,11 +121,18 @@ pub fn start_loops(
         let leadership = leadership.clone();
         let leader_notify = leader_notify.clone();
         tokio::spawn(async move {
-            leader_loop(&database_url, leadership, leader_notify, draining).await;
+            leader_loop(
+                &leader_database_url,
+                advisory_lock_id,
+                leadership,
+                leader_notify,
+                draining,
+            )
+            .await;
         });
     }
 
-    for name in loops {
+    for name in &effective_loops {
         match name.as_str() {
             "env-reconciler" => {
                 // Program #2238 B1: shadow-record claim-time workspace
@@ -169,7 +220,12 @@ pub fn start_loops(
             }
         }
     }
-    tracing::info!(count = loops.len(), "worker loops started");
+    tracing::info!(
+        count = effective_loops.len(),
+        cell_role = cell_role.as_str(),
+        cell_id = %ctx.cell_id,
+        "worker loops started"
+    );
     Some(leadership)
 }
 
@@ -214,6 +270,7 @@ pub(crate) async fn audit_log_loop(ctx: Arc<WorkerContext>, leadership: Arc<Lead
 /// finishes its open streams.
 async fn leader_loop(
     database_url: &str,
+    advisory_lock_id: i64,
     leadership: Arc<Leadership>,
     leader_notify: Arc<Notify>,
     draining: CancellationToken,
@@ -232,19 +289,19 @@ async fn leader_loop(
             }
         };
 
-        let acquired: bool =
-            match sqlx::query(&format!("SELECT pg_try_advisory_lock({ADVISORY_LOCK_ID})"))
-                .fetch_one(&mut conn)
-                .await
-                .and_then(|r| r.try_get(0))
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(error = %e, "leader: failed to acquire advisory lock");
-                    drained_during(&draining, Duration::from_secs(2)).await;
-                    continue;
-                }
-            };
+        let acquired: bool = match sqlx::query("SELECT pg_try_advisory_lock($1)")
+            .bind(advisory_lock_id)
+            .fetch_one(&mut conn)
+            .await
+            .and_then(|r| r.try_get(0))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "leader: failed to acquire advisory lock");
+                drained_during(&draining, Duration::from_secs(2)).await;
+                continue;
+            }
+        };
 
         if !acquired {
             tracing::debug!("leader: lock held by another instance, waiting for its release");
@@ -279,8 +336,11 @@ async fn leader_loop(
             {
                 tracing::warn!(error = %e, "leader: clearing leader endpoint timed out");
             }
-            match tokio::time::timeout(Duration::from_secs(5), release_notice::release(&mut conn))
-                .await
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                release_notice::release(&mut conn, advisory_lock_id),
+            )
+            .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!(error = %e, "leader: announcing the release failed"),
@@ -1077,7 +1137,7 @@ async fn sandbox_liveness_loop(ctx: Arc<WorkerContext>, leadership: Arc<Leadersh
 }
 
 async fn reconcile_sandbox_liveness(ctx: &WorkerContext) {
-    let rows = match sandbox_liveness_rows(&ctx.pool).await {
+    let rows = match sandbox_liveness_rows_for_cell(&ctx.pool, ctx.cell_id.as_str()).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "sandbox liveness: query environments");
@@ -1090,8 +1150,22 @@ async fn reconcile_sandbox_liveness(ctx: &WorkerContext) {
     }
 }
 
-/// The sandboxes liveness looks at, as it reads them.
+/// The sandboxes liveness looks at, as it reads them (primary cell default).
+#[cfg(test)]
 pub(super) async fn sandbox_liveness_rows(pool: &PgPool) -> sqlx::Result<Vec<LivenessRow>> {
+    sandbox_liveness_rows_for_cell(
+        pool,
+        codewire_orchestration_core::cell_control::DEFAULT_PRIMARY_CELL_ID,
+    )
+    .await
+}
+
+/// The sandboxes liveness looks at for `cell_id`, so a primary control plane
+/// never probes remote-cell sandboxes against its local Kubernetes API.
+pub(super) async fn sandbox_liveness_rows_for_cell(
+    pool: &PgPool,
+    cell_id: &str,
+) -> sqlx::Result<Vec<LivenessRow>> {
     let mut rows = Vec::new();
     for row in sqlx::query(
         r#"SELECT e.id, e.state, e.desired_state, e.state_changed_at,
@@ -1113,9 +1187,11 @@ pub(super) async fn sandbox_liveness_rows(pool: &PgPool) -> sqlx::Result<Vec<Liv
              FROM environments e
              JOIN sandbox_environment_backend b ON b.environment_id = e.id
             WHERE e.type = 'sandbox'
+              AND e.cell_id = $1
               AND e.desired_state = 'started'
               AND e.state IN ('running', 'creating', 'starting')"#,
     )
+    .bind(cell_id)
     .fetch_all(pool)
     .await?
     {

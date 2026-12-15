@@ -9,7 +9,7 @@ use sqlx::PgConnection;
 use sqlx::postgres::PgListener;
 use tokio_util::sync::CancellationToken;
 
-use super::{ADVISORY_LOCK_ID, drained_during};
+use super::drained_during;
 
 const CHANNEL: &str = "codewire_orchestration_leader_released";
 
@@ -58,9 +58,9 @@ pub(super) async fn wait(
 
 /// Releases the lock on the leader's own session, then tells every standby.
 /// The notice follows the unlock, so a standby it wakes finds the lock free.
-pub(super) async fn release(conn: &mut PgConnection) -> sqlx::Result<()> {
+pub(super) async fn release(conn: &mut PgConnection, advisory_lock_id: i64) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(ADVISORY_LOCK_ID)
+        .bind(advisory_lock_id)
         .execute(&mut *conn)
         .await?;
     sqlx::query("SELECT pg_notify($1, '')")

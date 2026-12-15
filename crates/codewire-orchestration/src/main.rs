@@ -629,6 +629,11 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve_orchestration() -> anyhow::Result<()> {
+    let cell_config = codewire_orchestration::cell_control::CellConfig::from_env()
+        .context("parse cell orchestration configuration")?;
+    if cell_config.role.is_execution() {
+        return codewire_orchestration::api::cell_server::serve_execution_cell(cell_config).await;
+    }
     let cfg = ServiceConfig::from_env("orchestration")?;
     let tracing_guard = codewire_server_core::obs::init_with_traces(&cfg)?;
     // The abuse alerts must see the first refusal after a restart (#3297),
@@ -848,6 +853,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     )?);
     let ctx = Arc::new(worker::WorkerContext {
         pool: pool.clone(),
+        pool_db: pool.clone(),
+        cell_id: cell_config.cell_id.clone(),
+        cell_role: cell_config.role,
+        cell_control: None,
         cloudflare: CloudflareClient::from_env(),
         preview_base_domain: std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default(),
         kube: kube.clone(),
@@ -934,12 +943,27 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     let preview_base_domain = std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default();
     let regions =
         codewire_orchestration::api::regions::RegionRegistry::from_env(&preview_base_domain)?;
+    let cell_dispatcher =
+        codewire_orchestration::api::cell_server::build_primary_cell_dispatcher(&cell_config)?;
+    let cell_control_listener = match cell_config.cell_control_server.as_ref() {
+        Some(cc_cfg) => Some(
+            codewire_orchestration::api::cell_server::BoundCellControlListener::bind(
+                cfg.bind_addr,
+                cc_cfg,
+                pool.clone(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let api_state = codewire_orchestration::api::ApiState {
         credit_enforcement,
         idle_stop,
         pool: pool.clone(),
         preview_base_domain,
         regions,
+        local_cell_id: cell_config.cell_id.clone(),
+        cell_dispatcher,
         frontend_url: std::env::var("FRONTEND_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:5173".into()),
         http_client: codewire_orchestration::api::preview::http_client()?,
@@ -1352,6 +1376,9 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             }
         },
         codewire_orchestration::identity::serve(identity_app, listeners.identity),
+        codewire_orchestration::api::cell_server::serve_optional_cell_control(
+            cell_control_listener
+        ),
     );
     // Flush queued spans before the process exits.
     tracing_guard.shutdown().await;

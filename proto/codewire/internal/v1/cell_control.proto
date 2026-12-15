@@ -43,6 +43,18 @@ service CellControlService {
   rpc ReportUsageLedger(ReportUsageLedgerRequest) returns (ReportUsageLedgerResponse);
 }
 
+// CellDispatchService is the narrow internal EU -> Execution-Cell dispatch
+// contract served by remote execution cells over mutual TLS (#7669).
+//
+// Execution cells verify the primary control plane's mTLS client certificate
+// identity and forward accepted lifecycle triggers to their local Temporal
+// server.
+service CellDispatchService {
+  // Triggers an environment lifecycle workflow command on the target execution
+  // cell's local Temporal server.
+  rpc DispatchEnvironmentCommand(DispatchEnvironmentCommandRequest) returns (DispatchEnvironmentCommandResponse);
+}
+
 // Lifecycle states mirrored from the primary `environments.state` vocabulary.
 enum CellEnvironmentState {
   CELL_ENVIRONMENT_STATE_UNSPECIFIED = 0;
@@ -177,4 +189,14 @@ message ReportUsageLedgerRequest {
 
 message ReportUsageLedgerResponse {
   uint32 accepted_count = 1;
+}
+
+message DispatchEnvironmentCommandRequest {
+  string environment_id = 1;
+  string action = 2;
+}
+
+message DispatchEnvironmentCommandResponse {
+  bool accepted = 1;
+  string cell_id = 2;
 }

@@ -1532,6 +1532,13 @@ mod enabled {
         let kube = kube::Client::try_default().await?;
         let context = Arc::new(worker::WorkerContext {
             pool: pool.clone(),
+            pool_db: pool.clone(),
+            cell_id: codewire_orchestration::cell_control::CellId::parse(
+                codewire_orchestration::cell_control::DEFAULT_PRIMARY_CELL_ID,
+            )
+            .expect("default primary cell id"),
+            cell_role: codewire_orchestration::cell_control::CellRole::Primary,
+            cell_control: None,
             cloudflare: None,
             preview_base_domain: String::new(),
             kube: Some(kube.clone()),

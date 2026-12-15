@@ -195,10 +195,21 @@ DERP_ADMISSION_SERVICES = {
     "codewire.internal.v1.PeerRelayAdmissionService": "derp_verify_router",
 }
 
+# Dedicated mTLS cell-control (8091, EU primary) and cell-dispatch (8092,
+# remote execution cell) listeners (#7669). No public edge routes to either.
+CELL_CONTROL_SERVICES = {
+    "codewire.internal.v1.CellControlService": "cell_control_app",
+}
+CELL_DISPATCH_SERVICES = {
+    "codewire.internal.v1.CellDispatchService": "cell_dispatch_app",
+}
+
 CLOSED_LISTENERS = {
     "internal-connect": (8088, INTERNAL_CONNECT_SERVICES),
     "workspace-binding": (8087, WORKSPACE_BINDING_SERVICES),
     "derp-admission": (8097, DERP_ADMISSION_SERVICES),
+    "cell-control": (8091, CELL_CONTROL_SERVICES),
+    "cell-dispatch": (8092, CELL_DISPATCH_SERVICES),
 }
 
 # The binaries that serve each closed listener. A single-binary class records
@@ -207,6 +218,8 @@ CLOSED_LISTENER_BINARIES = {
     "internal-connect": ("orchestration",),
     "workspace-binding": ("orchestration",),
     "derp-admission": ("coordinator", "mesh"),
+    "cell-control": ("orchestration",),
+    "cell-dispatch": ("orchestration",),
 }
 
 # A service that only some of its closed listener's binaries serve.
@@ -830,7 +843,8 @@ def assert_internal_connect_listener_exemption(
     expected = set().union(*(services for _, services in CLOSED_LISTENERS.values()))
     if set(unrouted) != expected:
         fail(
-            "unrouted listener map must contain exactly MeshAuthorizationService, "
+            "unrouted listener map must contain exactly CellControlService, "
+            "CellDispatchService, MeshAuthorizationService, "
             "MeshRevocationService, EnvironmentMeshService, EgressService, "
             "WorkspaceBindingService, DerpAdmissionService and PeerRelayAdmissionService"
         )

@@ -190,3 +190,19 @@ class ReportUsageLedgerResponse(_message.Message):
     ACCEPTED_COUNT_FIELD_NUMBER: _ClassVar[int]
     accepted_count: int
     def __init__(self, accepted_count: _Optional[int] = ...) -> None: ...
+
+class DispatchEnvironmentCommandRequest(_message.Message):
+    __slots__ = ("environment_id", "action")
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    ACTION_FIELD_NUMBER: _ClassVar[int]
+    environment_id: str
+    action: str
+    def __init__(self, environment_id: _Optional[str] = ..., action: _Optional[str] = ...) -> None: ...
+
+class DispatchEnvironmentCommandResponse(_message.Message):
+    __slots__ = ("accepted", "cell_id")
+    ACCEPTED_FIELD_NUMBER: _ClassVar[int]
+    CELL_ID_FIELD_NUMBER: _ClassVar[int]
+    accepted: bool
+    cell_id: str
+    def __init__(self, accepted: bool = ..., cell_id: _Optional[str] = ...) -> None: ...

@@ -20,7 +20,7 @@ use sqlx::{PgPool, Row};
 use super::ApiState;
 use super::environments::{
     ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, OrgQuota, admission_quota, coded, format_time,
-    scan_environment, shutdown_deadline_string, trigger_environment,
+    scan_environment, shutdown_deadline_string, trigger_environment_for_cell,
 };
 use crate::confidential_storage::require_confidential_access;
 use crate::egress::confidential_hold;
@@ -1980,12 +1980,17 @@ pub(crate) async fn create_environment_core(
                     let preset_template_config = preset
                         .as_ref()
                         .and_then(|p| p.sandbox_template_config.clone());
-                    let direct_warm = inline_warm::prepare_direct_warm_insert(
-                        state,
-                        &body,
-                        preset_template_config.as_ref(),
-                    )
-                    .await;
+                    let is_local_cell = resolved_region.cell_id == state.local_cell_id.as_str();
+                    let direct_warm = if is_local_cell {
+                        inline_warm::prepare_direct_warm_insert(
+                            state,
+                            &body,
+                            preset_template_config.as_ref(),
+                        )
+                        .await
+                    } else {
+                        None
+                    };
 
                     let (env, prefetch) = insert_environment_with_inline_row(
                         pool,
@@ -2015,22 +2020,27 @@ pub(crate) async fn create_environment_core(
                     .await?;
                     tracing::Span::current().record("environment_id", env.id.as_str());
 
-                    let prefetch = inline_warm::InlineWarmPrefetch::with_preset_template_config(
-                        prefetch,
-                        preset_template_config,
-                    );
-                    let inline = inline_warm::try_inline_warm_create(
-                        state,
-                        &env,
-                        prefetch,
-                        Some(org_mutation_lease.as_ref()),
-                        body.inline_created_audit.take(),
-                    )
-                    .await;
-                    if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
-                        return Ok(updated.map(|updated| *updated).unwrap_or(env));
+                    if is_local_cell {
+                        let prefetch = inline_warm::InlineWarmPrefetch::with_preset_template_config(
+                            prefetch,
+                            preset_template_config,
+                        );
+                        let inline = inline_warm::try_inline_warm_create(
+                            state,
+                            &env,
+                            prefetch,
+                            Some(org_mutation_lease.as_ref()),
+                            body.inline_created_audit.take(),
+                        )
+                        .await;
+                        if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
+                            return Ok(updated.map(|updated| *updated).unwrap_or(env));
+                        }
                     }
-                    if trigger_environment(state, &env.id, "create").await.is_err() {
+                    if trigger_environment_for_cell(state, &env.id, &env.cell_id, "create")
+                        .await
+                        .is_err()
+                    {
                         dispatch_ambiguous.store(true, Ordering::Release);
                         return Err(coded(
                             StatusCode::INTERNAL_SERVER_ERROR,

@@ -37,6 +37,21 @@ pub fn spawn_temporal_worker(
     task_queue: String,
     draining: CancellationToken,
 ) {
+    let cell_role = wctx.cell_role;
+    spawn_temporal_worker_for_role(wctx, host_port, namespace, task_queue, cell_role, draining);
+}
+
+/// Spawns a Temporal worker scoped to `cell_role`. In [`CellRole::Execution`]
+/// mode, only cell-local workflows/activities are registered (global org and
+/// account deletion workflows remain EU-primary only).
+pub fn spawn_temporal_worker_for_role(
+    wctx: Arc<WorkerContext>,
+    host_port: String,
+    namespace: String,
+    task_queue: String,
+    cell_role: codewire_orchestration_core::cell_control::CellRole,
+    draining: CancellationToken,
+) {
     std::thread::Builder::new()
         .name("temporal-worker".into())
         .stack_size(TEMPORAL_WORKER_STACK_BYTES)
@@ -48,11 +63,12 @@ pub fn spawn_temporal_worker(
             rt.block_on(async move {
                 let mut backoff = Duration::from_secs(2);
                 while !draining.is_cancelled() {
-                    match run_temporal_worker(
+                    match run_temporal_worker_for_role(
                         wctx.clone(),
                         &host_port,
                         &namespace,
                         &task_queue,
+                        cell_role,
                         draining.cancelled(),
                     )
                     .await
@@ -86,6 +102,19 @@ pub async fn run_temporal_worker(
     task_queue: &str,
     shutdown: impl Future,
 ) -> anyhow::Result<()> {
+    let cell_role = wctx.cell_role;
+    run_temporal_worker_for_role(wctx, host_port, namespace, task_queue, cell_role, shutdown).await
+}
+
+/// Connects and runs the Temporal worker scoped to `cell_role`.
+pub async fn run_temporal_worker_for_role(
+    wctx: Arc<WorkerContext>,
+    host_port: &str,
+    namespace: &str,
+    task_queue: &str,
+    cell_role: codewire_orchestration_core::cell_control::CellRole,
+    shutdown: impl Future,
+) -> anyhow::Result<()> {
     let runtime_opts = RuntimeOptions::builder()
         .build()
         .map_err(|e| anyhow::anyhow!("temporal runtime options: {e}"))?;
@@ -109,11 +138,9 @@ pub async fn run_temporal_worker(
     )
     .map_err(|e| anyhow::anyhow!("temporal client: {e}"))?;
 
-    let worker_options = WorkerOptions::new(task_queue.to_string())
+    let mut builder = WorkerOptions::new(task_queue.to_string())
         .register_workflow::<EnvironmentWorkflow>()?
         .register_workflow::<PortDnsWorkflow>()?
-        .register_workflow::<OrganizationDeletionWorkflow>()?
-        .register_workflow::<AccountDeletionWorkflow>()?
         .register_workflow::<SnapshotCaptureWorkflow>()?
         .register_workflow::<SnapshotDeleteWorkflow>()?
         .register_workflow::<CheckpointCaptureWorkflow>()?
@@ -124,14 +151,26 @@ pub async fn run_temporal_worker(
         .register_activities(PortDnsActivities { wctx: wctx.clone() })
         .register_activities(SnapshotActivities { wctx: wctx.clone() })
         .register_activities(CheckpointActivities { wctx: wctx.clone() })
-        .register_activities(ForkActivities { wctx: wctx.clone() })
-        .register_activities(OrganizationDeletionActivities { wctx: wctx.clone() })
-        .register_activities(AccountDeletionActivities { wctx })
-        .build();
+        .register_activities(ForkActivities { wctx: wctx.clone() });
+
+    if !cell_role.is_execution() {
+        builder = builder
+            .register_workflow::<OrganizationDeletionWorkflow>()?
+            .register_workflow::<AccountDeletionWorkflow>()?
+            .register_activities(OrganizationDeletionActivities { wctx: wctx.clone() })
+            .register_activities(AccountDeletionActivities { wctx });
+    }
+
+    let worker_options = builder.build();
 
     let worker = Worker::new(&runtime, client, worker_options)
         .map_err(|e| anyhow::anyhow!("temporal worker init: {e}"))?;
-    tracing::info!(task_queue, namespace, "temporal worker started");
+    tracing::info!(
+        task_queue,
+        namespace,
+        cell_role = cell_role.as_str(),
+        "temporal worker started"
+    );
     worker
         .run_until(shutdown)
         .await
