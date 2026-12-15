@@ -59,16 +59,16 @@
     const base = (useEl.getAttribute("href") || "/assets/codewire/icons-v2.svg").split("#")[0];
     useEl.setAttribute("href", `${base}#${iconId}`);
   };
-  const resourcesSummary = (root) => {
+  const resourcesSummary = (root, diskLabel) => {
     const parts = [];
     for (const name of ["cpu", "memory", "disk"]) {
       const control = root.querySelector(`[name="${name}"]`);
       if (control instanceof HTMLSelectElement && control.selectedOptions[0]) {
-        parts.push(control.selectedOptions[0].textContent.trim());
+        parts.push(control.selectedOptions[0].textContent.trim() + (name === "disk" && diskLabel ? " " + diskLabel : ""));
       }
     }
     const ttl = root.querySelector('[name="ttl"]')?.value?.trim();
-    if (ttl) parts.push(`delete after ${ttl}`);
+    if (ttl && !diskLabel) parts.push(`delete after ${ttl}`);
     return parts.length ? parts.join(" · ") : "Default";
   };
   const sourcesSummary = (root) => {
@@ -82,13 +82,253 @@
     const project = root.querySelector('[name="secret_project"]');
     if (project instanceof HTMLSelectElement && project.value) {
       const label = project.selectedOptions[0]?.textContent?.trim();
-      if (label) secretParts.push(label);
+      const environment = root.querySelector('[name="secret_project_environment"]');
+      if (label) secretParts.push(environment?.value ? label + " / " + environment.selectedOptions[0].label : label);
     }
     if (root.querySelector('[name="include_org_secrets"]:checked')) secretParts.push("org");
     if (root.querySelector('[name="include_user_secrets"]:checked')) secretParts.push("personal");
     if (secretParts.length) parts.push(`${secretParts.join(" + ")} secrets`);
     return parts.length ? parts.join(" · ") : "None";
   };
+
+  const launchCopy = {
+    en: {
+      start: "Start from", empty: "Empty", repositories: "Repositories", snapshot: "Snapshot",
+      resources: "Resources", disk: "disk", more: "More settings", edit: "Edit", presets: "Preset",
+      connectivity: "Connectivity", runtime: "Runtime", image: "Image", custom: "Custom image",
+      standardImage: "Codewire default", fromSnapshot: "From snapshot", profile: "Profile",
+      private: "Private", organization: "Organization", soon: "Coming soon", beta: "For beta access, email",
+      confidential: "Runs your code in a virtual machine with hardware-encrypted memory.",
+      gvisor: "A user-space kernel isolates your app from the host. Docker and nested VMs aren’t supported.",
+      hostOnly: "Enrolled hosts use Standard isolation.", snapshotOnly: "Confidential isolation doesn’t support snapshots.",
+      off: "Off", on: "On", back: "Back",
+    },
+    ja: {
+      start: "開始方法", empty: "空", repositories: "リポジトリ", snapshot: "スナップショット",
+      resources: "リソース", disk: "ディスク", more: "その他の設定", edit: "編集", presets: "プリセット",
+      connectivity: "接続", runtime: "ランタイム", image: "イメージ", custom: "カスタムイメージ",
+      standardImage: "Codewire 標準", fromSnapshot: "スナップショットから", profile: "プロファイル",
+      private: "非公開", organization: "組織", soon: "近日公開", beta: "ベータ版のお申し込み先",
+      confidential: "ハードウェアでメモリを暗号化する仮想マシンでコードを実行します。",
+      gvisor: "ユーザー空間のカーネルがアプリをホストから隔離します。Docker とネストされた VM は利用できません。",
+      hostOnly: "登録済みホストは Standard のみ利用できます。", snapshotOnly: "Confidential はスナップショットに対応していません。",
+      off: "オフ", on: "オン", back: "戻る",
+    },
+    zh: {
+      start: "创建来源", empty: "空白", repositories: "代码仓库", snapshot: "快照",
+      resources: "资源", disk: "磁盘", more: "更多设置", edit: "编辑", presets: "预设",
+      connectivity: "连接", runtime: "运行时", image: "镜像", custom: "自定义镜像",
+      standardImage: "Codewire 默认", fromSnapshot: "来自快照", profile: "配置文件",
+      private: "私有", organization: "组织", soon: "即将推出", beta: "申请测试版请发邮件至",
+      confidential: "在使用硬件加密内存的虚拟机中运行代码。",
+      gvisor: "用户空间内核将应用与主机隔离。不支持 Docker 和嵌套虚拟机。",
+      hostOnly: "已注册的主机仅支持 Standard 隔离。", snapshotOnly: "Confidential 隔离不支持快照。",
+      off: "关闭", on: "开启", back: "返回",
+    },
+  };
+  const element = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  };
+  const presetDetails = ({ description, cpu, memory, disk }) => [
+    description, cpu && cpu / 1000 + " vCPU", memory && memory / 1024 + " GiB", disk && disk + " GiB",
+  ].filter(Boolean).join(" · ");
+
+  // These radios only drive the native controls. Keeping the original fields as
+  // the single submission path also preserves draft restoration and no-JS forms.
+  function radio(name, value, label) {
+    const input = element("input", "cw-radio");
+    input.type = "radio";
+    input.name = name;
+    input.value = value;
+    input.setAttribute("form", "sandbox-display-only");
+    const row = element("label", "cw-sandbox-policy-option");
+    row.append(label, input);
+    return row;
+  }
+
+  function optionList(select, name) {
+    const list = element("div", "cw-sandbox-option-list");
+    list.setAttribute("role", "radiogroup");
+    list.setAttribute("aria-label", select.labels[0]?.textContent || name);
+    for (const option of select.options) {
+      const [title, ...metadata] = option.label.split(" · ");
+      const copy = element("span", "cw-sandbox-policy-copy");
+      copy.append(element("span", "", title));
+      const details = presetDetails(option.dataset) || metadata.join(" · ");
+      if (details) copy.append(element("small", "", details));
+      const row = radio(name, option.value, copy);
+      const input = row.querySelector("input");
+      input.disabled = option.disabled;
+      input.checked = option.selected;
+      input.addEventListener("change", () => {
+        select.value = option.value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      list.append(row);
+    }
+    select.hidden = true;
+    return list;
+  }
+
+  function setupLaunch(panel, form, copy) {
+    const find = (selector) => form.querySelector(selector);
+    const icon = (id) => {
+      const svg = panel.querySelector("[data-sandbox-back] svg").cloneNode(true);
+      setSpriteIcon(svg.querySelector("use"), "icon-" + id);
+      return svg;
+    };
+    const segments = (name, label, options) => {
+      const field = element("div", "cw-field");
+      const strip = element("div");
+      strip.dataset.launchOptions = name;
+      strip.setAttribute("role", "radiogroup");
+      strip.setAttribute("aria-label", label);
+      for (const [value, text, glyph] of options) {
+        const row = radio(name, value, element("span", "", text));
+        row.prepend(icon(glyph));
+        strip.append(row);
+      }
+      field.append(element("span", "cw-label", label), strip);
+      return field;
+    };
+    const primary = element("div");
+    primary.dataset.sandboxPrimary = "";
+    primary.dataset.launchName = "";
+    const name = find('[name="name"]').closest("[data-sandbox-primary]");
+    name.before(primary);
+    primary.append(name, find("[data-create-preset]"));
+    const start = segments("start_from", copy.start, [
+      ["empty", copy.empty, "box"], ["repositories", copy.repositories, "git-branch"], ["snapshot", copy.snapshot, "history"],
+    ]);
+    start.dataset.sandboxPrimary = "";
+    primary.after(start);
+    const presets = element("section", "cw-sandbox-inline");
+    presets.dataset.sandboxDetail = "presets";
+    primary.before(presets);
+    const bar = element("div");
+    bar.dataset.launchBar = "";
+    bar.dataset.sandboxOverview = "";
+    const settings = element("div");
+    settings.dataset.launchSettings = "";
+    settings.dataset.sandboxOverview = "";
+    find("[data-sandbox-manual]").after(bar, settings);
+    find(".cw-sandbox-preset-divider")?.remove();
+
+    const opener = (key) => find(`[data-sandbox-open="${key}"]`);
+    function pill(button, glyph) {
+      button.className = "cw-button cw-button--outline cw-button--pill cw-button--small";
+      button.dataset.title = button.querySelector(".cw-sandbox-section-name").textContent;
+      const summary = element("span");
+      summary.dataset.sandboxSummary = "";
+      button.replaceChildren(icon(glyph), summary);
+      bar.append(button);
+    }
+    if (opener("resources")) pill(opener("resources"), "cpu");
+    const imageRow = opener("image");
+    const imageButton = imageRow.cloneNode(true);
+    pill(imageButton, "layers");
+    if (opener("privacy")) pill(opener("privacy"), "lock");
+
+    const more = imageRow.closest("[data-sandbox-overview]");
+    more.removeAttribute("data-sandbox-overview");
+    more.dataset.sandboxDetail = "more";
+    const moreButton = imageRow.cloneNode(true);
+    moreButton.dataset.sandboxOpen = "more";
+    moreButton.querySelector(".cw-sandbox-section-name").textContent = copy.more;
+    settings.append(moreButton);
+    function setting(button, glyph) {
+      button.prepend(icon(glyph));
+      button.querySelector(".cw-sandbox-section-chevron")?.remove();
+      button.append(element("span", "cw-muted", copy.edit));
+    }
+    setting(moreButton, "sliders");
+    more.prepend(element("h3", "cw-label", copy.connectivity));
+    more.querySelector('[data-sandbox-open="image"]').before(element("h3", "cw-label", copy.runtime));
+    const glyphs = { network: "network", ports: "plug", mesh: "mesh", tailscale: "tailscale", image: "layers", runtime: "terminal", "inbound-channels": "chat" };
+    for (const row of more.querySelectorAll("button")) {
+      row.prepend(icon(glyphs[row.dataset.sandboxOpen]));
+    }
+    const tiers = [
+      ["standard", "Standard", "box"], ["confidential", "Confidential", "lock"], ["gvisor", "gVisor", "shield"],
+    ];
+    function prepareChoices() {
+      const select = find('select[name="preset_id"]');
+      if (select && !select.hidden) {
+        const field = select.closest("[data-create-preset]");
+        const trigger = element("button", "cw-row-button");
+        trigger.type = "button";
+        trigger.id = "sandbox-presets";
+        trigger.dataset.sandboxOpen = "presets";
+        trigger.dataset.title = copy.presets;
+        const summary = element("span");
+        summary.dataset.sandboxSummary = "";
+        trigger.append(icon("grid"), summary, icon("chevron-down"));
+        trigger.disabled = select.disabled;
+        const list = optionList(select, "preset_choice");
+        field.querySelector("label").htmlFor = trigger.id;
+        const manage = field.querySelector("a");
+        presets.replaceChildren(list);
+        if (manage) presets.append(manage);
+        select.after(trigger, element("small", "cw-field-help"));
+      }
+      const sources = find("[data-create-optional-options] [data-sandbox-open]");
+      if (sources) {
+        setting(sources, "key");
+        settings.prepend(sources);
+        const profile = find('select[name="credential_profile"]');
+        if (profile) {
+          profile.after(optionList(profile, "profile_choice"));
+          profile.closest(".cw-credential-panel")?.querySelector("h3")?.replaceChildren(copy.profile);
+        }
+      }
+      const isolation = find('select[name="isolation_tier"]');
+      if (isolation && !isolation.hidden) {
+        const trigger = opener("isolation");
+        pill(trigger, "box");
+        imageButton.before(trigger);
+        const field = segments("isolation_choice", trigger.dataset.title, tiers);
+        isolation.closest(".cw-field").hidden = true;
+        isolation.hidden = true;
+        isolation.closest(".cw-field").after(field);
+        const notice = element("div", "cw-sandbox-list-box cw-sandbox-inline");
+        notice.dataset.isolationNotice = "";
+        for (const [value, label] of tiers) {
+          const option = [...isolation.options].find((item) => item.value === value);
+          const input = field.querySelector(`[value="${value}"]`);
+          input.addEventListener("change", () => {
+            isolation.value = value;
+            isolation.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          if (option && !option.disabled) {
+            if (value === "gvisor" && option.label !== label) {
+              input.setAttribute("aria-label", option.label);
+              input.title = option.label;
+            }
+            continue;
+          }
+          const line = element("div");
+          line.append(label, " ", element("span", "cw-badge", copy.soon), element("p", "cw-field-help", copy[value]));
+          notice.append(line);
+        }
+        if (notice.childElementCount) {
+          const mail = element("a", "", "support@codewire.sh");
+          mail.href = "mailto:support@codewire.sh?subject=Sandbox%20isolation%20beta";
+          const line = element("div", "cw-field-help", copy.beta + " ");
+          line.append(mail);
+          notice.append(line);
+          field.append(notice);
+        }
+        const reason = element("p", "cw-field-help");
+        reason.dataset.isolationReason = "";
+        field.append(reason);
+      }
+    }
+    return { start, bar, more, opener, prepareChoices };
+  }
+
 
   function mount(panel) {
     if (mounted.has(panel)) return;
@@ -103,6 +343,7 @@
     const customs = [...form.querySelectorAll("[data-sandbox-manual]")];
     const image = form.querySelector("[data-advanced-image]") || form.querySelector('[name="image"]');
     const imageLocked = Boolean(image?.disabled);
+    let editingCustomImage = false;
     const script = form.querySelector("[data-sandbox-bash]");
     const install = form.querySelector('[name="install_command"]');
     const imageChoices = form.querySelector("[data-sandbox-image-choices]");
@@ -111,11 +352,17 @@
     const getScreens = () => [...form.querySelectorAll("[data-sandbox-detail]")];
     const getOpeners = () => [...form.querySelectorAll("[data-sandbox-open]")];
     const body = form.querySelector(".cw-drawer-body");
+    const copy = launchCopy[document.documentElement.lang.split("-")[0]] || launchCopy.en;
+    const { start, bar, more, opener, prepareChoices } = setupLaunch(panel, form, copy);
+    const close = panel.querySelector("[data-drawer-close]");
+    back.setAttribute("aria-label", copy.back);
+    const history = [];
+    let source = "";
     let current = "";
-    let overviewScroll = 0;
     let resize;
 
     function prepareDynamic() {
+      prepareChoices();
       for (const button of getOpeners()) button.hidden = false;
       for (const screen of getScreens()) {
         if (screen instanceof HTMLDetailsElement) {
@@ -130,58 +377,72 @@
     }
 
     function refreshDescriptions() {
-      for (const opener of getOpeners()) {
-        const summary = opener.querySelector("[data-sandbox-summary]");
-        if (!summary) continue;
-        if (opener.dataset.sandboxOpen === "resources") {
-          summary.textContent = resourcesSummary(form);
+      const field = (name) => form.elements.namedItem(name);
+      const selection = (name) => form.querySelector(`[name="${name}"]:checked`);
+      const snapshot = Boolean(field("source_snapshot_id")?.value);
+      const custom = !imageLocked && image.value.trim() && image.value.trim() !== image.placeholder;
+      const ports = [...form.querySelectorAll('[data-app-port-row] [name^="app_port_"]')].map((port) => port.value).filter(Boolean);
+      const network = selection("network_policy");
+      const tailscale = selection("tailscale_selection");
+      const mesh = selection("mesh_network_selection");
+      const tier = field("isolation_tier");
+      const command = [install.value, script.value].map((text) => text.trim().split("\n").find((line) => !line.startsWith("#!"))).find(Boolean);
+      const channels = field("inbound_channels_enabled")?.checked;
+      const values = {
+        network: network?.value && network.closest("label").querySelector(".cw-sandbox-policy-copy span")?.textContent,
+        ports: ports.join(", "),
+        mesh: mesh?.value === "custom" ? field("mesh_network_custom")?.value : mesh?.value && mesh.closest("label").querySelector("[data-mesh-option-name]")?.textContent,
+        tailscale: tailscale?.value && tailscale.value !== "off" && tailscale.closest("label").querySelector("[data-tailscale-option-name]")?.textContent,
+        image: snapshot ? copy.fromSnapshot : custom && image.value.trim(),
+        runtime: command && (command.length > 24 ? command.slice(0, 24) + "…" : command),
+        "inbound-channels": channels && copy.on,
+      };
+      const defaults = { network: "Hosted default", image: copy.standardImage, runtime: "Not set", ports: portsSummary(0) };
+      const active = [];
+      for (const row of more.querySelectorAll("[data-sandbox-open]")) {
+        const key = row.dataset.sandboxOpen;
+        const summary = row.querySelector("[data-sandbox-summary]");
+        const label = row.querySelector(".cw-sandbox-section-name").textContent;
+        summary.textContent = values[key] || defaults[key] || copy.off;
+        if (values[key] && !(key === "image" && snapshot)) active.push(label + ": " + values[key]);
+      }
+      const preset = field("preset_id")?.selectedOptions?.[0];
+      if (preset) {
+        const button = opener("presets");
+        button.querySelector("[data-sandbox-summary]").textContent = preset.label;
+        const details = button.nextElementSibling;
+        details.textContent = presetDetails(preset.dataset);
+        details.hidden = !details.textContent;
+      }
+      const sources = opener("sources");
+      if (sources) {
+        const summary = sourcesSummary(form);
+        sources.querySelector("[data-sandbox-summary]").textContent = summary === "None" ? "" : summary;
+      }
+      opener("more").querySelector("[data-sandbox-summary]").textContent = active.join(" · ");
+      for (const button of bar.querySelectorAll("[data-sandbox-open]")) {
+        const summary = button.querySelector("[data-sandbox-summary]");
+        button.title = button.dataset.title;
+        if (button.dataset.sandboxOpen === "resources") summary.textContent = resourcesSummary(form, copy.disk);
+        if (button.dataset.sandboxOpen === "image") {
+          summary.textContent = copy.image;
+          button.setAttribute("aria-label", snapshot ? copy.fromSnapshot : custom ? copy.custom : copy.image);
+          button.title = values.image || copy.standardImage;
         }
-        if (opener.dataset.sandboxOpen === "sources") {
-          summary.textContent = sourcesSummary(form);
-        }
-        if (opener.dataset.sandboxOpen === "image") {
-          const snapshotSelect = form.elements.namedItem("source_snapshot_id");
-          const hasSnapshot = Boolean(snapshotSelect?.value);
-          if (hasSnapshot) {
-            summary.textContent = "From snapshot";
-          } else if (imageLocked) {
-            summary.textContent = "Codewire workspace";
-          } else {
-            const currentImage = (image?.value || "").trim();
-            const defaultImage = (image?.placeholder || "").trim();
-            const chosen = [...imageChoices.querySelectorAll("[data-image]")].find((choice) => choice.dataset.image === currentImage);
-            summary.textContent = !currentImage || currentImage === defaultImage
-              ? "Codewire workspace"
-              : (chosen?.firstElementChild.textContent || currentImage);
+        if (button.dataset.sandboxOpen === "isolation") {
+          summary.textContent = tier.selectedOptions[0]?.label.split(" (")[0] || "Standard";
+          setSpriteIcon(button.querySelector("use"), { standard: "icon-box", confidential: "icon-lock", gvisor: "icon-shield" }[tier.value]);
+          for (const radio of form.querySelectorAll('[name="isolation_choice"]')) {
+            const option = [...tier.options].find((item) => item.value === radio.value);
+            radio.checked = option?.selected || false;
+            radio.disabled = !option || option.disabled;
           }
         }
-        if (opener.dataset.sandboxOpen === "runtime") {
-          summary.textContent = [install.value && "Install command", script.value && "Startup script"].filter(Boolean).join(" · ") || "Not set";
-        }
-        if (opener.dataset.sandboxOpen === "ports") {
-          summary.textContent = portsSummary(form.querySelectorAll("[data-app-port-row]").length);
-        }
-        if (opener.dataset.sandboxOpen === "network") {
-          const choice = form.querySelector('[name="network_policy"]:checked');
-          summary.textContent = choice?.closest("label")?.querySelector(".cw-sandbox-policy-copy span")?.textContent || "Hosted default";
-        }
-        if (opener.dataset.sandboxOpen === "tailscale") {
-          const choice = form.querySelector('[name="tailscale_selection"]:checked');
-          summary.textContent = choice?.closest("label")?.querySelector("[data-tailscale-option-name]")?.textContent || "Off";
-        }
-        if (opener.dataset.sandboxOpen === "isolation") {
-          const select = form.elements.namedItem("isolation_tier");
-          summary.textContent = (select instanceof HTMLSelectElement && select.selectedOptions[0]?.textContent?.trim()) || "Standard";
-        }
-        if (opener.dataset.sandboxOpen === "privacy") {
-          const choice = form.querySelector('[name="visibility"]:checked');
-          const isOrg = choice?.value === "organization";
+        if (button.dataset.sandboxOpen === "privacy") {
+          const isOrg = selection("visibility")?.value === "organization";
           const privacyScreen = form.querySelector('[data-sandbox-detail="privacy"]');
-          const orgName = privacyScreen?.dataset.orgName || "Organization";
-          const icon = opener.querySelector("[data-privacy-summary-icon]");
-          const text = opener.querySelector("[data-privacy-summary-text]");
-          if (icon) setSpriteIcon(icon, isOrg ? "icon-eye" : "icon-eye-off");
-          if (text) text.textContent = isOrg ? `Organization · ${orgName}` : "Private · Only you";
+          setSpriteIcon(button.querySelector("use"), isOrg ? "icon-users" : "icon-lock");
+          summary.textContent = isOrg ? copy.organization : copy.private;
           const hasPersonalCreds = Boolean(form.querySelector('[name="credential_profile"]')?.value);
           const hasPersonalSecrets = Boolean(form.querySelector('[name="include_user_secrets"]:checked'));
           const warning = privacyScreen?.querySelector("[data-privacy-warning]");
@@ -194,15 +455,14 @@
           if (admins) admins.textContent = isOrg ? "Full access" : "Billing, audit logs, Stop and Delete only";
         }
       }
-      for (const choice of imageChoices.querySelectorAll("button")) {
-        choice.setAttribute("aria-pressed", String(choice.dataset.image === image.value));
+      const choices = [...imageChoices.querySelectorAll("input")];
+      const activeImage = !editingCustomImage && choices.find((choice) => choice.value === (image.value.trim() || image.placeholder));
+      for (const choice of choices) {
+        choice.disabled = snapshot;
+        choice.checked = activeImage ? choice === activeImage : !choice.value;
       }
       const registryHint = form.querySelector("[data-custom-image-registry-hint]");
-      if (registryHint instanceof HTMLElement && image) {
-        const currentImage = image.value.trim();
-        const defaultImage = (image.placeholder || "").trim();
-        registryHint.hidden = imageLocked || !currentImage || currentImage === defaultImage;
-      }
+      if (registryHint) registryHint.hidden = snapshot || !custom;
     }
 
     function syncPlacementConstraints() {
@@ -221,25 +481,6 @@
         }
       }
 
-      const isolationSelect = form.elements.namedItem("isolation_tier");
-      if (isolationSelect instanceof HTMLSelectElement) {
-        for (const option of isolationSelect.options) {
-          if (option.value === "confidential" && !option.dataset.baseDisabled) {
-            option.dataset.baseDisabled = String(option.disabled);
-          }
-          if (option.value === "gvisor" || option.value === "confidential") {
-            if (isHost) {
-              option.disabled = true;
-            } else if (option.value === "gvisor") {
-              option.disabled = false;
-            }
-          }
-        }
-        if (isHost && isolationSelect.value !== "standard") {
-          isolationSelect.value = "standard";
-        }
-      }
-
       return isHost;
     }
 
@@ -255,14 +496,26 @@
       if (snapshotHelp instanceof HTMLElement) snapshotHelp.hidden = !hasSnapshot;
 
       const repositories = form.querySelector("[data-create-repositories]");
-      if (repositories instanceof HTMLElement) {
-        repositories.hidden = hasSnapshot;
-        for (const field of repositories.querySelectorAll("input, select, textarea, button")) {
-          if (field instanceof HTMLInputElement || field instanceof HTMLSelectElement || field instanceof HTMLTextAreaElement || field instanceof HTMLButtonElement) {
-            field.disabled = hasSnapshot;
-          }
-        }
+      if (hasSnapshot || (!source && snapshotSelect?.getAttribute("aria-invalid") === "true")) source = "snapshot";
+      if (!source) source = repositories?.querySelector("[data-repository-row], [role=alert]") ? "repositories" : "empty";
+      const preset = form.elements.namedItem("preset_id");
+      const fromPreset = preset?.selectedOptions?.[0]?.dataset.presetHasRepos === "true";
+      if ((isHost && source === "snapshot") || (preset?.value && source === "repositories")) source = "empty";
+      start.hidden = Boolean(current || (fromPreset && !hasSnapshot));
+      for (const input of start.querySelectorAll("input")) {
+        input.checked = source === input.value;
+        input.disabled = input.value === "snapshot" ? isHost || !snapshotSelect : input.value === "repositories" && Boolean(preset?.value);
       }
+      if (repositories) {
+        repositories.hidden = source !== "repositories";
+        for (const field of repositories.querySelectorAll("[name]")) field.disabled = repositories.hidden;
+      }
+      if (snapshotSelect) {
+        snapshotSelect.required = source === "snapshot";
+        snapshotSelect.closest("[data-create-snapshot]").hidden = Boolean(current) || source !== "snapshot";
+      }
+      image.disabled = imageLocked || hasSnapshot;
+      for (const button of form.querySelectorAll('[data-sandbox-open="image"]')) button.disabled = hasSnapshot;
 
       const diskSelect = form.elements.namedItem("disk");
       if (diskSelect instanceof HTMLSelectElement) {
@@ -289,27 +542,19 @@
 
       const isolationSelect = form.elements.namedItem("isolation_tier");
       if (isolationSelect instanceof HTMLSelectElement) {
-        const confidentialOption = [...isolationSelect.options].find((option) => option.value === "confidential");
-        if (confidentialOption) {
-          if (!confidentialOption.dataset.baseDisabled) {
-            confidentialOption.dataset.baseDisabled = String(confidentialOption.disabled);
-          }
-          confidentialOption.disabled = isHost || hasSnapshot || confidentialOption.dataset.baseDisabled === "true";
-          if (hasSnapshot && isolationSelect.value === "confidential") {
-            isolationSelect.value = "standard";
-          }
+        for (const option of isolationSelect.options) {
+          option.dataset.baseDisabled ??= String(option.disabled);
+          option.disabled = option.dataset.baseDisabled === "true"
+            || (isHost && option.value !== "standard") || (hasSnapshot && option.value === "confidential");
+          if (option.selected && option.disabled) isolationSelect.value = "standard";
         }
+        const reason = form.querySelector("[data-isolation-reason]");
+        reason.textContent = isHost ? copy.hostOnly : hasSnapshot ? copy.snapshotOnly : "";
+        reason.hidden = !reason.textContent;
       }
 
-      const presetSelect = form.elements.namedItem("preset_id");
-      const presetOption = presetSelect instanceof HTMLSelectElement
-        ? presetSelect.options[presetSelect.selectedIndex]
-        : null;
-      const presetHasRepos = presetOption?.dataset.presetHasRepos === "true";
       const conflictNote = form.querySelector("[data-snapshot-preset-conflict]");
-      if (conflictNote instanceof HTMLElement) {
-        conflictNote.hidden = !(hasSnapshot && presetHasRepos);
-      }
+      if (conflictNote) conflictNote.hidden = !(hasSnapshot && fromPreset);
 
       const submitIdle = form.querySelector("[data-create-footer] .cw-submit-idle");
       if (submitIdle instanceof HTMLElement) {
@@ -319,11 +564,11 @@
       return hasSnapshot;
     }
 
-    function syncRegionControls(isHost, hasSnapshot, inDetail) {
+    function syncRegionControls(isHost, hasSnapshot, resources) {
       const regionWrap = form.querySelector("[data-create-region]");
       const regionSelect = form.elements.namedItem("region");
       const hasMultipleRegions = regionSelect instanceof HTMLSelectElement && regionSelect.options.length > 1;
-      const hidden = inDetail || !hasMultipleRegions || isHost || hasSnapshot;
+      const hidden = !resources || !hasMultipleRegions || isHost || hasSnapshot;
       if (regionWrap instanceof HTMLElement) regionWrap.hidden = hidden;
       if (regionSelect instanceof HTMLSelectElement) {
         regionSelect.disabled = !hasMultipleRegions || isHost || hasSnapshot || form.dataset.createOptionsLoading === "true";
@@ -345,6 +590,7 @@
       const preset = form.elements.namedItem("preset_id");
       const chosen = Boolean(preset?.value);
       const isHost = syncPlacementConstraints();
+      for (const primary of form.querySelectorAll("[data-sandbox-primary]")) primary.hidden = Boolean(current);
       const hasSnapshot = syncSnapshotConstraints(isHost);
       const screens = getScreens();
       const active = screens.find((screen) => screen.dataset.sandboxDetail === current);
@@ -353,16 +599,21 @@
         // A fieldset with only overview rows has nothing to show on a detail screen.
         custom.hidden = chosen || Boolean(current && !custom.contains(active));
       }
+      const resources = current === "resources";
       const isolationWrap = form.querySelector("[data-create-isolation]");
-      if (isolationWrap && isolationWrap.querySelector("[data-sandbox-detail]")) {
-        isolationWrap.hidden = Boolean(current && !isolationWrap.contains(active));
-      }
+      if (isolationWrap) isolationWrap.hidden = !resources;
       form.dataset.sandboxDetailActive = current;
-      for (const primary of form.querySelectorAll("[data-sandbox-primary]")) primary.hidden = Boolean(current);
-      syncRegionControls(isHost, hasSnapshot, Boolean(current));
+      const placement = form.querySelector("[data-create-placement]");
+      if (placement) placement.hidden = !resources;
+      syncRegionControls(isHost, hasSnapshot, resources);
       for (const overview of getOverviews()) overview.hidden = Boolean(current);
+      for (const key of ["resources", "image", "more"]) {
+        const button = opener(key);
+        if (button) button.hidden = chosen;
+      }
       back.hidden = !current;
-      for (const screen of screens) screen.hidden = screen !== active;
+      if (close) close.hidden = Boolean(current);
+      for (const screen of screens) screen.hidden = screen !== active && !(resources && screen.dataset.sandboxDetail === "isolation");
       const footer = form.querySelector("[data-create-footer]");
       footer.toggleAttribute("data-sandbox-detail-active", Boolean(current));
       const save = footer.querySelector("[data-sandbox-preset-open]");
@@ -371,19 +622,22 @@
       refreshDescriptions();
     }
 
-    function show(key) {
+    function show(key, trigger, previous) {
+      if (key === "isolation") key = "resources";
       if (key === current) return;
-      const previous = current;
-      if (!previous) overviewScroll = body.scrollTop;
+      if (!previous) history.push({ key: current, trigger, scroll: body.scrollTop });
       resize?.cancel();
       const before = panel.getBoundingClientRect().height;
       current = key;
+      editingCustomImage = false;
       render();
-      const active = key || previous;
-      const opener = active === "preset" ? form.querySelector("[data-sandbox-preset-open]") : getOpeners().find((button) => button.dataset.sandboxOpen === active);
-      title.textContent = key ? (opener?.querySelector(".cw-sandbox-section-name") || opener)?.textContent || "Save as preset" : heading;
-      body.scrollTop = key ? 0 : overviewScroll;
-      (key === "preset" ? presetName : key ? title : opener)?.focus({ preventScroll: true });
+      const button = opener(key);
+      const label = { resources: copy.resources, more: copy.more, presets: copy.presets, preset: "Save as preset" }[key]
+        || button?.dataset.title || button?.querySelector(".cw-sandbox-section-name")?.textContent;
+      title.textContent = key ? label : heading;
+      body.scrollTop = previous?.scroll || 0;
+      const focus = previous?.trigger || (key === "preset" ? presetName : title);
+      focus?.focus({ preventScroll: true });
       const after = panel.getBoundingClientRect().height;
       if (before && before !== after && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
         resize = panel.animate([{ height: `${before}px` }, { height: `${after}px` }], { duration: 160, easing: "ease-out" });
@@ -397,23 +651,18 @@
         return;
       }
       const catalog = form.querySelector("[data-create-image-options]");
-      const unique = new Map([[image.placeholder, "Codewire workspace"]]);
+      const unique = new Map([[image.placeholder, copy.standardImage]]);
       for (const option of catalog.options) {
-        if (option.value && option.value !== image.placeholder && !unique.has(option.value)) unique.set(option.value, option.label);
+        if (option.value && !unique.has(option.value)) unique.set(option.value, option.label);
       }
+      unique.set("", copy.custom);
       imageChoices.replaceChildren();
       for (const [value, label] of unique) {
-        const item = document.createElement("li");
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "cw-row-button cw-sandbox-image-option";
-        button.dataset.image = value;
-        const name = document.createElement("span");
-        name.textContent = label;
-        const reference = document.createElement("small");
-        reference.textContent = value;
-        button.append(name, reference);
-        item.append(button);
+        const description = element("span", "cw-sandbox-policy-copy");
+        description.append(element("span", "", label));
+        if (value) description.append(element("small", "", value));
+        const item = element("li");
+        item.append(radio("image_choice", value, description));
         imageChoices.append(item);
       }
     }
@@ -455,15 +704,25 @@
       name.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    back.addEventListener("click", () => show(""));
+    function goBack() {
+      const previous = history.pop();
+      if (previous) show(previous.key, null, previous);
+    }
+    back.addEventListener("click", goBack);
+    panel.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !current || panel.querySelector(":popover-open")) return;
+      event.stopPropagation();
+      event.preventDefault();
+      goBack();
+    });
     form.addEventListener("click", (event) => {
       if (event.target.closest("[data-sandbox-preset-open]") && form.reportValidity()) {
-        show("preset");
+        show("preset", event.target.closest("button"));
         return;
       }
       const openButton = event.target.closest("[data-sandbox-open]");
       if (openButton && form.contains(openButton)) {
-        show(openButton.dataset.sandboxOpen);
+        show(openButton.dataset.sandboxOpen, openButton);
         return;
       }
       const jumpButton = event.target.closest("[data-sandbox-jump]");
@@ -498,11 +757,18 @@
     if (!imageLocked) {
       image.removeAttribute("list");
       imageChoices.hidden = false;
-      imageChoices.addEventListener("click", (event) => {
-        const button = event.target.closest("[data-image]");
-        if (!button) return;
-        image.value = button.dataset.image;
-        image.dispatchEvent(new Event("input", { bubbles: true }));
+      const screen = image.closest("[data-sandbox-detail]");
+      screen.prepend(imageChoices);
+      image.addEventListener("input", () => { editingCustomImage = false; });
+      imageChoices.addEventListener("input", (event) => {
+        editingCustomImage = !event.target.value;
+        if (event.target.value) {
+          image.value = event.target.value;
+          image.dispatchEvent(new Event("input", { bubbles: true }));
+        } else {
+          image.focus();
+          image.select();
+        }
       });
     }
     mountBashEditor(script, { example: "#!/usr/bin/env bash\nnpm run dev", copyLabel: "Copy startup script", maxBytes: 16 * 1024 });
@@ -510,6 +776,13 @@
     form.addEventListener("input", refreshDescriptions);
     form.addEventListener("codewire:form-structure-edited", refreshDescriptions);
     form.addEventListener("change", (event) => {
+      if (event.target.name === "start_from") {
+        source = event.target.value;
+        const snapshot = form.elements.namedItem("source_snapshot_id");
+        if (snapshot && source !== "snapshot") snapshot.value = "";
+        render();
+        return;
+      }
       if (event.target.name === "preset_id" || event.target.name === "source_snapshot_id" || event.target.name === "placement" || event.target.name === "region") render();
       else refreshDescriptions();
     });
@@ -524,6 +797,7 @@
     populateImages();
     render();
     if (form.querySelector("[data-sandbox-show-on-load]")) show("preset");
+    else if (form.querySelector('[data-create-placement] [aria-invalid="true"]')) show("resources");
     else if (!form.querySelector("[data-sandbox-manual]:disabled")) {
       const refused = getScreens().find((screen) => screen.dataset.sandboxDetail !== "preset" && screen.querySelector('[aria-invalid="true"]'));
       if (refused) show(refused.dataset.sandboxDetail);

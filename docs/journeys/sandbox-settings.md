@@ -34,23 +34,20 @@ radius), fit both viewports, and closed cleanly without mutating data. Full
 
 ## `sandbox-settings-create-layout`
 
-At desktop and phone widths, check that the main screen reads Name, Preset,
-Repositories, then the Resources, Credentials &amp; secrets, Privacy, Network
-policy, Ports, Tailscale, Workspace image, Runtime commands, Inbound channels
-(when enabled), and Isolation (at the bottom, when isolation choices are
-available, with or without a preset) drill-in rows,
-matching Edit Sandbox's modal width, row cadence, and fixed header layout.
-Opening Resources, Credentials &amp; secrets, or Isolation moves those fields onto a
-secondary screen with a fixed dialog header, Back button, and top-right close
-button. Changing Isolation tier and clicking Back updates the Isolation row
-summary and keeps the selected tier on submit. With a password manager such as 1Password or Bitwarden installed, focus
-Name and check that the manager shows no fill icon or menu on it. The Ports row
-reads "No preview ports" with no ports. Open it: the screen has only Back and
-Close in the fixed header, its title is Ports, and Add adds a preview port row.
-Back shows the row reading "1 preview port". Edit a field and check that no
-"Draft saved" message appears anywhere; leave for Settings and return to check
-that the draft still comes back. The text in CPU, Memory, Disk and Delete after
-sits in the vertical centre of each control.
+**Quick launch (#7933), not yet observed.** At desktop and phone widths,
+verify Name and Preset, the three Start from choices and the CPU, memory
+and disk summary. Search, paste, remove and re-add repositories. Switching
+to Empty must omit them. Select a snapshot and check both image controls
+are locked. Return to Repositories and check the previous image and rows.
+Exercise neither, either and both organization isolation entitlements.
+Only unavailable tiers show Coming soon and the beta contact. A snapshot
+still excludes Confidential. Select an available tier and check it survives
+Back and submission. Verify a profile and optional project environment
+survive navigation, and changing project clears the old environment.
+Set a network policy and preview port through More settings. Check the
+one-line summary, nested Back and focus return, including keyboard use.
+Check draft recovery, option loading and retry, invalid controls and no
+horizontal overflow. Only the main page shows Close and Create.
 
 **Observed** · Dev 2026-12-12 (`https://codewire-dev.sh`, Dev source
 `93b4719b26` carrying `#7554` `61a345a721`, `codewire/deploy` `a4896abe`,

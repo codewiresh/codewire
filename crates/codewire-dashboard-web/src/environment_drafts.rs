@@ -102,6 +102,8 @@ pub(crate) struct Selections {
     visibility: String,
     ports: Vec<Preview>,
     secret_project: String,
+    #[serde(default)]
+    secret_project_environment: String,
     credential_profile: String,
     include_org_secrets: bool,
     include_user_secrets: bool,
@@ -255,6 +257,11 @@ impl Selections {
         if !self.secret_project.is_empty() && !canonical_id(&self.secret_project) {
             return Err(());
         }
+        if !self.secret_project_environment.is_empty()
+            && (self.secret_project.is_empty() || !canonical_id(&self.secret_project_environment))
+        {
+            return Err(());
+        }
         if !self.credential_profile.is_empty() {
             let (id, revision) = self.credential_profile.split_once('@').ok_or(())?;
             if !canonical_id(id)
@@ -272,6 +279,10 @@ impl Selections {
         let mut fields = url::form_urlencoded::Serializer::new(String::new());
         fields
             .append_pair("secret_project", &self.secret_project)
+            .append_pair(
+                "secret_project_environment",
+                &self.secret_project_environment,
+            )
             .append_pair("credential_profile", &self.credential_profile);
         if self.include_org_secrets {
             fields.append_pair("include_org_secrets", "platform");
@@ -550,5 +561,32 @@ mod tests {
             valid["selections"]["ttl"] = serde_json::json!(value);
             assert!(parse(&valid, NOW).is_ok());
         }
+    }
+
+    #[test]
+    fn secret_project_environment_round_trips_in_draft_and_rejects_orphan_or_noncanonical() {
+        let project = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
+        let environment = "c2c4d70a-e0a4-4562-9756-7f24472c8353";
+
+        let mut valid = metadata();
+        valid["selections"]["secret_project"] = serde_json::json!(project);
+        valid["selections"]["secret_project_environment"] = serde_json::json!(environment);
+        let draft = parse(&valid, NOW).ok().unwrap();
+        let source = draft.selections.sources().unwrap();
+        let secrets = source.selection.secrets.as_option().unwrap();
+        assert_eq!(secrets.project, format!("platform:id:{project}"));
+        assert_eq!(secrets.environment, format!("platform:id:{environment}"));
+
+        // Orphan environment without a secret project must fail closed.
+        let mut orphan = metadata();
+        orphan["selections"]["secret_project"] = serde_json::json!("");
+        orphan["selections"]["secret_project_environment"] = serde_json::json!(environment);
+        assert!(parse(&orphan, NOW).is_err());
+
+        // Non-canonical environment ID must fail closed.
+        let mut noncanonical = metadata();
+        noncanonical["selections"]["secret_project"] = serde_json::json!(project);
+        noncanonical["selections"]["secret_project_environment"] = serde_json::json!("production");
+        assert!(parse(&noncanonical, NOW).is_err());
     }
 }

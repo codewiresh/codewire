@@ -58,28 +58,18 @@
         <div class="cw-field" data-create-snapshot data-sandbox-primary>
           <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-snapshot">Snapshot</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="snapshots.html">Manage snapshots</a></div>
           <select class="cw-select" id="environment-snapshot" name="source_snapshot_id">
-            <option value="">No snapshot (blank workspace)</option>
+            <option value="">Choose a snapshot</option>
             <option value="snap-1" data-snapshot-size-gib="20" data-snapshot-name="before-auth-refactor" selected>before-auth-refactor (20 GiB) · 12m ago</option>
             <option value="snap-3" data-snapshot-size-gib="160" data-snapshot-name="pre-migration">pre-migration (160 GiB) · 3d ago</option>
           </select>
-          <p class="cw-field-help" data-snapshot-selection-help>Starts with a copy of this snapshot's workspace disk instead of cloning repositories.</p>
+          <p class="cw-field-help" data-snapshot-selection-help>Deploys a new Sandbox from a copy of this snapshot. The runtime image is fixed.</p>
           <p class="cw-field-error" data-snapshot-preset-conflict role="alert" hidden>This preset clones repositories and cannot be combined with a snapshot. Choose No preset or a preset without repositories.</p>
         </div>
 
         <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom resources and repositories">
           <div class="cw-sandbox-overview" data-sandbox-overview>
             <div class="cw-sandbox-preset-divider" aria-hidden="true">or</div>
-            <section class="cw-sandbox-inline" data-create-resources aria-labelledby="create-resources-title">
-              <div class="cw-create-panel-heading"><h3 id="create-resources-title">Resources and lifetime</h3></div>
-              <div class="cw-create-resources">
-                <div class="cw-field"><label class="cw-label" for="environment-cpu">CPU</label><select class="cw-select cw-select--small" id="environment-cpu" name="cpu"><option value="1000">1 vCPU</option><option value="2000" selected>2 vCPU</option><option value="4000">4 vCPU</option></select></div>
-                <div class="cw-field"><label class="cw-label" for="environment-memory">Memory</label><select class="cw-select cw-select--small" id="environment-memory" name="memory"><option value="4096">4 GiB</option><option value="8192" selected>8 GiB</option><option value="16384">16 GiB</option></select></div>
-                <div class="cw-field"><label class="cw-label" for="environment-disk">Disk</label><select class="cw-select cw-select--small" id="environment-disk" name="disk"><option value="10">10 GiB</option><option value="20">20 GiB</option><option value="40">40 GiB</option><option value="80">80 GiB</option><option value="120" selected>120 GiB</option><option value="160">160 GiB</option><option value="200">200 GiB</option></select></div>
-                <div class="cw-field"><label class="cw-label" for="environment-ttl">Delete after</label><input class="cw-input cw-input--small" id="environment-ttl" name="ttl" placeholder="Not scheduled"></div>
-              </div>
-              <p class="cw-field-help" data-snapshot-disk-help>Minimum 20 GiB required for the selected snapshot.</p>
-            </section>
-
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="resources"><span class="cw-sandbox-section-name">Resources</span></button>
             <section class="cw-sandbox-inline" data-create-repositories aria-labelledby="create-repositories-title" hidden>
               <div class="cw-create-section-label cw-sandbox-repository-heading"><h3 id="create-repositories-title">Repositories</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hidden data-sandbox-repository-open popovertarget="sandbox-repository-picker"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add repository</span></button><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>Add repository by URL</button></div>
               <div class="cw-sandbox-repository-picker" id="sandbox-repository-picker" data-sandbox-repository-picker>
@@ -91,12 +81,23 @@
               </div>
             </section>
           </div>
+            <section class="cw-sandbox-inline" data-sandbox-detail="resources" data-create-resources aria-labelledby="create-resources-title">
+              <div class="cw-create-panel-heading" data-sandbox-detail-heading><h3 id="create-resources-title">Resources and lifetime</h3></div>
+              <div class="cw-create-resources">
+                <div class="cw-field"><label class="cw-label" for="environment-cpu">CPU</label><select class="cw-select cw-select--small" id="environment-cpu" name="cpu"><option value="1000">1 vCPU</option><option value="2000" selected>2 vCPU</option><option value="4000">4 vCPU</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="environment-memory">Memory</label><select class="cw-select cw-select--small" id="environment-memory" name="memory"><option value="4096">4 GiB</option><option value="8192" selected>8 GiB</option><option value="16384">16 GiB</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="environment-disk">Disk</label><select class="cw-select cw-select--small" id="environment-disk" name="disk"><option value="10">10 GiB</option><option value="20">20 GiB</option><option value="40">40 GiB</option><option value="80">80 GiB</option><option value="120" selected>120 GiB</option><option value="160">160 GiB</option><option value="200">200 GiB</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="environment-ttl">Delete after</label><input class="cw-input cw-input--small" id="environment-ttl" name="ttl" placeholder="Not scheduled"></div>
+              </div>
+              <p class="cw-field-help" data-snapshot-disk-help>Minimum 20 GiB required for the selected snapshot.</p>
+            </section>
+
         </fieldset>
 
         <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom image and runtime">
           <div class="cw-sandbox-overview" data-sandbox-overview>
             <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image">
-              <span class="cw-sandbox-section-name">Workspace image</span>
+              <span class="cw-sandbox-section-name">Runtime image</span>
               <span class="cw-sandbox-section-value" data-sandbox-summary>From snapshot</span>
               <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
             </button>
@@ -106,8 +107,8 @@
               <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
             </button>
           </div>
-          <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
-            <div class="cw-field"><label class="cw-label" for="environment-image">Workspace image</label><input class="cw-input cw-mono" id="environment-image" value="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000" disabled data-advanced-image></div>
+          <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Runtime image">
+            <div class="cw-field"><label class="cw-label" for="environment-image">Runtime image</label><input class="cw-input cw-mono" id="environment-image" name="image" placeholder="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000" data-advanced-image></div>
             <datalist id="workspace-image-options" data-create-image-options></datalist>
             <ul class="cw-sandbox-option-list" aria-label="Available workspace images" data-sandbox-image-choices hidden></ul>
           </section>

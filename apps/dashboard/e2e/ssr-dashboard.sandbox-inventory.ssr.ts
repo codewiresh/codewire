@@ -807,7 +807,7 @@ test("create sandbox sends exactly one create request on double-click and does n
 test("create sandbox auto-generated name avoids existing live sandboxes on mount, rail swap, and regenerate (#7549)", async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
-  const fixtureUrl = `${origin}/reference/fixtures/create-sandbox.html`;
+  const fixtureUrl = `${origin}/reference/fixtures/create-sandbox-repository-picker.html`;
   await page.addInitScript(() => {
     Math.random = () => 0;
   });
@@ -815,39 +815,10 @@ test("create sandbox auto-generated name avoids existing live sandboxes on mount
     const response = await route.fetch();
     const html = (await response.text())
       .replace(
-        '<script src="../../environments.js" defer></script>',
-        '<script src="../../environments.js" defer></script><script src="../../sandbox-settings.js" defer></script>',
-      )
-      .replace(
         "<main>",
         '<aside data-sandbox-rail><ul class="cw-rail-list"><li class="cw-rail-item" data-rail-sandbox-name="amber-alder" data-rail-sandbox-state="running" data-rail-sandbox-deleting="false"></li></ul></aside><main>',
       )
-      .replace(
-        'class="cw-drawer cw-environment-create"',
-        'class="cw-drawer cw-environment-create cw-sandbox-settings"',
-      )
-      .replace(
-        '<h2 id="environment-create-title">Create Sandbox</h2>',
-        '<button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"></button><h2 id="environment-create-title" tabindex="-1" data-sandbox-settings-title>Create Sandbox</h2>',
-      )
-      .replace(
-        'data-form-type="other">',
-        'data-form-type="other"><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"></button>',
-      )
-      .replace(
-        '<section class="cw-create-panel" data-create-resources',
-        '<div data-sandbox-overview><button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="resources"><span class="cw-sandbox-section-name">Resources</span> <span data-sandbox-summary></span></button></div><section class="cw-create-panel" data-sandbox-detail="resources" data-create-resources',
-      )
-      .replace(
-        '<datalist id="workspace-image-options"',
-        '<ul data-sandbox-image-choices hidden></ul><datalist id="workspace-image-options"',
-      )
-      .replace(
-        '<button class="cw-button cw-button--ghost cw-button--small" type="button" data-add-repository>',
-        '<button class="cw-button cw-button--ghost cw-button--small" type="button" hidden data-sandbox-repository-open>Add repository</button><button class="cw-button cw-button--ghost cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>',
-      )
-      .replace('<section class="cw-github-browser"', '<div data-sandbox-repository-picker><section class="cw-github-browser"')
-      .replace('<div class="cw-manual-repositories"', '</div><div class="cw-manual-repositories"');
+      .replace(/name="name" value="[^"]*"/, 'name="name" value=""');
     await route.fulfill({ response, body: html });
   });
 

@@ -8,6 +8,7 @@ import { expect, test } from "@playwright/test";
 import {
   bypassTwoFactor, cleanupUser, createAuthenticatedSession, getUserId, seedSyntheticUser,
 } from "./helpers/db";
+import { openSandboxSection, returnToSandboxOverview, selectStartFrom } from "./helpers/environment-journey";
 import { cleanupTestOrg, ensureTestOrg } from "./helpers/org";
 
 const ssrUrl = (process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:5173").replace(/\/$/, "");
@@ -49,14 +50,18 @@ test("GitHub picker on a fresh account offers setup, preserves the draft and enf
     await expect(createForm).toBeVisible();
     await expect(createForm).toHaveAttribute("data-create-options-loading", "true");
     await page.getByRole("textbox", { name: "Name", exact: true }).fill("my-new-sandbox");
-    await page.getByLabel("Workspace image").fill("registry.example.test/custom:stable");
+    await openSandboxSection(page, "Runtime image");
+    await page.locator("#environment-image").fill("registry.example.test/custom:stable");
+    await returnToSandboxOverview(page);
     const optionsResponse = page.waitForResponse((response) => response.url().endsWith(`/${slug}/_fragments/create-options`));
     releaseOptions();
     expect((await optionsResponse).status()).toBe(200);
     await expect(createForm).toHaveAttribute("data-create-options-loading", "false");
     await expect(page.getByRole("textbox", { name: "Name", exact: true })).toHaveValue("my-new-sandbox");
-    await expect(page.getByLabel("Workspace image")).toHaveValue("registry.example.test/custom:stable");
+    await expect(page.locator("#environment-image")).toHaveValue("registry.example.test/custom:stable");
     await page.unroute(`**/${slug}/_fragments/create-options`);
+    await selectStartFrom(page, "repositories");
+    await page.getByRole("button", { name: "Add repository", exact: true }).click();
     const browser = page.locator("[data-github-browser]");
     await expect(browser).toBeVisible();
     // The account's one GitHub connection does not exist yet; assert the
@@ -65,7 +70,8 @@ test("GitHub picker on a fresh account offers setup, preserves the draft and enf
     const draft = await page.locator("[data-environment-form]").getAttribute("data-create-draft-id");
     await expect(browser.getByRole("link", { name: "Connect GitHub" }))
       .toHaveAttribute("href", `/settings/credentials/?creation_draft=${draft}&dialog=connect-github#connect-github`);
-    await expect(browser.getByRole("searchbox", { name: "Find a repository" })).toBeDisabled();
+    await expect(browser.getByRole("searchbox", { name: "Search GitHub or paste a Git URL", exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
     await expect(page.getByRole("textbox", { name: "Name", exact: true })).toHaveValue("my-new-sandbox");
 
     const form = page.locator("[data-environment-form]");

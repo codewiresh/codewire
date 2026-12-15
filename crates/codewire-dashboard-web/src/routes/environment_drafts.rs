@@ -156,7 +156,7 @@ pub(super) async fn restore(
     if !fields.account_locked {
         let options = match crate::environment_connect::create_options(
             &state,
-            cookie,
+            cookie.clone(),
             &organization.id,
             organization.tailscale,
         )
@@ -175,6 +175,15 @@ pub(super) async fn restore(
         fields.tailscale_available = organization.tailscale;
         if !fields.account_locked && draft.hydrate(&mut fields).is_err() {
             return unavailable(StatusCode::CONFLICT);
+        }
+        if !fields.account_locked {
+            crate::environment_sources::hydrate_selected_project_environments(
+                &state,
+                cookie,
+                &organization.id,
+                &mut fields.sources,
+            )
+            .await;
         }
     }
     match (EnvironmentCreateFormTemplate {
@@ -522,6 +531,7 @@ mod tests {
                         "/ListOrganizations",
                         "/GetEnvironmentCreateOptions",
                         "/ListSecretProjects",
+                        "/ListSecretProjectEnvironments",
                         "/ListAccessProfiles",
                         "/ListCredentials",
                         "/ListNetworkPolicies",

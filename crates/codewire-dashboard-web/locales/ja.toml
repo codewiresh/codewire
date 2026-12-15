@@ -695,6 +695,9 @@
 
 
 # Sandboxes, Environments & Terminal chrome
+"sandbox.sources.select_secret_project" = "シークレットプロジェクトを選択:"
+"sandbox.sources.project_environment_label" = "プロジェクト環境"
+"sandbox.sources.project_environment_none" = "プロジェクトのデフォルトのみ"
 "sandbox.page_title" = "サンドボックス · {org} · Codewire"
 "sandbox.detail_page_title" = "{name} · サンドボックス · Codewire"
 "sandbox.search_placeholder" = "名前で検索"

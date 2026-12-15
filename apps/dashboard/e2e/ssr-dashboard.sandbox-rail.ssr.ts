@@ -1192,77 +1192,86 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await editDialog.locator(".cw-dialog-header .cw-dialog-close").click();
   await expect(editDialog).toBeHidden();
 
-  // 3. Create Sandbox fixture: same width as Edit Sandbox, Repositories before Resources, Resources & Credentials drill-ins, visible Privacy icon & matching row gap.
+  // 3. Create Sandbox quick-launch fixture: same width as Edit Sandbox, starts Empty, single-row pills, direct Sources/Privacy/Resources/Isolation drill-ins without Close/Done.
   await page.goto(`${origin}/reference/fixtures/create-sandbox-repository-picker.html`);
+  const createCard = page.locator("#environment-create-card");
+  await expect(createCard.locator('input[name="start_from"][value="empty"]')).toBeChecked();
+  await expect(createCard.locator("#create-repositories-title")).toBeHidden();
+  await expect(createCard.locator("#environment-preset")).toBeHidden();
+  await expect(createCard.locator('[data-drawer-close]')).toBeVisible();
   const createChecks = await page.evaluate(() => {
     const card = document.querySelector("#environment-create-card")!;
-    const repos = document.querySelector("#create-repositories-title")!.getBoundingClientRect();
-    const resourcesBtn = document.querySelector('[data-sandbox-open="resources"]')!.getBoundingClientRect();
-    const privacyRow = document.querySelector('[data-sandbox-open="privacy"]')!;
-    const networkRow = document.querySelector('[data-sandbox-open="network"]')!;
-    const runtimeRow = document.querySelector('[data-sandbox-open="runtime"]')!;
-    const isolationRow = document.querySelector('[data-sandbox-open="isolation"]')!;
-    const gapOf = (row: Element) => {
-      const name = row.querySelector(".cw-sandbox-section-name")!.getBoundingClientRect();
-      const value = row.querySelector(".cw-sandbox-section-value")!.getBoundingClientRect();
-      return value.top - name.bottom;
-    };
-    const privacyUse = privacyRow.querySelector("[data-privacy-summary-icon]");
-    const privacySvg = privacyRow.querySelector(".cw-sandbox-section-value--icon > svg")!.getBoundingClientRect();
+    const resourcesBtn = card.querySelector('[data-sandbox-open="resources"]')!;
+    const isolationBtn = card.querySelector('[data-sandbox-open="isolation"]')!;
+    const privacyBtn = card.querySelector('[data-sandbox-open="privacy"]')!;
+    const moreBtn = card.querySelector('[data-sandbox-open="more"]')!;
+    const privacyUse = privacyBtn.querySelector("use");
+    const privacySvg = privacyUse?.closest("svg")?.getBoundingClientRect();
     return {
       width: card.getBoundingClientRect().width,
-      reposAboveResources: repos.bottom < resourcesBtn.top,
-      isolationBelowRuntime: runtimeRow.getBoundingClientRect().bottom < isolationRow.getBoundingClientRect().top,
-      privacyGapDelta: Math.abs(gapOf(privacyRow) - gapOf(networkRow)),
-      isolationGapDelta: Math.abs(gapOf(isolationRow) - gapOf(networkRow)),
+      overflowsX: card.scrollWidth > card.clientWidth + 1,
+      resourcesVisible: resourcesBtn.getBoundingClientRect().height > 0,
+      isolationVisible: isolationBtn.getBoundingClientRect().height > 0,
+      moreVisible: moreBtn.getBoundingClientRect().height > 0,
       privacyIconHref: privacyUse?.getAttribute("href") || "",
-      privacyIconSize: Math.min(privacySvg.width, privacySvg.height),
+      privacyIconSize: privacySvg ? Math.min(privacySvg.width, privacySvg.height) : 0,
     };
   });
   expect(Math.abs(createChecks.width - editRowGapDelta.width)).toBeLessThanOrEqual(1);
-  expect(createChecks.reposAboveResources).toBe(true);
-  expect(createChecks.isolationBelowRuntime).toBe(true);
-  expect(createChecks.privacyGapDelta).toBeLessThanOrEqual(0.5);
-  expect(createChecks.isolationGapDelta).toBeLessThanOrEqual(0.5);
-  expect(createChecks.privacyIconHref).toBe("../../assets/icons.svg#icon-eye-off");
+  expect(createChecks.overflowsX).toBe(false);
+  expect(createChecks.resourcesVisible).toBe(true);
+  expect(createChecks.isolationVisible).toBe(true);
+  expect(createChecks.moreVisible).toBe(true);
+  expect(createChecks.privacyIconHref).toBe("../../assets/icons.svg#icon-lock");
   expect(createChecks.privacyIconSize).toBeGreaterThanOrEqual(11);
+  await expect(createCard.locator('[data-sandbox-open="privacy"] [data-sandbox-summary]')).toHaveText("Private");
 
-  const resourcesBtn = page.locator('[data-sandbox-open="resources"]');
+  const resourcesBtn = createCard.locator('[data-sandbox-open="resources"]');
   await expect(resourcesBtn).toBeVisible();
-  await expect(page.locator('[data-sandbox-detail="resources"]')).toBeHidden();
+  await expect(createCard.locator('[data-sandbox-detail="resources"]')).toBeHidden();
   await resourcesBtn.click();
-  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Resources");
-  await expect(page.locator('[data-sandbox-detail="resources"]')).toBeVisible();
-  await page.locator("[data-sandbox-back]").click();
+  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Resources");
+  await expect(createCard.locator('[data-sandbox-detail="resources"]')).toBeVisible();
+  await expect(createCard.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
+  await expect(createCard.locator("[data-drawer-close]")).toBeHidden();
+  await expect(createCard.getByRole("button", { name: "Done", exact: true })).toHaveCount(0);
+  await createCard.locator("[data-sandbox-back]").click();
+  await expect(createCard.locator("[data-drawer-close]")).toBeVisible();
 
-  const sourcesBtn = page.locator('[data-sandbox-open="sources"]');
+  const sourcesBtn = createCard.locator('[data-sandbox-open="sources"]');
   await expect(sourcesBtn).toBeVisible();
-  await expect(page.locator('[data-sandbox-detail="sources"]')).toBeHidden();
+  await expect(createCard.locator('[data-sandbox-detail="sources"]')).toBeHidden();
   await sourcesBtn.click();
-  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Credentials & secrets");
-  await expect(page.locator('[data-sandbox-detail="sources"]')).toBeVisible();
-  await page.locator("[data-sandbox-back]").click();
-  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
+  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Credentials & secrets");
+  await expect(createCard.locator('[data-sandbox-detail="sources"]')).toBeVisible();
+  await expect(createCard.locator('[name="credential_profile"]')).toBeHidden();
+  await expect(createCard.locator('input[name="profile_choice"]').first()).toBeVisible();
+  await expect(createCard.locator("[data-drawer-close]")).toBeHidden();
+  await createCard.locator("[data-sandbox-back]").click();
+  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
 
-  const isolationBtn = page.locator('[data-sandbox-open="isolation"]');
+  const isolationBtn = createCard.locator('[data-sandbox-open="isolation"]');
   await expect(isolationBtn).toBeVisible();
   await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("Standard");
-  await expect(page.locator('[data-sandbox-detail="isolation"]')).toBeHidden();
-  await page.locator("#environment-name").fill("amber-cedar-gvisor");
+  await expect(createCard.locator('[data-sandbox-detail="isolation"]')).toBeHidden();
+  await createCard.locator("#environment-name").fill("amber-cedar-gvisor");
   await expectCreateDraftSaved(page);
   await isolationBtn.click();
-  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Isolation");
-  await expect(page.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
-  await expect(page.locator('[data-sandbox-detail="isolation"] [data-sandbox-detail-heading]')).toBeHidden();
-  await page.locator("#environment-isolation-tier").selectOption("gvisor");
-  await page.locator("[data-sandbox-back]").click();
-  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
+  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Resources");
+  await expect(createCard.locator('[data-sandbox-detail="resources"]')).toBeVisible();
+  await expect(createCard.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
+  await expect(createCard.locator("#environment-isolation-tier")).toBeHidden();
+  await expect(createCard.locator("[data-drawer-close]")).toBeHidden();
+  await createCard.locator('input[name="isolation_choice"][value="gvisor"]').check();
+  await expect(createCard.locator("#environment-isolation-tier")).toHaveValue("gvisor");
+  await createCard.locator("[data-sandbox-back]").click();
+  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
   await expect(isolationBtn).toBeFocused();
-  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor (50% off compute)");
-  await expect(page.locator("[data-create-draft-status]")).toHaveText("");
-  await expect(page.locator("[data-create-draft-status]")).not.toHaveAttribute("role", "alert");
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor");
+  await expect(createCard.locator("[data-create-draft-status]")).toHaveText("");
+  await expect(createCard.locator("[data-create-draft-status]")).not.toHaveAttribute("role", "alert");
   await expectCreateDraftSaved(page);
-  const submittedIsolation = await page.locator("[data-environment-form]").evaluate(
+  const submittedIsolation = await createCard.locator("[data-environment-form]").evaluate(
     (form: HTMLFormElement) => new FormData(form).get("isolation_tier"),
   );
   expect(submittedIsolation).toBe("gvisor");
@@ -1273,42 +1282,302 @@ test("Create Sandbox Isolation secondary screen stays active under presets and u
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
   await page.goto(`${origin}/reference/fixtures/create-sandbox-snapshot.html`);
 
-  const runtimeBtn = page.locator('[data-sandbox-open="runtime"]');
-  const isolationBtn = page.locator('[data-sandbox-open="isolation"]');
-  await expect(runtimeBtn).toBeVisible();
+  const card = page.locator("#environment-create-card");
+  const isolationBtn = card.locator('[data-sandbox-open="isolation"]');
+  const moreBtn = card.locator('[data-sandbox-open="more"]');
+  await expect(card.locator('input[name="start_from"][value="snapshot"]')).toBeChecked();
   await expect(isolationBtn).toBeVisible();
-  const order = await page.evaluate(() => {
-    const runtime = document.querySelector('[data-sandbox-open="runtime"]')!.getBoundingClientRect();
-    const isolation = document.querySelector('[data-sandbox-open="isolation"]')!.getBoundingClientRect();
-    return isolation.top > runtime.bottom;
-  });
-  expect(order).toBe(true);
+  await expect(moreBtn).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
 
-  // Snapshot selected by default disables Confidential while allowing gVisor.
+  // Snapshot selected by default disables Confidential while allowing gVisor, and shows Resources alongside Isolation.
   await isolationBtn.click();
-  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Isolation");
-  await expect(page.locator('#environment-isolation-tier option[value="confidential"]')).toBeDisabled();
-  await page.locator("#environment-isolation-tier").selectOption("gvisor");
-  await page.locator("[data-sandbox-back]").click();
-  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor (50% off compute)");
+  await expect(card.locator("[data-sandbox-settings-title]")).toHaveText("Resources");
+  await expect(card.locator('[data-sandbox-detail="resources"]')).toBeVisible();
+  await expect(card.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
+  await expect(card.locator("[data-drawer-close]")).toBeHidden();
+  await expect(card.locator('input[name="isolation_choice"][value="confidential"]')).toBeDisabled();
+  await expect(card.locator('#environment-isolation-tier option[value="confidential"]')).toBeDisabled();
+  await card.locator('input[name="isolation_choice"][value="gvisor"]').check();
+  await expect(card.locator("#environment-isolation-tier")).toHaveValue("gvisor");
+  await card.locator("[data-sandbox-back]").click();
+  await expect(isolationBtn).toBeFocused();
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor");
 
-  // Selecting a preset hides manual fieldsets while keeping Isolation visible and active.
-  await page.locator("#environment-preset").selectOption("preset-compute");
-  await expect(runtimeBtn).toBeHidden();
+  // Selecting a preset via the Presets screen hides manual Resources while keeping Isolation visible and active.
+  await card.locator('[data-sandbox-open="presets"]').click();
+  await expect(card.locator("[data-drawer-close]")).toBeHidden();
+  await card.locator('input[name="preset_choice"][value="preset-compute"]').check();
+  await expect(card.locator("#environment-preset")).toHaveValue("preset-compute");
+  await card.locator("[data-sandbox-back]").click();
+  await expect(card.locator('[data-sandbox-open="resources"]')).toBeHidden();
   await expect(isolationBtn).toBeVisible();
-  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor (50% off compute)");
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor");
 
-  // Switching placement to an enrolled host resets isolation to Standard and updates the summary.
-  await page.locator("#environment-placement").selectOption("host:host-1");
+  // Under a preset, opening Isolation shows Placement and Isolation while manual Resources stays hidden.
+  await isolationBtn.click();
+  await expect(card.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
+  await expect(card.locator('[data-sandbox-detail="resources"]')).toBeHidden();
+
+  // Switching placement to an enrolled host resets isolation to Standard and disables non-standard tiers.
+  await card.locator("#environment-placement").selectOption("host:host-1");
+  await expect(card.locator('input[name="isolation_choice"][value="gvisor"]')).toBeDisabled();
+  await expect(card.locator('input[name="isolation_choice"][value="confidential"]')).toBeDisabled();
+  await expect(card.locator('#environment-isolation-tier option[value="gvisor"]')).toBeDisabled();
+  await expect(card.locator('#environment-isolation-tier option[value="confidential"]')).toBeDisabled();
+  await card.locator("[data-sandbox-back]").click();
   await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("Standard");
-  await isolationBtn.click();
-  await expect(page.locator('#environment-isolation-tier option[value="gvisor"]')).toBeDisabled();
-  await expect(page.locator('#environment-isolation-tier option[value="confidential"]')).toBeDisabled();
-  await page.locator("[data-sandbox-back]").click();
-  const submitted = await page.locator("[data-environment-form]").evaluate(
+  const submitted = await card.locator("[data-environment-form]").evaluate(
     (form: HTMLFormElement) => new FormData(form).get("isolation_tier"),
   );
   expect(submitted).toBe("standard");
+});
+
+test("Create Sandbox quick launch handles Start from, presets, profiles, More settings nesting, and responsive fit", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-repository-picker.html`);
+
+  const card = page.locator("#environment-create-card");
+  const form = card.locator("[data-environment-form]");
+  const back = card.locator("[data-sandbox-back]");
+  const close = card.locator("[data-drawer-close]");
+  const createSubmit = card.locator('[data-create-footer] button[type="submit"]');
+
+  const assertFits = async () => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+  };
+
+  // Overview starts Empty with Name, Preset, Start from, single-row pills, Sources, More, Close, and Create.
+  await expect(card.locator("#environment-name")).toBeVisible();
+  await expect(card.locator('[data-sandbox-open="presets"]')).toBeVisible();
+  await expect(card.locator("#environment-preset")).toBeHidden();
+  await expect(card.locator('input[name="start_from"][value="empty"]')).toBeChecked();
+  await expect(card.locator("#environment-snapshot")).toBeHidden();
+  await expect(card.getByRole("button", { name: "Add repository", exact: true })).toBeHidden();
+  await expect(card.locator('[data-sandbox-open="resources"]')).toBeVisible();
+  await expect(card.locator('[data-sandbox-open="isolation"]')).toBeVisible();
+  await expect(card.locator('[data-sandbox-open="privacy"]')).toBeVisible();
+  await expect(card.locator('[data-sandbox-open="image"]:visible')).toHaveCount(1);
+  await expect(card.locator('[data-sandbox-open="sources"]')).toBeVisible();
+  await expect(card.locator('[data-sandbox-open="more"]')).toBeVisible();
+  await expect(back).toBeHidden();
+  await expect(close).toBeVisible();
+  await expect(createSubmit).toBeVisible();
+  await assertFits();
+  // Name and Preset share one row on desktop (> 768px) and stack into one column on mobile.
+  const nameAndPreset = await card.evaluate((node) => {
+    const nameField = node.querySelector('#environment-name')!.closest(".cw-field")!.getBoundingClientRect();
+    const presetField = node.querySelector("[data-create-preset]")!.getBoundingClientRect();
+    return {
+      sameRow: Math.abs(nameField.top - presetField.top) <= 2,
+      stacked: presetField.top >= nameField.bottom - 1,
+    };
+  });
+  if ((page.viewportSize()?.width ?? 0) > 768) expect(nameAndPreset.sameRow).toBe(true);
+  else expect(nameAndPreset.stacked).toBe(true);
+
+  // Start from Repositories reveals Add repository; switching to Empty omits repositories from submission.
+  await card.locator('input[name="start_from"][value="repositories"]').check();
+  await expect(card.getByRole("button", { name: "Add repository", exact: true })).toBeVisible();
+  await card.getByRole("button", { name: "Add repository", exact: true }).click();
+  const picker = card.locator("[data-sandbox-repository-picker]");
+  await picker.getByRole("button", { name: /codewiresh\/docs/ }).click();
+  await expect(card.locator("[data-repository-row]")).toHaveCount(1);
+  await card.locator('input[name="start_from"][value="empty"]').check();
+  await expect(card.getByRole("button", { name: "Add repository", exact: true })).toBeHidden();
+  const emptyRepoEntries = await form.evaluate((node: HTMLFormElement) =>
+    [...new FormData(node).keys()].filter((key) => key.startsWith("repo_url_")),
+  );
+  expect(emptyRepoEntries).toEqual([]);
+
+  // Return to Repositories, set a custom image, then switch to Snapshot and check both image controls lock.
+  await card.locator('input[name="start_from"][value="repositories"]').check();
+  await expect(card.locator("[data-repository-row]")).toHaveCount(1);
+  const overviewImagePill = card.locator('[data-sandbox-open="image"]:visible').first();
+  await overviewImagePill.click();
+  await expect(close).toBeHidden();
+  await expect(createSubmit).toBeHidden();
+  await card.locator('input[name="image_choice"][value=""]').check();
+  await expect(card.locator("#environment-image")).toBeFocused();
+  await card.locator("#environment-image").fill("python:3.12-slim");
+  await back.click();
+  await expect(overviewImagePill).toBeFocused();
+  await expect(overviewImagePill).toHaveAccessibleName("Custom image");
+
+  await card.locator('input[name="start_from"][value="snapshot"]').check();
+  await expect(card.locator("#environment-snapshot")).toBeVisible();
+  await card.locator("#environment-snapshot").selectOption("snap-1");
+  await expect(overviewImagePill).toBeDisabled();
+  await expect(overviewImagePill).toHaveAccessibleName("From snapshot");
+  await expect(card.locator("#environment-image")).toBeDisabled();
+  await card.locator('[data-sandbox-open="more"]').click();
+  await expect(card.locator('[data-sandbox-detail="more"] [data-sandbox-open="image"]')).toBeDisabled();
+  await back.click();
+
+  // Returning to Repositories restores the previous custom image and repository rows.
+  await card.locator('input[name="start_from"][value="repositories"]').check();
+  await expect(overviewImagePill).toBeEnabled();
+  await expect(card.locator("#environment-image")).toBeEnabled();
+  await expect(card.locator("#environment-image")).toHaveValue("python:3.12-slim");
+  await expect(card.locator("[data-repository-row]")).toHaveCount(1);
+
+  // Preset drill-in updates hidden #environment-preset and restores manual controls when cleared.
+  const presetBtn = card.locator('[data-sandbox-open="presets"]');
+  await presetBtn.click();
+  await expect(close).toBeHidden();
+  await expect(createSubmit).toBeHidden();
+  await assertFits();
+  await card.locator('input[name="preset_choice"][value="team-web"]').check();
+  await expect(card.locator("#environment-preset")).toHaveValue("team-web");
+  await back.click();
+  await expect(presetBtn).toBeFocused();
+  await expect(presetBtn.locator("[data-sandbox-summary]")).toContainText("Team web");
+  await expect(card.locator('[data-sandbox-open="resources"]')).toBeHidden();
+  await presetBtn.click();
+  await card.locator('input[name="preset_choice"][value=""]').check();
+  await back.click();
+  await expect(card.locator('[data-sandbox-open="resources"]')).toBeVisible();
+
+  // Credentials & secrets mirrors hidden profile select with profile_choice radios.
+  const sourcesBtn = card.locator('[data-sandbox-open="sources"]');
+  await sourcesBtn.click();
+  await expect(close).toBeHidden();
+  await expect(card.locator('[name="credential_profile"]')).toBeHidden();
+  await card.locator('input[name="profile_choice"][value="8c196754-8a2c-4636-8348-3470472185b9@3"]').check();
+  await expect(card.locator('[name="credential_profile"]')).toHaveValue("8c196754-8a2c-4636-8348-3470472185b9@3");
+  await assertFits();
+  await back.click();
+  await expect(sourcesBtn).toBeFocused();
+  await expect(sourcesBtn.locator("[data-sandbox-summary]")).toContainText("work");
+
+  // More settings groups secondary rows, supports nested Back via keyboard, and summarizes active choices on one line.
+  const moreBtn = card.locator('[data-sandbox-open="more"]');
+  await moreBtn.focus();
+  await page.keyboard.press("Enter");
+  const moreDetail = card.locator('[data-sandbox-detail="more"]');
+  await expect(moreDetail).toBeVisible();
+  await expect(close).toBeHidden();
+  await expect(createSubmit).toBeHidden();
+  for (const key of ["network", "ports", "tailscale", "image", "runtime"]) {
+    await expect(moreDetail.locator(`[data-sandbox-open="${key}"]`)).toBeVisible();
+  }
+  await assertFits();
+
+  const morePortsBtn = moreDetail.locator('[data-sandbox-open="ports"]');
+  await morePortsBtn.click();
+  await expect(card.locator('[data-sandbox-detail="ports"]')).toBeVisible();
+  await expect(close).toBeHidden();
+  await card.getByRole("button", { name: "Add", exact: true }).click();
+  await card.getByLabel("Internal port", { exact: true }).fill("3000");
+  await card.getByLabel("Preview label", { exact: true }).fill("web");
+  await back.focus();
+  await page.keyboard.press("Enter");
+  await expect(moreDetail).toBeVisible();
+  await expect(morePortsBtn).toBeFocused();
+  await expect(morePortsBtn).toContainText("3000");
+  await expect(back).toBeVisible();
+  await expect(close).toBeHidden();
+
+  await back.focus();
+  await page.keyboard.press("Enter");
+  await expect(moreBtn).toBeFocused();
+  await expect(back).toBeHidden();
+  await expect(close).toBeVisible();
+  await expect(createSubmit).toBeVisible();
+  await expect(moreBtn.locator("[data-sandbox-summary]")).toContainText("Ports: 3000");
+  await expect(moreBtn.locator("[data-sandbox-summary]")).toHaveCSS("white-space", "nowrap");
+  await assertFits();
+});
+
+test("Create Sandbox clears an environment when the secrets project changes", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Requires the design fixtures");
+  const project = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
+  const environment = "36e6c0e0-664b-4bdb-97ba-69c370433c97";
+  await page.route("**/_fragments/secret-project-environments", async (route) => {
+    expect(new URLSearchParams(route.request().postData() || "").get("secret_project")).toBe(project);
+    await route.fulfill({
+      contentType: "text/html",
+      body: `<label>Project environment<select name="secret_project_environment">
+        <option value="">Project defaults only</option><option value="${environment}">Staging</option></select></label>`,
+    });
+  });
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-repository-picker.html`);
+  const card = page.locator("#environment-create-card");
+  const sources = card.locator('[data-sandbox-open="sources"]');
+  await sources.click();
+  const select = card.getByRole("combobox", { name: "Select a secrets project:", exact: true });
+  const choice = card.getByLabel("Project environment");
+  await expect(choice).toHaveCount(0);
+  await select.selectOption(project);
+  await choice.selectOption(environment);
+  expect(await card.evaluate((dialog) => {
+    const body = dialog.querySelector(".cw-drawer-body")!;
+    return body.scrollWidth <= body.clientWidth && dialog.getBoundingClientRect().right <= innerWidth;
+  })).toBe(true);
+  await card.locator("[data-sandbox-back]").click();
+  await expect(sources).toContainText("backend-api / Staging");
+  await sources.click();
+  await expect(choice).toHaveValue(environment);
+  await select.selectOption("");
+  await expect(choice).toHaveCount(0);
+  const fields = await card.locator("form").evaluate((form: HTMLFormElement) => [...new FormData(form).keys()]);
+  expect(fields).not.toContain("secret_project_environment");
+  expect(fields).not.toContain("start_from");
+  expect(fields).not.toContain("profile_choice");
+});
+
+test("Create Sandbox Isolation shows Coming soon and beta contact only for unavailable entitlements", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixtureUrl = `${origin}/reference/fixtures/create-sandbox-repository-picker.html`;
+
+  for (const scenario of [
+    { name: "neither", gvisor: false, confidential: false },
+    { name: "gvisor-only", gvisor: true, confidential: false },
+    { name: "confidential-only", gvisor: false, confidential: true },
+    { name: "both", gvisor: true, confidential: true },
+  ] as const) {
+    await page.unroute(fixtureUrl);
+    await page.route(fixtureUrl, async (route) => {
+      const response = await route.fetch();
+      let html = await response.text();
+      if (!scenario.gvisor) {
+        html = html.replace(/<option value="gvisor"[^>]*>.*?<\/option>/, "");
+      }
+      if (!scenario.confidential) {
+        html = html.replace(/<option value="confidential"[^>]*>.*?<\/option>/, "");
+      }
+      await route.fulfill({ response, body: html });
+    });
+
+    await page.goto(fixtureUrl);
+    const card = page.locator("#environment-create-card");
+    await card.locator('[data-sandbox-open="isolation"]').click();
+    const isolation = card.locator('[data-sandbox-detail="isolation"]');
+    await expect(isolation).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+
+    const gvisorRadio = isolation.locator('input[name="isolation_choice"][value="gvisor"]');
+    const confidentialRadio = isolation.locator('input[name="isolation_choice"][value="confidential"]');
+    if (scenario.gvisor) await expect(gvisorRadio).toBeEnabled();
+    else await expect(gvisorRadio).toBeDisabled();
+    if (scenario.confidential) await expect(confidentialRadio).toBeEnabled();
+    else await expect(confidentialRadio).toBeDisabled();
+
+    const expectedUnavailable = Number(!scenario.gvisor) + Number(!scenario.confidential);
+    if (expectedUnavailable === 0) {
+      await expect(isolation).not.toContainText("Coming soon");
+      await expect(isolation.locator('a[href^="mailto:support@codewire.sh"]')).toHaveCount(0);
+    } else {
+      await expect(isolation).toContainText("Coming soon");
+      await expect(isolation.locator('a[href^="mailto:support@codewire.sh"]').first()).toBeVisible();
+    }
+  }
 });
 
 test("sidebar VM metadata keeps equal spacing and ellipsis indicators render unsquished", async ({ page }) => {

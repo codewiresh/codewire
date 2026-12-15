@@ -46,6 +46,7 @@ mod sandbox_metrics;
 mod sandbox_resize;
 mod sandbox_rows;
 mod sandbox_settings;
+mod secret_project_environments;
 mod secrets_presets;
 mod secrets_presets_envs;
 mod settings;
@@ -961,6 +962,11 @@ fn sandbox_list_routes() -> Router<AppState> {
         .route(
             "/{slug}/_fragments/create-options",
             post(environments::create_options_fragment)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/{slug}/_fragments/secret-project-environments",
+            post(secret_project_environments::fragment)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(

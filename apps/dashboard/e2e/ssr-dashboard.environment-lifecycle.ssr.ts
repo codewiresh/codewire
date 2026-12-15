@@ -16,6 +16,8 @@ import {
   keepEnvironmentJourneyEvidence,
   openConfiguredImageForm,
   openRowActions,
+  openSandboxSection,
+  returnToSandboxOverview,
   serverUrl,
   setUpEnvironmentJourney,
   ssrUrl,
@@ -199,13 +201,17 @@ test.describe.serial("server-rendered environment lifecycle", () => {
     await openConfiguredImageForm(page, journey);
     // The platform default size (#3554); the journey then picks a smaller
     // CPU and memory so it fits a Kind worker, and keeps the default disk.
+    await openSandboxSection(page, "Resources");
     await expect(page.locator("#environment-create-card").getByLabel("CPU", { exact: true })).toHaveValue("2000");
     await expect(page.locator("#environment-create-card").getByLabel("Memory", { exact: true })).toHaveValue("8192");
     await expect(page.locator("#environment-create-card").getByLabel("Disk", { exact: true })).toHaveValue("120");
     await page.locator("#environment-create-card").getByLabel("CPU", { exact: true }).selectOption("1000");
     await page.locator("#environment-create-card").getByLabel("Memory", { exact: true }).selectOption("2048");
+    await returnToSandboxOverview(page);
     await page.getByLabel("Name").fill(environmentName);
-    await page.getByLabel("Secret project", { exact: true }).selectOption(secretProjectId);
+    await openSandboxSection(page, "Credentials & secrets");
+    await page.getByRole("combobox", { name: "Select a secrets project:", exact: true }).selectOption(secretProjectId);
+    await returnToSandboxOverview(page);
     await page.getByRole("button", { name: "Create Sandbox" }).click();
     await expect(page).toHaveURL(
       new RegExp(`^${ssrUrl}/${slug}/[0-9a-f-]{36}/\\?message=environment-created$`),

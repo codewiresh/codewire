@@ -1363,6 +1363,10 @@ p.cw-dialog-body:not(.cw-alert),
     padding: var(--space-4) var(--space-4) var(--space-8);
   }
 
+  .cw-drawer--centered:has([data-launch-bar]) .cw-drawer-footer {
+    padding-inline: var(--space-5);
+  }
+
   .cw-drawer-header,
   .cw-drawer-footer {
     padding-inline: var(--space-4);

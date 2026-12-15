@@ -5,7 +5,7 @@
 // covers: templates/organization-environments-content.html
 // covers: templates/organization-environments.html templates/settings-credentials.html
 import { expectCreateDraftSaved } from "./helpers/create-draft";
-import { openSandboxSection, returnToSandboxOverview } from "./helpers/environment-journey";
+import { openSandboxSection, returnToSandboxOverview, selectStartFrom } from "./helpers/environment-journey";
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { bypassTwoFactor, cleanupUser, createAuthenticatedSession, getUserId, seedSyntheticUser } from "./helpers/db";
@@ -278,15 +278,19 @@ test.describe("managed provider credential browser journey", () => {
       await expect(draftForm).toHaveAttribute("data-create-draft-organization", orgId);
       const draft = await draftForm.getAttribute("data-create-draft-id");
       expect(draft).toMatch(/^[0-9a-f-]{36}$/);
+      await openSandboxSection(page, "Resources");
       await page.locator("#environment-create-card").getByLabel("CPU", { exact: true }).selectOption("2000");
       const ttl = page.getByLabel("Delete after", { exact: true });
       await expect(ttl).toBeVisible();
       await ttl.fill("3600s");
+      await returnToSandboxOverview(page);
       await page.getByRole("textbox", { name: "Name", exact: true }).fill("setup-name-not-persisted");
       await expectCreateDraftSaved(page);
       const settingsPath = `/settings/credentials/?creation_draft=${draft}`;
       // #4905: the link names the dialog it means, so Settings opens on it.
       const arrivalPath = `${settingsPath}&dialog=connect-github#connect-github`;
+      await selectStartFrom(page, "repositories");
+      await page.getByRole("button", { name: "Add repository", exact: true }).click();
       const setupLink = page.getByRole("link", { name: "Connect GitHub", exact: true });
       await expect(setupLink).toHaveAttribute("href", arrivalPath);
       await setupLink.click();
@@ -297,6 +301,9 @@ test.describe("managed provider credential browser journey", () => {
       await leave.getByRole("button", { name: "Keep editing", exact: true }).click();
       await expect(page.getByRole("textbox", { name: "Name", exact: true })).toHaveValue("setup-name-not-persisted");
       await expect(draftForm).toHaveAttribute("data-create-draft-id", draft!);
+      if (!(await setupLink.isVisible())) {
+        await page.getByRole("button", { name: "Add repository", exact: true }).click();
+      }
       await setupLink.click();
       await leave.getByRole("button", { name: "Save draft and leave", exact: true }).click();
       await expect(page).toHaveURL(`${ssrUrl}${arrivalPath}`);
@@ -446,7 +453,7 @@ test.describe("managed provider credential browser journey", () => {
       await expect(draftForm).toHaveAttribute("data-create-draft-id", draft!);
       await expect(draftForm).toHaveAttribute("data-create-draft-actor", owner);
       await expect(draftForm).toHaveAttribute("data-create-draft-organization", orgId);
-      await expect(page.getByRole("combobox", { name: "Credential profile", exact: true }).locator(`option[value="${profileId}@1"]`)).toContainText(profileName);
+      await expect(page.locator(`[name="credential_profile"] option[value="${profileId}@1"]`)).toContainText(profileName);
       const currentCsrf = await draftForm.locator('[name="_csrf"]').inputValue();
       // The draft comes back by itself; the new profile is offered, not chosen.
       const restoreResponse = await restored;
@@ -454,14 +461,15 @@ test.describe("managed provider credential browser journey", () => {
       expect(restoreResponse.headers()["cache-control"]).toBe("private, no-store");
       await expect(draftForm.locator('[name="_csrf"]')).toHaveValue(currentCsrf);
       await expect(draftForm).toHaveAttribute("data-create-draft-id", draft!);
-      await expect(page.locator("#environment-create-card").getByLabel("CPU", { exact: true })).toHaveValue("2000");
-      await expect(ttl).toHaveValue("3600s");
-      await expect(page.getByRole("combobox", { name: "Credential profile", exact: true })).toHaveValue("");
+      await expect(page.locator('[name="cpu"]')).toHaveValue("2000");
+      await expect(page.locator('[name="ttl"]')).toHaveValue("3600s");
+      await expect(page.locator('[name="credential_profile"]')).toHaveValue("");
       expect(setupDispatches).toEqual([]);
       await page.getByRole("textbox", { name: "Name", exact: true }).fill(githubCheckoutName);
 
       // Repository browsing uses the account's connection directly, with no
       // profile selected and nothing to choose.
+      await selectStartFrom(page, "repositories");
       await page.getByRole("button", { name: "Add repository", exact: true }).click();
       const browser = page.locator("[data-github-browser]");
       await expect(browser).toHaveAttribute("data-github-state", "connected");
@@ -486,7 +494,7 @@ test.describe("managed provider credential browser journey", () => {
       await expect(source.getByRole("textbox", { name: "Mount path", exact: true })).toHaveValue("repository-01");
       // Selecting the repository is the authorization: a private checkout runs
       // through the account's GitHub connection with no profile selected.
-      await expect(page.getByRole("combobox", { name: "Credential profile", exact: true })).toHaveValue("");
+      await expect(page.locator('[name="credential_profile"]')).toHaveValue("");
       await source.getByRole("textbox", { name: "Branch", exact: true }).fill("my-working-branch");
       // Added once: reopening the picker shows it disabled, and nothing is duplicated.
       await page.getByRole("button", { name: "Add repository", exact: true }).click();
@@ -501,14 +509,16 @@ test.describe("managed provider credential browser journey", () => {
       expect(rendered?.includes("oauth_token")).toBe(false);
 
       await source.getByRole("textbox", { name: "Branch", exact: true }).fill("main");
-      await openSandboxSection(page, "Workspace image");
-      await page.getByRole("textbox", { name: "Workspace image", exact: true }).fill(githubCheckoutImage);
+      await openSandboxSection(page, "Runtime image");
+      await page.locator("#environment-image").fill(githubCheckoutImage);
       await returnToSandboxOverview(page);
       await openSandboxSection(page, "Runtime commands");
       await page.getByRole("textbox", { name: "Install command" }).fill(githubCheckoutInstall);
       await expect(page.getByRole("textbox", { name: "Install command" })).toHaveValue(githubCheckoutInstall);
       await returnToSandboxOverview(page);
+      await openSandboxSection(page, "Resources");
       await page.getByLabel("Delete after").fill("3600s");
+      await returnToSandboxOverview(page);
       const before = await githubGitCounters();
       expect(setupDispatches).toEqual([]);
       page.off("request", observeSetup);
@@ -605,6 +615,8 @@ test.describe("managed provider credential browser journey", () => {
       await expect(profileRow).toContainText("GitHub: missing");
       expect(await profileCurrentRevision(profileId)).toBe(1);
       await page.goto(`/${slug}/new/`);
+      await selectStartFrom(page, "repositories");
+      await page.getByRole("button", { name: "Add repository", exact: true }).click();
       await expect(page.locator("[data-github-browser]")).toHaveAttribute("data-github-state", "not-configured");
       await expect(page.locator("[data-github-browser]").getByRole("link", { name: "Connect GitHub", exact: true })).toBeVisible();
 

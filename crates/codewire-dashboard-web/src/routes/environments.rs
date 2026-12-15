@@ -1259,6 +1259,14 @@ pub(super) async fn create(
         return render_create_action_page(&state, &headers, dashboard, organization, form, status);
     }
 
+    crate::environment_sources::hydrate_selected_project_environments(
+        &state,
+        cookie.clone(),
+        &organization.id,
+        &mut form.sources,
+    )
+    .await;
+
     let Some(draft) = submission.validate_and_draft(&organization.id, &mut form) else {
         return render_create_action_page(
             &state,
@@ -3896,7 +3904,7 @@ mod tests {
     }
 
     #[test]
-    fn confidential_controls_are_hidden_by_the_dashboard_gate() {
+    fn isolation_choices_respect_independent_organization_gates() {
         let organization = test_organization();
         let mut form = default_create_form("csrf".into(), true);
         form.confidential_available = true;
@@ -3907,10 +3915,10 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert!(!hidden.contains("environment-isolation-tier"));
-        assert!(!hidden.contains("data-sandbox-open=\"isolation\""));
-        assert!(hidden.contains("data-create-isolation hidden"));
-        assert!(hidden.contains(r#"<input type="hidden" name="isolation_tier" value="standard">"#));
+        assert!(hidden.contains("environment-isolation-tier"));
+        assert!(hidden.contains("data-sandbox-open=\"isolation\""));
+        assert!(!hidden.contains(r#"value="confidential""#));
+        assert!(!hidden.contains(r#"value="gvisor""#));
 
         form.show_confidential_controls = true;
         let visible = EnvironmentCreateFormTemplate {
@@ -3941,6 +3949,23 @@ mod tests {
             "<span class=\"cw-sandbox-section-name\">Isolation</span> <span class=\"cw-sandbox-section-value\" data-sandbox-summary>gVisor (50% off compute)</span>"
         ));
         assert!(!gvisor_only.contains(r#"value="confidential""#));
+
+        form.show_confidential_controls = true;
+        for available in [true, false] {
+            form.confidential_available = available;
+            let both = EnvironmentCreateFormTemplate {
+                organization: &organization,
+                form: &form,
+            }
+            .render()
+            .unwrap();
+            assert!(both.contains(r#"value="gvisor" selected"#));
+            assert_eq!(
+                both.contains(r#"value="confidential" disabled"#),
+                !available
+            );
+            assert_eq!(both.contains(r#"value="confidential">"#), available);
+        }
 
         form.options_loading = true;
         let loading = EnvironmentCreateFormTemplate {
@@ -5415,6 +5440,7 @@ mod tests {
                 projects: vec![crate::view::EnvironmentSecretProjectOption {
                     id: id.into(),
                     name: "development".into(),
+                    environment_count: 0,
                     selected: false,
                     synthetic: false,
                 }],
@@ -5473,6 +5499,7 @@ mod tests {
                 projects: vec![crate::view::EnvironmentSecretProjectOption {
                     id: "315dd4c2-6bf2-4c3b-9d8f-68fc97654a76".into(),
                     name: "development".into(),
+                    environment_count: 0,
                     selected: false,
                     synthetic: false,
                 }],
@@ -6357,7 +6384,7 @@ mod tests {
         assert!(second_manual < previews && previews < second_close);
         assert_eq!(html.matches(manual).count(), 2);
         for (name, summary) in [
-            ("Workspace image", "Codewire workspace"),
+            ("Runtime image", "Codewire default"),
             ("Runtime commands", "Not set"),
             ("Network policy", "Hosted default"),
             ("Ports", "No preview ports"),

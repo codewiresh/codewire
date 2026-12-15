@@ -694,6 +694,9 @@
 
 
 # Sandboxes, Environments & Terminal chrome
+"sandbox.sources.select_secret_project" = "选择密钥项目："
+"sandbox.sources.project_environment_label" = "项目环境"
+"sandbox.sources.project_environment_none" = "仅使用项目默认值"
 "sandbox.page_title" = "沙箱 · {org} · Codewire"
 "sandbox.detail_page_title" = "{name} · 沙箱 · Codewire"
 "sandbox.search_placeholder" = "按名称搜索"

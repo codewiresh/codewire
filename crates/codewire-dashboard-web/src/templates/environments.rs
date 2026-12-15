@@ -3,6 +3,7 @@ use crate::billing_connect::BillingPageView;
 use crate::view::DashboardView;
 use crate::view::EnvironmentCreateFormView;
 use crate::view::EnvironmentRow;
+use crate::view::EnvironmentSourceFieldsView;
 use crate::view::EnvironmentsPageView;
 use crate::view::OrganizationContext;
 use askama::Template;
@@ -123,6 +124,14 @@ pub(crate) struct SnapshotsListTemplate<'a> {
 pub(crate) struct EnvironmentCreateFormTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) form: &'a EnvironmentCreateFormView,
+}
+
+#[derive(Template)]
+#[template(path = "environment-secret-project-environment-field.html")]
+pub(crate) struct EnvironmentSecretProjectEnvironmentFieldTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) source_fields_id: &'a str,
+    pub(crate) sources: &'a EnvironmentSourceFieldsView,
 }
 
 #[derive(Template)]

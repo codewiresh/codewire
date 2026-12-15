@@ -21,8 +21,9 @@
   {% endif %}
 </section>
 
-<section class="cw-create-panel" aria-labelledby="{{ source_fields_id }}-secrets-title">
-  <header class="cw-create-panel-heading cw-create-panel-heading--help"><h3 id="{{ source_fields_id }}-secrets-title">Application secrets</h3><button class="cw-field-help-trigger" type="button" popovertarget="{{ source_fields_id }}-secrets-help" popovertargetaction="show" aria-label="About application secrets" data-field-help-trigger>i</button><p id="{{ source_fields_id }}-secrets-help" class="cw-field-help-popover" popover="auto" role="tooltip" data-field-help-popover>Selected secrets become environment variables with their original names. For plain secrets, Sandbox processes and root can read them; proxy-injected secrets (bound to exact HTTPS hosts) place a proxy placeholder in the environment and send the real value only to their allowed hosts. If names overlap, environment configuration wins, followed by personal, project, and organization secrets.</p><details class="cw-menu cw-source-settings-link"><summary class="cw-button cw-button--outline cw-button--pill cw-button--small">Manage secrets</summary><nav class="cw-source-settings-menu" aria-label="Manage application secrets"><a class="cw-source-manage" href="{{ organization.secrets_url }}{% if !source_creation_draft_parameter.is_empty() %}?{{ source_creation_draft_parameter }}{% endif %}"{% if !source_creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>Manage secret projects</a><a class="cw-source-manage" href="/{{ organization.slug }}/secrets/organization/{% if !source_creation_draft_parameter.is_empty() %}?{{ source_creation_draft_parameter }}{% endif %}"{% if !source_creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>Manage organization secrets</a><a class="cw-source-manage" href="/settings/secrets/{% if !source_creation_draft_parameter.is_empty() %}?{{ source_creation_draft_parameter }}{% endif %}"{% if !source_creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>Manage personal secrets</a></nav></details></header>
+{% let is_create_sources = source_fields_id == "environment-create" || source_fields_id == "create" %}
+<section class="{% if is_create_sources %}cw-sandbox-inline{% else %}cw-create-panel{% endif %}" aria-labelledby="{{ source_fields_id }}-secrets-title">
+  <header class="cw-create-panel-heading cw-create-panel-heading--help">{% if is_create_sources %}<label class="cw-label" id="{{ source_fields_id }}-secrets-title" for="{{ source_fields_id }}-secret-project">{{ organization.i18n.t("sandbox.sources.select_secret_project") }}</label>{% else %}<h3 id="{{ source_fields_id }}-secrets-title">Application secrets</h3>{% endif %}<button class="cw-field-help-trigger" type="button" popovertarget="{{ source_fields_id }}-secrets-help" popovertargetaction="show" aria-label="About application secrets" data-field-help-trigger>i</button><p id="{{ source_fields_id }}-secrets-help" class="cw-field-help-popover" popover="auto" role="tooltip" data-field-help-popover>Selected secrets become environment variables with their original names. For plain secrets, Sandbox processes and root can read them; proxy-injected secrets (bound to exact HTTPS hosts) place a proxy placeholder in the environment and send the real value only to their allowed hosts. If names overlap, environment configuration wins, followed by personal, project, and organization secrets.</p><details class="cw-menu cw-source-settings-link"><summary class="cw-button cw-button--outline cw-button--pill cw-button--small">Manage secrets</summary><nav class="cw-source-settings-menu" aria-label="Manage application secrets"><a class="cw-source-manage" href="{{ organization.secrets_url }}{% if !source_creation_draft_parameter.is_empty() %}?{{ source_creation_draft_parameter }}{% endif %}"{% if !source_creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>Manage secret projects</a><a class="cw-source-manage" href="/{{ organization.slug }}/secrets/organization/{% if !source_creation_draft_parameter.is_empty() %}?{{ source_creation_draft_parameter }}{% endif %}"{% if !source_creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>Manage organization secrets</a><a class="cw-source-manage" href="/settings/secrets/{% if !source_creation_draft_parameter.is_empty() %}?{{ source_creation_draft_parameter }}{% endif %}"{% if !source_creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>Manage personal secrets</a></nav></details></header>
   {% if !sources.application_selection_enabled %}<p class="cw-field-help">Application-secret selection is not available in this dashboard yet.</p>{% endif %}
   {% if !sources.application_selection_enabled %}
   {% if sources.organization_selected %}<input type="hidden" name="include_org_secrets" value="platform">{% endif %}
@@ -34,19 +35,26 @@
   <fieldset class="cw-source-fields" aria-describedby="{{ source_fields_id }}-secrets-help"{% if !sources.application_selection_enabled %} disabled{% endif %}>
     <legend class="cw-sr-only">Application secret sources</legend>
     <div class="cw-field">
-      <label class="cw-sr-only" for="{{ source_fields_id }}-secret-project">Secret project</label>
+      {% if !is_create_sources %}<label class="cw-sr-only" for="{{ source_fields_id }}-secret-project">Secret project</label>{% endif %}
       <select class="cw-select" id="{{ source_fields_id }}-secret-project" name="secret_project" aria-describedby="{{ source_fields_id }}-secrets-help{% if !sources.project_selection_error.is_empty() %} {{ source_fields_id }}-project-help{% endif %}"{% if !sources.project_selection_error.is_empty() %} aria-invalid="true"{% endif %}{% if !sources.project_error.is_empty() %} disabled{% endif %}>
         <option value="">No project secrets</option>
-        {% for project in sources.projects %}<option value="{{ project.id }}"{% if project.selected %} selected{% endif %}>{{ project.name }}</option>{% endfor %}
+        {% for project in sources.projects %}<option value="{{ project.id }}"{% if project.selected %} selected{% endif %} data-environment-count="{{ project.environment_count }}">{{ project.name }}</option>{% endfor %}
       </select>
       {% if !sources.project_selection_error.is_empty() %}<p id="{{ source_fields_id }}-project-help" class="cw-field-error" role="alert">{{ sources.project_selection_error }}</p>{% endif %}
       {% if !sources.project_error.is_empty() %}<p class="cw-field-error" role="alert">{{ sources.project_error }}</p>{% endif %}
       {% if sources.application_selection_enabled && sources.project_error.is_empty() && sources.projects.is_empty() %}<p class="cw-field-help">No secret projects are available in this organization. An organization administrator can create one.</p>{% endif %}
-
     </div>
+    {% if is_create_sources %}
+    <div class="cw-sandbox-inline" data-secret-project-environment-slot data-secret-project-environments-url="/{{ organization.slug }}/_fragments/secret-project-environments" data-source-fields-id="{{ source_fields_id }}"{% if !sources.show_project_environment_field() %} hidden{% endif %}>
+      {% include "environment-secret-project-environment-field.html" %}
+    </div>
+    {% endif %}
     <ul class="cw-source-choices cw-sandbox-secret-choices">
       <li><label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="include_org_secrets" value="platform"{% if sources.organization_selected %} checked{% endif %}><span>Include organization secrets</span></label></li>
       <li><label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="include_user_secrets" value="platform"{% if sources.personal_selected %} checked{% endif %}><span>Include personal secrets</span></label></li>
     </ul>
   </fieldset>
+  {% if !sources.application_selection_enabled || !sources.project_error.is_empty() || !sources.project_environment_error.is_empty() %}
+  {% for env in sources.project_environments %}{% if env.selected %}<input type="hidden" name="secret_project_environment" value="{{ env.id }}">{% endif %}{% endfor %}
+  {% endif %}
 </section>

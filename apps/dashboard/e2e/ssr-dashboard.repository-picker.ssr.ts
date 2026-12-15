@@ -478,6 +478,9 @@ test("live Create Sandbox Add repository popover keeps one unified input, one sc
   test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
   await page.goto(`${origin}/reference/fixtures/create-sandbox-repository-picker.html`);
   await expect(page.locator("#install-command")).toBeHidden();
+  await expect(page.locator('input[name="start_from"][value="empty"]')).toBeChecked();
+  await expect(page.getByRole("button", { name: "Add repository", exact: true })).toBeHidden();
+  await page.locator('input[name="start_from"][value="repositories"]').check();
   await page.getByRole("button", { name: "Add repository", exact: true }).click();
   const picker = page.locator("[data-sandbox-repository-picker]");
   await expect(picker).toBeVisible();

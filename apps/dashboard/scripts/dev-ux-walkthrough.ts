@@ -572,45 +572,73 @@ async function settings(page: Page, slug: string, width: number): Promise<void> 
   }
 }
 
-// The unified Create Sandbox modal (#7385, docs/journeys/sandbox-settings.md):
-// Name, Preset, Snapshot, Repositories, then the drill-in rows Resources,
-// Credentials & secrets, Privacy, Network policy, Ports, Tailscale (when
-// org-enabled), Workspace image, and Runtime commands, each opening its own
-// screen with a fixed header Back button and top-right close button.
-const SANDBOX_SECTIONS = [
-  "Resources",
-  "Credentials & secrets",
-  "Privacy",
-  "Network policy",
-  "Ports",
-  "Workspace image",
-  "Runtime commands",
-] as const;
-type SandboxSection =
-  | (typeof SANDBOX_SECTIONS)[number]
-  | "Mesh Network"
-  | "Tailscale"
-  | "Inbound channels"
-  | "Isolation";
-const sandboxSection = (page: Page, name: string) =>
-  page.locator("#environment-create-card").getByRole("button", { name: new RegExp(`^${name}`) });
-const sandboxBack = (page: Page) => button(page.locator("#environment-create-card"), "Back to Sandbox settings");
-async function createSectionsInOrder(page: Page): Promise<SandboxSection[]> {
-  const sections: SandboxSection[] = ["Resources", "Credentials & secrets", "Privacy", "Network policy"];
-  if (await sandboxSection(page, "Mesh Network").count()) sections.push("Mesh Network");
+// The Create Sandbox quick-launch dialog (#7933, docs/journeys/sandbox-settings.md):
+// Name and Preset lead the form, followed by Start from (Empty, Repositories,
+// Snapshot), the single-row quick-action pill bar (Resources, Isolation,
+// Runtime image, Privacy), and direct rows for Credentials & secrets and More
+// settings (which nests Network policy, Mesh Network, Ports, Tailscale,
+// Runtime image, Runtime commands, and Inbound channels). Secondary screens
+// show only Back (no Close or Create).
+const SANDBOX_SECTION_SPECS = {
+  Preset: { key: "presets", heading: "Preset", scope: "overview" },
+  Resources: { key: "resources", heading: "Resources", scope: "bar" },
+  Isolation: { key: "isolation", heading: "Resources", scope: "bar" },
+  "Runtime image": { key: "image", heading: "Runtime image", scope: "bar" },
+  Privacy: { key: "privacy", heading: "Privacy", scope: "bar" },
+  "Credentials & secrets": { key: "sources", heading: "Credentials & secrets", scope: "overview" },
+  "More settings": { key: "more", heading: "More settings", scope: "overview" },
+  "Network policy": { key: "network", heading: "Network policy", scope: "more" },
+  "Mesh Network": { key: "mesh", heading: "Mesh Network", scope: "more" },
+  Ports: { key: "ports", heading: "Ports", scope: "more" },
+  Tailscale: { key: "tailscale", heading: "Tailscale", scope: "more" },
+  "Runtime commands": { key: "runtime", heading: "Runtime commands", scope: "more" },
+  "Inbound channels": { key: "inbound-channels", heading: "Inbound channels", scope: "more" },
+} as const;
+type SandboxSection = keyof typeof SANDBOX_SECTION_SPECS;
+const sandboxSection = (page: Page, name: SandboxSection): Locator => {
+  const card = page.locator("#environment-create-card");
+  const spec = SANDBOX_SECTION_SPECS[name];
+  if (spec.scope === "bar") return card.locator(`[data-launch-bar] [data-sandbox-open="${spec.key}"]`);
+  if (spec.scope === "more") return card.locator(`[data-sandbox-detail="more"] [data-sandbox-open="${spec.key}"]`);
+  return card.locator(`[data-sandbox-open="${spec.key}"]`).first();
+};
+const sandboxBack = (page: Page) => page.locator("#environment-create-card [data-sandbox-back]");
+async function selectStartFrom(page: Page, value: "empty" | "repositories" | "snapshot"): Promise<void> {
+  const choice = page.locator(`#environment-create-card input[name="start_from"][value="${value}"]`);
+  if (!(await choice.isChecked())) await choice.check();
+}
+async function moreSectionsInOrder(page: Page): Promise<SandboxSection[]> {
+  const more = page.locator('#environment-create-card [data-sandbox-detail="more"]');
+  const sections: SandboxSection[] = ["Network policy"];
+  if (await more.locator('[data-sandbox-open="mesh"]').count()) sections.push("Mesh Network");
   sections.push("Ports");
-  if (await sandboxSection(page, "Tailscale").count()) sections.push("Tailscale");
-  sections.push("Workspace image", "Runtime commands");
-  if (await sandboxSection(page, "Inbound channels").count()) sections.push("Inbound channels");
-  if (await sandboxSection(page, "Isolation").count()) sections.push("Isolation");
+  if (await more.locator('[data-sandbox-open="tailscale"]').count()) sections.push("Tailscale");
+  sections.push("Runtime commands");
+  if (await more.locator('[data-sandbox-open="inbound-channels"]').count()) sections.push("Inbound channels");
   return sections;
 }
 async function openSandboxSection(page: Page, name: SandboxSection): Promise<void> {
+  const card = page.locator("#environment-create-card");
+  const spec = SANDBOX_SECTION_SPECS[name];
+  if (spec.scope === "more") {
+    const moreDetail = card.locator('[data-sandbox-detail="more"]');
+    if (!(await moreDetail.isVisible())) {
+      await sandboxSection(page, "More settings").click();
+      await expect(moreDetail).toBeVisible();
+    }
+  }
   await sandboxSection(page, name).click();
-  await expect(page.locator("#environment-create-card").getByRole("heading", { name, exact: true, level: 2 })).toBeVisible();
+  await expect(card.getByRole("heading", { name: spec.heading, exact: true, level: 2 })).toBeVisible();
 }
 async function returnToSandboxOverview(page: Page, name: SandboxSection): Promise<void> {
+  const spec = SANDBOX_SECTION_SPECS[name];
   await sandboxBack(page).click();
+  if (spec.scope === "more") {
+    await expect(sandboxSection(page, name)).toBeFocused();
+    await sandboxBack(page).click();
+    await expect(sandboxSection(page, "More settings")).toBeFocused();
+    return;
+  }
   await expect(sandboxSection(page, name)).toBeFocused();
 }
 // The tab's draft is saved silently; wait for it to hold what the form shows.
@@ -626,6 +654,7 @@ async function createDraftSaved(page: Page): Promise<void> {
   await expect(page.locator("[data-create-draft-status]")).not.toContainText("Draft saved");
 }
 async function openRepositoryPicker(page: Page): Promise<Locator> {
+  await selectStartFrom(page, "repositories");
   const picker = page.locator("[data-sandbox-repository-picker]");
   if (!(await picker.evaluate((node) => node.matches(":popover-open")))) await button(page, "Add repository").click();
   await expect(picker).toBeVisible();
@@ -674,58 +703,90 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       const origin = body ? body.getBoundingClientRect().top - body.scrollTop : 0;
       return node.getBoundingClientRect().top - origin;
     });
-    const sections = await createSectionsInOrder(page);
+    await expect(card.locator("#environment-preset")).toBeHidden();
+    await expect(sandboxSection(page, "Preset")).toBeVisible();
+    await expect(card.locator('input[name="start_from"][value="empty"]')).toBeChecked();
+    await expect(card.locator("#environment-snapshot")).toBeHidden();
+    await expect(card.locator("#create-repositories-title")).toBeHidden();
     const order = [
       await top(page.getByLabel("Name", { exact: true })),
-      await top(page.getByLabel("Preset", { exact: true })),
-      await top(page.getByLabel("Snapshot", { exact: true })),
-      await top(page.locator("#create-repositories-title")),
+      await top(card.locator('[data-launch-options="start_from"]')),
+      await top(card.locator("[data-launch-bar]")),
+      await top(sandboxSection(page, "Credentials & secrets")),
+      await top(sandboxSection(page, "More settings")),
     ];
-    for (const name of sections) {
-      await expect(sandboxSection(page, name)).toBeVisible();
-      order.push(await top(sandboxSection(page, name)));
-    }
     expect(order.every((y, i) => (i === 0 ? y > 0 : y > order[i - 1]))).toBe(true);
+    for (const pill of ["Resources", "Isolation", "Runtime image", "Privacy"] as const) {
+      await expect(sandboxSection(page, pill)).toBeVisible();
+    }
     await expect(card.locator('[data-sandbox-detail="resources"]')).toBeHidden();
     await expect(card.locator('[data-sandbox-detail="sources"]')).toBeHidden();
-    await expect(sandboxSection(page, "Resources").locator("[data-sandbox-summary]")).toHaveText(/\S/);
-    await expect(sandboxSection(page, "Privacy").locator("[data-privacy-summary-text]")).toHaveText(/^(Private · Only you|Organization · .+)$/);
-    await expect(sandboxSection(page, "Ports").locator("[data-sandbox-summary]")).toHaveText(/^(No preview ports|\d+ preview ports?)$/);
+    await expect(card.locator("[data-drawer-close]")).toBeVisible();
+    await expect(sandboxBack(page)).toBeHidden();
+    await expect(sandboxSection(page, "Resources").locator("[data-sandbox-summary]")).toHaveText(/\d+ vCPU · \d+ GiB · \d+ GiB disk/);
+    await expect(sandboxSection(page, "Isolation").locator("[data-sandbox-summary]")).toHaveText(/^(Standard|gVisor|Confidential)$/);
+    await expect(sandboxSection(page, "Privacy").locator("[data-sandbox-summary]")).toHaveText(/^(Private|Organization)$/);
+    await expect(sandboxSection(page, "Runtime image").locator("[data-sandbox-summary]")).toHaveText(/^(Image|Custom image|From snapshot)$/);
     const name = page.getByLabel("Name", { exact: true });
     for (const [attribute, value] of [["autocomplete", "off"], ["data-1p-ignore", ""], ["data-lpignore", "true"], ["data-bwignore", ""], ["data-form-type", "other"]]) {
       await expect(name).toHaveAttribute(attribute, value);
     }
     await expect(page.locator("[data-create-draft-status]")).not.toContainText("Draft saved");
   });
-  // Each row opens its own screen, with Back and no Create action, and Back
-  // returns to the row.
+  // Each quick-launch control opens its own screen with only Back (no Close,
+  // Done, or Create), and Back returns one level and restores focus.
   await stage(`create-sections-${width}`, async () => {
-    const sections = await createSectionsInOrder(page);
-    for (const name of sections) {
+    for (const name of ["Preset", "Resources", "Isolation", "Runtime image", "Privacy", "Credentials & secrets"] as const) {
       await openSandboxSection(page, name);
       await expect(sandboxBack(page)).toBeVisible();
+      await expect(card.locator("[data-drawer-close]")).toBeHidden();
       await expect(button(page, "Create Sandbox")).toBeHidden();
+      await expect(card.getByRole("button", { name: "Done", exact: true })).toHaveCount(0);
       await expect(page.locator("#create-repositories-title")).toBeHidden();
-      if (name === "Resources") {
+      if (name === "Preset") {
+        await expect(card.locator("#environment-preset")).toBeHidden();
+        await expect(card.locator('input[name="preset_choice"]').first()).toBeVisible();
+      }
+      if (name === "Resources" || name === "Isolation") {
         await expect(card.locator('[data-sandbox-detail="resources"] [data-sandbox-detail-heading]')).toBeHidden();
+        await expect(card.locator('[data-sandbox-detail="resources"]')).toBeVisible();
+        await expect(card.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
         for (const field of ["CPU", "Memory", "Disk", "Delete after"]) {
           await expect(card.getByLabel(field, { exact: true })).toBeVisible();
         }
+        await expect(card.locator("#environment-isolation-tier")).toBeHidden();
+        await expect(card.locator('input[name="isolation_choice"]').first()).toBeVisible();
       }
       if (name === "Credentials & secrets") {
-        await expect(card.getByRole("heading", { name: "Credentials", exact: true })).toBeVisible();
-        await expect(card.getByRole("heading", { name: "Application secrets", exact: true })).toBeVisible();
+        await expect(card.getByRole("heading", { name: "Profile", exact: true })).toBeVisible();
+        await expect(card.getByRole("combobox", { name: "Select a secrets project:", exact: true })).toBeVisible();
+        await expect(card.locator('[name="credential_profile"]')).toBeHidden();
+        await expect(card.locator('input[name="profile_choice"]').first()).toBeVisible();
       } else {
-        await expect(card.getByRole("heading", { name: "Credentials", exact: true })).toBeHidden();
-      }
-      if (name === "Isolation") {
-        await expect(card.locator('[data-sandbox-detail="isolation"] [data-sandbox-detail-heading]')).toBeHidden();
-        await expect(card.getByLabel("Isolation tier", { exact: true })).toBeVisible();
+        await expect(card.getByRole("heading", { name: "Profile", exact: true })).toBeHidden();
       }
       await fits(page, card);
       await returnToSandboxOverview(page, name);
     }
+    await openSandboxSection(page, "More settings");
+    await expect(sandboxBack(page)).toBeVisible();
+    await expect(card.locator("[data-drawer-close]")).toBeHidden();
+    await expect(button(page, "Create Sandbox")).toBeHidden();
+    await fits(page, card);
+    const moreSections = await moreSectionsInOrder(page);
+    for (const name of moreSections) {
+      await sandboxSection(page, name).click();
+      await expect(card.getByRole("heading", { name: SANDBOX_SECTION_SPECS[name].heading, exact: true, level: 2 })).toBeVisible();
+      await expect(sandboxBack(page)).toBeVisible();
+      await expect(card.locator("[data-drawer-close]")).toBeHidden();
+      await expect(button(page, "Create Sandbox")).toBeHidden();
+      await fits(page, card);
+      await sandboxBack(page).click();
+      await expect(sandboxSection(page, name)).toBeFocused();
+    }
+    await returnToSandboxOverview(page, "More settings");
     await expect(card.getByRole("heading", { name: "Create Sandbox", exact: true, level: 2 })).toBeVisible();
+    await expect(card.locator("[data-drawer-close]")).toBeVisible();
     await expect(button(page, "Create Sandbox")).toBeVisible();
   });
   await stage(`create-github-${width}`, async () => {
@@ -739,6 +800,7 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
     await fits(page, github);
     await page.keyboard.press("Escape");
     await expect(page.locator("[data-sandbox-repository-picker]")).toBeHidden();
+    await selectStartFrom(page, "empty");
   });
   await stage(`create-preview-${width}`, async () => {
     await openSandboxSection(page, "Ports");
@@ -793,16 +855,16 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
     });
     const label = await textStyle(page.locator('label[for="environment-name"]'));
     for (const heading of ["#create-resources-title", "#create-repositories-title"]) expect(await textStyle(page.locator(heading))).toBe(label);
-    // CPU, Memory, Disk and Delete after sit in a 2×2 grid inside the
-    // Resources drill-in at both desktop and phone widths, each with its own
-    // help beside its label.
+    // CPU, Memory and Disk sit on one 3-column row inside the Resources
+    // drill-in, with Delete after spanning the full row below, each with its
+    // own help beside its label.
     await openSandboxSection(page, "Resources");
     await fits(page, card);
     const resources = page.locator(".cw-create-resources");
     const tops = await resources.locator(":scope > .cw-field").evaluateAll((fields) =>
       fields.map((field) => Math.round(field.getBoundingClientRect().top)));
     expect(tops).toHaveLength(4);
-    expect([tops[0] === tops[1], tops[2] === tops[3], tops[2] > tops[0]]).toEqual([true, true, true]);
+    expect([tops[0] === tops[1], tops[1] === tops[2], tops[3] > tops[0]]).toEqual([true, true, true]);
     for (const [name, help, text] of [
       ["About CPU", "cpu", "1000 millicores equals 1 vCPU."], ["About memory", "memory", "1024 MiB equals 1 GiB."],
       ["About disk", "disk", "Workspace disk size is measured in GiB."],
@@ -836,7 +898,7 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       await page.getByLabel("Delete after", { exact: true }).fill("8h");
       await returnToSandboxOverview(page, "Resources");
       await expect(sandboxSection(page, "Resources").locator("[data-sandbox-summary]")).toContainText("2 vCPU");
-      await expect(sandboxSection(page, "Resources").locator("[data-sandbox-summary]")).toContainText("delete after 8h");
+      await expect(sandboxSection(page, "Resources").locator("[data-sandbox-summary]")).toContainText("disk");
       await page.getByLabel("Name", { exact: true }).fill(`dev-ux-draft-${destination}`);
       await createDraftSaved(page);
       const draft = await form.getAttribute("data-create-draft-id");
@@ -988,14 +1050,14 @@ async function createFailingSetup(page: Page, slug: string, owned: OwnedUxSandbo
   await card.getByLabel("Disk", { exact: true }).selectOption("10");
   await page.getByLabel("Delete after", { exact: true }).fill("1h");
   await returnToSandboxOverview(page, "Resources");
-  await openSandboxSection(page, "Workspace image");
+  await openSandboxSection(page, "Runtime image");
   await page.locator("[data-reset-workspace-image]").click();
-  await returnToSandboxOverview(page, "Workspace image");
+  await returnToSandboxOverview(page, "Runtime image");
   await expect(form).toHaveAttribute("data-create-options-loading", "false", { timeout: 30_000 });
   await openSandboxSection(page, "Credentials & secrets");
-  await page.getByLabel("Credential profile", { exact: true }).selectOption("");
-  await expect(page.getByLabel("Credential profile", { exact: true })).toHaveValue("");
-  await expect(page.getByLabel("Secret project", { exact: true })).toHaveValue("");
+  await card.locator('input[name="profile_choice"][value=""]').check();
+  await expect(card.locator('[name="credential_profile"]')).toHaveValue("");
+  await expect(page.getByRole("combobox", { name: "Select a secrets project:", exact: true })).toHaveValue("");
   await expect(page.getByLabel("Personal secrets", { exact: false })).not.toBeChecked();
   await expect(page.getByLabel("Organization secrets", { exact: false })).not.toBeChecked();
   await returnToSandboxOverview(page, "Credentials & secrets");
@@ -1269,21 +1331,21 @@ export async function runDevUxWalkthrough(page: Page, options: {
     }
     await page.getByLabel("Delete after", { exact: true }).fill("1h");
     await returnToSandboxOverview(page, "Resources");
-    await expect(sandboxSection(page, "Resources").locator("[data-sandbox-summary]")).toHaveText("1 vCPU · 2 GiB · 10 GiB · delete after 1h");
+    await expect(sandboxSection(page, "Resources").locator("[data-sandbox-summary]")).toHaveText("1 vCPU · 2 GiB · 10 GiB disk");
     // Use the product's configured default image. Never inherit a saved source
     // selection or attach the dedicated account's existing secrets/providers.
-    await openSandboxSection(page, "Workspace image");
+    await openSandboxSection(page, "Runtime image");
     await page.locator("[data-reset-workspace-image]").click();
-    expect(await page.getByRole("textbox", { name: "Workspace image", exact: true }).inputValue()).not.toBe("");
-    await returnToSandboxOverview(page, "Workspace image");
+    expect(await card.locator("#environment-image").inputValue()).not.toBe("");
+    await returnToSandboxOverview(page, "Runtime image");
     await openSandboxSection(page, "Credentials & secrets");
-    await page.getByLabel("Credential profile", { exact: true }).selectOption("");
-    await expect(page.getByLabel("Credential profile", { exact: true })).toHaveValue("");
-    await expect(page.getByLabel("Secret project", { exact: true })).toHaveValue("");
+    await card.locator('input[name="profile_choice"][value=""]').check();
+    await expect(card.locator('[name="credential_profile"]')).toHaveValue("");
+    await expect(page.getByRole("combobox", { name: "Select a secrets project:", exact: true })).toHaveValue("");
     await expect(page.getByLabel("Personal secrets", { exact: false })).not.toBeChecked();
     await expect(page.getByLabel("Organization secrets", { exact: false })).not.toBeChecked();
     await returnToSandboxOverview(page, "Credentials & secrets");
-    await expect(sandboxSection(page, "Credentials & secrets").locator("[data-sandbox-summary]")).toHaveText("None");
+    await expect(sandboxSection(page, "Credentials & secrets").locator("[data-sandbox-summary]")).toHaveText("");
     await expect(page.locator("[data-repository-row]")).toHaveCount(0);
     await expect(sandboxSection(page, "Ports")).toContainText("No preview ports");
   });

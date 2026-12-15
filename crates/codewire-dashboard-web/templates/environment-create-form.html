@@ -27,7 +27,7 @@
       <div class="cw-create-progress" data-create-progress hidden role="status" aria-live="polite" tabindex="-1">
         <span class="cw-spinner" aria-hidden="true"></span>
         <h3 class="cw-create-progress-title" data-create-progress-title>Creating Sandbox…</h3>
-        <p class="cw-create-progress-copy">Provisioning your workspace. You’ll be taken straight to it as soon as it’s ready.</p>
+        <p class="cw-create-progress-copy">Provisioning your Sandbox. You’ll be taken straight to it as soon as it’s ready.</p>
       </div>
       <div data-create-credit{% if form.credit_refusal.is_none() %} hidden{% endif %}>{% if let Some(refusal) = form.credit_refusal %}<p class="cw-alert cw-alert--info" role="status">{% if refusal.top_up_charging %}{{ organization.name }} is out of credit until its automatic top-up charge comes through, usually within seconds; reload this page then. This draft is kept.{% else %}{% if refusal.has_card %}{{ organization.name }} is out of credit, so it can't run cloud sandboxes.{% else %}{{ organization.name }} has no card yet, so it can't run cloud sandboxes.{% endif %} {% if organization.can_admin %}<a href="{{ organization.billing_url }}" data-create-draft-setup>{% if refusal.has_card %}Add credit{% else %}Add a card{% endif %} on its Billing page</a>; this draft is kept.{% else %}An organization owner or admin adds {% if refusal.has_card %}credit{% else %}one{% endif %} on its Billing page.{% endif %}{% endif %} Local sandboxes stay free: <code>cw create --local</code>.</p>{% endif %}</div>
       {% if !form.form_error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ form.form_error }}</div>{% endif %}
@@ -58,7 +58,7 @@
         <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="{{ organization.presets_url }}">Manage presets</a></div>
         <select class="cw-select" id="environment-preset" name="preset_id"{% if form.options_loading %} disabled{% endif %}>
           <option value="">No preset</option>
-          {% for preset in form.presets %}<option value="{{ preset.id }}" data-preset-has-repos="{{ preset.has_repositories }}"{% if preset.id == form.preset_id %} selected{% endif %}>{{ preset.name }}</option>{% endfor %}
+          {% for preset in form.presets %}<option value="{{ preset.id }}" data-preset-has-repos="{{ preset.has_repositories }}" data-description="{{ preset.description }}"{% if let Some(cpu) = preset.default_cpu_millicores %} data-cpu="{{ cpu }}"{% endif %}{% if let Some(memory) = preset.default_memory_mib %} data-memory="{{ memory }}"{% endif %}{% if let Some(disk) = preset.default_disk_gib %} data-disk="{{ disk }}"{% endif %}{% if preset.id == form.preset_id %} selected{% endif %}>{{ preset.name }}</option>{% endfor %}
         </select>
         {% if form.preset_saved %}<p class="cw-field-help" role="status">Preset saved.</p>{% endif %}
       </div>
@@ -66,10 +66,10 @@
       <div class="cw-field" data-create-snapshot data-sandbox-primary>
         <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-snapshot">Snapshot</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="/{{ organization.slug }}/snapshots/">Manage snapshots</a></div>
         <select class="cw-select" id="environment-snapshot" name="source_snapshot_id"{% if form.options_loading %} disabled{% endif %}{% if !form.snapshot_error.is_empty() %} aria-invalid="true" aria-describedby="environment-snapshot-error"{% endif %}>
-          <option value="">No snapshot (blank workspace)</option>
+          <option value="">Choose a snapshot</option>
           {% for snapshot in form.snapshots %}<option value="{{ snapshot.id }}" data-snapshot-size-gib="{{ snapshot.size_gib }}" data-snapshot-name="{{ snapshot.name }}" data-snapshot-region="{{ snapshot.region }}"{% if snapshot.id == form.source_snapshot_id %} selected{% endif %}>{{ snapshot.name }}{% if !snapshot.size_label.is_empty() %} ({{ snapshot.size_label }}){% endif %}{% if !snapshot.region.is_empty() %} · {{ snapshot.region.to_ascii_uppercase() }}{% endif %} · {{ snapshot.created }}</option>{% endfor %}
         </select>
-        <p class="cw-field-help" data-snapshot-selection-help{% if !form.has_selected_snapshot() %} hidden{% endif %}>Starts with a copy of this snapshot's workspace disk instead of cloning repositories.</p>
+        <p class="cw-field-help" data-snapshot-selection-help{% if !form.has_selected_snapshot() %} hidden{% endif %}>Deploys a new Sandbox from a copy of this snapshot. The runtime image is fixed.</p>
         <p class="cw-field-error" data-snapshot-preset-conflict role="alert" hidden>This preset clones repositories and cannot be combined with a snapshot. Choose No preset or a preset without repositories.</p>
         {% if !form.snapshot_error.is_empty() %}<p class="cw-field-error" id="environment-snapshot-error" role="alert">{{ form.snapshot_error }}</p>{% endif %}
       </div>
@@ -202,7 +202,7 @@
           </button>
           {% endif %}
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image">
-            <span class="cw-sandbox-section-name">Workspace image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{{ form.image_summary() }}</span>
+            <span class="cw-sandbox-section-name">Runtime image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{{ form.image_summary() }}</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="runtime">
@@ -216,12 +216,12 @@
           </button>
           {% endif %}
         </div>
-      <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
-        <label class="cw-label" for="environment-image">Workspace image</label>
+      <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Runtime image">
+        <label class="cw-label" for="environment-image">Runtime image</label>
         <div class="cw-field"><div class="cw-input-group cw-mono"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><input id="environment-image" name="image" value="{{ form.image }}" placeholder="{{ form.default_image() }}" list="workspace-image-options" autocapitalize="none" spellcheck="false" autocomplete="off" data-advanced-image aria-describedby="environment-image-help{% if !form.image_error.is_empty() %} environment-image-error{% endif %}"{% if !form.image_error.is_empty() %} aria-invalid="true"{% endif %}><button class="cw-button cw-button--ghost cw-button--small" type="button" data-reset-workspace-image>Use default</button></div></div>
         <datalist id="workspace-image-options" data-create-image-options>{% for preset in form.presets %}{% if !preset.image.is_empty() %}<option value="{{ preset.image }}" label="{{ preset.name }}"></option>{% endif %}{% endfor %}</datalist>
         {% if !form.image_error.is_empty() %}<p class="cw-field-error" id="environment-image-error" role="alert">{{ form.image_error }}</p>{% endif %}
-        <p class="cw-field-help" id="environment-image-help">Defaults to the standard Codewire workspace image. Enter any public or private OCI image reference (for example, <code>python:3.12-slim</code> or <code>ghcr.io/org/image:tag</code>).</p>
+        <p class="cw-field-help" id="environment-image-help">Defaults to the standard Codewire image. Enter any public or private OCI image reference (for example, <code>python:3.12-slim</code> or <code>ghcr.io/org/image:tag</code>).</p>
         <p class="cw-alert cw-alert--info" id="environment-image-registry-hint" data-custom-image-registry-hint{% if !form.uses_custom_image() %} hidden{% endif %}>Private registry images pull using a registry credential in the selected Credential profile. <button class="cw-text-action" type="button" data-sandbox-jump="sources">Select credential profile</button> or <a href="/settings/credentials/{% if !creation_draft_parameter.is_empty() %}?{{ creation_draft_parameter }}{% endif %}"{% if !creation_draft_parameter.is_empty() %} data-create-draft-setup{% endif %}>manage registry credentials</a>.</p>
         <ul class="cw-sandbox-option-list" aria-label="Available workspace images" data-sandbox-image-choices hidden></ul>
       </section>
@@ -268,8 +268,8 @@
       </section>
       {% endif %}
       </fieldset>
-      <div class="cw-create-stack" data-create-isolation{% if form.options_loading || !form.show_isolation_controls() %} hidden{% endif %}>
-      {% if !form.options_loading && form.show_isolation_controls() %}
+      <div class="cw-create-stack" data-create-isolation{% if form.options_loading %} hidden{% endif %}>
+      {% if !form.options_loading %}
         <div class="cw-sandbox-overview" data-sandbox-overview>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="isolation">
             <span class="cw-sandbox-section-name">Isolation</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{{ form.isolation_summary() }}</span>

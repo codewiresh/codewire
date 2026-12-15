@@ -164,15 +164,68 @@ export async function seedPinnedPreset(journey: EnvironmentJourney) {
   `;
 }
 
+const SANDBOX_SECTION_KEYS: Record<string, { key: string; viaMore?: boolean }> = {
+  Preset: { key: "presets" },
+  Presets: { key: "presets" },
+  Resources: { key: "resources" },
+  Isolation: { key: "isolation" },
+  "Credentials & secrets": { key: "sources" },
+  Privacy: { key: "privacy" },
+  "Runtime image": { key: "image" },
+  "Workspace image": { key: "image" },
+  "More settings": { key: "more" },
+  "Network policy": { key: "network", viaMore: true },
+  "Mesh Network": { key: "mesh", viaMore: true },
+  Ports: { key: "ports", viaMore: true },
+  Tailscale: { key: "tailscale", viaMore: true },
+  "Runtime commands": { key: "runtime", viaMore: true },
+  "Inbound channels": { key: "inbound-channels", viaMore: true },
+};
+
+export async function selectStartFrom(page: Page, value: "empty" | "repositories" | "snapshot") {
+  const choice = page.locator(`#environment-create-card input[name="start_from"][value="${value}"]`);
+  if (!(await choice.isChecked())) await choice.check();
+}
+
 export async function openSandboxSection(page: Page, section: string) {
-  await page.getByRole("button", { name: new RegExp(`^${section}`) }).click();
+  const card = page.locator("#environment-create-card");
+  const mapped = SANDBOX_SECTION_KEYS[section];
+  if (mapped) {
+    if (mapped.viaMore) {
+      const moreDetail = card.locator('[data-sandbox-detail="more"]');
+      if (!(await moreDetail.isVisible())) {
+        await card.locator('[data-sandbox-open="more"]').click();
+        await expect(moreDetail).toBeVisible();
+      }
+      await moreDetail.locator(`[data-sandbox-open="${mapped.key}"]`).click();
+      return;
+    }
+    await card.locator(`[data-sandbox-open="${mapped.key}"]:visible`).first().click();
+    return;
+  }
+  await card.getByRole("button", { name: new RegExp(`^${section}`) }).first().click();
+}
+
+export async function goBackSandboxSetting(page: Page) {
+  await page.locator("#environment-create-card [data-sandbox-back]").click();
 }
 
 export async function returnToSandboxOverview(page: Page) {
-  await page.getByRole("button", { name: "Back to Sandbox settings", exact: true }).click();
+  const back = page.locator("#environment-create-card [data-sandbox-back]");
+  for (let step = 0; step < 3 && (await back.isVisible()); step += 1) {
+    await back.click();
+  }
+  await expect(back).toBeHidden();
+}
+
+export async function selectSandboxPreset(page: Page, value: string) {
+  await openSandboxSection(page, "Presets");
+  await page.locator(`#environment-create-card input[name="preset_choice"][value="${value}"]`).check();
+  await returnToSandboxOverview(page);
 }
 
 export async function addSandboxRepository(page: Page, url: string) {
+  await selectStartFrom(page, "repositories");
   await page.getByRole("button", { name: "Add repository", exact: true }).click();
   await page.locator("[data-sandbox-pasted-repository]").fill(url);
   await page.getByRole("button", { name: "Add URL", exact: true }).click();
@@ -180,20 +233,23 @@ export async function addSandboxRepository(page: Page, url: string) {
 
 export async function openConfiguredImageForm(page: Page, journey: EnvironmentJourney) {
   await page.goto(`/${journey.slug}/new/`);
-  await openSandboxSection(page, "Workspace image");
-  await page.getByRole("textbox", { name: "Workspace image", exact: true }).fill(workspaceRuntimeImage);
+  await openSandboxSection(page, "Runtime image");
+  await page.locator("#environment-image").fill(workspaceRuntimeImage);
+  await returnToSandboxOverview(page);
+  await openSandboxSection(page, "Resources");
+  await page.getByLabel("Delete after").fill("3600s");
   await returnToSandboxOverview(page);
   await openSandboxSection(page, "Runtime commands");
   // An organization with no Sandboxes also shows the start panel's "Install
   // command" copy section (#4065), so name the form's textbox by role.
   await page.getByRole("textbox", { name: "Install command" }).fill("printf 'configured-explicitly\\n'");
   await page.getByLabel("Startup Script").fill("printf 'started-explicitly\\n'");
-  await returnToSandboxOverview(page);
-  await page.getByLabel("Delete after").fill("3600s");
+  await goBackSandboxSetting(page);
   await openSandboxSection(page, "Ports");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await page.getByLabel("Internal port", { exact: true }).fill("3000");
   await page.getByLabel("Preview label", { exact: true }).fill("web");
+  await goBackSandboxSetting(page);
+  await expect(page.locator('#environment-create-card [data-sandbox-detail="more"] [data-sandbox-open="ports"]')).toContainText("3000");
   await returnToSandboxOverview(page);
-  await expect(page.getByRole("button", { name: /^Ports/ })).toContainText("1 preview port");
 }

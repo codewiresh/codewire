@@ -5,10 +5,40 @@
   const draftLimit = 512 * 1024;
   const draftStates = new WeakMap();
   const optionStates = new WeakMap();
+  const projectEnvStates = new WeakMap();
   // Create choices and GitHub repositories retry a transient failure (no
   // response, a timeout, a 5xx or a rate limit) twice before offering Retry;
   // a definite failure is shown at once.
   const transientRetryDelays = [1_000, 3_000];
+  const SECRET_PROJECT_ENV_COPY = {
+    en: {
+      loading: "Loading project environments…",
+      retrying: (attempt, total) => `Project environments did not load. Retrying (${attempt} of ${total})…`,
+      failed: "Project environments could not be loaded. Retry or continue with project defaults.",
+      unavailable: "The selected secret project is unavailable. Reload before selecting an environment.",
+      retry: "Retry",
+    },
+    ja: {
+      loading: "プロジェクト環境を読み込み中…",
+      retrying: (attempt, total) => `プロジェクト環境を読み込めませんでした。再試行中（${attempt}/${total}）…`,
+      failed: "プロジェクト環境を読み込めませんでした。再試行するか、プロジェクトのデフォルトのまま続行してください。",
+      unavailable: "選択したシークレットプロジェクトは利用できません。環境を選択する前に再読み込みしてください。",
+      retry: "再試行",
+    },
+    "zh-CN": {
+      loading: "正在加载项目环境…",
+      retrying: (attempt, total) => `无法加载项目环境。正在重试（第 ${attempt}/${total} 次）…`,
+      failed: "无法加载项目环境。请重试或继续使用项目默认设置。",
+      unavailable: "所选密钥项目不可用。选择环境前请重新加载。",
+      retry: "重试",
+    },
+  };
+  const secretProjectEnvCopy = () => {
+    const lang = (document.documentElement.lang || "en").trim();
+    if (lang.startsWith("ja")) return SECRET_PROJECT_ENV_COPY.ja;
+    if (lang.startsWith("zh")) return SECRET_PROJECT_ENV_COPY["zh-CN"];
+    return SECRET_PROJECT_ENV_COPY.en;
+  };
   const canonicalId = (value) => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value) && value !== "00000000-0000-0000-0000-000000000000";
   // Account and organization IDs are opaque (currently 32 hex bytes), not UUIDs.
   const opaqueId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -53,10 +83,17 @@
     const hasAuthored = exactKeys(draft, ["version", "actor", "organization", "draft", "saved_at", "selections", "authored"]);
     if (!(hasAuthored || exactKeys(draft, ["version", "actor", "organization", "draft", "saved_at", "selections"])) || draft.version !== 1 || !actorId(draft.actor) || !organizationId(draft.organization) || !canonicalId(draft.draft) || !Number.isSafeInteger(draft.saved_at) || draft.saved_at < 0 || draft.saved_at > Date.now()) return false;
     const value = draft.selections;
-    if (!exactKeys(value, ["preset_id", "cpu", "memory", "disk", "ttl", "isolation_tier", "ports", "secret_project", "credential_profile", "include_org_secrets", "include_user_secrets"])) return false;
+    const hasProjectEnvironment = Object.hasOwn(value, "secret_project_environment");
+    const selectionKeys = [
+      "preset_id", "cpu", "memory", "disk", "ttl", "isolation_tier", "ports", "secret_project",
+      ...(hasProjectEnvironment ? ["secret_project_environment"] : []),
+      "credential_profile", "include_org_secrets", "include_user_secrets",
+    ];
+    if (!exactKeys(value, selectionKeys)) return false;
     if (!(value.preset_id === "" || canonicalId(value.preset_id)) || !draftNumber(value.cpu, 100, 128000) || !draftNumber(value.memory, 128, 1048576) || !draftNumber(value.disk, 1, 16384) || !draftTtl(value.ttl) || !["standard", "gvisor", "confidential"].includes(value.isolation_tier)) return false;
     if (!Array.isArray(value.ports) || value.ports.length > 16 || value.ports.some((port) => !exactKeys(port, ["port", "access"]) || !draftNumber(port.port, 1, 65535) || !["creator", "org_members", "public"].includes(port.access))) return false;
-    if (!(value.secret_project === "" || canonicalId(value.secret_project)) || typeof value.credential_profile !== "string" || typeof value.include_org_secrets !== "boolean" || typeof value.include_user_secrets !== "boolean") return false;
+    const projectEnvironment = hasProjectEnvironment ? value.secret_project_environment : "";
+    if (!(value.secret_project === "" || canonicalId(value.secret_project)) || !(projectEnvironment === "" || (value.secret_project !== "" && canonicalId(projectEnvironment))) || typeof value.credential_profile !== "string" || typeof value.include_org_secrets !== "boolean" || typeof value.include_user_secrets !== "boolean") return false;
     if (value.credential_profile !== "") {
       const parts = value.credential_profile.split("@");
       // Revision bytes stay decimal text, including values beyond JS Number.
@@ -116,9 +153,19 @@
     found.sort((a, b) => b.saved_at - a.saved_at);
     return found.filter((draft) => draftKey(draft).startsWith(namespace));
   };
-  const draftFormValue = (form, name) => form.elements.namedItem(name)?.value?.trim() || "";
+  const draftFormValue = (form, name) => {
+    const control = form.elements.namedItem(name);
+    if (control instanceof RadioNodeList) {
+      if (control.value) return control.value.trim();
+      const active = Array.from(control).find((item) => !item.disabled && item.type !== "radio");
+      return active?.value?.trim() || "";
+    }
+    return control?.value?.trim() || "";
+  };
   const currentDraft = (form) => {
     const ttl = draftFormValue(form, "ttl").toLowerCase();
+    const secretProject = draftFormValue(form, "secret_project");
+    const secretProjectEnvironment = secretProject ? draftFormValue(form, "secret_project_environment") : "";
     const portRows = Array.from(form.querySelectorAll("[data-app-port-row]"), (row) => ({
       port: row.querySelector('[name^="app_port_"]')?.value || "",
       label: row.querySelector('[name^="app_label_"]')?.value || "",
@@ -133,7 +180,8 @@
       ttl: draftTtl(ttl) && !defaultTtl(ttl) ? ttl : "", isolation_tier: draftFormValue(form, "isolation_tier"),
       ports: portRows.filter((row) => draftNumber(row.port.trim(), 1, 65535))
         .map((row) => ({ port: row.port.trim(), access: row.access })),
-      secret_project: draftFormValue(form, "secret_project"), credential_profile: draftFormValue(form, "credential_profile"),
+      secret_project: secretProject, secret_project_environment: secretProjectEnvironment,
+      credential_profile: draftFormValue(form, "credential_profile"),
       include_org_secrets: form.querySelector('[name="include_org_secrets"]')?.checked === true,
       include_user_secrets: form.querySelector('[name="include_user_secrets"]')?.checked === true,
     },
@@ -142,7 +190,7 @@
       image: form.elements.namedItem("image")?.value || "",
       install_command: form.elements.namedItem("install_command")?.value || "",
       startup_script: form.elements.namedItem("startup_script")?.value || "",
-      repositories: Array.from(form.querySelectorAll("[data-repository-row]"), (row) => ({
+      repositories: Array.from(form.querySelectorAll("[data-repository-row]:not([data-create-repositories][hidden] *)"), (row) => ({
         url: safeStoredRepositoryUrl(row.querySelector('[name^="repo_url_"]')?.value || ""),
         branch: row.querySelector('[name^="repo_branch_"]')?.value || "",
         mount: row.querySelector('[name^="repo_mount_"]')?.value || "",
@@ -527,11 +575,220 @@
       if (match) window.sessionStorage.setItem(pendingCreateKey, JSON.stringify({ key: draftKey(currentDraft(form)), slug: match[1], at: Date.now() }));
     } catch { /* A storage-denied form can still submit. */ }
   });
+  const getProjectEnvState = (form) => {
+    let state = projectEnvStates.get(form);
+    if (!state) {
+      state = { sequence: 0, controller: null, retryTimer: 0, attempt: 0, pendingProjectId: "" };
+      projectEnvStates.set(form, state);
+    }
+    return state;
+  };
+  const cancelProjectEnvironments = (form) => {
+    const state = projectEnvStates.get(form);
+    if (!state) return;
+    state.sequence += 1;
+    state.controller?.abort();
+    state.controller = null;
+    window.clearTimeout(state.retryTimer);
+    state.retryTimer = 0;
+  };
+  const clearProjectEnvironments = (form, slot) => {
+    form.querySelectorAll('input[type="hidden"][name="secret_project_environment"]').forEach((input) => input.remove());
+    slot.replaceChildren();
+    slot.hidden = true;
+    slot.removeAttribute("aria-busy");
+  };
+  const renderProjectEnvLoading = (slot, message) => {
+    slot.hidden = false;
+    slot.setAttribute("aria-busy", "true");
+    const existingRetry = slot.querySelector("[data-retry-secret-project-environments]");
+    if (existingRetry instanceof HTMLButtonElement) {
+      existingRetry.setAttribute("aria-disabled", "true");
+      let statusRow = slot.querySelector("[data-secret-project-env-status-row]");
+      if (!statusRow) {
+        statusRow = document.createElement("div");
+        statusRow.className = "cw-create-panel-heading cw-create-panel-heading--help";
+        statusRow.dataset.secretProjectEnvStatusRow = "";
+        const spinner = document.createElement("span");
+        spinner.className = "cw-spinner";
+        spinner.setAttribute("aria-hidden", "true");
+        const status = document.createElement("p");
+        status.className = "cw-field-help";
+        status.setAttribute("role", "status");
+        statusRow.append(spinner, status);
+        slot.prepend(statusRow);
+      }
+      const status = statusRow.querySelector('[role="status"]');
+      if (status) status.textContent = message;
+      const alert = slot.querySelector('[role="alert"]');
+      if (alert instanceof HTMLElement) alert.hidden = true;
+      return;
+    }
+    const statusRow = document.createElement("div");
+    statusRow.className = "cw-create-panel-heading cw-create-panel-heading--help";
+    statusRow.dataset.secretProjectEnvStatusRow = "";
+    const spinner = document.createElement("span");
+    spinner.className = "cw-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    const status = document.createElement("p");
+    status.className = "cw-field-help";
+    status.setAttribute("role", "status");
+    status.textContent = message;
+    statusRow.append(spinner, status);
+    slot.replaceChildren(statusRow);
+  };
+  const renderProjectEnvError = (slot, message, allowRetry) => {
+    slot.hidden = false;
+    slot.removeAttribute("aria-busy");
+    slot.querySelector("[data-secret-project-env-status-row]")?.remove();
+    const existingRetry = slot.querySelector("[data-retry-secret-project-environments]");
+    if (allowRetry && existingRetry instanceof HTMLButtonElement) {
+      existingRetry.removeAttribute("aria-disabled");
+      const alert = slot.querySelector('[role="alert"]');
+      if (alert instanceof HTMLElement) {
+        alert.textContent = message;
+        alert.hidden = false;
+      }
+      return;
+    }
+    const field = document.createElement("div");
+    field.className = "cw-field";
+    const alert = document.createElement("p");
+    alert.className = "cw-field-error";
+    alert.setAttribute("role", "alert");
+    alert.textContent = message;
+    field.append(alert);
+    if (allowRetry) {
+      const actions = document.createElement("div");
+      const retry = document.createElement("button");
+      retry.className = "cw-button cw-button--outline cw-button--small";
+      retry.type = "button";
+      retry.dataset.retrySecretProjectEnvironments = "";
+      retry.textContent = secretProjectEnvCopy().retry;
+      actions.append(retry);
+      field.append(actions);
+    }
+    slot.replaceChildren(field);
+  };
+  const loadProjectEnvironments = async (form, slot, state, projectId, retrying = false) => {
+    if (!form.isConnected || !slot.isConnected || !draftIsOpen(form)) {
+      state.pendingProjectId = projectId;
+      return;
+    }
+    const select = form.querySelector('[name="secret_project"]');
+    if (!(select instanceof HTMLSelectElement) || select.value.trim() !== projectId) return;
+    cancelProjectEnvironments(form);
+    if (!retrying) state.attempt = 0;
+    const sequence = state.sequence;
+    const controller = new AbortController();
+    state.controller = controller;
+    const copy = secretProjectEnvCopy();
+    renderProjectEnvLoading(
+      slot,
+      state.attempt ? copy.retrying(state.attempt, transientRetryDelays.length) : copy.loading,
+    );
+    let timedOut = false;
+    const timer = window.setTimeout(() => { timedOut = true; controller.abort(); }, 15_000);
+    try {
+      const endpoint = new URL(slot.dataset.secretProjectEnvironmentsUrl || "", window.location.origin);
+      if (
+        endpoint.origin !== window.location.origin
+        || !endpoint.pathname.endsWith("/_fragments/secret-project-environments")
+        || endpoint.search
+        || endpoint.hash
+      ) {
+        throw new Error("invalid project environments endpoint");
+      }
+      const response = await fetch(endpoint, {
+        method: "POST",
+        credentials: "same-origin",
+        redirect: "error",
+        signal: controller.signal,
+        headers: { Accept: "text/html" },
+        body: new URLSearchParams({
+          _csrf: draftFormValue(form, "_csrf"),
+          secret_project: projectId,
+          source_fields_id: slot.dataset.sourceFieldsId || "environment-create",
+        }),
+      }).catch(() => { throw Object.assign(new Error("project environments unavailable"), { transient: true }); });
+      if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) {
+        throw Object.assign(
+          new Error("project environments unavailable"),
+          { transient: response.status >= 500 || response.status === 429, status: response.status },
+        );
+      }
+      const html = await readDraftHtml(response);
+      if (controller.signal.aborted || state.sequence !== sequence || !form.isConnected || !slot.isConnected) return;
+      const currentSelect = form.querySelector('[name="secret_project"]');
+      if (!(currentSelect instanceof HTMLSelectElement) || currentSelect.value.trim() !== projectId) return;
+      const parsed = new DOMParser().parseFromString(html, "text/html");
+      if (parsed.querySelector("script")) throw new Error("invalid project environments response");
+      const retryFocused = document.activeElement?.closest?.("[data-retry-secret-project-environments]") !== null
+        && slot.contains(document.activeElement);
+      const children = Array.from(parsed.body.children);
+      state.attempt = 0;
+      state.pendingProjectId = "";
+      if (!children.length) {
+        clearProjectEnvironments(form, slot);
+        if (retryFocused) currentSelect.focus({ preventScroll: true });
+      } else {
+        slot.replaceChildren(...children);
+        slot.hidden = false;
+        slot.removeAttribute("aria-busy");
+        if (retryFocused) {
+          (slot.querySelector('[name="secret_project_environment"]') || currentSelect)?.focus({ preventScroll: true });
+        }
+      }
+      form.dispatchEvent(new Event("codewire:form-structure-edited", { bubbles: true }));
+      editDraft(form);
+    } catch (error) {
+      if (state.sequence !== sequence || !form.isConnected || !slot.isConnected) return;
+      if ((timedOut || error?.transient === true) && state.attempt < transientRetryDelays.length) {
+        state.attempt += 1;
+        renderProjectEnvLoading(slot, copy.retrying(state.attempt, transientRetryDelays.length));
+        state.retryTimer = window.setTimeout(() => {
+          state.retryTimer = 0;
+          if (state.sequence === sequence) void loadProjectEnvironments(form, slot, state, projectId, true);
+        }, transientRetryDelays[state.attempt - 1]);
+        return;
+      }
+      state.attempt = 0;
+      state.pendingProjectId = "";
+      if (error?.status === 404) renderProjectEnvError(slot, copy.unavailable, false);
+      else renderProjectEnvError(slot, copy.failed, true);
+    } finally {
+      window.clearTimeout(timer);
+      if (state.controller === controller) state.controller = null;
+    }
+  };
+  const syncSecretProjectEnvironments = (form, select) => {
+    const slot = form.querySelector("[data-secret-project-environment-slot]");
+    if (!(slot instanceof HTMLElement)) return;
+    const state = getProjectEnvState(form);
+    cancelProjectEnvironments(form);
+    clearProjectEnvironments(form, slot);
+    const projectId = select.value.trim();
+    const selectedOption = select.selectedOptions[0];
+    const envCount = Number(selectedOption?.dataset.environmentCount || "0");
+    if (!projectId || !canonicalId(projectId) || !(envCount > 0)) {
+      state.pendingProjectId = "";
+      form.dispatchEvent(new Event("codewire:form-structure-edited", { bubbles: true }));
+      return;
+    }
+    state.pendingProjectId = projectId;
+    form.dispatchEvent(new Event("codewire:form-structure-edited", { bubbles: true }));
+    void loadProjectEnvironments(form, slot, state, projectId);
+  };
+
   ["input", "change"].forEach((eventName) => document.addEventListener(eventName, (event) => {
     if (!(event.target instanceof Element)) return;
     if (event.target.closest("[data-github-browser]")) return;
     const form = event.target.closest("[data-environment-form]");
-    if (form instanceof HTMLFormElement) editDraft(form);
+    if (!(form instanceof HTMLFormElement)) return;
+    if (eventName === "change" && event.target instanceof HTMLSelectElement && event.target.name === "secret_project") {
+      syncSecretProjectEnvironments(form, event.target);
+    }
+    editDraft(form);
   }, true));
   document.addEventListener("click", (event) => {
     if (!(event.target instanceof Element)) return;
@@ -545,6 +802,18 @@
       return;
     }
     if (event.target.closest("[data-retry-create-options]")) { void loadCreateOptions(form, optionStates.get(form)); return; }
+    const retryProjectEnvs = event.target.closest("[data-retry-secret-project-environments]");
+    if (retryProjectEnvs) {
+      if (retryProjectEnvs.getAttribute("aria-disabled") !== "true") {
+        const slot = form.querySelector("[data-secret-project-environment-slot]");
+        const select = form.querySelector('[name="secret_project"]');
+        const projectId = select instanceof HTMLSelectElement ? select.value.trim() : "";
+        if (slot instanceof HTMLElement && canonicalId(projectId)) {
+          void loadProjectEnvironments(form, slot, getProjectEnvState(form), projectId);
+        }
+      }
+      return;
+    }
     const restore = event.target.closest("[data-restore-create-draft]");
     if (restore) { if (restore.getAttribute("aria-disabled") !== "true") void restoreDraft(form, draftStates.get(form)); return; }
     if (submitButton || event.target.closest("[data-field-help-trigger], [data-github-browser], [data-sandbox-open], [data-sandbox-repository-open], [data-sandbox-preset-open]")) return;
@@ -555,6 +824,7 @@
       if (event.detail?.target?.contains(form)) {
         const state = draftStates.get(form);
         if (state) cancelDraftRestore(state, form);
+        cancelProjectEnvironments(form);
       }
     });
   });
@@ -564,6 +834,7 @@
       const state = draftStates.get(form);
       if (state) cancelDraftRestore(state, form);
       cancelCreateOptions(form);
+      cancelProjectEnvironments(form);
       form.querySelectorAll("[data-github-browser]").forEach((browser) => { const state = browsers.get(browser); if (state) cancelBrowser(browser, state); });
     });
   });
@@ -575,6 +846,13 @@
     document.querySelectorAll('[data-environment-form][data-create-options-loading="true"]').forEach((form) => {
       const state = optionStates.get(form);
       if (state && !state.controller && !state.retryTimer && !state.suspended) void loadCreateOptions(form, state);
+    });
+    document.querySelectorAll("[data-environment-form]").forEach((form) => {
+      const state = projectEnvStates.get(form);
+      const slot = form.querySelector("[data-secret-project-environment-slot]");
+      if (state?.pendingProjectId && !state.controller && !state.retryTimer && slot instanceof HTMLElement) {
+        void loadProjectEnvironments(form, slot, state, state.pendingProjectId);
+      }
     });
     // pagehide cancelled any repository load; a cached return starts it again.
     document.querySelectorAll("[data-github-browser]").forEach((browser) => {

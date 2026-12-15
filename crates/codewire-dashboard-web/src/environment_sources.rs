@@ -8,7 +8,8 @@ use std::{
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
     AccessProfile, AccessProfileServiceClient, Credential, CredentialStatus,
-    ListAccessProfilesRequest, ListSecretProjectsRequest, SecretServiceClient,
+    ListAccessProfilesRequest, ListSecretProjectEnvironmentsRequest, ListSecretProjectsRequest,
+    SecretServiceClient,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -18,13 +19,14 @@ use crate::{
     transport::BrowserTransport,
     view::{
         EnvironmentCredentialProfileOption, EnvironmentGithubConnectionOption,
-        EnvironmentSecretProjectOption, EnvironmentSourceFieldsView, GithubConnectionState,
+        EnvironmentSecretProjectEnvironmentOption, EnvironmentSecretProjectOption,
+        EnvironmentSourceFieldsView, GithubConnectionState,
     },
 };
 
 const PAGE_SIZE: i32 = 100;
 const MAX_PAGES: usize = 10;
-const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sandbox detail metadata is advisory: a slow read never holds up the page.
 const ADVISORY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -168,6 +170,7 @@ async fn projects(
         for project in response.secret_projects {
             if crate::environment_source_forms::exact_id(&project.id).is_err()
                 || project.name.is_empty()
+                || project.environment_count < 0
                 || !seen.insert(project.id.clone())
             {
                 return Err(invalid_options());
@@ -175,6 +178,7 @@ async fn projects(
             options.push(EnvironmentSecretProjectOption {
                 id: project.id,
                 name: project.name,
+                environment_count: project.environment_count,
                 selected: false,
                 synthetic: false,
             });
@@ -190,6 +194,100 @@ async fn projects(
     }
     // Never show a partial list as if an omitted selection did not exist.
     Err(invalid_options())
+}
+
+pub(crate) async fn project_environments(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    project_id: &str,
+) -> Result<Vec<EnvironmentSecretProjectEnvironmentOption>, ConnectError> {
+    if crate::environment_source_forms::exact_id(project_id).is_err() {
+        return Err(invalid_options());
+    }
+    let page_limit = usize::try_from(PAGE_SIZE).expect("positive page size");
+    let client = SecretServiceClient::new(transport(state, cookie), config(state));
+    let mut options = Vec::new();
+    let mut page_token = String::new();
+    let mut seen = BTreeSet::new();
+    for _ in 0..MAX_PAGES {
+        let response = client
+            .list_secret_project_environments(ListSecretProjectEnvironmentsRequest {
+                org_id: org_id.to_owned(),
+                secret_project_id: project_id.to_owned(),
+                page_size: PAGE_SIZE,
+                page_token: page_token.clone(),
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        if response.environments.len() > page_limit {
+            return Err(invalid_options());
+        }
+        for env in response.environments {
+            if crate::environment_source_forms::exact_id(&env.id).is_err()
+                || env.name.is_empty()
+                || (!env.secret_project_id.is_empty() && env.secret_project_id != project_id)
+                || (!env.org_id.is_empty() && env.org_id != org_id)
+                || !seen.insert(env.id.clone())
+            {
+                return Err(invalid_options());
+            }
+            options.push(EnvironmentSecretProjectEnvironmentOption {
+                id: env.id,
+                name: env.name,
+                selected: false,
+                synthetic: false,
+            });
+        }
+        if response.next_page_token.is_empty() {
+            options.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            return Ok(options);
+        }
+        if response.next_page_token == page_token {
+            return Err(invalid_options());
+        }
+        page_token = response.next_page_token;
+    }
+    // Never show a partial list as if an omitted selection did not exist.
+    Err(invalid_options())
+}
+
+/// Load environment metadata for the single currently selected secret project
+/// when it has environments or an explicit project environment was selected.
+/// Never fans out across unselected projects.
+pub(crate) async fn hydrate_selected_project_environments(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    fields: &mut EnvironmentSourceFieldsView,
+) {
+    let Some(project_id) = fields
+        .selected_project_for_environment_load()
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    match tokio::time::timeout(
+        LOAD_TIMEOUT,
+        project_environments(state, cookie, org_id, &project_id),
+    )
+    .await
+    {
+        Ok(Ok(environments)) => {
+            fields.project_environments = environments;
+            fields.project_environment_error.clear();
+        }
+        _ => {
+            fields.project_environments.clear();
+            fields.project_environment_error =
+                "Project environments could not be loaded. Reload before selecting an environment."
+                    .to_owned();
+        }
+    }
+    if let Some(selection) = fields.selection.clone() {
+        fields.select(&selection);
+    }
 }
 
 async fn profiles(
@@ -299,16 +397,42 @@ fn invalid_options() -> ConnectError {
 }
 
 impl EnvironmentSourceFieldsView {
+    pub(crate) fn show_project_environment_field(&self) -> bool {
+        self.projects.iter().any(|project| project.selected)
+            && (!self.project_environments.is_empty()
+                || !self.project_environment_error.is_empty()
+                || !self.project_environment_selection_error.is_empty())
+    }
+
+    pub(crate) fn selected_project_for_environment_load(&self) -> Option<&str> {
+        if !self.application_selection_enabled || !self.project_error.is_empty() {
+            return None;
+        }
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.selected && !project.synthetic)?;
+        let selected_env = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.secrets.as_option())
+            .map(|secrets| secrets.environment.as_str())
+            .unwrap_or_default();
+        (project.environment_count > 0 || !selected_env.is_empty()).then_some(project.id.as_str())
+    }
+
     pub(crate) fn complete(&self) -> bool {
         self.application_selection_enabled
             && self.credential_selection_enabled
             && self.project_error.is_empty()
+            && self.project_environment_error.is_empty()
             && self.profile_error.is_empty()
     }
 
     pub(crate) fn ready_for_edit(&self) -> bool {
         self.complete()
             && self.project_selection_error.is_empty()
+            && self.project_environment_selection_error.is_empty()
             && self.profile_selection_error.is_empty()
     }
 
@@ -334,14 +458,26 @@ impl EnvironmentSourceFieldsView {
         already_bound: bool,
     ) {
         use crate::environment_source_forms::{exact_reference, validate_selection};
+        let previous_project_id = self
+            .selection
+            .as_ref()
+            .and_then(|prior| prior.secrets.as_option())
+            .and_then(|secrets| exact_reference(&secrets.project).ok())
+            .unwrap_or_default()
+            .to_owned();
         // Prior fallback rows are not authoritative catalog entries.
         self.projects.retain(|project| !project.synthetic);
+        self.project_environments.retain(|env| !env.synthetic);
         self.profiles.retain(|profile| !profile.synthetic);
         self.project_selection_error.clear();
+        self.project_environment_selection_error.clear();
         self.profile_selection_error.clear();
         if validate_selection(selection).is_err() {
             for project in &mut self.projects {
                 project.selected = false;
+            }
+            for env in &mut self.project_environments {
+                env.selected = false;
             }
             for profile in &mut self.profiles {
                 profile.selected = false;
@@ -368,6 +504,7 @@ impl EnvironmentSourceFieldsView {
                     "Current selected project (metadata unavailable)"
                 }
                 .into(),
+                environment_count: 0,
                 selected: true,
                 synthetic: true,
             });
@@ -378,6 +515,43 @@ impl EnvironmentSourceFieldsView {
             {
                 self.project_selection_error =
                     "The selected project is unavailable. Choose no project secrets or an available project to continue.".into();
+            }
+        }
+        let env_id = exact_reference(&secrets.environment).unwrap_or_default();
+        if project_id.is_empty()
+            || (!previous_project_id.is_empty() && previous_project_id != project_id)
+        {
+            self.project_environments.clear();
+        }
+        if !project_id.is_empty() {
+            for env in &mut self.project_environments {
+                env.selected = env.id == env_id;
+            }
+            if !env_id.is_empty() && !self.project_environments.iter().any(|env| env.selected) {
+                let project_available = self
+                    .projects
+                    .iter()
+                    .any(|project| project.selected && !project.synthetic);
+                let env_catalog_available = self.application_selection_enabled
+                    && self.project_error.is_empty()
+                    && self.project_environment_error.is_empty()
+                    && project_available;
+                self.project_environments
+                    .push(EnvironmentSecretProjectEnvironmentOption {
+                        id: env_id.into(),
+                        name: if env_catalog_available {
+                            "Current selected environment (unavailable)"
+                        } else {
+                            "Current selected environment (metadata unavailable)"
+                        }
+                        .into(),
+                        selected: true,
+                        synthetic: true,
+                    });
+                if !already_bound && env_catalog_available {
+                    self.project_environment_selection_error =
+                        "The selected project environment is unavailable. Choose project defaults or an available environment to continue.".into();
+                }
             }
         }
         let profile_id = selection
@@ -470,11 +644,13 @@ mod tests {
     struct SourceFieldsOrganization {
         slug: &'static str,
         secrets_url: &'static str,
+        i18n: crate::i18n::I18n,
     }
 
     const ORGANIZATION: SourceFieldsOrganization = SourceFieldsOrganization {
         slug: "test-org",
         secrets_url: "/test-org/secrets/",
+        i18n: crate::i18n::I18n::new(crate::i18n::Locale::En),
     };
 
     #[test]
@@ -816,6 +992,7 @@ mod tests {
             projects: vec![EnvironmentSecretProjectOption {
                 id: "project-id".into(),
                 name: "<unsafe-project>".into(),
+                environment_count: 0,
                 selected: true,
                 synthetic: false,
             }],
@@ -1053,5 +1230,160 @@ mod tests {
         };
         failed.select_default_profile();
         assert!(!failed.has_selected_profile());
+    }
+
+    #[test]
+    fn create_secret_project_environment_choice_renders_only_when_available_and_clears_stale() {
+        let project_a = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
+        let project_b = "315dd4c2-6bf2-4c3b-9d8f-68fc97654a76";
+        let env_prod = "c2c4d70a-e0a4-4562-9756-7f24472c8353";
+        let env_stale = "a45a80bb-5e4e-4d58-a5a5-7f01a8a3e109";
+
+        let mut fields = EnvironmentSourceFieldsView {
+            application_selection_enabled: true,
+            credential_selection_enabled: true,
+            projects: vec![
+                EnvironmentSecretProjectOption {
+                    id: project_a.into(),
+                    name: "backend".into(),
+                    environment_count: 2,
+                    selected: false,
+                    synthetic: false,
+                },
+                EnvironmentSecretProjectOption {
+                    id: project_b.into(),
+                    name: "empty-project".into(),
+                    environment_count: 0,
+                    selected: false,
+                    synthetic: false,
+                },
+            ],
+            project_environments: vec![EnvironmentSecretProjectEnvironmentOption {
+                id: env_prod.into(),
+                name: "<prod>".into(),
+                selected: false,
+                synthetic: false,
+            }],
+            ..Default::default()
+        };
+
+        // Create shows "Select a secrets project:" without redundant title/panel,
+        // and hides secret_project_environment when no project is selected.
+        let unselected = SourceFieldsTemplate {
+            source_creation_draft_parameter: "",
+            source_fields_id: "environment-create",
+            sources: &fields,
+            organization: &ORGANIZATION,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            unselected.contains("id=\"environment-create-secret-project\" name=\"secret_project\"")
+        );
+        assert!(unselected.contains("Select a secrets project:"));
+        assert!(!unselected.contains(">Application secrets</h3>"));
+        assert!(!unselected.contains("<section class=\"cw-create-panel\" aria-labelledby=\"environment-create-secrets-title\">"));
+        assert!(unselected.contains("data-environment-count=\"2\""));
+        assert!(unselected.contains("data-environment-count=\"0\""));
+        assert!(!unselected.contains("name=\"secret_project_environment\""));
+
+        // Edit keeps the existing Application secrets heading and panel.
+        let edit_body = SourceFieldsTemplate {
+            source_creation_draft_parameter: "",
+            source_fields_id: "environment-edit",
+            sources: &fields,
+            organization: &ORGANIZATION,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            edit_body
+                .contains("<h3 id=\"environment-edit-secrets-title\">Application secrets</h3>")
+        );
+        assert!(edit_body.contains(
+            "<section class=\"cw-create-panel\" aria-labelledby=\"environment-edit-secrets-title\">"
+        ));
+
+        // Selecting a project with environments renders secret_project_environment with escaped name.
+        let with_env = crate::environment_source_forms::SourceSubmission::parse(
+            format!("secret_project={project_a}&secret_project_environment={env_prod}").as_bytes(),
+        )
+        .unwrap()
+        .selection;
+        fields.select(&with_env);
+        assert!(fields.complete() && fields.ready_for_edit());
+        assert!(fields.show_project_environment_field());
+        assert_eq!(
+            fields.selected_project_for_environment_load(),
+            Some(project_a)
+        );
+        let selected_body = SourceFieldsTemplate {
+            source_creation_draft_parameter: "",
+            source_fields_id: "environment-create",
+            sources: &fields,
+            organization: &ORGANIZATION,
+        }
+        .render()
+        .unwrap();
+        assert!(selected_body.contains("id=\"environment-create-secret-project-environment\" name=\"secret_project_environment\""));
+        assert!(selected_body.contains(&format!(
+            "value=\"{env_prod}\" selected>&#60;prod&#62;</option>"
+        )));
+        assert!(!selected_body.contains("<prod>"));
+
+        // Stale environment on the same project triggers selection error + aria-invalid.
+        let stale = crate::environment_source_forms::SourceSubmission::parse(
+            format!("secret_project={project_a}&secret_project_environment={env_stale}").as_bytes(),
+        )
+        .unwrap()
+        .selection;
+        fields.select(&stale);
+        assert!(!fields.project_environment_selection_error.is_empty());
+        assert!(!fields.ready_for_edit());
+        let stale_body = SourceFieldsTemplate {
+            source_creation_draft_parameter: "",
+            source_fields_id: "environment-create",
+            sources: &fields,
+            organization: &ORGANIZATION,
+        }
+        .render()
+        .unwrap();
+        assert!(stale_body.contains("aria-invalid=\"true\""));
+
+        // Switching to a project with 0 environments clears stale environments and needs no fetch.
+        let switch_to_b = crate::environment_source_forms::SourceSubmission::parse(
+            format!("secret_project={project_b}").as_bytes(),
+        )
+        .unwrap()
+        .selection;
+        fields.select(&switch_to_b);
+        assert!(fields.project_environments.is_empty());
+        assert!(fields.project_environment_selection_error.is_empty());
+        assert!(!fields.show_project_environment_field());
+        assert_eq!(fields.selected_project_for_environment_load(), None);
+
+        // Failed environment catalog preserves the selected environment outside disabled fieldset.
+        let mut failed_env = EnvironmentSourceFieldsView {
+            project_environment_error: "Project environments could not be loaded.".into(),
+            ..Default::default()
+        };
+        failed_env.select(&with_env);
+        let failed_body = SourceFieldsTemplate {
+            source_creation_draft_parameter: "",
+            source_fields_id: "create",
+            sources: &failed_env,
+            organization: &ORGANIZATION,
+        }
+        .render()
+        .unwrap();
+        let hidden = format!(
+            "<input type=\"hidden\" name=\"secret_project_environment\" value=\"{env_prod}\">"
+        );
+        let fieldset = "<fieldset class=\"cw-source-fields\" aria-describedby=\"create-secrets-help\" disabled>";
+        let fieldset_start = failed_body.find(fieldset).unwrap();
+        let fieldset_end =
+            failed_body[fieldset_start..].find("</fieldset>").unwrap() + fieldset_start;
+        assert_eq!(failed_body.matches(&hidden).count(), 1);
+        assert!(failed_body.find(&hidden).unwrap() > fieldset_end);
     }
 }

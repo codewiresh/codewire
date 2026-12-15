@@ -52,12 +52,23 @@
             </div>
             <div class="cw-field" data-create-preset data-sandbox-primary>
               <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="index.html">Manage presets</a></div>
-              <select class="cw-select" id="environment-preset" name="preset_id"><option value="">No preset</option></select>
+              <select class="cw-select" id="environment-preset" name="preset_id">
+                <option value="">No preset</option>
+                <option value="team-web" data-description="Web development" data-cpu="4000" data-memory="16384" data-disk="80" data-preset-has-repos="true">Team web</option>
+              </select>
+            </div>
+            <div class="cw-field" data-create-snapshot data-sandbox-primary>
+              <label class="cw-label" for="environment-snapshot">Snapshot</label>
+              <select class="cw-select" id="environment-snapshot" name="source_snapshot_id">
+                <option value="">Choose a snapshot</option>
+                <option value="snap-1" data-snapshot-size-gib="20">Before refactor</option>
+              </select>
+              <p class="cw-field-help" data-snapshot-selection-help hidden>Deploys a new Sandbox from a copy of this snapshot. The runtime image is fixed.</p>
             </div>
             <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom repositories and resources">
               <div class="cw-sandbox-overview" data-sandbox-overview>
                 <div class="cw-sandbox-preset-divider" aria-hidden="true">or</div>
-                <section class="cw-sandbox-inline" aria-labelledby="create-repositories-title">
+                <section class="cw-sandbox-inline" data-create-repositories aria-labelledby="create-repositories-title">
                   <div class="cw-create-section-label cw-sandbox-repository-heading"><h3 id="create-repositories-title">Repositories</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hidden data-sandbox-repository-open popovertarget="sandbox-repository-picker"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add repository</span></button><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>Add repository by URL</button></div>
                   <div class="cw-sandbox-repository-picker" id="sandbox-repository-picker" data-sandbox-repository-picker>
                     <section class="cw-github-browser" aria-labelledby="github-browser-title" data-github-browser data-github-state="connected" data-github-account="synthetic-user" data-repositories-url="/fixture/_fragments/github-repositories">
@@ -118,17 +129,17 @@
                     </div>
                   </fieldset>
                 </section>
-                <section class="cw-create-panel" aria-labelledby="environment-create-secrets-title">
-                  <header class="cw-create-panel-heading cw-create-panel-heading--help"><h3 id="environment-create-secrets-title">Application secrets</h3><button class="cw-field-help-trigger" type="button" popovertarget="environment-create-secrets-help" popovertargetaction="show" aria-label="About application secrets" data-field-help-trigger>i</button><p id="environment-create-secrets-help" class="cw-field-help-popover" popover="auto" role="tooltip" data-field-help-popover>Selected secrets become environment variables with their original names; Sandbox processes and root can read them.</p><a class="cw-button cw-button--outline cw-button--pill cw-button--small cw-source-settings-link" href="application-secrets.html">Manage secrets</a></header>
+                <section class="cw-sandbox-inline" aria-labelledby="environment-create-secrets-title">
+                  <header class="cw-create-panel-heading cw-create-panel-heading--help"><label class="cw-label" id="environment-create-secrets-title" for="environment-create-secret-project">Select a secrets project:</label><button class="cw-field-help-trigger" type="button" popovertarget="environment-create-secrets-help" popovertargetaction="show" aria-label="About application secrets" data-field-help-trigger>i</button><p id="environment-create-secrets-help" class="cw-field-help-popover" popover="auto" role="tooltip" data-field-help-popover>Selected secrets become environment variables with their original names; Sandbox processes and root can read them.</p><a class="cw-button cw-button--outline cw-button--pill cw-button--small cw-source-settings-link" href="application-secrets.html">Manage secrets</a></header>
                   <fieldset class="cw-source-fields" aria-describedby="environment-create-secrets-help">
                     <legend class="cw-sr-only">Application secret sources</legend>
                     <div class="cw-field">
-                      <label class="cw-sr-only" for="environment-create-secret-project">Secret project</label>
                       <select class="cw-select" id="environment-create-secret-project" name="secret_project">
                         <option value="" selected>No project secrets</option>
-                        <option value="6bf8d155-e84c-4fc5-b479-b17022fe41dd">backend-api</option>
+                        <option value="6bf8d155-e84c-4fc5-b479-b17022fe41dd" data-environment-count="1">backend-api</option>
                       </select>
                     </div>
+                    <div class="cw-sandbox-inline" data-secret-project-environment-slot data-secret-project-environments-url="/fixture/_fragments/secret-project-environments" data-source-fields-id="environment-create" hidden></div>
                     <ul class="cw-source-choices cw-sandbox-secret-choices">
                       <li><label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="include_org_secrets" value="platform"><span>Include organization secrets</span></label></li>
                       <li><label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="include_user_secrets" value="platform"><span>Include personal secrets</span></label></li>
@@ -173,14 +184,14 @@
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="network"><span class="cw-sandbox-section-name">Network policy</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="ports"><span class="cw-sandbox-section-name">Ports</span> <span class="cw-sandbox-section-value" data-sandbox-summary>No preview ports</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="tailscale"><span class="cw-sandbox-section-name">Tailscale</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Off</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
-                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image"><span class="cw-sandbox-section-name">Workspace image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image"><span class="cw-sandbox-section-name">Runtime image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="runtime"><span class="cw-sandbox-section-name">Runtime commands</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Not set</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
               </div>
-              <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
-                <label class="cw-label" for="environment-image">Workspace image</label>
+              <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Runtime image">
+                <label class="cw-label" for="environment-image">Runtime image</label>
                 <div class="cw-field"><div class="cw-input-group cw-mono"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><input id="environment-image" name="image" value="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000" placeholder="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000" list="workspace-image-options" autocapitalize="none" spellcheck="false" autocomplete="off" data-advanced-image aria-describedby="environment-image-help"><button class="cw-button cw-button--ghost cw-button--small" type="button" data-reset-workspace-image>Use default</button></div></div>
                 <datalist id="workspace-image-options" data-create-image-options></datalist>
-                <p class="cw-field-help" id="environment-image-help">Defaults to the standard Codewire workspace image. Enter any public or private OCI image reference (for example, <code>python:3.12-slim</code> or <code>ghcr.io/org/image:tag</code>).</p>
+                <p class="cw-field-help" id="environment-image-help">Defaults to the standard Codewire image. Enter any public or private OCI image reference (for example, <code>python:3.12-slim</code> or <code>ghcr.io/org/image:tag</code>).</p>
                 <p class="cw-alert cw-alert--info" id="environment-image-registry-hint" data-custom-image-registry-hint hidden>Private registry images pull using a registry credential in the selected Credential profile. <button class="cw-text-action" type="button" data-sandbox-jump="sources">Select credential profile</button> or <a href="/settings/credentials/">manage registry credentials</a>.</p>
                 <ul class="cw-sandbox-option-list" aria-label="Available workspace images" data-sandbox-image-choices hidden></ul>
               </section>
@@ -228,6 +239,7 @@
       </section>
     </div>
     <template data-repository-template><div class="cw-field-row cw-repository-row" data-repository-row><div class="cw-field"><label class="cw-label">Repository URL</label><input class="cw-input" data-name-prefix="repo_url_" type="url" placeholder="https://github.com/owner/repo"></div><div class="cw-field"><label class="cw-label">Branch</label><input class="cw-input cw-mono" data-name-prefix="repo_branch_" placeholder="main"></div><div class="cw-field"><label class="cw-label">Mount path</label><label class="cw-workspace-mount cw-input-group cw-mono"><span aria-hidden="true">/workspace/</span><input class="cw-input cw-mono" data-name-prefix="repo_mount_" placeholder="repo"></label></div><button class="cw-icon-button" type="button" data-remove-repository aria-label="Remove repository"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></div></template>
+    <template data-app-port-template><li class="cw-field-row cw-app-port-row" data-app-port-row><div class="cw-field"><label class="cw-label">Internal port</label><input class="cw-input cw-mono" data-name-prefix="app_port_" type="number" min="1" max="65535" placeholder="3000" required></div><div class="cw-field"><label class="cw-label">Preview label</label><input class="cw-input cw-mono" data-name-prefix="app_label_" placeholder="web" pattern="[a-z0-9][a-z0-9-]{0,20}[a-z0-9]" maxlength="22" required></div><div class="cw-field"><label class="cw-label">Who can open the preview?</label><select class="cw-select" data-name-prefix="app_access_"><option value="creator">Sandbox creator</option><option value="org_members">Organization members</option><option value="public">Anyone with the URL (public)</option></select></div><button class="cw-icon-button" type="button" data-remove-app-port aria-label="Remove preview port"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></li></template>
     <template id="bash-editor-template"><div class="cw-bash-editor"><div class="cw-bash-toolbar"><span class="cw-badge">Bash</span><div class="cw-bash-actions"><input type="file" accept=".bash,.sh,text/plain" data-bash-editor-file aria-label="Choose Bash script" hidden><button type="button" class="cw-button cw-button--ghost cw-button--small" data-choose-bash-file>Choose file</button><button type="button" class="cw-icon-button" data-copy-bash disabled><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></button></div></div><div class="cw-bash-rows"><div class="cw-bash-gutter" aria-hidden="true"><pre class="cw-bash-numbers"></pre></div></div><div class="cw-bash-footer"><span>Files up to 64 KB</span><span data-bash-editor-feedback role="status"></span></div></div></template>
   </body>
 </html>

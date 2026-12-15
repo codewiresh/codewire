@@ -2209,7 +2209,6 @@ mod sandbox_list_context_tests {
 pub(crate) struct EnvironmentPresetOption {
     pub(crate) id: String,
     pub(crate) name: String,
-    #[allow(dead_code)]
     pub(crate) description: String,
     pub(crate) image: String,
     pub(crate) default_cpu_millicores: Option<u32>,
@@ -2264,12 +2263,15 @@ pub(crate) struct EnvironmentSourceFieldsView {
     pub(crate) personal_selected: bool,
     pub(crate) organization_selected: bool,
     pub(crate) projects: Vec<EnvironmentSecretProjectOption>,
+    pub(crate) project_environments: Vec<EnvironmentSecretProjectEnvironmentOption>,
     pub(crate) profiles: Vec<EnvironmentCredentialProfileOption>,
     pub(crate) github_connections: Vec<EnvironmentGithubConnectionOption>,
     pub(crate) project_error: String,
+    pub(crate) project_environment_error: String,
     pub(crate) profile_error: String,
     pub(crate) github_connection_error: String,
     pub(crate) project_selection_error: String,
+    pub(crate) project_environment_selection_error: String,
     pub(crate) profile_selection_error: String,
     // Readable metadata is not proof that a placement can deliver it. The
     // mutation adapter enables these only with the corresponding backend path.
@@ -2281,6 +2283,15 @@ pub(crate) struct EnvironmentSourceFieldsView {
 
 #[derive(Clone, Debug)]
 pub(crate) struct EnvironmentSecretProjectOption {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) environment_count: i64,
+    pub(crate) selected: bool,
+    pub(crate) synthetic: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EnvironmentSecretProjectEnvironmentOption {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) selected: bool,
@@ -2601,7 +2612,7 @@ impl EnvironmentCreateFormView {
         }
         let trimmed = self.image.trim();
         if trimmed.is_empty() || trimmed == self.default_image() {
-            "Codewire workspace"
+            "Codewire default"
         } else {
             trimmed
         }
@@ -2799,10 +2810,6 @@ impl EnvironmentCreateFormView {
         self.isolation_tier == value
     }
 
-    pub(crate) fn show_isolation_controls(&self) -> bool {
-        self.show_confidential_controls || self.gvisor_available
-    }
-
     pub(crate) fn isolation_summary(&self) -> String {
         match self.isolation_tier.as_str() {
             "gvisor" if self.gvisor_available => self.gvisor_option_label(),
@@ -2881,8 +2888,10 @@ impl EnvironmentCreateFormView {
     pub(crate) fn has_errors(&self) -> bool {
         self.has_non_source_errors()
             || !self.sources.project_error.is_empty()
+            || !self.sources.project_environment_error.is_empty()
             || !self.sources.profile_error.is_empty()
             || !self.sources.project_selection_error.is_empty()
+            || !self.sources.project_environment_selection_error.is_empty()
             || !self.sources.profile_selection_error.is_empty()
     }
 }

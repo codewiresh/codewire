@@ -890,19 +890,24 @@ and its walk is
 
 ### Sandbox settings in the dashboard
 
-Target, not shipped (#6799): Create Sandbox opens a centered modal. Name is editable
-and can be regenerated. A user can choose a preset or enter settings and
-save them as a named preset. The main screen shows, in order, Name,
-Preset, resources, repositories, credentials and application secrets, then
-a Privacy summary row (shown with or without a preset), summary rows
-for Workspace image, Runtime commands, Network policy, Ports, and (when enabled)
-Inbound channels, and a bottom Isolation summary row (shown when isolation
-choices are available, with or without a preset). Each row
-opens its own screen with only a Back control; Back returns to the main screen
-and preserves entries. The Ports row says how many preview ports are configured,
-or that none are. Password managers do not offer to fill the Name field. The
-draft kept in the tab is saved silently, with no message saying so. The startup
-script editor accepts a Bash file and can copy the script.
+Create Sandbox opens a centered quick launch dialog (#7933). Name and
+Preset lead the form. Start from selects Empty, Repositories or Snapshot.
+Only the active source is submitted. A snapshot supplies its own image.
+A preset can supply repositories or accompany a snapshot when compatible.
+Keep placement and region choices available where applicable.
+
+The resource button shows CPU, memory and disk. Isolation opens Resources.
+Standard is the default. Offer Confidential and gVisor independently when
+enabled for the organization. Describe unavailable tiers as coming soon
+with a beta contact at support@codewire.sh. Host and snapshot restrictions
+still apply. Image and Privacy have their own shortcuts. Credentials &
+secrets selects a profile, secret project, optional project environment
+and additional sources. More settings summarizes active choices on one
+line and groups network, ports, mesh, Tailscale, image, commands and
+inbound channels as available. Back retains edits and returns one level.
+Only the main screen has Close and Create. Saving a preset is explicit.
+Keep draft recovery silent, name regeneration and password manager
+suppression intact. The Bash editor supports file import and copy.
 
 Edit in the Sandbox workspace opens one modal with credential and secret
 sources first, then Privacy, Network policy and Ports summary rows that open
