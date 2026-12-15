@@ -1,7 +1,7 @@
 ---
 title: Install and sign in
 description: Install cw on Linux, macOS, or Windows, set up local VMs or sign in, and uninstall.
-updated: 2026-12-06
+updated: 2026-12-15
 weight: 6
 aliases: ["/guides/update"]
 ---
@@ -10,7 +10,7 @@ Install `cw` on Linux, macOS, or Windows, then run `cw setup` (hosted) or `cw se
 
 ## Install
 
-On Linux and macOS (recommended—verifies SHA-256 checksums and enables `cw upgrade`):
+On Linux and macOS (recommended; verifies SHA-256 checksums and enables `cw upgrade`):
 
 ```sh
 curl -fsSL https://get.codewire.sh | sh

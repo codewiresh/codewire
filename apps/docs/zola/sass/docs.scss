@@ -417,6 +417,20 @@ html {
   font-weight: 500;
 }
 
+.docs-nav-section {
+  margin: 1.125rem 0 0.25rem;
+  padding: 0 0.75rem;
+  color: var(--fg-tertiary);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.docs-nav-section:first-child {
+  margin-top: 0.25rem;
+}
+
 .docs-nav-link {
   display: block;
   padding: 0.4375rem 0.75rem;

@@ -6,7 +6,7 @@ aliases: ["/concepts/placements", "/concepts/environments"]
 sort_by: weight
 ---
 
-Give every branch, PR, or agent its own clean Linux machine so toolchains, Docker containers, and `port 3000` never collide, and nothing touches your host. The same `cw` commands work whether that environment runs locally for free on your laptop, on the Codewire platform, or directly on your host:
+An **environment** is an isolated Linux VM with its own kernel, Docker daemon, and persistent `/workspace` disk. Because each branch, PR, or agent gets its own machine, toolchains, containers, and `port 3000` never collide, and nothing touches your host. You use the same `cw` commands whether an environment runs locally on your laptop, in the cloud, or directly on your host:
 
 ```sh
 cw create --name app --image workspace            # hosted sandbox

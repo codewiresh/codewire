@@ -5,7 +5,7 @@ weight: 30
 sort_by: weight
 ---
 
-Every environment is reached the same way whether you use a terminal, an editor, or a script. Cloud sandboxes connect over an encrypted tunnel from anywhere you are signed in; local VMs connect on your machine.
+You reach every environment the same way from a terminal, SSH, VS Code, or a browser. Cloud sandboxes connect over an encrypted tunnel from anywhere you are signed in; local VMs connect directly on your machine.
 
 {{ card_grid(
   titles=["Terminal sessions", "SSH, VS Code & files", "Ports and preview URLs", "Git repositories", "Desktop"],

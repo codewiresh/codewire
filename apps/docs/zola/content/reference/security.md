@@ -1,12 +1,12 @@
 ---
 title: Security model
 description: What isolates an environment, where secrets and credentials live, and what each placement does not protect.
-updated: 2026-12-10
+updated: 2026-12-15
 weight: 4
 aliases: ["/security", "/environments/isolation-evidence"]
 ---
 
-If an agent installs a compromised package or falls for a prompt injection inside a Codewire VM, this page shows the exact blast radius: what it can reach, what stays completely outside the VM, and where the boundary stops. Read it before you give an agent access to something that matters. For independent supply-chain assessments of the repository, see the [OpenSSF security posture](@/reference/openssf.md).
+Codewire isolates work at three layers: a dedicated VM boundary with its own kernel, a credential proxy that keeps real keys outside the VM, and egress policies that restrict outbound network destinations. This page documents the exact blast radius if an agent installs a compromised package or falls for a prompt injection, including what stays outside the VM and where each boundary stops. For independent supply-chain assessments of the repository, see the [OpenSSF security posture](@/reference/openssf.md).
 
 ## At a glance: what an agent inside can and cannot see
 

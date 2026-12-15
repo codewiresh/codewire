@@ -98,6 +98,7 @@
           </div>
           {% set trimmed_path = current_path | trim_end_matches(pat="/") %}{% set here = "/docs" ~ trimmed_path %}
           <nav class="docs-nav" aria-label="Documentation">
+            <p class="docs-nav-section">Get started</p>
             {{ nav::item(path="/docs", label="What is Codewire?", current=current_path) }}
             {{ nav::item(path="/docs/quickstart", label="Quickstart", current=current_path) }}
             {{ nav::item(path="/docs/install", label="Install and sign in", current=current_path) }}
@@ -112,6 +113,7 @@
                 {{ nav::item(path="/docs/use-cases/evals-and-rl", label="Evals & RL", current=current_path) }}
               </div>
             </details>
+            <p class="docs-nav-section">Platform</p>
             <details class="docs-nav-group"{% if here == "/docs/environments" or (here is starting_with("/docs/environments/") and here != "/docs/environments/hosts") %} open{% endif %} data-docs-nav-group>
               <summary>{{ nav::item(path="/docs/environments", label="Environments", current=current_path) }}<svg class="docs-nav-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></summary>
               <div class="docs-nav-group-items">
@@ -157,6 +159,7 @@
                 {{ nav::item(path="/docs/organizations/usage", label="Usage & billing", current=current_path) }}
               </div>
             </details>
+            <p class="docs-nav-section">Ecosystem</p>
             <details class="docs-nav-group"{% if here == "/docs/integrations" or here is starting_with("/docs/integrations/") %} open{% endif %} data-docs-nav-group>
               <summary>{{ nav::item(path="/docs/integrations", label="Integrations", current=current_path) }}<svg class="docs-nav-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></summary>
               <div class="docs-nav-group-items">
@@ -198,6 +201,7 @@
                 {{ nav::item(path="/docs/comparisons/microvms-vs-containers", label="MicroVMs vs containers", current=current_path) }}
               </div>
             </details>
+            <p class="docs-nav-section">Reference</p>
             <details class="docs-nav-group"{% if here == "/docs/reference" or here is starting_with("/docs/reference/") or here == "/docs/environments/hosts" or here == "/docs/secrets/sandbox-identity" %} open{% endif %} data-docs-nav-group>
               <summary>{{ nav::item(path="/docs/reference", label="Reference", current=current_path) }}<svg class="docs-nav-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></summary>
               <div class="docs-nav-group-items">

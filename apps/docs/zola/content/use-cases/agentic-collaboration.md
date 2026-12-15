@@ -1,14 +1,14 @@
 ---
 title: Agentic collaboration
 description: Connect agents, services, and your own machines across cloud sandboxes and local VMs on one private Codewire Mesh network.
-updated: 2026-12-05
+updated: 2026-12-15
 weight: 4
 ---
 
-Put a lead agent in one sandbox, the service it tests in another, and a worker on your own machine onto a single private **Codewire Mesh** network—reachable by name and port with no public IP.
+Put a lead agent in one sandbox, the service it tests in another, and a worker on your own machine onto a single private **Codewire Mesh** network, reachable by name and port with no public IP.
 
 {% aside(kind="note") %}
-**Pieces used:** **Environments** (`api`, `lead`, `laptop`—cloud sandboxes and local VMs on one Mesh) · **Image** (`workspace`) · **Workspace** (each environment's own `/workspace`) · **Profile & Credentials** (`--profile work` on the agent environment only; service VMs need none).
+**Pieces used:** **Environments** (`api`, `lead`, `laptop`: cloud sandboxes and local VMs on one Mesh) · **Image** (`workspace`) · **Workspace** (each environment's own `/workspace`) · **Profile & Credentials** (`--profile work` on the agent environment only; service VMs need none).
 {% end %}
 
 ## 1. Create a network and join environments

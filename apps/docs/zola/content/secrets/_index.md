@@ -6,7 +6,7 @@ sort_by: weight
 aliases: ["/concepts/secrets-and-credentials"]
 ---
 
-Your agent needs to call Anthropic, push to GitHub, and query APIs like Stripe without ever being able to `cat` or exfiltrate those keys. Codewire splits sensitive values into **two buckets**, depending on whether code inside the VM needs to read the raw value:
+Codewire separates **provider credentials** (which stay outside the VM behind a proxy) from **application secrets** (environment variables injected into VM processes). That way your agent can call Anthropic, push to GitHub, and query APIs like Stripe without ever holding or being able to `cat` your real keys:
 
 - **[Provider credentials](@/secrets/credentials.md)** *(Anthropic, Codex/OpenAI, GitHub, SSH):* **stay outside the VM.** Your VM gets a `cwp1_` placeholder (or sign-only SSH socket), and the proxy swaps in the real key on the outside. Bundle them into a **profile** and attach it with `--profile work`.
 - **[Application secrets](@/secrets/application-secrets.md)** *(`DATABASE_URL`, app tokens):* **env vars your app reads.** Plain secrets are injected into VM processes. Pass `--host` to make any secret host-bound so it stays behind the proxy too.

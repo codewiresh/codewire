@@ -407,10 +407,10 @@
       "description": "Spin up a cloud sandbox per branch or pull request with an HTTPS preview URL and automatic TTL cleanup."
     },
     "/docs/use-cases/sandboxes": {
-      "file": "og/use-cases-sandboxes.d3ecb4457d.jpg",
-      "hash": "d3ecb4457d",
+      "file": "og/use-cases-sandboxes.46e9535931.jpg",
+      "hash": "46e9535931",
       "title": "Sandboxes",
-      "description": "Run untrusted code or reproducible project environments in an isolated VM—with a copy, clone, or live mount of your workspace and optional credentials."
+      "description": "Run untrusted code or reproducible project environments in an isolated VM, with a copy, clone, or live mount of your workspace and optional credentials."
     }
   }
 }

@@ -130,15 +130,18 @@ files on every build.
 
 User documentation speaks directly to the reader:
 
-- **Address the reader as "you".** Start from the situation the reader is in
-  today ("If you are running a coding agent on your laptop..."), not an abstract
-  gerund or internal system noun.
+- **Define it plainly first.** Open each page with a calm, direct sentence
+  stating what the feature is and what you can do with it. Put threat models,
+  comparisons to laptops or shared containers, and edge cases after the reader
+  already has the mental model.
+- **Address the reader as "you".** Write in clear second person instead of
+  abstract gerunds or internal system nouns.
 - **Use concrete artifacts.** Name `.env` files, SSH keys, `port 3000`, Docker,
   and `npm install` rather than vague categories like "sensitive values" or
   "untrusted workloads".
-- **Lead with utility, then mechanism.** Open each page with what the reader can
-  safely do now, followed by a plain one-sentence explanation of how Codewire
-  enforces it. Introduce Codewire terms after the job they do.
+- **Keep overview pages scannable.** Explain each concept once on a landing
+  page, and leave hardware ceilings, edge flags, and implementation internals
+  for the dedicated topic pages.
 - **Avoid unnecessary em dashes.** Prefer periods, commas, colons, or
   parentheses so prose reads plainly and directly.
 

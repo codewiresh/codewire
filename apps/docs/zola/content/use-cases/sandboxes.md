@@ -1,12 +1,12 @@
 ---
 title: Sandboxes
-description: Run untrusted code or reproducible project environments in an isolated VM—with a copy, clone, or live mount of your workspace and optional credentials.
-updated: 2026-12-05
+description: Run untrusted code or reproducible project environments in an isolated VM, with a copy, clone, or live mount of your workspace and optional credentials.
+updated: 2026-12-15
 weight: 3
 aliases: ["/use-cases/untrusted-code", "/use-cases/development-sandboxes", "/use-cases/local-first", "/use-cases/team-workspaces"]
 ---
 
-Run an unfamiliar repo, install script, or full-permission agent in a disposable VM that cannot touch your host files or keys—or share one reproducible setup across a team with `codewire.yaml` or a preset.
+Run an unfamiliar repo, install script, or full-permission agent in a disposable VM that cannot touch your host files or keys, or share one reproducible setup across a team with `codewire.yaml` or a preset.
 
 {% aside(kind="note") %}
 **Pieces used:** **Environment** (`scratch`, local VM or hosted) · **Image** (`workspace` default) · **Workspace** (`--path-mode copy` or `clone` into `/workspace`) · **Profile / Credentials** (none by default) · **Preset** (optional for teams).

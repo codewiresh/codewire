@@ -277,6 +277,9 @@
       }
       return false;
     };
+    document.querySelectorAll(".docs-nav-section").forEach((heading) => {
+      heading.hidden = Boolean(query);
+    });
     document.querySelectorAll(".docs-nav > .docs-nav-link").forEach((link) => {
       link.hidden = !matches(link.textContent);
     });

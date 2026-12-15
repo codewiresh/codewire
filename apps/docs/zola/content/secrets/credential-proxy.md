@@ -1,11 +1,11 @@
 ---
 title: Credential proxy
 description: How Codewire's credential proxy swaps per-environment placeholders on bound HTTPS hosts, redacts responses, and keeps real keys outside the VM.
-updated: 2026-12-10
+updated: 2026-12-15
 weight: 4
 ---
 
-If an agent or compromised dependency reads environment variables inside your VM, it should never walk away with your real Anthropic, OpenAI, GitHub, or Stripe keys. Codewire's credential proxy keeps provider credentials and host-bound secrets outside the VM. Inside the VM, tools hold only a per-environment `cwp1_` placeholder (or `SSH_AUTH_SOCK` for SSH). When your VM makes an HTTPS request to a bound host, the proxy swaps in the real key and redacts it from the response.
+Codewire's **credential proxy** keeps provider credentials and host-bound secrets outside the VM. Inside the VM, tools receive only a per-environment `cwp1_` placeholder (or a sign-only `SSH_AUTH_SOCK`). When your VM makes an HTTPS request to a bound host like `api.anthropic.com`, `api.github.com`, or `api.stripe.com`, the proxy swaps in the real key on the outside and redacts it from the response. Even if an agent or compromised dependency dumps every environment variable, it never sees your real keys.
 
 {% figure(source="credential-proxy", alt="Inside the VM, agents, apps, and Git hold only cwp1_ placeholders, host-bound placeholders, or SSH_AUTH_SOCK, while plain application secrets like DATABASE_URL are readable by VM processes. Outside the VM, the Credential proxy reads real API keys, tokens, and SSH keys from the Protected store (platform store, Keychain, or keyring), which never cross into the VM. Outbound HTTPS requests to bound providers like api.anthropic.com, api.github.com, or api.stripe.com swap the placeholder for the real key and redact the real key from responses. Requests to any unbound host bypass the proxy without swapping, so a leaked placeholder grants nothing.") %}
   Real credentials and host-bound secrets stay in the protected store outside the VM. The proxy swaps placeholders only on HTTPS requests to bound hosts and redacts real keys from responses.

@@ -1,12 +1,12 @@
 ---
 title: Ports and preview URLs
 description: Publish a port inside an environment as an HTTPS preview URL (hosted) or on 127.0.0.1 and *.cw.localhost (local VM).
-updated: 2026-12-10
+updated: 2026-12-15
 weight: 5
 aliases: ["/guides/previews", "/concepts/preview-environments"]
 ---
 
-Share a dev server running on `port 3000` with yourself or your team without opening a firewall or leaking your Codewire login to the app. Ports inside a VM stay private until you publish them. Hosted sandboxes give you HTTPS preview URLs; local VMs publish on `127.0.0.1` and optional `*.cw.localhost` HTTPS hostnames.
+Ports inside an environment stay private until you publish them. Publishing a port such as `3000` gives you an HTTPS preview URL for a cloud sandbox (scoped to you, your org, or the public) or a local `127.0.0.1` and `*.cw.localhost` endpoint for a local VM, without opening a firewall or leaking your Codewire login to the app.
 
 {% figure(source="ports-previews", alt="A browser or script reaches a hosted sandbox over HTTPS through the Preview gateway, which checks creator, org_members, or public access and strips Codewire auth cookies and headers before forwarding to the VM port, returning a sign-in redirect or 401 when denied. For a local VM, traffic stays on 127.0.0.1 or *.cw.localhost directly into the VM port.") %}
   Hosted previews enforce `creator`, `org_members`, or `public` access at the gateway and strip Codewire's own cookies before forwarding to your app. Local VMs bind only to `127.0.0.1` or `*.cw.localhost`.

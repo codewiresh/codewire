@@ -1,12 +1,12 @@
 ---
 title: Egress policies
 description: Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom allowlists.
-updated: 2026-12-06
+updated: 2026-12-15
 weight: 5
 aliases: ["/networking/egress"]
 ---
 
-Egress policies restrict which public internet destinations an environment can dial out to. Private, loopback, link-local, metadata, and your host's own addresses are always blocked, and UDP other than DNS is blocked under every policy.
+**Egress policies** control which public internet hosts and ports an environment can reach, from open internet access down to locked allowlists for specific APIs and registries. Under every policy, private networks, loopback, link-local, cloud metadata, and your host's own addresses are blocked, along with all UDP traffic except DNS.
 
 ## Built-in policies
 

@@ -6,7 +6,7 @@ sort_by: weight
 aliases: ["/concepts/sessions-and-agents", "/agents/supported", "/agents/skills", "/guides/skills"]
 ---
 
-Kick off Claude Code, Codex, or Antigravity in its own VM, close your laptop, and read the finished result later. Work interactively in the agent's own terminal UI when you want to pair, or run **managed conversations** where Codewire handles prompts, follow-ups, lead-and-worker orchestration, and resuming after stops.
+Codewire runs coding agents like Claude Code, Codex, and Antigravity inside isolated VMs so they can install packages, run tests, and use Docker without touching your host. Use an agent's own terminal UI when you want to pair interactively, or run **managed conversations** that outlive your laptop, record every turn to a durable inbox, and support lead-and-worker orchestration.
 
 {% figure(source="agent-sessions", alt="You or a lead agent send prompts and steering commands to a Managed agent such as Claude Code, Codex, or Antigravity, which runs inside an Isolated VM with Docker, your repo, and the credential proxy and can delegate work to parallel Worker sessions via --parent. Skills and config from SKILL.md and codewire.yaml are mounted read-only, while every turn records to a Durable inbox for logs, replies, and resuming after stops.") %}
   You or a lead agent drive Claude Code, Codex, or Antigravity inside an isolated VM. Skills mount read-only, turns record to a durable inbox that survives disconnects and stops, and `--parent` delegates parallel work to worker sessions.
