@@ -58,11 +58,12 @@ pub struct DaemonClient {
     platform: v1::platform_managed_service_client::PlatformManagedServiceClient<Channel>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DaemonRunStart {
     pub command: Vec<String>,
     pub working_dir: String,
     pub env: Vec<String>,
+    pub user: String,
     pub allocate_tty: bool,
     pub term: String,
     pub columns: i32,
@@ -280,6 +281,7 @@ impl DaemonClient {
                         term: start.term,
                         width: start.columns,
                         height: start.rows,
+                        user: start.user,
                     })),
                 })
                 .await
@@ -304,6 +306,7 @@ impl DaemonClient {
                         command: start.command,
                         working_dir: start.working_dir,
                         env: start.env,
+                        user: start.user,
                     })),
                 })
                 .await
@@ -644,6 +647,7 @@ mod tests {
                 ],
                 working_dir: harness.workspace_root().to_string_lossy().into_owned(),
                 env: Vec::new(),
+                user: String::new(),
                 allocate_tty: false,
                 term: String::new(),
                 columns: 0,
@@ -688,6 +692,7 @@ mod tests {
                 ],
                 working_dir: workspace,
                 env: Vec::new(),
+                user: String::new(),
                 allocate_tty: true,
                 term: "xterm-256color".into(),
                 columns: 80,
@@ -746,6 +751,7 @@ mod tests {
                 ],
                 working_dir: harness.workspace_root().to_string_lossy().into_owned(),
                 env: Vec::new(),
+                user: String::new(),
                 allocate_tty: false,
                 term: String::new(),
                 columns: 0,

@@ -333,6 +333,7 @@ request.setTimeout(10000,()=>request.destroy());request.on('error',()=>process.e
                 command,
                 working_dir: environment.working_directory.clone(),
                 env: smoke_environment(),
+                user: String::new(),
             })
             .await?;
         let mut output: Pin<Box<dyn Future<Output = SmokeResult<ExecOutput>> + Send>> =
@@ -1192,6 +1193,7 @@ function generalEgress(){
                     command: vec!["node".into(), "-e".into(), authority_loss_script()],
                     working_dir: working_directory.into(),
                     env: smoke_environment(),
+                    user: String::new(),
                     allocate_tty: false,
                     term: String::new(),
                     columns: 0,
@@ -1324,6 +1326,7 @@ function generalEgress(){
                     ],
                     working_dir: working_directory.into(),
                     env: Vec::new(),
+                    user: String::new(),
                 })
                 .await?;
             require_denied_launch_frames(&mut stream).await
@@ -2438,6 +2441,7 @@ function generalEgress(){
                 command,
                 working_dir: working_dir.into(),
                 env,
+                user: String::new(),
             })
             .await?;
         tokio::time::timeout(EXEC_TIMEOUT, collect_exec(stream))

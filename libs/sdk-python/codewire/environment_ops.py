@@ -20,11 +20,13 @@ def exec_environment(
     working_dir: str | None,
     env: dict[str, str] | None,
     timeout: int | None,
+    user: str | None = None,
 ) -> dict:
     request = ExecRequest(
         org_id=context.resolve_org_id(),
         environment_id=environment_id,
         command=command,
+        user=user or "",
     )
     if working_dir is not None:
         request.working_dir = working_dir

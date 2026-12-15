@@ -203,6 +203,7 @@ async fn eof_during_actual_pending_projection_reaps_launcher_before_terminal_exi
         term: "xterm-256color".into(),
         width: 80,
         height: 24,
+        user: String::new(),
     };
     let mut worker = SessionTask(tokio::spawn(run_pty_session(
         config,

@@ -518,6 +518,7 @@ pub fn exec_start_message(start: SessionStart) -> v1::ExecMessage {
             command: start.command,
             working_dir: start.working_dir,
             env: start.env,
+            user: String::new(),
         })),
     }
 }
@@ -531,6 +532,7 @@ pub fn pty_start_message(start: PtyStart) -> v1::PtyMessage {
             term: start.term,
             width: start.width,
             height: start.height,
+            user: String::new(),
         })),
     }
 }

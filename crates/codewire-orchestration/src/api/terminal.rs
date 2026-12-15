@@ -435,6 +435,7 @@ fn terminal_start() -> DaemonRunStart {
         command: Vec::new(),
         working_dir: String::new(),
         env: Vec::new(),
+        user: String::new(),
         allocate_tty: true,
         term: "xterm-256color".into(),
         columns: 80,

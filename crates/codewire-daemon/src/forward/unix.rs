@@ -54,7 +54,7 @@ pub(crate) async fn serve(
         // A native daemon starts workload processes as itself, so it is the
         // workload user in the workload's filesystem, and its own connect is
         // the one a workload process would make.
-        ProcessExecution::Native => {
+        ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => {
             let stream = tokio::task::spawn_blocking(move || unix_forward::connect(&path))
                 .await
                 .map_err(|error| Status::internal(format!("connect a socket forward: {error}")))?

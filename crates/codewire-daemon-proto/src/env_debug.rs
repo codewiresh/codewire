@@ -48,12 +48,14 @@ impl fmt::Debug for ExecStartRequest {
             command,
             working_dir,
             env: _,
+            user,
         } = self;
         formatter
             .debug_struct("ExecStartRequest")
             .field("command", command)
             .field("working_dir", working_dir)
             .field("env", &REDACTED)
+            .field("user", user)
             .finish()
     }
 }
@@ -67,6 +69,7 @@ impl fmt::Debug for PtyStartRequest {
             term,
             width,
             height,
+            user,
         } = self;
         formatter
             .debug_struct("PtyStartRequest")
@@ -76,6 +79,7 @@ impl fmt::Debug for PtyStartRequest {
             .field("term", term)
             .field("width", width)
             .field("height", height)
+            .field("user", user)
             .finish()
     }
 }

@@ -708,7 +708,51 @@ pub fn load_persisted_environment(config: &Config) -> Vec<String> {
 /// Daemon configuration that no session, command or managed agent may see.
 /// Every other variable of the daemon's own environment is child-visible.
 pub fn is_internal_environment_name(name: &str) -> bool {
-    matches!(name, DAEMON_AUTH_TOKEN_ENV | MANAGED_CREDENTIAL_CLIENTS_ENV)
+    matches!(
+        name,
+        DAEMON_AUTH_TOKEN_ENV
+            | MANAGED_CREDENTIAL_CLIENTS_ENV
+            | codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV
+    )
+}
+
+/// Adjusts a built process environment for opt-in `user="root"` execution
+/// (#7875): sets `HOME=/root`, `USER=root`, `LOGNAME=root`, and ensures
+/// standard sbin directories are on `PATH` unless explicitly overridden by the
+/// caller's request `env`.
+pub(crate) fn apply_root_user_env(environment: &mut ProcessEnvironment) {
+    for (key, value) in [("HOME", "/root"), ("USER", "root"), ("LOGNAME", "root")] {
+        if environment.override_names.contains(key) {
+            continue;
+        }
+        let prefix = format!("{key}=");
+        environment
+            .entries
+            .retain(|entry| !entry.starts_with(&prefix));
+        environment.entries.push(format!("{key}={value}"));
+    }
+    if !environment.override_names.contains("PATH") {
+        let sbin_dirs = ["/usr/local/sbin", "/usr/sbin", "/sbin"];
+        if let Some(path_entry) = environment
+            .entries
+            .iter_mut()
+            .find(|entry| entry.starts_with("PATH="))
+        {
+            let current = &path_entry["PATH=".len()..];
+            let missing: Vec<&str> = sbin_dirs
+                .iter()
+                .copied()
+                .filter(|dir| !current.split(':').any(|segment| segment == *dir))
+                .collect();
+            if !missing.is_empty() {
+                *path_entry = format!("PATH={}:{current}", missing.join(":"));
+            }
+        } else {
+            environment
+                .entries
+                .push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+        }
+    }
 }
 
 /// Daemon configuration that persisted defaults or per-command `extra` env

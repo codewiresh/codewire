@@ -156,6 +156,7 @@ where
         command: args.command,
         working_dir,
         env: args.environment,
+        user: String::new(),
     })
 }
 

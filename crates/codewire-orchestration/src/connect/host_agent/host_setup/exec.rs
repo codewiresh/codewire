@@ -126,6 +126,7 @@ async fn run_guest_exec(
             command,
             working_dir: working_dir.to_owned(),
             env: env_entries,
+            user: String::new(),
             allocate_tty: false,
             term: String::new(),
             columns: 0,

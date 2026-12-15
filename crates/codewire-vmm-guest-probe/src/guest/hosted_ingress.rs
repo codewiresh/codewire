@@ -197,24 +197,30 @@ pub(super) fn daemon_listener_fd() -> Option<std::os::fd::RawFd> {
 }
 
 /// runc's `--preserve-fds`: the readiness channel, and in a standard Pod's
-/// boot the held listener and the log pipe, as descriptors 3, 4 and 5.
+/// boot the held listener, the log pipe, and the optional root-exec token
+/// pipe, as descriptors 3, 4, 5 and 6.
 pub(super) fn preserved_fds() -> &'static str {
     match container_fds() {
-        [Some(_), Some(_)] => "3",
-        [Some(_), None] => "2",
+        [Some(_), Some(_), Some(_)] => "4",
+        [Some(_), Some(_), None] => "3",
+        [Some(_), None, None] => "2",
         _ => "1",
     }
 }
 
 /// The descriptors runc passes after the readiness channel, in order: the
-/// held listener and the log pipe's write end.
-pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 2] {
-    [daemon_listener_fd(), workload_log::writer_fd()]
+/// held listener, the log pipe's write end, and the root-exec token pipe.
+pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 3] {
+    [
+        daemon_listener_fd(),
+        workload_log::writer_fd(),
+        super::hosted::root_exec_relay::token_pipe_fd(),
+    ]
 }
 
 /// Between fork and exec of runc: places `fds` as descriptors 4 and on,
 /// inherited. Only dup2 and fcntl, so it is safe there. False on failure.
-pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 2]) -> bool {
+pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 3]) -> bool {
     (4..).zip(fds).all(|(target, fd)| {
         fd.is_none_or(|fd| {
             // SAFETY: dup2 and fcntl on open descriptors, async-signal-safe.
@@ -223,12 +229,14 @@ pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 2]) -> bool 
     })
 }
 
-/// Inside the container: the listener runc passed as descriptor 4, and the
-/// log pipe as descriptor 5, each moved to a close-on-exec descriptor that no
-/// process the container init starts inherits, save the hosted workload
-/// (`spawn_workspace_process_with_projection`).
+/// Inside the container: the listener runc passed as descriptor 4, the
+/// log pipe as descriptor 5, and the root-exec token pipe as descriptor 6,
+/// each moved to a close-on-exec descriptor that no process the container
+/// init starts inherits, save the hosted workload.
 static CONTAINER_LISTENER: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
 static CONTAINER_LOG: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
+static CONTAINER_ROOT_EXEC_TOKEN: std::sync::OnceLock<std::os::fd::OwnedFd> =
+    std::sync::OnceLock::new();
 
 pub(super) fn claim_container_listener() -> Result<bool> {
     let Some(listener) = claim_inherited(4).context("move the hosted daemon listener")? else {
@@ -240,10 +248,16 @@ pub(super) fn claim_container_listener() -> Result<bool> {
         // As above.
         let _ = CONTAINER_LOG.set(log);
     }
+    if let Some(token) =
+        claim_inherited(6).context("move the hosted daemon's root-exec token pipe")?
+    {
+        let _ = CONTAINER_ROOT_EXEC_TOKEN.set(token);
+    }
     Ok(true)
 }
 
-/// Descriptor `fd`, if runc passed it, moved to a close-on-exec descriptor.
+/// Descriptor `fd`, if runc passed it, moved to a close-on-exec descriptor
+/// above all fixed workload handoff descriptors (9 and 10).
 fn claim_inherited(fd: std::os::fd::RawFd) -> Result<Option<std::os::fd::OwnedFd>> {
     // SAFETY: F_GETFD on a descriptor number only reads its flags.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
@@ -251,7 +265,7 @@ fn claim_inherited(fd: std::os::fd::RawFd) -> Result<Option<std::os::fd::OwnedFd
     }
     // SAFETY: `fd` is open, and runc passed it to this PID 1 alone.
     let inherited = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-    let moved = rustix::io::fcntl_dupfd_cloexec(&inherited, 10)?;
+    let moved = rustix::io::fcntl_dupfd_cloexec(&inherited, 12)?;
     drop(inherited);
     Ok(Some(moved))
 }
@@ -267,6 +281,10 @@ pub(super) fn workload_output(listener: Option<std::os::fd::RawFd>) -> std::proc
 
 pub(super) fn container_listener_fd() -> Option<std::os::fd::RawFd> {
     CONTAINER_LISTENER.get().map(AsRawFd::as_raw_fd)
+}
+
+pub(super) fn container_root_exec_token_fd() -> Option<std::os::fd::RawFd> {
+    CONTAINER_ROOT_EXEC_TOKEN.get().map(AsRawFd::as_raw_fd)
 }
 
 /// The binds a workspace process could try on `address`: plain, with

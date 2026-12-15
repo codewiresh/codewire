@@ -127,6 +127,7 @@ impl SandboxClient {
                     .iter()
                     .map(|(key, value)| format!("{key}={value}"))
                     .collect(),
+                user: String::new(),
                 allocate_tty: false,
                 term: String::new(),
                 columns: 0,

@@ -11,7 +11,10 @@ use std::io;
 
 use crate::config::Config;
 use crate::credential_bridge::CredentialBridge;
-use crate::env::{ProcessEnvironment, build_process_env, build_pty_process_env};
+use crate::env::{
+    ProcessEnvironment, apply_root_user_env, build_process_env, build_pty_process_env,
+};
+use crate::execution::ExecUser;
 
 /// One launch's configuration and the environment built under it. The
 /// process is prepared under the same configuration.
@@ -23,6 +26,7 @@ pub(crate) struct Launch<'a> {
 /// [`CredentialBridge::launch_config`] for `config`, then the shared builder
 /// over the request's `extra` variables and `term`, then the desktop's
 /// display.
+#[cfg(test)]
 pub(crate) async fn prepare<'a>(
     bridge: &CredentialBridge,
     config: &'a Config,
@@ -30,9 +34,23 @@ pub(crate) async fn prepare<'a>(
     term: &str,
     display: &crate::desktop::Display,
 ) -> io::Result<Launch<'a>> {
+    prepare_for_user(bridge, config, ExecUser::Default, extra, term, display).await
+}
+
+pub(crate) async fn prepare_for_user<'a>(
+    bridge: &CredentialBridge,
+    config: &'a Config,
+    user: ExecUser,
+    extra: &[String],
+    term: &str,
+    display: &crate::desktop::Display,
+) -> io::Result<Launch<'a>> {
     let config = bridge.launch_config(config).await;
     let mut environment = build_process_env(&config, extra, term)?;
     display.apply(extra, &mut environment);
+    if user == ExecUser::Root {
+        apply_root_user_env(&mut environment);
+    }
     Ok(Launch {
         config,
         environment,
@@ -47,9 +65,23 @@ pub(crate) async fn prepare_pty<'a>(
     term: &str,
     display: &crate::desktop::Display,
 ) -> io::Result<Launch<'a>> {
+    prepare_pty_for_user(bridge, config, ExecUser::Default, extra, term, display).await
+}
+
+pub(crate) async fn prepare_pty_for_user<'a>(
+    bridge: &CredentialBridge,
+    config: &'a Config,
+    user: ExecUser,
+    extra: &[String],
+    term: &str,
+    display: &crate::desktop::Display,
+) -> io::Result<Launch<'a>> {
     let config = bridge.launch_config(config).await;
     let mut environment = build_pty_process_env(&config, extra, term)?;
     display.apply(extra, &mut environment);
+    if user == ExecUser::Root {
+        apply_root_user_env(&mut environment);
+    }
     Ok(Launch {
         config,
         environment,

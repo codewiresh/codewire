@@ -90,6 +90,7 @@ export async function runSandboxTests(): Promise<void> {
     command: string[];
     workingDir: string;
     env: Record<string, string>;
+    user: string;
     timeoutSec?: number;
     connectTimeoutMs?: string | null;
   }> = [];
@@ -97,6 +98,7 @@ export async function runSandboxTests(): Promise<void> {
     command: string[];
     workingDir: string;
     env: Record<string, string>;
+    user: string;
     connectTimeoutMs: string | null;
   }> = [];
   const runStdinSeen: string[] = [];
@@ -245,6 +247,7 @@ export async function runSandboxTests(): Promise<void> {
           command: [...req.command],
           workingDir: req.workingDir,
           env: { ...req.env },
+          user: req.user,
           timeoutSec: req.timeout ? Number(req.timeout.seconds) : undefined,
           connectTimeoutMs: ctx.requestHeader.get("connect-timeout-ms"),
         });
@@ -273,6 +276,7 @@ export async function runSandboxTests(): Promise<void> {
           command: [...req.command],
           workingDir: req.workingDir,
           env: { ...req.env },
+          user: req.user,
           connectTimeoutMs: ctx.requestHeader.get("connect-timeout-ms"),
         });
         yield { event: { case: undefined } };
@@ -642,9 +646,19 @@ export async function runSandboxTests(): Promise<void> {
       command: ["/bin/sh", "-c", "echo hi"],
       workingDir: "/workspace",
       env: { FOO: "bar" },
+      user: "",
       timeoutSec: 60,
       connectTimeoutMs: "65000",
     });
+
+    const rootRes = await sb.commands.run("mkdir -p /logs/agent", { user: "root" });
+    assert.equal(rootRes.exitCode, 0);
+    assert.equal(execCalls.at(-1)?.user, "root");
+
+    await assert.rejects(
+      sb.commands.run("sleep 1", { background: true, user: "root" }),
+      /user is not supported for background sessions/,
+    );
 
     const resArgv = await sb.commands.run(["git", "commit", "--allow-empty-message", "-m", ""]);
     assert.equal(resArgv.exitCode, 0);

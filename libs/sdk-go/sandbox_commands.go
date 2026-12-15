@@ -40,6 +40,9 @@ type CommandRunOptions struct {
 	// (or SendSessionInput for background sessions). A non-nil slice selects
 	// ExecService.Run even when empty.
 	Stdin []byte
+	// User is an optional OS user to run the command as (e.g. "root").
+	// Empty defaults to the workspace user (uid 1000).
+	User string
 	// Check returns a [*CommandExitError] when the command exits non-zero.
 	Check bool
 }
@@ -493,6 +496,7 @@ func (c *SandboxCommands) runUnary(ctx context.Context, argv []string, opts Comm
 		Command:       argv,
 		WorkingDir:    opts.Cwd,
 		Env:           copyStringMap(opts.Env),
+		User:          opts.User,
 	}
 	callCtx := ctx
 	var cancel context.CancelFunc
@@ -526,6 +530,7 @@ func (c *SandboxCommands) runStreaming(ctx context.Context, argv []string, opts 
 		Command:       argv,
 		WorkingDir:    opts.Cwd,
 		Env:           copyStringMap(opts.Env),
+		User:          opts.User,
 	}))
 	if err != nil {
 		return nil, connectSDKError(err)
@@ -581,6 +586,7 @@ func (c *SandboxCommands) runWithStdin(ctx context.Context, argv []string, opts 
 		Command:       argv,
 		WorkingDir:    opts.Cwd,
 		Env:           copyStringMap(opts.Env),
+		User:          opts.User,
 	}
 	if opts.Timeout > 0 {
 		start.Timeout = durationpb.New(opts.Timeout)

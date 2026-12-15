@@ -1594,6 +1594,7 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
                         channel,
                         deadline,
                         hosted::workload_listener(),
+                        hosted::workload_root_exec_token(),
                         daemon_scope.as_ref(),
                         None,
                     )
@@ -1615,6 +1616,7 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
             action,
             channel,
             deadline,
+            None,
             None,
             daemon_scope.as_ref(),
             None,
@@ -1976,6 +1978,7 @@ fn run_workspace_install(
         deadline,
         None,
         None,
+        None,
         Some(&output_writer),
     )?;
     drop(output_writer);
@@ -2099,6 +2102,7 @@ fn spawn_workspace_process(
     projection_channel: Option<UnixStream>,
     deadline: Instant,
     listener: Option<std::os::fd::RawFd>,
+    root_exec_token: Option<std::os::fd::RawFd>,
     cgroup_procs: Option<&File>,
     captured_output: Option<&File>,
 ) -> Result<std::process::Child> {
@@ -2191,9 +2195,19 @@ fn spawn_workspace_process(
             {
                 return Err(io::Error::last_os_error());
             }
-            // After 3 and 4 are placed, so 9 may reuse a source descriptor.
+            // After 3 and 4 are placed, so 9 and 10 may reuse a source descriptor.
             if let Some(descriptor) = listener_fd
                 && (libc::dup2(descriptor, 9) == -1 || libc::fcntl(9, libc::F_SETFD, 0) == -1)
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(descriptor) = root_exec_token
+                && (libc::dup2(descriptor, codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD) == -1
+                    || libc::fcntl(
+                        codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD,
+                        libc::F_SETFD,
+                        0,
+                    ) == -1)
             {
                 return Err(io::Error::last_os_error());
             }

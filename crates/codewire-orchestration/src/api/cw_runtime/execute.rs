@@ -46,6 +46,7 @@ fn role_start() -> DaemonRunStart {
         command: vec!["/codewire/bin/cw".into(), "__platform-cw-runtime".into()],
         working_dir: "/home/codewire".into(),
         env: vec![],
+        user: String::new(),
         allocate_tty: false,
         term: String::new(),
         columns: 0,

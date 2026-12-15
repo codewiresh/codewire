@@ -206,6 +206,7 @@ fn tty_request_uses_daemon_default_shell_and_no_inherited_environment() {
             command: vec![],
             working_dir: String::new(),
             env: vec![],
+            user: String::new(),
             allocate_tty: true,
             term: "xterm-256color".into(),
             columns: 80,

@@ -1198,7 +1198,7 @@ type HostedDefaultsOutcome = codewire_daemon::workspace_defaults::DefaultsOutcom
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn serve_hosted_daemon(
-    config: codewire_daemon::Config,
+    #[allow(unused_mut)] mut config: codewire_daemon::Config,
     bound: bool,
     local: Option<codewire_daemon::local_transport::LocalDaemonIncoming>,
     app_ports: Option<codewire_daemon::app_ports::AppPortsSender>,
@@ -1253,7 +1253,7 @@ async fn serve_hosted_daemon(
         .prepare(config.managed_credential_clients);
     // A guest-carried daemon inherited its listener and never binds 7777.
     #[cfg(target_os = "linux")]
-    let inherited = hosted_listener::take();
+    let inherited = hosted_listener::take_and_configure(&mut config);
     #[cfg(not(target_os = "linux"))]
     let inherited: Option<std::net::TcpListener> = None;
     let listener = match inherited {

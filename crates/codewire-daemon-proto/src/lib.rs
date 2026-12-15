@@ -340,6 +340,20 @@ pub const HOSTED_DAEMON_CREDENTIAL_FILE: &str = "/codewire/run/daemon/credential
 /// restore", #6647). Mounted `ro,nosuid,nodev,noexec` so the workspace
 /// container can never forge, tamper with, or obstruct it.
 pub const HOSTED_DAEMON_RESTORE_SETTINGS_MOUNT_PATH: &str = "/run/codewire-hosted/restore";
+/// Container-side read-only mount holding the guest-init root-exec relay
+/// socket on hosted `standard` microVMs.
+pub const HOSTED_ROOT_EXEC_MOUNT_PATH: &str = "/run/codewire-hosted/root-exec";
+/// Container-side Unix socket path for opt-in `user="root"` command execution
+/// on hosted `standard` microVMs. Owned by the workspace user (`0600`) and
+/// authenticated by a per-boot token handed only to `cw __hosted-daemon` via
+/// [`HOSTED_ROOT_EXEC_TOKEN_FD`].
+pub const HOSTED_ROOT_EXEC_SOCKET_PATH: &str = "/run/codewire-hosted/root-exec/exec.sock";
+/// Environment variable naming the inherited descriptor carrying the per-boot
+/// root-exec authentication token for `cw __hosted-daemon`.
+pub const HOSTED_ROOT_EXEC_TOKEN_FD_ENV: &str = "CODEWIRE_HOSTED_ROOT_EXEC_TOKEN_FD";
+/// Inherited descriptor number carrying the per-boot root-exec token to
+/// `cw __hosted-daemon` (read and closed before runtime start).
+pub const HOSTED_ROOT_EXEC_TOKEN_FD: i32 = 10;
 /// Written atomically (0400) by guest PID 1 inside
 /// [`HOSTED_DAEMON_RESTORE_SETTINGS_MOUNT_PATH`] before thawing a restored
 /// `standard` Sandbox (#6647): carries the new Pod's `restore_generation` and

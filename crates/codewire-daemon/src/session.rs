@@ -14,7 +14,7 @@ use tonic::{Status, Streaming};
 use crate::config::Config;
 use crate::credential_bridge::CredentialBridge;
 use crate::env::default_shell_for;
-use crate::execution::{PreparedProcess, ProcessExecution};
+use crate::execution::{ExecUser, PreparedProcess, ProcessExecution};
 
 const BUFFER_SIZE: usize = 32 * 1024;
 /// Input a PTY session holds before its launch completes. The session reads
@@ -81,18 +81,53 @@ async fn run_exec_session(
     start: v1::ExecStartRequest,
     tx: mpsc::Sender<Result<v1::ExecMessage, Status>>,
 ) {
-    let command = command_or_default(start.command, &config);
-    let working_dir = normalize_working_dir(&config, &start.working_dir);
-    let launch = match crate::launch::prepare(&bridge, &config, &start.env, "", &display).await {
-        Ok(launch) => launch,
+    let user = match ExecUser::parse(&start.user) {
+        Ok(user) => user,
         Err(error) => {
             send_exec_startup_failure(&tx, error.to_string()).await;
             return;
         }
     };
+    let command = command_or_default(start.command, &config);
+    let working_dir = normalize_working_dir(&config, &start.working_dir);
+    let launch =
+        match crate::launch::prepare_for_user(&bridge, &config, user, &start.env, "", &display)
+            .await
+        {
+            Ok(launch) => launch,
+            Err(error) => {
+                send_exec_startup_failure(&tx, error.to_string()).await;
+                return;
+            }
+        };
 
-    let mut prepared = match PreparedProcess::prepare_configured(
+    #[cfg(unix)]
+    if user == ExecUser::Root
+        && let ProcessExecution::NativeWithRootExec(relay) = &launch.config.process_execution
+    {
+        if launch.config.launch_projection.is_some() {
+            send_exec_startup_failure(
+                &tx,
+                "root execution is not supported with projected application secrets".into(),
+            )
+            .await;
+            return;
+        }
+        run_hosted_root_exec_session(
+            relay,
+            &command,
+            &working_dir,
+            &launch.environment.entries,
+            stream,
+            tx,
+        )
+        .await;
+        return;
+    }
+
+    let mut prepared = match PreparedProcess::prepare_configured_for_user(
         (&*launch.config, &bridge),
+        user,
         &command,
         &working_dir,
         &launch.environment,
@@ -184,6 +219,102 @@ async fn run_exec_session(
     let _ = control_task.await;
 }
 
+#[cfg(unix)]
+async fn run_hosted_root_exec_session(
+    relay: &crate::execution::HostedRootExec,
+    command: &[String],
+    working_dir: &str,
+    environment: &[String],
+    stream: Streaming<v1::ExecMessage>,
+    tx: mpsc::Sender<Result<v1::ExecMessage, Status>>,
+) {
+    let mut child = match crate::execution::hosted_root_exec::HostedRootExecChild::spawn(
+        relay,
+        command,
+        working_dir,
+        environment,
+    )
+    .await
+    {
+        Ok(child) => child,
+        Err(error) => {
+            send_exec_startup_failure(&tx, error.to_string()).await;
+            return;
+        }
+    };
+
+    let Some(stdin) = child.stdin.take() else {
+        let _ = tx
+            .send(Err(Status::internal("exec stdin pipe missing")))
+            .await;
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = tx
+            .send(Err(Status::internal("exec stdout pipe missing")))
+            .await;
+        return;
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = tx
+            .send(Err(Status::internal("exec stderr pipe missing")))
+            .await;
+        return;
+    };
+
+    let stdout_task = tokio::spawn(copy_exec_output(tx.clone(), stdout, true));
+    let stderr_task = tokio::spawn(copy_exec_output(tx.clone(), stderr, false));
+    let (disconnected_tx, disconnected_rx) = oneshot::channel();
+    let control_task = tokio::spawn(forward_exec_control(stream, stdin, disconnected_tx));
+
+    let wait_result = tokio::select! {
+        status = child.wait() => status,
+        disconnected = disconnected_rx => {
+            if disconnected.unwrap_or(true) {
+                end_hosted_root_exec_session(&mut child).await
+            } else {
+                tokio::select! {
+                    status = child.wait() => status,
+                    _ = tx.closed() => end_hosted_root_exec_session(&mut child).await,
+                }
+            }
+        }
+        _ = tx.closed() => end_hosted_root_exec_session(&mut child).await,
+    };
+    let completion = match wait_result {
+        Ok(code) => Ok(v1::ExecMessage {
+            payload: Some(v1::exec_message::Payload::Exit(v1::ExitStatus { code })),
+        }),
+        Err(_) => Err(Status::unavailable(
+            "environment process cleanup was not confirmed",
+        )),
+    };
+    if completion.is_err() {
+        child.send_kill().await;
+        stdout_task.abort();
+        stderr_task.abort();
+        control_task.abort();
+    }
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    let _ = tx.send(completion).await;
+    let _ = control_task.await;
+}
+
+#[cfg(unix)]
+async fn end_hosted_root_exec_session(
+    child: &mut crate::execution::hosted_root_exec::HostedRootExecChild,
+) -> io::Result<i32> {
+    child.send_term().await;
+    match tokio::time::timeout(PROCESS_GROUP_GRACE, child.wait()).await {
+        Ok(result) => result,
+        Err(_) => {
+            child.send_kill().await;
+            child.wait().await
+        }
+    }
+}
+
 fn exec_wait_result(
     result: io::Result<std::process::ExitStatus>,
 ) -> Result<v1::ExecMessage, Status> {
@@ -246,10 +377,19 @@ async fn run_pty_session<S>(
 ) where
     S: Stream<Item = Result<v1::PtyMessage, Status>> + Send + Unpin + 'static,
 {
+    let user = match ExecUser::parse(&start.user) {
+        Ok(user) => user,
+        Err(error) => {
+            send_pty_startup_failure(&tx, error.to_string()).await;
+            return;
+        }
+    };
     let command = command_or_default(start.command, &config);
     let working_dir = normalize_working_dir(&config, &start.working_dir);
-    if matches!(&config.process_execution, ProcessExecution::Native)
-        && !std::path::Path::new(&working_dir).is_dir()
+    if matches!(
+        &config.process_execution,
+        ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_)
+    ) && !std::path::Path::new(&working_dir).is_dir()
     {
         send_pty_startup_failure(
             &tx,
@@ -258,15 +398,22 @@ async fn run_pty_session<S>(
         .await;
         return;
     }
-    let launch =
-        match crate::launch::prepare_pty(&bridge, &config, &start.env, &start.term, &display).await
-        {
-            Ok(launch) => launch,
-            Err(error) => {
-                send_pty_startup_failure(&tx, error.to_string()).await;
-                return;
-            }
-        };
+    let launch = match crate::launch::prepare_pty_for_user(
+        &bridge,
+        &config,
+        user,
+        &start.env,
+        &start.term,
+        &display,
+    )
+    .await
+    {
+        Ok(launch) => launch,
+        Err(error) => {
+            send_pty_startup_failure(&tx, error.to_string()).await;
+            return;
+        }
+    };
     let size = pty_size(start.width, start.height);
 
     let pty_system = native_pty_system();
@@ -278,8 +425,9 @@ async fn run_pty_session<S>(
         }
     };
 
-    let mut prepared = match PreparedProcess::prepare_configured(
+    let mut prepared = match PreparedProcess::prepare_configured_for_user(
         (&*launch.config, &bridge),
+        user,
         &command,
         &working_dir,
         &launch.environment,
@@ -695,11 +843,13 @@ async fn copy_exec_output<R>(
     }
 }
 
-async fn forward_exec_control(
+async fn forward_exec_control<W>(
     mut stream: Streaming<v1::ExecMessage>,
-    stdin: tokio::process::ChildStdin,
+    stdin: W,
     disconnected: oneshot::Sender<bool>,
-) {
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut stdin = Some(stdin);
     let mut disconnected = Some(disconnected);
     let mut stdin_closed = false;

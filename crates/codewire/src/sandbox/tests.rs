@@ -518,12 +518,27 @@ async fn commands_unary_streaming_empty_argv_and_check_exit() {
         .run(["printf", "%s", ""], CommandRunOptions::new())
         .await
         .expect("empty arg preserved");
+    sb.commands()
+        .run(
+            "mkdir -p /logs/agent",
+            CommandRunOptions::new().user("root"),
+        )
+        .await
+        .expect("root exec");
     {
         let recorded = seen_execs.lock().unwrap();
         assert_eq!(recorded[0].command, ["/bin/sh", "-c", "echo hi"]);
         assert_eq!(recorded[0].working_dir, "/workspace/app");
+        assert_eq!(recorded[0].user, "");
         assert_eq!(recorded[1].command, ["printf", "%s", ""]);
+        assert_eq!(recorded[2].user, "root");
     }
+    assert!(
+        sb.commands()
+            .start("sleep 1", CommandRunOptions::new().user("root"))
+            .await
+            .is_err()
+    );
     assert!(
         sb.commands()
             .run(["", "x"], CommandRunOptions::new())

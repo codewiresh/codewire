@@ -9,7 +9,7 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class ExecRequest(_message.Message):
-    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env", "timeout")
+    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env", "timeout", "user")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -23,13 +23,15 @@ class ExecRequest(_message.Message):
     WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
     ENV_FIELD_NUMBER: _ClassVar[int]
     TIMEOUT_FIELD_NUMBER: _ClassVar[int]
+    USER_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     environment_id: str
     command: _containers.RepeatedScalarFieldContainer[str]
     working_dir: str
     env: _containers.ScalarMap[str, str]
     timeout: _duration_pb2.Duration
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., timeout: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    user: str
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., timeout: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., user: _Optional[str] = ...) -> None: ...
 
 class ExecResponse(_message.Message):
     __slots__ = ("exit_code", "stdout", "stderr")
@@ -42,7 +44,7 @@ class ExecResponse(_message.Message):
     def __init__(self, exit_code: _Optional[int] = ..., stdout: _Optional[bytes] = ..., stderr: _Optional[bytes] = ...) -> None: ...
 
 class StreamExecRequest(_message.Message):
-    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env")
+    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env", "user")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -55,12 +57,14 @@ class StreamExecRequest(_message.Message):
     COMMAND_FIELD_NUMBER: _ClassVar[int]
     WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
     ENV_FIELD_NUMBER: _ClassVar[int]
+    USER_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     environment_id: str
     command: _containers.RepeatedScalarFieldContainer[str]
     working_dir: str
     env: _containers.ScalarMap[str, str]
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    user: str
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., user: _Optional[str] = ...) -> None: ...
 
 class StreamExecResponse(_message.Message):
     __slots__ = ("stdout", "stderr", "exit_code")
@@ -73,7 +77,7 @@ class StreamExecResponse(_message.Message):
     def __init__(self, stdout: _Optional[bytes] = ..., stderr: _Optional[bytes] = ..., exit_code: _Optional[int] = ...) -> None: ...
 
 class RunStart(_message.Message):
-    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env", "timeout", "allocate_tty", "term", "columns", "rows")
+    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env", "timeout", "allocate_tty", "term", "columns", "rows", "user")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -91,6 +95,7 @@ class RunStart(_message.Message):
     TERM_FIELD_NUMBER: _ClassVar[int]
     COLUMNS_FIELD_NUMBER: _ClassVar[int]
     ROWS_FIELD_NUMBER: _ClassVar[int]
+    USER_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     environment_id: str
     command: _containers.RepeatedScalarFieldContainer[str]
@@ -101,7 +106,8 @@ class RunStart(_message.Message):
     term: str
     columns: int
     rows: int
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., timeout: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., allocate_tty: bool = ..., term: _Optional[str] = ..., columns: _Optional[int] = ..., rows: _Optional[int] = ...) -> None: ...
+    user: str
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., timeout: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., allocate_tty: bool = ..., term: _Optional[str] = ..., columns: _Optional[int] = ..., rows: _Optional[int] = ..., user: _Optional[str] = ...) -> None: ...
 
 class RunResize(_message.Message):
     __slots__ = ("columns", "rows")

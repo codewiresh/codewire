@@ -115,6 +115,7 @@ async fn generated_client_transient_exec_is_not_a_durable_session() {
             ],
             working_dir: harness.workspace_root().to_string_lossy().into_owned(),
             env: Vec::new(),
+            user: String::new(),
         })
         .await
         .expect("start transient exec");

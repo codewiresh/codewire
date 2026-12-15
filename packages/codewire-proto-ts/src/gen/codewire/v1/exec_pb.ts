@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/exec.proto.
  */
 export const file_codewire_v1_exec: GenFile = /*@__PURE__*/
-  fileDesc("ChZjb2Rld2lyZS92MS9leGVjLnByb3RvEgtjb2Rld2lyZS52MSLoAQoLRXhlY1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEg8KB2NvbW1hbmQYAyADKAkSEwoLd29ya2luZ19kaXIYBCABKAkSMwoDZW52GAUgAygLMiEuY29kZXdpcmUudjEuRXhlY1JlcXVlc3QuRW52RW50cnlCA4ABARIqCgd0aW1lb3V0GAYgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uGioKCEVudkVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiQQoMRXhlY1Jlc3BvbnNlEhEKCWV4aXRfY29kZRgBIAEoBRIOCgZzdGRvdXQYAiABKAwSDgoGc3RkZXJyGAMgASgMIsgBChFTdHJlYW1FeGVjUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDwoHY29tbWFuZBgDIAMoCRITCgt3b3JraW5nX2RpchgEIAEoCRI5CgNlbnYYBSADKAsyJy5jb2Rld2lyZS52MS5TdHJlYW1FeGVjUmVxdWVzdC5FbnZFbnRyeUIDgAEBGioKCEVudkVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiVgoSU3RyZWFtRXhlY1Jlc3BvbnNlEhAKBnN0ZG91dBgBIAEoDEgAEhAKBnN0ZGVychgCIAEoDEgAEhMKCWV4aXRfY29kZRgDIAEoBUgAQgcKBWV2ZW50IqUCCghSdW5TdGFydBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDwoHY29tbWFuZBgDIAMoCRITCgt3b3JraW5nX2RpchgEIAEoCRIwCgNlbnYYBSADKAsyHi5jb2Rld2lyZS52MS5SdW5TdGFydC5FbnZFbnRyeUIDgAEBEioKB3RpbWVvdXQYBiABKAsyGS5nb29nbGUucHJvdG9idWYuRHVyYXRpb24SFAoMYWxsb2NhdGVfdHR5GAcgASgIEgwKBHRlcm0YCCABKAkSDwoHY29sdW1ucxgJIAEoDRIMCgRyb3dzGAogASgNGioKCEVudkVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiKgoJUnVuUmVzaXplEg8KB2NvbHVtbnMYASABKA0SDAoEcm93cxgCIAEoDSKnAQoKUnVuUmVxdWVzdBImCgVzdGFydBgBIAEoCzIVLmNvZGV3aXJlLnYxLlJ1blN0YXJ0SAASDwoFc3RkaW4YAiABKAxIABIoCgZyZXNpemUYAyABKAsyFi5jb2Rld2lyZS52MS5SdW5SZXNpemVIABItCgtjbG9zZV9zdGRpbhgEIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5FbXB0eUgAQgcKBWlucHV0Ik8KC1J1blJlc3BvbnNlEhAKBnN0ZG91dBgBIAEoDEgAEhAKBnN0ZGVychgCIAEoDEgAEhMKCWV4aXRfY29kZRgDIAEoBUgAQgcKBWV2ZW50MtkBCgtFeGVjU2VydmljZRI7CgRFeGVjEhguY29kZXdpcmUudjEuRXhlY1JlcXVlc3QaGS5jb2Rld2lyZS52MS5FeGVjUmVzcG9uc2USTwoKU3RyZWFtRXhlYxIeLmNvZGV3aXJlLnYxLlN0cmVhbUV4ZWNSZXF1ZXN0Gh8uY29kZXdpcmUudjEuU3RyZWFtRXhlY1Jlc3BvbnNlMAESPAoDUnVuEhcuY29kZXdpcmUudjEuUnVuUmVxdWVzdBoYLmNvZGV3aXJlLnYxLlJ1blJlc3BvbnNlKAEwAUKsAQoPY29tLmNvZGV3aXJlLnYxQglFeGVjUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_duration, file_google_protobuf_empty]);
+  fileDesc("ChZjb2Rld2lyZS92MS9leGVjLnByb3RvEgtjb2Rld2lyZS52MSL2AQoLRXhlY1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEg8KB2NvbW1hbmQYAyADKAkSEwoLd29ya2luZ19kaXIYBCABKAkSMwoDZW52GAUgAygLMiEuY29kZXdpcmUudjEuRXhlY1JlcXVlc3QuRW52RW50cnlCA4ABARIqCgd0aW1lb3V0GAYgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uEgwKBHVzZXIYByABKAkaKgoIRW52RW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASJBCgxFeGVjUmVzcG9uc2USEQoJZXhpdF9jb2RlGAEgASgFEg4KBnN0ZG91dBgCIAEoDBIOCgZzdGRlcnIYAyABKAwi1gEKEVN0cmVhbUV4ZWNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIPCgdjb21tYW5kGAMgAygJEhMKC3dvcmtpbmdfZGlyGAQgASgJEjkKA2VudhgFIAMoCzInLmNvZGV3aXJlLnYxLlN0cmVhbUV4ZWNSZXF1ZXN0LkVudkVudHJ5QgOAAQESDAoEdXNlchgGIAEoCRoqCghFbnZFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIlYKElN0cmVhbUV4ZWNSZXNwb25zZRIQCgZzdGRvdXQYASABKAxIABIQCgZzdGRlcnIYAiABKAxIABITCglleGl0X2NvZGUYAyABKAVIAEIHCgVldmVudCKzAgoIUnVuU3RhcnQSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEg8KB2NvbW1hbmQYAyADKAkSEwoLd29ya2luZ19kaXIYBCABKAkSMAoDZW52GAUgAygLMh4uY29kZXdpcmUudjEuUnVuU3RhcnQuRW52RW50cnlCA4ABARIqCgd0aW1lb3V0GAYgASgLMhkuZ29vZ2xlLnByb3RvYnVmLkR1cmF0aW9uEhQKDGFsbG9jYXRlX3R0eRgHIAEoCBIMCgR0ZXJtGAggASgJEg8KB2NvbHVtbnMYCSABKA0SDAoEcm93cxgKIAEoDRIMCgR1c2VyGAsgASgJGioKCEVudkVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiKgoJUnVuUmVzaXplEg8KB2NvbHVtbnMYASABKA0SDAoEcm93cxgCIAEoDSKnAQoKUnVuUmVxdWVzdBImCgVzdGFydBgBIAEoCzIVLmNvZGV3aXJlLnYxLlJ1blN0YXJ0SAASDwoFc3RkaW4YAiABKAxIABIoCgZyZXNpemUYAyABKAsyFi5jb2Rld2lyZS52MS5SdW5SZXNpemVIABItCgtjbG9zZV9zdGRpbhgEIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5FbXB0eUgAQgcKBWlucHV0Ik8KC1J1blJlc3BvbnNlEhAKBnN0ZG91dBgBIAEoDEgAEhAKBnN0ZGVychgCIAEoDEgAEhMKCWV4aXRfY29kZRgDIAEoBUgAQgcKBWV2ZW50MtkBCgtFeGVjU2VydmljZRI7CgRFeGVjEhguY29kZXdpcmUudjEuRXhlY1JlcXVlc3QaGS5jb2Rld2lyZS52MS5FeGVjUmVzcG9uc2USTwoKU3RyZWFtRXhlYxIeLmNvZGV3aXJlLnYxLlN0cmVhbUV4ZWNSZXF1ZXN0Gh8uY29kZXdpcmUudjEuU3RyZWFtRXhlY1Jlc3BvbnNlMAESPAoDUnVuEhcuY29kZXdpcmUudjEuUnVuUmVxdWVzdBoYLmNvZGV3aXJlLnYxLlJ1blJlc3BvbnNlKAEwAUKsAQoPY29tLmNvZGV3aXJlLnYxQglFeGVjUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_duration, file_google_protobuf_empty]);
 
 /**
  * @generated from message codewire.v1.ExecRequest
@@ -47,6 +47,15 @@ export type ExecRequest = Message<"codewire.v1.ExecRequest"> & {
    * @generated from field: google.protobuf.Duration timeout = 6;
    */
   timeout?: Duration | undefined;
+
+  /**
+   * Optional OS user to run the command as. Empty runs as the sandbox's
+   * default workspace user (uid 1000). "root" runs as uid 0 when supported
+   * by the sandbox runtime.
+   *
+   * @generated from field: string user = 7;
+   */
+  user: string;
 };
 
 /**
@@ -111,6 +120,15 @@ export type StreamExecRequest = Message<"codewire.v1.StreamExecRequest"> & {
    * @generated from field: map<string, string> env = 5;
    */
   env: { [key: string]: string };
+
+  /**
+   * Optional OS user to run the command as. Empty runs as the sandbox's
+   * default workspace user (uid 1000). "root" runs as uid 0 when supported
+   * by the sandbox runtime.
+   *
+   * @generated from field: string user = 6;
+   */
+  user: string;
 };
 
 /**
@@ -212,6 +230,15 @@ export type RunStart = Message<"codewire.v1.RunStart"> & {
    * @generated from field: uint32 rows = 10;
    */
   rows: number;
+
+  /**
+   * Optional OS user to run the command as. Empty runs as the sandbox's
+   * default workspace user (uid 1000). "root" runs as uid 0 when supported
+   * by the sandbox runtime.
+   *
+   * @generated from field: string user = 11;
+   */
+  user: string;
 };
 
 /**

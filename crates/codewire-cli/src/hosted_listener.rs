@@ -17,10 +17,13 @@ use codewire_vmm_guest_probe::hosted_control::{
 };
 
 static INHERITED: Mutex<Option<std::net::TcpListener>> = Mutex::new(None);
+static ROOT_EXEC_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
-/// Takes the inherited listener, if the guest passed one. Call from `main`
-/// before any thread starts: it changes the process environment.
+/// Takes the inherited listener and optional root-exec token, if the guest
+/// passed them. Call from `main` before any thread starts: it changes the
+/// process environment.
 pub fn take_from_environment() -> anyhow::Result<()> {
+    take_root_exec_token_from_environment()?;
     let Some(value) = std::env::var_os(HOSTED_DAEMON_LISTENER_FD_ENV) else {
         return Ok(());
     };
@@ -64,6 +67,69 @@ pub fn take_before_runtime() {
 /// The inherited listener, once.
 pub fn take() -> Option<std::net::TcpListener> {
     INHERITED.lock().ok()?.take()
+}
+
+/// Takes the inherited listener and attaches any inherited hosted root-exec
+/// token to `config.process_execution`.
+pub fn take_and_configure(config: &mut codewire_daemon::Config) -> Option<std::net::TcpListener> {
+    if let Some(token) = take_root_exec_token() {
+        config.process_execution = codewire_daemon::execution::ProcessExecution::NativeWithRootExec(
+            Box::new(codewire_daemon::execution::HostedRootExec {
+                socket_path: std::path::PathBuf::from(
+                    codewire_daemon_proto::HOSTED_ROOT_EXEC_SOCKET_PATH,
+                ),
+                token,
+            }),
+        );
+    }
+    take()
+}
+
+/// The inherited per-boot root-exec token, once.
+pub fn take_root_exec_token() -> Option<String> {
+    ROOT_EXEC_TOKEN.lock().ok()?.take()
+}
+
+fn take_root_exec_token_from_environment() -> anyhow::Result<()> {
+    use std::io::Read as _;
+    let env_name = codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV;
+    let expected_fd = codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD;
+    let Some(value) = std::env::var_os(env_name) else {
+        return Ok(());
+    };
+    // SAFETY: `main` calls this before starting any thread.
+    unsafe { std::env::remove_var(env_name) };
+    ensure!(
+        value == expected_fd.to_string().as_str(),
+        "the variable {env_name} names another descriptor"
+    );
+    // SAFETY: F_GETFD only reads descriptor flags.
+    ensure!(
+        unsafe { libc::fcntl(expected_fd, libc::F_GETFD) } != -1,
+        "the inherited root-exec token descriptor is not open"
+    );
+    // SAFETY: the guest passed this descriptor to this process alone.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(expected_fd) };
+    // SAFETY: setting FD_CLOEXEC on an owned descriptor.
+    ensure!(
+        unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
+        "mark the inherited root-exec token descriptor close-on-exec"
+    );
+    let reader = std::fs::File::from(descriptor);
+    let mut token = String::new();
+    reader
+        .take(128)
+        .read_to_string(&mut token)
+        .context("read inherited root-exec token")?;
+    let token = token.trim().to_owned();
+    ensure!(
+        token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "inherited root-exec token is malformed"
+    );
+    *ROOT_EXEC_TOKEN
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the root-exec token lock is poisoned"))? = Some(token);
+    Ok(())
 }
 
 /// The descriptor as the guest must have made it: close-on-exec from here

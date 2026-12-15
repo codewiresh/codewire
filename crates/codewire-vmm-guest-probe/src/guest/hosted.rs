@@ -25,6 +25,7 @@ use crate::hosted_control::{
 
 pub(super) mod api_relay;
 pub(super) mod broker;
+pub(super) mod root_exec_relay;
 mod sleep_relay;
 
 /// Everything the guest keeps for the hosted workspace, in memory.
@@ -835,6 +836,9 @@ impl HostedState {
         self.publish(plan.identity.uid, plan.identity.gid)?;
         sleep_relay::start(plan.identity.uid, plan.identity.gid)?;
         api_relay::start(plan.identity.uid, plan.identity.gid)?;
+        if !confidential() {
+            root_exec_relay::start(plan.identity.uid, plan.identity.gid)?;
+        }
         // Broker mode's egress path exists before the workload's first packet.
         if broker() {
             broker::make_egress_path(plan.identity.uid)?;
@@ -885,6 +889,11 @@ pub(super) fn container_mounts() -> Vec<serde_json::Value> {
             "ro",
         ),
         (
+            root_exec_relay::HOSTED_ROOT_EXEC_DIR,
+            codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH,
+            "ro",
+        ),
+        (
             HOSTED_EGRESS_TOKEN_PATH,
             codewire_daemon_proto::EGRESS_TOKEN_MOUNT_PATH,
             "ro",
@@ -898,6 +907,7 @@ pub(super) fn container_mounts() -> Vec<serde_json::Value> {
     .into_iter()
     .filter(|(source, ..)| *source != HOSTED_EGRESS_TOKEN_PATH || broker())
     .filter(|(source, ..)| *source != HOSTED_ATTESTATION_DIR_PATH || confidential())
+    .filter(|(source, ..)| *source != root_exec_relay::HOSTED_ROOT_EXEC_DIR || !confidential())
     .map(|(source, destination, access)| {
         serde_json::json!({
             "destination": destination, "type": "none", "source": source,
@@ -952,12 +962,37 @@ pub(super) fn with_workload(plan: WorkspacePlan) -> Result<(WorkspacePlan, Works
             "{HOSTED_DAEMON_LISTENER_FD_ENV}={HOSTED_DAEMON_LISTENER_FD}"
         ));
     }
+    if super::hosted_ingress::container_root_exec_token_fd().is_some() {
+        anyhow::ensure!(
+            !names_root_exec_token_variable(&plan.environment),
+            "{} is reserved for the hosted daemon's root-exec token",
+            codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV,
+        );
+        workload.environment.push(format!(
+            "{}={}",
+            codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV,
+            codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD,
+        ));
+    }
     Ok((plan, workload))
 }
 
 /// The listener descriptor the hosted workload's spawn passes, and no other.
 pub(super) fn workload_listener() -> Option<std::os::fd::RawFd> {
     super::hosted_ingress::container_listener_fd()
+}
+
+/// The root-exec token descriptor the hosted workload's spawn passes, and no other.
+pub(super) fn workload_root_exec_token() -> Option<std::os::fd::RawFd> {
+    super::hosted_ingress::container_root_exec_token_fd()
+}
+
+fn names_root_exec_token_variable(environment: &[String]) -> bool {
+    environment.iter().any(|entry| {
+        entry
+            .split_once('=')
+            .is_some_and(|(name, _)| name == codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV)
+    })
 }
 
 /// Whether container PID 1 spawns the local-VM credential loopback forwarder on

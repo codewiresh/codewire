@@ -122,9 +122,11 @@ where
             &request.org_id,
             &request.environment_id,
             &request.command,
+            &request.user,
             "/org_id",
             "/environment_id",
             "/command",
+            "/user",
         );
         if !violations.is_empty() {
             return Err(self.backend.validation_error(violations, request_id));
@@ -139,6 +141,7 @@ where
             request.command,
             request.working_dir,
             request.env,
+            request.user,
             false,
             String::new(),
             0,
@@ -199,9 +202,11 @@ where
             &request.org_id,
             &request.environment_id,
             &request.command,
+            &request.user,
             "/org_id",
             "/environment_id",
             "/command",
+            "/user",
         );
         if !violations.is_empty() {
             return Err(self
@@ -221,6 +226,7 @@ where
                 request.command,
                 request.working_dir,
                 request.env,
+                request.user,
                 false,
                 String::new(),
                 0,
@@ -288,9 +294,11 @@ where
             &start.org_id,
             &start.environment_id,
             &start.command,
+            &start.user,
             "/start/org_id",
             "/start/environment_id",
             "/start/command",
+            "/start/user",
         );
         if !violations.is_empty() {
             return Err(self
@@ -314,6 +322,7 @@ where
                 start.command,
                 start.working_dir,
                 start.env,
+                start.user,
                 start.allocate_tty,
                 start.term,
                 terminal_dimension(start.columns),
@@ -491,10 +500,12 @@ async fn relay_run<B: ExecBackend>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn daemon_start(
     command: Vec<String>,
     working_dir: String,
     env: impl IntoIterator<Item = (String, String)>,
+    user: String,
     allocate_tty: bool,
     term: String,
     columns: i32,
@@ -507,6 +518,7 @@ fn daemon_start(
             .into_iter()
             .map(|(key, value)| format!("{key}={value}"))
             .collect(),
+        user,
         allocate_tty,
         term,
         columns,
@@ -514,13 +526,16 @@ fn daemon_start(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_violations(
     org_id: &str,
     environment_id: &str,
     command: &[String],
+    user: &str,
     org_path: &'static str,
     environment_path: &'static str,
     command_path: &'static str,
+    user_path: &'static str,
 ) -> Vec<FieldViolation> {
     let mut violations = Vec::new();
     if org_id.trim().is_empty() {
@@ -539,6 +554,12 @@ fn exec_violations(
         violations.push(FieldViolation {
             path: Cow::Borrowed(command_path),
             message: "must not be empty",
+        });
+    }
+    if !user.is_empty() && user != "root" {
+        violations.push(FieldViolation {
+            path: Cow::Borrowed(user_path),
+            message: "must be empty or \"root\"",
         });
     }
     violations
@@ -744,7 +765,16 @@ mod tests {
     #[test]
     fn validation_paths_match_public_messages() {
         assert_eq!(
-            exec_violations("", "", &[], "/org_id", "/environment_id", "/command"),
+            exec_violations(
+                "",
+                "",
+                &[],
+                "",
+                "/org_id",
+                "/environment_id",
+                "/command",
+                "/user",
+            ),
             vec![
                 FieldViolation {
                     path: Cow::Borrowed("/org_id"),
@@ -1054,6 +1084,7 @@ mod tests {
                 ],
                 harness.workspace_root().to_string_lossy().into_owned(),
                 std::iter::empty(),
+                String::new(),
                 false,
                 String::new(),
                 0,
@@ -1105,5 +1136,47 @@ mod tests {
         assert_eq!(stdout, b"ok");
         assert_eq!(exit_code, Some(0));
         harness.shutdown().await;
+    }
+
+    #[test]
+    fn exec_violations_accepts_empty_and_root_and_rejects_other_users() {
+        assert!(
+            exec_violations(
+                "org",
+                "env",
+                &["id".into()],
+                "",
+                "/org_id",
+                "/environment_id",
+                "/command",
+                "/user",
+            )
+            .is_empty()
+        );
+        assert!(
+            exec_violations(
+                "org",
+                "env",
+                &["id".into()],
+                "root",
+                "/org_id",
+                "/environment_id",
+                "/command",
+                "/user",
+            )
+            .is_empty()
+        );
+        let violations = exec_violations(
+            "org",
+            "env",
+            &["id".into()],
+            "nobody",
+            "/org_id",
+            "/environment_id",
+            "/command",
+            "/user",
+        );
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].path, "/user");
     }
 }

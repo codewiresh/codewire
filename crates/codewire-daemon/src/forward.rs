@@ -88,12 +88,14 @@ impl WorkloadSockets {
         target: SocketAddr,
     ) -> Result<TcpStream, Status> {
         let socket = match &config.process_execution {
-            ProcessExecution::Native => if target.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
+            ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => {
+                if target.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }
+                .map_err(|error| Status::internal(format!("create a forward socket: {error}")))?
             }
-            .map_err(|error| Status::internal(format!("create a forward socket: {error}")))?,
             ProcessExecution::Runc(execution) => {
                 let thread = self
                     .thread

@@ -207,6 +207,7 @@ async fn run_guest_agent_control(
                 command,
                 working_dir: "/workspace".to_owned(),
                 env: Vec::new(),
+                user: String::new(),
                 allocate_tty: false,
                 term: String::new(),
                 columns: 0,

@@ -598,6 +598,7 @@ async fn assert_transient_projection(client: &SessionClient, rotating: &str) {
         command: vec!["/bin/sh".into(), "-c".into(), TRANSIENT_PROBE.into()],
         working_dir: String::new(),
         env: vec!["CW_DEV_PRECEDENCE=ordinary-config".into()],
+        user: String::new(),
     }))
     .await
     .unwrap();

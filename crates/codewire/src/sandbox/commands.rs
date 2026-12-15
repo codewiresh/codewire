@@ -125,6 +125,7 @@ pub struct CommandRunOptions {
     pub env: BTreeMap<String, String>,
     pub timeout: Option<Duration>,
     pub stdin: Option<Vec<u8>>,
+    pub user: Option<String>,
     pub check: bool,
     pub on_stdout: Option<OutputCallback>,
     pub on_stderr: Option<OutputCallback>,
@@ -163,6 +164,11 @@ impl CommandRunOptions {
 
     pub fn stdin(mut self, data: impl Into<Vec<u8>>) -> Self {
         self.stdin = Some(data.into());
+        self
+    }
+
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
         self
     }
 
@@ -627,6 +633,11 @@ impl SandboxCommands {
     ) -> Result<CommandHandle, SandboxError> {
         let argv = cmd.into().normalize()?;
         validate_optional_timeout(opts.timeout)?;
+        if opts.user.as_deref().is_some_and(|u| !u.is_empty()) {
+            return Err(SandboxError::invalid_argument(
+                "user is not supported for background sessions",
+            ));
+        }
 
         let response = self
             .client
@@ -720,6 +731,7 @@ impl SandboxCommands {
             working_dir: opts.cwd.unwrap_or_default(),
             env: opts.env.into_iter().collect(),
             timeout: opts.timeout.map(ProtoDuration::from).into(),
+            user: opts.user.unwrap_or_default(),
             ..Default::default()
         };
         let response = if let Some(timeout) = opts.timeout {
@@ -752,6 +764,7 @@ impl SandboxCommands {
             command: argv.clone(),
             working_dir: opts.cwd.unwrap_or_default(),
             env: opts.env.into_iter().collect(),
+            user: opts.user.unwrap_or_default(),
             ..Default::default()
         };
         let mut stdout_bytes = Vec::new();
@@ -816,6 +829,7 @@ impl SandboxCommands {
             term: String::new(),
             columns: 0,
             rows: 0,
+            user: opts.user.unwrap_or_default(),
             ..Default::default()
         };
 

@@ -21,6 +21,10 @@ message ExecRequest {
   string working_dir = 4;
   map<string, string> env = 5 [debug_redact = true];
   google.protobuf.Duration timeout = 6;
+  // Optional OS user to run the command as. Empty runs as the sandbox's
+  // default workspace user (uid 1000). "root" runs as uid 0 when supported
+  // by the sandbox runtime.
+  string user = 7;
 }
 
 message ExecResponse {
@@ -35,6 +39,10 @@ message StreamExecRequest {
   repeated string command = 3;
   string working_dir = 4;
   map<string, string> env = 5 [debug_redact = true];
+  // Optional OS user to run the command as. Empty runs as the sandbox's
+  // default workspace user (uid 1000). "root" runs as uid 0 when supported
+  // by the sandbox runtime.
+  string user = 6;
 }
 
 message StreamExecResponse {
@@ -59,6 +67,10 @@ message RunStart {
   string term = 8;
   uint32 columns = 9;
   uint32 rows = 10;
+  // Optional OS user to run the command as. Empty runs as the sandbox's
+  // default workspace user (uid 1000). "root" runs as uid 0 when supported
+  // by the sandbox runtime.
+  string user = 11;
 }
 
 message RunResize {

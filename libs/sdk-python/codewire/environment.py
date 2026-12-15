@@ -72,6 +72,7 @@ class Environment:
         working_dir: str | None = None,
         env: dict[str, str] | None = None,
         timeout: int | None = None,
+        user: str | None = None,
     ) -> dict:
         return exec_environment(
             self._context,
@@ -80,6 +81,7 @@ class Environment:
             working_dir=working_dir,
             env=env,
             timeout=timeout,
+            user=user,
         )
 
     def start(self) -> None:

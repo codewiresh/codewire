@@ -553,7 +553,24 @@ class SandboxTestCase(unittest.TestCase):
         self.assertEqual(last.working_dir, "/workspace")
         self.assertEqual(dict(last.env), {"FOO": "bar"})
         self.assertEqual(last.timeout.seconds, 60)
+        self.assertEqual(last.user, "")
         self.assertEqual(self.harness.exec_timeout_headers[-1], "65000")
+
+        # Opt-in user="root" forwards across unary and streaming exec
+        root_res = sb.commands.run("mkdir -p /logs/agent", user="root")
+        self.assertEqual(root_res.exit_code, 0)
+        self.assertEqual(self.harness.exec_calls[-1].user, "root")
+
+        root_stream_chunks: list[str] = []
+        sb.commands.run(
+            "mkdir -p /logs/verifier",
+            user="root",
+            on_stdout=root_stream_chunks.append,
+        )
+        self.assertEqual(self.harness.stream_exec_calls[-1].user, "root")
+
+        with self.assertRaises(ValueError):
+            sb.commands.run("sleep 1", background=True, user="root")
 
         argv_res = sb.commands.run(["git", "commit", "--allow-empty-message", "-m", ""])
         self.assertEqual(argv_res.exit_code, 0)
@@ -587,7 +604,7 @@ class SandboxTestCase(unittest.TestCase):
         self.assertEqual(stream_res.stderr, "warn1\n")
         self.assertEqual(out_chunks, ["line1\n", "line2\n"])
         self.assertEqual(err_chunks, ["warn1\n"])
-        self.assertEqual(len(self.harness.stream_exec_calls), 1)
+        self.assertEqual(len(self.harness.stream_exec_calls), 2)
 
         # Stdin via ExecService.Run
         stdin_out: list[str] = []

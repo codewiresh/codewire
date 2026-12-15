@@ -26,7 +26,7 @@ from google.protobuf import duration_pb2 as google_dot_protobuf_dot_duration__pb
 from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x16\x63odewire/v1/exec.proto\x12\x0b\x63odewire.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\"\xad\x02\n\x0b\x45xecRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\x12\x18\n\x07\x63ommand\x18\x03 \x03(\tR\x07\x63ommand\x12\x1f\n\x0bworking_dir\x18\x04 \x01(\tR\nworkingDir\x12\x38\n\x03\x65nv\x18\x05 \x03(\x0b\x32!.codewire.v1.ExecRequest.EnvEntryB\x03\x80\x01\x01R\x03\x65nv\x12\x33\n\x07timeout\x18\x06 \x01(\x0b\x32\x19.google.protobuf.DurationR\x07timeout\x1a\x36\n\x08\x45nvEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x02\x38\x01\"[\n\x0c\x45xecResponse\x12\x1b\n\texit_code\x18\x01 \x01(\x05R\x08\x65xitCode\x12\x16\n\x06stdout\x18\x02 \x01(\x0cR\x06stdout\x12\x16\n\x06stderr\x18\x03 \x01(\x0cR\x06stderr\"\x84\x02\n\x11StreamExecRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\x12\x18\n\x07\x63ommand\x18\x03 \x03(\tR\x07\x63ommand\x12\x1f\n\x0bworking_dir\x18\x04 \x01(\tR\nworkingDir\x12>\n\x03\x65nv\x18\x05 \x03(\x0b\x32\'.codewire.v1.StreamExecRequest.EnvEntryB\x03\x80\x01\x01R\x03\x65nv\x1a\x36\n\x08\x45nvEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x02\x38\x01\"p\n\x12StreamExecResponse\x12\x18\n\x06stdout\x18\x01 \x01(\x0cH\x00R\x06stdout\x12\x18\n\x06stderr\x18\x02 \x01(\x0cH\x00R\x06stderr\x12\x1d\n\texit_code\x18\x03 \x01(\x05H\x00R\x08\x65xitCodeB\x07\n\x05\x65vent\"\x8c\x03\n\x08RunStart\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\x12\x18\n\x07\x63ommand\x18\x03 \x03(\tR\x07\x63ommand\x12\x1f\n\x0bworking_dir\x18\x04 \x01(\tR\nworkingDir\x12\x35\n\x03\x65nv\x18\x05 \x03(\x0b\x32\x1e.codewire.v1.RunStart.EnvEntryB\x03\x80\x01\x01R\x03\x65nv\x12\x33\n\x07timeout\x18\x06 \x01(\x0b\x32\x19.google.protobuf.DurationR\x07timeout\x12!\n\x0c\x61llocate_tty\x18\x07 \x01(\x08R\x0b\x61llocateTty\x12\x12\n\x04term\x18\x08 \x01(\tR\x04term\x12\x18\n\x07\x63olumns\x18\t \x01(\rR\x07\x63olumns\x12\x12\n\x04rows\x18\n \x01(\rR\x04rows\x1a\x36\n\x08\x45nvEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x02\x38\x01\"9\n\tRunResize\x12\x18\n\x07\x63olumns\x18\x01 \x01(\rR\x07\x63olumns\x12\x12\n\x04rows\x18\x02 \x01(\rR\x04rows\"\xc9\x01\n\nRunRequest\x12-\n\x05start\x18\x01 \x01(\x0b\x32\x15.codewire.v1.RunStartH\x00R\x05start\x12\x16\n\x05stdin\x18\x02 \x01(\x0cH\x00R\x05stdin\x12\x30\n\x06resize\x18\x03 \x01(\x0b\x32\x16.codewire.v1.RunResizeH\x00R\x06resize\x12\x39\n\x0b\x63lose_stdin\x18\x04 \x01(\x0b\x32\x16.google.protobuf.EmptyH\x00R\ncloseStdinB\x07\n\x05input\"i\n\x0bRunResponse\x12\x18\n\x06stdout\x18\x01 \x01(\x0cH\x00R\x06stdout\x12\x18\n\x06stderr\x18\x02 \x01(\x0cH\x00R\x06stderr\x12\x1d\n\texit_code\x18\x03 \x01(\x05H\x00R\x08\x65xitCodeB\x07\n\x05\x65vent2\xd9\x01\n\x0b\x45xecService\x12;\n\x04\x45xec\x12\x18.codewire.v1.ExecRequest\x1a\x19.codewire.v1.ExecResponse\x12O\n\nStreamExec\x12\x1e.codewire.v1.StreamExecRequest\x1a\x1f.codewire.v1.StreamExecResponse0\x01\x12<\n\x03Run\x12\x17.codewire.v1.RunRequest\x1a\x18.codewire.v1.RunResponse(\x01\x30\x01\x42\xac\x01\n\x0f\x63om.codewire.v1B\tExecProtoP\x01ZAgithub.com/codewiresh/codewire/libs/gen-go/codewire/v1;codewirev1\xa2\x02\x03\x43XX\xaa\x02\x0b\x43odewire.V1\xca\x02\x0b\x43odewire\\V1\xe2\x02\x17\x43odewire\\V1\\GPBMetadata\xea\x02\x0c\x43odewire::V1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x16\x63odewire/v1/exec.proto\x12\x0b\x63odewire.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\"\xc1\x02\n\x0b\x45xecRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\x12\x18\n\x07\x63ommand\x18\x03 \x03(\tR\x07\x63ommand\x12\x1f\n\x0bworking_dir\x18\x04 \x01(\tR\nworkingDir\x12\x38\n\x03\x65nv\x18\x05 \x03(\x0b\x32!.codewire.v1.ExecRequest.EnvEntryB\x03\x80\x01\x01R\x03\x65nv\x12\x33\n\x07timeout\x18\x06 \x01(\x0b\x32\x19.google.protobuf.DurationR\x07timeout\x12\x12\n\x04user\x18\x07 \x01(\tR\x04user\x1a\x36\n\x08\x45nvEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x02\x38\x01\"[\n\x0c\x45xecResponse\x12\x1b\n\texit_code\x18\x01 \x01(\x05R\x08\x65xitCode\x12\x16\n\x06stdout\x18\x02 \x01(\x0cR\x06stdout\x12\x16\n\x06stderr\x18\x03 \x01(\x0cR\x06stderr\"\x98\x02\n\x11StreamExecRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\x12\x18\n\x07\x63ommand\x18\x03 \x03(\tR\x07\x63ommand\x12\x1f\n\x0bworking_dir\x18\x04 \x01(\tR\nworkingDir\x12>\n\x03\x65nv\x18\x05 \x03(\x0b\x32\'.codewire.v1.StreamExecRequest.EnvEntryB\x03\x80\x01\x01R\x03\x65nv\x12\x12\n\x04user\x18\x06 \x01(\tR\x04user\x1a\x36\n\x08\x45nvEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x02\x38\x01\"p\n\x12StreamExecResponse\x12\x18\n\x06stdout\x18\x01 \x01(\x0cH\x00R\x06stdout\x12\x18\n\x06stderr\x18\x02 \x01(\x0cH\x00R\x06stderr\x12\x1d\n\texit_code\x18\x03 \x01(\x05H\x00R\x08\x65xitCodeB\x07\n\x05\x65vent\"\xa0\x03\n\x08RunStart\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\x12\x18\n\x07\x63ommand\x18\x03 \x03(\tR\x07\x63ommand\x12\x1f\n\x0bworking_dir\x18\x04 \x01(\tR\nworkingDir\x12\x35\n\x03\x65nv\x18\x05 \x03(\x0b\x32\x1e.codewire.v1.RunStart.EnvEntryB\x03\x80\x01\x01R\x03\x65nv\x12\x33\n\x07timeout\x18\x06 \x01(\x0b\x32\x19.google.protobuf.DurationR\x07timeout\x12!\n\x0c\x61llocate_tty\x18\x07 \x01(\x08R\x0b\x61llocateTty\x12\x12\n\x04term\x18\x08 \x01(\tR\x04term\x12\x18\n\x07\x63olumns\x18\t \x01(\rR\x07\x63olumns\x12\x12\n\x04rows\x18\n \x01(\rR\x04rows\x12\x12\n\x04user\x18\x0b \x01(\tR\x04user\x1a\x36\n\x08\x45nvEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x02\x38\x01\"9\n\tRunResize\x12\x18\n\x07\x63olumns\x18\x01 \x01(\rR\x07\x63olumns\x12\x12\n\x04rows\x18\x02 \x01(\rR\x04rows\"\xc9\x01\n\nRunRequest\x12-\n\x05start\x18\x01 \x01(\x0b\x32\x15.codewire.v1.RunStartH\x00R\x05start\x12\x16\n\x05stdin\x18\x02 \x01(\x0cH\x00R\x05stdin\x12\x30\n\x06resize\x18\x03 \x01(\x0b\x32\x16.codewire.v1.RunResizeH\x00R\x06resize\x12\x39\n\x0b\x63lose_stdin\x18\x04 \x01(\x0b\x32\x16.google.protobuf.EmptyH\x00R\ncloseStdinB\x07\n\x05input\"i\n\x0bRunResponse\x12\x18\n\x06stdout\x18\x01 \x01(\x0cH\x00R\x06stdout\x12\x18\n\x06stderr\x18\x02 \x01(\x0cH\x00R\x06stderr\x12\x1d\n\texit_code\x18\x03 \x01(\x05H\x00R\x08\x65xitCodeB\x07\n\x05\x65vent2\xd9\x01\n\x0b\x45xecService\x12;\n\x04\x45xec\x12\x18.codewire.v1.ExecRequest\x1a\x19.codewire.v1.ExecResponse\x12O\n\nStreamExec\x12\x1e.codewire.v1.StreamExecRequest\x1a\x1f.codewire.v1.StreamExecResponse0\x01\x12<\n\x03Run\x12\x17.codewire.v1.RunRequest\x1a\x18.codewire.v1.RunResponse(\x01\x30\x01\x42\xac\x01\n\x0f\x63om.codewire.v1B\tExecProtoP\x01ZAgithub.com/codewiresh/codewire/libs/gen-go/codewire/v1;codewirev1\xa2\x02\x03\x43XX\xaa\x02\x0b\x43odewire.V1\xca\x02\x0b\x43odewire\\V1\xe2\x02\x17\x43odewire\\V1\\GPBMetadata\xea\x02\x0c\x43odewire::V1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -47,27 +47,27 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_RUNSTART'].fields_by_name['env']._loaded_options = None
   _globals['_RUNSTART'].fields_by_name['env']._serialized_options = b'\200\001\001'
   _globals['_EXECREQUEST']._serialized_start=101
-  _globals['_EXECREQUEST']._serialized_end=402
-  _globals['_EXECREQUEST_ENVENTRY']._serialized_start=348
-  _globals['_EXECREQUEST_ENVENTRY']._serialized_end=402
-  _globals['_EXECRESPONSE']._serialized_start=404
-  _globals['_EXECRESPONSE']._serialized_end=495
-  _globals['_STREAMEXECREQUEST']._serialized_start=498
-  _globals['_STREAMEXECREQUEST']._serialized_end=758
-  _globals['_STREAMEXECREQUEST_ENVENTRY']._serialized_start=348
-  _globals['_STREAMEXECREQUEST_ENVENTRY']._serialized_end=402
-  _globals['_STREAMEXECRESPONSE']._serialized_start=760
-  _globals['_STREAMEXECRESPONSE']._serialized_end=872
-  _globals['_RUNSTART']._serialized_start=875
-  _globals['_RUNSTART']._serialized_end=1271
-  _globals['_RUNSTART_ENVENTRY']._serialized_start=348
-  _globals['_RUNSTART_ENVENTRY']._serialized_end=402
-  _globals['_RUNRESIZE']._serialized_start=1273
-  _globals['_RUNRESIZE']._serialized_end=1330
-  _globals['_RUNREQUEST']._serialized_start=1333
-  _globals['_RUNREQUEST']._serialized_end=1534
-  _globals['_RUNRESPONSE']._serialized_start=1536
-  _globals['_RUNRESPONSE']._serialized_end=1641
-  _globals['_EXECSERVICE']._serialized_start=1644
-  _globals['_EXECSERVICE']._serialized_end=1861
+  _globals['_EXECREQUEST']._serialized_end=422
+  _globals['_EXECREQUEST_ENVENTRY']._serialized_start=368
+  _globals['_EXECREQUEST_ENVENTRY']._serialized_end=422
+  _globals['_EXECRESPONSE']._serialized_start=424
+  _globals['_EXECRESPONSE']._serialized_end=515
+  _globals['_STREAMEXECREQUEST']._serialized_start=518
+  _globals['_STREAMEXECREQUEST']._serialized_end=798
+  _globals['_STREAMEXECREQUEST_ENVENTRY']._serialized_start=368
+  _globals['_STREAMEXECREQUEST_ENVENTRY']._serialized_end=422
+  _globals['_STREAMEXECRESPONSE']._serialized_start=800
+  _globals['_STREAMEXECRESPONSE']._serialized_end=912
+  _globals['_RUNSTART']._serialized_start=915
+  _globals['_RUNSTART']._serialized_end=1331
+  _globals['_RUNSTART_ENVENTRY']._serialized_start=368
+  _globals['_RUNSTART_ENVENTRY']._serialized_end=422
+  _globals['_RUNRESIZE']._serialized_start=1333
+  _globals['_RUNRESIZE']._serialized_end=1390
+  _globals['_RUNREQUEST']._serialized_start=1393
+  _globals['_RUNREQUEST']._serialized_end=1594
+  _globals['_RUNRESPONSE']._serialized_start=1596
+  _globals['_RUNRESPONSE']._serialized_end=1701
+  _globals['_EXECSERVICE']._serialized_start=1704
+  _globals['_EXECSERVICE']._serialized_end=1921
 # @@protoc_insertion_point(module_scope)

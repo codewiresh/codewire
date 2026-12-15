@@ -90,6 +90,7 @@ pub async fn exec_mesh_peer_command(
         command: request.command.clone(),
         working_dir: request.working_dir.clone(),
         env: Vec::new(),
+        user: String::new(),
         allocate_tty: false,
         term: String::new(),
         columns: 0,

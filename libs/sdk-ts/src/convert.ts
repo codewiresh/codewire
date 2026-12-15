@@ -1283,6 +1283,7 @@ export function toProtoExecRequest(orgId: string, environmentId: string, body: E
     workingDir: body.working_dir ?? "",
     env: body.env ? { ...body.env } : {},
     timeout,
+    user: body.user ?? "",
   };
 }
 

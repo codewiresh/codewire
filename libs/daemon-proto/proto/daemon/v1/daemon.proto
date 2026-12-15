@@ -747,6 +747,7 @@ message ExecStartRequest {
   repeated string command = 1;
   string working_dir = 2;
   repeated string env = 3 [debug_redact = true];
+  string user = 4;
 }
 
 message PtyStartRequest {
@@ -756,6 +757,7 @@ message PtyStartRequest {
   string term = 4;
   int32 width = 5;
   int32 height = 6;
+  string user = 7;
 }
 
 message ResizeRequest {

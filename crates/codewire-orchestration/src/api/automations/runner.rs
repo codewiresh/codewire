@@ -622,6 +622,7 @@ impl AutomationSandboxBackend for PlatformSandboxBackend {
             command,
             working_dir,
             env: Vec::new(),
+            user: String::new(),
             allocate_tty: false,
             term: String::new(),
             columns: 0,

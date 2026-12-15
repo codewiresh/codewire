@@ -35,9 +35,33 @@ impl PreparedProcess {
         width: u16,
         height: u16,
     ) -> io::Result<Self> {
+        Self::prepare_configured_for_user(
+            (config, bridge),
+            ExecUser::Default,
+            command,
+            working_directory,
+            environment,
+            terminal,
+            width,
+            height,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_configured_for_user(
+        (config, bridge): (&Config, &CredentialBridge),
+        user: ExecUser,
+        command: &[String],
+        working_directory: &str,
+        environment: &crate::env::ProcessEnvironment,
+        terminal: bool,
+        width: u16,
+        height: u16,
+    ) -> io::Result<Self> {
         let Some(projection) = config.launch_projection.as_ref() else {
-            return Self::prepare(
+            return Self::prepare_for_user(
                 &config.process_execution,
+                user,
                 command,
                 working_directory,
                 &environment.entries,
@@ -69,14 +93,15 @@ impl PreparedProcess {
                 }
                 runc.process_wrapper.push("--projection-fd=3".into());
             }
-            ProcessExecution::Native => {
+            ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => {
                 let native = projection.native.as_ref().ok_or_else(denied)?;
                 validate_native_helper(&native.helper_path)?;
                 validate_process_directory(&native.process_directory)?;
             }
         }
-        let mut prepared = Self::prepare(
+        let mut prepared = Self::prepare_for_user(
             &execution,
+            user,
             command,
             working_directory,
             &environment.entries,
@@ -86,7 +111,7 @@ impl PreparedProcess {
         )?;
         let socket = match (&execution, prepared.pending_process_spec.as_ref()) {
             (ProcessExecution::Runc(_), Some(spec)) => spec.with_extension("sock"),
-            (ProcessExecution::Native, None) => {
+            (ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_), None) => {
                 let native = projection.native.as_ref().ok_or_else(denied)?;
                 let socket = native
                     .process_directory

@@ -571,6 +571,7 @@ class SandboxCommands:
         on_stderr: Callable[[str], Any] | None = None,
         background: Literal[True],
         stdin: str | bytes | None = None,
+        user: str | None = None,
         check: bool = False,
     ) -> CommandHandle: ...
 
@@ -586,6 +587,7 @@ class SandboxCommands:
         on_stderr: Callable[[str], Any] | None = None,
         background: Literal[False] = False,
         stdin: str | bytes | None = None,
+        user: str | None = None,
         check: bool = False,
     ) -> CommandResult: ...
 
@@ -600,6 +602,7 @@ class SandboxCommands:
         on_stderr: Callable[[str], Any] | None = None,
         background: bool = False,
         stdin: str | bytes | None = None,
+        user: str | None = None,
         check: bool = False,
     ) -> CommandResult | CommandHandle:
         argv = _normalize_command(cmd)
@@ -608,6 +611,8 @@ class SandboxCommands:
                 raise ValueError("codewire: timeout must be a positive number of seconds")
 
         if background:
+            if user:
+                raise ValueError("codewire: user is not supported for background sessions")
             return self._launch_background(
                 argv,
                 cwd=cwd,
@@ -626,6 +631,7 @@ class SandboxCommands:
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
                 stdin=stdin,
+                user=user,
                 check=check,
             )
         if on_stdout is not None or on_stderr is not None:
@@ -637,6 +643,7 @@ class SandboxCommands:
                 timeout=timeout,
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
+                user=user,
                 check=check,
             )
         return self._run_unary(
@@ -645,6 +652,7 @@ class SandboxCommands:
             cwd=cwd,
             env=env,
             timeout=timeout,
+            user=user,
             check=check,
         )
 
@@ -685,6 +693,7 @@ class SandboxCommands:
         cwd: str | None,
         env: Mapping[str, str] | None,
         timeout: float | None,
+        user: str | None,
         check: bool,
     ) -> CommandResult:
         request = ExecRequest(
@@ -692,6 +701,7 @@ class SandboxCommands:
             environment_id=self._environment_id,
             command=argv,
             working_dir=cwd or "",
+            user=user or "",
         )
         if env is not None:
             request.env.update(env)
@@ -722,6 +732,7 @@ class SandboxCommands:
         timeout: float | None,
         on_stdout: Callable[[str], Any] | None,
         on_stderr: Callable[[str], Any] | None,
+        user: str | None,
         check: bool,
     ) -> CommandResult:
         request = StreamExecRequest(
@@ -729,6 +740,7 @@ class SandboxCommands:
             environment_id=self._environment_id,
             command=argv,
             working_dir=cwd or "",
+            user=user or "",
         )
         if env is not None:
             request.env.update(env)
@@ -774,6 +786,7 @@ class SandboxCommands:
         on_stdout: Callable[[str], Any] | None,
         on_stderr: Callable[[str], Any] | None,
         stdin: str | bytes,
+        user: str | None,
         check: bool,
     ) -> CommandResult:
         stdin_bytes = _to_bytes(stdin)
@@ -786,6 +799,7 @@ class SandboxCommands:
                 command=argv,
                 working_dir=cwd or "",
                 allocate_tty=False,
+                user=user or "",
             )
             if env is not None:
                 start.env.update(env)

@@ -185,6 +185,7 @@ mod native {
             command,
             working_dir: harness.workspace_root().to_string_lossy().into_owned(),
             env: Vec::new(),
+            user: String::new(),
             allocate_tty: pty,
             term: if pty {
                 "xterm-256color".into()

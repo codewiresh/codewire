@@ -375,6 +375,7 @@ export interface ExecRequest {
   command?: string[];
   env?: { [key: string]: string };
   timeout?: number;
+  user?: string;
   working_dir?: string;
 }
 

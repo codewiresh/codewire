@@ -61,7 +61,7 @@ pub(crate) enum SystemdEnvTarget {
 impl SystemdEnvTarget {
     pub(crate) fn for_config(config: &Config) -> Self {
         match &config.process_execution {
-            ProcessExecution::Native => {
+            ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => {
                 let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
                     .filter(|value| !value.is_empty())
                     .map(PathBuf::from)

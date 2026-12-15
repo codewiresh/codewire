@@ -46,6 +46,7 @@ export interface StreamExecOptions {
   timeoutSeconds?: number;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
+  user?: string;
 }
 
 export async function runStreamExec(
@@ -70,6 +71,7 @@ export async function runStreamExec(
       command: [...command],
       workingDir: options.cwd ?? "",
       env: options.env ? { ...options.env } : {},
+      user: options.user ?? "",
     },
     callOptions,
   )) {
@@ -117,6 +119,7 @@ export async function execEnvironment(
           cwd: request.working_dir,
           env: request.env,
           timeoutSeconds: request.timeout,
+          user: request.user,
         },
       );
       return {

@@ -152,6 +152,8 @@ export interface CommandRunOptions {
   background?: boolean;
   /** Standard input to deliver to the command. */
   stdin?: string | Uint8Array;
+  /** Optional OS user to run the command as (e.g. `"root"`). Empty defaults to the workspace user (`uid=1000`). */
+  user?: string;
   /** Throw `CommandExitError` when the command exits with a non-zero exit code. */
   check?: boolean;
 }
@@ -704,6 +706,9 @@ export class SandboxCommands {
     }
 
     if (opts.background) {
+      if (opts.user) {
+        throw new Error("codewire: user is not supported for background sessions");
+      }
       return this.launchBackground(argv, opts);
     }
     if (opts.stdin !== undefined) {
@@ -767,6 +772,7 @@ export class SandboxCommands {
           timeout: opts.timeout !== undefined
             ? { seconds: BigInt(Math.ceil(opts.timeout)), nanos: 0 }
             : undefined,
+          user: opts.user ?? "",
         },
         callOptions,
       );
@@ -798,6 +804,7 @@ export class SandboxCommands {
           timeoutSeconds: opts.timeout,
           onStdout: opts.onStdout,
           onStderr: opts.onStderr,
+          user: opts.user,
         },
       );
       return checkCommandResult(result, originalCmd, opts.check);
@@ -832,6 +839,7 @@ export class SandboxCommands {
             term: "",
             columns: 0,
             rows: 0,
+            user: opts.user ?? "",
           },
         },
       });

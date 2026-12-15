@@ -15,6 +15,7 @@ use crate::env::is_internal_environment_name;
 
 #[cfg(target_os = "linux")]
 mod bootstrap;
+pub mod hosted_root_exec;
 mod projection;
 #[cfg(target_os = "linux")]
 pub(crate) use bootstrap::StartupProjectionIngress;
@@ -22,6 +23,7 @@ pub(crate) use bootstrap::StartupProjectionIngress;
 pub use bootstrap::{BOOTSTRAP_FINISH, BOOTSTRAP_PROJECTION_SOCKET_NAME, BootstrapPhase};
 #[cfg(target_os = "linux")]
 pub use codewire_workload_secrets::launcher::run_environment_launcher;
+pub use hosted_root_exec::HostedRootExec;
 use projection::LaunchRendezvous;
 
 /// Own the PTY child during launch awaits, before its normal monitor exists.
@@ -87,9 +89,30 @@ impl Drop for PtyLaunchGuard {
 
 const MAX_PROCESS_SPEC_BYTES: usize = 1024 * 1024;
 
+/// Requested OS user for a single exec/PTY session (#7875).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExecUser {
+    #[default]
+    Default,
+    Root,
+}
+
+impl ExecUser {
+    pub fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            "" => Ok(Self::Default),
+            "root" => Ok(Self::Root),
+            _ => Err(invalid_input(
+                "unsupported exec user; expected empty or \"root\"",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessExecution {
     Native,
+    NativeWithRootExec(Box<HostedRootExec>),
     Runc(Box<RuncExecution>),
 }
 
@@ -152,14 +175,14 @@ impl ProcessExecution {
     /// same path where the daemon runs in the workload's own filesystem.
     pub fn workload_path(&self, path: &str) -> PathBuf {
         match self {
-            Self::Native => PathBuf::from(path),
+            Self::Native | Self::NativeWithRootExec(_) => PathBuf::from(path),
             Self::Runc(config) => config.workload_root.join(path.trim_start_matches('/')),
         }
     }
 
     pub fn default_shell(&self, native: impl FnOnce() -> String) -> String {
         match self {
-            Self::Native => native(),
+            Self::Native | Self::NativeWithRootExec(_) => native(),
             Self::Runc(config) => config.default_shell.clone(),
         }
     }
@@ -169,7 +192,7 @@ impl ProcessExecution {
         native: impl IntoIterator<Item = (String, String)>,
     ) -> Vec<(String, String)> {
         match self {
-            Self::Native => native.into_iter().collect(),
+            Self::Native | Self::NativeWithRootExec(_) => native.into_iter().collect(),
             Self::Runc(config) => config
                 .base_environment
                 .iter()
@@ -228,21 +251,59 @@ impl PreparedProcess {
         width: u16,
         height: u16,
     ) -> io::Result<Self> {
+        Self::prepare_for_user(
+            execution,
+            ExecUser::Default,
+            command,
+            working_directory,
+            environment,
+            terminal,
+            width,
+            height,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_for_user(
+        execution: &ProcessExecution,
+        user: ExecUser,
+        command: &[String],
+        working_directory: &str,
+        environment: &[String],
+        terminal: bool,
+        width: u16,
+        height: u16,
+    ) -> io::Result<Self> {
         if command.is_empty() || command[0].is_empty() {
             return Err(invalid_input("process command is empty"));
         }
         match execution {
-            ProcessExecution::Native => Ok(Self {
-                program: OsString::from(&command[0]),
-                arguments: command[1..].iter().map(OsString::from).collect(),
-                current_directory: PathBuf::from(working_directory),
-                environment: split_environment(environment),
-                pending_process_spec: None,
-                launch: None,
-                launch_committed: Default::default(),
-            }),
+            ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => {
+                if user == ExecUser::Root {
+                    #[cfg(unix)]
+                    let already_root = unsafe { libc::geteuid() } == 0;
+                    #[cfg(not(unix))]
+                    let already_root = false;
+                    if !already_root {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "root execution is not available in this environment",
+                        ));
+                    }
+                }
+                Ok(Self {
+                    program: OsString::from(&command[0]),
+                    arguments: command[1..].iter().map(OsString::from).collect(),
+                    current_directory: PathBuf::from(working_directory),
+                    environment: split_environment(environment),
+                    pending_process_spec: None,
+                    launch: None,
+                    launch_committed: Default::default(),
+                })
+            }
             ProcessExecution::Runc(config) => prepare_runc(
                 config,
+                user,
                 command,
                 working_directory,
                 environment,
@@ -351,8 +412,10 @@ impl Drop for PreparedProcess {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_runc(
     config: &RuncExecution,
+    user: ExecUser,
     command: &[String],
     working_directory: &str,
     environment: &[String],
@@ -368,14 +431,30 @@ fn prepare_runc(
     }
     let mut args = config.process_wrapper.clone();
     args.extend_from_slice(command);
+    let (process_user, capabilities, no_new_privileges) = match user {
+        ExecUser::Default => (
+            ProcessUser {
+                uid: config.uid,
+                gid: config.gid,
+                additional_gids: config.additional_gids.clone(),
+            },
+            ProcessCapabilities::for_workload(config.workload_may_become_root),
+            !config.workload_may_become_root,
+        ),
+        ExecUser::Root => (
+            ProcessUser {
+                uid: 0,
+                gid: 0,
+                additional_gids: Vec::new(),
+            },
+            ProcessCapabilities::for_root(),
+            false,
+        ),
+    };
     let process_spec = RuncProcessSpec {
         terminal,
         console_size: terminal.then_some(ConsoleSize { height, width }),
-        user: ProcessUser {
-            uid: config.uid,
-            gid: config.gid,
-            additional_gids: config.additional_gids.clone(),
-        },
+        user: process_user,
         args,
         env: environment
             .iter()
@@ -383,8 +462,8 @@ fn prepare_runc(
             .cloned()
             .collect(),
         cwd: working_directory.to_owned(),
-        capabilities: ProcessCapabilities::for_workload(config.workload_may_become_root),
-        no_new_privileges: !config.workload_may_become_root,
+        capabilities,
+        no_new_privileges,
     };
     let bytes = serde_json::to_vec(&process_spec)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -553,6 +632,19 @@ impl ProcessCapabilities {
         };
         Self {
             bounding,
+            ..Self::default()
+        }
+    }
+
+    /// Capabilities for opt-in `user="root"` execution inside a VM workload
+    /// container: bounded to [`WORKLOAD_ROOT_CAPABILITIES`] (never includes
+    /// `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`).
+    fn for_root() -> Self {
+        let caps = WORKLOAD_ROOT_CAPABILITIES.map(str::to_owned).to_vec();
+        Self {
+            bounding: caps.clone(),
+            effective: caps.clone(),
+            permitted: caps,
             ..Self::default()
         }
     }
@@ -902,5 +994,163 @@ mod tests {
             }
             assert_eq!(value["user"]["uid"], 1000);
         }
+    }
+
+    #[test]
+    fn exec_user_parse_accepts_empty_and_root_only() {
+        assert_eq!(ExecUser::parse("").unwrap(), ExecUser::Default);
+        assert_eq!(ExecUser::parse("root").unwrap(), ExecUser::Root);
+        for invalid in ["codewire", "0", "ROOT", "nobody", "root "] {
+            let err = ExecUser::parse(invalid).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn runc_root_exec_sets_uid_zero_and_root_capabilities() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let execution = ProcessExecution::Runc(Box::new(RuncExecution {
+            helper_path: PathBuf::from("/init"),
+            process_directory: directory.path().to_owned(),
+            container_id: "codewire-workspace".into(),
+            process_wrapper: vec!["/run/codewire-runtime/init".into(), "workspace-exec".into()],
+            default_shell: "/bin/sh".into(),
+            base_environment: Vec::new(),
+            uid: 1000,
+            gid: 1000,
+            additional_gids: vec![1000],
+            network_namespace: "/run/codewire/netns/workspace".into(),
+            workload_may_become_root: false,
+            workload_root: "/generation/merged".into(),
+        }));
+
+        let root_prepared = PreparedProcess::prepare_for_user(
+            &execution,
+            ExecUser::Root,
+            &["/bin/sh".into(), "-c".into(), "mkdir -p /logs/agent".into()],
+            "/workspace",
+            &["HOME=/root".into(), "USER=root".into()],
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let spec_path = root_prepared.pending_process_spec.as_ref().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(spec_path).unwrap()).unwrap();
+        assert_eq!(value["user"]["uid"], 0);
+        assert_eq!(value["user"]["gid"], 0);
+        assert!(value["user"].get("additionalGids").is_none());
+        assert_eq!(value["noNewPrivileges"], false);
+        for set in ["bounding", "effective", "permitted"] {
+            assert_eq!(
+                value["capabilities"][set],
+                serde_json::json!(WORKLOAD_ROOT_CAPABILITIES),
+                "{set}"
+            );
+        }
+        assert_eq!(value["capabilities"]["inheritable"], serde_json::json!([]));
+        assert_eq!(value["capabilities"]["ambient"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn native_root_exec_refused_without_relay_when_non_root() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let err = PreparedProcess::prepare_for_user(
+            &ProcessExecution::Native,
+            ExecUser::Root,
+            &["/bin/id".into()],
+            "/",
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn hosted_root_exec_child_roundtrip_over_unix_socket() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("exec.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let expected_token = "a".repeat(64);
+        let server_token = expected_token.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (req, [stdin_fd, stdout_fd, stderr_fd]) =
+                hosted_root_exec::recv_request_with_fds(&stream).unwrap();
+            assert_eq!(req.token, server_token);
+            assert_eq!(req.command, vec!["echo", "hi"]);
+            assert_eq!(req.working_dir, "/workspace");
+
+            let started = format!(
+                "{}\n",
+                serde_json::to_string(&hosted_root_exec::RootExecReply::Started).unwrap()
+            );
+            stream.write_all(started.as_bytes()).unwrap();
+
+            let mut stdin_file = fs::File::from(stdin_fd);
+            let mut input = String::new();
+            stdin_file.read_to_string(&mut input).unwrap();
+
+            let mut stdout_file = fs::File::from(stdout_fd);
+            write!(stdout_file, "out:{input}").unwrap();
+            drop(stdout_file);
+
+            let mut stderr_file = fs::File::from(stderr_fd);
+            stderr_file.write_all(b"err:ok").unwrap();
+            drop(stderr_file);
+
+            let exit = format!(
+                "{}\n",
+                serde_json::to_string(&hosted_root_exec::RootExecReply::Exit { code: 7 }).unwrap()
+            );
+            stream.write_all(exit.as_bytes()).unwrap();
+        });
+
+        let relay = HostedRootExec {
+            socket_path: sock_path,
+            token: expected_token,
+        };
+        assert!(!format!("{relay:?}").contains(&"a".repeat(64)));
+
+        let mut child = hosted_root_exec::HostedRootExecChild::spawn(
+            &relay,
+            &["echo".into(), "hi".into()],
+            "/workspace",
+            &["HOME=/root".into()],
+        )
+        .await
+        .unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"hello-root").await.unwrap();
+        stdin.shutdown().await.unwrap();
+        drop(stdin);
+
+        let mut stdout = child.stdout.take().unwrap();
+        let mut out_buf = String::new();
+        stdout.read_to_string(&mut out_buf).await.unwrap();
+
+        let mut stderr = child.stderr.take().unwrap();
+        let mut err_buf = String::new();
+        stderr.read_to_string(&mut err_buf).await.unwrap();
+
+        let code = child.wait().await.unwrap();
+        server.join().unwrap();
+
+        assert_eq!(out_buf, "out:hello-root");
+        assert_eq!(err_buf, "err:ok");
+        assert_eq!(code, 7);
     }
 }
