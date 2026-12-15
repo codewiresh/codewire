@@ -2929,7 +2929,13 @@ impl LogsOutputFilter {
                     render_agent_stream_event(&buffered, &mut self.in_delta, &mut out);
                     self.at_line_start = byte == b'\n';
                 }
-            } else if self.at_line_start && byte == AGENT_STREAM_EVENT_PREFIX[0] {
+            } else if byte == AGENT_STREAM_EVENT_PREFIX[0] {
+                // Stdout (`\x1eCW_AGENT_V1 ...`) and stderr can interleave
+                // mid-line in the merged session output stream; start a fresh
+                // line before buffering the sentinel record.
+                if !self.at_line_start {
+                    out.push(b'\n');
+                }
                 self.pending.push(byte);
                 self.at_line_start = false;
             } else {

@@ -881,6 +881,7 @@ fn logs_output_filter_renders_managed_agent_events_across_chunks_and_strips_ansi
         b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"usage\",\"used\":100,\"size\":2000}\n",
         b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"m1\",\"text\":\"Hello \"}\n",
         b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"m1\",\"text\":\"world\"}\r\n",
+        b"cw agent driver: says: ok\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"delta\",\"msg\":\"m1\",\"text\":\"!\"}\n",
         b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"tool_start\",\"msg\":\"m1\",\"id\":\"t1\",\"kind\":\"run\",\"label\":\"Ran cargo test\"}\n",
         b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"tool_end\",\"msg\":\"m1\",\"id\":\"t1\",\"ok\":true,\"summary\":\"ok\"}\n",
         b"\x1eCW_AGENT_V1 {\"v\":1,\"t\":\"tool_end\",\"msg\":\"m1\",\"id\":\"t2\",\"label\":\"Ran build\",\"ok\":false,\"summary\":\"exit 1\"}\n",
@@ -893,7 +894,7 @@ fn logs_output_filter_renders_managed_agent_events_across_chunks_and_strips_ansi
     let text = String::from_utf8(rendered).expect("utf-8");
     assert_eq!(
         text,
-        "cw agent driver: ready\nHello world\n[tool] Ran cargo test\n[tool error] Ran build: exit 1\n"
+        "cw agent driver: ready\nHello world\ncw agent driver: says: ok\n!\n[tool] Ran cargo test\n[tool error] Ran build: exit 1\n"
     );
 }
 
