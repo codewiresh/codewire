@@ -219,11 +219,11 @@ async fn forward_request<S: IdentityTokenSource>(
 ) -> Response {
     let method = req.method().clone();
     if state.config.read_only {
-        if !matches!(method, Method::GET | Method::HEAD) {
+        if !matches!(method, Method::GET | Method::HEAD) && method.as_str() != "PROPFIND" {
             return StatusCode::FORBIDDEN.into_response();
         }
     } else if !matches!(method, Method::GET | Method::HEAD | Method::PUT)
-        && method.as_str() != "MKCOL"
+        && !matches!(method.as_str(), "MKCOL" | "PROPFIND")
     {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }

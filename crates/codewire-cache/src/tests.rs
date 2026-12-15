@@ -555,3 +555,72 @@ async fn security_boundaries_cross_org_alg_none_cas_mismatch_and_policy_revocati
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn webdav_propfind_returns_207_collection_for_sccache() -> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+    let jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (status, tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt })).await?;
+    assert_eq!(status, StatusCode::OK);
+    let bearer = format!("Bearer {}", tok["token"].as_str().expect("token"));
+
+    // Root PROPFIND returns 207 Multi-Status with collection + getlastmodified.
+    let root_req = Request::builder()
+        .method("PROPFIND")
+        .uri("/v1/webdav/")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())?;
+    let root_resp = h.app.clone().oneshot(root_req).await?;
+    assert_eq!(root_resp.status(), StatusCode::MULTI_STATUS);
+    let root_xml = String::from_utf8(root_resp.into_body().collect().await?.to_bytes().to_vec())?;
+    assert!(root_xml.contains("<D:href>/v1/webdav/</D:href>"));
+    assert!(root_xml.contains("<D:collection/>"));
+    assert!(root_xml.contains("<D:getlastmodified>"));
+
+    // Nested directory PROPFIND returns 207 Multi-Status with normalized href.
+    let dir_req = Request::builder()
+        .method("PROPFIND")
+        .uri("/v1/webdav/a/b/c/")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())?;
+    let dir_resp = h.app.clone().oneshot(dir_req).await?;
+    assert_eq!(dir_resp.status(), StatusCode::MULTI_STATUS);
+    let dir_xml = String::from_utf8(dir_resp.into_body().collect().await?.to_bytes().to_vec())?;
+    assert!(dir_xml.contains("<D:href>/v1/webdav/a/b/c/</D:href>"));
+
+    // Traversal on PROPFIND is rejected with 400.
+    let bad_req = Request::builder()
+        .method("PROPFIND")
+        .uri("/v1/webdav/a/../../escape")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(bad_req).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Unauthenticated PROPFIND is rejected with 401.
+    let unauth_req = Request::builder()
+        .method("PROPFIND")
+        .uri("/v1/webdav/")
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(unauth_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}

@@ -131,6 +131,41 @@ async fn read_bounded_body(body: Body, max_bytes: u64) -> Result<Bytes, StatusCo
     Ok(Bytes::from(buf))
 }
 
+fn webdav_propfind_collection_response(href: &str) -> Response {
+    let mut escaped = String::with_capacity(href.len());
+    for ch in href.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:multistatus xmlns:D=\"DAV:\">\
+<D:response>\
+<D:href>{escaped}</D:href>\
+<D:propstat>\
+<D:prop>\
+<D:resourcetype><D:collection/></D:resourcetype>\
+<D:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT</D:getlastmodified>\
+</D:prop>\
+<D:status>HTTP/1.1 200 OK</D:status>\
+</D:propstat>\
+</D:response>\
+</D:multistatus>"
+    );
+    (
+        StatusCode::MULTI_STATUS,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
 async fn handle_webdav_root(
     State(state): State<Arc<CacheAppState>>,
     method: Method,
@@ -140,6 +175,10 @@ async fn handle_webdav_root(
         Ok(claims) => claims,
         Err(status) => return status.into_response(),
     };
+
+    if method.as_str() == "PROPFIND" {
+        return webdav_propfind_collection_response("/v1/webdav/");
+    }
 
     if method.as_str() == "MKCOL" {
         if claims.write_scope.is_none() {
@@ -168,6 +207,17 @@ async fn handle_webdav(
             return StatusCode::FORBIDDEN.into_response();
         }
         return StatusCode::CREATED.into_response();
+    }
+
+    if method.as_str() == "PROPFIND" {
+        let trimmed = raw_path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return webdav_propfind_collection_response("/v1/webdav/");
+        }
+        let Ok(norm_path) = normalize_webdav_path(trimmed) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return webdav_propfind_collection_response(&format!("/v1/webdav/{norm_path}/"));
     }
 
     let Ok(norm_path) = normalize_webdav_path(&raw_path) else {
