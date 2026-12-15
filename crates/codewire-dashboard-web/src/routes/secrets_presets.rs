@@ -15,7 +15,8 @@ use crate::{
     environment_drafts::DraftReturn,
     response::{HTMX_REQUEST, login_redirect, render_page, render_template},
     routes::organization_governance::{
-        action_context, connect_page_error, get_context, mutation_redirect, valid_identifier,
+        action_context, connect_page_error, get_context_without_rail, mutation_redirect,
+        valid_identifier,
     },
     secrets_presets_connect::{self, SecretBucket},
     security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
@@ -51,7 +52,7 @@ pub(super) async fn secrets_page(
     let draft = secret_draft(raw.as_deref());
     let continuation = secret_navigation_path(secrets_path(&slug), &draft);
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
@@ -90,7 +91,7 @@ pub(super) async fn secret_bucket_page(
     let draft = secret_draft(raw.as_deref());
     let continuation = secret_navigation_path(secret_bucket_path(&slug, &bucket), &draft);
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };

@@ -269,7 +269,7 @@ async fn personal_context_discards_inaccessible_orgs_but_never_authentication_fa
         assert_eq!(view.settings_url, "/settings/");
         assert_eq!(source.calls("/ListEnvironments"), 0);
     }
-    for case in [2, 3, 5] {
+    for case in [2, 3] {
         source.organizations.store(case, Ordering::SeqCst);
         assert!(
             super::super::dashboard::personal_settings_shell_view(&state, &headers, "allowed")
@@ -278,10 +278,13 @@ async fn personal_context_discards_inaccessible_orgs_but_never_authentication_fa
         );
     }
     source.organizations.store(4, Ordering::SeqCst);
+    source.reset();
     let view = super::super::dashboard::personal_settings_shell_view(&state, &headers, "allowed")
         .await
         .unwrap();
     assert_eq!(view.selected_organization_slug, "allowed");
+    assert!(view.sandbox_rail_loading);
+    assert_eq!(source.calls("/ListEnvironments"), 0);
     server.abort();
 }
 

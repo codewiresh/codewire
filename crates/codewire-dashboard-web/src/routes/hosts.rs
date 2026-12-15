@@ -14,7 +14,7 @@ use connectrpc::ErrorCode;
 use crate::{
     hosts_connect, organization_connect,
     response::render_page,
-    routes::organization_governance::{connect_page_error, get_context},
+    routes::organization_governance::{connect_page_error, get_context_without_rail},
     state::AppState,
     templates::HostsTemplate,
 };
@@ -26,7 +26,7 @@ pub(super) async fn page(
 ) -> Response {
     let continuation = format!("/{slug}/hosts/");
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };

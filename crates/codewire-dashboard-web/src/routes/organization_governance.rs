@@ -55,11 +55,13 @@ pub(super) async fn members_page(
     headers: HeaderMap,
 ) -> Response {
     let continuation = members_path(&slug);
+    let mut timing = crate::server_timing::ServerTiming::start();
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
+    timing.mark("shell");
     let (members, invitations) = match organization_connect::members(
         &state,
         cookie,
@@ -71,6 +73,7 @@ pub(super) async fn members_page(
         Ok(data) => data,
         Err(error) => return connect_page_error(error, &continuation, &headers),
     };
+    timing.mark("reads");
     let token = page_csrf_token(&headers);
     let page = MembersPageView {
         members,
@@ -83,7 +86,7 @@ pub(super) async fn members_page(
         message: members_message(&query.message).to_owned(),
         error: members_error(&query.error).to_owned(),
     };
-    with_csrf_cookie(
+    let mut response = with_csrf_cookie(
         render_page(OrganizationMembersTemplate {
             view: &dashboard,
             organization: &organization,
@@ -91,7 +94,9 @@ pub(super) async fn members_page(
             active_tab: "members",
         }),
         csrf_cookie(&state.public_origin, &token),
-    )
+    );
+    timing.apply(&mut response);
+    response
 }
 
 pub(super) async fn invite_member(
@@ -355,15 +360,18 @@ pub(super) async fn api_keys_page(
     headers: HeaderMap,
 ) -> Response {
     let continuation = api_keys_path(&slug);
+    let mut timing = crate::server_timing::ServerTiming::start();
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
+    timing.mark("shell");
     let keys = match organization_connect::api_keys(&state, cookie, &organization.id).await {
         Ok(keys) => keys,
         Err(error) => return connect_page_error(error, &continuation, &headers),
     };
+    timing.mark("reads");
     let token = page_csrf_token(&headers);
     let page = ApiKeysPageView {
         keys,
@@ -379,7 +387,7 @@ pub(super) async fn api_keys_page(
         message: api_keys_message(&query.message).to_owned(),
         error: api_keys_error(&query.error).to_owned(),
     };
-    with_csrf_cookie(
+    let mut response = with_csrf_cookie(
         render_page(OrganizationApiKeysTemplate {
             view: &dashboard,
             organization: &organization,
@@ -387,7 +395,9 @@ pub(super) async fn api_keys_page(
             active_tab: "api-keys",
         }),
         csrf_cookie(&state.public_origin, &token),
-    )
+    );
+    timing.apply(&mut response);
+    response
 }
 
 pub(super) async fn create_api_key(
@@ -634,6 +644,9 @@ pub(super) async fn get_context_without_rail(
     Ok((dashboard, organization, cookie))
 }
 
+/// Authority for a form mutation without blocking on the unrelated Sandbox
+/// inventory; any in-place validation re-render hydrates the sidebar rail from
+/// SWR cache and refreshes it asynchronously.
 #[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
 pub(super) async fn action_context(
     state: &AppState,
@@ -642,10 +655,7 @@ pub(super) async fn action_context(
     csrf: &str,
     continuation: String,
 ) -> Result<(DashboardView, OrganizationContext, HeaderValue), Response> {
-    if !request_has_same_origin(headers, &state.public_origin) || !valid_csrf_token(headers, csrf) {
-        return Err(error_page(WebError::CsrfRejected));
-    }
-    get_context(state, headers, slug, &continuation).await
+    action_context_without_rail(state, headers, slug, csrf, continuation).await
 }
 
 /// Authority for a Create mutation without the unrelated Sandbox inventory.

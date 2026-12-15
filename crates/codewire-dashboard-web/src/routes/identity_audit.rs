@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::organization_governance::{connect_page_error, get_context};
+use super::organization_governance::{connect_page_error, get_context_without_rail};
 use crate::{
     error::WebError,
     response::{error_page, render_page},
@@ -56,11 +56,11 @@ pub(super) async fn page(
         return error_page(WebError::NotFound);
     }
     let path = format!("/{slug}/identity-audit/");
-    let (dashboard, organization, cookie) = match get_context(&state, &headers, &slug, &path).await
-    {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let (dashboard, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &path).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
     if !organization.can_admin {
         return error_page(WebError::Forbidden);
     }

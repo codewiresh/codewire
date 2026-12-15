@@ -879,6 +879,7 @@ async fn render_page(
     } else {
         environments_path(&slug)
     };
+    let mut timing = crate::server_timing::ServerTiming::start();
     // The page shell renders without waiting for inventory: the rail, the
     // Sandbox list and the Create choices load as fragments after it. Only a
     // page that opens one Sandbox's panel, or reports a deletion, reads
@@ -892,6 +893,7 @@ async fn render_page(
         Ok(context) => context,
         Err(response) => return response,
     };
+    timing.mark("shell");
     if canonicalize {
         return redirect(
             format!("/{}/new/{}", organization.slug, draft_return.query()),
@@ -945,7 +947,8 @@ async fn render_page(
         Some(origin) => origin,
         None => return error_page(WebError::BrowserConfigurationUnavailable),
     };
-    with_csrf_cookie(
+    timing.mark("reads");
+    let mut response = with_csrf_cookie(
         render_page_with_connect_origin(
             OrganizationEnvironmentsTemplate {
                 view: &dashboard,
@@ -955,7 +958,9 @@ async fn render_page(
             &websocket_origin,
         ),
         csrf_cookie(&state.public_origin, &token),
-    )
+    );
+    timing.apply(&mut response);
+    response
 }
 
 pub(super) async fn list_fragment(
@@ -965,16 +970,19 @@ pub(super) async fn list_fragment(
     headers: HeaderMap,
 ) -> Response {
     let continuation = environments_path(&slug);
+    let mut timing = crate::server_timing::ServerTiming::start();
     let (dashboard, organization, cookie) =
         match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
+    timing.mark("shell");
     let mut environments =
         match filtered_environments(&state, cookie.clone(), &organization.id, &query).await {
             Ok(environments) => environments,
             Err(error) => return connect_page_error(error, &continuation, &headers),
         };
+    timing.mark("reads");
     for environment in &mut environments {
         apply_confidential_visibility(&state, environment);
         apply_sandbox_visibility_presentation(
@@ -999,14 +1007,17 @@ pub(super) async fn list_fragment(
         None
     };
     environment_connect::mark_credential_attention(&state, cookie, &mut environments).await;
+    timing.mark("attention");
     let page = super::sandbox_rows::list_page(environments, &query, &headers, start);
-    render_template(
+    let mut response = render_template(
         StatusCode::OK,
         EnvironmentListTemplate {
             organization: &organization,
             page: &page,
         },
-    )
+    );
+    timing.apply(&mut response);
+    response
 }
 
 pub(super) async fn rail_fragment(

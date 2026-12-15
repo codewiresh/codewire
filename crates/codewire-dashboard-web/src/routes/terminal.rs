@@ -51,15 +51,18 @@ pub(super) async fn page(
     // `get_context_without_rail` already authenticates the session and enforces
     // two-factor auth, populating `dashboard.account_id` from the server-side
     // identity check.
+    let mut timing = crate::server_timing::ServerTiming::start();
     let (dashboard, organization, cookie) =
         match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
+    timing.mark("shell");
     let (environment, credit) = tokio::join!(
         environment_connect::environment(&state, cookie.clone(), &organization.id, &environment_id),
         crate::billing_connect::credit_facts(&state, cookie.clone(), &organization.id),
     );
+    timing.mark("reads");
     let mut environment = match environment {
         Ok(environment) => environment,
         Err(error) => return connect_page_error(error, &continuation, &headers),
@@ -76,6 +79,7 @@ pub(super) async fn page(
     );
     environment_connect::hydrate_bound_sources(&state, cookie, &organization.id, &mut environment)
         .await;
+    timing.mark("sources");
     let websocket_origin =
         match browser_websocket_origin(&state.public_origin, &state.browser_api_origin) {
             Some(origin) => origin,
@@ -97,7 +101,7 @@ pub(super) async fn page(
     };
     let token = page_csrf_token(&headers);
     let style_nonce = TerminalStyleNonce::new();
-    with_csrf_cookie(
+    let mut response = with_csrf_cookie(
         render_terminal_page(
             TerminalTemplate {
                 confirm_reclone: query.confirm == "reclone"
@@ -116,7 +120,9 @@ pub(super) async fn page(
             &style_nonce,
         ),
         csrf_cookie(&state.public_origin, &token),
-    )
+    );
+    timing.apply(&mut response);
+    response
 }
 
 impl TerminalQuery {

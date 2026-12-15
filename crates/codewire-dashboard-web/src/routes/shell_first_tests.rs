@@ -290,11 +290,12 @@ async fn settings_pages_send_the_session_check_and_organization_read_together() 
     }
 }
 
-/// With a remembered organization, every personal settings page runs its
-/// sidebar `ListEnvironments` read concurrently with its own page reads rather
-/// than waiting for the rail first (#5206).
+/// With a remembered organization, every personal settings page loads its
+/// sidebar rail asynchronously (hydrated from SWR cache) instead of blocking
+/// SSR on org-wide `ListEnvironments`, while still overlapping its own page
+/// reads concurrently (#5206, #7903).
 #[tokio::test]
-async fn personal_settings_pages_overlap_sidebar_rail_with_page_reads() {
+async fn personal_settings_pages_overlap_page_reads_without_listing_environments() {
     use codewire_proto::codewire::{
         console::v1::GetGitIdentityResponse,
         v1::{
@@ -306,33 +307,18 @@ async fn personal_settings_pages_overlap_sidebar_rail_with_page_reads() {
     let cases: &[(&str, &[&str])] = &[
         (
             "/settings/",
-            &[
-                "/ListEnvironments",
-                "/api/auth/oauth/identities",
-                "/api/auth/sessions",
-            ],
+            &["/api/auth/oauth/identities", "/api/auth/sessions"],
         ),
         (
             "/settings/api-keys/",
-            &["/ListEnvironments", "/ListApiKeys", "/api/auth/user-tokens"],
+            &["/ListApiKeys", "/api/auth/user-tokens"],
         ),
         (
             "/settings/credentials/",
-            &[
-                "/ListEnvironments",
-                "/GetGitIdentity",
-                "/ListCredentials",
-                "/ListAccessProfiles",
-            ],
+            &["/GetGitIdentity", "/ListCredentials", "/ListAccessProfiles"],
         ),
-        (
-            "/settings/secrets/",
-            &["/ListEnvironments", "/ListUserSecrets"],
-        ),
-        (
-            "/settings/invitations/",
-            &["/ListEnvironments", "/ListMyInvitations"],
-        ),
+        ("/settings/secrets/", &["/ListUserSecrets"]),
+        ("/settings/invitations/", &["/ListMyInvitations"]),
     ];
     for &(path, round_two) in cases {
         let calls = Calls::default();
@@ -456,6 +442,7 @@ async fn personal_settings_pages_overlap_sidebar_rail_with_page_reads() {
             .await
             .unwrap();
         let status = response.status();
+        let html = response.text().await.unwrap();
         let calls = calls.lock().unwrap().clone();
         assert_eq!(status, StatusCode::OK, "{path} {calls:?}");
         assert_eq!(
@@ -464,6 +451,15 @@ async fn personal_settings_pages_overlap_sidebar_rail_with_page_reads() {
             "{path} {calls:?}"
         );
         assert_eq!(count(&calls, "/ListOrganizations"), 1, "{path} {calls:?}");
+        assert_eq!(
+            count(&calls, "/ListEnvironments"),
+            0,
+            "{path} must not block SSR on org-wide ListEnvironments: {calls:?}"
+        );
+        assert!(
+            html.contains(r#"data-rail-loading="true""#),
+            "{path} should load sidebar rail asynchronously"
+        );
         for suffix in round_two {
             assert_eq!(count(&calls, suffix), 1, "{path} {suffix} {calls:?}");
         }
@@ -850,4 +846,243 @@ async fn the_check_span_says_how_the_call_ended() {
     assert!(!outcomes[0].contains("SYNTHETIC"), "{outcomes:?}");
     assert_ne!(outcomes[0], "ok", "{outcomes:?}");
     assert_eq!(outcomes[1], "deadline_exceeded");
+}
+
+/// Phase 1.1 + Slice 0 (#7903): Billing must not perform a duplicate serial
+/// `ListEnvironments` in `get_context`, governance/feature pages must not block
+/// SSR on `ListEnvironments` at all, POST `action_context` mutations must not
+/// fetch and discard `ListEnvironments`, and core routes must emit
+/// `Server-Timing` phase marks.
+#[tokio::test]
+async fn org_pages_and_post_actions_skip_blocking_rail_and_emit_server_timing() {
+    use codewire_proto::codewire::{
+        console::v1::{
+            GetBillingOverviewResponse, GetEnvironmentUsageResponse, ListBillingEventsResponse,
+            ListInvoicesResponse, ListPaymentMethodsResponse,
+        },
+        v1::{
+            ListApiKeysResponse, ListInvitationsResponse, ListMembersResponse,
+            ListNetworkPoliciesResponse, ListPresetsResponse, ListSecretProjectsResponse,
+            ListSnapshotsResponse, StopEnvironmentResponse,
+        },
+    };
+    let calls = Calls::default();
+    let captured = calls.clone();
+    let router = Router::new().fallback(any(move |request: axum::extract::Request| {
+        let calls = captured.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            calls.lock().unwrap().push(path.clone());
+            if path == "/api/auth/get-session" {
+                return Json(serde_json::json!({
+                    "user": {
+                        "id": "synthetic-account",
+                        "email": "synthetic@example.test",
+                        "two_factor_enabled": true
+                    }
+                }))
+                .into_response();
+            }
+            let bytes = if path.ends_with("/ListOrganizations") {
+                ListOrganizationsResponse {
+                    organizations: vec![OrganizationMembership {
+                        organization: Some(Organization {
+                            id: ORG.into(),
+                            name: "Synthetic organization".into(),
+                            slug: "synthetic".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        role: OrgRole::Owner.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else if path.ends_with("/ListEnvironments") {
+                ListEnvironmentsResponse::default().encode_to_vec()
+            } else if path.ends_with("/GetBillingOverview") {
+                GetBillingOverviewResponse::default().encode_to_vec()
+            } else if path.ends_with("/GetEnvironmentUsage") {
+                GetEnvironmentUsageResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListInvoices") {
+                ListInvoicesResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListBillingEvents") {
+                ListBillingEventsResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListPaymentMethods") {
+                ListPaymentMethodsResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListMembers") {
+                ListMembersResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListInvitations") {
+                ListInvitationsResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListApiKeys") {
+                ListApiKeysResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListSnapshots") {
+                ListSnapshotsResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListPresets") {
+                ListPresetsResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListSecretProjects") {
+                ListSecretProjectsResponse::default().encode_to_vec()
+            } else if path.ends_with("/ListNetworkPolicies") {
+                ListNetworkPoliciesResponse::default().encode_to_vec()
+            } else if path.ends_with("/StopEnvironment") {
+                StopEnvironmentResponse::default().encode_to_vec()
+            } else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            ([(header::CONTENT_TYPE, "application/proto")], bytes).into_response()
+        }
+    }));
+    let upstream = serve(router).await;
+    let dashboard = serve(crate::app(config(&upstream.origin))).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+        .build()
+        .unwrap();
+
+    // Billing calls ListEnvironments at most once (for runway in parallel with
+    // billing RPCs), never twice via get_context.
+    calls.lock().unwrap().clear();
+    let billing_res = client
+        .get(format!("{}/synthetic/billing/", dashboard.origin))
+        .headers(session())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(billing_res.status(), StatusCode::OK);
+    let billing_timing: String = billing_res
+        .headers()
+        .get_all("server-timing")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        billing_timing.contains("shell;dur=")
+            && billing_timing.contains("reads;dur=")
+            && billing_timing.contains("total;dur="),
+        "billing Server-Timing missing phases: {billing_timing}"
+    );
+    let billing_html = billing_res.text().await.unwrap();
+    assert!(billing_html.contains(r#"data-rail-loading="true""#));
+    let billing_calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        count(&billing_calls, "/ListEnvironments"),
+        1,
+        "billing must not call ListEnvironments twice: {billing_calls:?}"
+    );
+
+    // Snapshots also reads environments once in parallel with ListSnapshots
+    // (never twice via get_context); other org pages make 0 ListEnvironments
+    // calls during SSR.
+    for (path, expected_list_envs, expect_shell_timing) in [
+        ("/synthetic/members/", 0, true),
+        ("/synthetic/api-keys/", 0, true),
+        ("/synthetic/snapshots/", 1, false),
+        ("/synthetic/presets/", 0, false),
+        ("/synthetic/secrets/", 0, false),
+        ("/synthetic/network-policies/", 0, false),
+    ] {
+        calls.lock().unwrap().clear();
+        let res = client
+            .get(format!("{}{path}", dashboard.origin))
+            .headers(session())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let timing_hdr: String = res
+            .headers()
+            .get_all("server-timing")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            timing_hdr.contains("total;dur="),
+            "{path} missing total Server-Timing: {timing_hdr}"
+        );
+        if expect_shell_timing {
+            assert!(
+                timing_hdr.contains("shell;dur=") && timing_hdr.contains("reads;dur="),
+                "{path} missing phase Server-Timing: {timing_hdr}"
+            );
+        }
+        let html = res.text().await.unwrap();
+        assert!(
+            html.contains(r#"data-rail-loading="true""#),
+            "{path} should defer sidebar rail to async SWR"
+        );
+        let route_calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            count(&route_calls, "/ListEnvironments"),
+            expected_list_envs,
+            "{path} unexpected ListEnvironments count: {route_calls:?}"
+        );
+    }
+
+    // POST action_context mutations must never call ListEnvironments.
+    calls.lock().unwrap().clear();
+    let csrf = crate::security::new_csrf_token();
+    let mut post_headers = session();
+    post_headers.insert(
+        header::COOKIE,
+        format!("codewire.session_token=synthetic-session; codewire_ssr_csrf={csrf}")
+            .parse()
+            .unwrap(),
+    );
+    let post_res = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/stop",
+            dashboard.origin
+        ))
+        .headers(post_headers)
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("environment_id", "00000000-0000-4000-8000-000000000005"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::SEE_OTHER);
+    let post_calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        count(&post_calls, "/ListEnvironments"),
+        0,
+        "POST action_context must not fetch and discard ListEnvironments: {post_calls:?}"
+    );
+    assert_eq!(count(&post_calls, "/StopEnvironment"), 1, "{post_calls:?}");
+}
+
+/// Every console template that includes `sidebar.html` relies on HTMX to load
+/// and refresh the async sandbox rail (`hx-get="/.../_fragments/sandbox-rail"`).
+#[test]
+fn every_sidebar_template_loads_htmx_and_config() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("html") {
+            continue;
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        if !body.contains(r#"include "sidebar.html""#) {
+            continue;
+        }
+        checked += 1;
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            body.contains("/assets/codewire/htmx-2.0.10.min.js"),
+            "{name} includes sidebar.html but is missing htmx-2.0.10.min.js"
+        );
+        assert!(
+            body.contains(r#"name="htmx-config""#),
+            "{name} includes sidebar.html but is missing htmx-config"
+        );
+    }
+    assert!(
+        checked >= 25,
+        "expected >=25 sidebar templates, saw {checked}"
+    );
 }

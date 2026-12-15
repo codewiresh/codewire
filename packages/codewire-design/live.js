@@ -24,6 +24,12 @@
   // row without an event means it isn't coming back soon.
   const MAX_FAILURES = 3;
   const RESYNC_SPREAD_MS = 1_000;
+  // Orchestration always emits an initial `resync` frame as soon as a stream
+  // connects. When a freshly SSR'd document opens its very first stream within
+  // this window, treat that first frame as the stream-ready handshake instead
+  // of triggering a duplicate storm of fragment refetches; reconnects, tab
+  // returns, bfcache restores, and mid-stream resyncs still emit `resync`.
+  const INITIAL_HANDSHAKE_FRESH_MS = 5_000;
 
   let source = null;
   let failures = 0;
@@ -31,6 +37,7 @@
   let fallbackAt = 0;
   let ensureTimer = null;
   let resyncPending = false;
+  let initialHandshakePending = true;
 
   const emit = (kind, detail) => {
     document.body.dispatchEvent(new CustomEvent(`codewire:live:${kind}`, { detail }));
@@ -80,6 +87,7 @@
   };
 
   const close = () => {
+    initialHandshakePending = false;
     clearEnsureTimer();
     source?.close();
     source = null;
@@ -97,8 +105,18 @@
         } catch {
           return;
         }
-        if (kind === "resync") resyncSoon();
-        else emit(kind, detail);
+        if (kind === "resync") {
+          if (initialHandshakePending) {
+            initialHandshakePending = false;
+            if (typeof performance === "undefined" || performance.now() < INITIAL_HANDSHAKE_FRESH_MS) {
+              return;
+            }
+          }
+          resyncSoon();
+        } else {
+          initialHandshakePending = false;
+          emit(kind, detail);
+        }
       });
     }
     source.addEventListener("busy", startFallback);
@@ -147,6 +165,7 @@
   // stream's first resync brings it up to date.
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) {
+      initialHandshakePending = false;
       if (fallback && Date.now() - fallbackAt >= RECOVER_COOLDOWN_MS) recover();
       else open();
     }

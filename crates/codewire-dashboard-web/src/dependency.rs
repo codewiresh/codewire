@@ -8,7 +8,6 @@ use crate::error::WebError;
 pub(crate) enum PageDependency {
     DashboardOrganizations,
     PersonalSettingsOrganizations,
-    PersonalSettingsSandboxRail,
     SettingsGitIdentity,
     BillingOverview,
     BillingUsage,
@@ -25,10 +24,9 @@ enum Criticality {
 
 impl PageDependency {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::DashboardOrganizations,
         Self::PersonalSettingsOrganizations,
-        Self::PersonalSettingsSandboxRail,
         Self::SettingsGitIdentity,
         Self::BillingOverview,
         Self::BillingUsage,
@@ -41,7 +39,6 @@ impl PageDependency {
         match self {
             Self::DashboardOrganizations | Self::BillingOverview => Criticality::Required,
             Self::PersonalSettingsOrganizations
-            | Self::PersonalSettingsSandboxRail
             | Self::SettingsGitIdentity
             | Self::BillingUsage
             | Self::BillingInvoices
@@ -51,10 +48,7 @@ impl PageDependency {
     }
 
     fn degrades(self, code: ErrorCode) -> bool {
-        if matches!(
-            self,
-            Self::PersonalSettingsOrganizations | Self::PersonalSettingsSandboxRail
-        ) {
+        if matches!(self, Self::PersonalSettingsOrganizations) {
             // Personal navigation is optional, but request/contract failures
             // and every authentication/authorization failure remain explicit.
             return matches!(
@@ -148,10 +142,7 @@ mod tests {
 
     #[test]
     fn personal_navigation_degrades_only_the_closed_operational_set() {
-        for dependency in [
-            PageDependency::PersonalSettingsOrganizations,
-            PageDependency::PersonalSettingsSandboxRail,
-        ] {
+        for dependency in [PageDependency::PersonalSettingsOrganizations] {
             for code in [
                 ErrorCode::Unavailable,
                 ErrorCode::DeadlineExceeded,

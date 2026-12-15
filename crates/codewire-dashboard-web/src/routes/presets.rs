@@ -13,7 +13,8 @@ use crate::{
     response::{HTMX_REQUEST, error_page, login_redirect, render_page, render_template},
     routes::{
         organization_governance::{
-            action_context, connect_page_error, get_context, mutation_redirect, valid_identifier,
+            action_context, connect_page_error, get_context_without_rail, mutation_redirect,
+            valid_identifier,
         },
         secrets_presets::mutation_error_code,
     },
@@ -43,7 +44,7 @@ pub(super) async fn presets_page(
 ) -> Response {
     let continuation = presets_path(&slug);
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };

@@ -17,8 +17,7 @@ use crate::{
     billing_connect, environment_connect,
     response::{login_redirect, redirect, render_billing_page, render_template},
     routes::organization_governance::{
-        action_context, connect_page_error, get_context, get_context_without_rail,
-        mutation_redirect,
+        action_context, connect_page_error, get_context_without_rail, mutation_redirect,
     },
     security::{csrf_cookie, new_csrf_token, page_csrf_token, with_csrf_cookie},
     state::AppState,
@@ -214,11 +213,16 @@ async fn page_answer(
     if let Some(clean) = without_client_secret(&continuation, raw_query.as_deref()) {
         return redirect(clean, &headers);
     }
+    let mut timing = crate::server_timing::ServerTiming::start();
+    // The sidebar rail hydrates from SWR cache and loads asynchronously;
+    // `billing_page` already reads running Sandboxes in parallel with billing
+    // RPCs for runway, avoiding a duplicate serial `ListEnvironments`.
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
+    timing.mark("shell");
     let token = page_csrf_token(&headers);
     let billing = match billing_connect::billing_page(
         &state,
@@ -239,7 +243,8 @@ async fn page_answer(
         }
         Err(error) => return connect_page_error(error, &continuation, &headers),
     };
-    with_csrf_cookie(
+    timing.mark("reads");
+    let mut response = with_csrf_cookie(
         render_billing_page(OrganizationBillingTemplate {
             view: &dashboard,
             organization: &organization,
@@ -247,7 +252,9 @@ async fn page_answer(
             active_tab: "billing",
         }),
         csrf_cookie(&state.public_origin, &token),
-    )
+    );
+    timing.apply(&mut response);
+    response
 }
 
 /// The Billing page's live part, re-fetched when its credit changes

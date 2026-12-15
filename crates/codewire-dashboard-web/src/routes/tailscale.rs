@@ -19,7 +19,7 @@ use crate::{
     response::{error_page, login_redirect, render_page, render_template},
     routes::{
         organization_governance::{
-            action_context, connect_page_error, get_context, mutation_redirect,
+            action_context, connect_page_error, get_context_without_rail, mutation_redirect,
         },
         terminal::{canonical_environment_id, terminal_path},
     },
@@ -150,11 +150,11 @@ pub(super) async fn list_page(
         return error_page(WebError::NotFound);
     }
     let path = tailscale_path(&slug);
-    let (dashboard, organization, cookie) = match get_context(&state, &headers, &slug, &path).await
-    {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let (dashboard, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &path).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
     if !organization.tailscale {
         return error_page(WebError::NotFound);
     }

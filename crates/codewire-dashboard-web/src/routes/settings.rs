@@ -77,10 +77,12 @@ pub(super) async fn settings(
         Ok(cookie) => cookie,
         Err(()) => return login_redirect(&continuation, &headers),
     };
+    let mut timing = crate::server_timing::ServerTiming::start();
     // The organization read leaves with the session check, as on organization
     // pages; its result is used only once the session and two-factor pass.
     let (identity, organizations) =
         super::dashboard::identity_and_organizations(&state, &headers, cookie.clone()).await;
+    timing.mark("shell");
     let identity = match identity {
         Ok(identity) => identity,
         Err(WebError::Unauthorized) => return login_redirect(&continuation, &headers),
@@ -118,7 +120,10 @@ pub(super) async fn settings(
         &query.provider,
     );
     super::sign_in_methods::apply_dialog(&mut page.settings.sign_in_methods, &query.dialog);
-    render_account(&state, &page, StatusCode::OK)
+    timing.mark("reads");
+    let mut response = render_account(&state, &page, StatusCode::OK);
+    timing.apply(&mut response);
+    response
 }
 
 /// Read everything the Account page shows. Factor mutations call this before

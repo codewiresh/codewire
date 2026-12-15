@@ -18,8 +18,8 @@ use super::{
         page_message,
     },
     organization_governance::{
-        action_context, connect_page_error, get_context, get_context_without_rail,
-        mutation_redirect, valid_identifier,
+        action_context, connect_page_error, get_context_without_rail, mutation_redirect,
+        valid_identifier,
     },
     sandbox_lifecycle::snapshot_error,
 };
@@ -409,7 +409,7 @@ pub(super) async fn page(
 ) -> Response {
     let continuation = snapshots_path(&slug);
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };

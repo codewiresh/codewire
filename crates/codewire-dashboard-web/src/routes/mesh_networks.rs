@@ -16,7 +16,7 @@ use crate::{
     mesh_connect::{self, MeshNetworkDetail, MeshNetworkSummaryRow},
     response::render_page,
     routes::organization_governance::{
-        action_context, connect_page_error, get_context, mutation_redirect,
+        action_context, connect_page_error, get_context_without_rail, mutation_redirect,
     },
     security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
     state::AppState,
@@ -95,7 +95,7 @@ pub(super) async fn list_page(
 ) -> Response {
     let continuation = list_path(&slug);
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };
@@ -140,7 +140,7 @@ pub(super) async fn detail_page(
 ) -> Response {
     let continuation = detail_path(&slug, &network_id);
     let (dashboard, organization, cookie) =
-        match get_context(&state, &headers, &slug, &continuation).await {
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
             Ok(context) => context,
             Err(response) => return response,
         };

@@ -182,8 +182,14 @@ test("a credit change on the live stream re-fetches the stack", async ({ page })
   await expect.poll(() => refreshes.length).toBe(1);
 });
 
+test("initial handshake resync on a fresh page load does not trigger redundant stack refetch", async ({ page }) => {
+  const refreshes = await openLive(page, { status: 200, events: ["resync"] });
+  await page.waitForTimeout(1_200);
+  expect(refreshes).toHaveLength(0);
+});
+
 test("resyncs from the live stream wait a moment and re-fetch the stack once", async ({ page }) => {
-  const refreshes = await openLive(page, { status: 200, events: ["resync", "resync"] });
+  const refreshes = await openLive(page, { status: 200, events: ["resync", "resync", "resync"] });
   await expect.poll(() => refreshes.length, { timeout: 2_000 }).toBe(1);
   await page.waitForTimeout(1_200);
   expect(refreshes).toHaveLength(1);

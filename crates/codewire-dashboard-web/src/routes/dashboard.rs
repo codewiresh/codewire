@@ -36,12 +36,14 @@ pub(super) async fn dashboard(
     Query(query): Query<DashboardQuery>,
     headers: HeaderMap,
 ) -> Response {
+    let mut timing = crate::server_timing::ServerTiming::start();
     let cookie = match canonical_cookie(&headers) {
         Ok(cookie) => cookie,
         Err(()) => return login_redirect(DASHBOARD_PATH, &headers),
     };
     let (identity, organizations) =
         identity_and_organizations(&state, &headers, cookie.clone()).await;
+    timing.mark("shell");
     let identity = match identity {
         Ok(identity) => identity,
         Err(WebError::Unauthorized) => return login_redirect(DASHBOARD_PATH, &headers),
@@ -83,14 +85,16 @@ pub(super) async fn dashboard(
         .find(|organization| organization.slug == query.org)
         .or_else(|| view.organizations.first())
         .map(|row| OrganizationContext::from_row(row).with_i18n(view.i18n));
-    match current {
+    let mut response = match current {
         Some(organization) => {
             view.select_organization(&organization, Vec::new(), false);
             view.sandbox_rail_loading = true;
             render_page(AccountHomeTemplate { view: &view })
         }
         None => render_page(DashboardTemplate { view: &view }),
-    }
+    };
+    timing.apply(&mut response);
+    response
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -492,7 +496,7 @@ pub(super) async fn personal_settings_shell_view_from_organizations(
     state: &AppState,
     headers: &HeaderMap,
     identity: &IdentityUser,
-    cookie: axum::http::HeaderValue,
+    _cookie: axum::http::HeaderValue,
     selected_slug: &str,
     organizations: Vec<OrganizationRow>,
     unavailable: bool,
@@ -508,25 +512,10 @@ pub(super) async fn personal_settings_shell_view_from_organizations(
     else {
         return Ok(view);
     };
-    let rail = resolve_web(
-        PageDependency::PersonalSettingsSandboxRail,
-        crate::environment_connect::environments(state, cookie, &organization.id, false)
-            .await
-            .map_err(WebError::Connect),
-    )?;
-    let (mut sandboxes, available) = match rail {
-        DependencyResult::Available(rows) => (rows, true),
-        DependencyResult::Unavailable => (Vec::new(), false),
-    };
-    for environment in &mut sandboxes {
-        super::environments::apply_confidential_visibility(state, environment);
-        super::environments::apply_sandbox_visibility_presentation(
-            &view.account_id,
-            organization.can_admin,
-            environment,
-        );
-    }
-    view.select_organization(&organization, sandboxes, available);
+    // The sidebar rail hydrates from SWR cache and loads asynchronously via
+    // HTMX so personal settings never block SSR on org-wide ListEnvironments.
+    view.select_organization(&organization, Vec::new(), false);
+    view.sandbox_rail_loading = true;
     Ok(view)
 }
 
@@ -536,8 +525,8 @@ pub(super) async fn personal_settings_shell_view_from_organizations(
 /// organizations. Unknown and inaccessible slugs intentionally share the same
 /// not-found response.
 pub(super) async fn select_shell_organization(
-    state: &AppState,
-    cookie: axum::http::HeaderValue,
+    _state: &AppState,
+    _cookie: axum::http::HeaderValue,
     view: &mut DashboardView,
     selected_slug: &str,
 ) -> Result<(), WebError> {
@@ -554,19 +543,8 @@ pub(super) async fn select_shell_organization(
         return Ok(());
     };
     let organization = crate::view::OrganizationContext::from_row(row).with_i18n(view.i18n);
-    let rail =
-        crate::environment_connect::environments(state, cookie, &organization.id, false).await;
-    let rail_available = rail.is_ok();
-    let mut sandboxes = rail.unwrap_or_default();
-    for environment in &mut sandboxes {
-        super::environments::apply_confidential_visibility(state, environment);
-        super::environments::apply_sandbox_visibility_presentation(
-            &view.account_id,
-            organization.can_admin,
-            environment,
-        );
-    }
-    view.select_organization(&organization, sandboxes, rail_available);
+    view.select_organization(&organization, Vec::new(), false);
+    view.sandbox_rail_loading = true;
     Ok(())
 }
 
