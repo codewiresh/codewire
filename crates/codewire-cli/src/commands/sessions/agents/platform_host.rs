@@ -763,8 +763,87 @@ pub(super) async fn message(
     }
 }
 
-/// A cloud message: its ID and actual state. JSON keeps the operation's
-/// fields and adds `delivery` and the message's `message_state`.
+/// Builds the canonical `snake_case` JSON payload for host cloud `cw msg -o json`,
+/// matching the guest mesh `cw msg -o json` shared keys (`delivery`, `message_id`,
+/// `request_id`, `session_id`, `state`) while retaining `message_state` alongside
+/// `state` for existing scripts.
+fn platform_message_json(
+    operation: &rpc::EnvironmentAgentOperation,
+    id: &str,
+    state: Option<&str>,
+) -> Value {
+    let message_id = if operation.message_id.is_empty() {
+        id
+    } else {
+        operation.message_id.as_str()
+    };
+    let phase = operation
+        .phase
+        .as_known()
+        .map(|p| format!("{p:?}").to_ascii_lowercase())
+        .unwrap_or_else(|| "unspecified".to_owned());
+    let lifecycle = operation
+        .lifecycle
+        .as_known()
+        .map(|l| format!("{l:?}").to_ascii_lowercase())
+        .unwrap_or_else(|| "unspecified".to_owned());
+    let mut obj = serde_json::Map::new();
+    obj.insert("delivery".into(), json!("managed"));
+    obj.insert("message_id".into(), json!(message_id));
+    obj.insert("request_id".into(), json!(operation.request_id));
+    obj.insert("session_id".into(), json!(operation.session_id));
+    obj.insert("driver_id".into(), json!(operation.driver_id));
+    obj.insert("state".into(), json!(state));
+    obj.insert("message_state".into(), json!(state));
+    obj.insert("phase".into(), json!(phase));
+    obj.insert(
+        "launch_generation".into(),
+        json!(operation.launch_generation),
+    );
+    obj.insert("lifecycle".into(), json!(lifecycle));
+    if let Some(exit_code) = operation.exit_code {
+        obj.insert("exit_code".into(), json!(exit_code));
+    }
+    obj.insert("cleanup_unknown".into(), json!(operation.cleanup_unknown));
+    obj.insert(
+        "pipe_acknowledged".into(),
+        json!(operation.pipe_acknowledged),
+    );
+    obj.insert(
+        "native_acknowledged".into(),
+        json!(operation.native_acknowledged),
+    );
+    if !operation.reason_code.is_empty() {
+        obj.insert("reason_code".into(), json!(operation.reason_code));
+    }
+    if !operation.cleanup_of_request_id.is_empty() {
+        obj.insert(
+            "cleanup_of_request_id".into(),
+            json!(operation.cleanup_of_request_id),
+        );
+    }
+    if let Some(scope) = operation.scope.as_option() {
+        let incarnation = scope.incarnation.as_option().map(|inc| {
+            json!({
+                "org_id": inc.org_id,
+                "environment_id": inc.environment_id,
+                "pod_uid": inc.pod_uid,
+                "binding_generation": inc.binding_generation,
+            })
+        });
+        obj.insert(
+            "scope".into(),
+            json!({
+                "incarnation": incarnation,
+                "support_image_size": scope.support_image_size,
+            }),
+        );
+    }
+    Value::Object(obj)
+}
+
+/// A cloud message: its ID and actual state. JSON uses canonical `snake_case`
+/// keys shared with guest mesh `cw msg --output json`.
 fn print_platform_message(
     operation: &rpc::EnvironmentAgentOperation,
     id: &str,
@@ -780,22 +859,8 @@ fn print_platform_message(
     let state = record.as_ref().ok().map(state_label);
     match output {
         OutputFormat::Json => {
-            #[derive(serde::Serialize)]
-            struct Sent<'a> {
-                #[serde(flatten)]
-                delivered: dispatch::Delivered<'a, rpc::EnvironmentAgentOperation>,
-                message_state: Option<&'a str>,
-            }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&Sent {
-                    delivered: dispatch::Delivered {
-                        delivery: "managed",
-                        fields: operation,
-                    },
-                    message_state: state.as_deref(),
-                })?
-            );
+            let payload = platform_message_json(operation, id, state.as_deref());
+            println!("{}", serde_json::to_string_pretty(&payload)?);
         }
         OutputFormat::Text => print!(
             "{}",

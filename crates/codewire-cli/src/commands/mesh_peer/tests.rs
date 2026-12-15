@@ -579,3 +579,46 @@ async fn sandbox_spawn_exec_routes_via_exec_service_and_mesh_command_routes_via_
     assert_eq!(*mesh_calls.lock().await, vec!["mesh-peer-b".to_owned()]);
     both_server.abort();
 }
+
+#[test]
+fn mesh_message_json_pins_canonical_snake_case_key_set() {
+    let msg = MeshPeerMessage {
+        message_id: "33333333-3333-4333-8333-333333333333".into(),
+        request_id: "11111111-1111-4111-8111-111111111111".into(),
+        from_peer_name: "lead".into(),
+        to_peer_name: "worker-1".into(),
+        to_session_id: "session-22222222-2222-4222-8222-222222222222".into(),
+        delivery: "managed".into(),
+        state: MeshMessageState::Accepted.into(),
+        reply_text: String::new(),
+        error_reason: String::new(),
+        hop_count: 1,
+        ..Default::default()
+    };
+    let payload = mesh_message_json(&msg);
+    let obj = payload.as_object().expect("JSON object");
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "delivery",
+            "error_reason",
+            "from_peer",
+            "hop_count",
+            "message_id",
+            "reply_text",
+            "request_id",
+            "session_id",
+            "state",
+            "to_peer",
+            "to_session",
+        ]
+    );
+    assert_eq!(
+        obj.get("session_id"),
+        Some(&serde_json::json!(
+            "session-22222222-2222-4222-8222-222222222222"
+        ))
+    );
+}

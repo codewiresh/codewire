@@ -314,7 +314,7 @@ its restart.
 
 A **managed agent** (`cw run --agent codex|claude`, and `--agent noel` on a
 trusted Linux host) is a conversation Codewire drives through the agent's own
-protocol: `cw msg` sends a task, `cw inbox` lists messages and results,
+protocol: `cw msg` sends a task (`--output json` uses `snake_case` keys across host and guest, sharing `delivery`, `message_id`, `request_id`, `session_id`, and `state`), `cw inbox` lists messages and results,
 `cw wait --message` returns one reply, `cw steer` and `cw interrupt` control a
 turn where the client supports it. A conversation can launch workers under
 itself with `--parent`; a worker's result is delivered once to its parent's

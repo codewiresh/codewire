@@ -493,3 +493,59 @@ async fn a_failed_read_where_the_conversation_resumed_shows_its_own_error() {
         [(EARLIER_POD.to_owned(), 1), (CURRENT_POD.to_owned(), 1)]
     );
 }
+
+#[test]
+fn platform_message_json_uses_canonical_snake_case_keys_matching_mesh() {
+    let op = rpc::EnvironmentAgentOperation {
+        request_id: "11111111-1111-4111-8111-111111111111".into(),
+        session_id: "session-22222222-2222-4222-8222-222222222222".into(),
+        driver_id: "22222222-2222-4222-8222-222222222222".into(),
+        message_id: "33333333-3333-4333-8333-333333333333".into(),
+        launch_generation: 2,
+        pipe_acknowledged: true,
+        native_acknowledged: false,
+        phase: rpc::EnvironmentAgentPhase::Completed.into(),
+        lifecycle: codewire_client::EnvironmentSessionState::Running.into(),
+        ..Default::default()
+    };
+    let payload = platform_message_json(&op, "fallback-id", Some("accepted"));
+    let obj = payload.as_object().expect("JSON object");
+
+    // Shared canonical snake_case keys match guest mesh output.
+    assert_eq!(obj.get("delivery"), Some(&json!("managed")));
+    assert_eq!(
+        obj.get("message_id"),
+        Some(&json!("33333333-3333-4333-8333-333333333333"))
+    );
+    assert_eq!(
+        obj.get("request_id"),
+        Some(&json!("11111111-1111-4111-8111-111111111111"))
+    );
+    assert_eq!(
+        obj.get("session_id"),
+        Some(&json!("session-22222222-2222-4222-8222-222222222222"))
+    );
+    assert_eq!(
+        obj.get("driver_id"),
+        Some(&json!("22222222-2222-4222-8222-222222222222"))
+    );
+    assert_eq!(obj.get("state"), Some(&json!("accepted")));
+    assert_eq!(obj.get("message_state"), Some(&json!("accepted")));
+    assert_eq!(obj.get("launch_generation"), Some(&json!(2)));
+
+    // No proto camelCase keys leak into the CLI JSON output.
+    for forbidden in [
+        "messageId",
+        "requestId",
+        "sessionId",
+        "driverId",
+        "launchGeneration",
+        "pipeAcknowledged",
+        "nativeAcknowledged",
+    ] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "unexpected camelCase key {forbidden} in {payload}"
+        );
+    }
+}

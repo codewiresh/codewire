@@ -653,6 +653,28 @@ async fn wait_for_mesh_message(
     }
 }
 
+fn mesh_message_json(message: &MeshPeerMessage) -> serde_json::Value {
+    let state = message_state_label(
+        message
+            .state
+            .as_known()
+            .unwrap_or(MeshMessageState::Unspecified),
+    );
+    serde_json::json!({
+        "delivery": message.delivery,
+        "message_id": message.message_id,
+        "request_id": message.request_id,
+        "session_id": message.to_session_id,
+        "to_session": message.to_session_id,
+        "from_peer": message.from_peer_name,
+        "to_peer": message.to_peer_name,
+        "state": state,
+        "reply_text": message.reply_text,
+        "error_reason": message.error_reason,
+        "hop_count": message.hop_count,
+    })
+}
+
 fn render_mesh_message(message: &MeshPeerMessage, output: OutputFormat) -> anyhow::Result<()> {
     let state = message_state_label(
         message
@@ -662,18 +684,7 @@ fn render_mesh_message(message: &MeshPeerMessage, output: OutputFormat) -> anyho
     );
     match output {
         OutputFormat::Json => {
-            let payload = serde_json::json!({
-                "message_id": message.message_id,
-                "request_id": message.request_id,
-                "from_peer": message.from_peer_name,
-                "to_peer": message.to_peer_name,
-                "to_session": message.to_session_id,
-                "delivery": message.delivery,
-                "state": state,
-                "reply_text": message.reply_text,
-                "error_reason": message.error_reason,
-                "hop_count": message.hop_count,
-            });
+            let payload = mesh_message_json(message);
             println!("{}", serde_json::to_string_pretty(&payload)?);
         }
         OutputFormat::Text => {

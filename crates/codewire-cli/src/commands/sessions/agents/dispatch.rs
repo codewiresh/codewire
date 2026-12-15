@@ -584,11 +584,13 @@ async fn deliver_managed(
     }
 }
 
-/// A managed result with the top-level `delivery` key, its own fields kept
-/// unchanged and in their order.
+/// A managed result with canonical `snake_case` shared keys (`delivery`,
+/// `message_id`, `session_id`) alongside the record's own fields.
 #[derive(serde::Serialize)]
 pub(super) struct Delivered<'a, T: serde::Serialize> {
     pub(super) delivery: &'static str,
+    pub(super) message_id: &'a str,
+    pub(super) session_id: &'a str,
     #[serde(flatten)]
     pub(super) fields: &'a T,
 }
@@ -608,6 +610,8 @@ pub(super) fn print_message_delivery(
             "{}",
             serde_json::to_string_pretty(&Delivered {
                 delivery: "managed",
+                message_id: &record.id,
+                session_id: &record.target_session_id,
                 fields: record,
             })?
         ),
@@ -1013,5 +1017,32 @@ mod tests {
         assert!(!failed.contains("cw wait"));
         let unread = format_managed_message("6c3f", None, "app/review");
         assert!(unread.contains("Message 6c3f sent; its state could not be read"));
+    }
+
+    #[test]
+    fn delivered_managed_record_exposes_shared_snake_case_keys() {
+        let record = MessageRecord::new(
+            "22222222-2222-4222-8222-222222222222",
+            "session-22222222-2222-4222-8222-222222222222",
+            MessageAction::Message,
+            "ping".into(),
+        );
+        let value = serde_json::to_value(Delivered {
+            delivery: "managed",
+            message_id: &record.id,
+            session_id: &record.target_session_id,
+            fields: &record,
+        })
+        .unwrap();
+        let obj = value.as_object().unwrap();
+        assert_eq!(obj.get("delivery"), Some(&json!("managed")));
+        assert_eq!(obj.get("message_id"), Some(&json!(record.id)));
+        assert_eq!(
+            obj.get("session_id"),
+            Some(&json!("session-22222222-2222-4222-8222-222222222222"))
+        );
+        assert!(obj.contains_key("state"));
+        assert!(!obj.contains_key("messageId"));
+        assert!(!obj.contains_key("sessionId"));
     }
 }

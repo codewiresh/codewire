@@ -1,7 +1,7 @@
 ---
 title: Agents
 description: msg, steer, interrupt and inbox for managed Codex and Claude Code conversations.
-updated: 2026-11-17
+updated: 2026-12-15
 weight: 4
 aliases: ["/cli/agents"]
 ---
@@ -39,10 +39,12 @@ before writing anything and acts on its recorded mode:
   only: the program may be busy or showing a dialog, and there is no message
   ID to wait for. An unconfirmed write is never sent again automatically.
 
-`--output json` adds a top-level `"delivery"`: `"managed"` beside the
-message's fields, or `"terminal"`. A managed failure never falls back to
-terminal input. `cw send` stays the raw input command, for keys and partial
-text, and refuses managed conversations.
+`--output json` emits `snake_case` keys across every placement (host cloud,
+local VM, trusted host, and in-sandbox mesh), with shared fields
+`"delivery"` (`"managed"` or `"terminal"`), `"message_id"`, `"request_id"`
+(when applicable), `"session_id"`, and `"state"`. A managed failure never
+falls back to terminal input. `cw send` stays the raw input command, for keys
+and partial text, and refuses managed conversations.
 
 ## cw steer
 
