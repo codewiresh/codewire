@@ -2397,6 +2397,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/dev/smoke-local-platform-sources.sh|\
       scripts/runtime/dev/run-secrets-credentials-acceptance.sh|\
       scripts/runtime/dev/native-mesh-listener.py|\
+      scripts/runtime/dev/reliability-canary.py|\
       scripts/runtime/dev/with-dev-smoke-auth.sh|\
       scripts/runtime/prod/provision-prod-smoke-user.sh|\
       scripts/runtime/prod/with-prod-smoke-auth.sh|\
@@ -2428,6 +2429,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-local-platform-sources-smoke.sh|\
       scripts/runtime/tests/test-secrets-credentials-acceptance-runner.sh|\
       scripts/runtime/tests/test-native-mesh-listener.py|\
+      scripts/runtime/tests/test-reliability-canary.py|\
       scripts/runtime/tests/fixtures/local-platform/__local-credential-authority|\
       scripts/runtime/tests/test-smoke-dev.sh|\
       scripts/runtime/tests/test-smoke-dev-application-secrets.sh|\

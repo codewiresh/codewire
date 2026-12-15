@@ -1650,6 +1650,7 @@ run_dev_smoke_script_tests() {
   scripts/runtime/tests/test-run-sdk-go-e2e.sh
   scripts/runtime/tests/test-run-sdk-rust-e2e.sh
   python3 -B scripts/runtime/tests/test-native-mesh-listener.py
+  python3 -B scripts/runtime/tests/test-reliability-canary.py
 STEPS
 }
 
