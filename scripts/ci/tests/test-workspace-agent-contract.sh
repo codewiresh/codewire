@@ -9,7 +9,8 @@ mkdir -p "$ROOT/.tmp"
 work="$(mktemp -d "$ROOT/.tmp/workspace-agent-contract-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/cgroup" "$work/ssh/usr/sbin" "$work/system-sbin" \
-  "$work/agents/npm/bin" "$work/agents/upgrade"
+  "$work/agents/npm/bin" "$work/agents/upgrade" \
+  "$work/p10k/gitstatus/usrbin" "$work/zsh-config"
 case "$(uname -m)" in
   x86_64) multiarch=x86_64-linux-gnu ;;
   aarch64) multiarch=aarch64-linux-gnu ;;
@@ -36,7 +37,7 @@ EOF
 cat >"$work/bin/getent" <<'EOF'
 #!/bin/sh
 [ "$*" = 'passwd codewire' ] || exit 99
-printf 'codewire:x:1000:%s:Codewire:/home/codewire:/bin/bash\n' "${FAKE_CODEWIRE_PASSWD_GID:-1000}"
+printf 'codewire:x:1000:%s:Codewire:/home/codewire:%s\n' "${FAKE_CODEWIRE_PASSWD_GID:-1000}" "${FAKE_CODEWIRE_PASSWD_SHELL:-/bin/zsh}"
 EOF
 cat >"$work/bin/stat" <<'EOF'
 #!/bin/sh
@@ -105,8 +106,31 @@ cat >"$work/interactive-bash" <<'EOF'
 [ "$#" -eq 2 ] && [ "$1" = -ic ] && [ "$2" = 'printf %s "$-"' ] || exit 99
 printf '%s' "$FAKE_INTERACTIVE_FLAGS"
 EOF
+cat >"$work/interactive-zsh" <<'EOF'
+#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+  printf 'zsh 5.9 (synthetic)\n'
+  exit 0
+fi
+[ "$#" -eq 2 ] && [ "$1" = -ic ] || exit 99
+[ "${FAKE_ZSH_CHECK:-ok}" = ok ] || exit 11
+printf 'ok'
+EOF
+cat >"$work/p10k/powerlevel10k.zsh-theme" <<'EOF'
+# synthetic powerlevel10k theme fixture
+EOF
+cat >"$work/p10k/gitstatus/usrbin/gitstatusd" <<'EOF'
+#!/bin/sh
+[ "$*" = --version ] || exit 99
+printf '%s\n' "${FAKE_GITSTATUSD_VERSION:-v1.5.4}"
+EOF
+cp "$ROOT/images/workspace/zsh/zshenv" "$work/zsh-config/zshenv"
+cp "$ROOT/images/workspace/zsh/zprofile" "$work/zsh-config/zprofile"
+cp "$ROOT/images/workspace/zsh/zshrc" "$work/zsh-config/zshrc"
+cp "$ROOT/images/workspace/zsh/p10k.zsh" "$work/zsh-config/p10k.zsh"
 chmod +x "$work/bin/id" "$work/bin/getent" "$work/bin/stat" "$work/bin/agent" "$work/bin/npm" "$work/bin/mkdir" \
-  "$work/interactive-bash"
+  "$work/interactive-bash" "$work/interactive-zsh" "$work/p10k/gitstatus/usrbin/gitstatusd"
+chmod -R go-w "$work/p10k"
 cat >"$work/ssh/usr/sbin/sshd" <<'EOF'
 #!/bin/sh
 [ "$*" = -V ] || exit 99
@@ -122,6 +146,7 @@ case "$1" in
     [[ "${FAIL_SSH_FIND:-false}" = false ]] || exit 42
     expected_uid="${FAKE_SSH_EXPECTED_UID:-$FAKE_FIXTURE_UID}" ;;
   "$FAKE_AGENTS_ROOT") expected_uid="${FAKE_AGENTS_EXPECTED_UID:-$FAKE_FIXTURE_UID}" ;;
+  "$FAKE_P10K_ROOT") expected_uid="${FAKE_P10K_EXPECTED_UID:-$FAKE_FIXTURE_UID}" ;;
   "$FAKE_DESKTOP_ROOT") expected_uid="${FAKE_DESKTOP_EXPECTED_UID:-$FAKE_FIXTURE_UID}" ;;
   # The setuid search is real: the test makes the helper it looks for.
   "$FAKE_CHROMIUM_ROOT") exec /usr/bin/find "$@" ;;
@@ -357,6 +382,12 @@ run_contract() {
     CODEWIRE_SYSTEM_SBIN_ROOT="$work/system-sbin" \
     CODEWIRE_SYSTEM_BIN_ROOT="$work/bin" \
     CODEWIRE_INTERACTIVE_SHELL="$work/interactive-bash" \
+    SHELL="${FAKE_ENV_SHELL:-/bin/zsh}" \
+    CODEWIRE_INTERACTIVE_ZSH="$work/interactive-zsh" \
+    CODEWIRE_P10K_ROOT="$work/p10k" \
+    CODEWIRE_ZSH_CONFIG_ROOT="$work/zsh-config" \
+    FAKE_P10K_ROOT="$work/p10k" \
+    FAKE_P10K_EXPECTED_UID="${FAKE_P10K_EXPECTED_UID:-$fixture_uid}" \
     CODEWIRE_AGENTS_ROOT="$work/agents" \
     CODEWIRE_DESKTOP_ROOT="$work/desktop" \
     CODEWIRE_PROC_ROOT="$work/proc" \

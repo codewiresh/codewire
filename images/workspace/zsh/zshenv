@@ -1,0 +1,3 @@
+# Disable zsh's NOMATCH error so non-interactive subshells (e.g. coding agents
+# or scripts invoking $SHELL -c) do not fail on unquoted URLs or glob chars.
+unsetopt NOMATCH

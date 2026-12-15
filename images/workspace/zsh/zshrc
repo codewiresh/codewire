@@ -1,0 +1,28 @@
+# Codewire interactive zsh defaults. The home directory is a persistent mount,
+# so image-level shell defaults live under /etc/zsh and yield to user files in
+# $HOME when present.
+
+# Source Codewire projected sandbox environment when present.
+if [ -r /codewire/run/env.sh ]; then
+  . /codewire/run/env.sh
+fi
+
+# Resolve commands on PATH every time, matching /etc/bash.bashrc (`set +h`),
+# so an agent CLI updated into ~/.npm-global/bin or ~/.local/bin runs at once.
+unsetopt HASH_CMDS HASH_DIRS
+
+# Never download gitstatusd at runtime; the image ships a pinned binary under
+# /opt/codewire/powerlevel10k/gitstatus/usrbin/gitstatusd.
+export GITSTATUS_AUTO_INSTALL=0
+
+# Never hijack first login with the interactive p10k configuration wizard.
+export POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true
+
+if [[ -r /opt/codewire/powerlevel10k/powerlevel10k.zsh-theme ]]; then
+  source /opt/codewire/powerlevel10k/powerlevel10k.zsh-theme
+  if [[ -r "${ZDOTDIR:-$HOME}/.p10k.zsh" ]]; then
+    source "${ZDOTDIR:-$HOME}/.p10k.zsh"
+  elif [[ -r /etc/zsh/p10k.zsh ]]; then
+    source /etc/zsh/p10k.zsh
+  fi
+fi

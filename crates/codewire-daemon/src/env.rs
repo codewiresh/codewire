@@ -779,6 +779,16 @@ pub fn default_shell_for(config: &Config) -> String {
     config.process_execution.default_shell(default_shell)
 }
 
+/// Shell used for non-interactive SSH exec commands (`ssh host "cmd"`),
+/// keeping POSIX/bash semantics even when the user's interactive login shell
+/// is `zsh`.
+pub fn non_interactive_exec_shell() -> String {
+    if is_executable("/bin/bash") {
+        return "/bin/bash".into();
+    }
+    "/bin/sh".into()
+}
+
 fn is_executable(path: &str) -> bool {
     #[cfg(unix)]
     {

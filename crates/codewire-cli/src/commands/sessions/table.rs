@@ -143,7 +143,7 @@ mod tests {
                 "session-cff391de-5b1c-4c7e-9a40-2f6d1e0b7a11",
                 "",
                 "Interrupted",
-                &["/bin/sh", "-c", DASHBOARD_SHELL],
+                &["/bin/sh", "-c", EARLIER_DASHBOARD_SHELL],
             ),
             session(
                 "session-e684ed7e-0d2a-4f51-8c3b-6a9e7d1f2c34",

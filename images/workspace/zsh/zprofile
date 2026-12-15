@@ -1,0 +1,4 @@
+# Source Codewire projected sandbox environment when present.
+if [ -r /codewire/run/env.sh ]; then
+  . /codewire/run/env.sh
+fi

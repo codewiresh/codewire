@@ -47,9 +47,19 @@ ADD --checksum=sha256:7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f7067
 FROM scratch AS agy-arm64
 ADD --checksum=sha256:561694715657ff8d3e790fd723de0a5e8be624e95f8b839f171cbafdf334ab9b --chmod=0644 \
   https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.20/agy_cli_linux_arm64.tar.gz /agy.tar.gz
+FROM scratch AS p10k-src
+ADD --checksum=sha256:d8187d44b697b3a37a8c4896678b4380e717cbf2850179529358348780a2d3d7 --chmod=0644 \
+  https://github.com/romkatv/powerlevel10k/archive/refs/tags/v1.20.0.tar.gz /p10k.tar.gz
+FROM scratch AS gitstatusd-amd64
+ADD --checksum=sha256:9633816e7832109e530c9e2532b11a1edae08136d63aa7e40246c0339b7db304 --chmod=0644 \
+  https://github.com/romkatv/gitstatus/releases/download/v1.5.4/gitstatusd-linux-x86_64.tar.gz /gitstatusd.tar.gz
+FROM scratch AS gitstatusd-arm64
+ADD --checksum=sha256:32b57eb28bf6d80b280e4020a0045184f8ca897b20b570c12948aa6838673225 --chmod=0644 \
+  https://github.com/romkatv/gitstatus/releases/download/v1.5.4/gitstatusd-linux-aarch64.tar.gz /gitstatusd.tar.gz
 FROM kubectl-${TARGETARCH} AS workspace-kubectl
 FROM atmos-${TARGETARCH} AS workspace-atmos
 FROM agy-${TARGETARCH} AS workspace-agy
+FROM gitstatusd-${TARGETARCH} AS workspace-gitstatusd
 FROM sccache-${TARGETARCH} AS workspace-sccache
 
 FROM sccache-${BUILDARCH} AS build-sccache
@@ -297,7 +307,7 @@ ENV GOPATH="/home/codewire/go"
 RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     apt-get-with-retry update && apt-get-with-retry install -y --no-install-recommends \
       bubblewrap=0.9.0-1ubuntu0.3 \
-      file gdb kitty-terminfo ncurses-term pipx pkg-config python3-full python3-venv strace && \
+      file gdb kitty-terminfo ncurses-term pipx pkg-config python3-full python3-venv strace zsh && \
     rm -rf /var/lib/apt/lists/*
 
 # The protoc CI pins, for the image's own platform. Ubuntu's protobuf-compiler
@@ -411,6 +421,7 @@ RUN --mount=type=bind,source=images/workspace/agents,target=/tmp/codewire-agents
 # support builds reuse these multi-GiB layers from BuildKit cache and Harbor
 # instead of re-installing, re-compressing, and re-pushing them (#6989).
 FROM workspace-base-tools AS workspace-foundation
+ARG TARGETARCH
 
 # Claude Code fills the terminal, its input box on the bottom rows, as with
 # `"tui": "fullscreen"` (#4332); its default draws inline below the output.
@@ -421,7 +432,9 @@ ENV CLAUDE_CODE_NO_FLICKER=1
 
 USER root
 # The home is a persistent mount, so interactive shell settings live in the image.
-RUN printf '\n%s\nset +h\n' \
+ENV SHELL=/bin/zsh
+RUN usermod -s /bin/zsh codewire && \
+    printf '\n%s\nset +h\n' \
       '# Find commands on PATH every time, so an agent CLI updated in this shell runs at once.' \
       >>/etc/bash.bashrc && \
     install -d -m 0755 /etc/profile.d && \
@@ -438,6 +451,37 @@ RUN printf '\n%s\nset +h\n' \
       '  . /codewire/run/env.sh' \
       'fi' \
       >>/etc/bash.bashrc
+# Powerlevel10k and its pre-installed gitstatusd binary live outside the
+# persistent home mount so interactive zsh works without runtime downloads,
+# wizard hijacks, or Nerd Font glyphs (the web terminal uses Geist Mono).
+COPY --chown=0:0 --chmod=0644 images/workspace/zsh/p10k.zsh /etc/zsh/p10k.zsh
+RUN --mount=type=bind,from=p10k-src,source=/p10k.tar.gz,target=/tmp/p10k.tar.gz,readonly \
+    --mount=type=bind,from=workspace-gitstatusd,source=/gitstatusd.tar.gz,target=/tmp/gitstatusd.tar.gz,readonly \
+    --mount=type=bind,source=images/workspace/zsh,target=/tmp/codewire-zsh,readonly \
+    set -euo pipefail; \
+    case "$TARGETARCH" in \
+      amd64) gs_entry=gitstatusd-linux-x86_64 ;; \
+      arm64) gs_entry=gitstatusd-linux-aarch64 ;; \
+      *) echo "unsupported workspace image architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    install -d -m 0755 /opt/codewire/powerlevel10k; \
+    tar --no-same-owner -xzf /tmp/p10k.tar.gz --strip-components=1 -C /opt/codewire/powerlevel10k; \
+    test "$(tar -tzf /tmp/gitstatusd.tar.gz)" = "$gs_entry"; \
+    install -d -m 0755 /opt/codewire/powerlevel10k/gitstatus/usrbin; \
+    tar --no-same-owner -xzf /tmp/gitstatusd.tar.gz -C /tmp "$gs_entry"; \
+    install -m 0755 "/tmp/$gs_entry" /opt/codewire/powerlevel10k/gitstatus/usrbin/gitstatusd; \
+    rm -f "/tmp/$gs_entry"; \
+    chown -R root:root /opt/codewire/powerlevel10k; \
+    chmod -R go-w /opt/codewire/powerlevel10k; \
+    test "$(/opt/codewire/powerlevel10k/gitstatus/usrbin/gitstatusd --version)" = 'v1.5.4'; \
+    printf '\n' >>/etc/zsh/zshenv; \
+    cat /tmp/codewire-zsh/zshenv >>/etc/zsh/zshenv; \
+    printf '\n' >>/etc/zsh/zprofile; \
+    cat /tmp/codewire-zsh/zprofile >>/etc/zsh/zprofile; \
+    printf '\n' >>/etc/zsh/zshrc; \
+    cat /tmp/codewire-zsh/zshrc >>/etc/zsh/zshrc; \
+    printf '%s\n' '# Disabled in Codewire workspaces: /etc/zsh/zshrc provides interactive defaults.' >/etc/zsh/newuser; \
+    chmod 0644 /etc/zsh/newuser
 # The shipped agents are image content outside the persistent home. Keep them
 # read-only, so no self-updater writes a copy that the next restart discards.
 # Codex and Gemini update into the home's npm prefix themselves; pi, Kimi Code,

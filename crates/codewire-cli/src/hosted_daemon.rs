@@ -721,7 +721,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
             .parse::<std::net::SocketAddr>()
             .map(|address| address.port())
             .ok();
-        let exec_shell = codewire_daemon::env::default_shell_for(&daemon_config);
+        let exec_shell = codewire_daemon::env::non_interactive_exec_shell();
         // One token cache for the identity socket and the token files.
         let identity_tokens = crate::hosted_identity::tokens(client.clone());
         // Held closed while the daemon suspends or hibernates, which only a

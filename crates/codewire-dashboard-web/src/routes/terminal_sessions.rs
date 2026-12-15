@@ -25,7 +25,7 @@ use crate::{
 };
 
 const MAX_SESSIONS: usize = 256;
-const SHELL: &str = "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi";
+const SHELL: &str = "if [ -n \"${SHELL:-}\" ] && [ -x \"$SHELL\" ]; then exec \"$SHELL\" -i; elif [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

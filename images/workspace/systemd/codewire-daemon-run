@@ -12,7 +12,9 @@ while IFS= read -r -d '' entry; do
   esac
 done </proc/1/environ
 
-export HOME=/home/codewire USER=codewire LOGNAME=codewire SHELL=/bin/bash
+user_shell=/bin/bash
+[ -x /bin/zsh ] && user_shell=/bin/zsh
+export HOME=/home/codewire USER=codewire LOGNAME=codewire SHELL="$user_shell"
 # The workspace user's systemd manager, so `systemctl --user` works in every
 # session.
 export XDG_RUNTIME_DIR=/run/user/1000

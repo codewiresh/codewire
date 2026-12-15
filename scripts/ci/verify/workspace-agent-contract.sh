@@ -74,10 +74,12 @@ test "$(id -un)" = codewire
 test "$(id -u)" = 1000
 test "$(id -g)" = 1000
 passwd_record="$(getent passwd codewire)"
-IFS=: read -r passwd_name _passwd passwd_uid passwd_gid _gecos _home _shell <<EOF
+IFS=: read -r passwd_name _passwd passwd_uid passwd_gid _gecos _home passwd_shell <<EOF
 $passwd_record
 EOF
 test "$passwd_name:$passwd_uid:$passwd_gid" = codewire:1000:1000
+test "$passwd_shell" = /bin/zsh
+test "${SHELL:-}" = /bin/zsh
 
 if [ "$mode" = mounted-home-agents ]; then
   test "${HOME:-}" = /home/codewire
@@ -275,6 +277,47 @@ case "$interactive_flags" in
   *i*) ;;
   *) printf 'workspace image verification: interactive bash did not start\n' >&2; exit 1 ;;
 esac
+
+# Interactive zsh must also work on a fresh mounted home with Powerlevel10k
+# pre-configured in ASCII mode, pinned gitstatusd, no command-path hashing,
+# and /codewire/run/env.sh sourcing in both login and interactive shells.
+interactive_zsh="${CODEWIRE_INTERACTIVE_ZSH:-zsh}"
+p10k_root="${CODEWIRE_P10K_ROOT:-/opt/codewire/powerlevel10k}"
+zsh_config_root="${CODEWIRE_ZSH_CONFIG_ROOT:-/etc/zsh}"
+command -v "$interactive_zsh" >/dev/null
+"$interactive_zsh" --version
+test -r "$p10k_root/powerlevel10k.zsh-theme"
+test -x "$p10k_root/gitstatus/usrbin/gitstatusd"
+invalid_p10k="$(find "$p10k_root" -xdev \( ! -uid 0 -o \( \( -type f -o -type d \) -perm /022 \) \) -print -quit)"
+if [ -n "$invalid_p10k" ]; then
+  printf 'workspace image verification: powerlevel10k tree is writable\n' >&2
+  exit 1
+fi
+test "$("$p10k_root/gitstatus/usrbin/gitstatusd" --version)" = 'v1.5.4'
+grep -qF 'unsetopt NOMATCH' "$zsh_config_root/zshenv"
+grep -qF '/codewire/run/env.sh' "$zsh_config_root/zprofile"
+grep -qF '/codewire/run/env.sh' "$zsh_config_root/zshrc"
+zsh_home="$(mktemp -d)"
+zsh_check="$(HOME="$zsh_home" ZDOTDIR="$zsh_home" "$interactive_zsh" -ic '
+  [[ ! -o hashcmds && ! -o hashdirs ]] || exit 11
+  [[ ! -o nomatch ]] || exit 16
+  (( $+functions[p10k] )) || exit 12
+  [[ "${POWERLEVEL9K_MODE:-}" == ascii ]] || exit 13
+  [[ "${GITSTATUS_AUTO_INSTALL:-}" == 0 ]] || exit 14
+  [[ "${POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD:-}" == true ]] || exit 15
+  printf ok
+' </dev/null 2>/dev/null)"
+if [ "$zsh_check" != ok ]; then
+  rm -rf "$zsh_home"
+  printf 'workspace image verification: interactive zsh/p10k contract failed\n' >&2
+  exit 1
+fi
+if [ -e "$zsh_home/.cache/gitstatus" ]; then
+  rm -rf "$zsh_home"
+  printf 'workspace image verification: zsh downloaded gitstatusd into home cache\n' >&2
+  exit 1
+fi
+rm -rf "$zsh_home"
 
 check_version() {
   executable="$1"

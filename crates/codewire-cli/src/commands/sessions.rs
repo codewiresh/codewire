@@ -1489,6 +1489,8 @@ fn session_command_label(session: &EnvironmentSessionView) -> String {
     } else if is_login_shell(&session.command) {
         "login shell".into()
     } else if session.command.last().map(String::as_str) == Some(DASHBOARD_SHELL) {
+        "shell".into()
+    } else if session.command.last().map(String::as_str) == Some(EARLIER_DASHBOARD_SHELL) {
         "bash".into()
     } else {
         session.command.join(" ")
@@ -2035,8 +2037,11 @@ const TERMINFO_ENV: &str = "CW_TERMINFO";
 /// Shells launched by released versions of cw, shown as one in `cw ls`.
 const EARLIER_LOGIN_SHELL: &str = "exec \"${SHELL:-/bin/sh}\" -l";
 /// The dashboard terminal's shell (codewire-dashboard-web's
-/// `terminal_sessions.rs`), which the session table names `bash`.
-const DASHBOARD_SHELL: &str =
+/// `terminal_sessions.rs`), which respects `$SHELL` and falls back to bash/sh.
+const DASHBOARD_SHELL: &str = "if [ -n \"${SHELL:-}\" ] && [ -x \"$SHELL\" ]; then exec \"$SHELL\" -i; elif [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi";
+/// The earlier dashboard terminal shell before `$SHELL` was respected, which
+/// the session table names `bash`.
+const EARLIER_DASHBOARD_SHELL: &str =
     "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi";
 
 /// The login shell's environment: the client terminal's own terminfo entry
