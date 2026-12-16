@@ -120,7 +120,8 @@ async fn resolve_running_target_inner(
     }
 
     let row = sqlx::query(
-        "SELECT id, state, desired_state, type, isolation_tier, runtime_backend, host_id \
+        "SELECT id, state, desired_state, type, isolation_tier, runtime_backend, host_id, \
+                environment_operation_generation \
          FROM environments WHERE id = $1 AND org_id = $2",
     )
     .bind(env_id)
@@ -137,6 +138,7 @@ async fn resolve_running_target_inner(
     let desired_state: String = row.get("desired_state");
     let environment_type: String = row.get("type");
     let isolation_tier: String = row.get("isolation_tier");
+    let operation_generation: i64 = row.get("environment_operation_generation");
     match org_admits_streams(&state.pool, org_id).await {
         Ok(true) => {}
         Ok(false) => return Err((StatusCode::CONFLICT, ORGANIZATION_DELETING)),
@@ -183,6 +185,8 @@ async fn resolve_running_target_inner(
                 COALESCE(b.pod_name, '') AS pod_name, \
                 COALESCE(b.pod_ip, '') AS pod_ip, \
                 COALESCE(b.pod_uid, '') AS pod_uid, \
+                b.setup_owner_generation, \
+                COALESCE(b.setup_owner_status, '') AS setup_owner_status, \
                 COALESCE(sb.pod_uid, '') AS binding_pod_uid \
          FROM sandbox_environment_backend b \
          LEFT JOIN sandbox_workspace_bindings sb \
@@ -200,6 +204,20 @@ async fn resolve_running_target_inner(
         .unwrap_or_default();
     if namespace.is_empty() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "sandbox backend not found"));
+    }
+    let setup_owner_generation: Option<i64> = backend
+        .as_ref()
+        .and_then(|row| row.get::<Option<i64>, _>("setup_owner_generation"));
+    let setup_owner_status: String = backend
+        .as_ref()
+        .map(|row| row.get::<String, _>("setup_owner_status"))
+        .unwrap_or_default();
+    if let Some(refusal) = setup_recovery_refusal(
+        operation_generation,
+        setup_owner_generation,
+        &setup_owner_status,
+    ) {
+        return Err(refusal);
     }
     let claim_name: String = backend
         .as_ref()
@@ -376,6 +394,23 @@ fn session_state_refusal(state: &str, desired_state: &str) -> Option<(StatusCode
     }
 }
 
+/// Setup recovery (`setup_owner_status = 'reaping'` on the current
+/// `environment_operation_generation`) intentionally deletes and replaces the
+/// workspace Pod while `environments.state` stays `running`. Report the
+/// replacement window as `environment is starting` so clients wait and retry
+/// rather than surfacing an unplanned runtime mismatch (#7985).
+fn setup_recovery_refusal(
+    operation_generation: i64,
+    setup_owner_generation: Option<i64>,
+    setup_owner_status: &str,
+) -> Option<(StatusCode, &'static str)> {
+    if setup_owner_status == "reaping" && setup_owner_generation == Some(operation_generation) {
+        Some((StatusCode::SERVICE_UNAVAILABLE, "environment is starting"))
+    } else {
+        None
+    }
+}
+
 /// Whether an observed direct warm-pool Pod matches the live bound backend row
 /// by UID, IP, readiness, service account, controller absence, pool label, and
 /// environment-id label (#7060).
@@ -439,6 +474,42 @@ mod tests {
                 session_state_refusal(state, desired),
                 Some((StatusCode::BAD_REQUEST, "environment must be running")),
                 "{state} {desired}"
+            );
+        }
+    }
+
+    /// #7985: setup recovery Pod replacement (`setup_owner_status = "reaping"`
+    /// for the current operation generation) is an intentional wait classified
+    /// as `environment_starting`, never an unplanned runtime mismatch.
+    #[test]
+    fn setup_recovery_reaping_is_classified_as_environment_starting() {
+        let refusal = setup_recovery_refusal(3, Some(3), "reaping")
+            .expect("current-generation reaping must return a retryable wait");
+        assert_eq!(
+            refusal,
+            (StatusCode::SERVICE_UNAVAILABLE, "environment is starting")
+        );
+
+        let app_error = huma_error(refusal.0, refusal.1);
+        let (rendered, reason) =
+            crate::connect::rendered_workspace_error_with_reason(&app_error, None);
+        assert_eq!(
+            rendered.code,
+            codewire_server_core::connect_error::ConnectCode::Unavailable
+        );
+        assert_eq!(reason, "environment_starting");
+
+        for (op_gen, owner_gen, status) in [
+            (3, Some(3), "claimed"),
+            (3, Some(3), "running"),
+            (3, Some(3), ""),
+            (3, None, "reaping"),
+            (3, Some(2), "reaping"),
+        ] {
+            assert_eq!(
+                setup_recovery_refusal(op_gen, owner_gen, status),
+                None,
+                "op_gen={op_gen} owner_gen={owner_gen:?} status={status}"
             );
         }
     }
