@@ -1274,16 +1274,22 @@ request adds.
     (#6123);
   - a VM whose credentials come from the platform, against an authority
     that does not join the platform's front-door session or predates boot
-    secrets, is refused with the switch on, never started without
-    interception (#6280): the start fails with
-    `platform_placeholders_unsupported` and the step to stop the local VMs
-    so cw replaces the credential service, the supervisor's log has the
-    skip and a `platform_seed_refused` line, and no VM starts, so no login
-    file is written. Observed on macOS on 2026-11-26, with a walk-only
-    stand-in for the older authority, except the step: the CLI printed only
-    the code. The step on its line is not yet observed. Against a current authority it
-    intercepts through the delegation, on Linux and macOS alike (#4909,
-    #6191, `agent-vm-platform-profile`);
+    secrets, is refused, never started without interception (#6280): the
+    start fails with `platform_placeholders_unsupported` and the step to
+    stop the local VMs so cw replaces the credential service, the
+    supervisor's log has the skip and a `platform_seed_refused` line, and
+    no VM starts, so no login file is written. Observed on macOS on
+    2026-11-26 (before #6607 added the step) and on Linux on 2026-12-16
+    with a walk-only stand-in for the older authority: `cw create --local`
+    refused at `"Starting the VM"` with
+    `create_platform_placeholders_unsupported` plus the plain-language
+    reason and step to stop local VMs so cw replaces the credential
+    service, `supervisor.log` recorded `egress_intercept generation=1
+    skipped=platform_credentials` and `platform_seed_refused generation=1
+    reason=platform_placeholders_unsupported status=none`, and
+    `engine/vms` remained empty. Against a current authority it intercepts
+    through the delegation, on Linux and macOS alike (#4909, #6191,
+    `agent-vm-platform-profile`);
   - **only the boot's pairing secret pairs a credential broker with the
     front door** (#3999). The runner mints it for the boot and keeps it in
     memory; the credential authority hands it to each broker, successors

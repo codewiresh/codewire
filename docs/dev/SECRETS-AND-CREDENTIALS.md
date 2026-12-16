@@ -4377,18 +4377,17 @@ the platform's broker over the owner-local delegation channel, one
 delegation epoch at a time. Against an authority that joins the platform's
 front-door session, on Linux and macOS alike, the supervisor intercepts such
 a boot and the front-door session crosses the delegation; the relay pairs
-with the front door before it confines (#6191). With the switch on, such a
-boot never starts without interception, which would hand its agents the
-platform's real logins (#6270, #6280). Where the supervisor would skip it,
-for an authority that does not join the platform's front-door session or
-that predates boot secrets, its log says the skip and its start is refused
-with the named error `platform_placeholders_unsupported` and the step that
+with the front door before it confines (#6191). Such a boot never starts
+without interception, which would hand its agents the platform's real logins
+(#6270, #6280). Where the supervisor would skip it, for an authority that
+does not join the platform's front-door session or that predates boot
+secrets, its log says the skip and its start is refused with the named error
+`platform_placeholders_unsupported` and the step that
 `credential_service_outdated` gives. An authority the supervisor can't reach
 to ask refuses it with `platform_placeholders_unavailable` and `UNAVAILABLE`:
 start again once it is reachable. Both are logged as `platform_seed_refused`
 with their reason and status, as for the seed call ("Its seed placeholders"
-below), and no VM is started. The switch's `off` still starts it without
-interception, as for any boot. These rules hold:
+below), and no VM is started. These rules hold:
 
 - **Who opens it:** only the boot's own front door, paired with the local
   relay exactly as with a local broker: the boot's pairing secret, then the
