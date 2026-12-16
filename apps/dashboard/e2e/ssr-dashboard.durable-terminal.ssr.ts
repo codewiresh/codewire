@@ -6951,7 +6951,9 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
 });
 
 test("the bottom status bar shows compact resources, region and live RTT latency synced with the Info popover (#8000)", async ({ page }) => {
-  await page.clock.install();
+  const fixed = new Date("2026-12-02T22:00:00Z");
+  await page.clock.install({ time: fixed });
+  await page.clock.pauseAt(fixed);
   const state = await transport(page);
   state.sessions = [{ sessionId: sessionId(1), state: "running" }];
   await openFixture(page);
@@ -6976,15 +6978,13 @@ test("the bottom status bar shows compact resources, region and live RTT latency
 
   // Good RTT (< 100 ms) updates both bottom status bar and Info popover.
   await waitForPing(1);
-  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
   await page.clock.runFor(20);
   conn.route.send(JSON.stringify({ type: "pong", id: 1 }));
   await expect(barLatency).toBeVisible();
-  await expect(barLatency).toHaveText(/^· \d+ ms$/);
+  await expect(barLatency).toHaveText("· 20 ms");
   await expect(barLatency).toHaveAttribute("data-tone", "good");
-  await expect(barLatency).toHaveAttribute("aria-label", /^Latency \d+ milliseconds$/);
-  const goodText = await barLatency.textContent();
-  await expect(infoLatency).toHaveText(goodText!);
+  await expect(barLatency).toHaveAttribute("aria-label", "Latency 20 milliseconds");
+  await expect(infoLatency).toHaveText("· 20 ms");
   await expect(infoLatency).toHaveAttribute("data-tone", "good");
 
   // Desktop and mobile responsive checks: specs + live latency stay visible without horizontal overflow or crowding the terminal.
@@ -7003,31 +7003,31 @@ test("the bottom status bar shows compact resources, region and live RTT latency
   // Opening the Info popover shows the matching live latency readout.
   await page.locator("[data-sandbox-info-trigger]").click();
   await expect(infoLatency).toBeVisible();
-  await expect(infoLatency).toHaveText(goodText!);
+  await expect(infoLatency).toHaveText("· 20 ms");
   await page.keyboard.press("Escape");
 
   // Warning RTT (100..249 ms)
-  await page.clock.runFor(3000);
+  await page.clock.runFor(2980);
   await waitForPing(2);
   await page.clock.runFor(140);
   conn.route.send(JSON.stringify({ type: "pong", id: 2 }));
   await expect(barLatency).toHaveAttribute("data-tone", "warning");
-  await expect(barLatency).toHaveText(/^· \d+ ms$/);
+  await expect(barLatency).toHaveText("· 140 ms");
+  await expect(barLatency).toHaveAttribute("aria-label", "Latency 140 milliseconds");
   expect(await barLatency.evaluate((el) => getComputedStyle(el).color)).toBe(await tokenColor(page, "--warning"));
-  const warnText = await barLatency.textContent();
-  await expect(infoLatency).toHaveText(warnText!);
+  await expect(infoLatency).toHaveText("· 140 ms");
   await expect(infoLatency).toHaveAttribute("data-tone", "warning");
 
   // Danger RTT (>= 250 ms)
-  await page.clock.runFor(3000);
+  await page.clock.runFor(2860);
   await waitForPing(3);
   await page.clock.runFor(280);
   conn.route.send(JSON.stringify({ type: "pong", id: 3 }));
   await expect(barLatency).toHaveAttribute("data-tone", "danger");
-  await expect(barLatency).toHaveText(/^· \d+ ms$/);
+  await expect(barLatency).toHaveText("· 280 ms");
+  await expect(barLatency).toHaveAttribute("aria-label", "Latency 280 milliseconds");
   expect(await barLatency.evaluate((el) => getComputedStyle(el).color)).toBe(await tokenColor(page, "--destructive"));
-  const dangerText = await barLatency.textContent();
-  await expect(infoLatency).toHaveText(dangerText!);
+  await expect(infoLatency).toHaveText("· 280 ms");
   await expect(infoLatency).toHaveAttribute("data-tone", "danger");
 
   // Transport disconnect clears and hides both latency readouts.
