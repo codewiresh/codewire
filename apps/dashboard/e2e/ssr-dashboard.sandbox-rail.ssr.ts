@@ -2448,3 +2448,233 @@ test("cw-morph preserves keyed rows, open details menus, and focused inputs acro
   await expect(page.locator("tbody tr")).toHaveCount(1);
   await expect(page.locator('tr[data-environment-id="env-1"]')).toBeVisible();
 });
+
+test("cross-sandbox sidebar session switching hydrates without collapse/reopen flicker and clears cache on 401/sign-out (#7983)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const env1 = "00000000-0000-0000-0000-000000000001";
+  const env2 = "00000000-0000-0000-0000-000000000002";
+  const sess1a = "session-00000000-0000-0000-0000-000000001101";
+  const sess1b = "session-00000000-0000-0000-0000-000000001102";
+  const sess2a = "session-00000000-0000-0000-0000-000000002201";
+
+  let fixtureHtml = "";
+  const fetchFixture = async () => {
+    if (!fixtureHtml) {
+      const resp = await page.request.get(`${origin}/reference/fixtures/sidebar-sessions.html`);
+      fixtureHtml = (await resp.text())
+        .replaceAll(' data-rail-static-sessions="true"', "")
+        .replaceAll(/ data-rail-sessions-seed='[^']*'/g, "")
+        .replaceAll(
+          '<nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">',
+          '<nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation" data-account-id="acct-switch-test">',
+        );
+    }
+    return fixtureHtml;
+  };
+
+  let holdSessionFetches = false;
+  let heldResolvers: Array<() => void> = [];
+  let forceUnauthorized = false;
+  let env2Activity = "Running tests";
+
+  await page.route(`**/personal/${env1}/**`, async (route) => {
+    if (route.request().url().includes("/_fragments/")) return route.fallback();
+    const html = (await fetchFixture()).replace(
+      "<main ",
+      `<div data-durable-terminal data-terminal-environment-id="${env1}" hidden></div><main `,
+    );
+    await route.fulfill({ status: 200, contentType: "text/html", body: html });
+  });
+
+  await page.route(`**/personal/${env2}/**`, async (route) => {
+    if (route.request().url().includes("/_fragments/")) return route.fallback();
+    const html = (await fetchFixture()).replace(
+      "<main ",
+      `<div data-durable-terminal data-terminal-environment-id="${env2}" hidden></div><main `,
+    );
+    await route.fulfill({ status: 200, contentType: "text/html", body: html });
+  });
+
+  await page.route(`**/personal/${env1}/_fragments/sidebar-sessions`, async (route) => {
+    if (forceUnauthorized) {
+      await route.fulfill({ status: 401, json: { error: "sign-in-required" } });
+      return;
+    }
+    if (holdSessionFetches) {
+      await new Promise<void>((resolve) => { heldResolvers.push(resolve); });
+    }
+    await route.fulfill({
+      json: {
+        accountId: "acct-switch-test",
+        environmentId: env1,
+        active: true,
+        sessions: [
+          { id: sess1a, kind: "agent", app: "claude", title: "Alpha agent", state: "working", activity: "Editing rail" },
+          { id: sess1b, kind: "terminal", app: "terminal", title: "Terminal 1", state: "idle" },
+        ],
+      },
+    });
+  });
+
+  await page.route(`**/personal/${env2}/_fragments/sidebar-sessions`, async (route) => {
+    if (forceUnauthorized) {
+      await route.fulfill({ status: 401, json: { error: "sign-in-required" } });
+      return;
+    }
+    if (holdSessionFetches) {
+      await new Promise<void>((resolve) => { heldResolvers.push(resolve); });
+    }
+    await route.fulfill({
+      json: {
+        accountId: "acct-switch-test",
+        environmentId: env2,
+        active: true,
+        sessions: [
+          { id: sess2a, kind: "agent", app: "codex", title: "Beta agent", state: "working", activity: env2Activity },
+        ],
+      },
+    });
+  });
+
+  // 1. Load Sandbox 1, wait for initial live session lists, and expand Sandbox 2.
+  await page.goto(`${origin}/personal/${env1}/`);
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const item1 = sidebar.locator(`.cw-rail-item[data-rail-sandbox-id="${env1}"]`);
+  const item2 = sidebar.locator(`.cw-rail-item[data-rail-sandbox-id="${env2}"]`);
+  await expect(item1.locator(".cw-rail-session")).toHaveCount(2);
+  await item2.locator(".cw-rail-sandbox-head").hover();
+  await expect(item2.locator("[data-rail-toggle]")).toBeVisible();
+  await item2.locator("[data-rail-toggle]").click();
+  await expect(item2.locator(".cw-rail-session")).toHaveCount(1);
+
+  // 2. Hold all sidebar-sessions fetches on the next navigation, then click
+  //    Sandbox 2's session link (cross-sandbox full navigation).
+  holdSessionFetches = true;
+  env2Activity = "Checking diff";
+  await item2.locator(`[data-rail-session-link][data-session-id="${sess2a}"]`).click();
+  await page.waitForURL(`**/personal/${env2}/?open=agent:${sess2a}`);
+
+  // 3. WHILE background fetches are still held, all expanded session lists must
+  //    already be visible (zero collapse/reopen) and the target session active.
+  await expect(item1.locator("[data-rail-sessions]")).toBeVisible();
+  await expect(item1.locator(".cw-rail-session")).toHaveCount(2);
+  await expect(item2.locator("[data-rail-sessions]")).toBeVisible();
+  await expect(item2.locator(".cw-rail-session")).toHaveCount(1);
+  await expect(item2.locator(`[data-rail-session-link][data-session-id="${sess2a}"]`)).toHaveAttribute("aria-current", "page");
+
+  // Stamp DOM node identity of the hydrated rows + working dots before background fetches settle.
+  await page.evaluate(({ s1, s2 }) => {
+    const win = window as unknown as Record<string, unknown>;
+    const sb = document.querySelector(".cw-sidebar-slot")!;
+    win.__li1 = sb.querySelector(`.cw-rail-session[data-session-id="${s1}"]`);
+    win.__li2 = sb.querySelector(`.cw-rail-session[data-session-id="${s2}"]`);
+    win.__dots2 = sb.querySelector(`.cw-rail-session[data-session-id="${s2}"] .cw-rail-working-dots`);
+  }, { s1: sess1a, s2: sess2a });
+
+  // 4. Release background fetches and verify in-place reconciliation (same DOM nodes, updated text).
+  holdSessionFetches = false;
+  const resolvers = heldResolvers;
+  heldResolvers = [];
+  for (const resolve of resolvers) resolve();
+
+  await expect(item2.locator(`.cw-rail-session[data-session-id="${sess2a}"] .cw-rail-session-label`)).toHaveText("Checking diff");
+  const preservedAfterRevalidate = await page.evaluate(({ s1, s2 }) => {
+    const win = window as unknown as Record<string, unknown>;
+    const sb = document.querySelector(".cw-sidebar-slot")!;
+    return {
+      sameLi1: sb.querySelector(`.cw-rail-session[data-session-id="${s1}"]`) === win.__li1,
+      sameLi2: sb.querySelector(`.cw-rail-session[data-session-id="${s2}"]`) === win.__li2,
+      sameDots2: sb.querySelector(`.cw-rail-session[data-session-id="${s2}"] .cw-rail-working-dots`) === win.__dots2,
+    };
+  }, { s1: sess1a, s2: sess2a });
+  expect(preservedAfterRevalidate).toEqual({ sameLi1: true, sameLi2: true, sameDots2: true });
+
+  // 5. Verify a 401 response evicts cached sidebar sessions from storage.
+  forceUnauthorized = true;
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:resync"));
+  });
+  await expect.poll(async () => page.evaluate(() => {
+    const keys: string[] = [];
+    for (const store of [window.sessionStorage, window.localStorage]) {
+      for (let i = 0; i < store.length; i += 1) {
+        const k = store.key(i);
+        if (k && k.startsWith("codewire.swr.v1:") && k.includes("sidebar-sessions")) keys.push(k);
+      }
+    }
+    return keys.length;
+  })).toBe(0);
+});
+
+test("same-sandbox rapid session switching and live activity updates reconcile in-place without DOM teardown (#7983)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const env1 = "00000000-0000-0000-0000-000000000001";
+  await page.route("**/reference/fixtures/sidebar-sessions.html", async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace(
+      "<main ",
+      `<div data-durable-terminal data-terminal-environment-id="${env1}" hidden></div><main `,
+    );
+    await route.fulfill({ response, body: html });
+  });
+
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const item1 = sidebar.locator(`.cw-rail-item[data-rail-sandbox-id="${env1}"]`);
+  await expect(item1.locator(".cw-rail-session")).toHaveCount(4);
+
+  // Stamp DOM node identities for every session row, link, and working-dots indicator.
+  const ids = await page.evaluate((env) => {
+    const win = window as unknown as Record<string, unknown>;
+    const sb = document.querySelector(".cw-sidebar-slot")!;
+    const rows = Array.from(sb.querySelectorAll(`.cw-rail-item[data-rail-sandbox-id="${env}"] .cw-rail-session`));
+    const stamped = new Map<string, { li: Element; link: Element | null; dots: Element | null }>();
+    for (const li of rows) {
+      const id = li.getAttribute("data-session-id") || "";
+      stamped.set(id, {
+        li,
+        link: li.querySelector("[data-rail-session-link]"),
+        dots: li.querySelector(".cw-rail-working-dots"),
+      });
+    }
+    win.__stampedSessions = stamped;
+    return Array.from(stamped.keys());
+  }, env1);
+  expect(ids.length).toBe(4);
+
+  // Rapidly switch across all 4 sessions and emit live activity updates.
+  for (const id of [ids[0], ids[1], ids[2], ids[3], ids[0], ids[1]]) {
+    await item1.locator(`[data-rail-session-link][data-session-id="${id}"]`).click();
+    await expect(item1.locator(`[data-rail-session-link][data-session-id="${id}"]`)).toHaveAttribute("aria-current", "page");
+  }
+
+  await page.evaluate(({ env, firstId }) => {
+    document.dispatchEvent(new CustomEvent("codewire:workspace:session-state", {
+      detail: { environmentId: env, sessionId: firstId, state: "working", activity: "Running clippy" },
+    }));
+  }, { env: env1, firstId: ids[0] });
+
+  await expect(item1.locator(`.cw-rail-session[data-session-id="${ids[0]}"] .cw-rail-session-label`)).toHaveText("Running clippy");
+
+  // Every <li>, <a>, and working-dots node must keep exact DOM identity (zero teardown).
+  const identityPreserved = await page.evaluate((env) => {
+    const win = window as unknown as Record<string, unknown>;
+    const stamped = win.__stampedSessions as Map<string, { li: Element; link: Element | null; dots: Element | null }>;
+    const sb = document.querySelector(".cw-sidebar-slot")!;
+    const mismatches: string[] = [];
+    for (const [id, prev] of stamped.entries()) {
+      const li = sb.querySelector(`.cw-rail-item[data-rail-sandbox-id="${env}"] .cw-rail-session[data-session-id="${id}"]`);
+      if (li !== prev.li) mismatches.push(`li:${id}`);
+      if (li?.querySelector("[data-rail-session-link]") !== prev.link) mismatches.push(`link:${id}`);
+      if (prev.dots && li?.querySelector(".cw-rail-working-dots") !== prev.dots) mismatches.push(`dots:${id}`);
+    }
+    return mismatches;
+  }, env1);
+  expect(identityPreserved).toEqual([]);
+});

@@ -3755,6 +3755,10 @@ if (app) {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const COLLAPSE_KEY = "codewire.sidebar-sessions-collapsed.v1";
   const ATTENTION_KEY = "codewire.sidebar-attention-only.v1";
+  const SWR_ROOT_PREFIX = "codewire.swr.v1:";
+  const SWR_SESSIONS_TTL_MS = 10 * 60 * 1000;
+  const SWR_SESSIONS_MAX_BYTES = 128 * 1024;
+  const SWR_SEEN_MAX_ENTRIES = 200;
   const APP_ICON_MAP = {
     claude: "claude",
     codex: "codex",
@@ -3826,6 +3830,164 @@ if (app) {
   const currentWorkspaceEnv = () =>
     document.querySelector("[data-durable-terminal]")?.dataset.terminalEnvironmentId || "";
 
+  const currentActor = () =>
+    (document.querySelector("[data-account-id]")?.getAttribute("data-account-id")
+      || document.querySelector("[data-create-draft-actor]")?.getAttribute("data-create-draft-actor")
+      || "").trim();
+
+  const liveRailSlug = () => {
+    const rail = document.querySelector("[data-sandbox-rail]:not([data-rail-static-sessions='true'])");
+    return rail?.closest("[data-rail-slug]")?.dataset.railSlug || "";
+  };
+
+  const swrStorages = (actor) => (actor ? [window.sessionStorage, window.localStorage] : [window.sessionStorage]);
+
+  const swrKey = (kind, slug, actor) =>
+    actor ? `${SWR_ROOT_PREFIX}actor:${actor}:${kind}:${slug}` : `${SWR_ROOT_PREFIX}${kind}:${slug}`;
+
+  const readSwrJson = (kind, slug, storages = null) => {
+    if (!slug) return null;
+    const actor = currentActor();
+    const key = swrKey(kind, slug, actor);
+    for (const storage of storages || swrStorages(actor)) {
+      try {
+        const raw = storage.getItem(key);
+        if (!raw || raw.length > SWR_SESSIONS_MAX_BYTES) continue;
+        return JSON.parse(raw);
+      } catch { /* Optional SWR cache. */ }
+    }
+    return null;
+  };
+
+  const writeSwrJson = (kind, slug, value, storages = null) => {
+    if (!slug) return;
+    const actor = currentActor();
+    const key = swrKey(kind, slug, actor);
+    try {
+      const payload = JSON.stringify(value);
+      if (payload.length > SWR_SESSIONS_MAX_BYTES) return;
+      for (const storage of storages || swrStorages(actor)) {
+        try { storage.setItem(key, payload); } catch { /* Storage quota or denial is non-fatal. */ }
+      }
+    } catch { /* Serialization failure is non-fatal. */ }
+  };
+
+  const removeSwrKey = (kind, slug) => {
+    if (!slug) return;
+    const actor = currentActor();
+    const key = swrKey(kind, slug, actor);
+    for (const storage of [window.sessionStorage, window.localStorage]) {
+      try { storage.removeItem(key); } catch { /* Storage denial is non-fatal. */ }
+    }
+  };
+
+  const sanitizeCachedSession = (entry) => {
+    if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id
+      || typeof entry.kind !== "string" || !entry.kind
+      || typeof entry.title !== "string" || typeof entry.state !== "string") return null;
+    const sanitized = {
+      id: entry.id,
+      kind: entry.kind,
+      app: typeof entry.app === "string" ? entry.app : "",
+      title: entry.title,
+      state: entry.state,
+      activity: typeof entry.activity === "string" ? entry.activity : "",
+      kindDetail: typeof entry.kindDetail === "string" ? entry.kindDetail : "",
+    };
+    if (typeof entry.driverId === "string" && entry.driverId) sanitized.driverId = entry.driverId;
+    if (typeof entry.launchGeneration === "number" && Number.isFinite(entry.launchGeneration)) {
+      sanitized.launchGeneration = entry.launchGeneration;
+    }
+    return sanitized;
+  };
+
+  const saveSessionCache = (slug) => {
+    if (!slug) return;
+    const liveEnvIds = new Set();
+    for (const rail of document.querySelectorAll("[data-sandbox-rail]:not([data-rail-static-sessions='true'])")) {
+      if (rail.dataset.railLoading === "true") continue;
+      if ((rail.closest("[data-rail-slug]")?.dataset.railSlug || "") !== slug) continue;
+      for (const item of rail.querySelectorAll(".cw-rail-item[data-rail-sandbox-id]")) {
+        if (item.dataset.railSandboxId) liveEnvIds.add(item.dataset.railSandboxId);
+      }
+    }
+    const sessionsByEnv = {};
+    for (const [envId, list] of sessionCache.entries()) {
+      if (liveEnvIds.size > 0 && !liveEnvIds.has(envId)) continue;
+      if (!Array.isArray(list)) continue;
+      sessionsByEnv[envId] = list.map(sanitizeCachedSession).filter(Boolean);
+    }
+    writeSwrJson("sidebar-sessions", slug, { at: Date.now(), sessionsByEnv });
+  };
+
+  const saveSeenSessions = (slug) => {
+    if (!slug) return;
+    const entries = Array.from(seenSessions).slice(-SWR_SEEN_MAX_ENTRIES);
+    writeSwrJson("sidebar-seen", slug, { at: Date.now(), entries });
+  };
+
+  const saveRailScroll = (slug, top) => {
+    if (!slug || !Number.isFinite(top) || top < 0) return;
+    writeSwrJson("sidebar-scroll", slug, { at: Date.now(), top: Math.round(top) }, [window.sessionStorage]);
+  };
+
+  const hydrateSessionCache = () => {
+    const slug = liveRailSlug();
+    if (!slug) return;
+    const now = Date.now();
+    const cached = readSwrJson("sidebar-sessions", slug);
+    if (cached && typeof cached.at === "number" && now - cached.at <= SWR_SESSIONS_TTL_MS && cached.at <= now + 5000
+      && cached.sessionsByEnv && typeof cached.sessionsByEnv === "object" && !Array.isArray(cached.sessionsByEnv)) {
+      for (const [envId, list] of Object.entries(cached.sessionsByEnv)) {
+        if (!envId || sessionCache.has(envId) || !Array.isArray(list)) continue;
+        sessionCache.set(envId, list.map(sanitizeCachedSession).filter(Boolean));
+      }
+    }
+    const seen = readSwrJson("sidebar-seen", slug);
+    if (seen && typeof seen.at === "number" && now - seen.at <= SWR_SESSIONS_TTL_MS && seen.at <= now + 5000
+      && Array.isArray(seen.entries)) {
+      for (const entry of seen.entries) {
+        if (typeof entry === "string" && entry) seenSessions.add(entry);
+      }
+    }
+  };
+
+  const restoreRailScroll = () => {
+    const slug = liveRailSlug();
+    if (!slug) return;
+    const now = Date.now();
+    const saved = readSwrJson("sidebar-scroll", slug, [window.sessionStorage]);
+    if (!saved || typeof saved.at !== "number" || now - saved.at > SWR_SESSIONS_TTL_MS || saved.at > now + 5000
+      || typeof saved.top !== "number" || !Number.isFinite(saved.top) || saved.top <= 0) return;
+    for (const rail of document.querySelectorAll("[data-sandbox-rail]:not([data-rail-static-sessions='true'])")) {
+      if ((rail.closest("[data-rail-slug]")?.dataset.railSlug || "") === slug) {
+        rail.scrollTop = saved.top;
+      }
+    }
+  };
+
+  const hydrateActiveSessionFromUrl = () => {
+    const envId = currentWorkspaceEnv();
+    if (!envId) return;
+    try {
+      const raw = new URLSearchParams(window.location.search).get("open");
+      if (!raw) return;
+      if (raw === "desktop") {
+        activeSession.environmentId = envId;
+        activeSession.kind = "desktop";
+        activeSession.sessionId = "desktop";
+      } else if (raw.startsWith("agent:") && raw.length > 6) {
+        activeSession.environmentId = envId;
+        activeSession.kind = "agent";
+        activeSession.sessionId = raw.slice(6);
+      } else if (raw.startsWith("terminal:") && raw.length > 9) {
+        activeSession.environmentId = envId;
+        activeSession.kind = "terminal";
+        activeSession.sessionId = raw.slice(9);
+      }
+    } catch { /* Ignore malformed query parameters. */ }
+  };
+
   const csrfToken = () =>
     document.querySelector('input[name="_csrf"]')?.value || "";
 
@@ -3841,14 +4003,23 @@ if (app) {
     return !seenSessions.has(key);
   };
 
-  const markRead = (envId, sessionId) => {
+  const markRead = (envId, sessionId, { render = true } = {}) => {
     const sessions = sessionCache.get(envId) || [];
+    let changed = false;
     for (const s of sessions) {
       if (s.id === sessionId) {
-        seenSessions.add(`${envId}:${s.id}:${s.state}`);
+        const key = `${envId}:${s.id}:${s.state}`;
+        if (!seenSessions.has(key)) {
+          seenSessions.add(key);
+          changed = true;
+        }
       }
     }
-    renderAllRails();
+    if (changed) {
+      saveSeenSessions(liveRailSlug());
+      if (render) renderAllRails();
+    }
+    return changed;
   };
 
   const isAttentionItem = (envId, session) =>
@@ -3867,6 +4038,91 @@ if (app) {
       ? "desktop"
       : `${encodeURIComponent(session.kind)}:${encodeURIComponent(session.id)}`;
     return slug ? `/${encodeURIComponent(slug)}/${encodeURIComponent(envId)}/?open=${target}` : `#${encodeURIComponent(session.id)}`;
+  };
+
+  const sessionIndicatorKind = (envId, session) => {
+    if (session.state === "working") return "working";
+    if (session.state === "error") return "error";
+    if (session.state === "blocked" || isUnread(envId, session)) return "unread";
+    if (session.state === "connected") return "connected";
+    return "none";
+  };
+
+  const syncSessionIndicator = (ind, kind) => {
+    if (ind.dataset.indKind === kind) return;
+    ind.dataset.indKind = kind;
+    ind.replaceChildren();
+    if (kind === "working") {
+      const dots = document.createElement("span");
+      dots.className = "cw-rail-working-dots";
+      dots.append(document.createElement("span"), document.createElement("span"), document.createElement("span"));
+      ind.append(dots);
+    } else if (kind === "error") {
+      const dot = document.createElement("span");
+      dot.className = "cw-rail-session-dot";
+      dot.dataset.tone = "danger";
+      ind.append(dot);
+    } else if (kind === "unread") {
+      const dot = document.createElement("span");
+      dot.className = "cw-rail-session-dot";
+      ind.append(dot);
+    } else if (kind === "connected") {
+      const dot = document.createElement("span");
+      dot.className = "cw-rail-session-dot";
+      dot.dataset.tone = "success";
+      ind.append(dot);
+    }
+  };
+
+  const updateSessionElement = (li, slug, envId, session) => {
+    if (li.dataset.sessionKind !== session.kind) li.dataset.sessionKind = session.kind;
+    if (li.dataset.sessionState !== session.state) li.dataset.sessionState = session.state;
+    if (session.driverId) {
+      if (li.dataset.driverId !== session.driverId) li.dataset.driverId = session.driverId;
+    } else if (li.dataset.driverId !== undefined) {
+      delete li.dataset.driverId;
+    }
+    if (session.launchGeneration != null) {
+      const nextGen = String(session.launchGeneration);
+      if (li.dataset.launchGeneration !== nextGen) li.dataset.launchGeneration = nextGen;
+    } else if (li.dataset.launchGeneration !== undefined) {
+      delete li.dataset.launchGeneration;
+    }
+
+    const link = li.querySelector(":scope > a[data-rail-session-link]");
+    if (link instanceof HTMLAnchorElement) {
+      const nextHref = sessionHref(slug, envId, session);
+      if (link.getAttribute("href") !== nextHref) link.setAttribute("href", nextHref);
+      if (link.dataset.envId !== envId) link.dataset.envId = envId;
+      if (link.dataset.sessionKind !== session.kind) link.dataset.sessionKind = session.kind;
+      const isCurrent = activeSession.environmentId === envId && activeSession.sessionId === session.id;
+      if (isCurrent) {
+        if (link.getAttribute("aria-current") !== "page") link.setAttribute("aria-current", "page");
+      } else if (link.hasAttribute("aria-current")) {
+        link.removeAttribute("aria-current");
+      }
+
+      const iconUse = link.querySelector(".cw-rail-session-icon > use");
+      const nextIconHref = `${iconsBase()}#icon-${sessionIconName(session)}`;
+      if (iconUse && iconUse.getAttribute("href") !== nextIconHref) {
+        iconUse.setAttribute("href", nextIconHref);
+      }
+
+      const label = link.querySelector(".cw-rail-session-label");
+      const nextLabel = session.state === "working" && session.activity ? session.activity : session.title;
+      if (label && label.textContent !== nextLabel) label.textContent = nextLabel;
+
+      const ind = link.querySelector(".cw-rail-session-ind");
+      if (ind instanceof HTMLElement) syncSessionIndicator(ind, sessionIndicatorKind(envId, session));
+    }
+
+    const closeBtn = li.querySelector(":scope > button[data-rail-session-close]");
+    if (closeBtn instanceof HTMLButtonElement) {
+      if (closeBtn.dataset.envId !== envId) closeBtn.dataset.envId = envId;
+      if (closeBtn.dataset.sessionKind !== session.kind) closeBtn.dataset.sessionKind = session.kind;
+      const nextAria = `Close ${session.title}`;
+      if (closeBtn.getAttribute("aria-label") !== nextAria) closeBtn.setAttribute("aria-label", nextAria);
+    }
   };
 
   const buildSessionElement = (slug, envId, session) => {
@@ -3899,26 +4155,7 @@ if (app) {
     const ind = document.createElement("span");
     ind.className = "cw-rail-session-ind";
     ind.setAttribute("aria-hidden", "true");
-    if (session.state === "working") {
-      const dots = document.createElement("span");
-      dots.className = "cw-rail-working-dots";
-      dots.append(document.createElement("span"), document.createElement("span"), document.createElement("span"));
-      ind.append(dots);
-    } else if (session.state === "error") {
-      const dot = document.createElement("span");
-      dot.className = "cw-rail-session-dot";
-      dot.dataset.tone = "danger";
-      ind.append(dot);
-    } else if (session.state === "blocked" || isUnread(envId, session)) {
-      const dot = document.createElement("span");
-      dot.className = "cw-rail-session-dot";
-      ind.append(dot);
-    } else if (session.state === "connected") {
-      const dot = document.createElement("span");
-      dot.className = "cw-rail-session-dot";
-      dot.dataset.tone = "success";
-      ind.append(dot);
-    }
+    syncSessionIndicator(ind, sessionIndicatorKind(envId, session));
     link.append(ind);
 
     const closeBtn = document.createElement("button");
@@ -3937,8 +4174,13 @@ if (app) {
 
   const renderCollapsedRail = () => {
     const sourceItems = document.querySelectorAll(".cw-sidebar-slot [data-sandbox-rail] .cw-rail-item");
+    const activeEnv = currentWorkspaceEnv();
     for (const container of document.querySelectorAll("[data-sidebar-collapsed-rail]")) {
-      container.replaceChildren();
+      const existingById = new Map();
+      for (const child of container.querySelectorAll(":scope > .cw-collapsed-sandbox-btn[data-rail-sandbox-id]")) {
+        existingById.set(child.dataset.railSandboxId, child);
+      }
+      const nextBtns = [];
       for (const item of sourceItems) {
         const envId = item.dataset.railSandboxId || "";
         const name = item.dataset.railSandboxName || "";
@@ -3948,24 +4190,56 @@ if (app) {
         const hasError = sessions.some((s) => s.state === "error");
         const hasUnread = sessions.some((s) => isUnread(envId, s));
         const hasWorking = sessions.some((s) => s.state === "working");
+        const badgeTone = hasError ? "danger" : hasUnread ? "info" : hasWorking ? "success" : "";
+        const href = rowLink.getAttribute("href") || "#";
+        const initial = name.trim().slice(0, 1).toUpperCase() || "S";
 
-        const btn = document.createElement("a");
-        btn.className = "cw-collapsed-sandbox-btn";
-        btn.href = rowLink.getAttribute("href") || "#";
-        btn.dataset.railSandboxId = envId;
-        btn.title = name;
-        btn.setAttribute("aria-label", name);
-        if (currentWorkspaceEnv() === envId) btn.setAttribute("aria-current", "page");
-        btn.textContent = name.trim().slice(0, 1).toUpperCase() || "S";
-        if (hasError || hasUnread || hasWorking) {
-          const badge = document.createElement("span");
-          badge.className = "cw-collapsed-sandbox-badge";
-          if (hasError) badge.dataset.tone = "danger";
-          else if (!hasUnread && hasWorking) badge.dataset.tone = "success";
-          badge.setAttribute("aria-hidden", "true");
-          btn.append(badge);
+        let btn = existingById.get(envId);
+        if (!btn) {
+          btn = document.createElement("a");
+          btn.className = "cw-collapsed-sandbox-btn";
+          btn.dataset.railSandboxId = envId;
+          btn.append(document.createTextNode(initial));
         }
-        container.append(btn);
+        if (btn.getAttribute("href") !== href) btn.setAttribute("href", href);
+        if (btn.title !== name) btn.title = name;
+        if (btn.getAttribute("aria-label") !== name) btn.setAttribute("aria-label", name);
+        if (activeEnv === envId) {
+          if (btn.getAttribute("aria-current") !== "page") btn.setAttribute("aria-current", "page");
+        } else if (btn.hasAttribute("aria-current")) {
+          btn.removeAttribute("aria-current");
+        }
+        if (btn.firstChild?.nodeType === Node.TEXT_NODE) {
+          if (btn.firstChild.nodeValue !== initial) btn.firstChild.nodeValue = initial;
+        } else {
+          btn.prepend(document.createTextNode(initial));
+        }
+        let badge = btn.querySelector(":scope > .cw-collapsed-sandbox-badge");
+        if (badgeTone) {
+          if (!badge) {
+            badge = document.createElement("span");
+            badge.className = "cw-collapsed-sandbox-badge";
+            badge.setAttribute("aria-hidden", "true");
+            btn.append(badge);
+          }
+          if (badgeTone === "danger" || badgeTone === "success") {
+            if (badge.dataset.tone !== badgeTone) badge.dataset.tone = badgeTone;
+          } else if (badge.dataset.tone !== undefined) {
+            delete badge.dataset.tone;
+          }
+        } else if (badge) {
+          badge.remove();
+        }
+        nextBtns.push(btn);
+      }
+      const keep = new Set(nextBtns);
+      let cursor = container.firstElementChild;
+      for (const btn of nextBtns) {
+        if (btn === cursor) cursor = cursor.nextElementSibling;
+        else container.insertBefore(btn, cursor);
+      }
+      for (const existing of existingById.values()) {
+        if (!keep.has(existing)) existing.remove();
       }
     }
   };
@@ -4012,9 +4286,12 @@ if (app) {
         existingById.set(child.dataset.sessionId, child);
       }
       const nextNodes = filtered.map((session) => {
-        const built = buildSessionElement(slug, envId, session);
         const current = existingById.get(session.id);
-        return current && current.isEqualNode(built) ? current : built;
+        if (current) {
+          updateSessionElement(current, slug, envId, session);
+          return current;
+        }
+        return buildSessionElement(slug, envId, session);
       });
       const keep = new Set(nextNodes);
       let cursor = listEl.firstElementChild;
@@ -4125,11 +4402,18 @@ if (app) {
         credentials: "same-origin",
         headers: { Accept: "application/json" },
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          removeSwrKey("sidebar-sessions", slug);
+          removeSwrKey("sidebar-seen", slug);
+        }
+        return;
+      }
       const data = await res.json();
       if (data && typeof data.accountId === "string") accountIdCache = data.accountId;
       if (data && Array.isArray(data.sessions)) {
         sessionCache.set(envId, mergeServerSessions(envId, data.sessions, startedEpoch));
+        saveSessionCache(slug);
         renderAllRails();
       }
     } catch {
@@ -4165,6 +4449,7 @@ if (app) {
         if (!isRunningActive(item)) {
           if (sessionCache.has(envId)) {
             sessionCache.set(envId, []);
+            saveSessionCache(slug);
           }
           continue;
         }
@@ -4553,19 +4838,29 @@ if (app) {
       const envId = sessionLink.dataset.envId || "";
       const sessionId = sessionLink.dataset.sessionId || "";
       const kind = sessionLink.dataset.sessionKind || "";
-      if (envId && sessionId) markRead(envId, sessionId);
+      const rail = sessionLink.closest("[data-sandbox-rail]");
+      const slug = rail?.closest("[data-rail-slug]")?.dataset.railSlug || "";
+      if (rail instanceof HTMLElement && rail.dataset.railStaticSessions !== "true" && slug) {
+        saveRailScroll(slug, rail.scrollTop);
+      }
+      const readChanged = envId && sessionId ? markRead(envId, sessionId, { render: false }) : false;
       if (envId && currentWorkspaceEnv() === envId) {
         event.preventDefault();
+        const activeChanged = activeSession.environmentId !== envId
+          || activeSession.kind !== kind
+          || activeSession.sessionId !== sessionId;
         activeSession.environmentId = envId;
         activeSession.kind = kind;
         activeSession.sessionId = sessionId;
-        renderAllRails();
+        if (activeChanged || readChanged) renderAllRails();
         document.dispatchEvent(new CustomEvent("codewire:workspace:focus-session", {
           detail: { environmentId: envId, kind, sessionId },
         }));
         if (app?.getAttribute("data-mobile-open") === "true") {
           app.setAttribute("data-mobile-open", "false");
         }
+      } else if (readChanged) {
+        renderAllRails();
       }
     }
   });
@@ -4573,11 +4868,17 @@ if (app) {
   document.addEventListener("codewire:workspace:active-session", (event) => {
     const detail = event.detail;
     if (!detail?.environmentId) return;
-    activeSession.environmentId = detail.environmentId;
-    activeSession.kind = detail.kind || null;
-    activeSession.sessionId = detail.sessionId || null;
-    if (detail.sessionId) markRead(detail.environmentId, detail.sessionId);
-    else renderAllRails();
+    const nextEnv = detail.environmentId;
+    const nextKind = detail.kind || null;
+    const nextId = detail.sessionId || null;
+    const activeChanged = activeSession.environmentId !== nextEnv
+      || activeSession.kind !== nextKind
+      || activeSession.sessionId !== nextId;
+    activeSession.environmentId = nextEnv;
+    activeSession.kind = nextKind;
+    activeSession.sessionId = nextId;
+    const readChanged = nextId ? markRead(nextEnv, nextId, { render: false }) : false;
+    if (activeChanged || readChanged) renderAllRails();
   });
 
   document.addEventListener("codewire:workspace:session-state", (event) => {
@@ -4616,6 +4917,7 @@ if (app) {
       });
     }
     sessionCache.set(envId, next);
+    saveSessionCache(liveRailSlug());
     renderAllRails();
   });
 
@@ -4648,12 +4950,20 @@ if (app) {
   });
 
   window.addEventListener("resize", placeNewSessionPopover);
-  document.addEventListener("scroll", placeNewSessionPopover, true);
+  document.addEventListener("scroll", (event) => {
+    placeNewSessionPopover();
+    const target = event.target;
+    if (target instanceof HTMLElement && target.matches("[data-sandbox-rail]:not([data-rail-static-sessions='true'])")) {
+      const slug = target.closest("[data-rail-slug]")?.dataset.railSlug || "";
+      if (slug) saveRailScroll(slug, target.scrollTop);
+    }
+  }, true);
 
   document.addEventListener("htmx:afterSwap", (event) => {
     if (event.target instanceof Element && event.target.matches("[data-sandbox-rail]")) {
       if (isNewSessionPopoverOpen()) closeNewSessionPopover();
       seedStaticFixtures();
+      hydrateSessionCache();
       syncVisibleRails();
     }
   });
@@ -4666,7 +4976,10 @@ if (app) {
 
   const init = () => {
     seedStaticFixtures();
+    hydrateSessionCache();
+    hydrateActiveSessionFromUrl();
     syncVisibleRails();
+    restoreRailScroll();
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();
