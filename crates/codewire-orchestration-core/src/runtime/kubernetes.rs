@@ -34,12 +34,12 @@ use kube::api::{Api, DynamicObject};
 use super::{
     CaptureKind, CaptureStage, ClaimCreated, ClaimRef, ClearingOpts, ClearingProgress,
     FailedLiveResize, Incarnation, Isolation, KeptSnapshot, MemberFacts, MemberReplacement,
-    NamedNetworkPolicy, NetworkPolicyFacts, Pick, Placement, PoolBornClaim, PoolPass,
-    RenderingIntent, ResizeState, RuntimeAttestation, RuntimeClaims, RuntimeDriver, RuntimeFacts,
-    RuntimeLifecycle, RuntimeMember, RuntimeObservation, RuntimeObservations, RuntimePools,
-    RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeTeardown,
-    ScaledDownRuntime, VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef,
-    WantedPool, WantedPools, WorkspaceVolume,
+    NamedNetworkPolicy, NetworkPolicyFacts, Placement, PoolPass, RenderingIntent, ResizeState,
+    RuntimeAttestation, RuntimeClaims, RuntimeDriver, RuntimeFacts, RuntimeLifecycle,
+    RuntimeMember, RuntimeObservation, RuntimeObservations, RuntimePools, RuntimeProbe,
+    RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeTeardown, ScaledDownRuntime,
+    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool, WantedPools,
+    WorkspaceVolume,
 };
 #[cfg(test)]
 use super::{ClaimReadiness, ExecTarget};
@@ -258,88 +258,31 @@ impl RuntimeClaims for KubernetesDriver {
         Ok(())
     }
 
-    async fn claim(
-        &self,
-        placement: &Placement,
-        claim: &ClaimOpts,
-        pick: &Pick,
-    ) -> anyhow::Result<ClaimRef> {
-        Ok(self.claim_with_details(placement, claim, pick).await?.claim)
+    async fn claim(&self, placement: &Placement, claim: &ClaimOpts) -> anyhow::Result<ClaimRef> {
+        Ok(self.claim_with_details(placement, claim).await?.claim)
     }
 
     async fn claim_with_details(
         &self,
         placement: &Placement,
         claim: &ClaimOpts,
-        pick: &Pick,
     ) -> anyhow::Result<ClaimCreated> {
-        let mut opts = claim.clone();
-        if let Pick::Pool(pool) = pick {
-            // A pool Claim names only the pool, whose template is its own.
-            opts.warm_pool_ref = pool.clone();
-            opts.template_ref = pool.clone();
-        }
         let (name, uid, resource_version, freshly_created) = self
             .sandbox_client(placement)
-            .create_sandbox_claim_details(&placement.namespace, &opts)
+            .create_sandbox_claim_details(&placement.namespace, claim)
             .await?;
         Ok(ClaimCreated {
             claim: ClaimRef {
                 placement: placement.clone(),
-                environment_id: opts.environment_id,
-                organization_id: opts.org_id,
-                operation_generation: opts.operation_generation,
+                environment_id: claim.environment_id.clone(),
+                organization_id: claim.org_id.clone(),
+                operation_generation: claim.operation_generation,
                 name,
                 uid,
             },
             resource_version,
             freshly_created,
         })
-    }
-
-    async fn bridge_adopted_member(
-        &self,
-        placement: &Placement,
-        intent: &RenderingIntent,
-        runtime_uid: &str,
-    ) -> anyhow::Result<()> {
-        let rendering = self.render(intent)?;
-        self.sandbox_client(placement)
-            .ensure_warm_member_bridge(&rendering, runtime_uid)
-            .await
-    }
-
-    async fn pool_born_claim(
-        &self,
-        placement: &Placement,
-        environment_id: &str,
-        claim_uid: &str,
-    ) -> anyhow::Result<Option<PoolBornClaim>> {
-        self.sandbox_client(placement)
-            .pool_born_claim(environment_id, claim_uid)
-            .await
-    }
-
-    async fn withdraw_pool_born_claim(
-        &self,
-        placement: &Placement,
-        environment_id: &str,
-        observed: &PoolBornClaim,
-        timeout: Duration,
-    ) -> anyhow::Result<()> {
-        let client = self.sandbox_client(placement);
-        self.attestation_cache
-            .invalidate_environment(Some(&placement.namespace), environment_id);
-        // A never-bound member never had a warm-member bridge (#2434);
-        // removing any name-addressed residue keeps a cold re-claim from
-        // inheriting one.
-        client.delete_warm_member_bridge(environment_id).await?;
-        let res = client
-            .delete_pool_born_claim(environment_id, observed, timeout)
-            .await;
-        self.attestation_cache
-            .invalidate_environment(Some(&placement.namespace), environment_id);
-        res
     }
 }
 
@@ -3244,43 +3187,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pool_claim_names_only_its_pool_and_a_cold_one_the_environments_own() {
+    async fn a_cold_claim_names_the_environments_own_shadow_pool() {
         let placement = Placement::new("dev-sandboxes");
-        for (pick, pool) in [
-            (Pick::Pool("cw-pool-a".into()), "cw-pool-a".to_owned()),
-            (Pick::Cold, shadow_warm_pool_name("workspace-env-1")),
-        ] {
-            let (driver, writes) = driver_over_claimable_cluster(false);
-            let claim = driver
-                .claim(&placement, &cold_claim_opts(), &pick)
-                .await
-                .unwrap();
-            assert_eq!(
-                claim,
-                ClaimRef {
-                    placement: placement.clone(),
-                    environment_id: "env-1".into(),
-                    organization_id: "org-1".into(),
-                    operation_generation: 7,
-                    name: "sandbox-env-1".into(),
-                    uid: "claim-uid".into(),
-                }
-            );
-            let writes = writes.lock().unwrap();
-            assert_eq!(writes.len(), 1, "{writes:?}");
-            let (method, path, body) = &writes[0];
-            assert_eq!(method, "POST");
-            assert!(
-                path.ends_with("/namespaces/dev-sandboxes/sandboxclaims"),
-                "{path}"
-            );
-            let body: serde_json::Value = serde_json::from_str(body).unwrap();
-            assert_eq!(
-                body["spec"]["warmPoolRef"]["name"],
-                pool.as_str(),
-                "{pick:?}"
-            );
-        }
+        let pool = shadow_warm_pool_name("workspace-env-1");
+        let (driver, writes) = driver_over_claimable_cluster(false);
+        let claim = driver.claim(&placement, &cold_claim_opts()).await.unwrap();
+        assert_eq!(
+            claim,
+            ClaimRef {
+                placement: placement.clone(),
+                environment_id: "env-1".into(),
+                organization_id: "org-1".into(),
+                operation_generation: 7,
+                name: "sandbox-env-1".into(),
+                uid: "claim-uid".into(),
+            }
+        );
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        let (method, path, body) = &writes[0];
+        assert_eq!(method, "POST");
+        assert!(
+            path.ends_with("/namespaces/dev-sandboxes/sandboxclaims"),
+            "{path}"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["spec"]["warmPoolRef"]["name"], pool.as_str());
     }
 
     #[tokio::test]
@@ -3383,39 +3315,6 @@ mod tests {
         );
         assert!(writes.lock().unwrap().is_empty());
     }
-    #[tokio::test]
-    async fn withdrawing_a_pool_born_claim_removes_its_bridge_before_the_claim() {
-        let (driver, writes) = driver_over_claimable_cluster(false);
-        let observed = PoolBornClaim {
-            claim_uid: "claim-uid".into(),
-            pool: "cw-pool-a".into(),
-            sandbox: Some(("cw-pool-a-x".into(), "sandbox-uid".into())),
-        };
-        driver
-            .withdraw_pool_born_claim(
-                &Placement::new("dev-sandboxes"),
-                "env-1",
-                &observed,
-                Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-        let writes = writes.lock().unwrap();
-        assert!(!writes.is_empty(), "{writes:?}");
-        assert!(
-            writes[0].1.contains("/networkpolicies"),
-            "the bridge goes first: {writes:?}"
-        );
-        assert!(
-            writes.iter().all(|(method, _, _)| method == "DELETE"),
-            "{writes:?}"
-        );
-        // The claim is absent, so only the observed Sandbox is deleted, by UID.
-        let (_, path, body) = writes.last().unwrap();
-        assert!(path.ends_with("/sandboxes/cw-pool-a-x"), "{path}");
-        assert!(body.contains("sandbox-uid"), "{body}");
-    }
-
     #[tokio::test]
     async fn a_terminal_member_is_looked_for_only_in_the_placement() {
         let (driver, requests) = driver_over_empty_cluster();

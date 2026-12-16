@@ -22,7 +22,7 @@ use async_trait::async_trait;
 
 use crate::sandbox::ClaimOpts;
 pub use crate::sandbox::client::{
-    ClearingProgress, FailedLiveResize, KeptSnapshot, PodResizeInfeasible, PoolBornClaim,
+    ClearingProgress, FailedLiveResize, KeptSnapshot, PodResizeInfeasible,
     ProbeResult as RuntimeProbe, WorkspacePodIdentity as Incarnation,
     WorkspacePodReplacement as MemberReplacement, WorkspacePodResizeState as ResizeState,
     WorkspacePvc as WorkspaceVolume, WorkspacePvcAnchor as VolumeRef,
@@ -180,17 +180,6 @@ pub enum ClaimReadiness {
     Ready,
 }
 
-/// Where a claim's runtime comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Pick {
-    /// A member of the shared pool named here, or a cold start from that
-    /// pool's rendering when it has no ready member.
-    Pool(String),
-    /// The environment's own rendering, which
-    /// [`prepare_cold_claim`](RuntimeClaims::prepare_cold_claim) made ready.
-    Cold,
-}
-
 /// One pool orchestration wants: an exact shape and its unclaimed member
 /// count. The driver renders it, identity-free, from its own configuration;
 /// orchestration never handles the rendering.
@@ -315,12 +304,7 @@ pub trait RuntimeClaims: Send + Sync {
     /// Create the environment's claim, or find it if it exists. Its identity
     /// is not converged yet: that is
     /// [`reconcile_identity`](RuntimeLifecycle::reconcile_identity).
-    async fn claim(
-        &self,
-        placement: &Placement,
-        claim: &ClaimOpts,
-        pick: &Pick,
-    ) -> anyhow::Result<ClaimRef>;
+    async fn claim(&self, placement: &Placement, claim: &ClaimOpts) -> anyhow::Result<ClaimRef>;
 
     /// Like [`Self::claim`], returning the claim's initial resourceVersion and
     /// whether this call freshly created it (#6790).
@@ -328,45 +312,14 @@ pub trait RuntimeClaims: Send + Sync {
         &self,
         placement: &Placement,
         claim: &ClaimOpts,
-        pick: &Pick,
     ) -> anyhow::Result<ClaimCreated> {
-        let claim = self.claim(placement, claim, pick).await?;
+        let claim = self.claim(placement, claim).await?;
         Ok(ClaimCreated {
             claim,
             resource_version: None,
             freshly_created: false,
         })
     }
-
-    /// Admit the environment's access to a member it adopted from a shared
-    /// pool, before the member's new identity has converged. `runtime_uid` is
-    /// the [`RuntimeMember::uid`] its binding recorded.
-    async fn bridge_adopted_member(
-        &self,
-        placement: &Placement,
-        intent: &RenderingIntent,
-        runtime_uid: &str,
-    ) -> anyhow::Result<()>;
-
-    /// The environment's claim, when it is this exact claim and selects a
-    /// shared pool, with the runtime it holds.
-    async fn pool_born_claim(
-        &self,
-        placement: &Placement,
-        environment_id: &str,
-        claim_uid: &str,
-    ) -> anyhow::Result<Option<PoolBornClaim>>;
-
-    /// Remove any bridge to the environment's runtime, then delete the
-    /// observed pool-born claim and its runtime, each only while it is the
-    /// one observed, and wait until the environment can claim again.
-    async fn withdraw_pool_born_claim(
-        &self,
-        placement: &Placement,
-        environment_id: &str,
-        observed: &PoolBornClaim,
-        timeout: Duration,
-    ) -> anyhow::Result<()>;
 }
 
 /// An environment's runtime over its life.

@@ -71,8 +71,7 @@ pub(super) fn cold_start_reason_for_route(
             ColdReason::Shape
             | ColdReason::Revision
             | ColdReason::StaleMembers
-            | ColdReason::Unavailable
-            | ColdReason::Reclaimed,
+            | ColdReason::Unavailable,
         ) => Some(ColdStartReason::NoReadySandbox),
         Route::Cold(ColdReason::SourceSnapshot) => Some(ColdStartReason::SourceSnapshot),
         Route::Cold(ColdReason::Tier) => Some(ColdStartReason::ConfidentialTier),
@@ -866,7 +865,6 @@ mod tests {
             ColdReason::Revision,
             ColdReason::StaleMembers,
             ColdReason::Unavailable,
-            ColdReason::Reclaimed,
         ] {
             assert_eq!(
                 cold_start_reason_for_route(&enabled, &Route::Cold(reason), false),

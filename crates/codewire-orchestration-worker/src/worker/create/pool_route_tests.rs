@@ -282,74 +282,6 @@ fn a_pool_claim_carries_only_the_pool_reference_and_identity_labels() {
     );
 }
 
-/// Review M3 and L3: a definitive bind refusal or a failed readiness wait may
-/// re-claim cold; a bare error or lost authority may not. Marking a wait
-/// never changes how its error reads.
-#[tokio::test]
-async fn only_a_definitive_refusal_or_a_failed_readiness_wait_reclaims() {
-    use crate::worker::activity_authority::AuthorityLost;
-    use crate::worker::create::{readiness_wait, reclaim_eligible};
-    use crate::worker::workspace_binding::BindRefused;
-
-    let message = "timeout waiting for SandboxClaim sandbox-x to become Ready";
-    let expired = readiness_wait(async { Err::<(), _>(anyhow::anyhow!(message)) })
-        .await
-        .unwrap_err();
-    assert!(reclaim_eligible(&expired));
-    assert_eq!(format!("{expired:#}"), message);
-    let chained = readiness_wait(async {
-        Err::<(), _>(anyhow::anyhow!("inner").context("credential gateway readiness"))
-    })
-    .await
-    .unwrap_err();
-    assert_eq!(
-        format!("{chained:#}"),
-        "credential gateway readiness: inner"
-    );
-    assert!(reclaim_eligible(&chained));
-    assert!(!reclaim_eligible(&anyhow::anyhow!(message)));
-    let lost = readiness_wait(async { Err::<(), _>(anyhow::Error::from(AuthorityLost)) })
-        .await
-        .unwrap_err();
-    assert!(crate::worker::activity_authority::is_authority_lost(&lost));
-    assert!(!reclaim_eligible(&lost));
-    let unserved = readiness_wait(async {
-        Err::<(), _>(
-            crate::worker::create::front_door_hosts::FrontDoorHostsUnserved {
-                hosts: vec!["api.example.com".into()],
-            }
-            .into(),
-        )
-    })
-    .await
-    .unwrap_err();
-    assert!(!reclaim_eligible(&unserved));
-    let bound_refused = readiness_wait(async {
-        Err::<(), _>(
-            crate::worker::create::front_door_hosts::BoundSecretsRefused {
-                end: crate::lifecycle::FailedCreate::BoundHostConflict,
-                reason: "conflict".into(),
-            }
-            .into(),
-        )
-    })
-    .await
-    .unwrap_err();
-    assert!(!reclaim_eligible(&bound_refused));
-    assert!(reclaim_eligible(&anyhow::Error::from(BindRefused::Denied(
-        "pool rendering"
-    ))));
-    assert!(!reclaim_eligible(&anyhow::Error::from(
-        BindRefused::NotConverged
-    )));
-    assert_eq!(
-        readiness_wait(async { Ok::<_, anyhow::Error>(7) })
-            .await
-            .unwrap(),
-        7
-    );
-}
-
 #[test]
 fn a_create_from_a_snapshot_never_takes_a_pool_member() {
     let cfg = dev_cfg(SHAPES);
@@ -526,7 +458,6 @@ fn route_decisions_map_to_closed_cold_start_reason_tokens() {
         &small,
         canonical,
         &opts(&disabled_cfg, &small, canonical),
-        false,
     );
     assert_eq!(
         cold_start_reason_for_route(&disabled_cfg, &disabled_route, false)
@@ -541,7 +472,6 @@ fn route_decisions_map_to_closed_cold_start_reason_tokens() {
         &small,
         custom_image,
         &opts(&enabled_cfg, &small, custom_image),
-        false,
     );
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &custom_route, false)
@@ -555,7 +485,6 @@ fn route_decisions_map_to_closed_cold_start_reason_tokens() {
         &unpooled_size,
         canonical,
         &opts(&enabled_cfg, &unpooled_size, canonical),
-        false,
     );
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &unpooled_route, false)
@@ -569,7 +498,6 @@ fn route_decisions_map_to_closed_cold_start_reason_tokens() {
         &small,
         canonical,
         &opts(&enabled_cfg, &small, canonical),
-        false,
     );
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &empty_route, true).map(ColdStartReason::as_str),
@@ -717,7 +645,6 @@ fn route_cold_for_direct_pool_never_routes_to_legacy_pool_and_preserves_cold_rea
         &small,
         canonical,
         &opts(&disabled_cfg, &small, canonical),
-        false,
     );
     assert_eq!(disabled_route, Route::Cold(ColdReason::Unconfigured));
     assert_eq!(
@@ -731,7 +658,6 @@ fn route_cold_for_direct_pool_never_routes_to_legacy_pool_and_preserves_cold_rea
         &small,
         custom_image,
         &opts(&enabled_cfg, &small, custom_image),
-        false,
     );
     assert_eq!(custom_route, Route::Cold(ColdReason::Image));
     assert_eq!(
@@ -744,7 +670,6 @@ fn route_cold_for_direct_pool_never_routes_to_legacy_pool_and_preserves_cold_rea
         &unpooled,
         canonical,
         &opts(&enabled_cfg, &unpooled, canonical),
-        false,
     );
     assert_eq!(unpooled_route, Route::Cold(ColdReason::Shape));
     assert_eq!(
@@ -757,24 +682,10 @@ fn route_cold_for_direct_pool_never_routes_to_legacy_pool_and_preserves_cold_rea
         &small,
         canonical,
         &opts(&enabled_cfg, &small, canonical),
-        false,
     );
     assert_eq!(missed_pool_route, Route::Cold(ColdReason::Unavailable));
     assert_eq!(
         cold_start_reason_for_route(&enabled_cfg, &missed_pool_route, true),
-        Some(ColdStartReason::NoReadySandbox)
-    );
-
-    let reclaimed_route = route_cold_for_direct_pool(
-        &enabled_cfg,
-        &small,
-        canonical,
-        &opts(&enabled_cfg, &small, canonical),
-        true,
-    );
-    assert_eq!(reclaimed_route, Route::Cold(ColdReason::Reclaimed));
-    assert_eq!(
-        cold_start_reason_for_route(&enabled_cfg, &reclaimed_route, false),
         Some(ColdStartReason::NoReadySandbox)
     );
 }

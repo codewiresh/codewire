@@ -13,11 +13,11 @@ use tokio::sync::oneshot;
 use super::{
     CaptureKind, CaptureStage, ClaimReadiness, ClaimRef, ClearingOpts, ClearingProgress,
     DeferredDaemonServiceOp, ExecTarget, FailedLiveResize, Incarnation, KeptSnapshot,
-    MemberEvidence, MemberReplacement, Pick, Placement, PoolBornClaim, PoolPass, PostBindAccess,
-    RenderingIntent, ResizeState, RuntimeAccess, RuntimeClaims, RuntimeExec, RuntimeLifecycle,
-    RuntimeMember, RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage,
-    RuntimeStream, RuntimeTeardown, ScaledDownRuntime, VolumeGrowth, VolumeIdentity, VolumeMode,
-    VolumeRef, WantedPool, WantedPools,
+    MemberEvidence, MemberReplacement, Placement, PoolPass, PostBindAccess, RenderingIntent,
+    ResizeState, RuntimeAccess, RuntimeClaims, RuntimeExec, RuntimeLifecycle, RuntimeMember,
+    RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeStream,
+    RuntimeTeardown, ScaledDownRuntime, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef,
+    WantedPool, WantedPools,
 };
 use super::{
     Isolation, MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts, RuntimeAttestation,
@@ -197,12 +197,7 @@ impl RuntimeClaims for FakeRuntimeDriver {
         Ok(())
     }
 
-    async fn claim(
-        &self,
-        placement: &Placement,
-        claim: &ClaimOpts,
-        _pick: &Pick,
-    ) -> anyhow::Result<ClaimRef> {
+    async fn claim(&self, placement: &Placement, claim: &ClaimOpts) -> anyhow::Result<ClaimRef> {
         self.placements.lock().unwrap().push(placement.clone());
         let name = claim
             .claim_name_override
@@ -222,37 +217,6 @@ impl RuntimeClaims for FakeRuntimeDriver {
             name: name.clone(),
             uid: format!("claim-uid-{name}"),
         })
-    }
-
-    async fn bridge_adopted_member(
-        &self,
-        placement: &Placement,
-        _intent: &RenderingIntent,
-        _runtime_uid: &str,
-    ) -> anyhow::Result<()> {
-        self.placements.lock().unwrap().push(placement.clone());
-        Ok(())
-    }
-
-    async fn pool_born_claim(
-        &self,
-        placement: &Placement,
-        _environment_id: &str,
-        _claim_uid: &str,
-    ) -> anyhow::Result<Option<PoolBornClaim>> {
-        self.placements.lock().unwrap().push(placement.clone());
-        Ok(None)
-    }
-
-    async fn withdraw_pool_born_claim(
-        &self,
-        placement: &Placement,
-        _environment_id: &str,
-        _observed: &PoolBornClaim,
-        _timeout: Duration,
-    ) -> anyhow::Result<()> {
-        self.placements.lock().unwrap().push(placement.clone());
-        Ok(())
     }
 }
 

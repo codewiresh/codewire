@@ -40,7 +40,7 @@ use super::env_data::{BackendRow, EnvironmentRow, load_backend_row, load_environ
 use super::lifecycle::{DELETED_TIMEOUT, direct};
 use super::workspace_binding::release_workspace_binding;
 use crate::audit::{self, Actor, Event, Lifecycle, Role, What};
-use crate::runtime::{CaptureKind, CaptureStage, ClaimRef, Pick, Placement, RuntimeDriver};
+use crate::runtime::{CaptureKind, CaptureStage, ClaimRef, Placement, RuntimeDriver};
 use crate::sandbox::restore_claim_name;
 use crate::snapshot_records::{
     self, LiveRestoreTarget, SnapshotRecord, plan_checkpoint_live_restore,
@@ -442,8 +442,7 @@ async fn stage_and_wait_restored_claim(
     .await?;
 
     let created =
-        await_external_mutation(runtime.claim_with_details(placement, &claim_opts, &Pick::Cold))
-            .await?;
+        await_external_mutation(runtime.claim_with_details(placement, &claim_opts)).await?;
     let staged_claim = created.claim;
     if !created.freshly_created {
         await_external_mutation(runtime.reconcile_identity(&staged_claim)).await?;

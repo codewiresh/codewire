@@ -376,52 +376,6 @@ async fn warm_member_bridge_is_residue_and_leaves_with_the_access_stack() {
     assert!(has_bridge(&objects, "env-foreign"));
 }
 
-/// The bridge is created only through the renderer: a recorded Sandbox UID
-/// that is not a canonical UUID writes nothing, and unmanaged network
-/// policies are left alone.
-#[tokio::test]
-async fn warm_member_bridge_applies_the_daemon_half_for_a_canonical_uid_only() {
-    const ENVIRONMENT: &str = "be31063a-8ec8-46d5-aa17-75cda1729370";
-    const SANDBOX: &str = "0b6f4a52-5d1e-4c2a-9a4e-3f1d2c7b8e90";
-    let (client, objects) = fixture(false, false, false);
-    let opts = TemplateOpts {
-        environment_id: ENVIRONMENT.into(),
-        organization_id: "org-test".into(),
-        operation_generation: 7,
-        server_namespace: "dev".into(),
-        ..Default::default()
-    };
-    assert!(
-        client
-            .ensure_warm_member_bridge(&opts, "d0258436")
-            .await
-            .is_err()
-    );
-    let unmanaged = TemplateOpts {
-        network_policy_management: "Unmanaged".into(),
-        ..opts.clone()
-    };
-    client
-        .ensure_warm_member_bridge(&unmanaged, SANDBOX)
-        .await
-        .unwrap();
-    assert!(!has_bridge(&objects, ENVIRONMENT));
-    client
-        .ensure_warm_member_bridge(&opts, SANDBOX)
-        .await
-        .unwrap();
-    assert!(has_bridge(&objects, ENVIRONMENT));
-    let daemon = objects.lock().unwrap()[&(
-        "networkpolicies".into(),
-        warm_member_daemon_bridge_name(ENVIRONMENT),
-    )]
-        .clone();
-    assert_eq!(
-        daemon["spec"]["podSelector"],
-        json!({"matchLabels": {"agents.x-k8s.io/sandbox-uid": SANDBOX, "codewire.sh/type": "workspace"}})
-    );
-}
-
 /// #7140: While waiting for Terminating Pods to exit across retry ticks,
 /// `delete_environment_resources_with_recorded_storage` checks each already-
 /// absent (404) Service and NetworkPolicy once instead of re-polling it on

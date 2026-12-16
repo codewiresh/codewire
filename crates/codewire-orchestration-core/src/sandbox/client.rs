@@ -35,10 +35,9 @@ use super::template::{
     dind_bootstrap_script, direct_udp_service_name, docker_data_init_container,
     docker_data_size_gib, eager_mkfs_dind_bootstrap_script, growth_in_dind_bootstrap_script,
     is_commodity_runtime_class, pre_growth_dind_bootstrap_script, render_direct_udp_service,
-    render_sandbox_shadow_pool, render_sandbox_template, render_warm_member_bridge,
-    render_workspace_daemon_network_policy, render_workspace_daemon_service,
-    warm_member_daemon_bridge_name, workspace_daemon_network_policy_name,
-    workspace_daemon_service_name,
+    render_sandbox_shadow_pool, render_sandbox_template, render_workspace_daemon_network_policy,
+    render_workspace_daemon_service, warm_member_daemon_bridge_name,
+    workspace_daemon_network_policy_name, workspace_daemon_service_name,
 };
 use super::{
     CRD_VERSION, ClaimOpts, EXTENSIONS_GROUP, LABEL_ENV_ID, LABEL_ORG_ID, LABEL_TYPE,
@@ -447,12 +446,9 @@ pub use workspace_binding::sandbox_name_hash;
 
 #[path = "client/egress_migration.rs"]
 mod egress_migration;
-#[path = "client/warm_pool.rs"]
-mod warm_pool;
 #[path = "client/workspace_bootstrap.rs"]
 mod workspace_bootstrap;
 pub use snapshots::{ClearingProgress, KeptSnapshot, VolumeSnapshotProgress};
-pub use warm_pool::PoolBornClaim;
 pub use workspace_binding::{BindableRuntime, WorkspacePvc, WorkspacePvcAnchor};
 
 #[cfg(test)]
@@ -3442,29 +3438,6 @@ impl SandboxClient {
         };
         tokio::try_join!(daemon_service, direct_udp_service, network_policy)?;
         Ok(())
-    }
-
-    /// Program #2238 C6 (#2434): apply `cw-daemon-warm-<env>` for the adopted
-    /// warm member whose Sandbox UID a committed warm binding recorded. The
-    /// caller proves that binding inside its fence; nothing else may call
-    /// this. Managed like the environment's own policies, and removed with
-    /// them by [`Self::delete_access_stack`].
-    pub async fn ensure_warm_member_bridge(
-        &self,
-        opts: &TemplateOpts,
-        sandbox_uid: &str,
-    ) -> anyhow::Result<()> {
-        if !(opts.network_policy_management.is_empty()
-            || opts.network_policy_management == "Managed")
-        {
-            return Ok(());
-        }
-        self.ensure_dynamic_create_first(
-            self.network_policies(),
-            &warm_member_daemon_bridge_name(&opts.environment_id),
-            render_warm_member_bridge(&self.namespace, opts, sandbox_uid)?,
-        )
-        .await
     }
 
     /// Remove an environment's warm-member bridge. NotFound is success.

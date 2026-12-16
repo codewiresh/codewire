@@ -62,8 +62,6 @@ pub enum ColdReason {
     StaleMembers,
     /// The live pool could not be read.
     Unavailable,
-    /// A pool-born Claim failed its first bind and was re-claimed.
-    Reclaimed,
     /// It starts from a hosted snapshot, and a pool member already has a disk.
     SourceSnapshot,
 }
@@ -82,7 +80,6 @@ impl ColdReason {
             Self::Controller => "cold_controller",
             Self::StaleMembers => "cold_stale_members",
             Self::Unavailable => "cold_unavailable",
-            Self::Reclaimed => "cold_reclaimed",
             Self::SourceSnapshot => "cold_source_snapshot",
         }
     }
@@ -194,15 +191,10 @@ pub(crate) fn route_cold_for_direct_pool(
     env: &EnvironmentRow,
     image_ref: &str,
     intent: &RenderingIntent,
-    reclaimed: bool,
 ) -> Route {
-    let route = if reclaimed {
-        Route::Cold(ColdReason::Reclaimed)
-    } else {
-        match pool_candidate(cfg, env, image_ref, intent) {
-            Err(reason) => Route::Cold(reason),
-            Ok(_) => Route::Cold(ColdReason::Unavailable),
-        }
+    let route = match pool_candidate(cfg, env, image_ref, intent) {
+        Err(reason) => Route::Cold(reason),
+        Ok(_) => Route::Cold(ColdReason::Unavailable),
     };
     record_route(&env.id, &route);
     route
@@ -214,7 +206,6 @@ pub(crate) fn record_pool_route() {
 }
 
 static ROUTES: OnceLock<IntCounterVec> = OnceLock::new();
-static RECLAIMS: OnceLock<IntCounterVec> = OnceLock::new();
 
 fn routes_metric() -> &'static IntCounterVec {
     ROUTES.get_or_init(|| {
@@ -227,23 +218,6 @@ fn routes_metric() -> &'static IntCounterVec {
         )
         .expect("warm pool route metric registration must be unique")
     })
-}
-
-/// Count one cold re-claim of a pool-born Claim by its result.
-pub(crate) fn record_reclaim(result: &str) {
-    RECLAIMS
-        .get_or_init(|| {
-            register_int_counter_vec!(
-                Opts::new(
-                    "codewire_warm_pool_reclaims_total",
-                    "Pool-born Claims deleted and re-claimed cold after a definitive bind-check failure."
-                ),
-                &["result"]
-            )
-            .expect("warm pool reclaim metric registration must be unique")
-        })
-        .with_label_values(&[result])
-        .inc();
 }
 
 #[cfg(test)]

@@ -2075,7 +2075,6 @@ async fn db_a_pool_born_first_bind_refuses_anything_but_its_rendering() -> Resul
             .await
             .expect_err("a pool-born bind without a rendering was recorded");
         ensure!(bind_refused(&error) == Some(BindRefused::Denied("pool rendering unverified")));
-        ensure!(!definitive_refusal(&error));
         ensure!(unverifiable.deletes().is_empty());
 
         for (label, change) in [
@@ -2131,7 +2130,6 @@ async fn db_a_pool_born_first_bind_refuses_anything_but_its_rendering() -> Resul
                 bind_refused(&error) == Some(BindRefused::Denied("pool rendering")),
                 "{label}: {error:#}"
             );
-            ensure!(definitive_refusal(&error), "{label}");
             let deletes = altered.deletes();
             ensure!(
                 deletes.len() == 1 && deletes[0].0 == pod_path(ENV_A),
@@ -2218,16 +2216,6 @@ async fn db_a_pool_born_sandbox_binds_as_its_rendering_and_then_as_its_own() -> 
     }
     .await;
     db.finish(result).await
-}
-
-async fn workspace_bind_logs(pool: &PgPool, environment: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM environment_logs \
-          WHERE environment_id = $1 AND phase = 'workspace_bind'",
-    )
-    .bind(environment)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// #3629: an early bind reads the Claim → Sandbox → Pod chain once and hands
@@ -2421,157 +2409,6 @@ async fn standard_pool_born_fixture_passes_born_of_its_pool() {
         GENERATION,
     )
     .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_fresh_warm_bind_is_confirmed_without_binding_or_applying_access_again() -> Result<()>
-{
-    use crate::worker::create::{
-        FreshWarmBind, ReconciledRuntime, RuntimeIdentityStep, confirm_fresh_warm_bind_with,
-        environment_template_opts, runtime_identity_step,
-    };
-    let db = TestDatabase::create().await?;
-    let result = async {
-        seed_with_profiles(&db, [(ENV_A, "standard"), (ENV_B, "standard")]).await?;
-        set_state(&db.pool, ENV_A, "creating").await?;
-        pool_shape(&db.pool, ENV_A).await?;
-        let cfg = standard_pool_cfg();
-        let env = load_environment(&db.pool, ENV_A).await?;
-        let rendering = pool_rendering(&cfg, &env)?;
-        let adopted = pool_born(ENV_A, POD_1, &rendering, true);
-        adopted.update(&pod_path(ENV_A), |pod| {
-            pod["status"]["podIP"] = json!("10.0.0.5");
-        });
-        let kube = adopted.client();
-        let authority = ActivityAuthority::capture(&db.pool, ENV_A, GENERATION).await?;
-        let driver = adopted.driver_with(&cfg);
-        let early = tokio::time::timeout(
-            Duration::from_secs(5),
-            bind_before_ready(driver.as_ref(), Some(&cfg), &authority, &["creating"]),
-        )
-        .await??
-        .ok_or_else(|| anyhow::anyhow!("the early bind did not record"))?;
-        ensure!(early.recorded.path == StartPath::Warm);
-        ensure!(
-            early.chain.observation() == observed(ENV_A, POD_1).observation()
-                && early.pod_ip == "10.0.0.5"
-        );
-        let fresh = FreshWarmBind::from_early_bind(early)
-            .ok_or_else(|| anyhow::anyhow!("a warm bind did not qualify"))?;
-
-        // The create loop's next pass.
-        let env = load_environment(&db.pool, ENV_A).await?;
-        let backend = crate::worker::env_data::load_backend_row(&db.pool, ENV_A).await?;
-        let client = SandboxClient::new(kube.clone(), NAMESPACE);
-        let probe = client.probe_environment(ENV_A).await?;
-        let observation = ReconciledRuntime::observe(&env, &backend, &probe);
-        // What the skipped reconcile would have found: a current bootstrap.
-        environment_template_opts(
-            &cfg,
-            "registry.example.test/codewire/workspace:synthetic",
-            "workspace",
-            &env,
-            GENERATION,
-        )?;
-        let opts = crate::worker::create::environment_rendering_intent(
-            "registry.example.test/codewire/workspace:synthetic",
-            "workspace",
-            &env,
-            GENERATION,
-        )?;
-        let live = live_environment_binding(&db.pool, ENV_A).await?;
-        ensure!(
-            workspace_bootstrap_current(
-                driver.as_ref(),
-                &Placement::new(NAMESPACE),
-                &opts,
-                observed(ENV_A, POD_1).member(),
-                live.as_ref()
-            )
-            .await?
-        );
-        let RuntimeIdentityStep::Confirm(fresh) =
-            runtime_identity_step(None, Some(fresh), &observation, &backend)
-        else {
-            anyhow::bail!("the freshly bound runtime was not confirmed");
-        };
-
-        let binds = workspace_bind_logs(&db.pool, ENV_A).await?;
-        ensure!(binds == 1, "{binds}");
-        let served = adopted.requests().len();
-        confirm_fresh_warm_bind_with(
-            adopted.driver().as_ref(),
-            &env,
-            &backend,
-            &authority,
-            &[env.state.as_str()],
-            &probe,
-            &fresh,
-        )
-        .await?;
-        let requests = adopted.requests().split_off(served);
-        ensure!(!requests.is_empty());
-        ensure!(
-            requests.iter().all(|(method, path)| method == "GET"
-                && !path.contains("/services")
-                && !path.contains("/networkpolicies")),
-            "{requests:?}"
-        );
-        ensure!(workspace_bind_logs(&db.pool, ENV_A).await? == binds);
-        ensure!(pointer(&db.pool, ENV_A).await?.0.as_deref() == Some(POD_1));
-        let stored = crate::worker::env_data::load_backend_row(&db.pool, ENV_A).await?;
-        ensure!(stored.pod_ip == "10.0.0.5" && stored.pod_name == format!("sandbox-{ENV_A}"));
-
-        // The Pod was replaced after the bind: the ready action reconciles,
-        // and a confirmation of the old observation is refused.
-        let replaced = pool_born(ENV_A, POD_2, &rendering, true);
-        replaced.update(&pod_path(ENV_A), |pod| {
-            pod["status"]["podIP"] = json!("10.0.0.5");
-        });
-        let replaced_client = SandboxClient::new(replaced.client(), NAMESPACE);
-        let replaced_probe = replaced_client.probe_environment(ENV_A).await?;
-        ensure!(replaced_probe.pod_uid == POD_2);
-        let stale = || {
-            FreshWarmBind::from_early_bind(EarlyBind {
-                recorded: RecordedBind {
-                    elapsed: Duration::from_millis(80),
-                    path: StartPath::Warm,
-                    sandbox_uid: sandbox_uid(ENV_A),
-                },
-                environment: env.clone(),
-                backend: backend.clone(),
-                chain: observed(ENV_A, POD_1),
-                pod_ip: "10.0.0.5".into(),
-            })
-            .unwrap()
-        };
-        ensure!(
-            runtime_identity_step(
-                None,
-                Some(stale()),
-                &ReconciledRuntime::observe(&env, &backend, &replaced_probe),
-                &backend,
-            ) == RuntimeIdentityStep::Reconcile
-        );
-        ensure!(
-            confirm_fresh_warm_bind_with(
-                replaced.driver().as_ref(),
-                &env,
-                &backend,
-                &authority,
-                &[env.state.as_str()],
-                &replaced_probe,
-                &stale(),
-            )
-            .await
-            .is_err()
-        );
-        ensure!(replaced.deletes().is_empty());
-        Ok(())
-    }
-    .await;
-    db.finish(result).await
 }
 
 fn claim_path(environment: &str) -> String {
@@ -3153,22 +2990,12 @@ async fn a_pool_born_first_bind_is_refused_definitively_where_the_create_must_be
         )
         .await;
         assert_eq!(verdict, expected, "{what}");
-        if let Err((reason, true)) = verdict {
-            // A definitive refusal is what deletes the member and claims the
-            // create again cold.
-            assert!(
-                definitive_refusal(&anyhow::Error::new(BindRefused::Denied(reason))),
-                "{what}"
-            );
-        }
     }
 }
 
 /// #6070, a create-path refusal of a pool-born member's first bind: the
-/// refusal is definitive, the member's Pod is deleted by its exact UID, and
-/// the create's cold re-claim then withdraws the Claim and the Sandbox, each
-/// by its exact UID, as `create::try_reclaim_cold` does through the driver.
-async fn refused_and_reclaimed_cold(
+/// member's Pod is deleted by its exact UID.
+async fn refused_and_deleted_by_uid(
     db: &TestDatabase,
     member: &FakeKube,
     cfg: &SandboxWorkerCfg,
@@ -3180,47 +3007,20 @@ async fn refused_and_reclaimed_cold(
         bind_refused(&error) == Some(BindRefused::Denied(DENIED_POOL_RENDERING)),
         "{error:#}"
     );
-    ensure!(definitive_refusal(&error), "{error:#}");
     let deletes = member.deletes();
     ensure!(
         deletes.len() == 1 && deletes[0].0 == pod_path(ENV_A),
         "{deletes:?}"
     );
     ensure!(deletes[0].1["preconditions"]["uid"] == POD_1, "{deletes:?}");
-
-    // The cold re-claim, as the create runs it on that refusal.
-    let backend = crate::worker::env_data::load_backend_row(&db.pool, ENV_A).await?;
-    let driver = member.driver();
-    let placement = Placement::new(NAMESPACE);
-    let observed = driver
-        .pool_born_claim(&placement, ENV_A, &backend.claim_uid)
-        .await?
-        .expect("the pool-born Claim");
-    let (_, sandbox_uid) = observed.sandbox.clone().expect("its Sandbox");
-    ensure!(!sandbox_bound_by_any(&db.pool, &sandbox_uid).await?);
-    driver
-        .withdraw_pool_born_claim(&placement, ENV_A, &observed, Duration::from_secs(5))
-        .await?;
-    let deletes = member.deletes();
-    let by_uid = |path: &str, uid: &str| {
-        deletes
-            .iter()
-            .any(|(at, body)| at == path && body["preconditions"]["uid"] == uid)
-    };
-    ensure!(
-        by_uid(&claim_path(ENV_A), &backend.claim_uid),
-        "{deletes:?}"
-    );
-    ensure!(by_uid(&runtime_path(ENV_A), &sandbox_uid), "{deletes:?}");
     Ok(())
 }
 
 /// #6070: with the switch on, a direct pool-born member, claimed before the
-/// switch, is refused at its first bind and deleted by UID, and its create
-/// is claimed again cold, so it ends up broker.
+/// switch, is refused at its first bind and deleted by UID.
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_direct_member_bound_with_the_switch_on_is_deleted_and_reclaimed_cold() -> Result<()> {
+async fn db_a_direct_member_bound_with_the_switch_on_is_deleted_by_uid() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db).await?;
@@ -3232,7 +3032,7 @@ async fn db_a_direct_member_bound_with_the_switch_on_is_deleted_and_reclaimed_co
             &wanted_pool(),
         )?
         .objects;
-        refused_and_reclaimed_cold(
+        refused_and_deleted_by_uid(
             &db,
             &pool_born(ENV_A, POD_1, &direct, true),
             &pool_cfg_egress(true),
@@ -3244,13 +3044,10 @@ async fn db_a_direct_member_bound_with_the_switch_on_is_deleted_and_reclaimed_co
 }
 
 /// #6070: a broker pool-born member whose first bind finds no broker
-/// settings is refused and deleted by UID, and its create is claimed again
-/// cold, which then renders direct: it never served, so that is a new
-/// create.
+/// settings is refused and deleted by UID.
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_broker_member_bound_without_the_settings_is_deleted_and_reclaimed_cold() -> Result<()>
-{
+async fn db_a_broker_member_bound_without_the_settings_is_deleted_by_uid() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db).await?;
@@ -3262,7 +3059,7 @@ async fn db_a_broker_member_bound_without_the_settings_is_deleted_and_reclaimed_
             &wanted_pool(),
         )?
         .objects;
-        refused_and_reclaimed_cold(&db, &pool_born(ENV_A, POD_1, &broker, true), &pool_cfg()).await
+        refused_and_deleted_by_uid(&db, &pool_born(ENV_A, POD_1, &broker, true), &pool_cfg()).await
     }
     .await;
     db.finish(result).await

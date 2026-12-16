@@ -693,25 +693,6 @@ const DENIED_ENVIRONMENT_ID: &str = "environment id is not a canonical UUID";
 /// Program #2238 C3: a pool-born Sandbox's first bind found a spec other than
 /// this environment's expected rendering.
 const DENIED_POOL_RENDERING: &str = "pool rendering";
-/// Refusals that are definitive about the observed Sandbox and Pod: they
-/// cannot clear by waiting. A read, resolution or write-time refusal is not
-/// listed.
-const DEFINITIVE_DENIALS: [&str; 5] = [
-    DENIED_IMAGES,
-    DENIED_VOLUME,
-    DENIED_SCOPE,
-    DENIED_CAPTURE,
-    DENIED_POOL_RENDERING,
-];
-
-/// Whether a binding error is a definitive check failure on the observed
-/// runtime (C3's cold re-claim acts only on these).
-pub(crate) fn definitive_refusal(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<BindRefused>(),
-        Some(BindRefused::Denied(reason)) if DEFINITIVE_DENIALS.contains(reason)
-    )
-}
 
 /// Whether this environment or any environment ever bound `sandbox_uid`.
 async fn sandbox_binding_history(
@@ -740,18 +721,6 @@ pub(crate) async fn sandbox_ever_bound(
     Ok(sandbox_binding_history(pool, environment_id, sandbox_uid)
         .await?
         .0)
-}
-
-/// Whether any environment's binding, live or released, ever named this
-/// Sandbox. A cold re-claim never deletes such a Sandbox, and only a Sandbox
-/// nothing ever bound counts as a warm start.
-pub(crate) async fn sandbox_bound_by_any(pool: &PgPool, sandbox_uid: &str) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM sandbox_workspace_bindings WHERE sandbox_uid = $1)",
-    )
-    .bind(sandbox_uid)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// What one checked attempt would record, before the fenced write.
@@ -1071,17 +1040,9 @@ pub(crate) struct RecordedBind {
     pub sandbox_uid: String,
 }
 
-/// A binding [`bind_before_ready`] recorded, with the exact inputs the
-/// recorder's checks consumed: the environment and backend rows it bound
-/// under, the observed Claim → Sandbox → Pod chain it bound, and that Pod's
-/// address as the same read saw it. The create loop compares these with its
-/// next observation (#3627); they confer no authority of their own.
+/// A binding [`bind_before_ready`] recorded.
 pub(crate) struct EarlyBind {
     pub recorded: RecordedBind,
-    pub environment: EnvironmentRow,
-    pub backend: BackendRow,
-    pub chain: VerifiedChain,
-    pub pod_ip: String,
 }
 
 /// [`record_workspace_binding`] with its environment log row
@@ -1501,25 +1462,6 @@ pub(crate) async fn live_environment_binding(
         .transpose()
 }
 
-/// The namespace and Sandbox UID of the live binding the backend pointer
-/// names, if any (#2434). Read inside the caller's fence, it proves a
-/// binding committed and is still current.
-pub(crate) async fn live_binding_sandbox(
-    executor: impl sqlx::PgExecutor<'_>,
-    environment_id: &str,
-) -> anyhow::Result<Option<(String, String)>> {
-    Ok(sqlx::query_as(
-        "SELECT w.namespace, w.sandbox_uid
-           FROM sandbox_environment_backend b
-           JOIN sandbox_workspace_bindings w
-             ON w.environment_id = b.environment_id AND w.pod_uid = b.pod_uid
-          WHERE b.environment_id = $1 AND b.bound_at IS NOT NULL AND w.released_at IS NULL",
-    )
-    .bind(environment_id)
-    .fetch_optional(executor)
-    .await?)
-}
-
 /// The current workspace Pod is not bound yet and is not a legacy Pod, so
 /// no daemon credential is issued for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -1834,7 +1776,7 @@ pub(crate) use bootstrap::{BootstrapCheck, binding_bootstrap_check, binding_boot
 pub(crate) mod fast_bind;
 #[cfg(test)]
 pub(crate) use fast_bind::bind_before_ready;
-pub(crate) use fast_bind::{FastBindContext, PreBindAccess, bind_before_ready_with};
+pub(crate) use fast_bind::{FastBindContext, bind_before_ready_with};
 mod pool_born;
 mod wake;
 pub(crate) use checks::{
