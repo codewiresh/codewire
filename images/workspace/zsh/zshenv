@@ -1,3 +1,7 @@
 # Disable zsh's NOMATCH error so non-interactive subshells (e.g. coding agents
 # or scripts invoking $SHELL -c) do not fail on unquoted URLs or glob chars.
 unsetopt NOMATCH
+
+# Disable zsh's first-run newuser wizard on fresh mounted homes where no
+# ~/.zshrc exists yet; /etc/zsh/zshrc provides interactive defaults.
+zsh-newuser-install() { :; }

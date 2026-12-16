@@ -295,6 +295,8 @@ if [ -n "$invalid_p10k" ]; then
 fi
 test "$("$p10k_root/gitstatus/usrbin/gitstatusd" --version)" = 'v1.5.4'
 grep -qF 'unsetopt NOMATCH' "$zsh_config_root/zshenv"
+grep -qF 'zsh-newuser-install()' "$zsh_config_root/zshenv"
+test -f "${CODEWIRE_ZSH_NEWUSER_SCRIPT:-/usr/share/zsh/scripts/newuser}"
 grep -qF '/codewire/run/env.sh' "$zsh_config_root/zprofile"
 grep -qF '/codewire/run/env.sh' "$zsh_config_root/zshrc"
 zsh_home="$(mktemp -d)"

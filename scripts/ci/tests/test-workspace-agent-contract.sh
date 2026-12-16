@@ -128,6 +128,7 @@ cp "$ROOT/images/workspace/zsh/zshenv" "$work/zsh-config/zshenv"
 cp "$ROOT/images/workspace/zsh/zprofile" "$work/zsh-config/zprofile"
 cp "$ROOT/images/workspace/zsh/zshrc" "$work/zsh-config/zshrc"
 cp "$ROOT/images/workspace/zsh/p10k.zsh" "$work/zsh-config/p10k.zsh"
+printf '# disabled\n' >"$work/zsh-config/newuser"
 chmod +x "$work/bin/id" "$work/bin/getent" "$work/bin/stat" "$work/bin/agent" "$work/bin/npm" "$work/bin/mkdir" \
   "$work/interactive-bash" "$work/interactive-zsh" "$work/p10k/gitstatus/usrbin/gitstatusd"
 chmod -R go-w "$work/p10k"
@@ -386,6 +387,7 @@ run_contract() {
     CODEWIRE_INTERACTIVE_ZSH="$work/interactive-zsh" \
     CODEWIRE_P10K_ROOT="$work/p10k" \
     CODEWIRE_ZSH_CONFIG_ROOT="$work/zsh-config" \
+    CODEWIRE_ZSH_NEWUSER_SCRIPT="$work/zsh-config/newuser" \
     FAKE_P10K_ROOT="$work/p10k" \
     FAKE_P10K_EXPECTED_UID="${FAKE_P10K_EXPECTED_UID:-$fixture_uid}" \
     CODEWIRE_AGENTS_ROOT="$work/agents" \

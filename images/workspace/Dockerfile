@@ -480,8 +480,9 @@ RUN --mount=type=bind,from=p10k-src,source=/p10k.tar.gz,target=/tmp/p10k.tar.gz,
     cat /tmp/codewire-zsh/zprofile >>/etc/zsh/zprofile; \
     printf '\n' >>/etc/zsh/zshrc; \
     cat /tmp/codewire-zsh/zshrc >>/etc/zsh/zshrc; \
-    printf '%s\n' '# Disabled in Codewire workspaces: /etc/zsh/zshrc provides interactive defaults.' >/etc/zsh/newuser; \
-    chmod 0644 /etc/zsh/newuser
+    install -d -m 0755 /usr/share/zsh/scripts; \
+    printf '%s\n' '# Disabled in Codewire workspaces: /etc/zsh/zshrc provides interactive defaults.' >/usr/share/zsh/scripts/newuser; \
+    chmod 0644 /usr/share/zsh/scripts/newuser
 # The shipped agents are image content outside the persistent home. Keep them
 # read-only, so no self-updater writes a copy that the next restart discards.
 # Codex and Gemini update into the home's npm prefix themselves; pi, Kimi Code,
