@@ -1,7 +1,7 @@
 ---
 title: SDKs
 description: Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 11
 ---
 
@@ -38,12 +38,45 @@ Package `codewire` on PyPI (requires Python 3.10 or later):
 pip install codewire
 ```
 
+```text
+Collecting codewire
+  Downloading codewire-0.3.0-py3-none-any.whl.metadata (4.4 kB)
+Collecting connectrpc<0.12,>=0.11.1 (from codewire)
+  Downloading connectrpc-0.11.1-py3-none-any.whl.metadata (7.1 kB)
+Collecting protobuf<8,>=6.30.2 (from codewire)
+  Downloading protobuf-7.37.0-cp310-abi3-manylinux2014_x86_64.whl.metadata (587 bytes)
+Collecting protobuf-py==0.1.1 (from connectrpc<0.12,>=0.11.1->codewire)
+  Downloading protobuf_py-0.1.1-py3-none-any.whl.metadata (11 kB)
+Collecting pyqwest>=0.5.1 (from connectrpc<0.12,>=0.11.1->codewire)
+  Downloading pyqwest-0.15.0-cp314-cp314-manylinux_2_28_x86_64.whl.metadata (3.1 kB)
+Collecting protobuf-py-ext==0.1.1 (from protobuf-py==0.1.1->connectrpc<0.12,>=0.11.1->codewire)
+  Downloading protobuf_py_ext-0.1.1-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (482 bytes)
+Collecting opentelemetry-api>=1.39.1 (from pyqwest>=0.5.1->connectrpc<0.12,>=0.11.1->codewire)
+  Downloading opentelemetry_api-1.46.1-py3-none-any.whl.metadata (1.5 kB)
+Collecting typing-extensions>=4.5.0 (from opentelemetry-api>=1.39.1->pyqwest>=0.5.1->connectrpc<0.12,>=0.11.1->codewire)
+  Downloading typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)
+Downloading codewire-0.3.0-py3-none-any.whl (367 kB)
+Downloading connectrpc-0.11.1-py3-none-any.whl (64 kB)
+Downloading protobuf_py-0.1.1-py3-none-any.whl (181 kB)
+Downloading protobuf_py_ext-0.1.1-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (325 kB)
+Downloading protobuf-7.37.0-cp310-abi3-manylinux2014_x86_64.whl (360 kB)
+Downloading pyqwest-0.15.0-cp314-cp314-manylinux_2_28_x86_64.whl (5.7 MB)
+Downloading opentelemetry_api-1.46.1-py3-none-any.whl (65 kB)
+Downloading typing_extensions-4.16.0-py3-none-any.whl (45 kB)
+Installing collected packages: typing-extensions, protobuf-py-ext, protobuf, protobuf-py, opentelemetry-api, pyqwest, connectrpc, codewire
+Successfully installed codewire-0.3.0 connectrpc-0.11.1 opentelemetry-api-1.46.1 protobuf-7.37.0 protobuf-py-0.1.1 protobuf-py-ext-0.1.1 pyqwest-0.15.0 typing-extensions-4.16.0
+```
+
 <!-- tab -->
 
 Package `@codewire/sdk` on npm (requires Node 22 or later):
 
 ```sh
 npm install @codewire/sdk
+```
+
+```text
+added 5 packages in 1s
 ```
 
 <!-- tab -->
