@@ -11,11 +11,12 @@ Enable Codewire Cache for your organization and register OIDC trust rules for yo
 cw cache config --enabled true
 
 # Allow main branch pushes to read/write the protected `main` scope
+# (prefer --repository-id over mutable --repository so renames/transfers cannot match)
 cw cache oidc add \
   --name gh-main \
   --issuer https://token.actions.githubusercontent.com \
   --priority 10 \
-  --repository <owner>/<repo> \
+  --repository-id <github-repository-id> \
   --ref refs/heads/main \
   --ref-type branch \
   --event-name push \
@@ -23,14 +24,15 @@ cw cache oidc add \
   --read-scopes main
 
 # Allow pull_request jobs to read [pr/<N>, main] and write only pr/<N>
+# (the server automatically prepends the resolved pr/<N> write scope to read_scopes)
 cw cache oidc add \
   --name gh-pr \
   --issuer https://token.actions.githubusercontent.com \
   --priority 20 \
-  --repository <owner>/<repo> \
+  --repository-id <github-repository-id> \
   --event-name pull_request \
   --write-scope 'pr/${pr}' \
-  --read-scopes 'pr/${pr},main'
+  --read-scopes main
 ```
 
 ## Usage

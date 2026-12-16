@@ -34,6 +34,10 @@ test("input validation enforces UUID org-id, https origin, and supported tools",
     validateOrgId("2954E28D-4083-95CE-C8D8-1844103D94DF"),
     "2954e28d-4083-95ce-c8d8-1844103d94df",
   );
+  assert.equal(
+    validateOrgId("2954E28D408395CEC8D81844103D94DF"),
+    "2954e28d408395cec8d81844103d94df",
+  );
   assert.throws(() => validateOrgId("not-a-uuid"), /valid UUID/);
 
   assert.equal(validateOrigin("https://cache.codewire.sh/"), "https://cache.codewire.sh");
