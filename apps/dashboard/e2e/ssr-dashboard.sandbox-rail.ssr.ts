@@ -2678,3 +2678,150 @@ test("same-sandbox rapid session switching and live activity updates reconcile i
   }, env1);
   expect(identityPreserved).toEqual([]);
 });
+
+test("cw-morph preserves client-rendered sidebar sessions, toggles, counts, and expanded state across sandbox-rail swaps (#7983)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  await page.route(`${origin}/morph-rail-test`, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Morph rail test</title>
+  <script src="/assets/codewire/htmx-2.0.10.min.js" defer></script>
+  <script src="/morph.js" defer></script>
+</head>
+<body>
+  <div class="cw-console-rail" data-sandbox-rail hx-get="/morph-rail-fragment" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML">
+    <ul class="cw-rail-list">
+      <li class="cw-rail-item" data-rail-sandbox-id="env-a" data-rail-expanded="true">
+        <div class="cw-rail-sandbox-head">
+          <a class="cw-rail-row" href="/org/env-a/">
+            <span class="cw-rail-name">sandbox-a</span>
+            <span class="cw-rail-meta">
+              <span class="cw-rail-unread" data-rail-rollup-unread hidden></span>
+              <span class="cw-rail-count" data-rail-session-count>2</span>
+              <span class="cw-rail-dot" data-tone="warning"></span>
+            </span>
+          </a>
+          <div class="cw-rail-actions">
+            <button class="cw-rail-toggle" type="button" data-rail-toggle aria-expanded="true">toggle</button>
+          </div>
+        </div>
+        <ul class="cw-rail-sessions" data-rail-sessions>
+          <li class="cw-rail-session" data-session-id="sess-1"><a data-rail-session-link>Terminal 1</a></li>
+          <li class="cw-rail-session" data-session-id="sess-2"><a data-rail-session-link>Agent 1</a></li>
+        </ul>
+      </li>
+      <li class="cw-rail-item" data-rail-sandbox-id="env-b" data-rail-expanded="false">
+        <div class="cw-rail-sandbox-head">
+          <a class="cw-rail-row" href="/org/env-b/">
+            <span class="cw-rail-name">sandbox-b</span>
+            <span class="cw-rail-meta">
+              <span class="cw-rail-unread" data-rail-rollup-unread></span>
+              <span class="cw-rail-count" data-rail-session-count>1</span>
+              <span class="cw-rail-dot" data-tone="success"></span>
+            </span>
+          </a>
+          <div class="cw-rail-actions">
+            <button class="cw-rail-toggle" type="button" data-rail-toggle aria-expanded="false">toggle</button>
+          </div>
+        </div>
+        <ul class="cw-rail-sessions" data-rail-sessions hidden></ul>
+      </li>
+    </ul>
+  </div>
+</body>
+</html>`,
+    }),
+  );
+
+  // Server SSR fragment returns empty hidden session lists and default data-rail-expanded="true".
+  await page.route(`${origin}/morph-rail-fragment`, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<ul class="cw-rail-list">
+  <li class="cw-rail-item" data-rail-sandbox-id="env-a" data-rail-expanded="true">
+    <div class="cw-rail-sandbox-head">
+      <a class="cw-rail-row" href="/org/env-a/">
+        <span class="cw-rail-name">sandbox-a-renamed</span>
+        <span class="cw-rail-meta">
+          <span class="cw-rail-unread" data-rail-rollup-unread hidden></span>
+          <span class="cw-rail-count" data-rail-session-count hidden></span>
+          <span class="cw-rail-dot" data-tone="success"></span>
+        </span>
+      </a>
+      <div class="cw-rail-actions">
+        <button class="cw-rail-toggle" type="button" data-rail-toggle hidden aria-expanded="true">toggle</button>
+      </div>
+    </div>
+    <ul class="cw-rail-sessions" data-rail-sessions hidden></ul>
+  </li>
+  <li class="cw-rail-item" data-rail-sandbox-id="env-b" data-rail-expanded="true">
+    <div class="cw-rail-sandbox-head">
+      <a class="cw-rail-row" href="/org/env-b/">
+        <span class="cw-rail-name">sandbox-b</span>
+        <span class="cw-rail-meta">
+          <span class="cw-rail-unread" data-rail-rollup-unread hidden></span>
+          <span class="cw-rail-count" data-rail-session-count hidden></span>
+          <span class="cw-rail-dot" data-tone="success"></span>
+        </span>
+      </a>
+      <div class="cw-rail-actions">
+        <button class="cw-rail-toggle" type="button" data-rail-toggle hidden aria-expanded="true">toggle</button>
+      </div>
+    </div>
+    <ul class="cw-rail-sessions" data-rail-sessions hidden></ul>
+  </li>
+</ul>`,
+    }),
+  );
+
+  await page.goto(`${origin}/morph-rail-test`, { waitUntil: "networkidle" });
+  await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    win.__sess1 = document.querySelector('[data-session-id="sess-1"]');
+    win.__sess2 = document.querySelector('[data-session-id="sess-2"]');
+  });
+
+  await page.evaluate(() => {
+    document.querySelector("[data-sandbox-rail]")?.dispatchEvent(new CustomEvent("sandbox-rail-refresh"));
+  });
+
+  // Server-owned sandbox name and dot tone update cleanly.
+  await expect(page.locator('[data-rail-sandbox-id="env-a"] .cw-rail-name')).toHaveText("sandbox-a-renamed");
+  await expect(page.locator('[data-rail-sandbox-id="env-a"] .cw-rail-dot')).toHaveAttribute("data-tone", "success");
+
+  // Client-owned session rows, counts, toggles, unread dot, and collapsed state stay intact.
+  const preserved = await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    const itemA = document.querySelector('[data-rail-sandbox-id="env-a"]')!;
+    const itemB = document.querySelector('[data-rail-sandbox-id="env-b"]')!;
+    return {
+      sameSess1: itemA.querySelector('[data-session-id="sess-1"]') === win.__sess1,
+      sameSess2: itemA.querySelector('[data-session-id="sess-2"]') === win.__sess2,
+      listAHidden: (itemA.querySelector("[data-rail-sessions]") as HTMLElement).hidden,
+      countAText: itemA.querySelector("[data-rail-session-count]")?.textContent,
+      countAHidden: (itemA.querySelector("[data-rail-session-count]") as HTMLElement).hidden,
+      toggleAHidden: (itemA.querySelector("[data-rail-toggle]") as HTMLElement).hidden,
+      expandedB: itemB.getAttribute("data-rail-expanded"),
+      unreadBHidden: (itemB.querySelector("[data-rail-rollup-unread]") as HTMLElement).hidden,
+    };
+  });
+  expect(preserved).toEqual({
+    sameSess1: true,
+    sameSess2: true,
+    listAHidden: false,
+    countAText: "2",
+    countAHidden: false,
+    toggleAHidden: false,
+    expandedB: "false",
+    unreadBHidden: false,
+  });
+});

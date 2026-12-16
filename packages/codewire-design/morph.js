@@ -33,8 +33,27 @@
     );
   }
 
+  const CLIENT_OWNED_RAIL_ITEM_ATTRS = new Set([
+    "data-rail-expanded",
+    "data-menu-open",
+    "data-attention-hidden",
+    "data-rail-status-hidden",
+    "data-rail-index",
+  ]);
+
+  function isMorphPreserved(el) {
+    return (
+      el.hasAttribute("data-morph-preserve") ||
+      el.hasAttribute("data-rail-sessions") ||
+      el.hasAttribute("data-rail-toggle") ||
+      el.hasAttribute("data-rail-session-count") ||
+      el.hasAttribute("data-rail-rollup-unread")
+    );
+  }
+
   function syncAttributes(oldEl, newEl) {
-    if (oldEl.hasAttribute("data-morph-preserve")) return;
+    if (isMorphPreserved(oldEl)) return;
+    const isRailItem = oldEl.hasAttribute("data-rail-sandbox-id");
     const isFocusedControl = isFormControl(oldEl) && document.activeElement === oldEl;
     const preserveDetailsOpen =
       oldEl.tagName === "DETAILS" &&
@@ -46,6 +65,7 @@
     for (let i = oldEl.attributes.length - 1; i >= 0; i -= 1) {
       const name = oldEl.attributes[i].name;
       if (newEl.hasAttribute(name)) continue;
+      if (isRailItem && CLIENT_OWNED_RAIL_ITEM_ATTRS.has(name)) continue;
       if (name === "open" && (preserveDetailsOpen || preserveDialogOpen)) continue;
       if (isFocusedControl && (name === "value" || name === "checked")) continue;
       oldEl.removeAttribute(name);
@@ -54,6 +74,7 @@
     // Add or update attributes whose values changed.
     for (let i = 0; i < newEl.attributes.length; i += 1) {
       const { name, value } = newEl.attributes[i];
+      if (isRailItem && CLIENT_OWNED_RAIL_ITEM_ATTRS.has(name)) continue;
       if (isFocusedControl && (name === "value" || name === "checked")) continue;
       if (oldEl.getAttribute(name) !== value) {
         oldEl.setAttribute(name, value);
@@ -72,7 +93,7 @@
   }
 
   function morphElement(oldEl, newEl) {
-    if (oldEl.hasAttribute("data-morph-preserve")) return oldEl;
+    if (isMorphPreserved(oldEl)) return oldEl;
     if (oldEl.tagName !== newEl.tagName || oldEl.namespaceURI !== newEl.namespaceURI) {
       const imported = document.importNode(newEl, true);
       oldEl.replaceWith(imported);
@@ -84,7 +105,7 @@
   }
 
   function morphChildren(target, incomingParent) {
-    if (target instanceof Element && target.hasAttribute("data-morph-preserve")) return;
+    if (target instanceof Element && isMorphPreserved(target)) return;
 
     // Index existing keyed element children once so moves are O(1).
     const keyedOld = new Map();
@@ -191,7 +212,9 @@
       },
       handleSwap(swapStyle, target, fragment) {
         if (swapStyle === "morph:innerHTML") {
+          const prevScroll = target instanceof HTMLElement && target.matches("[data-sandbox-rail]") ? target.scrollTop : null;
           morphChildren(target, fragment);
+          if (prevScroll !== null) target.scrollTop = prevScroll;
           return [target];
         }
         if (swapStyle === "morph:outerHTML") {
