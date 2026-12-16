@@ -1582,9 +1582,13 @@ export async function runDevUxWalkthrough(page: Page, options: {
   await stage("terminal-tabs-reconnect-attach", async () => {
     await attachedTerminal(page, TERMINAL_ATTACH_MS);
   });
+  // Extract the first running job PID portably across bash (`jobs -p` prints
+  // only the PID) and zsh (`jobs -p` prints `[N] + PID running ...`, and
+  // rejects bash's `-r` flag).
+  const firstJobPid = "$(jobs -p | awk '{for(i=1;i<=NF;i++)if($i~/^[0-9]+$/){print $i;exit}}')";
   await stage("terminal-tabs-reconnect-shell", async () => {
     // Always print, so a changed shell reports a mismatch instead of silence.
-    await send("printf '__UX_RESUMED__%s__%s__%s__%s__%s__\\n' \"$CW_UX_SESSION\" \"$$\" \"$PWD\" \"$CW_UX_JOB\" \"$(test \"$(jobs -pr)\" = \"$CW_UX_JOB\" && kill -0 \"$CW_UX_JOB\" 2>/dev/null && echo alive || echo gone)\"");
+    await send(`printf '__UX_RESUMED__%s__%s__%s__%s__%s__\\n' "$CW_UX_SESSION" "$$" "$PWD" "$CW_UX_JOB" "$(test "${firstJobPid}" = "$CW_UX_JOB" && kill -0 "$CW_UX_JOB" 2>/dev/null && echo alive || echo gone)"`);
     try {
       await expect(rows).toContainText(`__UX_RESUMED__preserved__${pid}__/tmp__${job}__alive__`);
     } catch {
@@ -1619,7 +1623,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
   });
   await stage("terminal-tabs-survivor-shell", async () => {
     // Always print, so a changed shell reports a mismatch instead of silence.
-    await send("printf '__UX_SURVIVOR__%s__%s__%s__%s__%s__%s__\\n' \"$CW_UX_SESSION\" \"$$\" \"$PWD\" \"$CW_UX_JOB\" \"$(jobs -pr)\" \"$(kill -0 \"$CW_UX_JOB\" 2>/dev/null && echo alive || echo gone)\"");
+    await send(`printf '__UX_SURVIVOR__%s__%s__%s__%s__%s__%s__\\n' "$CW_UX_SESSION" "$$" "$PWD" "$CW_UX_JOB" "${firstJobPid}" "$(kill -0 "$CW_UX_JOB" 2>/dev/null && echo alive || echo gone)"`);
     try {
       await expect(rows).toContainText(`__UX_SURVIVOR__preserved__${pid}__/tmp__${job}__${job}__alive__`);
     } catch {
