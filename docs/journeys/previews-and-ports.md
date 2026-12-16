@@ -165,7 +165,7 @@ app"). Code: `crates/codewire-orchestration/src/api/preview.rs`,
 - **Entry points:** any cloud preview URL (`*.cwpreview-dev.sh` on Dev,
   `*.cwpreview.sh` on Production) opened in a browser or requested from `curl`.
 - **States to exercise:**
-  - a running Sandbox with a published port where nothing is listening (502),
+  - a running Sandbox with a published port where nothing is listening (503),
     opened in a browser and requested with `curl`;
   - a stopped Sandbox with a published port (503), opened in a browser and
     requested with `curl`;
@@ -182,16 +182,30 @@ app"). Code: `crates/codewire-orchestration/src/api/preview.rs`,
   Open the same URL in a browser, then stop the Sandbox (`cw stop
   preview-walk`) and reload it in the browser and with `curl`.
 - **Proof:**
-  - In a browser, the idle port answers HTTP 502 with Codewire's HTML page
+  - In a browser, the idle port answers HTTP 503 with Codewire's HTML page
     ("Nothing is listening on port 3999", instructions to start the server and
     check with `cw shell` / `cw ports`, and "Go to Codewire"), passed through
     by the content network rather than replaced with a bare 502 page.
-  - `curl` against the same URL answers HTTP 502 with plain text
+  - `curl` against the same URL answers HTTP 503 with plain text
     `preview backend unreachable: nothing in the sandbox listens on this port`.
   - When the Sandbox is stopped, a browser gets HTTP 503 with Codewire's
     "Sandbox is not running" page (`cw start`), and `curl` gets HTTP 503 with
     plain text `environment is not running`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-16, Dev source `a48a59a39c` (`06fef44439`), `cw` v0.4.80,
+    disposable Sandbox `p2-5473-walk-20261216` (deleted afterwards):
+    - Stopped Sandbox (`503`) passed through Cloudflare verbatim: non-browser
+      `curl` got `HTTP/2 503` `text/plain` `environment is not running` with
+      `x-codewire-service: codewire-orchestration`, and top-level browser
+      navigation got `HTTP/2 503` `text/html` with Codewire's "Sandbox is not
+      running" page (`cw start`, `Go to Codewire`).
+    - Recovery to `HTTP/2 200` with `python3 -m http.server 3999 --bind
+      127.0.0.1` passed through Cloudflare (`Directory listing for /`).
+    - Idle port (`502` on `a48a59a39c`) was intercepted by Cloudflare for both
+      plain and browser navigation requests (`error code: 502`,
+      `x-codewire-service` stripped) — fixed by switching preview backend
+      failures to `503 Service Unavailable`; idle-port `503` pass-through not
+      yet observed on Dev.
 
 ## `ssh-socket-forward`: a Unix socket in the environment, forwarded over SSH
 

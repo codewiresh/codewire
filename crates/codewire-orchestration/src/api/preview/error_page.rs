@@ -28,10 +28,15 @@ pub(super) enum PreviewFailure {
 }
 
 impl PreviewFailure {
+    /// Every preview failure uses 503 Service Unavailable rather than 502 Bad
+    /// Gateway because Cloudflare intercepts origin 502 responses and replaces
+    /// both HTML and plain-text bodies with its own generic `error code: 502`,
+    /// whereas 503 passes through verbatim with the origin's headers and body.
     pub(super) fn status(self) -> StatusCode {
         match self {
-            Self::NothingListens { .. } | Self::BackendUnreachable => StatusCode::BAD_GATEWAY,
-            Self::SandboxNotRunning
+            Self::NothingListens { .. }
+            | Self::BackendUnreachable
+            | Self::SandboxNotRunning
             | Self::SandboxHibernated
             | Self::SandboxRestoring
             | Self::SandboxRestoreFailed
@@ -264,7 +269,7 @@ mod tests {
             true,
             PreviewFailure::NothingListens { port: 3000 },
         );
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             resp.headers()[header::CONTENT_TYPE],
             "text/plain; charset=utf-8"
