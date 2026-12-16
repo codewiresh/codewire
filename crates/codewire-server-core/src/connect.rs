@@ -574,7 +574,16 @@ pub struct ConnectAuthLayer {
     admin_methods: BTreeSet<String>,
     synthetic_user_ids: BTreeSet<String>,
     sandbox_api_secret: Option<Arc<str>>,
+    #[cfg(feature = "kubernetes-identity")]
+    service_account_auth: Option<ServiceAccountMethodAuth>,
     audit_write_timeout: Duration,
+}
+
+#[cfg(feature = "kubernetes-identity")]
+#[derive(Clone)]
+struct ServiceAccountMethodAuth {
+    methods: BTreeSet<String>,
+    verifier: Arc<crate::pod_identity::KubernetesServiceAccountVerifier>,
 }
 
 #[derive(Clone, Copy)]
@@ -597,6 +606,8 @@ impl ConnectAuthLayer {
             admin_methods: BTreeSet::new(),
             synthetic_user_ids: BTreeSet::new(),
             sandbox_api_secret: None,
+            #[cfg(feature = "kubernetes-identity")]
+            service_account_auth: None,
             audit_write_timeout: admission::DEFAULT_AUDIT_WRITE_TIMEOUT,
         }
     }
@@ -717,6 +728,31 @@ impl ConnectAuthLayer {
         if !secret.is_empty() {
             self.sandbox_api_secret = Some(Arc::from(secret));
         }
+        self
+    }
+
+    /// Allowlists exact `/{package}.{Service}/{Method}` paths to accept a
+    /// short-lived Kubernetes `TokenRequest` ServiceAccount JWT verified via
+    /// `TokenReview` (#7927). Non-allowlisted methods ignore it, and opaque
+    /// Codewire user/admin tokens never enter `TokenReview`.
+    #[cfg(feature = "kubernetes-identity")]
+    #[must_use]
+    pub fn allow_service_account_methods<I, S>(
+        mut self,
+        methods: I,
+        verifier: Arc<crate::pod_identity::KubernetesServiceAccountVerifier>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.service_account_auth = Some(ServiceAccountMethodAuth {
+            methods: methods
+                .into_iter()
+                .map(|m| normalize_method_path(m.into()))
+                .collect(),
+            verifier,
+        });
         self
     }
 
@@ -883,6 +919,22 @@ async fn authorize_and_dispatch(
                 &layer.synthetic_user_ids,
             );
             req.extensions_mut().insert(principal);
+            req.extensions_mut()
+                .insert(RpcSyntheticTraffic(principal_evidence.synthetic));
+            (credential, principal_evidence)
+        }
+        #[cfg(feature = "kubernetes-identity")]
+        admission::AdmittedCaller::ServiceAccount(identity) => {
+            let credential = RpcCredentialKind("k8s_service_account");
+            let principal_evidence =
+                RpcPrincipalEvidence::authenticated(identity.username(), &layer.synthetic_user_ids);
+            req.extensions_mut().insert(AuthUser {
+                user_id: identity.username().to_owned(),
+                org_id: None,
+                is_admin: true,
+                via_api_key: false,
+            });
+            req.extensions_mut().insert(identity);
             req.extensions_mut()
                 .insert(RpcSyntheticTraffic(principal_evidence.synthetic));
             (credential, principal_evidence)
@@ -2052,5 +2104,281 @@ mod tests {
 
         ctx.extensions_mut().insert(RpcSyntheticTraffic(true));
         assert!(is_synthetic(&ctx));
+    }
+
+    #[cfg(feature = "kubernetes-identity")]
+    #[tokio::test]
+    async fn service_account_auth_is_strictly_scoped_to_allowlisted_methods() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewStatus, UserInfo};
+        use tower::ServiceExt as _;
+
+        use crate::pod_identity::{
+            KubernetesServiceAccountVerifier, NODE_MAINTENANCE_TOKEN_AUDIENCE, PodIdentityError,
+            TokenReviewer,
+        };
+
+        struct CountingReviewer {
+            calls: AtomicUsize,
+            status: TokenReviewStatus,
+        }
+
+        #[async_trait::async_trait]
+        impl TokenReviewer for CountingReviewer {
+            async fn review(
+                &self,
+                _request: &TokenReview,
+            ) -> Result<TokenReview, PodIdentityError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TokenReview {
+                    status: Some(self.status.clone()),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let sa = "system:serviceaccount:prod:codewire-node-maintenance";
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 900;
+        let jwt = format!(
+            "{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#),
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#)),
+            URL_SAFE_NO_PAD.encode("sig")
+        );
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://codewire:unused@127.0.0.1:1/codewire")
+            .expect("lazy pool");
+        let auth_state = AuthState { pool };
+
+        let build_router = |layer: ConnectAuthLayer| {
+            let inner = axum::Router::new()
+                .route(
+                    "/codewire.admin.v1.AdminService/PrepareNodeMaintenance",
+                    axum::routing::post(|req: Request| async move {
+                        let user = req.extensions().get::<AuthUser>().cloned();
+                        match user {
+                            Some(user) => (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                serde_json::json!({
+                                    "user_id": user.user_id,
+                                    "is_admin": user.is_admin,
+                                    "via_api_key": user.via_api_key,
+                                })
+                                .to_string(),
+                            ),
+                            None => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                "{}".to_owned(),
+                            ),
+                        }
+                    }),
+                )
+                .route(
+                    "/codewire.admin.v1.AdminService/GetStats",
+                    axum::routing::post(|| async {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            "{}",
+                        )
+                    }),
+                );
+            layer.apply(inner)
+        };
+
+        // 1. Valid SA JWT on allowlisted maintenance method -> 200 and AuthUser carries SA username.
+        let valid_reviewer = Arc::new(CountingReviewer {
+            calls: AtomicUsize::new(0),
+            status: TokenReviewStatus {
+                authenticated: Some(true),
+                audiences: Some(vec![NODE_MAINTENANCE_TOKEN_AUDIENCE.into()]),
+                user: Some(UserInfo {
+                    username: Some(sa.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        });
+        let verifier = Arc::new(KubernetesServiceAccountVerifier::for_test(
+            valid_reviewer.clone(),
+            sa,
+            NODE_MAINTENANCE_TOKEN_AUDIENCE,
+        ));
+        let router = build_router(
+            ConnectAuthLayer::admin(auth_state.clone()).allow_service_account_methods(
+                ["/codewire.admin.v1.AdminService/PrepareNodeMaintenance"],
+                verifier,
+            ),
+        );
+
+        let ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.admin.v1.AdminService/PrepareNodeMaintenance")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.extensions().get::<RpcCredentialKind>().map(|k| k.0),
+            Some("k8s_service_account")
+        );
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["user_id"], sa);
+        assert_eq!(body["is_admin"], true);
+        assert_eq!(body["via_api_key"], false);
+        assert_eq!(valid_reviewer.calls.load(Ordering::SeqCst), 1);
+
+        // 2. Non-allowlisted AdminService method (GetStats) NEVER calls TokenReview.
+        let non_maint = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.admin.v1.AdminService/GetStats")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(non_maint.status(), StatusCode::OK);
+        assert_eq!(
+            valid_reviewer.calls.load(Ordering::SeqCst),
+            1,
+            "non-maintenance RPC must not invoke TokenReview"
+        );
+
+        // 3. Opaque Codewire bearer (no dots) on maintenance method NEVER calls TokenReview.
+        let opaque = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.admin.v1.AdminService/PrepareNodeMaintenance")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer cw_ut_opaque_no_dots")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(opaque.status(), StatusCode::OK);
+        assert_eq!(
+            valid_reviewer.calls.load(Ordering::SeqCst),
+            1,
+            "opaque Codewire bearer must not invoke TokenReview"
+        );
+
+        // 4. Wrong SA -> 403 Forbidden (never falls through to human auth).
+        let wrong_sa_reviewer = Arc::new(CountingReviewer {
+            calls: AtomicUsize::new(0),
+            status: TokenReviewStatus {
+                authenticated: Some(true),
+                audiences: Some(vec![NODE_MAINTENANCE_TOKEN_AUDIENCE.into()]),
+                user: Some(UserInfo {
+                    username: Some("system:serviceaccount:prod:other".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        });
+        let wrong_sa_router = build_router(
+            ConnectAuthLayer::admin(auth_state.clone()).allow_service_account_methods(
+                ["/codewire.admin.v1.AdminService/PrepareNodeMaintenance"],
+                Arc::new(KubernetesServiceAccountVerifier::for_test(
+                    wrong_sa_reviewer,
+                    sa,
+                    NODE_MAINTENANCE_TOKEN_AUDIENCE,
+                )),
+            ),
+        );
+        let denied = wrong_sa_router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.admin.v1.AdminService/PrepareNodeMaintenance")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // 5. Wrong audience -> 401 Unauthorized.
+        let wrong_aud_reviewer = Arc::new(CountingReviewer {
+            calls: AtomicUsize::new(0),
+            status: TokenReviewStatus {
+                authenticated: Some(true),
+                audiences: Some(vec!["https://kubernetes.default.svc".into()]),
+                user: Some(UserInfo {
+                    username: Some(sa.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        });
+        let wrong_aud_router = build_router(
+            ConnectAuthLayer::admin(auth_state.clone()).allow_service_account_methods(
+                ["/codewire.admin.v1.AdminService/PrepareNodeMaintenance"],
+                Arc::new(KubernetesServiceAccountVerifier::for_test(
+                    wrong_aud_reviewer,
+                    sa,
+                    NODE_MAINTENANCE_TOKEN_AUDIENCE,
+                )),
+            ),
+        );
+        let unauth = wrong_aud_router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.admin.v1.AdminService/PrepareNodeMaintenance")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Disabled by default (no allow_service_account_methods configured) -> rejected.
+        let default_router = build_router(ConnectAuthLayer::admin(auth_state));
+        let disabled = default_router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.admin.v1.AdminService/PrepareNodeMaintenance")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(disabled.status(), StatusCode::OK);
     }
 }

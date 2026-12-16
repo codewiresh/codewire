@@ -649,6 +649,10 @@ maintenance hibernate and auto-resume".
   workflow, `cw ls`, `cw info`, dashboard notice, and transactional email
   notifications.
 - **States to exercise:**
+  - Kubernetes `TokenRequest` + `TokenReview` authentication (#7927) via
+    `CODEWIRE_NODE_MAINTENANCE_SA` with `--audience=codewire-node-maintenance`
+    (and negative proofs: wrong audience, wrong ServiceAccount, and calling a
+    non-maintenance `AdminService` RPC such as `GetStats` are all refused);
   - a running `standard` Sandbox on the target node with an in-memory process;
   - an already user-hibernated `standard` Sandbox on the same node (must stay
     hibernated after maintenance completes);
@@ -656,20 +660,27 @@ maintenance hibernate and auto-resume".
   - post-reboot auto-resume restoring exact PID and RAM-only state, plus
     `resumed` notification queued.
 - **Driving it:**
-  1. Start a scratch `standard` Sandbox with a RAM-only stateful daemon and
+  1. Mint a 15-minute audience-bound ServiceAccount token
+     (`kubectl create token codewire-node-maintenance --audience=codewire-node-maintenance --duration=15m`)
+     and confirm `AdminService.GetStats` refuses it (`unauthenticated`) while
+     a wrong-audience token is refused on `PrepareNodeMaintenance`.
+  2. Start a scratch `standard` Sandbox with a RAM-only stateful daemon and
      record its PID and nonce.
-  2. Call `PrepareNodeMaintenance` for the node; confirm the Sandbox moves to
-     `hibernated` with `HibernateReason: maintenance` and a `starting`
-     notification is queued.
-  3. Reboot the node through the infrastructure node-upgrade workflow (or
+  3. Call `PrepareNodeMaintenance` for the node with the maintenance token;
+     confirm the Sandbox moves to `hibernated` with
+     `HibernateReason: maintenance`, `node_maintenance_runs.started_by` records
+     the verified ServiceAccount username, and a `starting` notification is
+     queued.
+  4. Reboot the node through the infrastructure node-upgrade workflow (or
      complete maintenance after Pod removal and uncordon).
-  4. Call `CompleteNodeMaintenance`; confirm the Sandbox restores into a new
+  5. Call `CompleteNodeMaintenance`; confirm the Sandbox restores into a new
      Pod UID with the exact same PID and RAM-only state, a `resumed`
      notification is queued, and any pre-existing user-hibernated Sandbox
      remains hibernated.
 - **Proof:** unchanged PID and RAM-only state across maintenance, distinct
-  Pod UID, `starting` and `resumed` outbox records, and non-maintenance
-  hibernated Sandboxes untouched.
+  Pod UID, `starting` and `resumed` outbox records, non-maintenance
+  hibernated Sandboxes untouched, and ServiceAccount `TokenReview` auth
+  scoped strictly to the three node-maintenance RPCs.
 - **Observed:** not yet observed.
 
 ## `standard-direct-udp`: a `standard` sandbox establishes a direct UDP WireGuard path in broker mode

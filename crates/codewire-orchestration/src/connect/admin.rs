@@ -66,6 +66,15 @@ use crate::api::admin::{
 };
 use crate::api::feedback;
 
+/// Full Connect-RPC paths for node-maintenance lifecycle operations (#7927).
+/// Only these three AdminService methods accept a Kubernetes `TokenRequest`
+/// ServiceAccount JWT when `CODEWIRE_NODE_MAINTENANCE_SA` is configured.
+pub const NODE_MAINTENANCE_METHODS: &[&str] = &[
+    "/codewire.admin.v1.AdminService/PrepareNodeMaintenance",
+    "/codewire.admin.v1.AdminService/GetNodeMaintenanceStatus",
+    "/codewire.admin.v1.AdminService/CompleteNodeMaintenance",
+];
+
 /// Registers the thirteen AdminService reads, the three audited quota writes and
 /// the audited rate card, dedicated CPU, standard runtime and credit writes on
 /// their generated Connect routes.

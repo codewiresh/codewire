@@ -246,5 +246,17 @@ metadata:
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "codewire.labels" "orchestration" | nindent 4 }}
+---
+# Dedicated identity for cluster operators / upgrade-node to call the three
+# AdminService node-maintenance RPCs via short-lived audience-bound Kubernetes
+# TokenRequest JWTs (#7927). Carries zero Kubernetes RBAC of its own.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codewire-node-maintenance
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "codewire.labels" "orchestration" | nindent 4 }}
+automountServiceAccountToken: false
 {{- end }}
 {{- end }}

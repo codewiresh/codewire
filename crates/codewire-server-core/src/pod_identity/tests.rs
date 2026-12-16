@@ -715,3 +715,164 @@ fn token_digests_are_audience_bound_and_reject_malformed_or_expired_tokens() {
         Err(PodIdentityError::Unauthenticated)
     );
 }
+
+fn sa_status(username: &str, audience: &str) -> TokenReviewStatus {
+    TokenReviewStatus {
+        authenticated: Some(true),
+        audiences: Some(vec![audience.into()]),
+        user: Some(UserInfo {
+            username: Some(username.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn short_lived_token(ttl_secs: u64) -> String {
+    let exp = unix_now().unwrap() + ttl_secs;
+    token(&format!(r#"{{"exp":{exp}}}"#))
+}
+
+#[tokio::test]
+async fn service_account_verifier_accepts_exact_sa_and_audience_without_pod_extra() {
+    let expected = "system:serviceaccount:prod:codewire-node-maintenance";
+    let reviewer = FakeReviewer::status(sa_status(expected, NODE_MAINTENANCE_TOKEN_AUDIENCE));
+    let verifier = KubernetesServiceAccountVerifier::for_test(
+        reviewer.clone(),
+        expected,
+        NODE_MAINTENANCE_TOKEN_AUDIENCE,
+    );
+    let jwt = short_lived_token(900);
+    let identity = verifier.authenticate(&headers(&jwt)).await.unwrap();
+    assert_eq!(identity.username(), expected);
+    assert_eq!(identity.namespace(), "prod");
+    assert_eq!(identity.service_account(), "codewire-node-maintenance");
+    assert!(identity.expires_at_unix() > unix_now().unwrap());
+
+    let requests = reviewer.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].audiences.as_deref(),
+        Some(&[NODE_MAINTENANCE_TOKEN_AUDIENCE.to_owned()][..])
+    );
+    assert_eq!(requests[0].token, jwt);
+}
+
+#[tokio::test]
+async fn service_account_verifier_rejects_wrong_audience_wrong_sa_error_and_unauthenticated() {
+    let expected = "system:serviceaccount:prod:codewire-node-maintenance";
+    let jwt = short_lived_token(900);
+
+    // Wrong service account (different namespace or different name) -> PermissionDenied.
+    for wrong_sa in [
+        "system:serviceaccount:dev:codewire-node-maintenance",
+        "system:serviceaccount:prod:codewire-orchestration",
+        "system:serviceaccount:prod:other",
+        "admin-user",
+    ] {
+        let reviewer = FakeReviewer::status(sa_status(wrong_sa, NODE_MAINTENANCE_TOKEN_AUDIENCE));
+        let verifier = KubernetesServiceAccountVerifier::for_test(
+            reviewer,
+            expected,
+            NODE_MAINTENANCE_TOKEN_AUDIENCE,
+        );
+        assert_eq!(
+            verifier.authenticate(&headers(&jwt)).await,
+            Err(PodIdentityError::PermissionDenied),
+            "wrong SA must be refused: {wrong_sa}"
+        );
+    }
+
+    // Wrong or non-singleton audience, unauthenticated, or status.error -> Unauthenticated.
+    let mut cases: Vec<TokenReviewStatus> = Vec::new();
+    for mutate in [
+        |s: &mut TokenReviewStatus| s.authenticated = None,
+        |s: &mut TokenReviewStatus| s.authenticated = Some(false),
+        |s: &mut TokenReviewStatus| s.audiences = None,
+        |s: &mut TokenReviewStatus| s.audiences = Some(vec![]),
+        |s: &mut TokenReviewStatus| s.audiences = Some(vec!["wrong-audience".into()]),
+        |s: &mut TokenReviewStatus| {
+            s.audiences = Some(vec![
+                NODE_MAINTENANCE_TOKEN_AUDIENCE.into(),
+                "https://kubernetes.default.svc".into(),
+            ]);
+        },
+        |s: &mut TokenReviewStatus| s.error = Some("token rejected".into()),
+        |s: &mut TokenReviewStatus| s.user = None,
+    ] {
+        let mut s = sa_status(expected, NODE_MAINTENANCE_TOKEN_AUDIENCE);
+        mutate(&mut s);
+        cases.push(s);
+    }
+    for bad in cases {
+        let reviewer = FakeReviewer::status(bad);
+        let verifier = KubernetesServiceAccountVerifier::for_test(
+            reviewer,
+            expected,
+            NODE_MAINTENANCE_TOKEN_AUDIENCE,
+        );
+        assert_eq!(
+            verifier.authenticate(&headers(&jwt)).await,
+            Err(PodIdentityError::Unauthenticated)
+        );
+    }
+}
+
+#[tokio::test]
+async fn service_account_verifier_rejects_expired_and_overlong_ttl_before_review() {
+    let expected = "system:serviceaccount:prod:codewire-node-maintenance";
+    for bad_jwt in [
+        token(r#"{"exp":1}"#),
+        short_lived_token(MAX_SERVICE_ACCOUNT_TOKEN_TTL_SECS + 120),
+        "not-a-jwt".to_owned(),
+    ] {
+        let reviewer = FakeReviewer::status(sa_status(expected, NODE_MAINTENANCE_TOKEN_AUDIENCE));
+        let verifier = KubernetesServiceAccountVerifier::for_test(
+            reviewer.clone(),
+            expected,
+            NODE_MAINTENANCE_TOKEN_AUDIENCE,
+        );
+        assert_eq!(
+            verifier.authenticate(&headers(&bad_jwt)).await,
+            Err(PodIdentityError::Unauthenticated)
+        );
+        assert!(
+            reviewer.requests.lock().unwrap().is_empty(),
+            "malformed/expired/overlong token must be rejected before calling TokenReview"
+        );
+    }
+}
+
+#[test]
+fn service_account_username_parser_rejects_malformed_inputs() {
+    assert_eq!(
+        parse_service_account_username("system:serviceaccount:prod:codewire-node-maintenance"),
+        Ok(("prod", "codewire-node-maintenance"))
+    );
+    for bad in [
+        "",
+        "prod:codewire-node-maintenance",
+        "system:serviceaccount:",
+        "system:serviceaccount:prod",
+        "system:serviceaccount::name",
+        "system:serviceaccount:prod:",
+        "system:serviceaccount:prod:name:extra",
+        "system:serviceaccount:prod:name with space",
+    ] {
+        assert!(
+            parse_service_account_username(bad).is_err(),
+            "malformed username must fail: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn looks_like_compact_jws_distinguishes_jwts_from_opaque_codewire_tokens() {
+    assert!(looks_like_compact_jws(&short_lived_token(900)));
+    assert!(!looks_like_compact_jws("cw_ut_opaque_token_without_dots"));
+    assert!(!looks_like_compact_jws("cw_live_api_key_without_dots"));
+    assert!(!looks_like_compact_jws("two.parts"));
+    assert!(!looks_like_compact_jws("a..c"));
+    assert!(!looks_like_compact_jws("a.b.c.d"));
+    assert!(!looks_like_compact_jws("a.b.c with space"));
+}

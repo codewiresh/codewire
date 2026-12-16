@@ -126,6 +126,10 @@ spec:
             # keys (#5962). Without it no relay is allocated.
             - name: CODEWIRE_PEER_RELAY_ADMISSION_URL
               value: http://codewire-coordinator.$(POD_NAMESPACE).svc.cluster.local:8097
+            # Dedicated zero-RBAC ServiceAccount admitted via Kubernetes
+            # TokenReview strictly for the three node-maintenance RPCs (#7927).
+            - name: CODEWIRE_NODE_MAINTENANCE_SA
+              value: system:serviceaccount:$(POD_NAMESPACE):codewire-node-maintenance
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -401,3 +405,16 @@ metadata:
   labels:
     app.kubernetes.io/name: codewire
     app.kubernetes.io/component: orchestration
+---
+# Dedicated identity for cluster operators / upgrade-node to call the three
+# AdminService node-maintenance RPCs via short-lived audience-bound Kubernetes
+# TokenRequest JWTs (#7927). Carries zero Kubernetes RBAC of its own.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codewire-node-maintenance
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/component: orchestration
+automountServiceAccountToken: false

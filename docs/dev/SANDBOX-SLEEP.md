@@ -350,6 +350,21 @@ stretch".
 Before rebooting a metal Sandbox node for planned maintenance, the operator
 prepares the node through `AdminService.PrepareNodeMaintenance`:
 
+- **Authentication (#7927).** The three node-maintenance RPCs
+  (`AdminService.PrepareNodeMaintenance`,
+  `AdminService.GetNodeMaintenanceStatus`,
+  `AdminService.CompleteNodeMaintenance`) accept either a global-administrator
+  Codewire credential or, when `CODEWIRE_NODE_MAINTENANCE_SA` is configured
+  (e.g. `system:serviceaccount:<namespace>:codewire-node-maintenance`), a
+  short-lived Kubernetes `TokenRequest` JWT minted for that exact
+  ServiceAccount with singleton audience `codewire-node-maintenance` (max TTL
+  1 hour). `codewire-orchestration` verifies the JWT through Kubernetes
+  `authentication.k8s.io/v1` `TokenReview` strictly on those three RPCs and
+  records the verified ServiceAccount username in
+  `node_maintenance_runs.started_by`. Non-maintenance `AdminService` methods
+  never accept the ServiceAccount token, and opaque Codewire user/admin tokens
+  never enter `TokenReview`.
+
 1. **Discovery & warm-pool clearance.** Cordoning the node lets warm-pool
    hygiene delete idle `cw-pool-*` pods pinned to that node. Orchestration
    lists every live Sandbox Pod on the node, separating `standard` Sandboxes

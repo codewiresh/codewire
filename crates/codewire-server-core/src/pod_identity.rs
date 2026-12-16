@@ -31,9 +31,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const TOKEN_REVIEW_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum remaining lifetime admitted for a Kubernetes `TokenRequest`
+/// ServiceAccount JWT (1 hour plus 60 seconds for minor clock skew; #7927).
+const MAX_SERVICE_ACCOUNT_TOKEN_TTL_SECS: u64 = 3_660;
 const POD_NAME_EXTRA: &str = "authentication.kubernetes.io/pod-name";
 const POD_UID_EXTRA: &str = "authentication.kubernetes.io/pod-uid";
 const SERVICE_ACCOUNT_USERNAME_PREFIX: &str = "system:serviceaccount:";
+
+/// Fixed Kubernetes `TokenRequest` audience for node-maintenance RPCs (#7927).
+pub const NODE_MAINTENANCE_TOKEN_AUDIENCE: &str = "codewire-node-maintenance";
 
 /// Closed authentication purposes. A request cannot choose an arbitrary audience.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,8 +135,209 @@ pub enum PodIdentityError {
     Unavailable,
 }
 
+/// Authenticated Kubernetes ServiceAccount identity established by
+/// `TokenReview` for an audience-bound `TokenRequest` JWT (#7927).
+/// Unlike [`VerifiedPodIdentity`], this does not require Pod-bound extra
+/// claims (`kubectl create token` mints ServiceAccount-scoped JWTs).
+/// No public constructor or wire deserializer can manufacture this result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedServiceAccount {
+    username: String,
+    namespace: String,
+    service_account: String,
+    expires_at_unix: u64,
+}
+
+impl VerifiedServiceAccount {
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn service_account(&self) -> &str {
+        &self.service_account
+    }
+
+    pub fn expires_at_unix(&self) -> u64 {
+        self.expires_at_unix
+    }
+}
+
+/// Validates and splits a canonical Kubernetes ServiceAccount username
+/// (`system:serviceaccount:<namespace>:<name>`).
+pub fn parse_service_account_username(username: &str) -> Result<(&str, &str), &'static str> {
+    let rest = username
+        .strip_prefix(SERVICE_ACCOUNT_USERNAME_PREFIX)
+        .ok_or("service account username must start with system:serviceaccount:")?;
+    let (namespace, name) = rest
+        .split_once(':')
+        .ok_or("service account username must be system:serviceaccount:<namespace>:<name>")?;
+    if name.contains(':') {
+        return Err("service account username must have exactly two segments after prefix");
+    }
+    if !valid_exact_value(namespace, 63) || !valid_exact_value(name, 253) {
+        return Err("service account namespace or name is invalid");
+    }
+    Ok((namespace, name))
+}
+
+/// Verifier for a single fixed Kubernetes ServiceAccount username and singleton
+/// `TokenRequest` audience (#7927). Used for bounded operator RPCs such as
+/// node-maintenance hibernation/resume; never accepts opaque Codewire tokens.
+pub struct KubernetesServiceAccountVerifier {
+    reviewer: Option<Arc<dyn TokenReviewer>>,
+    expected_username: String,
+    expected_namespace: String,
+    expected_service_account: String,
+    audience: String,
+    timeout: Duration,
+}
+
+impl KubernetesServiceAccountVerifier {
+    pub fn new(
+        client: Option<Client>,
+        expected_username: impl Into<String>,
+        audience: impl Into<String>,
+    ) -> anyhow::Result<Self> {
+        let expected_username = expected_username.into();
+        let (namespace, service_account) = parse_service_account_username(&expected_username)
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        let audience = audience.into();
+        if !valid_exact_value(&audience, 253) {
+            anyhow::bail!("service account token audience is invalid");
+        }
+        let reviewer = client.map(|client| {
+            Arc::new(KubeTokenReviewer {
+                token_reviews: Api::all(client),
+            }) as Arc<dyn TokenReviewer>
+        });
+        Ok(Self {
+            reviewer,
+            expected_namespace: namespace.to_owned(),
+            expected_service_account: service_account.to_owned(),
+            expected_username,
+            audience,
+            timeout: TOKEN_REVIEW_TIMEOUT,
+        })
+    }
+
+    pub fn expected_username(&self) -> &str {
+        &self.expected_username
+    }
+
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
+    /// Reject duplicate/noncanonical authorization headers and malformed or
+    /// expired tokens before submitting one bounded `TokenReview`.
+    pub async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<VerifiedServiceAccount, PodIdentityError> {
+        self.review(bearer(headers)?).await
+    }
+
+    /// Reviews an exact ServiceAccount JWT after checking compact-JWS shape
+    /// and finite bounded expiry.
+    pub async fn authenticate_token(
+        &self,
+        token: &str,
+    ) -> Result<VerifiedServiceAccount, PodIdentityError> {
+        if !valid_exact_value(token, MAX_TOKEN_BYTES) {
+            return Err(PodIdentityError::Unauthenticated);
+        }
+        self.review(Zeroizing::new(token.to_owned())).await
+    }
+
+    async fn review(
+        &self,
+        mut token: Zeroizing<String>,
+    ) -> Result<VerifiedServiceAccount, PodIdentityError> {
+        // Reject non-JWTs, expired tokens, or tokens exceeding the bounded TTL
+        // before spending any Kubernetes TokenReview capacity.
+        let now = unix_now()?;
+        let pre_exp = reviewed_expiry_bounded(&token, now, MAX_SERVICE_ACCOUNT_TOKEN_TTL_SECS)?;
+        let _ = pre_exp;
+        let reviewer = self
+            .reviewer
+            .as_ref()
+            .ok_or(PodIdentityError::Unavailable)?;
+        let request = SensitiveReview(TokenReview {
+            metadata: Default::default(),
+            spec: TokenReviewSpec {
+                audiences: Some(vec![self.audience.clone()]),
+                token: std::mem::take(&mut *token),
+            },
+            status: None,
+        });
+        let mut reviewed = SensitiveReview(
+            tokio::time::timeout(self.timeout, reviewer.review(&request.0))
+                .await
+                .map_err(|_| PodIdentityError::Unavailable)??,
+        );
+        let status = reviewed
+            .0
+            .status
+            .take()
+            .ok_or(PodIdentityError::Unauthenticated)?;
+        validated_service_account(status, &self.expected_username, &self.audience)?;
+        // Only these exact reviewed request bytes supply the expiry; the
+        // response spec is an untrusted echo and is never read.
+        let reviewed_token = request.0.spec.token.as_str();
+        if reviewed_token.is_empty() {
+            return Err(PodIdentityError::Unauthenticated);
+        }
+        let expires_at_unix = reviewed_expiry_bounded(
+            reviewed_token,
+            unix_now()?,
+            MAX_SERVICE_ACCOUNT_TOKEN_TTL_SECS,
+        )?;
+        Ok(VerifiedServiceAccount {
+            username: self.expected_username.clone(),
+            namespace: self.expected_namespace.clone(),
+            service_account: self.expected_service_account.clone(),
+            expires_at_unix,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        reviewer: Arc<dyn TokenReviewer>,
+        expected_username: &str,
+        audience: &str,
+    ) -> Self {
+        let (namespace, service_account) =
+            parse_service_account_username(expected_username).expect("valid test SA username");
+        assert!(valid_exact_value(audience, 253), "valid test audience");
+        Self {
+            reviewer: Some(reviewer),
+            expected_username: expected_username.to_owned(),
+            expected_namespace: namespace.to_owned(),
+            expected_service_account: service_account.to_owned(),
+            audience: audience.to_owned(),
+            timeout: TOKEN_REVIEW_TIMEOUT,
+        }
+    }
+}
+
+/// Fast syntactic check for a compact JWS (`header.payload.signature` of
+/// base64url bytes, within `MAX_TOKEN_BYTES`). Used so Codewire opaque user
+/// tokens (which carry no dots) never enter Kubernetes `TokenReview`.
+/// Never authenticates a token; `TokenReview` remains the only authority.
+pub fn looks_like_compact_jws(token: &str) -> bool {
+    valid_exact_value(token, MAX_TOKEN_BYTES)
+        && token.split('.').count() == 3
+        && token
+            .split('.')
+            .all(|segment| !segment.is_empty() && segment.bytes().all(is_base64url_byte))
+}
+
 #[async_trait]
-trait TokenReviewer: Send + Sync {
+pub(crate) trait TokenReviewer: Send + Sync {
     async fn review(&self, request: &TokenReview) -> Result<TokenReview, PodIdentityError>;
 }
 
@@ -368,6 +575,25 @@ fn bearer(headers: &HeaderMap) -> Result<Zeroizing<String>, PodIdentityError> {
     Ok(Zeroizing::new(token.to_owned()))
 }
 
+fn validated_service_account(
+    status: TokenReviewStatus,
+    expected_username: &str,
+    expected_audience: &str,
+) -> Result<(), PodIdentityError> {
+    if status.authenticated != Some(true) || status.error.is_some() {
+        return Err(PodIdentityError::Unauthenticated);
+    }
+    if !matches!(status.audiences.as_deref(), Some([audience]) if audience == expected_audience) {
+        return Err(PodIdentityError::Unauthenticated);
+    }
+    let user = status.user.ok_or(PodIdentityError::Unauthenticated)?;
+    let username = user.username.ok_or(PodIdentityError::Unauthenticated)?;
+    if username != expected_username {
+        return Err(PodIdentityError::PermissionDenied);
+    }
+    Ok(())
+}
+
 fn validated_coordinates(
     status: TokenReviewStatus,
     purpose: PodIdentityPurpose,
@@ -422,6 +648,19 @@ fn valid_exact_value(value: &str, max_len: usize) -> bool {
 #[derive(Deserialize)]
 struct ProjectedExpiry {
     exp: u64,
+}
+
+fn reviewed_expiry_bounded(
+    token: &str,
+    now: u64,
+    max_ttl_secs: u64,
+) -> Result<u64, PodIdentityError> {
+    let exp = reviewed_expiry(token, now)?;
+    let remaining = exp.saturating_sub(now);
+    if remaining > max_ttl_secs {
+        return Err(PodIdentityError::Unauthenticated);
+    }
+    Ok(exp)
 }
 
 fn reviewed_expiry(token: &str, now: u64) -> Result<u64, PodIdentityError> {

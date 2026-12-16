@@ -1046,7 +1046,15 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     if sandbox_api_auth_enabled {
         connect_auth = connect_auth.with_sandbox_api_secret(&cfg.session_secret);
     }
-    let connect_admin = codewire_server_core::connect::ConnectAuthLayer::admin(auth.clone());
+    let mut connect_admin = codewire_server_core::connect::ConnectAuthLayer::admin(auth.clone());
+    if let Some(verifier) = node_maintenance_verifier_from_env(api_state.kube.clone())? {
+        connect_admin = connect_admin.allow_service_account_methods(
+            codewire_orchestration::connect::admin::NODE_MAINTENANCE_METHODS
+                .iter()
+                .copied(),
+            verifier,
+        );
+    }
     let feedback_address_key =
         codewire_orchestration::api::feedback::ClientAddressKey::derive(&cfg.session_secret)?;
     let mesh_authorization = codewire_server_core::connect::MeshAuthorizationLayer::new(
@@ -1390,6 +1398,39 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn node_maintenance_verifier_from_env(
+    kube: Option<kube::Client>,
+) -> anyhow::Result<Option<Arc<codewire_server_core::pod_identity::KubernetesServiceAccountVerifier>>>
+{
+    node_maintenance_verifier_from_value(std::env::var("CODEWIRE_NODE_MAINTENANCE_SA").ok(), kube)
+}
+
+fn node_maintenance_verifier_from_value(
+    raw: Option<String>,
+    kube: Option<kube::Client>,
+) -> anyhow::Result<Option<Arc<codewire_server_core::pod_identity::KubernetesServiceAccountVerifier>>>
+{
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let verifier = codewire_server_core::pod_identity::KubernetesServiceAccountVerifier::new(
+        kube,
+        trimmed.to_owned(),
+        codewire_server_core::pod_identity::NODE_MAINTENANCE_TOKEN_AUDIENCE,
+    )
+    .context("invalid CODEWIRE_NODE_MAINTENANCE_SA")?;
+    tracing::info!(
+        service_account = verifier.expected_username(),
+        audience = verifier.audience(),
+        "Kubernetes TokenReview node-maintenance auth enabled"
+    );
+    Ok(Some(Arc::new(verifier)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,6 +1644,56 @@ mod tests {
         assert_eq!(
             PUBLIC_CONNECT_METHODS,
             ["/codewire.v1.OrganizationService/GetInvitationByToken"]
+        );
+    }
+
+    #[test]
+    fn node_maintenance_verifier_defaults_off_and_validates_sa() {
+        assert!(
+            node_maintenance_verifier_from_value(None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            node_maintenance_verifier_from_value(Some("  ".into()), None)
+                .unwrap()
+                .is_none()
+        );
+        let configured = node_maintenance_verifier_from_value(
+            Some("system:serviceaccount:prod:codewire-node-maintenance".into()),
+            None,
+        )
+        .unwrap()
+        .expect("configured verifier");
+        assert_eq!(
+            configured.expected_username(),
+            "system:serviceaccount:prod:codewire-node-maintenance"
+        );
+        assert_eq!(
+            configured.audience(),
+            codewire_server_core::pod_identity::NODE_MAINTENANCE_TOKEN_AUDIENCE
+        );
+        for invalid in [
+            "codewire-node-maintenance",
+            "system:serviceaccount:prod",
+            "system:serviceaccount:prod:a:b",
+        ] {
+            assert!(
+                node_maintenance_verifier_from_value(Some(invalid.into()), None).is_err(),
+                "invalid SA must fail startup: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_maintenance_methods_match_only_the_three_maintenance_rpcs() {
+        assert_eq!(
+            codewire_orchestration::connect::admin::NODE_MAINTENANCE_METHODS,
+            [
+                "/codewire.admin.v1.AdminService/PrepareNodeMaintenance",
+                "/codewire.admin.v1.AdminService/GetNodeMaintenanceStatus",
+                "/codewire.admin.v1.AdminService/CompleteNodeMaintenance",
+            ]
         );
     }
 }

@@ -91,6 +91,7 @@ _SERVICES = {
     ("Service", "codewire-orchestration"),
     ("Service", "codewire-orchestration-grpc"),
     ("Service", "codewire-orchestration-workspace-binding"),
+    ("ServiceAccount", "codewire-node-maintenance"),
     ("ServiceAccount", "codewire-orchestration"),
     ("ServiceAccount", "cw-image-cache"),
     ("ValidatingAdmissionPolicy", "codewire-orchestration-image-cache"),

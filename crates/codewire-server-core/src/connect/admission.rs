@@ -24,6 +24,8 @@ pub(super) enum AdmittedCaller {
         mutation_authority: Option<CredentialMutationAuthority>,
     },
     Sandbox(SandboxPrincipal),
+    #[cfg(feature = "kubernetes-identity")]
+    ServiceAccount(crate::pod_identity::VerifiedServiceAccount),
 }
 
 /// Why the layer refused a request.
@@ -65,6 +67,20 @@ pub(super) async fn admit(
         && is_sandbox_api_token(token)
     {
         return admit_sandbox(layer, token, path, timeout).await;
+    }
+
+    // Audience-bound Kubernetes ServiceAccount JWTs (#7927) are admitted
+    // strictly on explicitly allowlisted operator methods (e.g. node
+    // maintenance) and never fall through to human credentials. Opaque
+    // Codewire user/admin tokens carry no dots and never enter TokenReview.
+    #[cfg(feature = "kubernetes-identity")]
+    if let Some(sa_auth) = layer.service_account_auth.as_ref()
+        && sa_auth.methods.contains(path)
+        && session_cookie(headers).is_none()
+        && let Some(token) = bearer_token(headers)
+        && crate::pod_identity::looks_like_compact_jws(token)
+    {
+        return admit_service_account(sa_auth, headers, timeout).await;
     }
 
     let (auth, mutation_authority) = bounded_authentication(
@@ -186,6 +202,37 @@ async fn admit_sandbox(
     Ok(AdmittedCaller::Sandbox(principal))
 }
 
+#[cfg(feature = "kubernetes-identity")]
+async fn admit_service_account(
+    sa_auth: &ServiceAccountMethodAuth,
+    headers: &http::HeaderMap,
+    timeout: Duration,
+) -> Result<AdmittedCaller, Refusal> {
+    let identity = bounded_authentication(
+        async {
+            sa_auth
+                .verifier
+                .authenticate(headers)
+                .await
+                .map_err(|err| match err {
+                    crate::pod_identity::PodIdentityError::Unauthenticated => {
+                        AppError::Unauthorized
+                    }
+                    crate::pod_identity::PodIdentityError::PermissionDenied => AppError::Forbidden,
+                    crate::pod_identity::PodIdentityError::Unavailable => {
+                        AppError::ServiceUnavailable(std::borrow::Cow::Borrowed(
+                            "Kubernetes service account identity verification is unavailable",
+                        ))
+                    }
+                })
+        },
+        timeout,
+    )
+    .await
+    .map_err(|failure| Refusal::Unresolved { failure, timeout })?;
+    Ok(AdmittedCaller::ServiceAccount(identity))
+}
+
 /// Refuses an API key a method it may not call (`method_classes`): one no
 /// key may call, one the table lacks, or one needing a permission the key
 /// does not hold. The message names the missing permission or the method.
@@ -287,6 +334,8 @@ impl AdmissionRecheck {
                 }
             }
             Ok(AdmittedCaller::Sandbox(_)) => Err(Refused::Revoked),
+            #[cfg(feature = "kubernetes-identity")]
+            Ok(AdmittedCaller::ServiceAccount(_)) => Err(Refused::Revoked),
             Err(
                 Refusal::Unauthorized { .. }
                 | Refusal::SandboxUnauthorized { .. }
