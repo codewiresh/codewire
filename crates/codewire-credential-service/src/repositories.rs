@@ -28,7 +28,8 @@ use codewire_protected_store::ProtectedValue;
 use codewire_proto::codewire::v1::{
     GithubAppAccountKind, GithubAppPendingPermissions, GithubRepository,
     ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest,
-    ListGithubRepositoriesResponse,
+    ListGithubRepositoriesResponse, ReadGithubRepositoryProjectYamlRequest,
+    ReadGithubRepositoryProjectYamlResponse,
 };
 use codewire_server_core::auth::{CredentialMutationAuthority, CredentialMutationAuthorityError};
 use sha2::{Digest, Sha256};
@@ -228,6 +229,58 @@ impl GithubRepositoryOwner {
             .await
     }
 
+    async fn read_project_yaml(
+        &self,
+        authority: CredentialMutationAuthority,
+        request: ReadGithubRepositoryProjectYamlRequest,
+    ) -> Result<ReadGithubRepositoryProjectYamlResponse, Error> {
+        let Some((owner, repo)) = request.repository_full_name.trim().split_once('/') else {
+            return Err(Error::InvalidInput);
+        };
+        let git_ref = request.git_ref.trim();
+        if !github::valid_github_owner(owner)
+            || !github::valid_github_repo(repo)
+            || !github::valid_github_ref(git_ref)
+        {
+            return Err(Error::InvalidInput);
+        }
+        let owner = owner.to_owned();
+        let repo = repo.to_owned();
+        let git_ref = (!git_ref.is_empty()).then(|| git_ref.to_owned());
+        let selection = Selection::first_page();
+        let permit = acquire(&self.capacity)?;
+        let operation = async {
+            let (output, _) = self
+                .read(
+                    &authority,
+                    &selection,
+                    Read::ProjectYaml {
+                        owner,
+                        repo,
+                        git_ref,
+                    },
+                    permit,
+                )
+                .await?;
+            let ReadOutput::ProjectYaml(yaml_bytes) = output else {
+                return Err(Error::Unavailable);
+            };
+            Ok(match yaml_bytes {
+                Some(bytes) => ReadGithubRepositoryProjectYamlResponse {
+                    found: true,
+                    yaml_bytes: bytes,
+                    ..Default::default()
+                },
+                None => ReadGithubRepositoryProjectYamlResponse {
+                    found: false,
+                    yaml_bytes: Default::default(),
+                    ..Default::default()
+                },
+            })
+        };
+        self.bounded(&authority, REQUEST_TIMEOUT, operation).await
+    }
+
     /// Run one request-owned operation within the original authority's
     /// remaining lifetime and `timeout`. A rotating App refresh it starts
     /// is transferred to the tracked service owner and outlives it.
@@ -265,7 +318,7 @@ impl GithubRepositoryOwner {
         // Discovery waits for another renewal and takes discovery's slots;
         // the advisory status does neither.
         let (capacity, wait) = match read {
-            Read::Repositories => (&self.capacity, true),
+            Read::Repositories | Read::ProjectYaml { .. } => (&self.capacity, true),
             Read::PendingPermissions => (&self.status_capacity, false),
         };
         let reacquire =
@@ -289,7 +342,7 @@ impl GithubRepositoryOwner {
         // The advisory status never renews ahead of time: a token GitHub
         // still accepts is used as it is, and only one GitHub refuses renews,
         // once, below. Page renders therefore never rotate a working token.
-        let refresh_early = due && matches!(read, Read::Repositories);
+        let refresh_early = due && matches!(read, Read::Repositories | Read::ProjectYaml { .. });
         if refresh_early {
             self.refresh_github_app(
                 Renewal {
@@ -408,6 +461,23 @@ impl GithubRepositoryOwner {
                         GitHubAppStatusError::Unavailable => Call::Failed(Error::Unavailable),
                     })
             }
+            Read::ProjectYaml {
+                owner,
+                repo,
+                git_ref,
+            } => github::read_project_yaml(
+                self.upstream.as_ref(),
+                lease,
+                owner,
+                repo,
+                git_ref.as_deref(),
+            )
+            .await
+            .map(ReadOutput::ProjectYaml)
+            .map_err(|error| match error {
+                RepositoryDiscoveryError::Unauthorized => Call::Unauthorized,
+                error => Call::Failed(provider_error(error)),
+            }),
         }
     }
     async fn resolve(
@@ -899,11 +969,17 @@ struct AccountLease {
 enum Read {
     Repositories,
     PendingPermissions,
+    ProjectYaml {
+        owner: String,
+        repo: String,
+        git_ref: Option<String>,
+    },
 }
 
 enum ReadOutput {
     Repositories(github::RepositoryPage),
     PendingPermissions(Vec<GitHubAppInstallationReach>),
+    ProjectYaml(Option<Vec<u8>>),
 }
 
 /// A provider call's outcome before the one permitted renewal.

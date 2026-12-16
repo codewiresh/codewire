@@ -385,6 +385,7 @@ fn create_input(form: &CreateForm) -> CreateInput {
             })
             .collect(),
         application_previews_explicit: form.ports_chosen,
+        ..CreateInput::default()
     }
 }
 

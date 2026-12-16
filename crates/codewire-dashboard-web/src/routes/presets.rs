@@ -401,6 +401,8 @@ fn preset_create_form(submission: &PresetCreateSubmission) -> PresetFormView {
         ttl: submission.ttl.clone(),
         install_command: submission.install_command.clone(),
         startup_script: submission.startup_script.clone(),
+        repositories: submission.repositories.clone(),
+        environment_vars: submission.environment_vars.clone(),
         expanded: true,
         ..Default::default()
     }
@@ -418,6 +420,8 @@ fn preset_form(submission: &PresetUpdateSubmission) -> PresetFormView {
         ttl: submission.ttl.clone(),
         install_command: submission.install_command.clone(),
         startup_script: submission.startup_script.clone(),
+        repositories: submission.repositories.clone(),
+        environment_vars: submission.environment_vars.clone(),
         expanded: true,
         ..Default::default()
     }
@@ -443,6 +447,14 @@ fn validate_preset_form(
     {
         form.image_error = error.to_string();
     }
+    if let Err(err) = super::project_yaml_import::parse_repositories_text(&form.repositories) {
+        form.repositories_error = err;
+    }
+    if let Err(err) =
+        super::project_yaml_import::parse_environment_vars_text(&form.environment_vars)
+    {
+        form.environment_vars_error = err;
+    }
     (cpu, memory, disk, ttl)
 }
 
@@ -461,6 +473,22 @@ fn apply_preset_project_updates(
     };
     project_spec.install_command = form.install_command.clone();
     project_spec.startup_script = form.startup_script.clone();
+    if let Ok(repositories) =
+        super::project_yaml_import::parse_repositories_text(&form.repositories)
+        && (!repositories.is_empty() || !form.repositories.trim().is_empty())
+    {
+        project_spec.working_directory = match repositories.as_slice() {
+            [repo] => repo.destination.clone(),
+            _ => codewire_project::WORKSPACE_ROOT.to_owned(),
+        };
+        project_spec.repositories = repositories;
+    }
+    if let Ok(environment) =
+        super::project_yaml_import::parse_environment_vars_text(&form.environment_vars)
+        && (!environment.is_empty() || !form.environment_vars.trim().is_empty())
+    {
+        project_spec.environment = environment;
+    }
     project_spec.resources = ResourceSpec {
         cpu_millicores: cpu.and_then(|value| u32::try_from(value).ok()),
         memory_mib: memory.and_then(|value| u64::try_from(value).ok()),
@@ -487,6 +515,8 @@ fn preset_form_has_errors(form: &PresetFormView) -> bool {
         || !form.memory_error.is_empty()
         || !form.disk_error.is_empty()
         || !form.ttl_error.is_empty()
+        || !form.repositories_error.is_empty()
+        || !form.environment_vars_error.is_empty()
         || !form.form_error.is_empty()
 }
 

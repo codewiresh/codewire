@@ -4,14 +4,14 @@
 //! from here, so each accepts and refuses the same input with the same words
 //! (`docs/journeys/ios-app.md` `ios-create`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use url::Url;
 
 use crate::{
     ApplicationPort, PROJECT_SCHEMA_VERSION, ProjectSpec, RepositorySpec, ResourceSpec,
-    validate_repository_destinations,
+    SkillSelection, validate_repository_destinations,
 };
 
 pub const MAX_REPOSITORIES: usize = 108;
@@ -42,6 +42,10 @@ pub struct CreateInput {
     /// The form said which previews it wants, so none means none, not the
     /// preset's.
     pub application_previews_explicit: bool,
+    /// Non-secret environment defaults (key -> value) imported or entered in the form.
+    pub environment: BTreeMap<String, String>,
+    /// Declared repository skills (populated in PR 2).
+    pub skills: Vec<SkillSelection>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -389,6 +393,8 @@ impl CreateInput {
             working_directory,
             install_command: self.install_command.clone(),
             startup_script: self.startup_script.clone(),
+            environment: self.environment.clone(),
+            skills: self.skills.clone(),
             application_ports: ports,
             resources: ResourceSpec {
                 // The bounds above keep each value positive.

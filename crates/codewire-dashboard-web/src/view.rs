@@ -2548,6 +2548,8 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) repositories: Vec<EnvironmentRepositoryFormRow>,
     pub(crate) install_command: String,
     pub(crate) startup_script: String,
+    pub(crate) environment_vars: String,
+    pub(crate) environment_vars_error: String,
     pub(crate) cpu: String,
     pub(crate) memory: String,
     pub(crate) disk: String,
@@ -3703,6 +3705,8 @@ pub(crate) struct PresetFormView {
     pub(crate) ttl: String,
     pub(crate) install_command: String,
     pub(crate) startup_script: String,
+    pub(crate) repositories: String,
+    pub(crate) environment_vars: String,
     pub(crate) name_error: String,
     pub(crate) slug_error: String,
     pub(crate) image_error: String,
@@ -3710,6 +3714,8 @@ pub(crate) struct PresetFormView {
     pub(crate) memory_error: String,
     pub(crate) disk_error: String,
     pub(crate) ttl_error: String,
+    pub(crate) repositories_error: String,
+    pub(crate) environment_vars_error: String,
     pub(crate) form_error: String,
     pub(crate) expanded: bool,
 }
@@ -3765,6 +3771,10 @@ pub(crate) struct PresetCreateSubmission {
     pub(crate) install_command: String,
     #[serde(default)]
     pub(crate) startup_script: String,
+    #[serde(default)]
+    pub(crate) repositories: String,
+    #[serde(default)]
+    pub(crate) environment_vars: String,
 }
 
 #[derive(Deserialize)]
@@ -3788,6 +3798,10 @@ pub(crate) struct PresetUpdateSubmission {
     pub(crate) install_command: String,
     #[serde(default)]
     pub(crate) startup_script: String,
+    #[serde(default)]
+    pub(crate) repositories: String,
+    #[serde(default)]
+    pub(crate) environment_vars: String,
 }
 
 #[derive(Debug, Deserialize)]

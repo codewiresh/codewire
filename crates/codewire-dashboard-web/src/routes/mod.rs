@@ -38,6 +38,7 @@ mod personal_api_keys;
 mod personal_secrets;
 pub(crate) mod preferences;
 mod presets;
+pub(crate) mod project_yaml_import;
 mod public;
 pub(crate) mod sandbox_audit;
 mod sandbox_checkpoints;
@@ -953,6 +954,11 @@ fn sandbox_list_routes() -> Router<AppState> {
         .route(
             "/{slug}/_fragments/github-repositories",
             post(github_repositories::repositories),
+        )
+        .route(
+            "/{slug}/_fragments/repository-project-yaml",
+            post(project_yaml_import::preview)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
         )
         .route(
             "/{slug}/_fragments/create-draft",

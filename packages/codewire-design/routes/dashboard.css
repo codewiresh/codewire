@@ -352,3 +352,38 @@
 .cw-trust-report .cw-alert p + p {
   margin-top: var(--space-1);
 }
+
+.cw-yaml-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-hover);
+  font-size: var(--text-small);
+  line-height: var(--leading-ui);
+}
+.cw-yaml-banner[hidden] { display: none; }
+.cw-yaml-banner-copy {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-0-5);
+}
+.cw-yaml-banner-title { color: var(--fg-primary); }
+.cw-yaml-banner-meta {
+  color: var(--fg-secondary);
+  font-size: var(--text-micro);
+}
+.cw-yaml-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+}
+.cw-yaml-banner--error {
+  border-color: var(--destructive);
+  color: var(--destructive);
+}

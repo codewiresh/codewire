@@ -74,6 +74,22 @@ PROVIDER_REVOCATION_FAILURE_UNREADABLE: ProviderRevocationFailure
 PROVIDER_REVOCATION_FAILURE_EXPIRED: ProviderRevocationFailure
 PROVIDER_REVOCATION_FAILURE_NOT_READ: ProviderRevocationFailure
 
+class ReadGithubRepositoryProjectYamlRequest(_message.Message):
+    __slots__ = ("repository_full_name", "git_ref")
+    REPOSITORY_FULL_NAME_FIELD_NUMBER: _ClassVar[int]
+    GIT_REF_FIELD_NUMBER: _ClassVar[int]
+    repository_full_name: str
+    git_ref: str
+    def __init__(self, repository_full_name: _Optional[str] = ..., git_ref: _Optional[str] = ...) -> None: ...
+
+class ReadGithubRepositoryProjectYamlResponse(_message.Message):
+    __slots__ = ("found", "yaml_bytes")
+    FOUND_FIELD_NUMBER: _ClassVar[int]
+    YAML_BYTES_FIELD_NUMBER: _ClassVar[int]
+    found: bool
+    yaml_bytes: bytes
+    def __init__(self, found: bool = ..., yaml_bytes: _Optional[bytes] = ...) -> None: ...
+
 class ListGithubPendingPermissionsRequest(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...

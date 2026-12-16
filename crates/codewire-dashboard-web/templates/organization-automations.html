@@ -117,6 +117,20 @@
                 {% if !page.create.image_error.is_empty() %}<p class="cw-field-error" id="automation-image-error" role="alert">{{ page.create.image_error }}</p>{% endif %}
                 <p class="cw-field-help" id="automation-image-help">Leave blank to use the default Codewire workspace image (or the selected preset's image), or enter a custom OCI image reference (for example, <code>python:3.12-slim</code> or <code>ghcr.io/org/image:tag</code>). Private registry images use registry credentials from your Credential profile (<a href="/settings/credentials/">manage registry credentials</a>).</p>
               </div>
+              <details class="cw-disclosure" data-automation-sandbox-config{% if page.create.has_custom_sandbox_config() %} open{% endif %}>
+                <summary>Sandbox configuration</summary>
+                <div class="cw-stack">
+                  <div class="cw-field" data-codewire-yaml-container data-codewire-yaml-target="automation" data-codewire-yaml-url="/{{ organization.slug }}/_fragments/repository-project-yaml"><label class="cw-label" for="automation-repositories">Repositories</label><textarea class="cw-textarea cw-mono" id="automation-repositories" name="repositories" rows="2" placeholder="https://github.com/owner/repo main" data-codewire-yaml-repo>{{ page.create.repositories }}</textarea><div data-codewire-yaml-slot></div></div>
+                  <div class="cw-field-row">
+                    <div class="cw-field"><label class="cw-label" for="automation-cpu">CPU (millicores)</label><input class="cw-input" id="automation-cpu" name="cpu" type="number" min="100" value="{{ page.create.cpu }}" placeholder="default"></div>
+                    <div class="cw-field"><label class="cw-label" for="automation-memory">Memory (MiB)</label><input class="cw-input" id="automation-memory" name="memory" type="number" min="128" value="{{ page.create.memory }}" placeholder="default"></div>
+                    <div class="cw-field"><label class="cw-label" for="automation-disk">Disk (GiB)</label><input class="cw-input" id="automation-disk" name="disk" type="number" min="1" value="{{ page.create.disk }}" placeholder="default"></div>
+                  </div>
+                  <div class="cw-field"><label class="cw-label" for="automation-install">Install command</label><textarea class="cw-textarea cw-mono" id="automation-install" name="install_command" rows="2">{{ page.create.install_command }}</textarea></div>
+                  <div class="cw-field"><label class="cw-label" for="automation-startup">Startup script</label><textarea class="cw-textarea cw-mono" id="automation-startup" name="startup_script" rows="2">{{ page.create.startup_script }}</textarea></div>
+                  <div class="cw-field"><label class="cw-label" for="automation-env">Environment variables</label><textarea class="cw-textarea cw-mono" id="automation-env" name="environment_vars" rows="2" placeholder="KEY=VALUE (one per line)">{{ page.create.environment_vars }}</textarea></div>
+                </div>
+              </details>
               <div class="cw-field-row">
                 <div class="cw-field">
                   <label class="cw-label" for="automation-cadence">Repeat</label>

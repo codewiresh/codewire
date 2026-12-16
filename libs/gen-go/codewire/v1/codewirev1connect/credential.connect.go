@@ -50,6 +50,9 @@ const (
 	// GithubRepositoryServiceListGithubPendingPermissionsProcedure is the fully-qualified name of the
 	// GithubRepositoryService's ListGithubPendingPermissions RPC.
 	GithubRepositoryServiceListGithubPendingPermissionsProcedure = "/codewire.v1.GithubRepositoryService/ListGithubPendingPermissions"
+	// GithubRepositoryServiceReadGithubRepositoryProjectYamlProcedure is the fully-qualified name of
+	// the GithubRepositoryService's ReadGithubRepositoryProjectYaml RPC.
+	GithubRepositoryServiceReadGithubRepositoryProjectYamlProcedure = "/codewire.v1.GithubRepositoryService/ReadGithubRepositoryProjectYaml"
 	// CredentialMutationServiceEnrollCodexProcedure is the fully-qualified name of the
 	// CredentialMutationService's EnrollCodex RPC.
 	CredentialMutationServiceEnrollCodexProcedure = "/codewire.v1.CredentialMutationService/EnrollCodex"
@@ -236,6 +239,9 @@ type GithubRepositoryServiceClient interface {
 	// ListGithubRepositories. Like discovery, it may renew an expiring App
 	// token first. Answers login, installation ID and account kind only.
 	ListGithubPendingPermissions(context.Context, *connect.Request[v1.ListGithubPendingPermissionsRequest]) (*connect.Response[v1.ListGithubPendingPermissionsResponse], error)
+	// Reads a repository's root codewire.yaml using the authenticated owner's
+	// active GitHub connection, strictly bounded to regular files up to 256 KiB.
+	ReadGithubRepositoryProjectYaml(context.Context, *connect.Request[v1.ReadGithubRepositoryProjectYamlRequest]) (*connect.Response[v1.ReadGithubRepositoryProjectYamlResponse], error)
 }
 
 // NewGithubRepositoryServiceClient constructs a client for the codewire.v1.GithubRepositoryService
@@ -263,13 +269,21 @@ func NewGithubRepositoryServiceClient(httpClient connect.HTTPClient, baseURL str
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		readGithubRepositoryProjectYaml: connect.NewClient[v1.ReadGithubRepositoryProjectYamlRequest, v1.ReadGithubRepositoryProjectYamlResponse](
+			httpClient,
+			baseURL+GithubRepositoryServiceReadGithubRepositoryProjectYamlProcedure,
+			connect.WithSchema(githubRepositoryServiceMethods.ByName("ReadGithubRepositoryProjectYaml")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // githubRepositoryServiceClient implements GithubRepositoryServiceClient.
 type githubRepositoryServiceClient struct {
-	listGithubRepositories       *connect.Client[v1.ListGithubRepositoriesRequest, v1.ListGithubRepositoriesResponse]
-	listGithubPendingPermissions *connect.Client[v1.ListGithubPendingPermissionsRequest, v1.ListGithubPendingPermissionsResponse]
+	listGithubRepositories          *connect.Client[v1.ListGithubRepositoriesRequest, v1.ListGithubRepositoriesResponse]
+	listGithubPendingPermissions    *connect.Client[v1.ListGithubPendingPermissionsRequest, v1.ListGithubPendingPermissionsResponse]
+	readGithubRepositoryProjectYaml *connect.Client[v1.ReadGithubRepositoryProjectYamlRequest, v1.ReadGithubRepositoryProjectYamlResponse]
 }
 
 // ListGithubRepositories calls codewire.v1.GithubRepositoryService.ListGithubRepositories.
@@ -283,6 +297,12 @@ func (c *githubRepositoryServiceClient) ListGithubPendingPermissions(ctx context
 	return c.listGithubPendingPermissions.CallUnary(ctx, req)
 }
 
+// ReadGithubRepositoryProjectYaml calls
+// codewire.v1.GithubRepositoryService.ReadGithubRepositoryProjectYaml.
+func (c *githubRepositoryServiceClient) ReadGithubRepositoryProjectYaml(ctx context.Context, req *connect.Request[v1.ReadGithubRepositoryProjectYamlRequest]) (*connect.Response[v1.ReadGithubRepositoryProjectYamlResponse], error) {
+	return c.readGithubRepositoryProjectYaml.CallUnary(ctx, req)
+}
+
 // GithubRepositoryServiceHandler is an implementation of the codewire.v1.GithubRepositoryService
 // service.
 type GithubRepositoryServiceHandler interface {
@@ -293,6 +313,9 @@ type GithubRepositoryServiceHandler interface {
 	// ListGithubRepositories. Like discovery, it may renew an expiring App
 	// token first. Answers login, installation ID and account kind only.
 	ListGithubPendingPermissions(context.Context, *connect.Request[v1.ListGithubPendingPermissionsRequest]) (*connect.Response[v1.ListGithubPendingPermissionsResponse], error)
+	// Reads a repository's root codewire.yaml using the authenticated owner's
+	// active GitHub connection, strictly bounded to regular files up to 256 KiB.
+	ReadGithubRepositoryProjectYaml(context.Context, *connect.Request[v1.ReadGithubRepositoryProjectYamlRequest]) (*connect.Response[v1.ReadGithubRepositoryProjectYamlResponse], error)
 }
 
 // NewGithubRepositoryServiceHandler builds an HTTP handler from the service implementation. It
@@ -316,12 +339,21 @@ func NewGithubRepositoryServiceHandler(svc GithubRepositoryServiceHandler, opts 
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	githubRepositoryServiceReadGithubRepositoryProjectYamlHandler := connect.NewUnaryHandler(
+		GithubRepositoryServiceReadGithubRepositoryProjectYamlProcedure,
+		svc.ReadGithubRepositoryProjectYaml,
+		connect.WithSchema(githubRepositoryServiceMethods.ByName("ReadGithubRepositoryProjectYaml")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.GithubRepositoryService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case GithubRepositoryServiceListGithubRepositoriesProcedure:
 			githubRepositoryServiceListGithubRepositoriesHandler.ServeHTTP(w, r)
 		case GithubRepositoryServiceListGithubPendingPermissionsProcedure:
 			githubRepositoryServiceListGithubPendingPermissionsHandler.ServeHTTP(w, r)
+		case GithubRepositoryServiceReadGithubRepositoryProjectYamlProcedure:
+			githubRepositoryServiceReadGithubRepositoryProjectYamlHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -337,6 +369,10 @@ func (UnimplementedGithubRepositoryServiceHandler) ListGithubRepositories(contex
 
 func (UnimplementedGithubRepositoryServiceHandler) ListGithubPendingPermissions(context.Context, *connect.Request[v1.ListGithubPendingPermissionsRequest]) (*connect.Response[v1.ListGithubPendingPermissionsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.GithubRepositoryService.ListGithubPendingPermissions is not implemented"))
+}
+
+func (UnimplementedGithubRepositoryServiceHandler) ReadGithubRepositoryProjectYaml(context.Context, *connect.Request[v1.ReadGithubRepositoryProjectYamlRequest]) (*connect.Response[v1.ReadGithubRepositoryProjectYamlResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.GithubRepositoryService.ReadGithubRepositoryProjectYaml is not implemented"))
 }
 
 // CredentialMutationServiceClient is a client for the codewire.v1.CredentialMutationService

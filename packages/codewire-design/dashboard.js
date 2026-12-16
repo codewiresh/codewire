@@ -4577,3 +4577,346 @@ if (app) {
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();
 })();
+
+// Repository codewire.yaml auto-detection and quiet inline import across
+// Create Sandbox, Create Preset, and Create Automation.
+(() => {
+  "use strict";
+
+  const snapshots = new WeakMap();
+  const lastChecked = new WeakMap();
+  const timers = new WeakMap();
+
+  const setSelectValue = (select, value) => {
+    if (!(select instanceof HTMLSelectElement) || value == null || value === "") return;
+    const str = String(value);
+    const existing = Array.from(select.options).find((opt) => opt.value === str);
+    if (existing) {
+      select.value = str;
+    } else {
+      const option = document.createElement("option");
+      option.value = str;
+      option.textContent = str;
+      select.appendChild(option);
+      select.value = str;
+    }
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
+  const getFieldValue = (form, name) => {
+    const field = form.querySelector(`[name="${name}"]`);
+    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
+      return field.value;
+    }
+    return null;
+  };
+
+  const setFieldValue = (form, name, value) => {
+    const field = form.querySelector(`[name="${name}"]`);
+    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+      field.value = value == null ? "" : String(value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    } else if (field instanceof HTMLSelectElement) {
+      setSelectValue(field, value);
+    }
+  };
+
+  const formatEnvMap = (env) => {
+    if (!env || typeof env !== "object") return "";
+    return Object.entries(env)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n");
+  };
+
+  const formatRepoLines = (payload) => {
+    const lines = [];
+    const seen = new Set();
+    if (payload.repository) {
+      const primaryUrl = `https://github.com/${payload.repository}.git`;
+      const branch = payload.branch || "";
+      seen.add(primaryUrl.toLowerCase());
+      lines.push(branch ? `${primaryUrl} ${branch}` : primaryUrl);
+    }
+    if (Array.isArray(payload.repositories)) {
+      for (const repo of payload.repositories) {
+        if (!repo?.url) continue;
+        const key = String(repo.url).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const parts = [repo.url];
+        if (repo.branch) parts.push(repo.branch);
+        if (repo.mount_path) parts.push(repo.mount_path);
+        lines.push(parts.join(" "));
+      }
+    }
+    return lines.join("\n");
+  };
+
+  const captureSnapshot = (form, names) => {
+    const state = {};
+    for (const name of names) {
+      state[name] = getFieldValue(form, name);
+    }
+    snapshots.set(form, state);
+  };
+
+  const restoreSnapshot = (form) => {
+    const state = snapshots.get(form);
+    if (!state) return;
+    for (const [name, value] of Object.entries(state)) {
+      if (value !== null) setFieldValue(form, name, value);
+    }
+    snapshots.delete(form);
+  };
+
+  const applySandboxPayload = (form, payload) => {
+    captureSnapshot(form, ["image", "cpu", "memory", "disk", "install_command", "startup_script", "environment_vars"]);
+    if (payload.image) setFieldValue(form, "image", payload.image);
+    if (payload.cpu_millicores != null) setFieldValue(form, "cpu", payload.cpu_millicores);
+    if (payload.memory_mib != null) setFieldValue(form, "memory", payload.memory_mib);
+    if (payload.disk_gib != null) setFieldValue(form, "disk", payload.disk_gib);
+    if (payload.install_command) setFieldValue(form, "install_command", payload.install_command);
+    if (payload.startup_script) setFieldValue(form, "startup_script", payload.startup_script);
+    const envText = formatEnvMap(payload.environment);
+    if (envText) setFieldValue(form, "environment_vars", envText);
+
+    const addRepoBtn = form.querySelector("[data-add-repository]");
+    if (Array.isArray(payload.repositories) && payload.repositories.length > 0) {
+      const existingUrls = new Set(
+        Array.from(form.querySelectorAll('[name^="repo_url_"]'))
+          .map((input) => input.value.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      for (const repo of payload.repositories) {
+        if (!repo?.url || existingUrls.has(repo.url.trim().toLowerCase())) continue;
+        if (addRepoBtn instanceof HTMLButtonElement) addRepoBtn.click();
+        const rows = form.querySelectorAll("[data-repository-row]");
+        const lastRow = rows[rows.length - 1];
+        if (lastRow) {
+          const urlInput = lastRow.querySelector('[name^="repo_url_"]');
+          const branchInput = lastRow.querySelector('[name^="repo_branch_"]');
+          const mountInput = lastRow.querySelector('[name^="repo_mount_"]');
+          if (urlInput instanceof HTMLInputElement) urlInput.value = repo.url;
+          if (branchInput instanceof HTMLInputElement && repo.branch) branchInput.value = repo.branch;
+          if (mountInput instanceof HTMLInputElement && repo.mount_path) mountInput.value = repo.mount_path;
+          existingUrls.add(repo.url.trim().toLowerCase());
+        }
+      }
+    }
+
+    const addPortBtn = form.querySelector("[data-add-app-port]");
+    if (Array.isArray(payload.app_ports) && payload.app_ports.length > 0 && addPortBtn instanceof HTMLButtonElement) {
+      const existingPorts = new Set(
+        Array.from(form.querySelectorAll('[name^="app_port_"]'))
+          .map((input) => input.value.trim())
+          .filter(Boolean)
+      );
+      for (const port of payload.app_ports) {
+        const portStr = String(port.port || "");
+        if (!portStr || existingPorts.has(portStr)) continue;
+        addPortBtn.click();
+        const rows = form.querySelectorAll("[data-app-port-row]");
+        const lastRow = rows[rows.length - 1];
+        if (lastRow) {
+          const numInput = lastRow.querySelector('[name^="app_port_"]');
+          const labelInput = lastRow.querySelector('[name^="app_label_"]');
+          const accessSelect = lastRow.querySelector('[name^="app_access_"]');
+          if (numInput instanceof HTMLInputElement) numInput.value = portStr;
+          if (labelInput instanceof HTMLInputElement && port.label) labelInput.value = port.label;
+          if (accessSelect instanceof HTMLSelectElement && port.access) accessSelect.value = port.access;
+          existingPorts.add(portStr);
+        }
+      }
+    }
+
+    const runtimeDetails = form.querySelector("[data-create-runtime]");
+    if (runtimeDetails instanceof HTMLDetailsElement) runtimeDetails.open = true;
+  };
+
+  const applyPresetOrAutomationPayload = (form, payload, isAutomation) => {
+    captureSnapshot(form, ["image", "cpu", "memory", "disk", "install_command", "startup_script", "repositories", "environment_vars"]);
+    if (payload.image) setFieldValue(form, "image", payload.image);
+    if (payload.cpu_millicores != null) setFieldValue(form, "cpu", payload.cpu_millicores);
+    if (payload.memory_mib != null) setFieldValue(form, "memory", payload.memory_mib);
+    if (payload.disk_gib != null) setFieldValue(form, "disk", payload.disk_gib);
+    if (payload.install_command) setFieldValue(form, "install_command", payload.install_command);
+    if (payload.startup_script) setFieldValue(form, "startup_script", payload.startup_script);
+    const repoText = formatRepoLines(payload);
+    if (repoText) setFieldValue(form, "repositories", repoText);
+    const envText = formatEnvMap(payload.environment);
+    if (envText) setFieldValue(form, "environment_vars", envText);
+    if (isAutomation) {
+      const details = form.querySelector("[data-automation-sandbox-config]");
+      if (details instanceof HTMLDetailsElement) details.open = true;
+    }
+  };
+
+  const looksLikeGithubRepo = (value) => {
+    const trimmed = value.trim();
+    return /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+(\.git)?$/i.test(trimmed)
+      || /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(trimmed);
+  };
+
+  const resolveRepoAndBranch = (container, form) => {
+    const repoField = container.querySelector("[data-codewire-yaml-repo]");
+    if (repoField instanceof HTMLInputElement || repoField instanceof HTMLTextAreaElement) {
+      const firstLine = repoField.value.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#")) || "";
+      const parts = firstLine.split(/\s+/);
+      return { repositoryUrl: parts[0] || "", branch: parts[1] || "" };
+    }
+    const rows = Array.from(form.querySelectorAll("[data-repository-row]"));
+    for (const row of rows) {
+      const urlField = row.querySelector('[name^="repo_url_"]');
+      if (urlField instanceof HTMLInputElement && urlField.value.trim()) {
+        const branchField = row.querySelector('[name^="repo_branch_"]');
+        return {
+          repositoryUrl: urlField.value.trim(),
+          branch: branchField instanceof HTMLInputElement ? branchField.value.trim() : "",
+        };
+      }
+    }
+    return { repositoryUrl: "", branch: "" };
+  };
+
+  const checkProjectYaml = async (container) => {
+    const form = container.closest("form");
+    const slot = container.querySelector("[data-codewire-yaml-slot]");
+    const url = container.dataset.codewireYamlUrl || "";
+    const target = container.dataset.codewireYamlTarget || "sandbox";
+    if (!(form instanceof HTMLFormElement) || !(slot instanceof HTMLElement) || !url) return;
+    const { repositoryUrl, branch } = resolveRepoAndBranch(container, form);
+    if (!looksLikeGithubRepo(repositoryUrl)) {
+      lastChecked.delete(container);
+      slot.replaceChildren();
+      return;
+    }
+    const key = `${repositoryUrl}|${branch}`;
+    if (lastChecked.get(container) === key) return;
+    lastChecked.set(container, key);
+
+    const csrfField = form.querySelector('input[name="_csrf"]');
+    const csrf = csrfField instanceof HTMLInputElement ? csrfField.value : "";
+    try {
+      const body = new URLSearchParams();
+      body.set("_csrf", csrf);
+      body.set("repository_url", repositoryUrl);
+      body.set("branch", branch);
+      body.set("target", target);
+      const response = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "HX-Request": "true",
+        },
+        body: body.toString(),
+      });
+      if (lastChecked.get(container) !== key) return;
+      const parsed = new DOMParser().parseFromString(await response.text(), "text/html");
+      const preview = parsed.body.querySelector("[data-codewire-yaml-preview]");
+      if (preview && !preview.hasAttribute("hidden")) {
+        slot.replaceChildren(document.importNode(preview, true));
+      } else {
+        slot.replaceChildren();
+      }
+    } catch {
+      // Quietly omit when unavailable; user can still fill fields manually.
+    }
+  };
+
+  const scheduleCheck = (container) => {
+    const existing = timers.get(container);
+    if (existing) clearTimeout(existing);
+    timers.set(container, setTimeout(() => { void checkProjectYaml(container); }, 250));
+  };
+
+  const findContainerFor = (element) => {
+    const direct = element.closest("[data-codewire-yaml-container]");
+    if (direct instanceof HTMLElement) return direct;
+    const form = element.closest("form");
+    const nested = form?.querySelector("[data-codewire-yaml-container]");
+    return nested instanceof HTMLElement ? nested : null;
+  };
+
+  document.addEventListener("input", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (target.matches('[name^="repo_url_"], [name^="repo_branch_"], [data-codewire-yaml-repo]')) {
+      const container = findContainerFor(target);
+      if (container) scheduleCheck(container);
+    }
+  });
+
+  document.addEventListener("change", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (target.matches('[name^="repo_url_"], [name^="repo_branch_"], [data-codewire-yaml-repo]')) {
+      const container = findContainerFor(target);
+      if (container) scheduleCheck(container);
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+
+    // Picking a GitHub repo from the browser adds a repo row; schedule a quiet check.
+    if (target.closest("[data-github-repository]")) {
+      const container = findContainerFor(target);
+      if (container) scheduleCheck(container);
+      return;
+    }
+
+    const applyBtn = target.closest("[data-codewire-yaml-apply]");
+    if (applyBtn instanceof HTMLButtonElement) {
+      const form = applyBtn.closest("form");
+      const banner = applyBtn.closest("[data-codewire-yaml-preview]");
+      const raw = applyBtn.dataset.codewireYamlPayload || "";
+      const skipped = applyBtn.dataset.codewireYamlSkipped || "";
+      const kind = applyBtn.dataset.codewireYamlTarget || "sandbox";
+      if (!(form instanceof HTMLFormElement) || !(banner instanceof HTMLElement) || !raw) return;
+      try {
+        const payload = JSON.parse(raw);
+        if (kind === "preset") applyPresetOrAutomationPayload(form, payload, false);
+        else if (kind === "automation") applyPresetOrAutomationPayload(form, payload, true);
+        else applySandboxPayload(form, payload);
+
+        const copy = document.createElement("div");
+        copy.className = "cw-yaml-banner-copy";
+        const title = document.createElement("span");
+        title.className = "cw-yaml-banner-title";
+        title.textContent = "Imported settings from codewire.yaml. Review below before saving.";
+        copy.appendChild(title);
+        if (skipped) {
+          const meta = document.createElement("span");
+          meta.className = "cw-yaml-banner-meta";
+          meta.textContent = `Skipped local-only keys: ${skipped}`;
+          copy.appendChild(meta);
+        }
+        const actions = document.createElement("div");
+        actions.className = "cw-yaml-banner-actions";
+        const undo = document.createElement("button");
+        undo.className = "cw-button cw-button--ghost cw-button--small";
+        undo.type = "button";
+        undo.textContent = "Undo";
+        undo.setAttribute("data-codewire-yaml-undo", "");
+        actions.appendChild(undo);
+        banner.replaceChildren(copy, actions);
+      } catch {
+        // Malformed payload is ignored safely.
+      }
+      return;
+    }
+
+    const undoBtn = target.closest("[data-codewire-yaml-undo]");
+    if (undoBtn instanceof HTMLButtonElement) {
+      const form = undoBtn.closest("form");
+      const container = findContainerFor(undoBtn);
+      if (form instanceof HTMLFormElement) restoreSnapshot(form);
+      if (container) {
+        lastChecked.delete(container);
+        void checkProjectYaml(container);
+      }
+    }
+  });
+})();

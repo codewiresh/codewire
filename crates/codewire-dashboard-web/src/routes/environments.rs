@@ -169,6 +169,8 @@ struct EnvironmentSubmission {
     csrf: String,
     draft_id: String,
     input: CreateInput,
+    environment_vars_raw: String,
+    environment_vars_error: Option<String>,
     network_policy: String,
     mesh_network_selection: String,
     mesh_network_custom: String,
@@ -299,9 +301,18 @@ impl EnvironmentSubmission {
             None
         };
 
+        let environment_vars_raw = take(&mut values, "environment_vars");
+        let (environment, environment_vars_error) =
+            match super::project_yaml_import::parse_environment_vars_text(&environment_vars_raw) {
+                Ok(env) => (env, None),
+                Err(err) => (BTreeMap::new(), Some(err)),
+            };
+
         Ok(Self {
             csrf: take(&mut values, "_csrf"),
             draft_id: take(&mut values, "creation_draft"),
+            environment_vars_raw,
+            environment_vars_error,
             network_policy: take(&mut values, "network_policy"),
             mesh_network_selection: take(&mut values, "mesh_network_selection"),
             mesh_network_custom: take(&mut values, "mesh_network_custom"),
@@ -330,6 +341,8 @@ impl EnvironmentSubmission {
                 app_ports: app_ports.into_values().collect(),
                 application_previews_explicit: take(&mut values, "application_previews_explicit")
                     == "true",
+                environment,
+                skills: Vec::new(),
             },
             agent_secret_supplied,
             sources: crate::environment_source_forms::SourceSubmission::parse(bytes),
@@ -382,6 +395,8 @@ impl EnvironmentSubmission {
             repositories: repository_rows(&input.repositories),
             install_command: input.install_command.clone(),
             startup_script: input.startup_script.clone(),
+            environment_vars: self.environment_vars_raw.clone(),
+            environment_vars_error: String::new(),
             cpu: input.cpu.trim().to_owned(),
             memory: input.memory.trim().to_owned(),
             disk: input.disk.trim().to_owned(),
@@ -471,6 +486,10 @@ impl EnvironmentSubmission {
         require_sources: bool,
     ) -> Option<CreateEnvironmentRequest> {
         let mut project_invalid = false;
+        if let Some(error) = &self.environment_vars_error {
+            form.environment_vars_error = error.clone();
+            project_invalid = true;
+        }
         let draft = match self
             .input
             .draft_with_tiers(form.confidential_available, form.gvisor_available)
@@ -2578,6 +2597,8 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         }],
         install_command: String::new(),
         startup_script: String::new(),
+        environment_vars: String::new(),
+        environment_vars_error: String::new(),
         // The platform default size matching the default warm-pool shape so a
         // dashboard create can start warm.
         cpu: codewire_project::compute_defaults::CLOUD_DEFAULT_CPU_MILLICORES.to_string(),

@@ -78,6 +78,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.CredentialService/GetCredential", NeverKey),
     ("/codewire.v1.GithubRepositoryService/ListGithubRepositories", NeverKey),
     ("/codewire.v1.GithubRepositoryService/ListGithubPendingPermissions", NeverKey),
+    ("/codewire.v1.GithubRepositoryService/ReadGithubRepositoryProjectYaml", NeverKey),
     ("/codewire.v1.CredentialMutationService/EnrollCodex", NeverKey),
     ("/codewire.v1.CredentialMutationService/EnrollGithub", NeverKey),
     ("/codewire.v1.CredentialMutationService/CompleteGithubAppAuthorization", NeverKey),

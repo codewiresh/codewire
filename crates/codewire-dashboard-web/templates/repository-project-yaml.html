@@ -1,0 +1,25 @@
+{% if !error.is_empty() %}
+<div class="cw-yaml-banner cw-yaml-banner--error" data-codewire-yaml-preview role="alert">
+  <span class="cw-yaml-banner-title">{{ error }}</span>
+</div>
+{% else if found %}
+  {% if let Some(preview) = preview %}
+    {% if preview.has_importable_fields() %}
+<div class="cw-yaml-banner" data-codewire-yaml-preview role="status">
+  <div class="cw-yaml-banner-copy">
+    <span class="cw-yaml-banner-title">Found <code>codewire.yaml</code> in <code>{{ preview.repository }}</code>. Import its settings?</span>
+    {% if !summary.is_empty() %}<span class="cw-yaml-banner-meta">{{ summary }}</span>{% endif %}
+  </div>
+  <div class="cw-yaml-banner-actions">
+    <button class="cw-button cw-button--small" type="button" data-codewire-yaml-apply data-codewire-yaml-target="{{ target }}" data-codewire-yaml-payload="{{ payload_json }}" data-codewire-yaml-skipped="{{ skipped_summary }}">Import</button>
+  </div>
+</div>
+    {% else %}
+<div data-codewire-yaml-preview hidden></div>
+    {% endif %}
+  {% else %}
+<div data-codewire-yaml-preview hidden></div>
+  {% endif %}
+{% else %}
+<div data-codewire-yaml-preview hidden></div>
+{% endif %}

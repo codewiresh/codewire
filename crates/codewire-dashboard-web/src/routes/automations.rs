@@ -83,6 +83,20 @@ pub(super) struct CreateSubmission {
     local_time: String,
     #[serde(default = "default_timezone")]
     timezone: String,
+    #[serde(default)]
+    repositories: String,
+    #[serde(default)]
+    cpu: String,
+    #[serde(default)]
+    memory: String,
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    install_command: String,
+    #[serde(default)]
+    startup_script: String,
+    #[serde(default)]
+    environment_vars: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +163,13 @@ pub(crate) struct CreateAutomationForm {
     pub(crate) weekday: String,
     pub(crate) local_time: String,
     pub(crate) timezone: String,
+    pub(crate) repositories: String,
+    pub(crate) cpu: String,
+    pub(crate) memory: String,
+    pub(crate) disk: String,
+    pub(crate) install_command: String,
+    pub(crate) startup_script: String,
+    pub(crate) environment_vars: String,
     pub(crate) error: String,
 }
 
@@ -167,6 +188,13 @@ impl Default for CreateAutomationForm {
             weekday: "1".to_owned(),
             local_time: default_local_time(),
             timezone: default_timezone(),
+            repositories: String::new(),
+            cpu: String::new(),
+            memory: String::new(),
+            disk: String::new(),
+            install_command: String::new(),
+            startup_script: String::new(),
+            environment_vars: String::new(),
             error: String::new(),
         }
     }
@@ -188,6 +216,18 @@ impl EditAutomationForm {
             image_error: String::new(),
             error: String::new(),
         }
+    }
+}
+
+impl CreateAutomationForm {
+    pub(crate) fn has_custom_sandbox_config(&self) -> bool {
+        !self.repositories.trim().is_empty()
+            || !self.cpu.trim().is_empty()
+            || !self.memory.trim().is_empty()
+            || !self.disk.trim().is_empty()
+            || !self.install_command.trim().is_empty()
+            || !self.startup_script.trim().is_empty()
+            || !self.environment_vars.trim().is_empty()
     }
 }
 
@@ -300,6 +340,66 @@ fn parse_weekday(cadence: AutomationCadence, raw: &str) -> Result<Option<i32>, &
         .filter(|day| (0..=6).contains(day))
         .ok_or("Choose a day of the week.")?;
     Ok(Some(parsed))
+}
+
+fn build_automation_project_spec(
+    form: &CreateAutomationForm,
+) -> Result<Option<codewire_project::ProjectSpec>, String> {
+    if !form.has_custom_sandbox_config() {
+        return Ok(None);
+    }
+    let repositories = super::project_yaml_import::parse_repositories_text(&form.repositories)?;
+    let environment =
+        super::project_yaml_import::parse_environment_vars_text(&form.environment_vars)?;
+    let parse_opt_u32 = |raw: &str, label: &str| -> Result<Option<u32>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        trimmed
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v > 0)
+            .map(Some)
+            .ok_or_else(|| format!("{label} must be a positive whole number."))
+    };
+    let parse_opt_u64 = |raw: &str, label: &str| -> Result<Option<u64>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .map(Some)
+            .ok_or_else(|| format!("{label} must be a positive whole number."))
+    };
+    let cpu_millicores = parse_opt_u32(&form.cpu, "CPU")?;
+    let memory_mib = parse_opt_u64(&form.memory, "Memory")?;
+    let disk_gib = parse_opt_u64(&form.disk, "Disk")?;
+    let working_directory = match repositories.as_slice() {
+        [repo] => repo.destination.clone(),
+        _ => codewire_project::WORKSPACE_ROOT.to_owned(),
+    };
+    let spec = codewire_project::ProjectSpec {
+        schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
+        image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
+        repositories,
+        working_directory,
+        install_command: form.install_command.clone(),
+        startup_script: form.startup_script.clone(),
+        environment,
+        resources: codewire_project::ResourceSpec {
+            cpu_millicores,
+            memory_mib,
+            disk_gib,
+        },
+        ..codewire_project::ProjectSpec::default()
+    };
+    spec.validate()
+        .map_err(|err| format!("Sandbox configuration is invalid: {err}"))?;
+    Ok(Some(spec))
 }
 
 fn refusal_message(error: &ConnectError) -> String {
@@ -452,6 +552,13 @@ pub(super) async fn create(
         weekday: submission.weekday.trim().to_owned(),
         local_time: submission.local_time.trim().to_owned(),
         timezone: submission.timezone.trim().to_owned(),
+        repositories: submission.repositories.clone(),
+        cpu: submission.cpu.trim().to_owned(),
+        memory: submission.memory.trim().to_owned(),
+        disk: submission.disk.trim().to_owned(),
+        install_command: submission.install_command.clone(),
+        startup_script: submission.startup_script.clone(),
+        environment_vars: submission.environment_vars.clone(),
         error: String::new(),
     };
 
@@ -520,33 +627,56 @@ pub(super) async fn create(
         .await;
     }
 
-    let project_spec = if form.image.is_empty() {
-        None
-    } else {
-        let mut spec = if !form.preset_id.is_empty() {
-            match secrets_presets_connect::preset_project_spec(
+    let mut project_spec = match build_automation_project_spec(&form) {
+        Ok(spec) => spec,
+        Err(message) => {
+            form.error = message;
+            return render_list(
                 &state,
-                cookie.clone(),
-                organization.id.clone(),
-                form.preset_id.clone(),
+                &headers,
+                &dashboard,
+                &organization,
+                cookie,
+                ("", ""),
+                form,
             )
-            .await
-            {
-                Ok(spec) => spec,
-                Err(_) => codewire_project::ProjectSpec {
-                    schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
-                    ..Default::default()
-                },
+            .await;
+        }
+    };
+    if !form.image.is_empty() {
+        let spec = match project_spec.take() {
+            Some(mut spec) => {
+                spec.image = form.image.clone();
+                spec
             }
-        } else {
-            codewire_project::ProjectSpec {
-                schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
-                ..Default::default()
+            None => {
+                let mut spec = if !form.preset_id.is_empty() {
+                    match secrets_presets_connect::preset_project_spec(
+                        &state,
+                        cookie.clone(),
+                        organization.id.clone(),
+                        form.preset_id.clone(),
+                    )
+                    .await
+                    {
+                        Ok(spec) => spec,
+                        Err(_) => codewire_project::ProjectSpec {
+                            schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
+                            ..Default::default()
+                        },
+                    }
+                } else {
+                    codewire_project::ProjectSpec {
+                        schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
+                        ..Default::default()
+                    }
+                };
+                spec.image = form.image.clone();
+                spec
             }
         };
-        spec.image = form.image.clone();
-        Some(spec)
-    };
+        project_spec = Some(spec);
+    }
 
     let input = CreateAutomationInput {
         name: form.name.clone(),

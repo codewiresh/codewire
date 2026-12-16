@@ -61,6 +61,13 @@ class CredentialFixture:
             pb.GithubAppPendingPermissions(account="unknown", installation_id=1),
         ])
 
+    def read_github_repository_project_yaml(self, request, ctx):
+        self.record("ReadGithubRepositoryProjectYaml", request, ctx)
+        return pb.ReadGithubRepositoryProjectYamlResponse(
+            found=True,
+            yaml_bytes=b"version: 1\ninstall_command: bun install\n",
+        )
+
     def get_credential(self, request, ctx):
         self.record("GetCredential", request, ctx)
         if request.credential_id == "missing":

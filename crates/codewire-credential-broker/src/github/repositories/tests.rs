@@ -310,3 +310,152 @@ async fn discovery_rejects_encoded_or_oversized_bodies_without_decoding_them() {
     ));
     assert_eq!(oversized.polls.load(Ordering::SeqCst), 1);
 }
+
+struct ContentUpstream {
+    expected_path: String,
+    expected_query: Option<String>,
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
+#[async_trait]
+impl BrokerUpstreamTransport for ContentUpstream {
+    async fn execute(
+        &self,
+        request: BrokerUpstreamRequest,
+    ) -> Result<BrokerUpstreamResponse, BrokerUpstreamError> {
+        let (method, target, headers, body) = request.into_parts();
+        assert_eq!(method, Method::GET);
+        assert_eq!(
+            target.origin().ascii_serialization(),
+            "https://api.github.com"
+        );
+        assert_eq!(target.path(), self.expected_path);
+        assert_eq!(target.query(), self.expected_query.as_deref());
+        assert_eq!(
+            headers
+                .get(http::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!(
+                "Bearer {}",
+                std::str::from_utf8(crate::http_test_support::TOKEN).unwrap()
+            )
+        );
+        assert!(body.is_empty());
+        let resp_body = self.body.clone();
+        Ok(BrokerUpstreamResponse::new(
+            self.status,
+            HeaderMap::from_iter([(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )]),
+            Box::pin(futures::stream::once(
+                async move { Ok(Bytes::from(resp_body)) },
+            )),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn read_project_yaml_decodes_regular_file_and_passes_ref() {
+    let yaml = b"version: 1\ninstall_command: bun install\n";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(yaml);
+    let upstream = ContentUpstream {
+        expected_path: "/repos/acme/app/contents/codewire.yaml".to_owned(),
+        expected_query: Some("ref=feature%2Fyaml".to_owned()),
+        status: StatusCode::OK,
+        body: serde_json::to_vec(&json!({
+            "type": "file",
+            "size": yaml.len(),
+            "encoding": "base64",
+            "content": format!("{encoded}\n"),
+        }))
+        .unwrap(),
+    };
+    let result = read_project_yaml(&upstream, lease(), "acme", "app", Some("feature/yaml"))
+        .await
+        .unwrap();
+    assert_eq!(result.as_deref(), Some(yaml.as_slice()));
+}
+
+#[tokio::test]
+async fn read_project_yaml_returns_none_on_404_and_rejects_symlinks_oversize_and_bad_inputs() {
+    let missing = ContentUpstream {
+        expected_path: "/repos/acme/app/contents/codewire.yaml".to_owned(),
+        expected_query: None,
+        status: StatusCode::NOT_FOUND,
+        body: b"{}".to_vec(),
+    };
+    assert_eq!(
+        read_project_yaml(&missing, lease(), "acme", "app", None)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let symlink = ContentUpstream {
+        expected_path: "/repos/acme/app/contents/codewire.yaml".to_owned(),
+        expected_query: None,
+        status: StatusCode::OK,
+        body: serde_json::to_vec(&json!({
+            "type": "symlink",
+            "size": 10,
+            "encoding": "base64",
+            "content": base64::engine::general_purpose::STANDARD.encode(b"version: 1"),
+        }))
+        .unwrap(),
+    };
+    assert_eq!(
+        read_project_yaml(&symlink, lease(), "acme", "app", None).await,
+        Err(RepositoryDiscoveryError::InvalidResponse)
+    );
+
+    let oversized = ContentUpstream {
+        expected_path: "/repos/acme/app/contents/codewire.yaml".to_owned(),
+        expected_query: None,
+        status: StatusCode::OK,
+        body: serde_json::to_vec(&json!({
+            "type": "file",
+            "size": MAX_PROJECT_YAML_BYTES + 1,
+            "encoding": "base64",
+            "content": "",
+        }))
+        .unwrap(),
+    };
+    assert_eq!(
+        read_project_yaml(&oversized, lease(), "acme", "app", None).await,
+        Err(RepositoryDiscoveryError::InvalidResponse)
+    );
+
+    let leaked_token = ContentUpstream {
+        expected_path: "/repos/acme/app/contents/codewire.yaml".to_owned(),
+        expected_query: None,
+        status: StatusCode::OK,
+        body: serde_json::to_vec(&json!({
+            "type": "file",
+            "size": crate::http_test_support::TOKEN.len(),
+            "encoding": "base64",
+            "content": base64::engine::general_purpose::STANDARD.encode(crate::http_test_support::TOKEN),
+        }))
+        .unwrap(),
+    };
+    assert_eq!(
+        read_project_yaml(&leaked_token, lease(), "acme", "app", None).await,
+        Err(RepositoryDiscoveryError::InvalidResponse)
+    );
+
+    assert_eq!(
+        read_project_yaml(&missing, lease(), "../bad", "app", None).await,
+        Err(RepositoryDiscoveryError::InvalidRequest)
+    );
+    assert_eq!(
+        read_project_yaml(&missing, lease(), "acme", "..", None).await,
+        Err(RepositoryDiscoveryError::InvalidRequest)
+    );
+    assert_eq!(
+        read_project_yaml(&missing, lease(), "acme", "app", Some("main..evil")).await,
+        Err(RepositoryDiscoveryError::InvalidRequest)
+    );
+}

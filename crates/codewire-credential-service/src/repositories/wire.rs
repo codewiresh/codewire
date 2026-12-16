@@ -3,7 +3,8 @@ use std::sync::Arc;
 use codewire_proto::codewire::v1::{
     GithubRepositoryService, ListGithubPendingPermissionsRequest,
     ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest,
-    ListGithubRepositoriesResponse,
+    ListGithubRepositoriesResponse, ReadGithubRepositoryProjectYamlRequest,
+    ReadGithubRepositoryProjectYamlResponse,
 };
 use codewire_server_core::connect::{credential_mutation_authority, wire_error};
 use codewire_server_core::connect_error::{
@@ -46,6 +47,20 @@ impl GithubRepositoryService for Service {
         let result = self
             .owner
             .pending_permissions(authority)
+            .await
+            .map_err(error)?;
+        Ok(connectrpc::Response::new(result).with_header("cache-control", "private, no-store"))
+    }
+
+    async fn read_github_repository_project_yaml(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ReadGithubRepositoryProjectYamlRequest>,
+    ) -> ServiceResult<ReadGithubRepositoryProjectYamlResponse> {
+        let authority = credential_mutation_authority(&ctx)?.clone();
+        let result = self
+            .owner
+            .read_project_yaml(authority, request.to_owned_message())
             .await
             .map_err(error)?;
         Ok(connectrpc::Response::new(result).with_header("cache-control", "private, no-store"))
