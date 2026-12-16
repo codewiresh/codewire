@@ -1256,6 +1256,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         },
         stop_reason: lifecycle::stop_reason_name(&environment.stop_reason),
         idle_stop_seconds: environment.idle_stop_seconds,
+        idle_stop_at: environment.idle_stop_at.as_option().map(|ts| ts.seconds),
         suspended,
         suspended_at,
         hibernated: state == "stopped" && environment.hibernated_at.as_option().is_some(),

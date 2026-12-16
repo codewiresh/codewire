@@ -129,6 +129,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(60, "spawn_max_children", ZERO),
     // Execution region is hosted-only; a local VM runs on this host (#7668).
     field(61, "region", ZERO),
+    // A local VM never stops itself for being idle, so never sets a pre-stop warning (#6109).
+    field(62, "idle_stop_at", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

@@ -21,7 +21,7 @@ observed on Dev; none of the others is observed yet.
 | A node drained or under pressure | R18, R19 | the notice, after the fact only | `reboot-restart-notice` ([node-reboot.md](node-reboot.md)) | #6097 (no notice beforehand) |
 | A release or a credential change restarts the Sandbox | R5–R9 | a notice blaming "credentials or settings" | `interrupt-release-keeps-pod`, below | #6095, #6093, #6105 |
 | The daemon restarts in place | R30, D12 | sessions end `Interrupted`; no restart is recorded | `interrupt-daemon-restart`, below | #6096 |
-| Idle stop | S1, D13 | `stopped (idle)`, after the fact | `idle-stop-stops` ([idle-stop.md](idle-stop.md)) | #6109 (no warning beforehand) |
+| Idle stop | S1, D13 | pre-stop warning in attached CLI sessions and the dashboard (`#6109`, not yet observed), then `stopped (idle)` | `idle-stop-stops`, `idle-stop-warning` ([idle-stop.md](idle-stop.md)) | #6109 (Dev walk pending) |
 | A member stops or deletes it | S2, S3 | the person who did it | `sandbox-stop-start` ([cloud-sandbox.md](cloud-sandbox.md)) | none |
 | TTL deletion | S4 | the deadline; no warning reaches the user | `interrupt-ttl-delete`, below | #4366 |
 | The credit stop | S5, S6 | the owner's emails beforehand; nothing at the stop | `interrupt-credit-stop`, below | #6108 |

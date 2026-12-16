@@ -68,9 +68,18 @@ The Sandbox is active in any minute in which one of these happens:
   from anyone, a login over SSH, and a new tailnet connection. A public
   preview's visitors keep its Sandbox up, scanners included, and its owner
   pays for that time (owner, 2026-11-19: "any traffic counts").
+- **Desktop use:** interactive use of the graphical desktop counts as activity
+  (#6109). On the dashboard desktop viewer (`codewire.desktop-stream.v1`),
+  binary frames sent from the viewer to the desktop (pointer, keyboard,
+  clipboard and framebuffer requests) record activity in
+  `environments.last_activity_at` at most once a minute. Over `cw desktop`,
+  traffic on the forwarded SSH channel already counts as SSH channel activity.
+  An open, untouched desktop tab exchanging only the 30-second WebSocket
+  keepalive pings does not count.
 
 These don't count: an attached terminal or SSH connection with no input or
-output, an open preview tab that makes no requests, listing sessions,
+output, an open desktop tab with no viewer input (only keepalive pings), an
+open preview tab that makes no requests, listing sessions,
 reading logs, the dashboard showing the Sandbox, orchestration's own access
 check, and traffic the Sandbox sends out, so an app polling the internet
 still lets it stop. An idle shell or a forgotten tab therefore doesn't keep
@@ -94,6 +103,8 @@ the Sandbox or its agent is doing.
 | A managed agent's turn | the agent driver in the Sandbox, as session output the daemon carries | the same last active minute, once a minute while the turn runs, for at most 24 hours of one turn |
 | A message's delivery, or a `cw` runtime request | orchestration, which admits and completes them | in flight: its open row in `environment_platform_agent_requests` or `environment_cw_runtime_requests`; finished: `environments.last_activity_at`, set at completion |
 | A preview request, from anyone | orchestration's preview proxy | `environments.last_activity_at`, at most once a minute per Sandbox |
+| Desktop viewer input (dashboard `desktop-stream`) | orchestration's desktop stream relay | `environments.last_activity_at`, at most once a minute per Sandbox (binary viewer frames only; 30 s keepalive pings excluded) |
+| Desktop viewer traffic (`cw desktop`) | the daemon's SSH channel | the daemon's last active minute |
 
 A start sets `environments.last_activity_at` too.
 
@@ -129,6 +140,22 @@ also stops Sandboxes that run out of credit.
   up until a start updates its daemon. The worker asks for the guest's CPU
   only when the deployment's `SANDBOX_RUNTIME_PROFILE` is `commodity` or
   `confidential`.
+- **Pre-stop warning (#6109):** before stopping a running Sandbox, the worker
+  enters a warning window of `clamp(idle_stop_seconds / 5, 60s, 300s)` (1
+  minute for a 5-minute timeout, scaling up to 5 minutes for timeouts of 25
+  minutes or longer). Once the Sandbox's activity (after checking the daemon's
+  `GetActivity`) falls inside the warning window and no warning is active for
+  the current idle stretch:
+  - orchestration records the projected stop time in
+    `environments.idle_stop_at` (exposed on `Environment.idle_stop_at`), which
+    shows a warning banner on the dashboard's Sandbox page;
+  - for a non-suspended Sandbox, orchestration calls `NotifyIdleStopWarning` on
+    the daemon (best-effort; `UNIMPLEMENTED` from an older daemon is ignored),
+    which prints a `[cw]` warning line into every attached interactive PTY
+    session without advancing the daemon's activity clock.
+  - Any subsequent activity, start, or stop clears `environments.idle_stop_at`,
+    removing the dashboard banner and arming the warning again for the next
+    idle stretch.
 - **One conditional update** stops it: desired state `stopped` and stop
   reason `idle`, where the desired state is still `started`, the
   `last_activity_at` is still the value it read, and no request has opened
@@ -439,7 +466,10 @@ into a Sandbox adds its row.
 - **`cw info`** prints them, with the time it stopped. **Connecting** to it
   with `cw shell`, `cw attach`, `cw run` or `ssh` refuses with them. A
   person's stop keeps today's message.
-- **The dashboard:** the state pill reads **Stopped**, as for any stop. The
+- **The dashboard:** while a running Sandbox is in its pre-stop warning window,
+  a warning banner appears above the terminal saying when it will stop due to
+  inactivity and that typing or running a command keeps it running. Once
+  stopped, the state pill reads **Stopped**, as for any stop. The
   Sandbox's page says, by **Start**: "Stopped after 6 hours idle. Files are
   kept."
 

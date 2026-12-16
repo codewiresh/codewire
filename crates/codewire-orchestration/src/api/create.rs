@@ -1553,6 +1553,7 @@ fn build_plain_inserted_environment(
         error_code: None,
         stop_reason: None,
         idle_stop_seconds,
+        idle_stop_at: None,
         idle_suspend_seconds,
         suspended_at: None,
         idle_hibernate_seconds,

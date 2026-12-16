@@ -946,6 +946,49 @@ impl SessionEngine {
         prune_session_records_preserving(&self.inner, MAX_SESSION_RECORDS - 1, true, parent).await
     }
 
+    /// Best-effort pre-stop warning written to every attached interactive PTY
+    /// session without advancing the daemon's activity clock (#6109).
+    pub async fn notify_idle_stop_warning(&self, remaining_seconds: u32) -> u32 {
+        let handles: Vec<Arc<SessionHandle>> =
+            lock(&self.inner.sessions).values().cloned().collect();
+        let line = format_idle_stop_warning(remaining_seconds);
+        let mut notified = 0_u32;
+        for handle in handles {
+            if handle.desktop || handle.browser {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if handle
+                .platform_managed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                continue;
+            }
+            if !lock(&handle.presence).has_attachments() {
+                continue;
+            }
+            let eligible = {
+                let metadata = handle.metadata.lock().await;
+                metadata.pty && metadata.state == v1::SessionLifecycleState::Running as i32
+            };
+            if !eligible {
+                continue;
+            }
+            if append_output_without_activity(
+                &self.inner.root,
+                &handle,
+                v1::SessionOutputStream::Pty,
+                line.as_bytes(),
+            )
+            .await
+            .is_ok()
+            {
+                notified = notified.saturating_add(1);
+            }
+        }
+        notified
+    }
+
     pub async fn list(&self) -> Result<Vec<v1::SessionRecord>, SessionError> {
         self.ensure_initialized().await?;
         let handles = lock(&self.inner.sessions)
@@ -4821,17 +4864,50 @@ async fn read_output(
     })
 }
 
+pub(crate) fn format_idle_stop_warning(remaining_seconds: u32) -> String {
+    let when = if remaining_seconds < 90 {
+        "in about 1 minute".to_owned()
+    } else {
+        let minutes = remaining_seconds.saturating_add(30) / 60;
+        format!("in about {minutes} minutes")
+    };
+    format!(
+        "\r\n\x1b[0m\x1b[?7h\x1b[2K[cw] idle stop {when} (no activity); type or run a command to keep this Sandbox running\r\n"
+    )
+}
+
 async fn append_output(
     root: &Path,
     handle: &SessionHandle,
     stream: v1::SessionOutputStream,
     data: &[u8],
 ) -> Result<(), SessionError> {
+    append_output_inner(root, handle, stream, data, true).await
+}
+
+async fn append_output_without_activity(
+    root: &Path,
+    handle: &SessionHandle,
+    stream: v1::SessionOutputStream,
+    data: &[u8],
+) -> Result<(), SessionError> {
+    append_output_inner(root, handle, stream, data, false).await
+}
+
+async fn append_output_inner(
+    root: &Path,
+    handle: &SessionHandle,
+    stream: v1::SessionOutputStream,
+    data: &[u8],
+    record_activity: bool,
+) -> Result<(), SessionError> {
     if data.is_empty() {
         return Ok(());
     }
-    // Output a session writes counts as use, as input does (#3384).
-    crate::activity::touch();
+    if record_activity {
+        // Output a session writes counts as use, as input does (#3384).
+        crate::activity::touch();
+    }
     if data.len() > OUTPUT_BUFFER_SIZE {
         return Err(SessionError::Internal(
             "session capture frame exceeds its buffer".into(),

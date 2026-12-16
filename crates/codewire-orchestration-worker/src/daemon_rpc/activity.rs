@@ -48,3 +48,31 @@ pub async fn environment_daemon_activity_for_worker(
         )),
     }
 }
+
+/// Worker-only: best-effort pre-stop warning delivered to every attached
+/// interactive PTY session without advancing the daemon's activity clock
+/// (#6109). Older daemons return `Unimplemented`, which yields `Ok(0)`.
+pub async fn environment_daemon_notify_idle_stop_warning_for_worker(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    session_secret: &str,
+    namespace: &str,
+    environment_id: &str,
+    remaining_seconds: u32,
+) -> AppResult<u32> {
+    let (channel, token) =
+        daemon_channel_for_runtime(pool, runtime, session_secret, namespace, environment_id)
+            .await?;
+    let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
+    let request = v1::NotifyIdleStopWarningRequest { remaining_seconds };
+    match client
+        .notify_idle_stop_warning(authorize(request, &token)?)
+        .await
+    {
+        Ok(response) => Ok(response.into_inner().notified_sessions),
+        Err(status) if status.code() == tonic::Code::Unimplemented => Ok(0),
+        Err(status) => Err(AppError::InternalMsg(
+            format!("daemon idle stop warning: {}", status.message()).into(),
+        )),
+    }
+}

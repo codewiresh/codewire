@@ -284,6 +284,7 @@ mod tests {
                 state_symbol: "",
                 stop_reason: "",
                 idle_stop_seconds: 0,
+                idle_stop_at: None,
                 suspended,
                 suspended_at: String::new(),
                 hibernated,

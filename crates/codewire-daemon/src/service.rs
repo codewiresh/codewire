@@ -485,6 +485,21 @@ impl DaemonService for DaemonServiceImpl {
         }))
     }
 
+    async fn notify_idle_stop_warning(
+        &self,
+        request: Request<v1::NotifyIdleStopWarningRequest>,
+    ) -> Result<Response<v1::NotifyIdleStopWarningResponse>, Status> {
+        self.authorize(&request)?;
+        let remaining_seconds = request.get_ref().remaining_seconds;
+        let notified_sessions = self
+            .session_engine
+            .notify_idle_stop_warning(remaining_seconds)
+            .await;
+        Ok(Response::new(v1::NotifyIdleStopWarningResponse {
+            notified_sessions,
+        }))
+    }
+
     async fn stream_metrics(
         &self,
         request: Request<v1::StreamMetricsRequest>,

@@ -115,6 +115,8 @@ export interface EnvironmentData {
   idle_stop_seconds?: number | null;
   /** Whether the server stops idle environments; when false the timeout is kept, not enforced. */
   idle_stop_enforced?: boolean;
+  /** When an idle running environment is due to stop if no activity arrives, set once it enters its pre-stop warning window. */
+  idle_stop_at?: string | null;
   /** Seconds with no activity after which a `standard` environment's VM pauses inside its Pod; 0 is off. */
   idle_suspend_seconds?: number | null;
   /** When its daemon acknowledged a suspend; absent while not suspended. Its state stays `running`. */

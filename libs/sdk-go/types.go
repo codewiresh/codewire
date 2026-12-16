@@ -140,6 +140,9 @@ type EnvironmentData struct {
 	// false the timeout is kept but not enforced.
 	// Nil from a server older than the field.
 	IdleStopEnforced *bool `json:"idle_stop_enforced,omitempty"`
+	// IdleStopAt is when an idle running environment is due to stop if no
+	// activity arrives, set once it enters its pre-stop warning window.
+	IdleStopAt *string `json:"idle_stop_at,omitempty"`
 	// Labels are the keys and values its users set to find and group it;
 	// empty, never nil, when it has none.
 	Labels map[string]string `json:"labels"`

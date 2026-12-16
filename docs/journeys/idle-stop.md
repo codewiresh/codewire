@@ -19,6 +19,8 @@ preview request.
 | `idle-stop-input` | observed 2026-11-21, but the browser terminal and a signed-in preview | not yet observed |
 | `idle-stop-agent` | not yet observed | not yet observed |
 | `idle-stop-daemon-gone` | not yet observed | not yet observed |
+| `idle-stop-warning` | not yet observed | not yet observed |
+| `idle-stop-desktop` | not yet observed | not yet observed |
 | `idle-stop-off` | observed 2026-11-21 (Kind half not yet) | not yet observed |
 
 ## Before the walk
@@ -207,6 +209,43 @@ preview request.
 - **Proof:** the Sandbox keeps running for at least 5 minutes after the
   daemon's last answer, then stops with `stop_reason` `idle` within one more
   check.
+- **Observed:** not yet observed.
+
+## `idle-stop-warning`: attached sessions and the dashboard warn before stopping
+
+- **Entry points:** `cw shell`, the dashboard Sandbox page.
+- **States to exercise:** an idle Sandbox entering the 1-minute warning window
+  for a 5-minute timeout; typing a command to cancel the warning; leaving it
+  idle to stop.
+- **Driving it:**
+  1. `cw --cloud create --name idle-warn --idle-stop 5m`, attach with `cw shell
+     idle-warn`, and open the Sandbox's page in the dashboard. Leave both quiet.
+  2. Between 4 minutes and 4 minutes 30 seconds, observe the `[cw] idle stop in
+     1 minute ...` line in `cw shell` and the warning banner on the dashboard.
+  3. Type `date` in `cw shell`: the dashboard warning banner clears on the next
+     readiness poll and the Sandbox stays running.
+  4. Leave quiet for 5 minutes: the warning appears again at ~4 minutes and
+     does not keep the Sandbox alive; it stops with `stopped (idle)` after 5
+     minutes.
+- **Proof:** the warning line in `cw shell`, the dashboard warning banner
+  appearing and clearing on activity, and the stop landing on time after the
+  second warning.
+- **Observed:** not yet observed.
+
+## `idle-stop-desktop`: desktop viewer input counts as activity; an untouched tab does not
+
+- **Entry points:** dashboard desktop viewer (`desktop-stream`), `cw desktop`.
+- **States to exercise:** interacting with the desktop every 2 minutes; leaving
+  the desktop tab open and untouched for 5.5 minutes.
+- **Driving it:**
+  1. Create a desktop-capable Sandbox with `--idle-stop 5m`, start its desktop,
+     and open the dashboard desktop viewer.
+  2. Click or type inside the desktop every 2 minutes for 7 minutes: the
+     Sandbox stays `running`.
+  3. Stop interacting and leave the tab open: within 5.5 minutes the Sandbox
+     stops with `stopped (idle)`.
+- **Proof:** `cw ls` shows `running` during interactive use and `stopped
+  (idle)` after leaving the viewer idle.
 - **Observed:** not yet observed.
 
 ## `idle-stop-off`: off means it never stops itself

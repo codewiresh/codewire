@@ -38,6 +38,11 @@ service DaemonService {
   // Sandbox running. Only the time is kept, never what passed.
   rpc GetActivity(GetActivityRequest) returns (GetActivityResponse);
 
+  // Best-effort pre-stop warning delivered to every attached interactive PTY
+  // session without advancing the daemon's activity clock (#6109). Older
+  // daemons return UNIMPLEMENTED, which orchestration ignores.
+  rpc NotifyIdleStopWarning(NotifyIdleStopWarningRequest) returns (NotifyIdleStopWarningResponse);
+
   // Streams live and buffered CPU, memory, /workspace disk, and network usage
   // metrics from the daemon's in-memory ring buffer (#7012). The first frame
   // is a snapshot for the requested window, followed by live samples.
@@ -451,6 +456,16 @@ message GetActivityRequest {
 message GetActivityResponse {
   // Unset until something was in use since the daemon started.
   google.protobuf.Timestamp last_active_at = 1;
+}
+
+message NotifyIdleStopWarningRequest {
+  // Whole seconds remaining until the Sandbox stops if no activity arrives.
+  uint32 remaining_seconds = 1;
+}
+
+message NotifyIdleStopWarningResponse {
+  // Number of attached interactive PTY sessions the warning was written to.
+  uint32 notified_sessions = 1;
 }
 
 enum DesktopState {

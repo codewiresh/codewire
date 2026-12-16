@@ -566,6 +566,13 @@ impl DaemonService for VirtualDaemonRpc {
         Err(Status::unimplemented("virtual proxy daemon"))
     }
 
+    async fn notify_idle_stop_warning(
+        &self,
+        _request: Request<daemon_v1::NotifyIdleStopWarningRequest>,
+    ) -> Result<Response<daemon_v1::NotifyIdleStopWarningResponse>, Status> {
+        Err(Status::unimplemented("virtual proxy daemon"))
+    }
+
     async fn stream_metrics(
         &self,
         _request: Request<daemon_v1::StreamMetricsRequest>,

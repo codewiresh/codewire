@@ -722,6 +722,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         error_code: None,
         stop_reason: None,
         idle_stop_seconds: 0,
+        idle_stop_at: None,
         idle_suspend_seconds: 0,
         suspended_at: None,
         idle_hibernate_seconds: 0,

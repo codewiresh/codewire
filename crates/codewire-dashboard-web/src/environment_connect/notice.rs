@@ -230,6 +230,23 @@ pub(super) fn setup_failure(error: &str) -> String {
     text.chars().take(300).collect()
 }
 
+/// Pre-stop warning banner text for an idle running Sandbox (#6109).
+pub(super) fn idle_stop_warning_text(stop_at_unix: i64, now_unix: i64) -> String {
+    let remaining = stop_at_unix.saturating_sub(now_unix);
+    if remaining <= 0 {
+        "This Sandbox is about to stop due to inactivity. Type in a terminal or run a command to keep it running."
+            .to_owned()
+    } else if remaining < 90 {
+        "This Sandbox will stop in about 1 minute due to inactivity. Type in a terminal or run a command to keep it running."
+            .to_owned()
+    } else {
+        let minutes = (remaining + 30) / 60;
+        format!(
+            "This Sandbox will stop in about {minutes} minutes due to inactivity. Type in a terminal or run a command to keep it running."
+        )
+    }
+}
+
 /// What the page says for a Sandbox's state. A reason the API wrote is said
 /// as written, except a refusal for capacity, which the page says in one line;
 /// otherwise the state is, and only an action the state allows is offered. A
@@ -292,6 +309,13 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
                 "warning",
             )
         },
+        ("running", _) if row.idle_stop_at.is_some() => SandboxNotice::banner(
+            idle_stop_warning_text(
+                row.idle_stop_at.unwrap_or(0),
+                chrono::Utc::now().timestamp(),
+            ),
+            "warning",
+        ),
         ("running", _) if !reason.is_empty() => SandboxNotice {
             dismissible: true,
             ..SandboxNotice::banner(said(""), "info")
@@ -808,5 +832,46 @@ mod tests {
         assert_eq!(healthy.egress_label(), "Enforced");
         assert_eq!(healthy.status_message, "");
         assert_eq!(sandbox_notice(&healthy).kind, "none");
+    }
+
+    #[test]
+    fn an_idle_stop_pre_warning_renders_a_warning_banner_while_running() {
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            idle_stop_warning_text(now - 5, now).contains("is about to stop due to inactivity")
+        );
+        assert!(
+            idle_stop_warning_text(now + 45, now)
+                .contains("will stop in about 1 minute due to inactivity")
+        );
+        assert!(
+            idle_stop_warning_text(now + 240, now)
+                .contains("will stop in about 4 minutes due to inactivity")
+        );
+
+        let warned = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000061".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: DesiredState::Started.into(),
+            setup_complete: true,
+            idle_stop_seconds: 300,
+            idle_stop_at: Some(buffa_types::Timestamp::from_unix(now + 50, 0)).into(),
+            ..Default::default()
+        });
+        let notice = sandbox_notice(&warned);
+        assert_eq!(notice.kind, "banner");
+        assert_eq!(notice.tone, "warning");
+        assert!(notice.text.contains("due to inactivity"), "{}", notice.text);
+        assert!(!notice.dismissible);
+
+        let cleared = environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000061".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: DesiredState::Started.into(),
+            setup_complete: true,
+            idle_stop_seconds: 300,
+            ..Default::default()
+        });
+        assert_eq!(sandbox_notice(&cleared).kind, "none");
     }
 }

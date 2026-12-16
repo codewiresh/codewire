@@ -284,6 +284,10 @@ message Environment {
   int32 spawn_max_children = 60;
   // Immutable execution region for this environment (for example `eu` or `us`).
   string region = 61;
+  // When an idle running environment is due to stop if no activity arrives,
+  // set once it enters its pre-stop warning window (#6109). Absent otherwise;
+  // cleared on activity, start, or stop.
+  google.protobuf.Timestamp idle_stop_at = 62;
 }
 
 // The host an environment runs on, as it is now.

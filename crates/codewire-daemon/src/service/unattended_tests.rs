@@ -365,3 +365,113 @@ async fn the_daemon_api_keeps_the_setting_and_its_attach_stream_counts_as_a_clie
     assert_eq!(ended.status_message, "ended: no client for 1 second");
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn idle_stop_warning_reaches_attached_pty_without_advancing_activity() {
+    let (_dir, endpoint, shutdown) = spawn_daemon().await;
+    let mut client = authenticated_client(endpoint).await;
+
+    let attached_session = client
+        .launch_session(shell(0))
+        .await
+        .unwrap()
+        .into_inner()
+        .session
+        .unwrap();
+    let detached_session = client
+        .launch_session(shell(0))
+        .await
+        .unwrap()
+        .into_inner()
+        .session
+        .unwrap();
+
+    let (input, incoming) = mpsc::channel(8);
+    input
+        .send(v1::SessionAttachMessage {
+            payload: Some(v1::session_attach_message::Payload::Attach(
+                v1::AttachSessionRequest {
+                    session_id: attached_session.session_id.clone(),
+                    output_offset: 0,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let mut attached = client
+        .attach_session(ReceiverStream::new(incoming))
+        .await
+        .unwrap()
+        .into_inner();
+    timeout(HANG, attached.message())
+        .await
+        .expect("the attachment answers")
+        .unwrap()
+        .expect("the attachment is open");
+
+    // Wait past the 1-second Unix timestamp boundary so an accidental
+    // `activity::touch()` would visibly advance `last_active_at`.
+    let before = client
+        .get_activity(v1::GetActivityRequest {
+            include_guest_cpu: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .last_active_at
+        .map(|ts| ts.seconds);
+    sleep(Duration::from_millis(1100)).await;
+
+    let response = client
+        .notify_idle_stop_warning(v1::NotifyIdleStopWarningRequest {
+            remaining_seconds: 60,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        response.notified_sessions, 1,
+        "only the attached PTY session is notified (detached session {} skipped)",
+        detached_session.session_id
+    );
+
+    let after = client
+        .get_activity(v1::GetActivityRequest {
+            include_guest_cpu: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .last_active_at
+        .map(|ts| ts.seconds);
+    assert_eq!(
+        after, before,
+        "delivering an idle-stop warning must not advance the daemon's activity clock"
+    );
+
+    let warning = timeout(HANG, async {
+        loop {
+            let message = attached
+                .message()
+                .await
+                .unwrap()
+                .expect("stream stays open");
+            if let Some(v1::session_attach_message::Payload::Output(chunk)) = message.payload {
+                let text = String::from_utf8_lossy(&chunk.data).into_owned();
+                if text.contains("[cw] idle stop in about 1 minute") {
+                    return text;
+                }
+            }
+        }
+    })
+    .await
+    .expect("attached session receives the idle stop warning");
+    assert!(
+        warning.contains("type or run a command to keep this Sandbox running"),
+        "{warning:?}"
+    );
+
+    drop((input, attached));
+    let _ = shutdown.send(());
+}

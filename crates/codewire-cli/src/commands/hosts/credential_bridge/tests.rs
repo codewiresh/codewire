@@ -147,6 +147,7 @@ stub_daemon_service! {
     set_app_ports(daemon_v1::SetAppPortsRequest) -> daemon_v1::SetAppPortsResponse,
     refresh_workspace_access(daemon_v1::RefreshWorkspaceAccessRequest) -> daemon_v1::RefreshWorkspaceAccessResponse,
     get_activity(daemon_v1::GetActivityRequest) -> daemon_v1::GetActivityResponse,
+    notify_idle_stop_warning(daemon_v1::NotifyIdleStopWarningRequest) -> daemon_v1::NotifyIdleStopWarningResponse,
     stream_metrics(daemon_v1::StreamMetricsRequest) -> Self::StreamMetricsStream,
     suspend(daemon_v1::SuspendRequest) -> daemon_v1::SuspendResponse,
     hibernate(daemon_v1::HibernateRequest) -> daemon_v1::HibernateResponse,

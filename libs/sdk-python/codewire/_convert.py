@@ -40,6 +40,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     59: "spawn_max_depth",
     60: "spawn_max_children",
     61: "region",
+    62: "idle_stop_at",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {

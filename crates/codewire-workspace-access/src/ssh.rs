@@ -3452,6 +3452,15 @@ mod tests {
             Err(Status::unimplemented("fixture unused activity RPC"))
         }
 
+        async fn notify_idle_stop_warning(
+            &self,
+            _request: Request<v1::NotifyIdleStopWarningRequest>,
+        ) -> Result<Response<v1::NotifyIdleStopWarningResponse>, Status> {
+            Err(Status::unimplemented(
+                "fixture unused idle stop warning RPC",
+            ))
+        }
+
         async fn stream_metrics(
             &self,
             _request: Request<v1::StreamMetricsRequest>,

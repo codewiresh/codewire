@@ -40,6 +40,12 @@ pub(super) struct Presence {
     armed: u64,
 }
 
+impl Presence {
+    pub(super) fn has_attachments(&self) -> bool {
+        self.attachments > 0
+    }
+}
+
 /// One attachment, counted on its session until it is dropped.
 pub(crate) struct Attached {
     inner: Weak<SessionEngineInner>,

@@ -940,6 +940,8 @@ stub_guest_daemon!(
         -> codewire_daemon_proto::daemon::v1::RefreshWorkspaceAccessResponse,
     get_activity(codewire_daemon_proto::daemon::v1::GetActivityRequest)
         -> codewire_daemon_proto::daemon::v1::GetActivityResponse,
+    notify_idle_stop_warning(codewire_daemon_proto::daemon::v1::NotifyIdleStopWarningRequest)
+        -> codewire_daemon_proto::daemon::v1::NotifyIdleStopWarningResponse,
     suspend(codewire_daemon_proto::daemon::v1::SuspendRequest)
         -> codewire_daemon_proto::daemon::v1::SuspendResponse,
     hibernate(codewire_daemon_proto::daemon::v1::HibernateRequest)

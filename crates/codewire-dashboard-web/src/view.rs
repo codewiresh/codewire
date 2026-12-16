@@ -1496,6 +1496,9 @@ pub(crate) struct EnvironmentRow {
     pub(crate) stop_reason: &'static str,
     /// Its idle timeout in seconds, 0 for off (#3384).
     pub(crate) idle_stop_seconds: i32,
+    /// Projected Unix timestamp when an idle Sandbox will stop, set once it
+    /// enters its pre-stop warning window (#6109).
+    pub(crate) idle_stop_at: Option<i64>,
     /// Whether this running `standard` Sandbox's VM is paused in memory (#5529).
     /// Its stored state stays "running"; the state pill reads "suspended".
     pub(crate) suspended: bool,

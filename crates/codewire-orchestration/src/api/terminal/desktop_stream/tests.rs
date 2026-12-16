@@ -309,3 +309,62 @@ async fn a_desktop_that_stops_taking_bytes_ends_the_stream_at_the_stall_bound() 
         End::Stalled
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn desktop_viewer_input_notes_activity_while_keepalive_pings_do_not() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut browser, mut output, mut input) = browser(8);
+    let (desktop, mut server) = duplex(1024);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let relay_hits = Arc::clone(&hits);
+    let relay = tokio::spawn(async move {
+        relay_with_activity(&mut output, &mut input, desktop, TEST_STALL, move || {
+            relay_hits.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+    });
+
+    // Keepalive ping from server and pong/ping from viewer do not count as activity.
+    let ping = timeout(
+        crate::api::socket_keepalive::PING_EVERY + TEST_WAIT,
+        browser.sent.next(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(ping, Message::Ping(_)));
+    browser
+        .receive
+        .try_send(Ok(Message::Pong(Vec::new().into())))
+        .unwrap();
+    // Server-to-browser screen bytes alone do not count as viewer activity.
+    server.write_all(b"frame").await.unwrap();
+    let frame = timeout(TEST_WAIT, browser.sent.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame, Message::Binary(b"frame".to_vec().into()));
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+    // Non-empty binary RFB input from viewer counts as activity.
+    let pointer_event = [5_u8, 1, 0, 100, 0, 200];
+    browser
+        .receive
+        .try_send(Ok(Message::Binary(pointer_event.to_vec().into())))
+        .unwrap();
+    let mut forwarded = [0_u8; 6];
+    timeout(TEST_WAIT, server.read_exact(&mut forwarded))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(forwarded, pointer_event);
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+    browser.receive.try_send(Ok(Message::Close(None))).unwrap();
+    assert_eq!(
+        timeout(TEST_WAIT, relay).await.unwrap().unwrap(),
+        End::ViewerLeft
+    );
+}

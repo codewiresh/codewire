@@ -17,7 +17,10 @@ use futures::StreamExt as _;
 use sqlx::PgPool;
 
 use super::WorkerContext;
-use crate::daemon_rpc::{DaemonActivity, environment_daemon_activity_for_worker};
+use crate::daemon_rpc::{
+    DaemonActivity, environment_daemon_activity_for_worker,
+    environment_daemon_notify_idle_stop_warning_for_worker,
+};
 use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::sandbox::template::{
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
@@ -92,24 +95,48 @@ const DAEMON_CALLS_AT_ONCE: usize = 8;
 /// How often one Sandbox's own activity is written, at most.
 const NOTE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// A running Sandbox past its timeout by what orchestration saw.
+/// How far ahead of an idle stop to warn attached sessions and the dashboard
+/// (#6109): 1 minute for a 5-minute timeout, scaling up to 5 minutes for
+/// timeouts of 25 minutes or longer.
+pub(crate) const fn warning_lead_seconds(idle_stop_seconds: i32) -> i32 {
+    let fifth = idle_stop_seconds / 5;
+    if fifth < 60 {
+        60
+    } else if fifth > 300 {
+        300
+    } else {
+        fifth
+    }
+}
+
+/// A running Sandbox inside its warning window or past its timeout by what
+/// orchestration saw.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct Candidate {
     pub id: String,
     pub namespace: String,
     pub idle_stop_seconds: i32,
     pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// `COALESCE(last_activity_at, started_at, created_at)`: the baseline clock
+    /// orchestration has when the daemon reports no activity since boot.
+    pub effective_last_activity_at: chrono::DateTime<chrono::Utc>,
+    /// Projected stop time already recorded for the current idle stretch, if
+    /// warned.
+    pub idle_stop_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Its VM is paused (`docs/dev/IDLE-STOP.md`, "Suspend"): its daemon is
     /// never asked, since the call would wake it, and nothing runs, so its
     /// time counts toward the stop.
     pub suspended: bool,
 }
 
-/// The running Sandboxes whose own activity is older than their timeout,
-/// with no request open. Each is idle unless its daemon saw use.
+/// The running Sandboxes whose own activity is inside their pre-stop warning
+/// window or past their timeout, with no request open. Each is idle unless its
+/// daemon saw use.
 pub(crate) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"SELECT e.id, b.namespace, e.idle_stop_seconds, e.last_activity_at,
+                  COALESCE(e.last_activity_at, e.started_at, e.created_at) AS effective_last_activity_at,
+                  e.idle_stop_at,
                   e.suspended_at IS NOT NULL AS suspended
            FROM environments e
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
@@ -117,7 +144,9 @@ pub(crate) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
              AND NOT (e.runtime_profile = 'standard' AND e.idle_hibernate_seconds > 0)
              AND e.desired_state = 'started' AND e.state = 'running'
              AND COALESCE(e.last_activity_at, e.started_at, e.created_at)
-                 < NOW() - make_interval(secs => e.idle_stop_seconds)
+                 < NOW() - make_interval(
+                     secs => GREATEST(0, e.idle_stop_seconds - LEAST(300, GREATEST(60, e.idle_stop_seconds / 5)))
+                 )
              AND {NO_OPEN_REQUEST}
            ORDER BY e.id"#
     )))
@@ -128,19 +157,57 @@ pub(crate) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
 /// What the check does with one candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
-    /// In use: record this as its activity, so the check skips it until its
-    /// timeout passes again.
+    /// In use (outside the pre-stop warning window): record this as its
+    /// activity and clear any warning, so the check skips it until its warning
+    /// window comes around again.
     Active(chrono::DateTime<chrono::Utc>),
+    /// Inside the pre-stop warning window: record `stop_at` and warn attached
+    /// sessions once per idle stretch.
+    Warn {
+        stop_at: chrono::DateTime<chrono::Utc>,
+        remaining_seconds: u32,
+    },
     /// Its daemon has not answered for less than a timeout: ask again.
     Wait,
     /// Idle: stop it.
     Stop,
 }
 
-/// Decides one candidate from its daemon's answer. `silent_since` is when
-/// its daemon first failed to answer, as this worker remembers it.
+/// Classifies an idle duration from `last_active` against `idle_stop_seconds`
+/// and its warning window.
+fn decide_from_last_active(
+    idle_stop_seconds: i32,
+    last_active: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Decision {
+    let seen = last_active.min(now);
+    let timeout = Duration::from_secs(u64::try_from(idle_stop_seconds).unwrap_or(0));
+    let lead =
+        Duration::from_secs(u64::try_from(warning_lead_seconds(idle_stop_seconds)).unwrap_or(0));
+    let warn_after = timeout.saturating_sub(lead);
+    let idle_for = now.signed_duration_since(seen).to_std().unwrap_or_default();
+    if idle_for >= timeout {
+        Decision::Stop
+    } else if idle_for >= warn_after {
+        let remaining = timeout.saturating_sub(idle_for);
+        let remaining_seconds = u32::try_from(remaining.as_secs().max(1)).unwrap_or(u32::MAX);
+        let stop_at = seen + chrono::Duration::seconds(i64::from(idle_stop_seconds));
+        Decision::Warn {
+            stop_at,
+            remaining_seconds,
+        }
+    } else {
+        Decision::Active(seen)
+    }
+}
+
+/// Decides one candidate from its daemon's answer. `effective_last_activity_at`
+/// is orchestration's own last-activity baseline (`COALESCE(last_activity_at,
+/// started_at, created_at)`). `silent_since` is when its daemon first failed to
+/// answer, as this worker remembers it.
 pub(crate) fn decide(
     idle_stop_seconds: i32,
+    effective_last_activity_at: chrono::DateTime<chrono::Utc>,
     answer: &Result<DaemonActivity, String>,
     silent_since: Option<Instant>,
     now: chrono::DateTime<chrono::Utc>,
@@ -149,16 +216,13 @@ pub(crate) fn decide(
     let timeout = Duration::from_secs(u64::try_from(idle_stop_seconds).unwrap_or(0));
     match answer {
         Ok(DaemonActivity::LastActive(Some(seconds))) => {
-            let seen = chrono::DateTime::from_timestamp(*seconds, 0).unwrap_or(now);
-            // A time in the future counts as now.
-            let seen = seen.min(now);
-            if now.signed_duration_since(seen).to_std().unwrap_or_default() < timeout {
-                Decision::Active(seen)
-            } else {
-                Decision::Stop
-            }
+            let daemon_seen = chrono::DateTime::from_timestamp(*seconds, 0).unwrap_or(now);
+            let latest = daemon_seen.max(effective_last_activity_at);
+            decide_from_last_active(idle_stop_seconds, latest, now)
         }
-        Ok(DaemonActivity::LastActive(None)) => Decision::Stop,
+        Ok(DaemonActivity::LastActive(None)) => {
+            decide_from_last_active(idle_stop_seconds, effective_last_activity_at, now)
+        }
         Ok(DaemonActivity::Unsupported) => Decision::Active(now),
         // Silent for a whole timeout: its CPU and input are unknown, and
         // nothing orchestration saw is recent, so it stops.
@@ -271,9 +335,14 @@ pub(crate) async fn stop_idle_environments(ctx: &WorkerContext) {
             }
         };
         let decision = match &answer {
-            None => Decision::Stop,
+            None => decide_from_last_active(
+                candidate.idle_stop_seconds,
+                candidate.effective_last_activity_at,
+                chrono::Utc::now(),
+            ),
             Some(answer) => decide(
                 candidate.idle_stop_seconds,
+                candidate.effective_last_activity_at,
                 answer,
                 silent_since,
                 chrono::Utc::now(),
@@ -284,6 +353,56 @@ pub(crate) async fn stop_idle_environments(ctx: &WorkerContext) {
             Decision::Active(seen) => {
                 if let Err(error) = record_activity(&ctx.pool, &candidate.id, seen).await {
                     tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: record daemon activity");
+                }
+            }
+            Decision::Warn {
+                stop_at,
+                remaining_seconds,
+            } => {
+                if candidate.idle_stop_at.is_some() {
+                    continue;
+                }
+                match record_idle_stop_warning(
+                    &ctx.pool,
+                    &candidate.id,
+                    candidate.last_activity_at,
+                    stop_at,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        tracing::info!(
+                            environment_id = candidate.id,
+                            remaining_seconds,
+                            "reconciler: recorded idle stop pre-warning"
+                        );
+                        if !candidate.suspended
+                            && let Err(error) =
+                                environment_daemon_notify_idle_stop_warning_for_worker(
+                                    &ctx.pool,
+                                    ctx.runtime.as_deref(),
+                                    &ctx.sandbox_cfg.session_secret,
+                                    &candidate.namespace,
+                                    &candidate.id,
+                                    remaining_seconds,
+                                )
+                                .await
+                        {
+                            tracing::debug!(
+                                environment_id = candidate.id,
+                                error = %error,
+                                "reconciler: best-effort daemon idle stop warning failed"
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            environment_id = candidate.id,
+                            error = %error,
+                            "reconciler: record idle stop pre-warning"
+                        );
+                    }
                 }
             }
             Decision::Wait => {
@@ -339,14 +458,43 @@ pub(crate) async fn stop_idle_environments(ctx: &WorkerContext) {
     }
 }
 
-/// Records `seen` as the Sandbox's activity, never moving it back.
+/// Records the projected idle-stop deadline once per idle stretch, only while
+/// the Sandbox is still running with unchanged `last_activity_at` and no open
+/// request. Returns `true` when this call transitioned `idle_stop_at` from
+/// `NULL` to `stop_at`.
+pub(crate) async fn record_idle_stop_warning(
+    pool: &PgPool,
+    environment_id: &str,
+    seen_activity: Option<chrono::DateTime<chrono::Utc>>,
+    stop_at: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"UPDATE environments e
+           SET idle_stop_at = $3
+           WHERE e.id = $1
+             AND e.desired_state = 'started'
+             AND e.state = 'running'
+             AND e.idle_stop_at IS NULL
+             AND e.last_activity_at IS NOT DISTINCT FROM $2
+             AND {NO_OPEN_REQUEST}"#
+    )))
+    .bind(environment_id)
+    .bind(seen_activity)
+    .bind(stop_at)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Records `seen` as the Sandbox's activity, never moving it back, and clears
+/// any active pre-stop warning.
 pub(crate) async fn record_activity(
     pool: &PgPool,
     environment_id: &str,
     seen: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE environments SET last_activity_at = $2 \
+        "UPDATE environments SET last_activity_at = $2, idle_stop_at = NULL \
          WHERE id = $1 AND (last_activity_at IS NULL OR last_activity_at < $2)",
     )
     .bind(environment_id)

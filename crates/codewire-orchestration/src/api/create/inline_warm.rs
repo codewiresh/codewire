@@ -783,6 +783,7 @@ mod tests {
             error_code: Some("stale-code".to_owned()),
             stop_reason: None,
             idle_stop_seconds: 1800,
+            idle_stop_at: None,
             idle_suspend_seconds: 0,
             suspended_at: None,
             idle_hibernate_seconds: 0,

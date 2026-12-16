@@ -175,6 +175,7 @@ impl PgLifecycleStore {
              )
              UPDATE environments e
                 SET started_at = NOW(), stopped_at = NULL, last_activity_at = NOW(),
+                    idle_stop_at = NULL,
                     error_reason = CASE prev.new_cause
                       WHEN 'pod_failed' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
                         || ' UTC after stopping unexpectedly. Running processes were lost.'
@@ -247,7 +248,7 @@ impl PgLifecycleStore {
             env_id,
             sqlx::query(
                 "UPDATE environments SET stopped_at = NOW(), restarted_at = NULL, restart_cause = NULL,
-                   restart_pending_cause = NULL, suspended_at = NULL,
+                   restart_pending_cause = NULL, suspended_at = NULL, idle_stop_at = NULL,
                    error_reason = CASE WHEN error_code IN ($2, $3) THEN NULL ELSE error_reason END,
                    error_code = CASE WHEN error_code IN ($2, $3) THEN NULL ELSE error_code END
                   WHERE id = $1 AND state = 'stopped'",

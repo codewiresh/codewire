@@ -462,3 +462,84 @@ async fn db_a_hello_asks_for_a_wake_only_for_a_suspended_running_sandbox() -> Re
     .await;
     db.finish(result).await
 }
+
+/// Pre-stop warning (#6109): a running Sandbox inside its warning window is a
+/// candidate, records `idle_stop_at` once per idle stretch, clears it when
+/// activity arrives, and clears it on idle stop.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_idle_stop_warning_records_once_and_clears_on_activity_or_stop() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+        sandbox(pool, ENVIRONMENT).await?;
+        ensure!(svc.set_idle_stop(ENVIRONMENT, 300).await?);
+
+        // 250s ago on a 300s timeout (50s remaining <= 60s lead): candidate.
+        let seen = set_activity(pool, 250).await?;
+        let found = crate::worker::idle_stop::candidates(pool).await?;
+        ensure!(found.len() == 1 && found[0].id == ENVIRONMENT && found[0].idle_stop_at.is_none());
+
+        let stop_at = seen + chrono::Duration::seconds(300);
+        // Records once per idle stretch; a second call is a no-op.
+        ensure!(
+            crate::worker::idle_stop::record_idle_stop_warning(
+                pool,
+                ENVIRONMENT,
+                Some(seen),
+                stop_at
+            )
+            .await?
+        );
+        ensure!(
+            !crate::worker::idle_stop::record_idle_stop_warning(
+                pool,
+                ENVIRONMENT,
+                Some(seen),
+                stop_at
+            )
+            .await?
+        );
+        let warned_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT idle_stop_at FROM environments WHERE id = $1")
+                .bind(ENVIRONMENT)
+                .fetch_one(pool)
+                .await?;
+        ensure!(warned_at.is_some());
+
+        // Activity clears the warning and removes it from candidates.
+        crate::worker::idle_stop::record_activity(pool, ENVIRONMENT, chrono::Utc::now()).await?;
+        let cleared: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT idle_stop_at FROM environments WHERE id = $1")
+                .bind(ENVIRONMENT)
+                .fetch_one(pool)
+                .await?;
+        ensure!(cleared.is_none());
+        ensure!(candidate_ids(pool).await?.is_empty());
+
+        // Entering the warning window again arms the warning again, and
+        // request_idle_stop clears idle_stop_at when stopping.
+        let seen2 = set_activity(pool, 310).await?;
+        ensure!(
+            crate::worker::idle_stop::record_idle_stop_warning(
+                pool,
+                ENVIRONMENT,
+                Some(seen2),
+                seen2 + chrono::Duration::seconds(300),
+            )
+            .await?
+        );
+        ensure!(svc.request_idle_stop(ENVIRONMENT, Some(seen2)).await?);
+        let after_stop: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT idle_stop_at FROM environments WHERE id = $1")
+                .bind(ENVIRONMENT)
+                .fetch_one(pool)
+                .await?;
+        ensure!(after_stop.is_none());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

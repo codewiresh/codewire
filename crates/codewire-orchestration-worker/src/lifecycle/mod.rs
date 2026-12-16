@@ -1288,7 +1288,7 @@ impl LifecycleStore for PgLifecycleStore {
                 env_id,
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     r#"UPDATE environments e SET desired_state = 'stopped', stop_reason = $2,
-                       state_changed_at = NOW()
+                       idle_stop_at = NULL, state_changed_at = NOW()
                        WHERE e.id = $1 AND e.desired_state = 'started'
                          AND e.last_activity_at IS NOT DISTINCT FROM $3
                          AND {}"#,
@@ -1344,7 +1344,7 @@ impl LifecycleStore for PgLifecycleStore {
             env_id,
             sqlx::query(
                 r#"UPDATE environments SET desired_state = 'stopped', stop_reason = $2,
-                   state_changed_at = NOW()
+                   idle_stop_at = NULL, state_changed_at = NOW()
                    WHERE id = $1"#,
             )
             .bind(env_id)
@@ -1693,7 +1693,7 @@ impl LifecycleStore for PgLifecycleStore {
             .exec_logged(
                 env_id,
                 sqlx::query(
-                    r#"UPDATE environments SET idle_stop_seconds = $1
+                    r#"UPDATE environments SET idle_stop_seconds = $1, idle_stop_at = NULL
                        WHERE id = $2 AND state NOT IN ('destroyed', 'destroying')"#,
                 )
                 .bind(idle_stop_seconds)

@@ -30,7 +30,10 @@ mod app_ports;
 mod hibernate;
 mod suspend;
 
-pub use activity::{DaemonActivity, environment_daemon_activity_for_worker};
+pub use activity::{
+    DaemonActivity, environment_daemon_activity_for_worker,
+    environment_daemon_notify_idle_stop_warning_for_worker,
+};
 pub use app_ports::{push_environment_access_refresh, push_environment_app_ports, send_app_ports};
 pub use hibernate::{DaemonHibernate, environment_daemon_hibernate_for_worker};
 pub use suspend::{

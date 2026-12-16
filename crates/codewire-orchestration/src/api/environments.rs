@@ -58,6 +58,10 @@ pub struct Environment {
     /// Seconds with no activity after which it stops itself, 0 for off
     /// (#3384).
     pub idle_stop_seconds: i32,
+    /// Projected UTC timestamp when an idle Sandbox will stop if no activity
+    /// arrives; set once it enters its pre-stop warning window (#6109).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_stop_at: Option<String>,
     /// Seconds with no activity after which a `standard` Sandbox's VM
     /// pauses, 0 for off (#5529).
     pub idle_suspend_seconds: i32,
@@ -228,7 +232,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     COALESCE(b.setup_phase, 0) AS setup_phase,
     COALESCE(b.setup_complete, e.runtime_backend = 'host') AS setup_complete,
     COALESCE(b.setup_error, '') AS setup_error,
-    e.ttl_seconds, e.shutdown_at, e.idle_stop_seconds, e.idle_suspend_seconds, e.suspended_at,
+    e.ttl_seconds, e.shutdown_at, e.idle_stop_seconds, e.idle_stop_at, e.idle_suspend_seconds, e.suspended_at,
     e.idle_hibernate_seconds, e.hibernated_at, e.hibernate_reason, e.hibernate_fallback_reason,
     e.labels,
     e.parent_environment_id, e.root_environment_id,
@@ -301,6 +305,10 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         error_code: row.try_get("error_code")?,
         stop_reason: row.try_get("stop_reason")?,
         idle_stop_seconds: row.try_get("idle_stop_seconds")?,
+        idle_stop_at: format_time_opt(
+            row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("idle_stop_at")?
+                .map(|at| at.naive_utc()),
+        ),
         labels: row
             .try_get::<sqlx::types::Json<super::environment_labels::Labels>, _>("labels")?
             .0,
@@ -1898,6 +1906,7 @@ mod tests {
             error_code: None,
             stop_reason: None,
             idle_stop_seconds: 0,
+            idle_stop_at: None,
             idle_suspend_seconds: 0,
             suspended_at: None,
             idle_hibernate_seconds: 0,

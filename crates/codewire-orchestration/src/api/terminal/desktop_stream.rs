@@ -159,8 +159,21 @@ pub(crate) async fn desktop_stream_websocket(
                                         crate::audit::Surface::Desktop,
                                     )
                                     .await;
-                                    relay(&mut browser_output, &mut browser_input, desktop, STALL)
-                                        .await
+                                    let pool = state.pool.clone();
+                                    let activity_env_id = target.environment_id.clone();
+                                    relay_with_activity(
+                                        &mut browser_output,
+                                        &mut browser_input,
+                                        desktop,
+                                        STALL,
+                                        move || {
+                                            crate::worker::idle_stop::note_activity(
+                                                &pool,
+                                                &activity_env_id,
+                                            );
+                                        },
+                                    )
+                                    .await
                                 }
                                 Err(end) => end,
                             }
@@ -320,6 +333,7 @@ fn close_for(end: End) -> Message {
 /// Copy desktop bytes both ways until either side ends. Each direction holds
 /// one message at a time, so a side that stops taking bytes stops the other
 /// from reading: nothing grows.
+#[cfg(test)]
 async fn relay<Tx, Rx, E, D>(
     browser_output: &mut Tx,
     browser_input: &mut Rx,
@@ -331,6 +345,25 @@ where
     Rx: Stream<Item = Result<Message, E>> + Unpin,
     D: AsyncRead + AsyncWrite,
 {
+    relay_with_activity(browser_output, browser_input, desktop, stall, || {}).await
+}
+
+/// [`relay`] that invokes `on_activity` whenever the viewer sends non-empty
+/// binary RFB frames to the desktop, keeping idle-stop alive during active
+/// desktop use while ignoring WebSocket keepalive pings and still screens.
+async fn relay_with_activity<Tx, Rx, E, D, F>(
+    browser_output: &mut Tx,
+    browser_input: &mut Rx,
+    desktop: D,
+    stall: Duration,
+    on_activity: F,
+) -> End
+where
+    Tx: Sink<Message> + Unpin,
+    Rx: Stream<Item = Result<Message, E>> + Unpin,
+    D: AsyncRead + AsyncWrite,
+    F: Fn(),
+{
     let (mut from_desktop, mut to_desktop) = tokio::io::split(desktop);
     let to_desktop = async {
         loop {
@@ -340,6 +373,9 @@ where
                 Some(Ok(Message::Close(_)) | Err(_)) | None => return End::ViewerLeft,
                 Some(Ok(_)) => return End::Invalid,
             };
+            if !bytes.is_empty() {
+                on_activity();
+            }
             match timeout(stall, to_desktop.write_all(&bytes)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return End::DesktopEnded,
