@@ -317,7 +317,7 @@
     const button = form.querySelector("[data-restore-create-draft]");
     // aria-disabled, not disabled: a disabled button drops keyboard focus (#4533).
     button?.setAttribute("aria-disabled", "true");
-    draftStatus(form, "Checking current options before restoring selections…");
+    draftStatus(form, "Restoring draft…");
     // An automatic restore holds the form briefly so an early keystroke cannot
     // replace the saved draft with an empty one; a slow restore gives it back.
     if (automatic) { form.inert = true; form.setAttribute("aria-busy", "true"); }
@@ -399,8 +399,10 @@
     state.controller = controller;
     const slot = form.querySelector("[data-create-optional-options]");
     const status = slot?.querySelector('[role="status"], [role="alert"]');
-    const loadingText = () => state.attempt ? `Choices did not load. Retrying (${state.attempt} of ${transientRetryDelays.length})…` : "Loading provider, secret, and isolation choices…";
+    const spinner = slot?.querySelector("[data-create-options-spinner]");
+    const loadingText = () => state.attempt ? `Retrying (${state.attempt} of ${transientRetryDelays.length})…` : "Loading choices…";
     if (status) { status.textContent = loadingText(); status.setAttribute("role", "status"); }
+    if (spinner) spinner.hidden = false;
     const retry = slot?.querySelector("[data-retry-create-options]");
     if (retry) retry.hidden = true;
     let timedOut = false;
@@ -465,7 +467,8 @@
         return;
       }
       state.attempt = 0;
-      if (status) { status.textContent = "Choices could not be loaded. Your entries are still here; retry to finish setting up this Sandbox."; status.setAttribute("role", "alert"); }
+      if (spinner) spinner.hidden = true;
+      if (status) { status.textContent = "Choices could not be loaded."; status.setAttribute("role", "alert"); }
       if (retry) retry.hidden = false;
       const browser = form.querySelector("[data-github-browser]");
       if (browser) {

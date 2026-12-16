@@ -88,7 +88,7 @@ function loadingCreateFixture(hydratedHtml: string) {
   const end = hydratedHtml.indexOf('<details class="cw-create-panel cw-runtime-options', start);
   expect(start).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(start);
-  return `${hydratedHtml.slice(0, start)}<div class="cw-create-stack" data-create-optional-options><p role="status">Loading provider, secret, and isolation choices…</p><button type="button" data-retry-create-options hidden>Retry loading choices</button></div>\n${hydratedHtml.slice(end)}`
+  return `${hydratedHtml.slice(0, start)}<div class="cw-create-stack" data-create-optional-options><div class="cw-create-options-status" data-sandbox-primary data-create-options-status><span class="cw-spinner" aria-hidden="true" data-create-options-spinner></span><p role="status">Loading choices…</p><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-retry-create-options hidden><span>Retry</span><span class="cw-sr-only"> loading choices</span></button></div></div>\n${hydratedHtml.slice(end)}`
     .replace('data-create-options-loading="false"', 'data-create-options-loading="true"')
     .replace(/<p class="cw-field-help" data-create-preview-hint>.*?<\/p>/, '<p class="cw-field-help" data-create-preview-hint>Loading preview URL details…</p>');
 }
@@ -344,9 +344,9 @@ test("optional-choice failure offers retry without clearing the Create form", as
   await page.goto(url);
   const form = page.locator("[data-environment-form]");
   const status = page.locator("[data-create-optional-options] [role=status]");
-  await expect(status).toHaveText("Choices did not load. Retrying (1 of 2)…");
+  await expect(status).toHaveText("Retrying (1 of 2)…");
   await page.clock.runFor(1_000);
-  await expect(status).toHaveText("Choices did not load. Retrying (2 of 2)…");
+  await expect(status).toHaveText("Retrying (2 of 2)…");
   await page.clock.runFor(3_000);
   await expect(page.getByRole("button", { name: "Retry loading choices" })).toBeVisible();
   expect(attempts).toBe(3);
@@ -381,7 +381,7 @@ test("a transient optional-choice failure recovers by itself", async ({ page }) 
   // recovery's assertion time on the wait (run 44624).
   await holdClock(page);
   await page.goto(url);
-  await expect(page.locator("[data-create-optional-options] [role=status]")).toHaveText("Choices did not load. Retrying (1 of 2)…");
+  await expect(page.locator("[data-create-optional-options] [role=status]")).toHaveText("Retrying (1 of 2)…");
   await page.clock.runFor(1_000);
   await expect(page.locator("[data-environment-form]")).toHaveAttribute("data-create-options-loading", "false");
   await expect(page.getByRole("button", { name: "Retry loading choices" })).toHaveCount(0);
@@ -1118,7 +1118,7 @@ for (const interruption of ["edit", "property edit", "close", "discard", "replac
     } finally { release(); }
     await finished;
     if (interruption === "property edit" || interruption === "close") {
-      await expect(page.locator("[data-create-draft-status]")).not.toContainText("Checking current options");
+      await expect(page.locator("[data-create-draft-status]")).not.toContainText("Restoring draft");
     }
     if (interruption === "property edit") await expect(page.getByRole("button", { name: "Restore saved draft" })).toBeDisabled();
     await expect(page.locator("[data-environment-form]")).toHaveAttribute("data-create-draft-restored", "false");
@@ -1385,4 +1385,83 @@ test("automatic draft restore runs when a shell-first select such as region has 
   const form = page.locator("[data-environment-form]");
   await expect(form).toHaveAttribute("data-create-draft-restored", "true");
   await expect(page.getByLabel("Name", { exact: true })).toHaveValue("restored-with-empty-region");
+});
+
+test("Create Sandbox loading and draft-restored indicators float in bottom-left without shifting card layout", { tag: "@mobile" }, async ({ page }) => {
+  const url = fixtureUrl().replace("create-sandbox.html", "create-sandbox-repository-picker.html");
+  let hydratedHtml = "";
+  let releaseOptions!: () => void;
+  const optionsHeld = new Promise<void>((resolve) => { releaseOptions = resolve; });
+
+  await page.route(url, async (route) => {
+    const original = await route.fetch();
+    hydratedHtml = await original.text();
+    const start = hydratedHtml.indexOf('<div class="cw-create-stack" data-create-optional-options>');
+    const end = hydratedHtml.indexOf('<div class="cw-sandbox-overview" data-sandbox-overview>\n              <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="privacy">', start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const isoStart = hydratedHtml.indexOf('<div class="cw-create-stack" data-create-isolation>');
+    const isoEnd = hydratedHtml.indexOf('<div class="cw-create-draft-tools"', isoStart);
+    expect(isoStart).toBeGreaterThan(end);
+    expect(isoEnd).toBeGreaterThan(isoStart);
+    const loadingHtml = `${hydratedHtml.slice(0, start)}<div class="cw-create-stack" data-create-optional-options><div class="cw-create-options-status" data-sandbox-primary data-create-options-status><span class="cw-spinner" aria-hidden="true" data-create-options-spinner></span><p role="status">Loading choices…</p><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-retry-create-options hidden><span>Retry</span><span class="cw-sr-only"> loading choices</span></button></div></div>\n${hydratedHtml.slice(end, isoStart)}<div class="cw-create-stack" data-create-isolation hidden><input type="hidden" name="isolation_tier" value="standard"></div>\n${hydratedHtml.slice(isoEnd)}`
+      .replace('data-create-options-loading="false"', 'data-create-options-loading="true"');
+    await route.fulfill({ response: original, body: loadingHtml });
+  });
+  await page.route("**/fixture/_fragments/create-options", async (route) => {
+    await optionsHeld;
+    await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: hydratedCreateCard(hydratedHtml) });
+  });
+
+  await page.goto(url);
+  const loadingPill = page.locator("[data-create-options-status]");
+  await expect(loadingPill).toBeVisible();
+  await expect(loadingPill).toContainText("Loading choices…");
+
+  const card = page.locator("#environment-create-card");
+  const viewport = page.viewportSize()!;
+  const loadingGeom = await loadingPill.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return { position: style.position, left: rect.left, bottom: rect.bottom, right: rect.right };
+  });
+  expect(loadingGeom.position).toBe("fixed");
+  expect(loadingGeom.left).toBeLessThanOrEqual(32);
+  expect(viewport.height - loadingGeom.bottom).toBeLessThanOrEqual(32);
+  expect(loadingGeom.right).toBeLessThanOrEqual(viewport.width);
+
+  const cardBefore = await card.boundingBox();
+  releaseOptions();
+  await expect(page.locator("[data-environment-form]")).toHaveAttribute("data-create-options-loading", "false");
+  await expect(loadingPill).toHaveCount(0);
+
+  // Confidential is enabled when hydrated from options.
+  const isolationPill = card.locator('[data-sandbox-open="isolation"]');
+  await expect(isolationPill).toBeVisible();
+  await isolationPill.click();
+  const confidentialRadio = card.locator('input[name="isolation_choice"][value="confidential"]');
+  await expect(confidentialRadio).toBeEnabled();
+  await card.locator("[data-sandbox-back]").click();
+
+  // Draft restored toast floats in the bottom-left corner without changing card height.
+  await expect(card.locator('[data-sandbox-detail="resources"]')).toBeHidden();
+  await card.evaluate((el) => Promise.all(el.getAnimations().map((animation) => animation.finished)));
+  const cardIdle = await card.boundingBox();
+  await page.locator("[data-create-draft-status]").evaluate((el) => { el.textContent = "Draft restored"; });
+  const draftToast = page.locator(".cw-create-draft-tools");
+  await expect(draftToast).toBeVisible();
+  const draftGeom = await draftToast.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return { position: style.position, left: rect.left, bottom: rect.bottom, right: rect.right };
+  });
+  expect(draftGeom.position).toBe("fixed");
+  expect(draftGeom.left).toBeLessThanOrEqual(32);
+  expect(viewport.height - draftGeom.bottom).toBeLessThanOrEqual(32);
+  expect(draftGeom.right).toBeLessThanOrEqual(viewport.width);
+  const cardWithDraftToast = await card.boundingBox();
+  expect(cardBefore).not.toBeNull();
+  expect(cardIdle).not.toBeNull();
+  expect(cardWithDraftToast).not.toBeNull();
+  expect(Math.abs(cardWithDraftToast!.height - cardIdle!.height)).toBeLessThanOrEqual(1);
 });

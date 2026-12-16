@@ -257,6 +257,7 @@
               <section class="cw-sandbox-inline" data-sandbox-detail="ports" aria-labelledby="ports-title">
                 <header class="cw-create-panel-heading cw-create-panel-heading--ports"><h3 id="ports-title" data-sandbox-detail-heading>Ports</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-app-port><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add</span></button></header>
                 <ul class="cw-port-rows cw-sandbox-list-box" data-app-port-rows><li class="cw-empty-inline" data-empty-app-ports>No preview ports configured</li></ul>
+                <p class="cw-field-help" data-create-preview-hint>Preview URLs are unavailable on this deployment.</p>
               </section>
             </fieldset>
             <div class="cw-create-stack" data-create-isolation>
@@ -278,7 +279,7 @@
                 </div>
               </section>
             </div>
-            <div class="cw-create-draft-tools" data-sandbox-primary><button class="cw-button cw-button--outline" type="button" data-restore-create-draft hidden>Restore saved draft</button><p class="cw-field-help" data-create-draft-status></p></div>
+            <div class="cw-create-draft-tools" data-sandbox-primary><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-restore-create-draft hidden><span>Restore </span><span class="cw-sr-only">saved </span><span>draft</span></button><p class="cw-field-help" data-create-draft-status></p></div>
           </div>
           <footer class="cw-drawer-footer" data-create-footer><button class="cw-button cw-button--accent cw-button--pill" type="submit"><span class="cw-submit-idle">Create Sandbox</span><span class="cw-submit-busy">Creating…</span></button></footer>
         </form>

@@ -1213,7 +1213,8 @@ pub(super) async fn create_options_fragment(
         };
         hydrate_options(&mut form, options);
     }
-    form.confidential_available &= form.show_confidential_controls;
+    form.show_confidential_controls =
+        state.confidential_storage_enabled || form.confidential_available;
     let mut response = render_template(
         StatusCode::OK,
         EnvironmentCreateFormTemplate {
@@ -2311,8 +2312,7 @@ async fn build_page(
     } else {
         None
     };
-    form.show_confidential_controls = confidential_actions_allowed;
-    form.confidential_available &= confidential_actions_allowed;
+    form.show_confidential_controls = confidential_actions_allowed || form.confidential_available;
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
@@ -2490,8 +2490,8 @@ fn render_create_action_page(
         }
     };
     form.draft_organization.clone_from(&organization.id);
-    form.show_confidential_controls = state.confidential_storage_enabled;
-    form.confidential_available &= form.show_confidential_controls;
+    form.show_confidential_controls =
+        state.confidential_storage_enabled || form.confidential_available;
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;

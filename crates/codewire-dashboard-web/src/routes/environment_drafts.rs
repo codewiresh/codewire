@@ -166,9 +166,8 @@ pub(super) async fn restore(
             Err(_) => return unavailable(StatusCode::SERVICE_UNAVAILABLE),
         };
         super::environments::hydrate_options(&mut fields, options);
-        let confidential_allowed = state.confidential_storage_enabled;
-        fields.show_confidential_controls = confidential_allowed;
-        fields.confidential_available &= confidential_allowed;
+        fields.show_confidential_controls =
+            state.confidential_storage_enabled || fields.confidential_available;
         fields.github_install_url =
             super::credentials::github_app_installation_url(&state.github_app_slug);
         fields.gvisor_available = organization.gvisor_environments;
@@ -428,7 +427,11 @@ mod tests {
                     }.encode_to_vec()
                 } else if path.ends_with("/GetEnvironmentCreateOptions") {
                     if mode == "catalog unavailable" { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-                    GetEnvironmentCreateOptionsResponse { preview_base_domain: "cwpreview.sh".into(), ..Default::default() }.encode_to_vec()
+                    GetEnvironmentCreateOptionsResponse {
+                        preview_base_domain: "cwpreview.sh".into(),
+                        confidential_available: mode == "confidential enabled",
+                        ..Default::default()
+                    }.encode_to_vec()
                 } else if path.ends_with("/ListNetworkPolicies") {
                     ListNetworkPoliciesResponse::default().encode_to_vec()
                 } else if path.ends_with("/ListSecretProjects") {
@@ -572,7 +575,7 @@ mod tests {
         assert!(html.contains("name=\"name\"") && html.contains("name=\"image\""));
         assert!(html.contains("name=\"repo_url_100\""));
         assert!(html.contains("data-add-app-port") && html.contains("name=\"startup_script\""));
-        assert!(html.contains("Loading Sandboxes") && html.contains("Loading provider, secret"));
+        assert!(html.contains("Loading Sandboxes") && html.contains("Loading choices…"));
         assert!(
             !html.contains("No Sandboxes yet") && !html.contains("Preview URLs are unavailable")
         );
@@ -682,6 +685,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confidential_enabled_for_org_shows_in_create_options_and_draft_restore() {
+        let (upstream, _calls) = fixture("confidential enabled").await;
+        let dashboard = serve(crate::app(fixture_config(&upstream.origin))).await;
+        let (headers, csrf) = authority();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+        let options = client
+            .post(format!(
+                "{}/synthetic/_fragments/create-options",
+                dashboard.origin
+            ))
+            .headers(headers.clone())
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("actor", ACTOR),
+                ("organization", ORG),
+                ("draft_id", DRAFT),
+                ("draft_return", ""),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(options.status(), StatusCode::OK);
+        let options_html = options.text().await.unwrap();
+        assert!(
+            options_html.contains(r#"<option value="confidential">Confidential</option>"#),
+            "Confidential option should be rendered and enabled when the org is opted in"
+        );
+
+        let (status, _headers, draft_html, _calls) = submit("confidential enabled").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            draft_html.contains(r#"<option value="confidential">Confidential</option>"#),
+            "Confidential option should remain enabled after draft restore"
+        );
+    }
+
+    #[tokio::test]
     async fn registered_restore_route_rechecks_current_authority_and_membership_before_catalogs() {
         for (mode, expected) in [
             ("foreign origin", StatusCode::FORBIDDEN),
@@ -727,7 +771,7 @@ mod tests {
             assert!(html.contains("data-create-draft-restored=\"true\""));
             assert!(html.contains(&format!("value=\"{DRAFT}@9007199254740993\"")));
             assert!(html.contains(&format!("value=\"{PROJECT}\"")));
-            assert!(html.contains("Draft restored. Review current choices"));
+            assert!(html.contains("Draft restored"));
             assert!(
                 calls
                     .iter()

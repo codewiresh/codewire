@@ -167,9 +167,35 @@
 .cw-github-status { display: flex; align-items: center; gap: var(--space-1-5); min-width: 0; }
 .cw-github-browser-actions { display: flex; align-items: center; gap: var(--space-2); }
 .cw-github-browser-actions:not(:has(> :not([hidden]))) { display: none; }
-.cw-create-draft-tools { display: grid; gap: var(--space-2); }
-.cw-create-draft-tools:not(:has(> button:not([hidden]), > p:not(:empty))) { display: none; }
-.cw-create-draft-tools .cw-field-help { margin: 0; }
+.cw-create-draft-tools,
+.cw-create-options-status {
+  position: fixed;
+  z-index: 82;
+  left: var(--space-4);
+  bottom: var(--space-4);
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: min(var(--dialog-width), calc(100vw - var(--space-8)));
+  padding: var(--space-1-5) var(--space-3);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-popover);
+  color: var(--fg-secondary);
+  font-size: var(--text-small);
+  line-height: var(--leading-body);
+}
+.cw-create-draft-tools:not(:has(> button:not([hidden]), > p:not(:empty))),
+.cw-create-options-status[hidden] { display: none; }
+.cw-create-draft-tools .cw-field-help,
+.cw-create-options-status > p { margin: 0; }
+.cw-create-draft-tools .cw-field-help:empty { display: none; }
+[data-create-optional-options]:has(> .cw-create-options-status) { display: contents; }
+.cw-environment-form:has(.cw-create-draft-tools:not([hidden]):is(:has(> button:not([hidden])), :has(> p:not(:empty)))) .cw-create-options-status {
+  bottom: calc(var(--space-4) + var(--space-10));
+}
 
 /* The Sandbox detail page's preview ports. */
 .cw-port-panel { scroll-margin-top: var(--space-4); }
