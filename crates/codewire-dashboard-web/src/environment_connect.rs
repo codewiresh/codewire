@@ -1959,6 +1959,22 @@ mod tests {
                 "Stopped after 6 hours idle · Files saved",
             ),
             (
+                // Stopped by the 24-hour credit stop (#6108).
+                environment_row(Environment {
+                    id: "00000000-0000-4000-8000-000000000001".into(),
+                    state: S::Stopped.into(),
+                    desired_state: DesiredState::Stopped.into(),
+                    stop_reason: "credit".into(),
+                    setup_complete: true,
+                    ..Default::default()
+                }),
+                "message",
+                "neutral",
+                ("start", "Start Sandbox"),
+                "stopped",
+                "Stopped because compute credit ran out · Files saved",
+            ),
+            (
                 row(S::Stopped, DesiredState::Started, "", ""),
                 "setup",
                 "neutral",
@@ -2120,10 +2136,10 @@ mod tests {
         assert!(destroyed.deletion_started());
     }
 
-    /// The state pill reads plain "stopped" whatever stopped it; the page's
-    /// notice says why (#3384).
+    /// A credit stop shows `stopped (credit)` in the dashboard state label;
+    /// other stop reasons keep plain `stopped` (#3384, #6108).
     #[test]
-    fn a_stopped_sandbox_s_pill_reads_stopped_whatever_stopped_it() {
+    fn stopped_sandbox_pill_shows_credit_stop_reason_only() {
         let stopped = |reason: &str| {
             environment_row(Environment {
                 state: EnvironmentState::Stopped.into(),
@@ -2132,8 +2148,8 @@ mod tests {
             })
             .state_label()
         };
+        assert_eq!(stopped("credit"), "stopped (credit)");
         assert_eq!(stopped("idle"), "stopped");
-        assert_eq!(stopped("credit"), "stopped");
         assert_eq!(stopped("user"), "stopped");
         assert_eq!(stopped(""), "stopped");
     }

@@ -420,6 +420,36 @@ fn sandbox_rail_renders_state_aware_more_menu_metadata_for_each_lifecycle_state(
 }
 
 #[test]
+fn credit_stopped_sandbox_renders_stopped_credit_label() {
+    use codewire_proto::codewire::v1::{DesiredState, Environment, EnvironmentState};
+
+    let view = DashboardView {
+        has_selected_organization: true,
+        selected_organization_slug: "acme".to_owned(),
+        sandbox_rail_available: true,
+        sandboxes: vec![crate::environment_connect::environment_row(Environment {
+            id: "00000000-0000-4000-8000-000000000006".into(),
+            name: "credit-stopped-box".into(),
+            state: EnvironmentState::Stopped.into(),
+            desired_state: DesiredState::Stopped.into(),
+            stop_reason: "credit".into(),
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+
+    let body = SandboxRailTemplate { view: &view }
+        .render()
+        .expect("render sandbox rail");
+    assert!(
+        body.contains(
+            "data-rail-sandbox-name=\"credit-stopped-box\" data-rail-sandbox-state=\"stopped\" data-rail-sandbox-state-label=\"stopped (credit)\""
+        ),
+        "{body}"
+    );
+}
+
+#[test]
 fn the_shell_renders_the_collapsed_sidebar_and_both_sidebar_buttons() {
     for collapsed in [false, true] {
         let view = DashboardView {

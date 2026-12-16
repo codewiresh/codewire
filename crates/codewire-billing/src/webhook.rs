@@ -1048,6 +1048,25 @@ pub(crate) async fn org_owner_email_by_id(pool: &PgPool, org_id: &str) -> Option
     .flatten()
 }
 
+/// Every enabled member of the organization with a non-empty email address,
+/// deduplicated and sorted deterministically.
+pub(crate) async fn org_member_emails_by_id(
+    pool: &PgPool,
+    org_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT DISTINCT u.email FROM org_members m
+           JOIN users u ON u.id = m.user_id
+           WHERE m.org_id = $1
+             AND u.enabled = true
+             AND btrim(u.email) <> ''
+           ORDER BY u.email"#,
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// The organization a billing email is about: its slug, for the link to its
 /// Billing page (#4553), and its name, for the subject and the text (#5298).
 /// Without them the email still goes, linking to the dashboard and in general

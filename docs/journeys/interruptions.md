@@ -149,13 +149,14 @@ Issue: #6108.
 
 - **Entry points:** email, `cw --cloud ls` and the dashboard.
 - **States to exercise:** an organization at zero credit through the 24 h
-  window, with a running Sandbox.
+  window, with a running Sandbox and multiple organization members.
 - **Driving it:** no command yet to bring a test organization to the stop
   on Dev (#6108).
-- **Proof:** at the stop, everyone in the organization is told, and the
-  Sandbox shows `stopped (credit)`.
-- **Gotchas:** the low-credit and "stop in 24 hours" emails go to the owner
-  only today.
+- **Proof:** at the stop, every enabled member in the organization receives
+  the credit-stop email, and both `cw --cloud ls` and the dashboard show the
+  Sandbox as `stopped (credit)`.
+- **Gotchas:** the low-credit and "stop in 24 hours" emails still go to the
+  owner only; the stop email goes to every enabled member once the stop runs.
 - **Observed:** not yet observed.
 
 ## `interrupt-suspended`: a suspension says it was a suspension

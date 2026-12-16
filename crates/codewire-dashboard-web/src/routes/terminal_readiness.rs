@@ -175,8 +175,12 @@ impl Readiness {
         let hibernating = environment_connect::lifecycle::is_hibernating(&row);
         let stopping = environment_connect::lifecycle::is_stopping_transition(&row);
         let raw_label = row.state_label();
-        let state_label = if !workspace && raw_label == "hibernating" {
-            "stopping"
+        let state_label = if !workspace {
+            match raw_label {
+                "hibernating" => "stopping",
+                "stopped (credit)" => "stopped",
+                other => other,
+            }
         } else {
             raw_label
         };
@@ -755,6 +759,32 @@ mod tests {
         assert_eq!(legacy["lifecycle"]["stateLabel"], "stopping");
         assert!(legacy["lifecycle"].get("hibernating").is_none());
         assert_eq!(legacy["lifecycle"].as_object().unwrap().len(), 8);
+
+        let credit_stopped_env = || {
+            environment_connect::environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                state: EnvironmentState::Stopped.into(),
+                desired_state: DesiredState::Stopped.into(),
+                stop_reason: "credit".into(),
+                ..Default::default()
+            })
+        };
+        let ws_credit = serde_json::to_value(Readiness::new(
+            credit_stopped_env(),
+            true,
+            DesiredState::Stopped as i32,
+            Some(ReadinessFields::Workspace),
+        ))
+        .unwrap();
+        assert_eq!(ws_credit["lifecycle"]["stateLabel"], "stopped (credit)");
+        let legacy_credit = serde_json::to_value(Readiness::new(
+            credit_stopped_env(),
+            true,
+            DesiredState::Stopped as i32,
+            Some(ReadinessFields::Lifecycle),
+        ))
+        .unwrap();
+        assert_eq!(legacy_credit["lifecycle"]["stateLabel"], "stopped");
 
         let stopping_env = || {
             environment_connect::environment_row(Environment {

@@ -140,6 +140,19 @@ impl EmailClient {
             .await
     }
 
+    /// Running Sandboxes were stopped because compute credit stayed exhausted
+    /// for 24 hours; sent to every enabled member of the organization.
+    pub async fn send_credit_stopped(
+        &self,
+        to: &str,
+        org_slug: Option<&str>,
+        org_name: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let billing_url = self.billing_url(org_slug);
+        self.send(to, &credit_stopped_email(org_name, &billing_url))
+            .await
+    }
+
     /// The confirmation that an account was deleted (#3679).
     pub async fn send_account_deleted(&self, to: &str) -> anyhow::Result<()> {
         self.send(to, &account_deleted_email()).await
@@ -193,6 +206,9 @@ fn payment_receipt_email(data: &ReceiptData) -> Email {
 
 /// Why an organization's owner gets its billing emails.
 const OWNER_BILLING_REASON: &str = "You got this email because you own an organization on Codewire and receive its billing emails.";
+
+/// Why every member of an organization gets the credit-stop notice.
+const MEMBER_BILLING_REASON: &str = "You got this email because you belong to an organization on Codewire whose running Sandboxes were stopped.";
 
 /// The longest organization name an email carries. A longer one is cut with
 /// "…", so the subject stays well within what mail services accept.
@@ -312,6 +328,31 @@ fn credit_exhausted_email(org_name: Option<&str>, billing_url: &str) -> Email {
     )
     .button("Add credit", billing_url)
     .reason(OWNER_BILLING_REASON)
+}
+
+fn credit_stopped_email(org_name: Option<&str>, billing_url: &str) -> Email {
+    let email = match organization_name(org_name) {
+        Some(name) => Email::new(
+            format!("{name}'s Sandboxes were stopped (out of credit) — Codewire"),
+            format!("{name}'s Sandboxes were stopped"),
+        )
+        .paragraph(format!(
+            "{name}'s running Sandboxes were stopped because compute credit ran out more than 24 hours ago. Their storage is kept, and they now show as stopped (credit)."
+        )),
+        None => Email::new(
+            "Your organization's Sandboxes were stopped (out of credit) — Codewire",
+            "Your organization's Sandboxes were stopped",
+        )
+        .paragraph(
+            "Running Sandboxes were stopped because compute credit ran out more than 24 hours ago. Their storage is kept, and they now show as stopped (credit).",
+        ),
+    };
+    email
+        .paragraph(
+            "An organization owner can add a payment method or credit on the organization's Billing page, and Sandboxes can be started again once credit is restored.",
+        )
+        .button("View Billing", billing_url)
+        .reason(MEMBER_BILLING_REASON)
 }
 
 fn account_deleted_email() -> Email {
@@ -474,6 +515,7 @@ mod tests {
             payment_failed_email(1250, "eur", None, &dashboard),
             credit_low_email(250, None, None, &dashboard),
             credit_exhausted_email(None, &dashboard),
+            credit_stopped_email(None, &dashboard),
         ] {
             let urls: Vec<_> = email
                 .blocks
@@ -504,6 +546,7 @@ mod tests {
                 "Add credit",
             ),
             (credit_exhausted_email(None, &billing_url), "Add credit"),
+            (credit_stopped_email(None, &billing_url), "View Billing"),
         ] {
             let buttons: Vec<_> = email
                 .blocks
@@ -570,6 +613,14 @@ mod tests {
             (
                 "billing-credit-exhausted-unnamed",
                 credit_exhausted_email(None, &billing),
+            ),
+            (
+                "billing-credit-stopped",
+                credit_stopped_email(Some("Acme"), &billing),
+            ),
+            (
+                "billing-credit-stopped-unnamed",
+                credit_stopped_email(None, &billing),
             ),
             ("billing-account-deleted", account_deleted_email()),
             // The operator's purchase notices (#5358), to the operator only.
@@ -750,6 +801,7 @@ mod tests {
         for email in [
             email,
             credit_low_email(140, None, Some("Acme\nLabs"), &billing),
+            credit_stopped_email(Some("Acme\nLabs"), &billing),
             payment_failed_email(1250, "eur", Some("Acme\nLabs"), &billing),
         ] {
             assert!(
@@ -774,6 +826,7 @@ mod tests {
         for email in [
             credit_exhausted_email(Some("<b>Acme</b> & Co"), &billing),
             credit_low_email(140, None, Some("<b>Acme</b> & Co"), &billing),
+            credit_stopped_email(Some("<b>Acme</b> & Co"), &billing),
             payment_failed_email(1250, "eur", Some("<b>Acme</b> & Co"), &billing),
         ] {
             let html = email.html();
@@ -811,6 +864,44 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "transactional email delivery is not configured"
+        );
+    }
+
+    #[test]
+    fn credit_stopped_email_names_organization_and_addresses_all_members() {
+        let billing = FrontendOrigin::parse("https://codewire.sh")
+            .unwrap()
+            .billing_url(Some("acme"));
+        let named = credit_stopped_email(Some("Acme"), &billing);
+        assert_eq!(
+            named.subject,
+            "Acme's Sandboxes were stopped (out of credit) — Codewire"
+        );
+        assert_eq!(named.heading, "Acme's Sandboxes were stopped");
+        assert!(
+            first_sentence(&named).contains("Acme's running Sandboxes were stopped"),
+            "{}",
+            first_sentence(&named)
+        );
+        let text = named.text();
+        assert!(text.contains("stopped (credit)"), "{text}");
+        assert!(text.contains("storage is kept"), "{text}");
+        assert!(text.contains(MEMBER_BILLING_REASON), "{text}");
+        assert!(!text.contains(OWNER_BILLING_REASON), "{text}");
+
+        let unnamed = credit_stopped_email(None, &billing);
+        assert_eq!(
+            unnamed.subject,
+            "Your organization's Sandboxes were stopped (out of credit) — Codewire"
+        );
+        assert_eq!(
+            unnamed.heading,
+            "Your organization's Sandboxes were stopped"
+        );
+        assert!(
+            first_sentence(&unnamed).starts_with("Running Sandboxes were stopped"),
+            "{}",
+            first_sentence(&unnamed)
         );
     }
 }

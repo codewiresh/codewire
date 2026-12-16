@@ -68,7 +68,7 @@
 
   const lifecycleFields = ["stateLabel", "suspended", "hibernated", "suspendEligible", "resumeEligible", "hibernateEligible", "snapshotEligible", "forkEligible"];
   const workspaceLifecycleFields = ["hibernating", "stopping", "sleepMode", "hibernatedMeta", "waking"];
-  const validStateLabels = [...states, "deleting…", "deleted", "suspended", "hibernated", "hibernating"];
+  const validStateLabels = [...states, "deleting…", "deleted", "suspended", "hibernated", "hibernating", "stopped (credit)"];
   function validLifecycle(value) {
     return P.closed(value, lifecycleFields, workspaceLifecycleFields)
       && validStateLabels.includes(value.stateLabel)

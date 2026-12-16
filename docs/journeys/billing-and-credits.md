@@ -302,28 +302,40 @@ the first Production release after codewire/deploy#245.
     −€0.06 and admitted at 13:07:21Z after credit was restored.
   - Production: not yet observed.
 
-## 7. `billing-notice`: the low and out-of-credit emails
+## 7. `billing-notice`: the low, out-of-credit and credit-stop emails
 
-- **Entry points:** the organization owner's inbox.
+- **Entry points:** the organization owner's inbox (for low-credit and
+  out-of-credit warnings); every enabled organization member's inbox, `cw ls`
+  and the dashboard (for the 24-hour credit stop, #6108).
 - **States to exercise:** running low with top-up off, and with top-up on
-  and a card (#4754); running out; a send the mail service rejects; an owner
-  who owns a second organization (#5298).
+  and a card (#4754); running out; running Sandboxes stopped 24 hours after
+  running out (including non-owner members and disabled members, #6108); a send
+  the mail service rejects; an owner who owns a second organization (#5298).
 - **Proof:** each notice is sent once per spell (once per running-out, once
-  per running-low since credit last came in). A rejected send is retried
-  after 1, 2, 4 … minutes, at most a day apart, and is logged once per
+  per running-low since credit last came in, and once per exhaustion spell
+  when the 24-hour credit stop stops at least one Sandbox). A rejected send is
+  retried after 1, 2, 4 … minutes, at most a day apart, and is logged once per
   attempt (#4087). Running low with top-up on says what top-up charges to
-  the saved card at €0, and still offers Add credit.
-- **Which organization** (#5298): the low, out-of-credit and payment-failed
-  emails name the organization in the subject, the heading and the first
-  sentence, for example "Acme has run out of compute credit". An owner of
-  two organizations can tell which one it is without opening the link. A
-  name with a line break reads as one line; a name that can't be read keeps
-  the general words ("Your compute credit has run out"), and the email is
-  still sent.
+  the saved card at €0, and still offers Add credit. When the 24-hour credit
+  stop runs, every enabled member of the organization receives the stop email
+  (stating that running Sandboxes were stopped, storage is kept, and an owner
+  can add credit on the Billing page), disabled members do not, and both
+  `cw ls` and the dashboard show each credit-stopped Sandbox as
+  `stopped (credit)` (#6108).
+- **Which organization** (#5298, #6108): the low, out-of-credit, credit-stop
+  and payment-failed emails name the organization in the subject, the heading
+  and the first sentence, for example "Acme has run out of compute credit" or
+  "Acme's Sandboxes were stopped (out of credit)". A member of two
+  organizations can tell which one it is without opening the link. A name with
+  a line break reads as one line; a name that can't be read keeps the general
+  words ("Your compute credit has run out" / "Your organization's Sandboxes
+  were stopped"), and the email is still sent.
 - **Observed:**
   - Dev, `e0841e760`, 2026-11-13 (#4087): marked out of credit at
     12:56:10.556Z, one notice sent at 12:56:10.812Z, none again through
     13:04Z.
+  - The 24-hour credit stop email to all members and dashboard
+    `stopped (credit)` label (#6108): not yet observed.
   - The failure backoff: not yet observed on any surface; no Dev address is
     rejected by its mail service.
   - Production: not yet observed.

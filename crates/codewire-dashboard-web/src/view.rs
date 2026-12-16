@@ -1489,8 +1489,10 @@ pub(crate) struct EnvironmentRow {
     pub(crate) state: &'static str,
     pub(crate) state_tone: &'static str,
     pub(crate) state_symbol: &'static str,
-    /// "idle" when it stopped itself (#3384), for the page's notice. The
-    /// state pill reads plain "stopped" whatever stopped it.
+    /// "idle" when it stopped itself (#3384), "credit" when the 24-hour credit
+    /// stop stopped it (#6108), or a hibernate transition reason. The state
+    /// pill reads "stopped (credit)" for a credit stop and plain "stopped"
+    /// otherwise.
     pub(crate) stop_reason: &'static str,
     /// Its idle timeout in seconds, 0 for off (#3384).
     pub(crate) idle_stop_seconds: i32,

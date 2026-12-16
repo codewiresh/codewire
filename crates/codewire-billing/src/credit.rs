@@ -1231,11 +1231,13 @@ pub const LOW_BALANCE_NANO_EUR: i64 = 5 * NANO_EUR_PER_EURO;
 
 const LOW_NOTICE: &str = "credit_low_notice";
 const EXHAUSTED_NOTICE: &str = "credit_exhausted_notice";
+const STOPPED_NOTICE: &str = "credit_stopped_notice";
 /// A send that failed, with the notice's kind in `metadata.kind`. Billing's
 /// own retry state, so the Billing page leaves it out (#4087).
 pub(crate) const NOTICE_FAILED: &str = "credit_notice_failed";
 
-/// An email an organization's owner is due.
+/// A credit notice email due for an organization (`Low` and `Exhausted` go to
+/// the owner; `Stopped` goes to every enabled member of the organization).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreditNotice {
     Low {
@@ -1246,6 +1248,9 @@ pub enum CreditNotice {
         top_up_cents: Option<i32>,
     },
     Exhausted {
+        organization_id: String,
+    },
+    Stopped {
         organization_id: String,
     },
 }
@@ -1278,6 +1283,35 @@ pub async fn credit_notices_due(pool: &PgPool) -> anyhow::Result<Vec<CreditNotic
            ORDER BY o.id"#,
     )
     .bind(EXHAUSTED_NOTICE)
+    .bind(NOTICE_FAILED)
+    .fetch_all(pool)
+    .await?;
+    let stopped: Vec<String> = sqlx::query_scalar(
+        r#"SELECT o.id FROM organizations o
+           WHERE o.credit_exhausted_at IS NOT NULL AND o.rate_card <> 'unlimited'
+             AND o.cloud_activated_at IS NOT NULL
+             AND o.pending_plan IS NULL
+             AND o.deletion_state = 'active'
+             AND EXISTS (
+                 SELECT 1 FROM environments e
+                 WHERE e.org_id = o.id
+                   AND e.stop_reason = 'credit'
+                   AND e.state_changed_at >= o.credit_exhausted_at
+                   AND e.state NOT IN ('destroyed', 'destroying', 'archived'))
+             AND NOT EXISTS (
+                 SELECT 1 FROM billing_events e
+                 WHERE e.org_id = o.id AND e.event_type = $1
+                   AND e.created_at >= o.credit_exhausted_at)
+             AND NOT EXISTS (
+                 SELECT 1 FROM billing_events f
+                 WHERE f.org_id = o.id AND f.event_type = $2 AND f.metadata->>'kind' = $1
+                   AND f.created_at >= o.credit_exhausted_at
+                 HAVING max(f.created_at) + LEAST(
+                     power(2, LEAST(count(*) - 1, 11)) * interval '1 minute',
+                     interval '1 day') > now())
+           ORDER BY o.id"#,
+    )
+    .bind(STOPPED_NOTICE)
     .bind(NOTICE_FAILED)
     .fetch_all(pool)
     .await?;
@@ -1325,6 +1359,11 @@ pub async fn credit_notices_due(pool: &PgPool) -> anyhow::Result<Vec<CreditNotic
         .into_iter()
         .map(|organization_id| CreditNotice::Exhausted { organization_id })
         .chain(
+            stopped
+                .into_iter()
+                .map(|organization_id| CreditNotice::Stopped { organization_id }),
+        )
+        .chain(
             low.into_iter()
                 .map(
                     |(organization_id, balance_nano_eur, top_up_cents)| CreditNotice::Low {
@@ -1363,9 +1402,11 @@ async fn record_notice_failure(
     Ok(())
 }
 
-/// Emails each due notice to the organization's owner, where this deployment
-/// enforces credit. A failed send is logged and recorded, and is due again
-/// after its backoff (`credit_notices_due`).
+/// Emails each due notice where this deployment enforces credit: low and
+/// out-of-credit warnings go to the organization's owner, and the 24-hour
+/// credit-stop notice goes to every enabled member of the organization. A
+/// failed send is logged and recorded, and is due again after its backoff
+/// (`credit_notices_due`).
 pub async fn send_credit_notices(
     pool: &PgPool,
     email: &crate::email::EmailClient,
@@ -1376,11 +1417,58 @@ pub async fn send_credit_notices(
     }
     let mut sent = 0;
     for notice in credit_notices_due(pool).await? {
+        if let CreditNotice::Stopped { organization_id } = &notice {
+            let recipients = crate::webhook::org_member_emails_by_id(pool, organization_id).await?;
+            if recipients.is_empty() {
+                tracing::warn!(
+                    organization_id,
+                    "credit notice: the organization has no enabled members"
+                );
+                continue;
+            }
+            let organization = crate::webhook::organization_for_email(
+                pool,
+                organization_id,
+                "credit stopped notice",
+            )
+            .await;
+            let mut delivered = 0usize;
+            for recipient in &recipients {
+                match email
+                    .send_credit_stopped(
+                        recipient,
+                        organization.slug.as_deref(),
+                        organization.name.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        delivered += 1;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            organization_id,
+                            kind = STOPPED_NOTICE,
+                            %error,
+                            "credit notice: send failed"
+                        );
+                    }
+                }
+            }
+            if delivered > 0 {
+                record_notice(pool, organization_id, STOPPED_NOTICE).await?;
+                sent += delivered;
+            } else {
+                record_notice_failure(pool, organization_id, STOPPED_NOTICE).await?;
+            }
+            continue;
+        }
         let (organization_id, kind) = match &notice {
             CreditNotice::Low {
                 organization_id, ..
             } => (organization_id, LOW_NOTICE),
             CreditNotice::Exhausted { organization_id } => (organization_id, EXHAUSTED_NOTICE),
+            CreditNotice::Stopped { .. } => unreachable!("handled above"),
         };
         let Some(owner) = crate::webhook::org_owner_email_by_id(pool, organization_id).await else {
             tracing::warn!(
@@ -1416,6 +1504,7 @@ pub async fn send_credit_notices(
                     )
                     .await
             }
+            CreditNotice::Stopped { .. } => unreachable!("handled above"),
         };
         match result {
             Ok(()) => {
@@ -2190,6 +2279,9 @@ mod tests {
                     }
                     | CreditNotice::Exhausted {
                         organization_id: id,
+                    }
+                    | CreditNotice::Stopped {
+                        organization_id: id,
                     } => id == &organization_id,
                 })
                 .collect::<Vec<_>>()
@@ -2760,7 +2852,8 @@ mod tests {
                     CreditNotice::Low {
                         organization_id, ..
                     }
-                    | CreditNotice::Exhausted { organization_id } => organization_id == &org,
+                    | CreditNotice::Exhausted { organization_id }
+                    | CreditNotice::Stopped { organization_id } => organization_id == &org,
                 })
         );
 
@@ -2848,7 +2941,8 @@ mod tests {
                     CreditNotice::Low {
                         organization_id, ..
                     }
-                    | CreditNotice::Exhausted { organization_id } => organization_id == &org,
+                    | CreditNotice::Exhausted { organization_id }
+                    | CreditNotice::Stopped { organization_id } => organization_id == &org,
                 }),
             "low prepaid credit must not alert while active plan allowance remains"
         );
@@ -3042,6 +3136,171 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        cleanup(&pool, fixture).await;
+    }
+
+    #[tokio::test]
+    async fn db_credit_stop_notice_emails_every_enabled_member_once_per_spell() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let fixture = seed(&pool, "regular").await;
+        let org = fixture.organization_id.clone();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let member_id = format!("user_credit_member_{suffix}");
+        let disabled_id = format!("user_credit_disabled_{suffix}");
+        let owner_email = format!("owner-{suffix}@example.test");
+        let member_email = format!("member-{suffix}@example.test");
+        let disabled_email = format!("disabled-{suffix}@example.test");
+
+        sqlx::query("UPDATE users SET email = $2, enabled = true WHERE id = $1")
+            .bind(&fixture.user_id)
+            .bind(&owner_email)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, email, enabled) VALUES ($1, $2, true)")
+            .bind(&member_id)
+            .bind(&member_email)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, email, enabled) VALUES ($1, $2, false)")
+            .bind(&disabled_id)
+            .bind(&disabled_email)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (user_id, role) in [
+            (fixture.user_id.as_str(), "owner"),
+            (member_id.as_str(), "member"),
+            (disabled_id.as_str(), "member"),
+        ] {
+            sqlx::query(
+                "INSERT INTO org_members (id, org_id, user_id, role) \
+                 VALUES (gen_random_uuid()::text, $1, $2, $3)",
+            )
+            .bind(&org)
+            .bind(user_id)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // Exhausted 25 hours ago, but no Sandbox has been stopped for credit yet.
+        sqlx::query(
+            "UPDATE organizations SET credit_exhausted_at = now() - interval '25 hours' \
+             WHERE id = $1",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        record_notice(&pool, &org, EXHAUSTED_NOTICE).await.unwrap();
+        assert!(
+            !credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .contains(&CreditNotice::Stopped {
+                    organization_id: org.clone(),
+                }),
+            "no credit-stop notice before a Sandbox is actually stopped for credit"
+        );
+
+        // Once the reconciler marks a Sandbox stopped for credit in this spell,
+        // the credit-stop notice becomes due and emails every enabled member.
+        let env_id = format!("env_credit_stop_{suffix}");
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, type, preset_id, state, \
+             desired_state, stop_reason, state_changed_at, project_spec) \
+             VALUES ($1, $2, $3, 'sandbox', $2, 'stopped', 'stopped', 'credit', now(), '{}'::jsonb)",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(&fixture.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .contains(&CreditNotice::Stopped {
+                    organization_id: org.clone(),
+                }),
+            "credit-stop notice must be due after a Sandbox is stopped for credit"
+        );
+
+        let (email, outbox) = crate::email::EmailClient::recording();
+        send_credit_notices(&pool, &email, CreditEnforcement::On)
+            .await
+            .unwrap();
+        let mut sent_to: Vec<String> = outbox
+            .sent()
+            .into_iter()
+            .filter(|m| m.subject.contains("Sandboxes were stopped"))
+            .map(|m| m.to)
+            .collect();
+        sent_to.sort();
+        let mut expected = vec![owner_email.clone(), member_email.clone()];
+        expected.sort();
+        assert_eq!(
+            sent_to, expected,
+            "every enabled member (owner + member), and never disabled members, must receive the credit-stop email"
+        );
+
+        // Already sent for this spell: not due again.
+        assert!(
+            !credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .contains(&CreditNotice::Stopped {
+                    organization_id: org.clone(),
+                }),
+            "credit-stop notice must be sent only once per exhaustion spell"
+        );
+
+        // A later exhaustion spell does not trigger from the older spell's stopped Sandbox.
+        sqlx::query(
+            "UPDATE environments SET state_changed_at = now() - interval '2 hours' WHERE id = $1",
+        )
+        .bind(&env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE organizations SET credit_exhausted_at = now() WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .contains(&CreditNotice::Stopped {
+                    organization_id: org.clone(),
+                }),
+            "a prior spell's stopped Sandbox must not trigger a new spell's credit-stop notice"
+        );
+
+        for table in ["org_members", "billing_events"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE org_id = $1"
+            )))
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for user_id in [&member_id, &disabled_id] {
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         cleanup(&pool, fixture).await;
     }
 }

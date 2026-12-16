@@ -80,6 +80,12 @@ immediately create and run cloud Sandboxes on its sign-up credit
 ([onboarding.md](docs/journeys/onboarding.md),
 [billing-and-credits.md](docs/journeys/billing-and-credits.md)).
 
+When a charging organization's compute credit stays exhausted for 24 hours, the
+platform stops its running cloud Sandboxes (including protected Sandboxes) while
+keeping their storage. The stop emails every enabled member of the organization
+once per exhaustion spell, and both `cw ls` and the dashboard show each
+credit-stopped Sandbox as `stopped (credit)` (#6108).
+
 ### Automations
 
 Target, not shipped (#6750): an **automation** runs a command or agent

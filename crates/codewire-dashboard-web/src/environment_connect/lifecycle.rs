@@ -96,6 +96,7 @@ pub(crate) async fn hibernate_environment(
 pub(crate) fn stop_reason_name(raw: &str) -> &'static str {
     match raw {
         "idle" => "idle",
+        "credit" => "credit",
         "hibernate_user" => "hibernate_user",
         "hibernate_idle" => "hibernate_idle",
         "hibernate_maintenance" => "hibernate_maintenance",
@@ -143,6 +144,7 @@ pub(crate) fn state_label(row: &crate::view::EnvironmentRow) -> &'static str {
     match row.state {
         "destroying" => "deleting…",
         "destroyed" => "deleted",
+        "stopped" if row.stop_reason == "credit" => "stopped (credit)",
         state => state,
     }
 }
@@ -196,6 +198,8 @@ pub(crate) fn stopped_meta(row: &crate::view::EnvironmentRow) -> String {
         )
     } else if row.stop_reason == "idle" {
         format!("Stopped{when} after idle · Files saved")
+    } else if row.stop_reason == "credit" {
+        format!("Stopped{when} because compute credit ran out · Files saved")
     } else {
         format!("Stopped{when} · Files saved")
     }
