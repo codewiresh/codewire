@@ -322,7 +322,7 @@ async function rowMenu(walk: Page, slug: string, name: string): Promise<void> {
     }],
     ["dialog-items", async () => {
       const panel = menu.locator(".cw-menu-panel");
-      for (const item of ["Edit", "Resize", "Delete"]) {
+      for (const item of ["Edit", "Delete"]) {
         await expect(panel.getByRole("button", { name: item, exact: true })).toHaveAttribute("aria-haspopup", "dialog");
       }
       await expect(panel.locator("details.cw-disclosure:not([data-inventory-stop-fallback])")).toHaveCount(0);
@@ -1385,7 +1385,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
   }, accepted);
   const runLifecycleLiveState = async () => {
     await stage("lifecycle-live-state", async () => {
-      await button(page, "Stop").click();
+      await button(await workspaceMenu(page, "More actions"), "Stop").click();
       const stop = dialog(page, `Stop ${owned.name}?`);
       await expect(button(stop, "Cancel")).toBeFocused();
       // Each confirmation says what happens to processes, files and the deadline.
@@ -1396,7 +1396,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
       // Stop and Start run in-place without a page reload, duplicate banners, or
       // ?message= redirects (#7010).
       await page.evaluate(() => { document.documentElement.dataset.uxLifecycleInPlace = "1"; });
-      await button(page, "Stop").click();
+      await button(await workspaceMenu(page, "More actions"), "Stop").click();
       await button(stop, "Stop Sandbox").click();
       await expect(stop).toBeHidden();
       await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
@@ -1410,7 +1410,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
       await expect(notice(page)).toBeVisible();
       await expect(notice(page)).toHaveAttribute("data-graphic", "stopped");
       await expect(noticeText(page)).toContainText("Files saved");
-      await expect(page.locator('[data-sandbox-actions] [data-sandbox-action="start"]')).toBeHidden();
+      await expect(page.locator('[data-sandbox-actions] > form [data-sandbox-action="start"]')).toBeHidden();
       await button(page, "Start Sandbox").click();
       await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
       await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
@@ -1785,32 +1785,36 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(rows).toContainText("__UX_PREVIEW_ready__");
     await attachedTerminal(page, TERMINAL_ATTACH_MS);
   });
-  // More actions lists Edit first, then Open in VS Code (with its icon saying
-  // it opens outside the page), with Resize and Delete; Refresh sandbox status
-  // is gone, since the page's status updates by itself (owner, 2026-11-13,
-  // #4542; #7385).
+  // More actions lists Edit (ports, network, size, etc.) first, then Open in VS
+  // Code (with its icon saying it opens outside the page), with Stop and Delete
+  // (Resize lives inside Edit -> Resources; inline metadata lives in the unified
+  // Info panel #sandbox-details-card; #7895).
   await stage("sandbox-menu", async () => {
     const sandboxMenu = await workspaceMenu(page, "More actions");
-    const menuDetails = sandboxMenu.locator(".cw-workspace-details");
-    await expect(menuDetails.locator(".cw-menu-heading")).toHaveCount(0);
-    for (const label of ["Preset", "Resources", "Credential profile", "Secrets", "Network policy", "Mesh Network", "Created", "Running time", "ID"]) {
-      await expect(menuDetails.locator("dt").filter({ hasText: label })).toHaveCount(1);
-    }
+    await expect(sandboxMenu.locator(".cw-workspace-details")).toHaveCount(0);
     const items = sandboxMenu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
     const open = sandboxMenu.getByRole("link", { name: "Open in VS Code", exact: true });
-    await expect(items.nth(0)).toHaveText("Edit");
+    await expect(items.nth(0)).toContainText("Edit");
+    await expect(button(sandboxMenu, "Edit")).toBeVisible();
     await expect(items.nth(1)).toHaveText("Open in VS Code");
     await expect(open).toHaveAttribute("href", /^vscode:\/\//);
     await expect(open.locator('svg[aria-hidden="true"] use')).toHaveAttribute("href", /#icon-external$/);
-    await expect(button(sandboxMenu, "Resize")).toBeVisible();
+    await expect(button(sandboxMenu, "Stop")).toBeVisible();
     await expect(button(sandboxMenu, "Delete")).toBeVisible();
+    await expect(button(sandboxMenu, "Resize")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Refresh sandbox status/ })).toHaveCount(0);
     await page.keyboard.press("Escape");
     const titleTrigger = page.locator(".cw-workspace-title h1 > .cw-workspace-title-trigger");
     await titleTrigger.hover();
-    await expect(page.locator("#sandbox-details-card")).toBeVisible();
+    const detailsCard = page.locator("#sandbox-details-card");
+    await expect(detailsCard).toBeVisible();
+    const cardDetails = detailsCard.locator(".cw-workspace-details");
+    await expect(cardDetails.locator(".cw-menu-heading")).toHaveCount(0);
+    for (const label of ["Preset", "Resources", "Credential profile", "Secrets", "Network policy", "Mesh Network", "Created", "Running time", "ID"]) {
+      await expect(cardDetails.locator("dt").filter({ hasText: label })).toHaveCount(1);
+    }
     await page.keyboard.press("Escape");
-    await expect(page.locator("#sandbox-details-card")).toBeHidden();
+    await expect(detailsCard).toBeHidden();
   });
   await stage("resize-dismissal", async () => {
     // The detail page shows the exact resources and the scheduled deletion
@@ -1820,18 +1824,18 @@ export async function runDevUxWalkthrough(page: Page, options: {
     expect(deadline).toBeGreaterThan(Date.now());
     expect(deadline).toBeLessThanOrEqual(Date.now() + 65 * 60_000);
     const sandboxMenu = await workspaceMenu(page, "More actions");
-    await button(sandboxMenu, "Resize").click();
-    const resize = dialog(page, `Resize ${owned.name}`);
-    await expect(resize).toBeVisible();
-    await expect(button(resize, "Close Resize")).toBeVisible();
+    await button(sandboxMenu, "Edit").click();
+    await expect(editDialog).toBeVisible();
+    await editRow("resources").click();
+    const editResources = editDialog.locator('[data-workspace-detail="resources"]');
     // Resize offers Create's choices with the current resources selected.
-    await expect(resize).toContainText("Some changes require a restart.");
-    await expect(resize.getByLabel("CPU", { exact: true }).locator("option:checked")).toHaveText("1 vCPU");
-    await expect(resize.getByLabel("Memory", { exact: true }).locator("option:checked")).toHaveText("2 GiB");
-    await expect(resize.getByLabel("Disk (GiB)", { exact: true })).toHaveValue("10");
+    await expect(editResources).toContainText("Some changes require a restart.");
+    await expect(editResources.getByLabel("CPU", { exact: true }).locator("option:checked")).toHaveText("1 vCPU");
+    await expect(editResources.getByLabel("Memory", { exact: true }).locator("option:checked")).toHaveText("2 GiB");
+    await expect(editResources.getByLabel("Disk (GiB)", { exact: true })).toHaveValue("10");
     await page.mouse.click(2, 2);
-    await expect(resize).not.toBeVisible();
-    await expect(button(sandboxMenu, "Resize")).toBeFocused();
+    await expect(editDialog).not.toBeVisible();
+    await expect(button(sandboxMenu, "Edit")).toBeFocused();
   });
   const runSetupRetry = async () => {
     // Each check runs only on what the one before it showed: a Retry needs
