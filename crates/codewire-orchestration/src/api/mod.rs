@@ -174,6 +174,11 @@ pub struct ApiState {
     /// Global kill switch (`CODEWIRE_AGENT_MESH_ENABLED`) for agent-to-agent
     /// Mesh peer messaging and peer commands (#7478).
     pub agent_mesh_enabled: bool,
+    /// Optional internal Mesh client (`CODEWIRE_MESH_INTERNAL_URL` +
+    /// `CODEWIRE_MESH_INTERNAL_TLS_ROOTS_FILE`) used to verify caller network
+    /// membership before `CreateEnvironment` or `ForkEnvironment` writes any
+    /// state (#5639).
+    pub mesh_network_admission: Option<create::mesh_admission::MeshNetworkAdmissionClient>,
 }
 
 /// The deliberately permanent browser-facing routes.

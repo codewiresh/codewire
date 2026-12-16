@@ -59,5 +59,6 @@ pub(crate) async fn offline(pool: PgPool) -> ApiState {
         inline_worker: None,
         lease_owner: crate::lease_owner::LeaseOwner::none(),
         agent_mesh_enabled: false,
+        mesh_network_admission: None,
     }
 }

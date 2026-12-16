@@ -55,6 +55,8 @@ Issue: #3350.
   - a Sandbox stopped and started again;
   - a node revoked by a Mesh Network owner;
   - a Sandbox deleted;
+  - a raw `CreateEnvironment` API call naming a nonexistent Mesh Network
+    (#5639, not yet observed);
   - deleting the Mesh Network while nodes remain, then after.
 - **Driving it:**
 
@@ -95,6 +97,10 @@ Issue: #3350.
     owner)` and its probe fails;
   - deleting the Mesh Network is refused while it has nodes, and succeeds
     after the Sandboxes are deleted;
+  - a raw `CreateEnvironment` API call with a nonexistent Mesh Network fails
+    with `404 network_not_found`, and `cw ls` and the cluster show no
+    environment, attachment, template, warm pool or claim for it (#5639,
+    not yet observed);
   - no Sandbox holds a platform API key, a user sign-in, an invite code or
     a long-lived Mesh credential (#3350's acceptance).
 - **Gotchas:**

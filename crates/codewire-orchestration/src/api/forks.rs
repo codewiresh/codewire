@@ -46,6 +46,7 @@ pub struct ForkEnvironmentBody {
     pub confirmed_with: codewire_platform_credentials::ConfirmedWith,
     pub omit_application_previews: bool,
     pub network: Option<String>,
+    pub mesh_credential: Option<super::create::mesh_admission::PresentedMeshCredential>,
     pub network_policy: Option<String>,
     pub request_id: Option<String>,
     pub idle_stop_seconds: Option<i32>,
@@ -524,6 +525,7 @@ pub(crate) async fn admit_fork_environment(
         omit_application_previews: input.omit_application_previews,
         network: input.network.clone(),
         network_access: None,
+        mesh_credential: None,
         source_snapshot_id: None,
         placement_host: None,
         region: Some(source.region.clone()),
@@ -641,6 +643,13 @@ pub async fn fork_environment_core(
         input.name.as_deref(),
         &state.sandbox_cfg,
     )?;
+    Box::pin(super::create::mesh_admission::admit_mesh_network(
+        state.mesh_network_admission.as_ref(),
+        org_id,
+        input.network.as_deref(),
+        input.mesh_credential.clone(),
+    ))
+    .await?;
     super::environment_labels::validate_labels(&input.labels)
         .map_err(super::environment_labels::label_refusal)?;
     validate_fork_project_spec(input.project_spec.as_ref(), input.omit_application_previews)?;

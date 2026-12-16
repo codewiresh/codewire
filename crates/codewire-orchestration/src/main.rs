@@ -956,6 +956,9 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         ),
         None => None,
     };
+    let mesh_network_admission =
+        codewire_orchestration::api::create::mesh_admission::MeshNetworkAdmissionClient::from_env()
+            .context("configure Mesh network admission client")?;
     let api_state = codewire_orchestration::api::ApiState {
         credit_enforcement,
         idle_stop,
@@ -1008,6 +1011,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         revocation,
         inline_worker: Some(ctx.clone()),
         agent_mesh_enabled: codewire_server_core::sandbox_api_token::agent_mesh_enabled_from_env(),
+        mesh_network_admission,
     };
 
     if let Some(leadership) = leadership {

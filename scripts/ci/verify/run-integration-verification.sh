@@ -1637,6 +1637,12 @@ database_lane_orchestration_admin() {
       'api::create::snapshot_disk_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "CreateEnvironment Mesh network admission" create-mesh-admission \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::create::mesh_admission::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "sandbox identity mint subject and records" sandbox-identity-mint \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration-core --lib \

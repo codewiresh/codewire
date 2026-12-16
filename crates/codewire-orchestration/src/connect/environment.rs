@@ -208,6 +208,8 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                 let mut body = create_body(request)
                     .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
                 body.confirmed_with = confirmed_with(credential);
+                body.mesh_credential =
+                    crate::api::create::mesh_admission::extract_presented_credential(ctx.headers());
                 (user, org_id, body, Some(credential))
             }
             codewire_server_core::connect::AuthenticatedCaller::Sandbox(sandbox) => {
@@ -296,6 +298,8 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let mut body = fork_body(request).map_err(|error| environment_rpc_error(&error, &ctx))?;
         body.confirmed_with = confirmed_with(credential);
+        body.mesh_credential =
+            crate::api::create::mesh_admission::extract_presented_credential(ctx.headers());
         let outcome = Box::pin(crate::api::forks::fork_environment_core(
             &self.state,
             &user,
@@ -1325,6 +1329,7 @@ fn fork_body(
         confirmed_with: Default::default(),
         omit_application_previews: request.omit_application_previews,
         network: (!request.network.is_empty()).then_some(request.network),
+        mesh_credential: None,
         network_policy: (!request.network_policy.is_empty()).then_some(request.network_policy),
         request_id: (!request.request_id.is_empty()).then_some(request.request_id),
         idle_stop_seconds: request.idle_stop_seconds,

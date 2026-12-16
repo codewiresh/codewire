@@ -73,7 +73,7 @@ codewire-platform-credentials = { workspace = true }
 codewire-project = { workspace = true }
 codewire-project-proto = { workspace = true }
 codewire-protected-store = { workspace = true, features = ["platform"] }
-codewire-proto = { workspace = true }
+codewire-proto = { workspace = true, features = ["client"] }
 # `otel`: the create path exports OpenTelemetry spans when
 # OTEL_EXPORTER_OTLP_ENDPOINT is set (codewire-server-core/src/obs.rs).
 codewire-server-core = { workspace = true, features = ["kubernetes-identity", "otel"] }
@@ -120,7 +120,7 @@ temporalio-workflow = { workspace = true }
 url = { workspace = true }
 futures-util = "0.3"
 chrono = { workspace = true }
-connectrpc = { workspace = true }
+connectrpc = { workspace = true, features = ["client"] }
 buffa = { workspace = true }
 buffa-types = { workspace = true }
 # Gateway sidecar token issuance.

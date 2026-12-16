@@ -29,6 +29,7 @@ use crate::runtime::Isolation;
 use crate::worker::create::SandboxWorkerCfg;
 
 pub(crate) mod environment_name;
+pub mod mesh_admission;
 mod rate_limits;
 use rate_limits::load_create_org_admission_context;
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -92,6 +93,9 @@ pub struct CreateEnvironmentBody {
     /// `commands`). Only valid when `network` is set; cannot widen above the
     /// network's policy.
     pub network_access: Option<String>,
+    /// The single caller credential from the incoming request, used only to
+    /// verify `network` membership against Mesh before writing anything.
+    pub mesh_credential: Option<mesh_admission::PresentedMeshCredential>,
     /// The hosted disk snapshot to start from. The caller must have created it
     /// in this organization; the workspace disk is restored from it.
     pub source_snapshot_id: Option<String>,
@@ -1856,6 +1860,13 @@ pub(crate) async fn create_environment_core(
         body.name.as_deref(),
         &state.sandbox_cfg,
     )?;
+    Box::pin(mesh_admission::admit_mesh_network(
+        state.mesh_network_admission.as_ref(),
+        org_id,
+        body.network.as_deref(),
+        body.mesh_credential.take(),
+    ))
+    .await?;
     let isolation_tier = create_isolation_tier(&body, &state.sandbox_cfg)?;
     require_confidential_access(
         pool,
