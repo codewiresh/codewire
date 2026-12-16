@@ -182,6 +182,7 @@
             <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom image, runtime, network and ports">
               <div class="cw-sandbox-overview" data-sandbox-overview>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="network"><span class="cw-sandbox-section-name">Network policy</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="mesh"><span class="cw-sandbox-section-name">Mesh Network</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Off</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="ports"><span class="cw-sandbox-section-name">Ports</span> <span class="cw-sandbox-section-value" data-sandbox-summary>No preview ports</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="tailscale"><span class="cw-sandbox-section-name">Tailscale</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Off</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image"><span class="cw-sandbox-section-name">Runtime image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
@@ -201,6 +202,51 @@
               </details>
               <section class="cw-sandbox-inline" data-sandbox-detail="network" aria-label="Network policy">
                 <div class="cw-field"><label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Hosted default</span></span><input class="cw-radio" type="radio" name="network_policy" value="" checked></label></div>
+              </section>
+              <section class="cw-sandbox-inline" data-sandbox-detail="mesh" aria-label="Mesh Network">
+                <div class="cw-stack" data-sandbox-mesh-options>
+                  <ul class="cw-ts-option-list" aria-label="Mesh Network choices">
+                    <li>
+                      <label class="cw-ts-option">
+                        <span class="cw-ts-option-lead">
+                          <span class="cw-ts-option-copy">
+                            <span data-mesh-option-name>None (isolated)</span>
+                            <small>Do not attach this Sandbox to an Agent Mesh network.</small>
+                          </span>
+                        </span>
+                        <input class="cw-radio" type="radio" name="mesh_network_selection" value="" checked>
+                      </label>
+                    </li>
+                    <li>
+                      <label class="cw-ts-option">
+                        <span class="cw-ts-option-lead">
+                          <span class="cw-ts-option-copy">
+                            <span data-mesh-option-name>team-mesh</span>
+                            <small>Managed agents · 2 peers</small>
+                          </span>
+                        </span>
+                        <input class="cw-radio" type="radio" name="mesh_network_selection" value="net:team-mesh">
+                      </label>
+                    </li>
+                    <li>
+                      <label class="cw-ts-option">
+                        <span class="cw-ts-option-lead">
+                          <span class="cw-ts-option-copy">
+                            <span data-mesh-option-name>Custom network name</span>
+                            <small>Join a Mesh network created via <code>cw network create</code>.</small>
+                          </span>
+                        </span>
+                        <input class="cw-radio" type="radio" name="mesh_network_selection" value="custom">
+                      </label>
+                      <div class="cw-mesh-custom-fields" data-mesh-custom-fields hidden>
+                        <div class="cw-field">
+                          <label class="cw-label" for="create-mesh-network-custom">Mesh network name</label>
+                          <input class="cw-input cw-input--mono" id="create-mesh-network-custom" name="mesh_network_custom" value="" placeholder="team-net" pattern="[a-z0-9][a-z0-9-]{0,61}[a-z0-9]|[a-z0-9]" maxlength="63">
+                        </div>
+                      </div>
+                    </li>
+                  </ul>
+                </div>
               </section>
               <section class="cw-sandbox-inline" data-sandbox-detail="tailscale" aria-label="Tailscale">
                 <div class="cw-ts-option-list" data-sandbox-tailscale-options>

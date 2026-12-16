@@ -1205,8 +1205,13 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
     const isolationBtn = card.querySelector('[data-sandbox-open="isolation"]')!;
     const privacyBtn = card.querySelector('[data-sandbox-open="privacy"]')!;
     const moreBtn = card.querySelector('[data-sandbox-open="more"]')!;
+    const resourcesSvg = resourcesBtn.querySelector("svg")?.getBoundingClientRect();
+    const isolationSvg = isolationBtn.querySelector("svg")?.getBoundingClientRect();
     const privacyUse = privacyBtn.querySelector("use");
     const privacySvg = privacyUse?.closest("svg")?.getBoundingClientRect();
+    const startStrip = card.querySelector('[data-launch-options="start_from"]')!;
+    const startStyle = getComputedStyle(startStrip);
+    const startPills = [...startStrip.querySelectorAll(".cw-sandbox-policy-option")].map((el) => el.getBoundingClientRect());
     return {
       width: card.getBoundingClientRect().width,
       overflowsX: card.scrollWidth > card.clientWidth + 1,
@@ -1215,6 +1220,12 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
       moreVisible: moreBtn.getBoundingClientRect().height > 0,
       privacyIconHref: privacyUse?.getAttribute("href") || "",
       privacyIconSize: privacySvg ? Math.min(privacySvg.width, privacySvg.height) : 0,
+      resourcesIconSize: resourcesSvg ? Math.min(resourcesSvg.width, resourcesSvg.height) : 0,
+      isolationIconSize: isolationSvg ? Math.min(isolationSvg.width, isolationSvg.height) : 0,
+      startPadLeft: Number.parseFloat(startStyle.paddingLeft),
+      startPadRight: Number.parseFloat(startStyle.paddingRight),
+      startGap1: startPills.length >= 2 ? startPills[1].left - startPills[0].right : 0,
+      startGap2: startPills.length >= 3 ? startPills[2].left - startPills[1].right : 0,
     };
   });
   expect(Math.abs(createChecks.width - editRowGapDelta.width)).toBeLessThanOrEqual(1);
@@ -1222,8 +1233,14 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   expect(createChecks.resourcesVisible).toBe(true);
   expect(createChecks.isolationVisible).toBe(true);
   expect(createChecks.moreVisible).toBe(true);
-  expect(createChecks.privacyIconHref).toBe("../../assets/icons.svg#icon-lock");
+  expect(createChecks.privacyIconHref).toBe("../../assets/icons.svg#icon-eye-off");
   expect(createChecks.privacyIconSize).toBeGreaterThanOrEqual(11);
+  expect(Math.abs(createChecks.privacyIconSize - createChecks.resourcesIconSize)).toBeLessThanOrEqual(1);
+  expect(Math.abs(createChecks.privacyIconSize - createChecks.isolationIconSize)).toBeLessThanOrEqual(1);
+  expect(createChecks.startPadLeft).toBeGreaterThan(0);
+  expect(Math.abs(createChecks.startPadLeft - createChecks.startPadRight)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(createChecks.startGap1 - createChecks.startPadLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(createChecks.startGap2 - createChecks.startPadLeft)).toBeLessThanOrEqual(1);
   await expect(createCard.locator('[data-sandbox-open="privacy"] [data-sandbox-summary]')).toHaveText("Private");
 
   const resourcesBtn = createCard.locator('[data-sandbox-open="resources"]');
@@ -1260,6 +1277,21 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Resources");
   await expect(createCard.locator('[data-sandbox-detail="resources"]')).toBeVisible();
   await expect(createCard.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
+  const isolationStripChecks = await createCard.evaluate((card) => {
+    const strip = card.querySelector('[data-launch-options="isolation_choice"]')!;
+    const style = getComputedStyle(strip);
+    const pills = [...strip.querySelectorAll(".cw-sandbox-policy-option")].map((el) => el.getBoundingClientRect());
+    return {
+      padLeft: Number.parseFloat(style.paddingLeft),
+      padRight: Number.parseFloat(style.paddingRight),
+      gap1: pills.length >= 2 ? pills[1].left - pills[0].right : 0,
+      gap2: pills.length >= 3 ? pills[2].left - pills[1].right : 0,
+    };
+  });
+  expect(isolationStripChecks.padLeft).toBeGreaterThan(0);
+  expect(Math.abs(isolationStripChecks.padLeft - isolationStripChecks.padRight)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(isolationStripChecks.gap1 - isolationStripChecks.padLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(isolationStripChecks.gap2 - isolationStripChecks.padLeft)).toBeLessThanOrEqual(1);
   await expect(createCard.locator("#environment-isolation-tier")).toBeHidden();
   await expect(createCard.locator("[data-drawer-close]")).toBeHidden();
   await createCard.locator('input[name="isolation_choice"][value="gvisor"]').check();
@@ -1478,10 +1510,37 @@ test("Create Sandbox quick launch handles Start from, presets, profiles, More se
   await expect(moreDetail).toBeVisible();
   await expect(close).toBeHidden();
   await expect(createSubmit).toBeHidden();
-  for (const key of ["network", "ports", "tailscale", "image", "runtime"]) {
+  for (const key of ["network", "mesh", "ports", "tailscale", "image", "runtime"]) {
     await expect(moreDetail.locator(`[data-sandbox-open="${key}"]`)).toBeVisible();
   }
   await assertFits();
+
+  // Mesh Network custom name input stays hidden for None/existing networks, reveals for Custom, and aligns flush left.
+  const moreMeshBtn = moreDetail.locator('[data-sandbox-open="mesh"]');
+  await moreMeshBtn.click();
+  const meshDetail = card.locator('[data-sandbox-detail="mesh"]');
+  await expect(meshDetail).toBeVisible();
+  const meshCustomFields = meshDetail.locator("[data-mesh-custom-fields]");
+  await expect(meshCustomFields).toBeHidden();
+  await meshDetail.locator('input[name="mesh_network_selection"][value="net:team-mesh"]').check();
+  await expect(meshCustomFields).toBeHidden();
+  await meshDetail.locator('input[name="mesh_network_selection"][value="custom"]').check();
+  await expect(meshCustomFields).toBeVisible();
+  const meshAlign = await meshDetail.evaluate((section) => {
+    const list = section.querySelector(".cw-ts-option-list")!.getBoundingClientRect();
+    const fields = section.querySelector("[data-mesh-custom-fields]")!.getBoundingClientRect();
+    const input = section.querySelector("#create-mesh-network-custom")!.getBoundingClientRect();
+    return {
+      fieldsDelta: Math.abs(fields.left - list.left),
+      inputDelta: Math.abs(input.left - list.left),
+    };
+  });
+  expect(meshAlign.fieldsDelta).toBeLessThanOrEqual(1);
+  expect(meshAlign.inputDelta).toBeLessThanOrEqual(1);
+  await meshDetail.locator('input[name="mesh_network_selection"][value=""]').check();
+  await expect(meshCustomFields).toBeHidden();
+  await back.click();
+  await expect(moreDetail).toBeVisible();
 
   const morePortsBtn = moreDetail.locator('[data-sandbox-open="ports"]');
   await morePortsBtn.click();

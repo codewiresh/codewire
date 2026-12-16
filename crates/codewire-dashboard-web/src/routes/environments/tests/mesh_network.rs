@@ -221,3 +221,40 @@ async fn ports_dialog_names_mesh_network_for_published_ports_and_explains_unpubl
     assert!(!no_mesh_html.contains("Members of"));
     assert!(no_mesh_html.contains("Unpublished ports are reached by no one."));
 }
+
+#[test]
+fn create_sandbox_mesh_custom_name_field_only_shows_for_custom_selection_without_indent() {
+    let organization = test_organization();
+    let render = |form: &EnvironmentCreateFormView| {
+        EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form,
+        }
+        .render()
+        .unwrap()
+    };
+
+    let mut form = default_create_form("synthetic-csrf".into(), true);
+    let default_html = render(&form);
+    assert!(
+        default_html
+            .contains(r#"<div class="cw-mesh-custom-fields" data-mesh-custom-fields hidden>"#)
+    );
+    assert!(!default_html.contains(r#"cw-ts-interactive-fields" data-mesh-custom-fields"#));
+
+    form.mesh_network_selection = "net:team-mesh".into();
+    let existing_html = render(&form);
+    assert!(
+        existing_html
+            .contains(r#"<div class="cw-mesh-custom-fields" data-mesh-custom-fields hidden>"#)
+    );
+
+    form.mesh_network_selection = "custom".into();
+    form.mesh_network_custom = "team-net".into();
+    let custom_html = render(&form);
+    assert!(custom_html.contains(r#"<div class="cw-mesh-custom-fields" data-mesh-custom-fields>"#));
+    assert!(
+        !custom_html
+            .contains(r#"<div class="cw-mesh-custom-fields" data-mesh-custom-fields hidden>"#)
+    );
+}

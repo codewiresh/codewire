@@ -230,7 +230,7 @@
     const imageRow = opener("image");
     const imageButton = imageRow.cloneNode(true);
     pill(imageButton, "layers");
-    if (opener("privacy")) pill(opener("privacy"), "lock");
+    if (opener("privacy")) pill(opener("privacy"), "eye-off");
 
     const more = imageRow.closest("[data-sandbox-overview]");
     more.removeAttribute("data-sandbox-overview");
@@ -385,6 +385,8 @@
       const network = selection("network_policy");
       const tailscale = selection("tailscale_selection");
       const mesh = selection("mesh_network_selection");
+      const meshCustomFields = form.querySelector("[data-mesh-custom-fields]");
+      if (meshCustomFields) meshCustomFields.hidden = mesh?.value !== "custom";
       const tier = field("isolation_tier");
       const command = [install.value, script.value].map((text) => text.trim().split("\n").find((line) => !line.startsWith("#!"))).find(Boolean);
       const channels = field("inbound_channels_enabled")?.checked;
@@ -441,7 +443,7 @@
         if (button.dataset.sandboxOpen === "privacy") {
           const isOrg = selection("visibility")?.value === "organization";
           const privacyScreen = form.querySelector('[data-sandbox-detail="privacy"]');
-          setSpriteIcon(button.querySelector("use"), isOrg ? "icon-users" : "icon-lock");
+          setSpriteIcon(button.querySelector("use"), isOrg ? "icon-eye" : "icon-eye-off");
           summary.textContent = isOrg ? copy.organization : copy.private;
           const hasPersonalCreds = Boolean(form.querySelector('[name="credential_profile"]')?.value);
           const hasPersonalSecrets = Boolean(form.querySelector('[name="include_user_secrets"]:checked'));

@@ -34,7 +34,7 @@
         </span>
         <input class="cw-radio" type="radio" name="mesh_network_selection" value="custom"{% if form.mesh_network_selection == "custom" %} checked{% endif %}>
       </label>
-      <div class="cw-ts-interactive-fields" data-mesh-custom-fields>
+      <div class="cw-mesh-custom-fields" data-mesh-custom-fields{% if form.mesh_network_selection != "custom" %} hidden{% endif %}>
         <div class="cw-field">
           <label class="cw-label" for="create-mesh-network-custom">Mesh network name</label>
           <input class="cw-input cw-input--mono" id="create-mesh-network-custom" name="mesh_network_custom" value="{{ form.mesh_network_custom }}" placeholder="team-net" pattern="[a-z0-9][a-z0-9-]{0,61}[a-z0-9]|[a-z0-9]" maxlength="63">
