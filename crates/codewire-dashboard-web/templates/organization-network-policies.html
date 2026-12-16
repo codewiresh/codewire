@@ -29,7 +29,7 @@
         {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         {% if page.switched_off() %}
-        <section class="cw-empty" aria-labelledby="network-policies-off-title"><h2 id="network-policies-off-title" class="cw-empty-title">Network policies aren't available here yet</h2><p class="cw-empty-copy">This Codewire deployment hasn't turned on organization network policies. Sandboxes reach any public address on any TCP port.</p></section>
+        <section class="cw-empty" aria-labelledby="network-policies-off-title"><h2 id="network-policies-off-title" class="cw-empty-title">Network policies aren't available here yet</h2><p class="cw-empty-copy">This Codewire deployment hasn't turned on organization network policies.</p></section>
         {% else if page.unavailable() %}
         <p class="cw-alert cw-alert--error" role="alert">Network policies couldn't be loaded. This doesn't mean you have none.</p>
         <p><a class="cw-text-action" href="/{{ organization.slug }}/network-policies/">Retry</a></p>

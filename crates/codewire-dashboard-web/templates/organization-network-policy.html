@@ -30,7 +30,7 @@
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         {% if let Some(notice) = page.not_enforced() %}<p class="cw-alert cw-alert--warning" role="status">{{ notice }}</p>{% endif %}
         <section class="cw-section" aria-labelledby="network-policy-rules-title">
-          <div class="cw-section-header"><div><h2 id="network-policy-rules-title" class="cw-section-title">Allowed destinations</h2></div></div>
+          <div class="cw-section-header"><div><h2 id="network-policy-rules-title" class="cw-section-title">Allowed destinations</h2>{% if page.hosted_policies_enforced %}<p class="cw-section-description">TCP to these destinations. DNS always works; other UDP is blocked.</p>{% endif %}</div></div>
           {% if page.policy.rules.is_empty() %}<p class="cw-network-policy-none">Nothing. Sandboxes on this policy reach nothing on the Internet.</p>{% else %}
           <ul class="cw-list cw-network-policy-list">
             {% for rule in page.policy.rules %}

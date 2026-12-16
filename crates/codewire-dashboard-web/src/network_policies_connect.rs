@@ -79,11 +79,10 @@ impl Usage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PolicyList {
     pub(crate) policies: Vec<PolicyRow>,
+    /// Counts Sandboxes that select nothing too: `open` is the default.
     pub(crate) open: Usage,
+    pub(crate) web: Usage,
     pub(crate) locked: Usage,
-    /// Sandboxes that select nothing. The service counts them under `open`
-    /// since #3997, so this stays empty until the page is rewired.
-    pub(crate) unselected: Usage,
     /// Whether this deployment enforces hosted network policies.
     pub(crate) hosted_policies_enforced: bool,
 }
@@ -206,10 +205,9 @@ fn policy_list_from_response(response: ListNetworkPoliciesResponse) -> PolicyLis
             Some(network_policy_usage::Selection::Builtin(name)) => {
                 match BuiltinPolicy::from_name(name) {
                     Some(BuiltinPolicy::Open) => list.open = usage_of(usage),
+                    Some(BuiltinPolicy::Web) => list.web = usage_of(usage),
                     Some(BuiltinPolicy::Locked) => list.locked = usage_of(usage),
-                    // A hosted Sandbox may select `web` (0053), but the page
-                    // has no row for it until its text lands (#6226).
-                    Some(BuiltinPolicy::Web) | None => {}
+                    None => {}
                 }
             }
             None => {}
@@ -534,5 +532,37 @@ mod tests {
             assert_eq!(detail.hosted_policies_enforced, enforced);
             assert_eq!(detail.policy.name, "web");
         }
+    }
+
+    #[test]
+    fn list_response_maps_open_web_and_locked_builtin_usage() {
+        let list = policy_list_from_response(ListNetworkPoliciesResponse {
+            hosted_policies_enforced: true,
+            usage: vec![
+                NetworkPolicyUsage {
+                    selection: Some(network_policy_usage::Selection::Builtin("open".into())),
+                    environments: 3,
+                    names: vec!["alpha".into(), "beta".into(), "gamma".into()],
+                    ..Default::default()
+                },
+                NetworkPolicyUsage {
+                    selection: Some(network_policy_usage::Selection::Builtin("web".into())),
+                    environments: 2,
+                    names: vec!["docs".into(), "web-app".into()],
+                    ..Default::default()
+                },
+                NetworkPolicyUsage {
+                    selection: Some(network_policy_usage::Selection::Builtin("locked".into())),
+                    environments: 1,
+                    names: vec!["vault".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(list.open.sandboxes, 3);
+        assert_eq!(list.web.sandboxes, 2);
+        assert_eq!(list.web.names, vec!["docs", "web-app"]);
+        assert_eq!(list.locked.sandboxes, 1);
     }
 }

@@ -250,7 +250,7 @@ async function networkPolicies(page: Page, slug: string): Promise<void> {
       const off = page.locator("#network-policies-off-title");
       await expect(builtIns.or(off).first()).toBeVisible();
       if (await off.count()) await expect(off).toHaveText("Network policies aren't available here yet");
-      else await expect(builtIns).toHaveText(["open", "locked"]);
+      else await expect(builtIns).toHaveText(["open", "web", "locked"]);
     }],
   ])) passed("network-policies", started);
 }

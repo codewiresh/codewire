@@ -100,6 +100,12 @@ fn an_empty_organization_shows_the_built_ins_and_its_hint_below_create() {
     assert!(html.contains(NOT_ENFORCED_SHOWN));
     assert!(html.contains("cw-page-header--stacked"));
     assert!(html.contains(r#"id="create-network-policy""#));
+    assert!(html.contains(r#"<strong class="cw-mono">open</strong><p>The default. DNS, and any public address over TCP.</p>"#));
+    assert!(html.contains(r#"<strong class="cw-mono">web</strong><p>DNS, and public addresses on TCP ports 22, 80 and 443.</p>"#));
+    assert!(html.contains(r#"<strong class="cw-mono">locked</strong><p>No outbound traffic. The terminal, SSH and the dashboard keep working.</p>"#));
+    assert!(!html.contains("select no policy"));
+    assert!(!html.contains("selects no policy"));
+    assert!(!html.contains("Other UDP is blocked."));
 }
 
 #[test]
@@ -136,6 +142,7 @@ fn a_member_reads_and_cannot_change() {
 fn a_switched_off_store_and_a_failed_read_say_so_in_plain_words() {
     let off = list_page(StoreState::SwitchedOff, PolicyList::default(), true);
     assert!(off.contains("Network policies aren't available here yet"));
+    assert!(!off.contains("Sandboxes reach any public address"));
     assert!(!off.contains(NOT_ENFORCED_SHOWN));
     let failed = list_page(StoreState::Unavailable, PolicyList::default(), true);
     assert!(failed.contains("This doesn't mean you have none."));
@@ -169,6 +176,7 @@ fn the_not_enforced_notice_follows_deployment_enforcement_on_list_and_detail_pag
     let enforced_list = list_page(
         StoreState::Ready,
         PolicyList {
+            web: usage(2, &["docs", "web-app"]),
             hosted_policies_enforced: true,
             ..Default::default()
         },
@@ -176,6 +184,13 @@ fn the_not_enforced_notice_follows_deployment_enforcement_on_list_and_detail_pag
     );
     assert!(!enforced_list.contains(NOT_ENFORCED_SHOWN));
     assert!(!enforced_list.contains("cw-alert--warning"));
+    assert!(enforced_list.contains(r#"<strong class="cw-mono">open</strong><p>The default. DNS, and any public address over TCP. Other UDP is blocked.</p>"#));
+    assert!(
+        enforced_list.contains(
+            "By default, Sandboxes with no policy can reach any public address over TCP."
+        )
+    );
+    assert!(enforced_list.contains(r#"popovertarget="used-web" popovertargetaction="show" data-field-help-trigger>2<span class="cw-sr-only"> Sandboxes use web</span>"#));
 
     let unenforced_list = list_page(
         StoreState::Ready,
@@ -187,15 +202,25 @@ fn the_not_enforced_notice_follows_deployment_enforcement_on_list_and_detail_pag
     );
     assert!(unenforced_list.contains(NOT_ENFORCED_SHOWN));
     assert!(unenforced_list.contains("cw-alert--warning"));
+    assert!(!unenforced_list.contains("Other UDP is blocked."));
 
-    let row = policy("web", &[("docs.rs", &[443])], usage(1, &["api"]));
+    let row = policy(
+        "docs-and-crates",
+        &[("docs.rs", &[443])],
+        usage(1, &["api"]),
+    );
     let enforced_detail = policy_page(row.clone(), true);
     assert!(!enforced_detail.contains(NOT_ENFORCED_SHOWN));
     assert!(!enforced_detail.contains("cw-alert--warning"));
+    assert!(
+        enforced_detail
+            .contains("TCP to these destinations. DNS always works; other UDP is blocked.")
+    );
 
     let unenforced_detail = policy_page(row, false);
     assert!(unenforced_detail.contains(NOT_ENFORCED_SHOWN));
     assert!(unenforced_detail.contains("cw-alert--warning"));
+    assert!(!unenforced_detail.contains("other UDP is blocked."));
 }
 
 #[test]
