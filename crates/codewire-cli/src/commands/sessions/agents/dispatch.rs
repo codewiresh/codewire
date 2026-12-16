@@ -13,7 +13,7 @@
 //! `managed`; the managed record's own fields are unchanged.
 
 use super::*;
-use crate::commands::message_target::MessageTarget;
+use crate::commands::message_target::{MessageTarget, TerminalKey};
 use crate::commands::progress::terminal_text;
 use crate::error_report::with_next_step;
 use crate::output::{Capabilities, OutputMode, Status};
@@ -87,6 +87,15 @@ pub(crate) fn terminal_message_bytes(text: &str, pty: bool) -> anyhow::Result<Te
         text: data,
         enter: pty.then_some(TERMINAL_ENTER),
     })
+}
+
+/// Builds a single-write terminal payload for a named key with no Enter
+/// appended.
+pub(crate) fn terminal_key_bytes(key: TerminalKey) -> TerminalMessage {
+    TerminalMessage {
+        text: key.bytes().to_vec(),
+        enter: None,
+    }
 }
 
 /// `ENV/SESSION` as people name them.
@@ -198,16 +207,26 @@ async fn message_command(
     if steer && args.verify.is_some() {
         anyhow::bail!("--verify applies only to terminal sessions via `cw msg`");
     }
+    if steer && args.key.is_some() {
+        anyhow::bail!("--key applies only to terminal sessions via `cw msg`");
+    }
     let verify_window = args
         .verify
         .as_deref()
         .map(terminal_verify::parse_verify_window)
         .transpose()?;
     let message = args.target();
+    if message.has_extra_text {
+        anyhow::bail!("cannot combine --key with TEXT; pass either `--key KEY` or TEXT");
+    }
     let (target, view) = message_session(globals, command, &message, args.output).await?;
     let text = message.text.as_str();
     let label = conversation_label(&target, &view);
     if is_managed_session(&view) {
+        anyhow::ensure!(
+            message.key.is_none(),
+            "named keys apply only to terminal sessions; {label} is a managed conversation"
+        );
         anyhow::ensure!(
             verify_window.is_none(),
             "--verify applies only to terminal sessions; {label} is a managed conversation (use `cw wait --message ID`)"
@@ -221,11 +240,29 @@ async fn message_command(
         args.reply_to.is_none(),
         "--reply-to applies only to managed agent conversations; {label} is a terminal session"
     );
+    let payload = match message.key {
+        Some(key) => {
+            anyhow::ensure!(
+                view.pty,
+                "named keys require a PTY session; {label} has no terminal"
+            );
+            terminal_key_bytes(key)
+        }
+        None => terminal_message_bytes(text, view.pty)?,
+    };
     if let Some(window) = verify_window {
-        return write_terminal_message_verified(&target, &view, text, &label, window, args.output)
-            .await;
+        return write_terminal_message_verified(
+            &target,
+            &view,
+            payload,
+            message.key,
+            &label,
+            window,
+            args.output,
+        )
+        .await;
     }
-    write_terminal_message(&target, &view, text, &label, args.output).await
+    write_terminal_message(&target, &view, payload, message.key, &label, args.output).await
 }
 
 /// The session a message goes to (#5085). `--session` names it. Without
@@ -248,7 +285,7 @@ async fn message_session(
             &running_sessions(&target).await,
         ));
     }
-    if message.text.trim().is_empty() {
+    if message.key.is_none() && message.text.trim().is_empty() {
         let target = resolve_environment_session_target(globals, message.environment)
             .await
             .ok();
@@ -273,17 +310,19 @@ async fn message_session(
     let environment = environment_name(&target);
     // `cw msg ENV SESSION TEXT` once named the session; a first word that
     // names a running session is refused, never sent to another one.
-    let (first, rest) = message
-        .text
-        .split_once(' ')
-        .unwrap_or((message.text.as_str(), ""));
-    if running.iter().any(|view| view.name == first) {
-        return Err(with_next_step(
-            anyhow::anyhow!(
-                "the session {first:?} is in {environment}; name it with --session so it isn't sent as text"
-            ),
-            format!("cw {command} {environment} --session {first} {rest}"),
-        ));
+    if message.key.is_none() {
+        let (first, rest) = message
+            .text
+            .split_once(' ')
+            .unwrap_or((message.text.as_str(), ""));
+        if running.iter().any(|view| view.name == first) {
+            return Err(with_next_step(
+                anyhow::anyhow!(
+                    "the session {first:?} is in {environment}; name it with --session so it isn't sent as text"
+                ),
+                format!("cw {command} {environment} --session {first} {rest}"),
+            ));
+        }
     }
     match running.as_slice() {
         [] => Err(with_next_step(
@@ -293,6 +332,10 @@ async fn message_session(
         [view] => Ok((target, view.clone())),
         views => {
             let names = views.iter().map(session_name).collect::<Vec<_>>();
+            let next_payload = match message.key {
+                Some(key) => format!("--key {}", key.as_str()),
+                None => message.text.clone(),
+            };
             let repair = with_next_step(
                 anyhow::anyhow!(
                     "there are {} running sessions in {environment} ({}); name one with --session",
@@ -300,8 +343,8 @@ async fn message_session(
                     names.join(", ")
                 ),
                 format!(
-                    "cw {command} {environment} --session {} {}",
-                    names[0], message.text
+                    "cw {command} {environment} --session {} {next_payload}",
+                    names[0]
                 ),
             );
             if matches!(output, OutputFormat::Json)
@@ -356,15 +399,16 @@ fn message_usage(
     )
 }
 
-/// Writes the text and Enter to a normal session's terminal, once.
+/// Writes the text and Enter (or a single named key) to a normal session's
+/// terminal, once.
 async fn write_terminal_message(
     target: &EnvironmentSessionTarget,
     view: &EnvironmentSessionView,
-    text: &str,
+    message: TerminalMessage,
+    key: Option<TerminalKey>,
     label: &str,
     output: OutputFormat,
 ) -> anyhow::Result<()> {
-    let message = terminal_message_bytes(text, view.pty)?;
     anyhow::ensure!(
         session_running(view),
         "session {label} is {}; it cannot receive input. Start it with `cw restart {} --session {}`",
@@ -384,17 +428,23 @@ async fn write_terminal_message(
     })?;
     let submitted = matches!(written, TerminalWrite::Submitted);
     match output {
-        OutputFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
+        OutputFormat::Json => {
+            let mut payload = json!({
                 "delivery": "terminal",
                 "environment": environment,
                 "session": view.name,
                 "session_id": view.session_id,
                 "submitted": submitted,
-            }))?
-        ),
-        OutputFormat::Text if submitted => println!("Sent to terminal {label}."),
+            });
+            if let Some(key) = key {
+                payload["key"] = json!(key.as_str());
+            }
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        OutputFormat::Text if submitted => match key {
+            Some(key) => println!("Sent key {} to terminal {label}.", key.as_str()),
+            None => println!("Sent to terminal {label}."),
+        },
         OutputFormat::Text => {}
     }
     if let TerminalWrite::EnterUnconfirmed(error) = written {
@@ -405,19 +455,19 @@ async fn write_terminal_message(
     Ok(())
 }
 
-/// Writes the text and Enter once, then verifies post-Enter output growth
-/// across `verify_window`. Exits 0 on `active` and returns Err (exit 1) on
-/// unverified or write failure, always emitting `"written"` and a do-not-retry
-/// warning whenever input reached the terminal.
+/// Writes the text and Enter (or a single named key) once, then verifies
+/// output growth across `verify_window`. Exits 0 on `active` and returns Err
+/// (exit 1) on unverified or write failure, always emitting `"written"` and a
+/// do-not-retry warning whenever input reached the terminal.
 async fn write_terminal_message_verified(
     target: &EnvironmentSessionTarget,
     view: &EnvironmentSessionView,
-    text: &str,
+    message: TerminalMessage,
+    key: Option<TerminalKey>,
     label: &str,
     verify_window: Duration,
     output: OutputFormat,
 ) -> anyhow::Result<()> {
-    let message = terminal_message_bytes(text, view.pty)?;
     anyhow::ensure!(
         session_running(view),
         "session {label} is {}; it cannot receive input. Start it with `cw restart {} --session {}`",
@@ -443,21 +493,22 @@ async fn write_terminal_message_verified(
         Ok(outcome) => outcome,
         Err(error) => {
             if matches!(output, OutputFormat::Json) {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "delivery": "terminal",
-                        "environment": environment,
-                        "session": view.name,
-                        "session_id": view.session_id,
-                        "written": false,
-                        "submitted": false,
-                        "verified": false,
-                        "activity": "no_output",
-                        "output_delta_bytes": 0,
-                        "error": format!("{error:#}"),
-                    }))?
-                );
+                let mut payload = json!({
+                    "delivery": "terminal",
+                    "environment": environment,
+                    "session": view.name,
+                    "session_id": view.session_id,
+                    "written": false,
+                    "submitted": false,
+                    "verified": false,
+                    "activity": "no_output",
+                    "output_delta_bytes": 0,
+                    "error": format!("{error:#}"),
+                });
+                if let Some(key) = key {
+                    payload["key"] = json!(key.as_str());
+                }
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             }
             return Err(anyhow::anyhow!(
                 "the write to {label} was not confirmed ({error:#}); it may or may not have reached the terminal and was not retried. Check with `cw attach {environment} --session {session}` before resending."
@@ -481,6 +532,9 @@ async fn write_terminal_message_verified(
                 "post_enter_delta_bytes": outcome.post_enter_delta_bytes,
                 "verify_window_ms": outcome.verify_window_ms,
             });
+            if let Some(key) = key {
+                payload["key"] = json!(key.as_str());
+            }
             if !verified && outcome.written {
                 payload["warning"] = json!(terminal_verify::DO_NOT_RETRY_WARNING);
             }
@@ -491,12 +545,21 @@ async fn write_terminal_message_verified(
         }
         OutputFormat::Text if verified => {
             let style = Capabilities::from_process(OutputMode::Text).stdout_style();
-            println!(
-                "{} Sent to terminal {label} ({}, +{} B output).",
-                style.status(Status::Done),
-                outcome.activity.as_str(),
-                outcome.output_delta_bytes,
-            );
+            match key {
+                Some(key) => println!(
+                    "{} Sent key {} to terminal {label} ({}, +{} B output).",
+                    style.status(Status::Done),
+                    key.as_str(),
+                    outcome.activity.as_str(),
+                    outcome.output_delta_bytes,
+                ),
+                None => println!(
+                    "{} Sent to terminal {label} ({}, +{} B output).",
+                    style.status(Status::Done),
+                    outcome.activity.as_str(),
+                    outcome.output_delta_bytes,
+                ),
+            }
         }
         OutputFormat::Text => {}
     }
@@ -1044,5 +1107,139 @@ mod tests {
         assert!(obj.contains_key("state"));
         assert!(!obj.contains_key("messageId"));
         assert!(!obj.contains_key("sessionId"));
+    }
+
+    #[test]
+    fn terminal_key_bytes_sends_exact_sequence_with_no_enter_appended() {
+        for (key, expected) in [
+            (TerminalKey::Enter, b"\r".as_slice()),
+            (TerminalKey::Escape, b"\x1b".as_slice()),
+            (TerminalKey::Tab, b"\t".as_slice()),
+            (TerminalKey::Up, b"\x1b[A".as_slice()),
+            (TerminalKey::Down, b"\x1b[B".as_slice()),
+            (TerminalKey::Left, b"\x1b[D".as_slice()),
+            (TerminalKey::Right, b"\x1b[C".as_slice()),
+            (TerminalKey::CtrlC, b"\x03".as_slice()),
+        ] {
+            assert_eq!(
+                terminal_key_bytes(key),
+                TerminalMessage {
+                    text: expected.to_vec(),
+                    enter: None,
+                },
+                "key={key:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_named_key_writes_once_with_no_delay_and_no_trailing_enter() {
+        let writes = std::sync::Mutex::new(Vec::new());
+        let started = tokio::time::Instant::now();
+        let outcome = write_terminal_message_with(
+            terminal_key_bytes(TerminalKey::Down),
+            TERMINAL_ENTER_DELAY,
+            |data| {
+                writes.lock().unwrap().push((data, started.elapsed()));
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, TerminalWrite::Submitted));
+        let writes = writes.into_inner().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, b"\x1b[B");
+        assert_eq!(writes[0].1, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_named_key_with_verify_writes_once_and_observes_activity() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        use terminal_verify::{SessionObservation, TerminalActivity, verify_terminal_message_with};
+
+        let writes = Mutex::new(Vec::new());
+        let samples = Mutex::new(VecDeque::from([
+            SessionObservation {
+                output_end_offset: 50,
+                launch_generation: 1,
+                running: true,
+            },
+            SessionObservation {
+                output_end_offset: 80,
+                launch_generation: 1,
+                running: true,
+            },
+        ]));
+        let outcome = verify_terminal_message_with(
+            terminal_key_bytes(TerminalKey::Enter),
+            true,
+            TERMINAL_ENTER_DELAY,
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            |data| {
+                writes.lock().unwrap().push(data);
+                async { Ok(()) }
+            },
+            || {
+                let next = samples
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(SessionObservation {
+                        output_end_offset: 80,
+                        launch_generation: 1,
+                        running: true,
+                    });
+                async move { Ok(next) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.into_inner().unwrap(), vec![b"\r".to_vec()]);
+        assert!(outcome.is_verified());
+        assert_eq!(outcome.activity, TerminalActivity::Active);
+        assert_eq!(outcome.output_delta_bytes, 30);
+    }
+
+    #[tokio::test]
+    async fn steer_and_combined_text_refuse_named_keys_before_lookup() {
+        use clap::Parser as _;
+
+        let globals = Globals {
+            server: None,
+            org: None,
+            placement: None,
+        };
+        let Command::Steer(steer_args) =
+            Cli::try_parse_from(["cw", "steer", "app", "--key", "down"])
+                .unwrap()
+                .command
+        else {
+            panic!("steer expected");
+        };
+        let err = message_command(&globals, steer_args, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--key applies only to terminal sessions"),
+            "{err}"
+        );
+
+        let Command::Msg(combined_args) =
+            Cli::try_parse_from(["cw", "msg", "app", "--key", "down", "extra"])
+                .unwrap()
+                .command
+        else {
+            panic!("msg expected");
+        };
+        let err = message_command(&globals, combined_args, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot combine --key with TEXT"), "{err}");
     }
 }

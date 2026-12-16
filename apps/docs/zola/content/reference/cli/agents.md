@@ -1,7 +1,7 @@
 ---
 title: Agents
 description: msg, steer, interrupt and inbox for managed Codex and Claude Code conversations.
-updated: 2026-12-15
+updated: 2026-12-16
 weight: 4
 aliases: ["/cli/agents"]
 ---
@@ -15,6 +15,7 @@ and the session with `--session`.
 
 ```sh
 cw msg [ENV] [--session SESSION] TEXT… [--reply-to MESSAGE_ID] [-o json]
+cw msg [ENV] [--session SESSION] --key enter|escape|tab|up|down|left|right|ctrl-c [-o json]
 ```
 
 The words after the environment are the text, so quotes are optional: `cw
@@ -38,13 +39,21 @@ before writing anything and acts on its recorded mode:
   `cw msg` prints `Sent to terminal ENV/SESSION.` That acknowledges the write
   only: the program may be busy or showing a dialog, and there is no message
   ID to wait for. An unconfirmed write is never sent again automatically.
+- With `--key KEY` (`enter`, `escape`, `tab`, `up`, `down`, `left`, `right`,
+  `ctrl-c`; `esc` is accepted as an alias for `escape`, case-insensitive),
+  `cw msg` writes that single key sequence to a terminal PTY session with no
+  Enter appended and prints `Sent key KEY to terminal ENV/SESSION.` This lets
+  you answer menus or dialogs in a detached session without attaching (for
+  example, `--key down` followed by `--key enter`). `--key` cannot be combined
+  with `TEXT` and is refused for managed conversations and non-PTY sessions.
 
 `--output json` emits `snake_case` keys across every placement (host cloud,
 local VM, trusted host, and in-sandbox mesh), with shared fields
 `"delivery"` (`"managed"` or `"terminal"`), `"message_id"`, `"request_id"`
-(when applicable), `"session_id"`, and `"state"`. A managed failure never
-falls back to terminal input. `cw send` stays the raw input command, for keys
-and partial text, and refuses managed conversations.
+(when applicable), `"session_id"`, `"state"`, and `"key"` when `--key` is
+used. A managed failure never falls back to terminal input. `cw send` stays
+the raw input command, for partial text and raw control bytes, and refuses
+managed conversations.
 
 ## cw steer
 

@@ -23,7 +23,7 @@ Updated 2026-12-08.
 | `sandbox-run-exec` | cw-cleanup | observed 2026-11-14; a foreground `cw run` at a terminal returning with its status 2026-11-24 and re-verified 2026-12-13 on `a5ebe02bfc0a` (#6355) | not yet observed |
 | `sandbox-run-env` | cw-cli | partly observed 2026-12-01 (#5222), Dev source `609828ede5`, `cw` from `fcc15987cb` (cloud `cw run --env KEY` / `KEY=VALUE` / empty / unset, `ps` argv & server-log zero-leak, `cw create`/`init`/`exec --env KEY` refusals; local-VM `--agent claude --env KEY`, live `cw exec --cloud --env KEY`, and #5041 dispatch step not yet walked) | not yet observed |
 | `sandbox-shell` | cw-cleanup | observed 2026-11-14 | not yet observed |
-| `sandbox-msg-session` | cw-cli | observed 2026-11-21 (#5085), a build of ab7223798f; an unnamed session not walked | not yet observed |
+| `sandbox-msg-session` | cw-cli | observed 2026-11-21 (#5085), a build of ab7223798f; an unnamed session not walked; named keys on a select menu (#5934) not yet observed | not yet observed |
 | `sandbox-cw-knows-its-server` | cw-identity | observed 2026-11-23 (#5202); a real agent's `cw` not walked; a home another tool wrote first, and a refusal's words, observed 2026-11-24 (#6315); the hand-off to the release's copy, observed 2026-11-25 (#6331) | not yet observed |
 | `sandbox-attach-stays` | cw-mesh | observed 2026-11-18 (#5120); 4.5 h attach 2026-11-21 | observed in part 2026-11-21 (#5120): the attach only, no cut or `cw shell` |
 | `sandbox-stop-start` | cw-cleanup | observed 2026-11-14; named sessions and `cw run --name` 2026-11-20 (#5494, #5497) | not yet observed |
@@ -571,6 +571,9 @@ arguments.
     `--session`;
   - several running sessions, at a terminal and piped;
   - bare `cw msg`;
+  - named keys (`--key down`, `--key enter`, `--key escape`, `--key tab`,
+    `--key up`, `--key left`, `--key right`, `--key ctrl-c`) sent to a
+    detached PTY session at a select menu with no Enter appended (#5934);
   - `cw ls SANDBOX` with an unnamed dashboard shell and an agent started with
     a long prompt, at a narrow terminal, at a wide one and piped.
 - **Driving it:**
@@ -581,6 +584,27 @@ arguments.
   cw msg walk hello there
   cw msg
   cw msg walk
+  # Detached select menu (default "No, exit"; move down one and confirm "Yes, continue"):
+  cw run --in walk --name menu --tty --detach -- python3 -c '
+  import sys, termios, tty
+  fd = sys.stdin.fileno(); old = termios.tcgetattr(fd)
+  items = ["No, exit", "Yes, continue"]; idx = 0
+  try:
+      tty.setraw(fd)
+      while True:
+          ch = sys.stdin.read(1)
+          if ch == "\x1b":
+              seq = sys.stdin.read(2)
+              if seq == "[B": idx = min(idx + 1, len(items) - 1)
+              elif seq == "[A": idx = max(idx - 1, 0)
+          elif ch in ("\r", "\n"):
+              sys.stdout.write(f"\r\nSELECTED:{items[idx]}\r\n"); sys.stdout.flush(); break
+  finally:
+      termios.tcsetattr(fd, termios.TCSADRAIN, old)
+  '
+  cw msg walk --session menu --key down
+  cw msg walk --session menu --key enter
+  cw logs walk --session menu
   cw run --in walk --detach -- sh -c 'sleep 600 # a long command that a narrow terminal cuts'
   cw ls walk
   cw ls walk | cat
@@ -596,6 +620,11 @@ arguments.
   - bare `cw msg` says how to send and gives a `→` command; `cw msg walk`,
     or a bare `cw msg` with `walk` selected, also lists walk's running
     sessions; neither prints clap's "required arguments" error;
+  - `cw msg walk --session menu --key down` prints `Sent key down to terminal
+    walk/menu.` without sending Enter (the menu stays open), and `cw msg walk
+    --session menu --key enter` prints `Sent key enter to terminal walk/menu.`
+    and `cw logs walk --session menu` shows `SELECTED:Yes, continue` (not the
+    default `No, exit`);
   - `cw ls walk` starts each row with the session's name, or its ID when it
     has none, never `-`; a dashboard shell reads `bash`; COMMAND is cut with
     `…` to the terminal and is whole when piped.
@@ -618,6 +647,7 @@ arguments.
   - Not walked: a session with no name. `cw run` without `--name` names the
     session after its program (`sh`), and a dashboard shell needs the
     browser; the short ID is covered by the command's tests.
+  - **Not yet observed:** the `--key` select-menu step (#5934) on Dev.
 
 ## `sandbox-shell`: open a shell in a sandbox
 

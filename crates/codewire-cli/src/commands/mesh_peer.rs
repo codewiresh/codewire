@@ -480,9 +480,25 @@ async fn try_handle_sandbox_msg_with(
         if targets_self_sandbox(Some(env_flag), &self_ctx, env) {
             return Ok(false);
         }
+        if args.key.is_some() {
+            anyhow::bail!(
+                "named keys are not supported for cross-sandbox mesh messages; send keys from the host with `cw msg --key`"
+            );
+        }
         let text = args.positionals.join(" ");
         (env_flag.trim().to_owned(), text)
     } else {
+        if args.key.is_some() {
+            let Some(first) = args.positionals.first() else {
+                return Ok(false);
+            };
+            if targets_self_sandbox(Some(first), &self_ctx, env) {
+                return Ok(false);
+            }
+            anyhow::bail!(
+                "named keys are not supported for cross-sandbox mesh messages; send keys from the host with `cw msg --key`"
+            );
+        }
         if args.positionals.len() <= 1 {
             return Ok(false);
         }

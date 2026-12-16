@@ -1,7 +1,7 @@
 ---
 title: Terminal sessions
 description: Run commands that outlive your terminal, attach and detach, stream logs, send input, and wait for exit in scripts.
-updated: 2026-12-12
+updated: 2026-12-16
 weight: 1
 aliases: ["/guides/sessions"]
 ---
@@ -57,7 +57,14 @@ cw send app --session shell 'echo hello from send'      # --no-newline or --key 
 cw logs app --session shell
 ```
 
-For managed agent conversations (`--agent`), use `cw msg` instead of `cw send`.
+You can also use `cw msg` with a terminal session: text is written followed by Enter, or `--key` sends a single named key (`enter`, `escape`, `tab`, `up`, `down`, `left`, `right`, `ctrl-c`) with no Enter appended—useful for moving through and confirming an interactive menu in a detached session without attaching:
+
+```sh
+cw msg app --session menu --key down
+cw msg app --session menu --key enter
+```
+
+For managed agent conversations (`--agent`), use `cw msg` with text instead of `cw send` or `--key`.
 
 ## Wait in scripts
 

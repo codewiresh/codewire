@@ -1980,6 +1980,14 @@ pub(crate) struct AgentMessageArgs {
         help = "The session to send to (default: the one running session)"
     )]
     pub(crate) session: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        ignore_case = true,
+        value_name = "KEY",
+        help = "Send one named key to a terminal session with no Enter appended (enter, escape, tab, up, down, left, right, ctrl-c)"
+    )]
+    pub(crate) key: Option<message_target::TerminalKey>,
     #[arg(long, help = "Reply to a prior message ID")]
     pub(crate) reply_to: Option<String>,
     #[arg(long, help = "Expected active turn ID for steering")]
