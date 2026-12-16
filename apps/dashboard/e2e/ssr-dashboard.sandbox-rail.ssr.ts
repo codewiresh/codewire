@@ -2155,6 +2155,8 @@ test("shell-nav morphs background SWR revalidations in place and uses View Trans
   const shellNavJs = readFileSync(new URL("../../../packages/codewire-design/shell-nav.js", import.meta.url), "utf8");
 
   let snapshotsVersion = 1;
+  let holdV2: Promise<void> | null = null;
+  let releaseV2: () => void = () => {};
   const renderPage = (title: string, route: string, bodyHtml: string) => `<!doctype html>
 <html lang="en">
   <head>
@@ -2187,7 +2189,10 @@ test("shell-nav morphs background SWR revalidations in place and uses View Trans
       headers: { "x-codewire-shell-swap": "1" },
       body: renderPage("Members · Codewire", "org-members", "<h1>Members</h1>"),
     }));
-  await page.route(`${origin}/example-org/snapshots/`, (route) => {
+  await page.route(`${origin}/example-org/snapshots/`, async (route) => {
+    if (snapshotsVersion === 2 && holdV2) {
+      await holdV2;
+    }
     const label = snapshotsVersion === 1 ? "Snapshots v1" : "Snapshots v2";
     return route.fulfill({
       status: 200,
@@ -2234,13 +2239,20 @@ test("shell-nav morphs background SWR revalidations in place and uses View Trans
     return { vt: win.__vtCount, morph: win.__morphCount };
   })).toEqual({ vt: 1, morph: 0 });
 
-  // Go back (foreground nav -> vt=2), mark cache stale, bump server version, and return to Snapshots.
+  // Go back (foreground nav -> vt=2), mark cache stale, gate v2 so pointerdown
+  // prefetch cannot finish before click, and return to Snapshots.
   await page.goBack();
   await expect(page.locator("main.cw-main h1")).toHaveText("Members");
   await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
+  holdV2 = new Promise<void>((resolve) => {
+    releaseV2 = resolve;
+  });
   snapshotsVersion = 2;
 
   await page.getByRole("link", { name: "Snapshots" }).click();
+  // Stale cached v1 paints immediately before the background revalidation completes.
+  await expect(page.locator("#snap-heading")).toHaveText("Snapshots v1");
+  releaseV2();
   // Wait for background SWR revalidation to morph heading to v2 in place.
   await expect(page.locator("#snap-heading")).toHaveText("Snapshots v2");
   const afterSwr = await page.evaluate(() => {
@@ -2255,4 +2267,125 @@ test("shell-nav morphs background SWR revalidations in place and uses View Trans
   await page.getByRole("link", { name: "Members" }).click();
   await expect(page.locator("main.cw-main h1")).toHaveText("Members");
   expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__vtCount)).toBe(3);
+});
+
+test("cw-morph preserves keyed rows, open details menus, and focused inputs across HTMX swaps (#7903)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  let swapVersion = 1;
+  await page.route(`${origin}/morph-test`, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Morph test</title>
+  <script src="/assets/codewire/htmx-2.0.10.min.js" defer></script>
+  <script src="/morph.js" defer></script>
+</head>
+<body>
+  <div id="live-list" hx-get="/morph-fragment" hx-trigger="refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML">
+    <input id="inline-filter" type="text" value="initial">
+    <table>
+      <tbody>
+        <tr data-environment-id="env-1">
+          <td class="state">starting</td>
+          <td><details class="cw-row-menu"><summary>Actions</summary><p>Menu 1</p></details></td>
+        </tr>
+        <tr data-environment-id="env-2">
+          <td class="state">running</td>
+          <td><details class="cw-row-menu"><summary>Actions</summary><p>Menu 2</p></details></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>`,
+    }),
+  );
+
+  await page.route(`${origin}/morph-fragment`, (route) => {
+    const body =
+      swapVersion === 1
+        ? `<input id="inline-filter" type="text" value="server-reset">
+    <table>
+      <tbody>
+        <tr data-environment-id="env-2">
+          <td class="state">stopped</td>
+          <td><details class="cw-row-menu"><summary>Actions</summary><p>Menu 2</p></details></td>
+        </tr>
+        <tr data-environment-id="env-1">
+          <td class="state">running</td>
+          <td><details class="cw-row-menu"><summary>Actions</summary><p>Menu 1</p></details></td>
+        </tr>
+      </tbody>
+    </table>`
+        : `<input id="inline-filter" type="text" value="server-reset">
+    <table>
+      <tbody>
+        <tr data-environment-id="env-1">
+          <td class="state">running</td>
+          <td><details class="cw-row-menu"><summary>Actions</summary><p>Menu 1</p></details></td>
+        </tr>
+      </tbody>
+    </table>`;
+    return route.fulfill({ status: 200, contentType: "text/html", body });
+  });
+
+  await page.goto(`${origin}/morph-test`, { waitUntil: "networkidle" });
+
+  // Open row 1's details menu, focus and type into the input, and stamp row identities.
+  await page.locator('tr[data-environment-id="env-1"] summary').click();
+  await expect(page.locator('tr[data-environment-id="env-1"] details')).toHaveAttribute("open", "");
+  await page.locator("#inline-filter").fill("typing-in-progress");
+  await page.locator("#inline-filter").focus();
+  await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    win.__row1 = document.querySelector('tr[data-environment-id="env-1"]');
+    win.__row2 = document.querySelector('tr[data-environment-id="env-2"]');
+  });
+
+  // Trigger an HTMX morph swap that reorders rows and updates their state cells.
+  await page.evaluate(() => {
+    document.getElementById("live-list")?.dispatchEvent(new CustomEvent("refresh"));
+  });
+
+  await expect(page.locator('tr[data-environment-id="env-1"] .state')).toHaveText("running");
+  await expect(page.locator('tr[data-environment-id="env-2"] .state')).toHaveText("stopped");
+
+  const preserved = await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    const rows = Array.from(document.querySelectorAll("tbody tr")).map((r) =>
+      r.getAttribute("data-environment-id"),
+    );
+    return {
+      order: rows,
+      sameRow1: document.querySelector('tr[data-environment-id="env-1"]') === win.__row1,
+      sameRow2: document.querySelector('tr[data-environment-id="env-2"]') === win.__row2,
+      menu1StillOpen: document.querySelector('tr[data-environment-id="env-1"] details')?.hasAttribute("open") ?? false,
+      inputValue: (document.getElementById("inline-filter") as HTMLInputElement).value,
+      inputFocused: document.activeElement?.id === "inline-filter",
+    };
+  });
+
+  expect(preserved).toEqual({
+    order: ["env-2", "env-1"],
+    sameRow1: true,
+    sameRow2: true,
+    menu1StillOpen: true,
+    inputValue: "typing-in-progress",
+    inputFocused: true,
+  });
+
+  // Second swap removes env-2 and verifies stale keyed nodes are pruned cleanly.
+  swapVersion = 2;
+  await page.evaluate(() => {
+    document.getElementById("live-list")?.dispatchEvent(new CustomEvent("refresh"));
+  });
+  await expect(page.locator("tbody tr")).toHaveCount(1);
+  await expect(page.locator('tr[data-environment-id="env-1"]')).toBeVisible();
 });

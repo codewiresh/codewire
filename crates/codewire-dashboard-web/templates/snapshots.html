@@ -67,7 +67,7 @@
           </form>
           {% endif %}
 
-          <div id="snapshots-list" data-snapshots-list hx-get="{{ page.list_fragment_url }}" hx-trigger="codewire:snapshots-refresh, codewire:live:sandbox from:body, codewire:live:resync from:body"{% if page.total_count > 0 || page.has_active_filters() %} hx-include="#snapshots-filters"{% endif %} hx-swap="innerHTML">
+          <div id="snapshots-list" data-snapshots-list hx-get="{{ page.list_fragment_url }}" hx-trigger="codewire:snapshots-refresh, codewire:live:sandbox from:body, codewire:live:resync from:body"{% if page.total_count > 0 || page.has_active_filters() %} hx-include="#snapshots-filters"{% endif %} hx-ext="cw-morph" hx-swap="morph:innerHTML">
             {% include "snapshots-list.html" %}
           </div>
 

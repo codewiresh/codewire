@@ -46,7 +46,7 @@
       </details>
       <a class="cw-icon-button" href="{{ view.selected_organization_url }}" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-expand"/></svg></a>
     </header>
-    <div class="cw-console-rail" hx-get="/{{ view.selected_organization_slug }}/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="{{ view.sandbox_rail_loading }}">
+    <div class="cw-console-rail" hx-get="/{{ view.selected_organization_slug }}/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML" data-sandbox-rail data-rail-loading="{{ view.sandbox_rail_loading }}">
       {% include "sandbox-rail.html" %}
     </div>
   </section>

@@ -152,6 +152,8 @@ const DASHBOARD_SCRIPT: &str = concat!(
     "\n",
     include_str!("../../../packages/codewire-design/preview-ports.js"),
     "\n",
+    include_str!("../../../packages/codewire-design/morph.js"),
+    "\n",
     include_str!("../../../packages/codewire-design/shell-nav.js"),
 );
 const PUBLIC_SCRIPT: &str = include_str!("../../../packages/codewire-design/public.js");
@@ -1426,7 +1428,7 @@ mod tests {
                     r#"href="create-sandbox-repository-picker.html""#,
                 ),
                 (
-                    r#"hx-get="/personal/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="false""#,
+                    r#"hx-get="/personal/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML" data-sandbox-rail data-rail-loading="false""#,
                     r#"data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true""#,
                 ),
                 (r#"href="?org=personal""#, r##"href="#personal""##),
@@ -1486,7 +1488,7 @@ mod tests {
                     r#"href="create-sandbox-repository-picker.html""#,
                 ),
                 (
-                    r#"hx-get="/example-org/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="false""#,
+                    r#"hx-get="/example-org/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML" data-sandbox-rail data-rail-loading="false""#,
                     r#"data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true""#,
                 ),
                 (r#"href="?org=example-org""#, r##"href="#example-org""##),
@@ -1677,5 +1679,29 @@ mod tests {
             res.headers().get(header::CONTENT_TYPE).unwrap(),
             SPECULATION_JSON
         );
+    }
+
+    #[test]
+    fn morph_extension_is_bundled_and_wired_into_live_regions() {
+        assert!(
+            DASHBOARD_SCRIPT.contains(r#"defineExtension("cw-morph""#),
+            "dashboard-v1.js must bundle the cw-morph HTMX extension"
+        );
+        for (name, html) in [
+            (
+                "organization-environments-content.html",
+                include_str!("../templates/organization-environments-content.html"),
+            ),
+            (
+                "snapshots.html",
+                include_str!("../templates/snapshots.html"),
+            ),
+            ("sidebar.html", include_str!("../templates/sidebar.html")),
+        ] {
+            assert!(
+                html.contains(r#"hx-ext="cw-morph" hx-swap="morph:innerHTML""#),
+                "{name} must opt into cw-morph for live fragment swaps"
+            );
+        }
     }
 }

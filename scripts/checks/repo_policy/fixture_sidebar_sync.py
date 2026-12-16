@@ -817,7 +817,7 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
 
     # 4. Sandbox rail container -> static sessions mode, no live HTMX endpoint.
     out = re.sub(
-        r'hx-get="[^"]*" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="([^"]*)"',
+        r'hx-get="[^"]*" hx-trigger="sandbox-rail-refresh"(?: hx-ext="[^"]*")? hx-swap="(?:morph:)?innerHTML" data-sandbox-rail data-rail-loading="([^"]*)"',
         r'data-sandbox-rail data-rail-loading="\1" data-rail-static-sessions="true"',
         out,
     )

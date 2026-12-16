@@ -330,7 +330,7 @@ fn both_rail_copies_refresh_only_when_the_dashboard_script_asks() {
         .render()
         .expect("render admin audit page");
         let rail = format!(
-            "hx-get=\"/acme/_fragments/sandbox-rail\" hx-trigger=\"sandbox-rail-refresh\" hx-swap=\"innerHTML\" data-sandbox-rail data-rail-loading=\"{loading}\""
+            "hx-get=\"/acme/_fragments/sandbox-rail\" hx-trigger=\"sandbox-rail-refresh\" hx-ext=\"cw-morph\" hx-swap=\"morph:innerHTML\" data-sandbox-rail data-rail-loading=\"{loading}\""
         );
         assert_eq!(body.matches(&rail).count(), 2, "{loading}");
         assert_eq!(body.matches("_fragments/sandbox-rail").count(), 2);
