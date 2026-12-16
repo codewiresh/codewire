@@ -38,22 +38,27 @@ impl UnplannedRestart {
 
     /// The note under `cw ls` for a Sandbox called `name`:
     /// `app restarted on its own 2 h ago: its runtime was replaced. Programs
-    /// that were running stopped.` `None` when the server did not say when.
+    /// that were running stopped.` For `node_lost`, it states plainly that
+    /// the workspace disk and running programs were lost (#6106). `None` when
+    /// the server did not say when.
     pub(crate) fn list_note(&self, name: &str, now: DateTime<Utc>) -> Option<String> {
         let at = self.restarted_at.as_deref()?;
         let ago = parse(at)
             .map(|at| format!(" {}", ago(at, now)))
             .unwrap_or_default();
+        let cause = self.restart_cause.as_deref();
         Some(format!(
-            "{name} restarted on its own{ago}{}. Programs that were running stopped.",
-            cause_clause(self.restart_cause.as_deref())
+            "{name} restarted on its own{ago}{}. {}",
+            cause_clause(cause),
+            list_loss_sentence(cause),
         ))
     }
 }
 
 /// `cw info`'s `Restarted:` value, with the time in `zone`:
 /// `22 Nov 12:00 (2 h ago) on its own: its runtime was replaced. Files are
-/// safe; programs that were running stopped.`
+/// safe; programs that were running stopped.` For `node_lost`, it states
+/// plainly that the workspace disk and running programs were lost (#6106).
 pub(crate) fn info_value<Tz: TimeZone>(
     environment: &Environment,
     now: DateTime<Utc>,
@@ -72,10 +77,26 @@ where
             )
         })
         .unwrap_or_default();
+    let cause = environment.restart_cause.as_deref();
     Some(format!(
-        "{when}on its own{}. Files are safe; programs that were running stopped.",
-        cause_clause(environment.restart_cause.as_deref())
+        "{when}on its own{}. {}",
+        cause_clause(cause),
+        info_loss_sentence(cause),
     ))
+}
+
+fn list_loss_sentence(cause: Option<&str>) -> &'static str {
+    match cause {
+        Some("node_lost") => "Its workspace disk and running programs were lost.",
+        _ => "Programs that were running stopped.",
+    }
+}
+
+fn info_loss_sentence(cause: Option<&str>) -> &'static str {
+    match cause {
+        Some("node_lost") => "Its workspace disk and running programs were lost.",
+        _ => "Files are safe; programs that were running stopped.",
+    }
 }
 
 /// `: <why>`, or nothing for a cause this `cw` does not know.

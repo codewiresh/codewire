@@ -333,36 +333,50 @@ pub fn restart_email(org: &OrganizationInfo, events: &[RestartEvent], frontend_u
     }
 
     let count = grouped.len();
+    let all_node_lost = grouped
+        .iter()
+        .all(|sandbox| sandbox.latest_cause == RestartCause::NodeLost);
+    let any_node_lost = grouped
+        .iter()
+        .any(|sandbox| sandbox.latest_cause == RestartCause::NodeLost);
+    let batch_impact = if all_node_lost {
+        "Their workspace disks and running programs were lost, and those programs haven't been started again."
+    } else if any_node_lost {
+        "Programs that were running in them stopped and haven't been started again; any Sandbox whose machine stopped responding also lost its workspace disk."
+    } else {
+        "Their files are safe, but programs that were running in them stopped, and they haven't been started again."
+    };
     let (subject, heading, intro, button_label) = match org_name.as_deref() {
         Some(name) => (
             format!("{count} Sandboxes in {name} restarted on their own"),
             format!("{count} Sandboxes in {name} restarted on their own"),
-            format!(
-                "{count} Sandboxes in {name} restarted on their own. Their files are safe, but programs that were running in them stopped, and they haven't been started again."
-            ),
+            format!("{count} Sandboxes in {name} restarted on their own. {batch_impact}"),
             format!("Open {name}"),
         ),
         None => (
             format!("{count} Sandboxes restarted on their own"),
             format!("{count} Sandboxes restarted on their own"),
-            format!(
-                "{count} Sandboxes restarted on their own. Their files are safe, but programs that were running in them stopped, and they haven't been started again."
-            ),
+            format!("{count} Sandboxes restarted on their own. {batch_impact}"),
             "Open Codewire".to_owned(),
         ),
     };
 
     let items = grouped.iter().take(MAX_LISTED_SANDBOXES).map(|sandbox| {
         let when = format!("{} UTC", sandbox.latest_at.format("%-d %b %Y, %H:%M:%S"));
+        let disk_note = if sandbox.latest_cause == RestartCause::NodeLost {
+            " (workspace disk lost)"
+        } else {
+            ""
+        };
         if sandbox.count == 1 {
             format!(
-                "{} — {when}: {}",
+                "{} — {when}: {}{disk_note}",
                 sandbox.detail_name,
                 sandbox.latest_cause.phrase()
             )
         } else {
             format!(
-                "{} — restarted {} times, last at {when}: {}",
+                "{} — restarted {} times, last at {when}: {}{disk_note}",
                 sandbox.detail_name,
                 sandbox.count,
                 sandbox.latest_cause.phrase()
@@ -401,14 +415,24 @@ fn single_sandbox_email(
         Some(name) => format!(" in {name}"),
         None => String::new(),
     };
+    let impact = match sandbox.latest_cause {
+        RestartCause::NodeLost => {
+            "Its workspace disk and running programs were lost, and those programs haven't been started again."
+        }
+        RestartCause::PodFailed
+        | RestartCause::RuntimeReplaced
+        | RestartCause::ConfigurationChanged => {
+            "Its files are safe, but programs that were running in it stopped, and they haven't been started again."
+        }
+    };
     let paragraph = if sandbox.count == 1 {
         format!(
-            "Your Sandbox {}{org_clause} restarted at {hhmm} UTC on {day_month} because {cause}. Its files are safe, but programs that were running in it stopped, and they haven't been started again.",
+            "Your Sandbox {}{org_clause} restarted at {hhmm} UTC on {day_month} because {cause}. {impact}",
             sandbox.display_name
         )
     } else {
         format!(
-            "Your Sandbox {}{org_clause} restarted {} times, most recently at {hhmm} UTC on {day_month} because {cause}. Its files are safe, but programs that were running in it stopped, and they haven't been started again.",
+            "Your Sandbox {}{org_clause} restarted {} times, most recently at {hhmm} UTC on {day_month} because {cause}. {impact}",
             sandbox.display_name, sandbox.count
         )
     };

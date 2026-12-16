@@ -39,7 +39,7 @@ cw create --local --type host --name app --path . # trusted host session
 
 ### Hosted sandbox
 
-Each hosted sandbox runs in its own VM (Cloud Hypervisor on KVM) with persistent `/workspace` and `/home/codewire` storage, an isolated Docker daemon, and a platform credential broker. Compute is [billed per second](@/organizations/usage.md) while running and stops when you run `cw stop`.
+Each hosted sandbox runs in its own VM (Cloud Hypervisor on KVM) with persistent `/workspace` and `/home/codewire` storage, an isolated Docker daemon, and a platform credential broker. Compute is [billed per second](@/organizations/usage.md) while running and stops when you run `cw stop`. During the beta, each cloud disk lives as a single copy on one node with no backup, so losing that node loses the workspace's disk ([Lifecycle](@/environments/lifecycle.md#cloud-sandboxes-ttl-and-protection)).
 
 Hosted-only extras: auto-expiry with `--ttl` / `cw extend`, deletion protection with `cw protect`, and the web dashboard terminal and **Open in VS Code** button.
 

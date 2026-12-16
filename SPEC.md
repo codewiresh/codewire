@@ -610,7 +610,13 @@ detail; this section states the contract.
   - `pod_failed`: its Pod failed on a node that is still there;
   - `runtime_replaced`: its Pod was deleted or replaced, as in a node drain or
     reboot;
-  - `node_lost`: its node was lost and the Sandbox came back on another;
+  - `node_lost`: its node was lost and the Sandbox came back on another. Until
+    replicated storage (#4670) ships, a hosted workspace disk has one copy on
+    its node with no backup, so a `node_lost` restart loses the workspace's
+    disk as well as its running processes (#6106); every `node_lost` notice
+    (`error_reason` in `cw info` and the dashboard, `cw info`'s `Restarted:`
+    line, `cw ls`, and the owner email) says so plainly instead of claiming
+    files are safe;
   - `configuration_changed`: the bootstrap check restarted it because its
     credential selection, managed clients or generation changed.
 

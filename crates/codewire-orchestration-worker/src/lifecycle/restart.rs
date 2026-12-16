@@ -39,6 +39,18 @@ impl RestartCause {
             Self::ConfigurationChanged => "its credentials or settings changed",
         }
     }
+
+    /// What the restart lost, appended after the cause sentence. Until
+    /// replicated storage (#4670) ships, losing a node loses the workspace's
+    /// disk as well as running processes (#6106).
+    fn loss_summary(self) -> &'static str {
+        match self {
+            Self::NodeLost => "Its workspace disk and running processes were lost.",
+            Self::PodFailed | Self::RuntimeReplaced | Self::ConfigurationChanged => {
+                "Running processes were lost."
+            }
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -148,7 +160,7 @@ impl PgLifecycleStore {
                       WHEN 'runtime_replaced' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
                         || ' UTC after its runtime was replaced. Running processes were lost.'
                       WHEN 'node_lost' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
-                        || ' UTC after the machine it ran on stopped responding. Running processes were lost.'
+                        || ' UTC after the machine it ran on stopped responding. Its workspace disk and running processes were lost.'
                       WHEN 'configuration_changed' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
                         || ' UTC after its credentials or settings changed. Running processes were lost.'
                       ELSE CASE WHEN e.error_code = $3 THEN e.error_reason END
@@ -354,7 +366,7 @@ impl PgLifecycleStore {
         let sql = if require_unleased {
             "UPDATE environments SET error_code = $2,
                error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
-                 || ' UTC after ' || $3 || '. Running processes were lost.',
+                 || ' UTC after ' || $3 || '. ' || $5,
                restarted_at = NOW(), restart_cause = $4
               WHERE id = $1 AND state = 'running' AND desired_state = 'started'
                 AND NOT EXISTS (
@@ -366,7 +378,7 @@ impl PgLifecycleStore {
         } else {
             "UPDATE environments SET error_code = $2,
                error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
-                 || ' UTC after ' || $3 || '. Running processes were lost.',
+                 || ' UTC after ' || $3 || '. ' || $5,
                restarted_at = NOW(), restart_cause = $4
               WHERE id = $1 AND state = 'running'
           RETURNING org_id, restarted_at"
@@ -376,6 +388,7 @@ impl PgLifecycleStore {
             .bind(SANDBOX_RESTARTED_ERROR_CODE)
             .bind(cause.after())
             .bind(cause.as_str())
+            .bind(cause.loss_summary())
             .fetch_optional(&mut *tx)
             .await?;
 
@@ -450,5 +463,29 @@ impl PgLifecycleStore {
             )
             .await?;
         Ok(rows > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RestartCause;
+
+    #[test]
+    fn node_lost_notice_states_workspace_disk_and_processes_were_lost() {
+        assert_eq!(
+            RestartCause::NodeLost.after(),
+            "the machine it ran on stopped responding"
+        );
+        assert_eq!(
+            RestartCause::NodeLost.loss_summary(),
+            "Its workspace disk and running processes were lost."
+        );
+        for cause in [
+            RestartCause::PodFailed,
+            RestartCause::RuntimeReplaced,
+            RestartCause::ConfigurationChanged,
+        ] {
+            assert_eq!(cause.loss_summary(), "Running processes were lost.");
+        }
     }
 }

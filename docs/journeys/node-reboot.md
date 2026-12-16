@@ -3,7 +3,10 @@
 Production keeps serving through the loss of any one worker node: Mesh, NATS
 and the coordinator stay up, the tailnet's STUN and peer relay stay up, and
 sandboxes on other nodes keep their sessions (#3542, #4461). A sandbox that
-was on the lost node comes back and tells its user why it restarted (#3772).
+was on the lost node comes back and tells its user why it restarted (#3772);
+until replicated storage (#4670) ships, a hosted disk has one copy on its node
+with no backup, so losing the node loses the workspace's disk and the
+`node_lost` notice says so plainly (#6106).
 This file is how that is proved and what has been seen. It is step 9 of the
 [launch walk](launch.md). The format is in [README.md](README.md).
 
@@ -23,7 +26,7 @@ Updated 2026-12-16.
 | `reboot-spread` | every multi-replica service still on two or more nodes afterwards | failure observed 2026-11-13; fixed by hand, rule pending | not yet observed |
 | `reboot-stun-relay` | STUN and the UDP peer relay | not yet observed (#4461) | not yet observed |
 | `reboot-mesh` | the Mesh API and its members' sessions | not yet observed (#3542 step 5) | not yet observed |
-| `reboot-restart-notice` | the sandbox on the lost node comes back and says why | not yet observed; Pod deletion, CLI `Notice:`/`Restarted:`, dashboard banner & list, and stop/start clearing observed on Dev 2026-12-16 (#6104) | not yet observed |
+| `reboot-restart-notice` | the sandbox on the lost node comes back and says why (and on `node_lost`, that its workspace disk was lost) | not yet observed; Pod deletion (`runtime_replaced`), CLI `Notice:`/`Restarted:`, dashboard banner & list, and stop/start clearing observed on Dev 2026-12-16 (#6104) | not yet observed |
 
 ## Before any of these
 
@@ -200,15 +203,23 @@ Updated 2026-12-16.
     and that running processes were lost. The dashboard shows the same text
     in a banner across the top of the terminal column, with the startup line
     below it.
-  - Once it is back, `cw info` shows `State: running` and `Notice: Restarted
-    at HH:MM UTC after its runtime was replaced. Running processes were
-    lost.` The dashboard shows that text in a banner the user can dismiss
-    above the terminal, and the Sandbox list shows it under the sandbox's
-    name.
+  - Once it is back after a drain or Pod replacement (`runtime_replaced`),
+    `cw info` shows `State: running` and `Notice: Restarted at HH:MM UTC after
+    its runtime was replaced. Running processes were lost.` The dashboard shows
+    that text in a banner the user can dismiss above the terminal, and the
+    Sandbox list shows it under the sandbox's name.
+  - Once it is back after a node loss (`node_lost`, #6106), `cw info` shows
+    `Notice: Restarted at HH:MM UTC after the machine it ran on stopped
+    responding. Its workspace disk and running processes were lost.`,
+    `Restarted:` says the workspace disk and running programs were lost
+    (never "Files are safe"), `cw ls` says the same under the table, the
+    dashboard shows the `Notice` text, and the owner email says the workspace
+    disk and running programs were lost.
 - **Proof:** the sandbox returns to `running`, and `cw info` and the
-  dashboard both say that it restarted, at the time it came back, and that
-  running processes were lost. The codes are `sandbox_replacing`, then
-  `sandbox_restarted`.
+  dashboard both say that it restarted, at the time it came back, and what was
+  lost (`runtime_replaced`: running processes were lost; `node_lost`: its
+  workspace disk and running processes were lost). The codes are
+  `sandbox_replacing`, then `sandbox_restarted`.
 - **Gotchas:**
   - Deleting a running sandbox's Pod on Dev stands in for its node going
     away. It replaces one sandbox's runtime; the node and every other
@@ -254,8 +265,10 @@ Updated 2026-12-16.
     - Running `cw stop` followed by `cw start` cleared `error_code` and
       `error_reason` to `null` and removed both `Restarted:` and `Notice:` from
       `cw info`.
-    - Real worker-node loss (`NodeLost` → `node_lost`) and R16
-      readiness-timeout recovery remain covered by #7711's unit and PostgreSQL
-      17 database tests (not forced via a cluster node reboot on Dev).
+    - Real worker-node loss (`NodeLost` → `node_lost`, including the #6106
+      workspace-disk-lost notice wording across `error_reason`, `cw info`,
+      `cw ls`, dashboard, and owner email) and R16 readiness-timeout recovery
+      remain covered by unit and PostgreSQL database tests (not yet observed
+      via a real cluster node reboot on Dev).
   - Production: not yet observed. The drains of 2026-11-13 did not record
     what a sandbox on the drained node showed.

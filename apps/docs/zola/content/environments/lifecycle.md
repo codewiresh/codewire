@@ -1,7 +1,7 @@
 ---
 title: Lifecycle
 description: Stop, start, resize, protect, expire, and remove cloud sandboxes and local VMs.
-updated: 2026-12-10
+updated: 2026-12-16
 weight: 5
 aliases: ["/guides/lifecycle"]
 ---
@@ -55,7 +55,7 @@ cw unprotect web-app               # allow deletion again
 `cw prune` removes stuck environments and `cw cancel-delete` cancels a pending cloud deletion ([CLI reference](@/reference/cli/environments.md#cw-extend-protect-unprotect-cancel-delete-prune-nuke)).
 
 {% aside(kind="caution") %}
-**Single copy of cloud disks:** a cloud sandbox's disk (and its snapshots) currently lives as a single copy on one host without backups. Push important work to Git often or copy files out with `cw cp` ([Files](@/access/ssh-and-vscode.md)). `cw protect` prevents accidental deletion, not hardware failure.
+**Single copy of cloud disks during the beta:** a cloud sandbox's workspace disk (and its snapshots) currently lives as a single copy on one host with no backup. If that node is lost, the workspace's disk is lost with it and the sandbox starts fresh on another node. Push important work to Git often or copy files out with `cw cp` ([Files](@/access/ssh-and-vscode.md)). `cw protect` prevents accidental deletion, not node loss or hardware failure.
 {% end %}
 
 ## FAQ

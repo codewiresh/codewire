@@ -2408,10 +2408,16 @@ mod tests {
         assert_eq!(json["restart_cause"], "runtime_replaced");
 
         // Several: one note each, and the hint names the first. A cause this
-        // `cw` does not know is left out.
+        // `cw` does not know is left out, and `node_lost` states plainly that
+        // the workspace disk was lost (#6106).
         let rows = [
             row(
                 &restarted("api", "2026-11-22T13:55:00Z", "pod_failed"),
+                Some(0),
+                NetworkRef::NotAttached,
+            ),
+            row(
+                &restarted("lost", "2026-11-19T14:00:00Z", "node_lost"),
                 Some(0),
                 NetworkRef::NotAttached,
             ),
@@ -2425,6 +2431,7 @@ mod tests {
         assert!(
             text.contains(concat!(
                 "\n! api restarted on its own 5 min ago: it stopped unexpectedly. Programs that were running stopped.\n",
+                "! lost restarted on its own 3 d ago: the machine it ran on stopped responding, so it moved to another. Its workspace disk and running programs were lost.\n",
                 "! web restarted on its own 3 d ago. Programs that were running stopped.\n",
                 "→ cw info api\n",
             )),

@@ -1371,10 +1371,12 @@ never saw (#5950). Builds on #3772's restart notice
 - **Proof** (wording landed on #5997):
   - `cw ls` shows the Sandbox `running` with a note under the table that it
     restarted on its own, how long ago, why, and that running processes were
-    lost, then `→ cw info SANDBOX`.
+    lost (for `node_lost`, that its workspace disk and running programs were
+    lost, #6106), then `→ cw info SANDBOX`.
   - `cw info` shows a `Restarted:` line with the local time, how long ago,
     the cause in words, and that files are safe and running processes were
-    lost.
+    lost (for `node_lost`, that its workspace disk and running programs were
+    lost instead of claiming files are safe, #6106).
   - The JSON has `restarted_at` (RFC 3339) and `restart_cause`, and so do the
     SDKs.
   - Every enabled owner gets one email naming the Sandbox (and its ID), the

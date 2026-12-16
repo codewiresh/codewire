@@ -85,8 +85,24 @@ fn all_four_causes_use_the_approved_plain_wording() {
             }],
             "https://app.codewire.test",
         );
-        assert!(email.text().contains(&format!("because {phrase}.")));
-        assert!(email.text().contains(&format!("Why: {phrase}\n")));
+        let text = email.text();
+        assert!(text.contains(&format!("because {phrase}.")));
+        assert!(text.contains(&format!("Why: {phrase}\n")));
+        if cause == RestartCause::NodeLost {
+            assert!(
+                text.contains("Its workspace disk and running programs were lost, and those programs haven't been started again."),
+                "node_lost email must state plainly that the workspace disk was lost:\n{text}"
+            );
+            assert!(
+                !text.contains("files are safe"),
+                "node_lost email must not claim files are safe:\n{text}"
+            );
+        } else {
+            assert!(
+                text.contains("Its files are safe, but programs that were running in it stopped, and they haven't been started again."),
+                "non-node_lost email must keep files-are-safe wording:\n{text}"
+            );
+        }
     }
     assert_eq!(RestartCause::parse("member_requested"), None);
 }
@@ -122,10 +138,10 @@ fn multi_sandbox_batch_lists_each_sandbox_and_links_to_organization() {
     assert_eq!(email.heading, "3 Sandboxes in Acme restarted on their own");
     let text = email.text();
     for expected in [
-        "3 Sandboxes in Acme restarted on their own. Their files are safe, but programs that were running in them stopped, and they haven't been started again.",
+        "3 Sandboxes in Acme restarted on their own. Programs that were running in them stopped and haven't been started again; any Sandbox whose machine stopped responding also lost its workspace disk.",
         "- app (env-1) — 22 Nov 2026, 11:00:51 UTC: its runtime was replaced",
         "- api (env-2) — 22 Nov 2026, 11:02:10 UTC: it stopped unexpectedly",
-        "- env-3 — 22 Nov 2026, 11:05:00 UTC: the machine it ran on stopped responding, so it moved to another",
+        "- env-3 — 22 Nov 2026, 11:05:00 UTC: the machine it ran on stopped responding, so it moved to another (workspace disk lost)",
         "Open Acme: https://app.codewire.test/acme/",
         "You're getting this because you're an owner of Acme.",
     ] {
@@ -134,6 +150,42 @@ fn multi_sandbox_batch_lists_each_sandbox_and_links_to_organization() {
             "{expected:?} missing from:\n{text}"
         );
     }
+    assert!(
+        !text.contains("Their files are safe"),
+        "mixed batch containing node_lost must not claim all files are safe:\n{text}"
+    );
+}
+
+#[test]
+fn all_node_lost_batch_states_workspace_disks_were_lost() {
+    let email = restart_email(
+        &acme(),
+        &[
+            RestartEvent {
+                environment_id: "env-1".into(),
+                environment_name: Some("app".into()),
+                cause: RestartCause::NodeLost,
+                restarted_at: ts("2026-11-22T11:00:51Z"),
+            },
+            RestartEvent {
+                environment_id: "env-2".into(),
+                environment_name: Some("api".into()),
+                cause: RestartCause::NodeLost,
+                restarted_at: ts("2026-11-22T11:02:10Z"),
+            },
+        ],
+        "https://app.codewire.test",
+    );
+
+    let text = email.text();
+    assert!(
+        text.contains("2 Sandboxes in Acme restarted on their own. Their workspace disks and running programs were lost, and those programs haven't been started again."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("files are safe"),
+        "all-node_lost batch must not claim files are safe:\n{text}"
+    );
 }
 
 #[test]

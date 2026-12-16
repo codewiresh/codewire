@@ -1988,6 +1988,18 @@ async fn db_direct_warm_node_lost_and_unleased_rebind_record_restart_causes() ->
             restart(pool).await? == (true, Some("node_lost".into())),
             "direct warm-Pod node loss recovery must record node_lost"
         );
+        let (_, code, reason) = row(pool).await?;
+        ensure!(
+            code.as_deref() == Some("sandbox_restarted"),
+            "expected sandbox_restarted error_code, got {code:?}"
+        );
+        let reason_text = reason.as_deref().unwrap_or("");
+        ensure!(
+            reason_text.contains(
+                "after the machine it ran on stopped responding. Its workspace disk and running processes were lost."
+            ),
+            "node_lost notice must state plainly that the workspace disk was lost: {reason_text:?}"
+        );
 
         // Clear restart record before testing leased vs unleased rebind.
         sqlx::query(

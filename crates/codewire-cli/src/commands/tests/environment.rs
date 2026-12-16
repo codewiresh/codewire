@@ -3419,38 +3419,46 @@ fn format_env_info_text_says_when_and_why_a_sandbox_restarted_on_its_own() {
             .contains("Restarted:     22 Nov 14:00 (2 h ago) on its own")
     );
 
-    for (cause, at, value) in [
+    for (cause, at, value, loss) in [
         (
             "pod_failed",
             "2026-11-22T13:55:00Z",
             "22 Nov 13:55 (5 min ago) on its own: it stopped unexpectedly.",
+            "Files are safe; programs that were running stopped.",
         ),
         (
             "node_lost",
             "2026-11-19T14:00:00Z",
             "19 Nov 14:00 (3 d ago) on its own: the machine it ran on stopped responding, so it moved to another.",
+            "Its workspace disk and running programs were lost.",
         ),
         (
             "configuration_changed",
             "2026-11-22T13:59:30Z",
             "22 Nov 13:59 (just now) on its own: its credentials or settings changed.",
+            "Files are safe; programs that were running stopped.",
         ),
         // A cause this `cw` does not know is left out.
         (
             "something_new",
             "2026-11-22T12:00:00Z",
             "22 Nov 12:00 (2 h ago) on its own.",
+            "Files are safe; programs that were running stopped.",
         ),
     ] {
         environment.restarted_at = Some(at.to_string());
         environment.restart_cause = Some(cause.to_string());
         let text = format_env_info_text_at(&environment, now, &chrono::Utc);
         assert!(
-            text.contains(&format!(
-                "Restarted:     {value} Files are safe; programs that were running stopped.\n"
-            )),
+            text.contains(&format!("Restarted:     {value} {loss}\n")),
             "{cause}: {text}"
         );
+        if cause == "node_lost" {
+            assert!(
+                !text.contains("Files are safe"),
+                "node_lost must not claim files are safe: {text}"
+            );
+        }
     }
 
     let json = serde_json::to_value(&environment).unwrap();
