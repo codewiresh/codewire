@@ -18,10 +18,21 @@
 #      - Every migration in the candidate commit is pinned with exact SHA-384 in
 #        the infra checkout's scripts/sql/codewire-dev-credential-database-preflight.sql.
 #
+#   6. (Full mode, skipped under --dry-run-precheck or --skip-canary-health;
+#      active when --prom-url / CHECK_RELEASE_PROMETHEUS_URL is set or
+#      <infra-dir>/scripts/kube-access exists):
+#      - Production & Dev reliability canary / warm-pool health alerts are clear,
+#        both Production and Dev canary ticks are fresh (<=180s), Production
+#        recorded 0 non-ok canary checks in the last 6h, and Dev recorded 0
+#        non-ok canary checks in the last 2h rollout window (unless
+#        --allow-recent-canary-failure / --allow-recent-dev-canary-failure is
+#        passed when shipping the fix for that incident).
+#
 # Usage:
 #   check-release-readiness.sh --commit <40-hex-SHA>
 #       [--dry-run-precheck] [--skip-dev-receipt]
 #       [--infra-dir <DIR> | --no-infra] [--remote <REMOTE>]
+#       [--prom-url <URL>] [--skip-canary-health] [--allow-recent-canary-failure]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -38,6 +49,12 @@ Options:
   --infra-dir DIR      Check candidate migrations against DIR/scripts/sql/codewire-dev-credential-database-preflight.sql
   --no-infra           Skip infra migration SHA-384 pin check even if ../infra exists
   --remote REMOTE      Git remote for main check and default Forgejo host (default: origin)
+  --prom-url URL       Query Prometheus directly at URL for reliability canary health
+  --skip-canary-health Skip the Production/Dev reliability canary health gate
+  --allow-recent-canary-failure
+                       Allow recent non-ok Production/Dev canary checks when shipping the fix
+  --allow-recent-dev-canary-failure
+                       Allow recent non-ok Dev canary checks while enforcing Production health
 EOF
 }
 
@@ -56,6 +73,10 @@ skip_dev_receipt=false
 infra_dir=''
 no_infra=false
 remote='origin'
+prom_url="${CHECK_RELEASE_PROMETHEUS_URL:-}"
+skip_canary_health=false
+allow_recent_canary_failure=false
+allow_recent_dev_canary_failure=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -85,6 +106,23 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || fail '--remote requires a remote name'
       remote="$2"
       shift 2
+      ;;
+    --prom-url)
+      [[ $# -ge 2 ]] || fail '--prom-url requires a URL'
+      prom_url="$2"
+      shift 2
+      ;;
+    --skip-canary-health)
+      skip_canary_health=true
+      shift
+      ;;
+    --allow-recent-canary-failure)
+      allow_recent_canary_failure=true
+      shift
+      ;;
+    --allow-recent-dev-canary-failure)
+      allow_recent_dev_canary_failure=true
+      shift
       ;;
     -h|--help)
       usage
@@ -404,6 +442,27 @@ if missing or mismatched:
 print(f"verified {len(names)} migration SHA-384 pins against {sql_path}")
 PY
     ok "all candidate migrations pinned in $preflight_sql"
+  fi
+fi
+
+# 6. Production & Dev reliability canary and warm-pool health gate (#7979).
+if [[ "$skip_canary_health" = false ]]; then
+  canary_tool="${CHECK_RELEASE_CANARY_HEALTH_TOOL:-$ROOT/scripts/ci/release/check-reliability-canary-health.py}"
+  canary_args=(--window 6h --dev-window 2h)
+  if [[ "$allow_recent_canary_failure" = true ]]; then
+    canary_args+=(--allow-recent-canary-failure)
+  fi
+  if [[ "$allow_recent_dev_canary_failure" = true ]]; then
+    canary_args+=(--allow-recent-dev-canary-failure)
+  fi
+  if [[ -n "$prom_url" ]]; then
+    canary_out="$(python3 "$canary_tool" --prom-url "$prom_url" "${canary_args[@]}" 2>&1)" \
+      || fail "$canary_out"
+    ok "${canary_out#canary-health: OK: }"
+  elif [[ -n "$infra_dir" && -x "$infra_dir/scripts/kube-access" ]]; then
+    canary_out="$(python3 "$canary_tool" --infra-dir "$infra_dir" "${canary_args[@]}" 2>&1)" \
+      || fail "$canary_out"
+    ok "${canary_out#canary-health: OK: }"
   fi
 fi
 

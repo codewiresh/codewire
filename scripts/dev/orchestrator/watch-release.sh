@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# usage: scripts/dev/orchestrator/watch-release.sh [--timeout SECONDS] vMAJOR.MINOR.PATCH
+# usage: scripts/dev/orchestrator/watch-release.sh [--timeout SECONDS] [--prom-url URL | --skip-canary-health] vMAJOR.MINOR.PATCH
 #
 # Watch the deploy-prod and cli-release runs that deliver a pushed release tag.
 # Their scheduled runs pick the tag up within minutes, cli-release only after
@@ -9,22 +9,28 @@
 # (scripts/ci/release/find-pending-release.sh). A run whose later jobs were
 # all skipped delivered nothing and is never read.
 #
-# Exits 0 when both runs succeeded, 1 when either ended any other way (a failed
-# deploy-prod stops the watch at once: cli-release would never pick the tag
-# up), and 3 when --timeout (default 14400 seconds) passed first. Prints run
-# IDs, heads and statuses only.
+# Exits 0 when both runs succeeded (and Production reliability canary health is
+# clean when Prometheus is reachable), 1 when either ended any other way (a
+# failed deploy-prod stops the watch at once: cli-release would never pick the
+# tag up), 3 when --timeout (default 14400 seconds) passed first, and 4 when
+# deploy-prod succeeded but Production reliability canary health degraded during
+# the rollout window. Prints run IDs, heads, canary status and statuses only.
 set -uo pipefail
 
 usage() {
-  printf 'usage: scripts/dev/orchestrator/watch-release.sh [--timeout SECONDS] vMAJOR.MINOR.PATCH\n' >&2
+  printf 'usage: scripts/dev/orchestrator/watch-release.sh [--timeout SECONDS] [--prom-url URL | --skip-canary-health] vMAJOR.MINOR.PATCH\n' >&2
   exit 2
 }
 
 timeout_seconds=14400
+prom_url="${WATCH_RELEASE_PROMETHEUS_URL:-}"
+skip_canary_health=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --timeout) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || usage; timeout_seconds="$2"; shift ;;
-    -h|--help) printf 'usage: scripts/dev/orchestrator/watch-release.sh [--timeout SECONDS] vMAJOR.MINOR.PATCH\n'; exit 0 ;;
+    --prom-url) [[ $# -ge 2 ]] || usage; prom_url="$2"; shift ;;
+    --skip-canary-health) skip_canary_health=true ;;
+    -h|--help) printf 'usage: scripts/dev/orchestrator/watch-release.sh [--timeout SECONDS] [--prom-url URL | --skip-canary-health] vMAJOR.MINOR.PATCH\n'; exit 0 ;;
     -*) usage ;;
     *) break ;;
   esac
@@ -60,6 +66,37 @@ delivers() {
 }
 
 declare -A run=() head=() result=() seen=()
+canary_checked=false
+canary_degraded=false
+check_post_deploy_canary() {
+  [[ "$skip_canary_health" == false && "$canary_checked" == false ]] || return 0
+  canary_checked=true
+  local canary_tool="${WATCH_RELEASE_CANARY_HEALTH_TOOL:-$root/scripts/ci/release/check-reliability-canary-health.py}"
+  [[ -f "$canary_tool" ]] || return 0
+  local infra_dir='' candidate_dir='' out=''
+  if [[ -z "$prom_url" ]]; then
+    for candidate_dir in "$root/../infra" "$root/../../infra"; do
+      if [[ -x "$candidate_dir/scripts/kube-access" ]]; then
+        infra_dir="$candidate_dir"
+        break
+      fi
+    done
+    [[ -n "$infra_dir" ]] || return 0
+    if out="$(python3 "$canary_tool" --infra-dir "$infra_dir" --window 20m 2>&1)"; then
+      printf 'canary: %s\n' "$out"
+    else
+      printf 'canary: %s\n' "$out"
+      canary_degraded=true
+    fi
+  else
+    if out="$(python3 "$canary_tool" --prom-url "$prom_url" --window 20m 2>&1)"; then
+      printf 'canary: %s\n' "$out"
+    else
+      printf 'canary: %s\n' "$out"
+      canary_degraded=true
+    fi
+  fi
+}
 progress() {
   local state="${result[$1]:-}"
   [[ -n "$state" ]] || state="${run[$1]:+running}"
@@ -97,8 +134,15 @@ for ((;;)); do
     printf 'RELEASE-FAILED %s\n' "$tag"
     exit 1
   fi
+  if [[ "${result[deploy-prod]:-}" == success ]]; then
+    check_post_deploy_canary
+  fi
   if [[ -n "${result[deploy-prod]:-}" && -n "${result[cli-release]:-}" ]]; then
     if [[ "${result[cli-release]}" == success ]]; then
+      if [[ "$canary_degraded" == true ]]; then
+        printf 'RELEASE-CANARY-DEGRADED %s\n' "$tag"
+        exit 4
+      fi
       printf 'RELEASE-DONE %s\n' "$tag"
       exit 0
     fi

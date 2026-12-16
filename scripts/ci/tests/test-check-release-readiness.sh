@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly SCRIPT="$ROOT/scripts/ci/release/check-release-readiness.sh"
+readonly CANARY_SCRIPT="$ROOT/scripts/ci/release/check-reliability-canary-health.py"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
@@ -11,6 +12,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 repo="$tmp/repo"
 mkdir -p "$repo/scripts/ci/release" "$repo/crates/codewire-server-core/migrations"
 install -m 0755 "$SCRIPT" "$repo/scripts/ci/release/check-release-readiness.sh"
+install -m 0755 "$CANARY_SCRIPT" "$repo/scripts/ci/release/check-reliability-canary-health.py"
 printf 'SELECT 1;\n' >"$repo/crates/codewire-server-core/migrations/0001_init.sql"
 mig1_sha="$(sha384sum "$repo/crates/codewire-server-core/migrations/0001_init.sql" | awk '{print $1}')"
 
@@ -266,4 +268,117 @@ run_full_mode replaced_other_source >/dev/null \
 run_full_mode page_full_old >/dev/null \
   || fail_test 'refused candidate when a full failure page reached before the commit'
 
-echo 'test-check-release-readiness: OK (21 cases)'
+# 22-28. Production/Dev reliability canary health gate (#7979).
+prom_port_file="$tmp/prom-port"
+prom_mode_file="$tmp/prom-mode"
+printf 'healthy\n' >"$prom_mode_file"
+python3 - "$prom_port_file" "$prom_mode_file" <<'PY' &
+import http.server, json, sys, urllib.parse
+port_file, mode_file = sys.argv[1], sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        with open(mode_file) as f:
+            mode = f.read().strip()
+        if mode == "down":
+            self.send_response(503); self.end_headers(); return
+        parsed = urllib.parse.urlsplit(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        def send_json(obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+        if parsed.path == "/api/v1/alerts":
+            alerts = []
+            if mode == "alert_down":
+                alerts.append({"state": "firing", "labels": {"alertname": "CodewireReliabilityCanaryDown"}})
+            elif mode == "alert_warm_empty":
+                alerts.append({"state": "firing", "labels": {"alertname": "CodewireDirectWarmPoolEmpty", "cluster": "prod-eu-1", "shape": "small"}})
+            elif mode == "alert_cold_fallback":
+                alerts.append({"state": "firing", "labels": {"alertname": "CodewireWarmPoolColdFallbackHigh", "cluster": "prod-eu-1"}})
+            elif mode == "alert_edge_divergence":
+                alerts.append({"state": "firing", "labels": {"alertname": "CodewireEdgeOriginDivergence", "target": "prod"}})
+            elif mode == "recent_failure":
+                alerts.append({"state": "firing", "labels": {"alertname": "CodewireReliabilityCanarySingleFailure", "outcome": "create_timeout"}})
+            send_json({"status": "success", "data": {"alerts": alerts}})
+        elif parsed.path == "/api/v1/query":
+            q = (qs.get("query") or [""])[0]
+            if "last_run_timestamp_seconds" in q:
+                is_dev = 'target="dev"' in q
+                if (not is_dev and mode == "stale") or (is_dev and mode == "dev_stale"):
+                    send_json({"status": "success", "data": {"result": [{"metric": {}, "value": [0, "420"]}]}})
+                elif (not is_dev and mode == "missing_tick") or (is_dev and mode == "dev_missing_tick"):
+                    send_json({"status": "success", "data": {"result": []}})
+                else:
+                    send_json({"status": "success", "data": {"result": [{"metric": {}, "value": [0, "25"]}]}})
+            elif "checks_total" in q:
+                is_dev = 'target="dev"' in q
+                if (not is_dev and mode == "recent_failure") or (is_dev and mode == "dev_recent_failure"):
+                    send_json({"status": "success", "data": {"result": [{"metric": {"outcome": "create_timeout"}, "value": [0, "3"]}]}})
+                elif mode == "both_recent_failure":
+                    send_json({"status": "success", "data": {"result": [{"metric": {"outcome": "create_timeout"}, "value": [0, "2"]}]}})
+                else:
+                    send_json({"status": "success", "data": {"result": [{"metric": {"outcome": "create_timeout"}, "value": [0, "0"]}]}})
+            else:
+                self.send_response(404); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(port_file, "w") as f: f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+prom_pid=$!
+trap 'kill "$server_pid" "$prom_pid" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
+for _ in $(seq 1 50); do [[ -s "$prom_port_file" ]] && break; sleep 0.1; done
+prom_port="$(cat "$prom_port_file")"
+
+run_canary_mode() {
+  local pmode="$1"
+  shift
+  printf '%s\n' "$pmode" >"$prom_mode_file"
+  CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+  CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+    bash "$repo/scripts/ci/release/check-release-readiness.sh" \
+      --commit "$main_sha" --skip-dev-receipt --infra-dir "$infra" \
+      --prom-url "http://127.0.0.1:${prom_port}" "$@"
+}
+
+run_canary_mode healthy >/dev/null \
+  || fail_test 'expected healthy canary check to pass'
+
+for pair in \
+  'alert_down:canary-alert-firing' \
+  'alert_warm_empty:canary-alert-firing' \
+  'alert_cold_fallback:canary-alert-firing' \
+  'alert_edge_divergence:canary-alert-firing' \
+  'stale:canary-stale' \
+  'missing_tick:canary-stale' \
+  'dev_stale:canary-dev-stale' \
+  'dev_missing_tick:canary-dev-stale' \
+  'recent_failure:canary-alert-firing' \
+  'dev_recent_failure:canary-dev-recent-failure' \
+  'down:canary-prometheus-unavailable'; do
+  pmode="${pair%%:*}"
+  expected_code="${pair#*:}"
+  if out="$(run_canary_mode "$pmode" 2>&1)"; then
+    fail_test "canary mode $pmode was unexpectedly accepted: $out"
+  fi
+  if [[ "$out" != *"$expected_code"* ]]; then
+    fail_test "canary mode $pmode failed without '$expected_code': $out"
+  fi
+done
+
+run_canary_mode recent_failure --allow-recent-canary-failure >/dev/null \
+  || fail_test 'expected --allow-recent-canary-failure to bypass SingleFailure + recent non-ok count'
+
+run_canary_mode dev_recent_failure --allow-recent-dev-canary-failure >/dev/null \
+  || fail_test 'expected --allow-recent-dev-canary-failure to bypass Dev recent non-ok count'
+
+if out="$(run_canary_mode both_recent_failure --allow-recent-dev-canary-failure 2>&1)"; then
+  fail_test "expected --allow-recent-dev-canary-failure to still block Production recent failure: $out"
+fi
+
+if out="$(run_canary_mode alert_down --allow-recent-canary-failure 2>&1)"; then
+  fail_test "expected --allow-recent-canary-failure to still block CodewireReliabilityCanaryDown: $out"
+fi
+
+echo 'test-check-release-readiness: OK (36 cases)'

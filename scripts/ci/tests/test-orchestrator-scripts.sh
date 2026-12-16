@@ -201,6 +201,16 @@ status=0
 (cd "$codewire" && "$SCRIPTS/watch-release.sh" --timeout 1 v1.2.3) >"$work/out" 2>&1 || status=$?
 [[ "$status" == 3 ]] || fail "watch-release did not time out with exit 3 (got $status)"
 
+# watch-release exits 4 when deploy-prod succeeded but Production canary degraded.
+fake_canary="$work/fake-canary.py"
+printf '#!/usr/bin/env python3\nimport sys\nprint("canary-health: FAIL: simulated degradation", file=sys.stderr)\nsys.exit(1)\n' >"$fake_canary"
+chmod 0755 "$fake_canary"
+reset_fake; release_runs success success
+status=0
+(cd "$codewire" && WATCH_RELEASE_CANARY_HEALTH_TOOL="$fake_canary" "$SCRIPTS/watch-release.sh" --timeout 5 --prom-url http://127.0.0.1:9 v1.2.3) >"$work/out" 2>&1 || status=$?
+[[ "$status" == 4 ]] || fail "watch-release did not exit 4 on degraded canary (got $status): $(cat "$work/out")"
+grep -q '^RELEASE-CANARY-DEGRADED v1.2.3$' "$work/out" || fail "watch-release did not print RELEASE-CANARY-DEGRADED: $(cat "$work/out")"
+
 # dev-settled: a deploy origin whose latest dev promote names codewire main.
 deploy_origin="$work/deploy.git"
 deploy="$work/deploy"
