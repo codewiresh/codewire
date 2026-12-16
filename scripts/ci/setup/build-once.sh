@@ -1057,8 +1057,8 @@ run_one_leg() {
   # archive_services) do not serialize 25-30 s of uploads after the build ends
   # (infra#1534).
   if [ -n "${ARCHIVE_STORE_URL:-}" ]; then
-    local file max_uploads="${BUILD_ONCE_MAX_CONCURRENT_UPLOADS:-3}"
-    [[ "$max_uploads" =~ ^[1-9][0-9]*$ ]] || max_uploads=3
+    local file max_uploads="${BUILD_ONCE_MAX_CONCURRENT_UPLOADS:-2}"
+    [[ "$max_uploads" =~ ^[1-9][0-9]*$ ]] || max_uploads=2
     local -a upload_pids=()
     for file in "$out/$name".* "$out/${name}"_*.*; do
       [ -f "$file" ] || continue
@@ -1323,20 +1323,28 @@ build() {
 # after another after every leg and check had ended, the uploads took 21 s of
 # pull request run 60663's build job (codewire#5311).
 upload_output() {
-  local file="$1" name digest bytes started attempt status code retry_sleep
+  local file="$1" name digest bytes started attempt status code retry_sleep max_attempts max_sleep delay body_file detail
   name="${file##*/}"
   name="${name%%.*}"
   [[ "$name" =~ ^[a-z0-9_]+$ ]] || die "invalid leg output name: ${file##*/}"
   digest="$(sha256sum "$file" | cut -d' ' -f1)"
   bytes="$(stat -c %s "$file")"
   started=$SECONDS
-  retry_sleep="${BUILD_ONCE_UPLOAD_507_SLEEP_SECONDS:-2}"
-  for attempt in 1 2 3 4; do
+  retry_sleep="${BUILD_ONCE_UPLOAD_507_SLEEP_SECONDS:-3}"
+  [[ "$retry_sleep" =~ ^[0-9]+$ ]] || retry_sleep=3
+  max_attempts="${BUILD_ONCE_UPLOAD_507_MAX_ATTEMPTS:-10}"
+  [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || max_attempts=10
+  max_sleep=$((retry_sleep * 4))
+  for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+    body_file="$(mktemp)"
     status=0
-    code="$(curl -sS -f --retry 3 --retry-connrefused --connect-timeout 10 \
-      -o /dev/null -w '%{http_code}' \
+    code="$(curl -sS --retry 3 --retry-connrefused --connect-timeout 10 \
+      -o "$body_file" -w '%{http_code}' \
       -T "$file" "$ARCHIVE_STORE_URL/v1/archives/$digest")" || status=$?
-    if [ "$status" -eq 0 ]; then
+    if [ "$status" -eq 0 ] && {
+      [[ "$code" =~ ^2[0-9][0-9]$ ]] || { [[ "$ARCHIVE_STORE_URL" == file://* ]] && [ "$code" = 000 ]; }
+    }; then
+      rm -f "$body_file"
       echo "build-once: published $name $digest ($bytes bytes) in $((SECONDS - started)) s"
       (
         flock -x 9
@@ -1344,13 +1352,23 @@ upload_output() {
       ) 9>>"${file%/*}/.published"
       return 0
     fi
+    detail="$(tr '\r\n' '  ' < "$body_file" 2>/dev/null | head -c 200 | sed 's/[[:space:]]*$//')"
+    rm -f "$body_file"
     # The archive store limits concurrent uploads (ARCHIVE_MAX_UPLOADS) and
-    # returns HTTP 507 ("retry shortly") while another build holds a slot;
-    # curl's --retry does not retry 507.
-    if [ "$code" = 507 ] && [ "$attempt" -lt 4 ]; then
-      sleep "$((attempt * retry_sleep))"
+    # returns HTTP 507 ("the store is full; retry shortly") while another build
+    # holds slots; curl's --retry does not retry 507. A full-workspace build
+    # uploads multiple sliced archives over ~45 s, so retry across a ~90 s
+    # window (3+6+9+12*6 s by default) before giving up.
+    if [ "$code" = 507 ] && [ "$attempt" -lt "$max_attempts" ]; then
+      delay=$((attempt * retry_sleep))
+      if (( delay > max_sleep )); then
+        delay=$max_sleep
+      fi
+      echo "build-once: upload of ${file##*/} got HTTP 507 (attempt $attempt/$max_attempts${detail:+: $detail}); retrying in ${delay}s" >&2
+      sleep "$delay"
       continue
     fi
+    echo "build-once: upload of ${file##*/} failed (attempt $attempt/$max_attempts, curl_exit=$status, http=${code:-000}${detail:+: $detail})" >&2
     return 1
   done
   return 1

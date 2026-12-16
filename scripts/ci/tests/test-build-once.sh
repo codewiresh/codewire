@@ -1129,7 +1129,7 @@ lock = threading.Lock()
 overlap = threading.Event()
 active = 0
 peak = 0
-seen_507 = False
+reject_507_remaining = 5
 attempts = 0
 
 
@@ -1140,7 +1140,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return
 
     def do_PUT(self):
-        global active, peak, seen_507, attempts
+        global active, peak, reject_507_remaining, attempts
         digest = self.path.rsplit("/", 1)[-1]
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
@@ -1151,8 +1151,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         active_counted = False
         with lock:
             attempts += 1
-            if not seen_507:
-                seen_507 = True
+            if reject_507_remaining > 0:
+                reject_507_remaining -= 1
                 reject = True
             else:
                 reject = False
@@ -1164,10 +1164,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if active >= 2:
                         overlap.set()
         if reject:
+            msg = b"the store is full; retry shortly\n"
             self.send_response(507)
-            self.send_header("Content-Length", "0")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(msg)))
             self.send_header("Connection", "close")
             self.end_headers()
+            self.wfile.write(msg)
             return
         try:
             if is_archive_output:
@@ -1220,9 +1223,8 @@ if ! printf '%s' "$http_port" | grep -q '^[0-9][0-9]*$'; then
   fail 'parallel-upload test HTTP server did not start'
 fi
 # Use legs_build with the fake HTTP archive store so leg_archive emits multiple
-# slim outputs and run_one_leg uploads them concurrently.
-if ! BUILD_ONCE_MAX_CONCURRENT_UPLOADS=3 \
-     BUILD_ONCE_UPLOAD_507_SLEEP_SECONDS=0 \
+# slim outputs and run_one_leg uploads them concurrently (default cap: 2).
+if ! BUILD_ONCE_UPLOAD_507_SLEEP_SECONDS=0 \
      ARCHIVE_STORE_URL="http://127.0.0.1:$http_port" \
      LEGS_SELECTION='|valid:v3|rust|database|service_idp|complete|' \
      LEGS_BESIDE=features \
@@ -1237,15 +1239,19 @@ kill "$http_pid" 2>/dev/null || true
 wait "$http_pid" 2>/dev/null || true
 peak="$(sed -n 's/^peak=//p' "$work/http-state/stats" 2>/dev/null || true)"
 attempts="$(sed -n 's/^attempts=//p' "$work/http-state/stats" 2>/dev/null || true)"
-[ -n "$peak" ] && (( peak >= 2 )) || {
+[ -n "$peak" ] && (( peak == 2 )) || {
   [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
   cat "$work/http-state/stats" "$work/legs.log" >&2 || true
-  fail "multi-output archive leg did not upload outputs concurrently (peak=${peak:-empty} attempts=${attempts:-empty})"
+  fail "multi-output archive leg did not honor default concurrency 2 (peak=${peak:-empty} attempts=${attempts:-empty})"
 }
-[ -n "$attempts" ] && (( attempts >= 10 )) || {
+[ -n "$attempts" ] && (( attempts >= 14 )) || {
   [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
   cat "$work/http-state/stats" "$work/legs.log" >&2 || true
-  fail "upload_output did not retry HTTP 507 (peak=${peak:-empty} attempts=${attempts:-empty})"
+  fail "upload_output did not retry HTTP 507 burst (peak=${peak:-empty} attempts=${attempts:-empty})"
+}
+grep -q 'got HTTP 507.*the store is full; retry shortly' "$work/legs.log" || {
+  cat "$work/legs.log" >&2 || true
+  fail 'upload_output did not log HTTP 507 response body'
 }
 for name in archive_packages_1 archive_packages_2 archive_packages_3 archive_packages_4 archive_features_workspace archive_database archive_services; do
   digest="$(sha256sum "$work/legs-out/$name.tar.zst" | cut -d' ' -f1)"
