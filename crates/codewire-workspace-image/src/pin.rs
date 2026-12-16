@@ -2,17 +2,17 @@
 // the post-publish proposal rewrites this file and policy refuses other edits.
 
 /// Content digest of the published workspace image.
-pub const DIGEST: &str = "sha256:647db3e5f802e823ad4371d8bf1b3ed3c773bbe545f997c285a7827c73ffe58d";
+pub const DIGEST: &str = "sha256:f8d0cc681f4091b07866d6331eff8d319d5c4978ddc3d3d6c3df31b6bc79ec38";
 /// The image at the public GHCR mirror, pulled anonymously by local
 /// environments. A deployment pulls the same digest from its configured
 /// repository.
-pub const PUBLIC_IMAGE: &str = "ghcr.io/codewiresh/workspace@sha256:647db3e5f802e823ad4371d8bf1b3ed3c773bbe545f997c285a7827c73ffe58d";
+pub const PUBLIC_IMAGE: &str = "ghcr.io/codewiresh/workspace@sha256:f8d0cc681f4091b07866d6331eff8d319d5c4978ddc3d3d6c3df31b6bc79ec38";
 /// Platforms the published image index serves.
 pub const PLATFORMS: &[&str] = &["linux/amd64", "linux/arm64"];
 /// Commit the image was built from.
-pub const SOURCE_SHA: &str = "72a11847ec57c520fc7136420d8e25124ff40c17";
+pub const SOURCE_SHA: &str = "705dc62056abec17e8189aa0720db581bdc6b385";
 /// Identity of the image definition at `SOURCE_SHA`; see the generator.
-pub const INPUTS_SHA256: &str = "04fd96f8677a27336331fc24730c987e9c8afd3606a55d0d0fde5493f2994039";
+pub const INPUTS_SHA256: &str = "12e3abed3c6f22f33bc8c9d5a32b3cfbac1539fddb3424df39f52d3399870db4";
 /// Agent CLI versions the image definition at `SOURCE_SHA` installs.
 pub const AGENT_VERSIONS: &[(&str, &str)] = &[
     ("claude", "2.1.332"),
@@ -23,6 +23,7 @@ pub const AGENT_VERSIONS: &[(&str, &str)] = &[
 ];
 /// Earlier published digests, newest first, that older clients may send.
 pub const PREVIOUS_DIGESTS: &[&str] = &[
+    "sha256:647db3e5f802e823ad4371d8bf1b3ed3c773bbe545f997c285a7827c73ffe58d",
     "sha256:774634a0026246a6c3e845ca5c221c40284faa01a8811e4affd4031145cd7fd5",
     "sha256:7544668b4e17895c6d982ce7afc19bec082ab34377cec621f1c370ca277dd121",
     "sha256:f412e4e482ac2ca64887947eb75c64e28bd13c5ae66d388a52f49a329f8f2227",
@@ -54,5 +55,4 @@ pub const PREVIOUS_DIGESTS: &[&str] = &[
     "sha256:318ef37d09fa03e6117766f435d19344ad6e83ab86fd112b26b39db9e5b8d3b0",
     "sha256:22bcf08bd3a3fddebc64dee9e1749dec559e23af0eea6fe5d6b01756e5728ff8",
     "sha256:0f2343201f1e3a495ac696e8e5385f1357120d231567cf9128c6f2955cde0cfa",
-    "sha256:3cf7fab02c9c66d4760d03e64bbcd06beacecf9ccdf7b7278e9129a93229ca78",
 ];
