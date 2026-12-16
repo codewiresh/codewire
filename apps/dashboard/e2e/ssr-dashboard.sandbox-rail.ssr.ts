@@ -1441,6 +1441,23 @@ test("Create Sandbox quick launch handles Start from, presets, profiles, More se
   await back.click();
   await expect(card.locator('[data-sandbox-open="resources"]')).toBeVisible();
 
+  // Resources keeps CPU, Memory and Disk on one 3-column row with Delete after below at both desktop and mobile widths.
+  const resourcesBtn = card.locator('[data-launch-bar] [data-sandbox-open="resources"]');
+  await resourcesBtn.click();
+  await expect(close).toBeHidden();
+  await assertFits();
+  const resourceTops = await card.locator(".cw-create-resources > .cw-field").evaluateAll((fields) =>
+    fields.map((field) => Math.round(field.getBoundingClientRect().top)),
+  );
+  expect(resourceTops).toHaveLength(4);
+  expect([resourceTops[0] === resourceTops[1], resourceTops[1] === resourceTops[2], resourceTops[3] > resourceTops[0]]).toEqual([
+    true,
+    true,
+    true,
+  ]);
+  await back.click();
+  await expect(resourcesBtn).toBeFocused();
+
   // Credentials & secrets mirrors hidden profile select with profile_choice radios.
   const sourcesBtn = card.locator('[data-sandbox-open="sources"]');
   await sourcesBtn.click();

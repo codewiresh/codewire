@@ -582,7 +582,7 @@
 [data-isolation-notice] a { color: var(--accent-text); text-decoration: underline; }
 [data-sandbox-image-choices] .cw-sandbox-policy-copy { min-width: 0; }
 .cw-sandbox-settings :is([data-create-placement], [data-create-region]) { order: 1; }
-.cw-sandbox-settings [data-sandbox-detail="resources"] .cw-create-resources { grid-template-columns: repeat(auto-fit, minmax(var(--control-width-sm), 1fr)); gap: var(--space-3); }
+.cw-sandbox-settings [data-sandbox-detail="resources"] .cw-create-resources { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
 .cw-sandbox-settings [data-create-resources] .cw-field:has([name="ttl"]) { grid-column: 1 / -1; }
 .cw-sandbox-settings :is([data-sandbox-detail="sources"], [data-sandbox-detail="resources"], [data-create-repositories]) { gap: var(--space-3); }
 .cw-sandbox-settings [data-sandbox-detail="sources"] .cw-create-panel { padding: 0; border: 0; background: transparent; }
