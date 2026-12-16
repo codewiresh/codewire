@@ -334,8 +334,23 @@ the first Production release after codewire/deploy#245.
   - Dev, `e0841e760`, 2026-11-13 (#4087): marked out of credit at
     12:56:10.556Z, one notice sent at 12:56:10.812Z, none again through
     13:04Z.
-  - The 24-hour credit stop email to all members and dashboard
-    `stopped (credit)` label (#6108): not yet observed.
+  - Dev, `45813a75ef` (`codewire/deploy` `11d3773357`, `services`
+    `sha256:4ed725973883`, `dashboard` `sha256:4962fac5e8e8`), 2026-12-16
+    (#6108, #8005): created a scratch charging (`regular`) organization with
+    synthetic SES simulator accounts (1 enabled owner, 1 enabled non-owner
+    member, 1 disabled member) and running cloud Sandbox `w6108-walk-202130`
+    (`1d92e9ff-8b9b-41a9-bb4e-deb6f9758d1b`, `running` at `20:21:32Z`). After
+    draining credit below zero with `credit_exhausted_at = NOW() - 25h`,
+    orchestration stopped it to `state=stopped`, `stop_reason=credit` at
+    `20:21:38Z`; billing delivered the credit-stop notice and recorded
+    `billing_events` `credit_stopped_notice` at `20:21:44Z` with 0 send
+    failures; `cw --cloud ls` showed `stopped (credit)`; and the live Dev
+    dashboard rendered `stopped (credit)` across `/_fragments/sandbox-rail`,
+    `/_fragments/sandboxes`, the Sandbox detail state pill, and
+    `/_fragments/terminal-readiness?fields=workspace` (`notice.text`:
+    `"Stopped just now because compute credit ran out · Files saved"`), while
+    `?fields=lifecycle` kept legacy `"stopped"`. Cleaned up all scratch
+    objects by exact name/ID (`orgs=0`, `users=0`, `envs=0`).
   - The failure backoff: not yet observed on any surface; no Dev address is
     rejected by its mail service.
   - Production: not yet observed.

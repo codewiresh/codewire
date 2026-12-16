@@ -157,7 +157,16 @@ Issue: #6108.
   Sandbox as `stopped (credit)`.
 - **Gotchas:** the low-credit and "stop in 24 hours" emails still go to the
   owner only; the stop email goes to every enabled member once the stop runs.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, `45813a75ef` (`codewire/deploy` `11d3773357`), 2026-12-16 (#6108,
+    #8005): walked with a scratch charging organization (1 enabled owner, 1
+    enabled member, 1 disabled member on synthetic SES simulator addresses)
+    and running Sandbox `w6108-walk-202130`. Orchestration stopped the Sandbox
+    (`stop_reason=credit`), billing recorded `credit_stopped_notice` with 0
+    send failures, and both `cw --cloud ls` and the live Dev dashboard (rail,
+    list, detail pill, and workspace readiness) showed `stopped (credit)`.
+    Cleaned up all scratch objects by exact name/ID.
+  - Production: not yet observed.
 
 ## `interrupt-suspended`: a suspension says it was a suspension
 
