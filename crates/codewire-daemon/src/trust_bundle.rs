@@ -25,7 +25,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use codewire_daemon_proto::{HOSTED_EGRESS_TRUST_BUNDLE_PATH, HOSTED_EGRESS_TRUST_CA_PATH};
+use codewire_daemon_proto::{
+    HOSTED_EGRESS_TRUST_BUNDLE_PATH, HOSTED_EGRESS_TRUST_CA_PATH,
+    HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH,
+};
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, ResolveFlags, fchmod, fstat, fsync, open, openat, openat2,
     renameat, unlinkat,
@@ -44,6 +47,8 @@ const SYSTEM_CERTS_DIR_RELATIVE: &str = "etc/ssl/certs";
 const LOCAL_CONTAINER_CA_PATH: &str = "/run/codewire/container/egress-ca.pem";
 /// Backing merged bundle path bind-mounted read-only at `/run/codewire-host/ca-certificates.crt`.
 const LOCAL_CONTAINER_BUNDLE_PATH: &str = "/run/codewire/container/ca-certificates.crt";
+/// Backing JKS truststore path bind-mounted read-only at `/run/codewire-host/cacerts.jks`.
+const LOCAL_CONTAINER_JAVA_CACERTS_PATH: &str = "/run/codewire/container/cacerts.jks";
 
 const MAX_SYSTEM_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CA_PEM_BYTES: u64 = 64 * 1024;
@@ -62,6 +67,7 @@ pub(crate) struct TrustBundleTarget {
     pub(crate) system_root: PathBuf,
     pub(crate) ca_path: PathBuf,
     pub(crate) bundle_path: PathBuf,
+    pub(crate) cacerts_path: PathBuf,
 }
 
 impl TrustBundleTarget {
@@ -77,6 +83,7 @@ impl TrustBundleTarget {
                 system_root: PathBuf::from("/"),
                 ca_path: PathBuf::from(HOSTED_EGRESS_TRUST_CA_PATH),
                 bundle_path: PathBuf::from(HOSTED_EGRESS_TRUST_BUNDLE_PATH),
+                cacerts_path: PathBuf::from(HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH),
             });
         }
         if let ProcessExecution::Runc(runc) = &config.process_execution {
@@ -84,6 +91,7 @@ impl TrustBundleTarget {
                 system_root: runc.workload_root.clone(),
                 ca_path: PathBuf::from(LOCAL_CONTAINER_CA_PATH),
                 bundle_path: PathBuf::from(LOCAL_CONTAINER_BUNDLE_PATH),
+                cacerts_path: PathBuf::from(LOCAL_CONTAINER_JAVA_CACERTS_PATH),
             });
         }
         None
@@ -146,6 +154,19 @@ impl TrustBundleSyncer {
 
         match write_bundle_atomic(&target.bundle_path, &merged) {
             Ok(()) => {
+                if let Ok(jks) = crate::java_trust::build_jks_from_pem(&merged) {
+                    if let Err(error) = write_bundle_atomic(&target.cacerts_path, &jks) {
+                        tracing::warn!(
+                            path = %target.cacerts_path.display(),
+                            %error,
+                            "failed to refresh Java cacerts truststore after system CA update"
+                        );
+                    } else if target.cacerts_path
+                        == Path::new(HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH)
+                    {
+                        crate::java_trust::sync_hosted_system_cacerts(&target.cacerts_path);
+                    }
+                }
                 self.record_seen(&target.bundle_path, fingerprint);
                 Ok(true)
             }
@@ -494,6 +515,7 @@ mod tests {
             fs::create_dir_all(&trust_dir).unwrap();
             let ca_path = trust_dir.join("ca.pem");
             let bundle_path = trust_dir.join("ca-certificates.crt");
+            let cacerts_path = trust_dir.join("cacerts.jks");
             fs::write(&ca_path, TEST_CA_PEM).unwrap();
             fs::write(
                 &bundle_path,
@@ -504,6 +526,7 @@ mod tests {
                 system_root,
                 ca_path,
                 bundle_path,
+                cacerts_path,
             };
             Self {
                 _root: root,

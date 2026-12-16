@@ -97,10 +97,19 @@ pub const HOSTED_EGRESS_TRUST_CA_PATH: &str = "/codewire/run/egress-trust/ca.pem
 /// own system bundle followed by it, which a launch names as
 /// `CODEX_CA_CERTIFICATE` while the Codex client is selected (#6072).
 pub const HOSTED_EGRESS_TRUST_BUNDLE_PATH: &str = "/codewire/run/egress-trust/ca-certificates.crt";
+/// Beside [`HOSTED_EGRESS_TRUST_CA_PATH`] while there is a CA: a pure-Rust
+/// JKS v2 truststore (password `changeit`) merging the image's system roots
+/// and the front-door CA so Java/JVM/Gradle runtimes trust intercepted hosts
+/// without depending on `keytool` (#7993).
+pub const HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH: &str = "/codewire/run/egress-trust/cacerts.jks";
 /// Where a local VM guest mounts its published trust bundle (the image's own
 /// system bundle followed by the front door's CA), read-only inside the
 /// workspace container (#3999, #4001, #5043).
 pub const LOCAL_EGRESS_TRUST_BUNDLE_PATH: &str = "/run/codewire-host/ca-certificates.crt";
+/// Where a local VM guest mounts its published JKS v2 truststore (the image's
+/// system roots plus the front door's CA), read-only inside the workspace
+/// container (#7993).
+pub const LOCAL_EGRESS_TRUST_JAVA_CACERTS_PATH: &str = "/run/codewire-host/cacerts.jks";
 /// Beside [`HOSTED_EGRESS_TRUST_CA_PATH`] while there is a CA: a single
 /// `SSL_CERT_DIR` directory holding the front-door CA under its OpenSSL
 /// subject-hash name (`<hash>.0`) alongside live symlinks to the image's

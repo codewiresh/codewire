@@ -83,6 +83,11 @@ pub(super) const CONTAINER_TRUST_BUNDLE_PATH: &str = "/run/codewire/container/ca
 /// The same bundle as the workspace sees it.
 pub(crate) const WORKSPACE_TRUST_BUNDLE_PATH: &str =
     codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH;
+/// The published JKS v2 truststore, in the control directory (#7993).
+pub(super) const CONTAINER_JAVA_CACERTS_PATH: &str = "/run/codewire/container/cacerts.jks";
+/// The same JKS truststore as the workspace sees it.
+pub(crate) const WORKSPACE_JAVA_CACERTS_PATH: &str =
+    codewire_daemon_proto::LOCAL_EGRESS_TRUST_JAVA_CACERTS_PATH;
 /// The merged certificate directory holding the front-door CA (`<hash>.0`) and
 /// live symlinks to `/etc/ssl/certs/*`, in the control directory. The
 /// workspace sees it as [`WORKSPACE_EGRESS_CA_DIR`].
@@ -145,9 +150,10 @@ pub(super) fn with_trust_environment(
     } else {
         &[]
     };
-    let (plan, kept) = plan
+    let (mut plan, kept) = plan
         .with_environment_defaults(&[TRUST_ENVIRONMENT.as_slice(), codex, cargo_git].concat())
         .context("point the workspace at the egress CA")?;
+    apply_workspace_java_tool_options(&mut plan);
     for name in kept {
         eprintln!(
             "codewire guest: the image or project sets {name}, so it is kept and that tool does not trust the egress front door"
@@ -168,6 +174,30 @@ pub(super) fn with_trust_environment(
     Ok(plan)
 }
 
+fn apply_workspace_java_tool_options(plan: &mut crate::workspace_plan::WorkspacePlan) {
+    let env_name = codewire_daemon::java_trust::JAVA_TOOL_OPTIONS_ENV;
+    let prefix = format!("{env_name}=");
+    let existing_index = plan
+        .environment
+        .iter()
+        .rposition(|entry| entry.starts_with(&prefix));
+    let existing = existing_index.map(|idx| &plan.environment[idx][prefix.len()..]);
+    match codewire_daemon::java_trust::java_tool_options_value(
+        existing,
+        WORKSPACE_JAVA_CACERTS_PATH,
+    ) {
+        Some(updated) => match existing_index {
+            Some(idx) => plan.environment[idx] = format!("{prefix}{updated}"),
+            None => plan.environment.push(format!("{prefix}{updated}")),
+        },
+        None => {
+            eprintln!(
+                "codewire guest: the image or project sets {env_name} with javax.net.ssl.trustStore, so it is kept and JVM clients do not trust the egress front door"
+            );
+        }
+    }
+}
+
 /// Publish this boot's trust files from its seed's certificate and the
 /// image at `merged_root`, or remove them when the boot has no CA. Runs
 /// before the workspace starts and, on a restore, before it thaws.
@@ -175,7 +205,11 @@ pub(super) fn publish(seed: &crate::Seed, merged_root: &Path) -> Result<()> {
     let certificate = seed.egress_ca();
     publish_ca_directory(Path::new(CONTAINER_EGRESS_CA_DIR), merged_root, certificate)?;
     let Some(certificate) = certificate else {
-        for path in [CONTAINER_EGRESS_CA_PATH, CONTAINER_TRUST_BUNDLE_PATH] {
+        for path in [
+            CONTAINER_EGRESS_CA_PATH,
+            CONTAINER_TRUST_BUNDLE_PATH,
+            CONTAINER_JAVA_CACERTS_PATH,
+        ] {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -185,6 +219,9 @@ pub(super) fn publish(seed: &crate::Seed, merged_root: &Path) -> Result<()> {
         return Ok(());
     };
     let pem = certificate.to_pem();
+    let merged = bundle(image_bundle(merged_root), &pem);
+    let jks = codewire_daemon::java_trust::build_jks_from_pem(&merged)
+        .context("build the workspace Java cacerts truststore")?;
     super::write_durable(
         Path::new(CONTAINER_EGRESS_CA_PATH),
         pem.as_bytes(),
@@ -193,10 +230,12 @@ pub(super) fn publish(seed: &crate::Seed, merged_root: &Path) -> Result<()> {
     .context("publish the egress CA")?;
     super::write_durable(
         Path::new(CONTAINER_TRUST_BUNDLE_PATH),
-        &bundle(image_bundle(merged_root), &pem),
+        &merged,
         PUBLISHED_MODE,
     )
-    .context("publish the workspace trust bundle")
+    .context("publish the workspace trust bundle")?;
+    super::write_durable(Path::new(CONTAINER_JAVA_CACERTS_PATH), &jks, PUBLISHED_MODE)
+        .context("publish the workspace Java cacerts truststore")
 }
 
 /// Replace `directory` with a single-path `SSL_CERT_DIR` holding `certificate`
@@ -358,8 +397,9 @@ pub fn publish_hosted(
     ca_path: &Path,
     bundle_path: &Path,
     ca_directory: &Path,
+    cacerts_path: &Path,
 ) -> Result<()> {
-    for path in [ca_path, bundle_path, ca_directory] {
+    for path in [ca_path, bundle_path, ca_directory, cacerts_path] {
         let parent = path
             .parent()
             .with_context(|| format!("{} has no parent", path.display()))?;
@@ -367,23 +407,26 @@ pub fn publish_hosted(
     }
     publish_ca_directory(ca_directory, Path::new("/"), certificate)?;
     let Some(certificate) = certificate else {
-        match std::fs::remove_file(bundle_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("remove {}", bundle_path.display()));
+        for path in [bundle_path, cacerts_path] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("remove {}", path.display()));
+                }
             }
         }
         return super::write_durable(ca_path, HOSTED_NO_CA, PUBLISHED_MODE)
             .context("write the hosted egress trust");
     };
     let pem = certificate.to_pem();
-    super::write_durable(
-        bundle_path,
-        &bundle(image_bundle(Path::new("/")), &pem),
-        PUBLISHED_MODE,
-    )
-    .context("write the hosted trust bundle")?;
+    let merged = bundle(image_bundle(Path::new("/")), &pem);
+    let jks = codewire_daemon::java_trust::build_jks_from_pem(&merged)
+        .context("build the hosted Java cacerts truststore")?;
+    super::write_durable(bundle_path, &merged, PUBLISHED_MODE)
+        .context("write the hosted trust bundle")?;
+    super::write_durable(cacerts_path, &jks, PUBLISHED_MODE)
+        .context("write the hosted Java cacerts truststore")?;
     super::write_durable(ca_path, pem.as_bytes(), PUBLISHED_MODE)
         .context("write the hosted egress CA")
 }
@@ -494,6 +537,13 @@ mod tests {
             environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
             Some(WORKSPACE_TRUST_BUNDLE_PATH)
         );
+        assert_eq!(
+            environment_of(&plan, "JAVA_TOOL_OPTIONS").as_deref(),
+            Some(
+                "-Djavax.net.ssl.trustStore=/run/codewire-host/cacerts.jks \
+                 -Djavax.net.ssl.trustStorePassword=changeit"
+            )
+        );
         for replaced_store in [
             "SSL_CERT_FILE",
             "CURL_CA_BUNDLE",
@@ -507,7 +557,7 @@ mod tests {
                 "{replaced_store}"
             );
         }
-        assert_eq!(plan.environment.len(), plain.environment.len() + 3);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
     }
 
     #[test]
@@ -519,7 +569,7 @@ mod tests {
             environment_of(&plan, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
             Some("true")
         );
-        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 5);
 
         let without_ca = with_trust_environment(plain.clone(), None, github).unwrap();
         assert_eq!(
@@ -565,7 +615,47 @@ mod tests {
             environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
             Some(WORKSPACE_TRUST_BUNDLE_PATH)
         );
-        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 5);
+    }
+
+    #[test]
+    fn a_boot_with_a_ca_wires_java_tool_options_and_preserves_user_overrides() {
+        let plain = super::super::tests::test_workspace_plan();
+
+        // User/image flags without trustStore are extended.
+        let mut with_heap = plain.clone();
+        with_heap
+            .environment
+            .push("JAVA_TOOL_OPTIONS=-Xmx2g".to_owned());
+        let extended = with_trust_environment(
+            with_heap,
+            Some(&certificate()),
+            ManagedCredentialClients::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            environment_of(&extended, "JAVA_TOOL_OPTIONS").as_deref(),
+            Some(
+                "-Xmx2g -Djavax.net.ssl.trustStore=/run/codewire-host/cacerts.jks \
+                 -Djavax.net.ssl.trustStorePassword=changeit"
+            )
+        );
+
+        // User/image custom trustStore is preserved untouched.
+        let mut with_custom = plain;
+        with_custom
+            .environment
+            .push("JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=/opt/corp.jks".to_owned());
+        let kept = with_trust_environment(
+            with_custom,
+            Some(&certificate()),
+            ManagedCredentialClients::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            environment_of(&kept, "JAVA_TOOL_OPTIONS").as_deref(),
+            Some("-Djavax.net.ssl.trustStore=/opt/corp.jks")
+        );
     }
 
     /// Any intercepted boot points `SSL_CERT_DIR` at the single merged CA
@@ -586,7 +676,7 @@ mod tests {
             Some(WORKSPACE_EGRESS_CA_DIR)
         );
         assert_eq!(environment_of(&plan, "SSL_CERT_FILE"), None);
-        assert_eq!(plan.environment.len(), plain.environment.len() + 3);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
         let mut image = plain;
         image
             .environment

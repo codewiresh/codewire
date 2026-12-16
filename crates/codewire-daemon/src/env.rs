@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use codewire_access::{ManagedCredentialClient, ManagedCredentialClientPlacement};
 use codewire_daemon_proto::{
     HOSTED_EGRESS_TRUST_BUNDLE_PATH, HOSTED_EGRESS_TRUST_CA_DIR, HOSTED_EGRESS_TRUST_CA_PATH,
+    HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH, LOCAL_EGRESS_TRUST_JAVA_CACERTS_PATH,
     SANDBOX_SERVER_URL_ENV,
 };
 
@@ -14,6 +15,7 @@ use crate::config::{
     Config, CredentialBridgeTransport, DAEMON_AUTH_TOKEN_ENV, HOME_ROOT_ENV,
     MANAGED_CREDENTIAL_CLIENTS_ENV,
 };
+use crate::java_trust::{JAVA_TOOL_OPTIONS_ENV, java_tool_options_value};
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Default `TERM` for PTY sessions started without a terminal type (#5306).
@@ -181,6 +183,27 @@ pub fn projected_sandbox_env_in(
                 projected.insert(name.to_owned(), value);
             }
         }
+        let current_java_opts = persisted
+            .iter()
+            .rev()
+            .find_map(|entry| {
+                entry
+                    .split_once('=')
+                    .filter(|(k, _)| *k == JAVA_TOOL_OPTIONS_ENV)
+                    .map(|(_, v)| v)
+            })
+            .or_else(|| {
+                inherited
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == JAVA_TOOL_OPTIONS_ENV)
+                    .map(|(_, v)| v.as_str())
+            });
+        if let Some(value) =
+            java_tool_options_value(current_java_opts, HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH)
+        {
+            projected.insert(JAVA_TOOL_OPTIONS_ENV.to_owned(), value);
+        }
     } else if config
         .credential_bridge
         .as_ref()
@@ -205,6 +228,29 @@ pub fn projected_sandbox_env_in(
                 let Some((name, value)) = entry.split_once('=') else {
                     continue;
                 };
+                if name == JAVA_TOOL_OPTIONS_ENV
+                    && value.contains(LOCAL_EGRESS_TRUST_JAVA_CACERTS_PATH)
+                {
+                    let persisted_java_opts = persisted.iter().rev().find_map(|entry| {
+                        entry
+                            .split_once('=')
+                            .filter(|(k, _)| *k == JAVA_TOOL_OPTIONS_ENV)
+                            .map(|(_, v)| v)
+                    });
+                    if let Some(persisted_value) = persisted_java_opts {
+                        if let Some(merged) = java_tool_options_value(
+                            Some(persisted_value),
+                            LOCAL_EGRESS_TRUST_JAVA_CACERTS_PATH,
+                        ) {
+                            projected.insert(JAVA_TOOL_OPTIONS_ENV.to_owned(), merged);
+                        }
+                    } else {
+                        projected
+                            .entry(JAVA_TOOL_OPTIONS_ENV.to_owned())
+                            .or_insert_with(|| value.to_owned());
+                    }
+                    continue;
+                }
                 let is_local_trust = matches!(
                     name,
                     "NODE_EXTRA_CA_CERTS" | "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE"
@@ -380,7 +426,7 @@ fn build_managed_process_env_from(
         .as_ref()
         .is_some_and(codewire_access::Interception::hosted_ca_installed)
     {
-        name_hosted_egress_ca(config, &persisted, &mut inherited);
+        name_hosted_egress_ca(config, &mut persisted, &mut inherited);
     } else if config
         .credential_bridge
         .as_ref()
@@ -490,7 +536,7 @@ fn hosted_egress_ca_defaults(config: &Config) -> Vec<(&'static str, String)> {
 
 fn name_hosted_egress_ca(
     config: &Config,
-    persisted: &[String],
+    persisted: &mut [String],
     inherited: &mut Vec<(String, String)>,
 ) {
     let github = config
@@ -507,6 +553,7 @@ fn name_hosted_egress_ca(
             );
         }
     }
+    apply_java_tool_options(persisted, inherited, HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH);
     // Git reads this variable after its configuration, so it replaces the
     // projection's `sslCAInfo` for GitHub too.
     let name = "GIT_SSL_CAINFO";
@@ -518,6 +565,41 @@ fn name_hosted_egress_ca(
             name,
             "the image or project sets this name, so Git does not trust the egress front door"
         );
+    }
+}
+
+fn apply_java_tool_options(
+    persisted: &mut [String],
+    inherited: &mut Vec<(String, String)>,
+    truststore_path: &str,
+) {
+    let persisted_index = persisted.iter().rposition(|entry| {
+        entry
+            .split_once('=')
+            .is_some_and(|(name, _)| name == JAVA_TOOL_OPTIONS_ENV)
+    });
+    let inherited_index = inherited
+        .iter()
+        .rposition(|(name, _)| name == JAVA_TOOL_OPTIONS_ENV);
+    let current = persisted_index
+        .and_then(|idx| persisted[idx].split_once('=').map(|(_, v)| v))
+        .or_else(|| inherited_index.map(|idx| inherited[idx].1.as_str()));
+    match java_tool_options_value(current, truststore_path) {
+        Some(updated) => {
+            if let Some(idx) = persisted_index {
+                persisted[idx] = format!("{JAVA_TOOL_OPTIONS_ENV}={updated}");
+            } else if let Some(idx) = inherited_index {
+                inherited[idx].1 = updated;
+            } else {
+                inherited.push((JAVA_TOOL_OPTIONS_ENV.to_owned(), updated));
+            }
+        }
+        None => {
+            tracing::info!(
+                name = JAVA_TOOL_OPTIONS_ENV,
+                "the image or project sets javax.net.ssl.trustStore, so it is kept and JVM clients do not trust the egress front door"
+            );
+        }
     }
 }
 
@@ -915,6 +997,7 @@ mod tests {
         assert_eq!(value(&not_installed, "NODE_EXTRA_CA_CERTS"), None);
         assert_eq!(value(&not_installed, "REQUESTS_CA_BUNDLE"), None);
         assert_eq!(value(&not_installed, "CODEX_CA_CERTIFICATE"), None);
+        assert_eq!(value(&not_installed, "JAVA_TOOL_OPTIONS"), None);
 
         config.interception = config
             .interception
@@ -928,6 +1011,13 @@ mod tests {
             value(&installed, "REQUESTS_CA_BUNDLE").as_deref(),
             Some(HOSTED_EGRESS_TRUST_BUNDLE_PATH)
         );
+        assert_eq!(
+            value(&installed, "JAVA_TOOL_OPTIONS").as_deref(),
+            Some(
+                "-Djavax.net.ssl.trustStore=/codewire/run/egress-trust/cacerts.jks \
+                 -Djavax.net.ssl.trustStorePassword=changeit"
+            )
+        );
         assert_eq!(value(&installed, "SSL_CERT_FILE"), None);
         assert_eq!(value(&installed, "CURL_CA_BUNDLE"), None);
         assert_eq!(
@@ -940,6 +1030,10 @@ mod tests {
             (
                 "REQUESTS_CA_BUNDLE".to_owned(),
                 "/opt/corp-requests.pem".to_owned(),
+            ),
+            (
+                "JAVA_TOOL_OPTIONS".to_owned(),
+                "-Djavax.net.ssl.trustStore=/opt/corp.jks".to_owned(),
             ),
         ];
         let project = vec!["CODEX_CA_CERTIFICATE=/opt/project.crt".to_owned()];
@@ -955,8 +1049,31 @@ mod tests {
             Some("/opt/corp-requests.pem")
         );
         assert_eq!(
+            value(&own, "JAVA_TOOL_OPTIONS").as_deref(),
+            Some("-Djavax.net.ssl.trustStore=/opt/corp.jks")
+        );
+        assert_eq!(
             value(&own, "CODEX_CA_CERTIFICATE").as_deref(),
             Some("/opt/project.crt")
+        );
+
+        // User/image JAVA_TOOL_OPTIONS without trustStore is extended rather than replaced.
+        let heap_only = build_managed_process_env_from(
+            &config,
+            vec!["JAVA_TOOL_OPTIONS=-Xmx2g".to_owned()],
+            &[],
+            "",
+            Vec::new(),
+            "/bin/sh",
+        )
+        .unwrap()
+        .entries;
+        assert_eq!(
+            value(&heap_only, "JAVA_TOOL_OPTIONS").as_deref(),
+            Some(
+                "-Xmx2g -Djavax.net.ssl.trustStore=/codewire/run/egress-trust/cacerts.jks \
+                 -Djavax.net.ssl.trustStorePassword=changeit"
+            )
         );
 
         let project_requests = vec!["REQUESTS_CA_BUNDLE=/opt/project-requests.pem".to_owned()];

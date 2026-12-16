@@ -200,6 +200,14 @@ fn hosted_daemon_binding_state_lives_in_one_owner_directory() {
         "/codewire/run/egress-trust/ca-certificates.crt"
     );
     assert_eq!(
+        HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH,
+        "/codewire/run/egress-trust/cacerts.jks"
+    );
+    assert_eq!(
+        LOCAL_EGRESS_TRUST_JAVA_CACERTS_PATH,
+        "/run/codewire-host/cacerts.jks"
+    );
+    assert_eq!(
         HOSTED_EGRESS_TRUST_CA_DIR,
         "/codewire/run/egress-trust/ca.d"
     );

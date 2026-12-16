@@ -23,7 +23,7 @@ use anyhow::Context as _;
 use codewire_access::Interception;
 use codewire_daemon_proto::{
     HOSTED_EGRESS_TRUST_BUNDLE_PATH, HOSTED_EGRESS_TRUST_CA_DIR, HOSTED_EGRESS_TRUST_CA_PATH,
-    HOSTED_EGRESS_TRUST_READY_PATH,
+    HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH, HOSTED_EGRESS_TRUST_READY_PATH,
 };
 use codewire_network_session::EgressTrust;
 use codewire_vmm_guest_probe::EgressCaCertificate;
@@ -78,6 +78,7 @@ pub(crate) fn install_trust(
         Path::new(HOSTED_EGRESS_TRUST_CA_PATH),
         Path::new(HOSTED_EGRESS_TRUST_BUNDLE_PATH),
         Path::new(HOSTED_EGRESS_TRUST_CA_DIR),
+        Path::new(HOSTED_EGRESS_TRUST_JAVA_CACERTS_PATH),
     )
 }
 
@@ -87,6 +88,7 @@ fn install_trust_at(
     ca_path: &Path,
     bundle_path: &Path,
     ca_directory: &Path,
+    cacerts_path: &Path,
 ) -> anyhow::Result<()> {
     let certificate = match trust {
         EgressTrust::None => None,
@@ -100,6 +102,7 @@ fn install_trust_at(
         ca_path,
         bundle_path,
         ca_directory,
+        cacerts_path,
     )?;
     if certificate.is_none() {
         return Ok(());
@@ -142,6 +145,7 @@ mod tests {
         ca: std::path::PathBuf,
         bundle: std::path::PathBuf,
         directory: std::path::PathBuf,
+        cacerts: std::path::PathBuf,
     }
 
     fn paths() -> Paths {
@@ -151,6 +155,7 @@ mod tests {
             ca: directory.join("ca.pem"),
             bundle: directory.join("ca-certificates.crt"),
             directory: directory.join("ca.d"),
+            cacerts: directory.join("cacerts.jks"),
             _root: root,
         }
     }
@@ -166,6 +171,7 @@ mod tests {
             &paths.ca,
             &paths.bundle,
             &paths.directory,
+            &paths.cacerts,
         )
     }
 
@@ -211,6 +217,8 @@ mod tests {
             std::fs::read_link(paths.directory.join("ca-certificates.crt")).unwrap(),
             Path::new("/etc/ssl/certs/ca-certificates.crt")
         );
+        let jks = std::fs::read(&paths.cacerts).unwrap();
+        assert_eq!(&jks[..4], &0xFEED_FEEDu32.to_be_bytes());
         assert!(
             installed(&interception),
             "an intercepted daemon that installed its CA must name it in its launches"
@@ -222,6 +230,7 @@ mod tests {
         let paths = paths();
         std::fs::create_dir_all(&paths.directory).unwrap();
         std::fs::write(&paths.bundle, "stale").unwrap();
+        std::fs::write(&paths.cacerts, "stale").unwrap();
         std::fs::write(paths.directory.join("stale.0"), "stale").unwrap();
         let mut interception = intercepted();
         install(&EgressTrust::None, &mut interception, &paths).unwrap();
@@ -229,6 +238,7 @@ mod tests {
         let comment = std::fs::read_to_string(&paths.ca).unwrap();
         assert!(comment.starts_with('#') && !comment.contains("BEGIN CERTIFICATE"));
         assert!(!paths.bundle.exists());
+        assert!(!paths.cacerts.exists());
         assert!(std::fs::symlink_metadata(&paths.directory).is_err());
         assert!(!installed(&interception));
     }
@@ -288,6 +298,7 @@ mod tests {
             &blocked.join("egress-trust/ca.pem"),
             &blocked.join("egress-trust/ca-certificates.crt"),
             &blocked.join("egress-trust/ca.d"),
+            &blocked.join("egress-trust/cacerts.jks"),
         );
         assert!(result.is_err());
         assert!(!installed(&interception));

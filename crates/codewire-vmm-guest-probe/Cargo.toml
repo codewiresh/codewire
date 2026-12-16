@@ -55,8 +55,12 @@ tokio-vsock = { workspace = true, features = ["tonic014"] }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
 codewire-egress-front-door = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
 rcgen = "0.13"
+reqwest = { workspace = true }
 tempfile = { workspace = true }
 codewire-workspace-hack.workspace = true
 
