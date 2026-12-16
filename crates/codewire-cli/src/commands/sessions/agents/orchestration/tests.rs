@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::commands::report_types::ReportTarget;
 use crate::{Cli, Command};
 
 #[test]

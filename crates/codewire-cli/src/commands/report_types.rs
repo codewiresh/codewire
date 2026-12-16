@@ -7,6 +7,32 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::{ReportArgs, trimmed_str};
+
+/// Parsed target peer and text for `cw report [PEER] --status ... TEXT`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReportTarget<'a> {
+    pub(crate) environment: Option<&'a str>,
+    pub(crate) text: String,
+}
+
+impl ReportArgs {
+    pub(crate) fn target(&self) -> ReportTarget<'_> {
+        let (environment, words) = match (
+            self.in_environment.as_deref().and_then(trimmed_str),
+            self.positionals.as_slice(),
+        ) {
+            (Some(env), words) => (Some(env), words),
+            (None, [env, words @ ..]) if !words.is_empty() => (Some(env.as_str()), words),
+            (None, words) => (None, words),
+        };
+        ReportTarget {
+            environment,
+            text: words.join(" "),
+        }
+    }
+}
+
 pub(crate) const MAX_META_KEYS: usize = 16;
 pub(crate) const MAX_META_KEY_BYTES: usize = 64;
 pub(crate) const MAX_META_VALUE_BYTES: usize = 512;
