@@ -18,7 +18,7 @@
 }
 .cw-workspace { display: grid; height: 100dvh; min-width: 0; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; background: var(--bg-base); }
 
-/* Header: back, name, state and resources; the actions sit on the same line. */
+/* Header: back, name and state; the actions sit on the same line. */
 .cw-workspace-header { display: flex; min-width: 0; min-height: var(--console-header); align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--cw-workspace-gutter) var(--space-2) var(--cw-workspace-icon-start); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-base); }
 .cw-workspace-title { display: flex; min-width: 0; align-items: center; gap: var(--space-3); }
 .cw-workspace-title h1 { min-width: 0; margin: 0; overflow: hidden; color: var(--fg-heading); font-family: var(--font-sans); font-size: var(--text-body); font-weight: var(--weight-semibold); line-height: var(--leading-tight); text-overflow: ellipsis; white-space: nowrap; }
@@ -35,8 +35,9 @@
 button.cw-visibility-pill { cursor: pointer; }
 button.cw-visibility-pill:hover { border-color: var(--border-hover); background: var(--bg-surface-hover); color: var(--fg-primary); }
 button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: var(--focus-ring-offset); }
-.cw-workspace-specs { display: inline-flex; flex: none; align-items: center; gap: var(--space-1-5); white-space: nowrap; }
-.cw-workspace-resources { flex: none; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-tight); white-space: nowrap; }
+.cw-workspace-specs { display: inline-flex; flex: none; align-items: center; gap: var(--space-1-5); margin-inline-start: auto; white-space: nowrap; }
+.cw-workspace-region { flex: none; padding: var(--space-0-5) var(--space-1-5); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-surface); color: var(--fg-secondary); font-family: var(--font-mono); font-size: var(--text-micro); line-height: var(--leading-none); white-space: nowrap; }
+.cw-workspace-resources { flex: none; color: var(--fg-secondary); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-tight); white-space: nowrap; }
 .cw-workspace-latency { flex: none; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); white-space: nowrap; }
 .cw-workspace-latency[data-tone="warning"] { color: var(--warning); }
 .cw-workspace-latency[data-tone="danger"] { color: var(--destructive); }
@@ -437,12 +438,10 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 .cw-setup-row progress { inline-size: var(--control-width-sm); accent-color: var(--accent); }
 
 @media (max-width: 48rem) {
-  /* Phones: the name and state on one line and the actions on the next; the
-     resources move to the More actions menu. */
+  /* Phones: the name and state on one line and the actions on the next. */
   .cw-workspace { --cw-workspace-gutter: var(--space-3); }
   .cw-workspace-header { flex-wrap: wrap; row-gap: var(--space-2); }
   .cw-workspace-title { flex: 1 1 100%; gap: var(--space-2); }
-  .cw-workspace-specs, .cw-workspace-resources { display: none; }
   /* The actions row, not the More actions button, anchors its menu, so the
      panel's end meets the row's end and stays on screen. */
   .cw-workspace-actions { position: relative; flex: 1 1 100%; flex-wrap: wrap; }
@@ -454,6 +453,7 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
   .cw-setup-progress { padding-inline: var(--space-3); }
   .cw-durable-terminal .cw-terminal-panel .terminal { padding-inline: var(--space-3); }
   .cw-workspace-statusbar { --cw-statusbar-gap: var(--space-3); flex-wrap: wrap; overflow-x: visible; }
+  .cw-workspace-specs { margin-inline-start: 0; flex-wrap: wrap; }
   .cw-workspace-facts, .cw-metrics-strip, .cw-terminal-session-status { flex-wrap: wrap; }
   .cw-metric-item--net, .cw-metric-meter, .cw-metric-value--full { display: none; }
   .cw-metric-value--compact { display: inline; }

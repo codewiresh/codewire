@@ -4973,13 +4973,27 @@ mod tests {
         let organization = test_organization();
         let mut row = lifecycle_test_row(ID, "quiet-mesa", EnvironmentState::Running);
         row.resources = "1 vCPU · 2 GiB · 10 GiB".into();
+        row.region = "eu-west".into();
         row.last_event = "6m ago".into();
         let html = render_terminal(&organization, row.clone());
+        let header_end = html.find("</header>").expect("workspace header closes");
+        let header_html = &html[..header_end];
+        let footer_start = html
+            .find("<footer class=\"cw-workspace-statusbar\">")
+            .expect("workspace statusbar present");
+        let footer_html = &html[footer_start..];
         assert!(html.contains("<h1><button class=\"cw-workspace-title-trigger\" type=\"button\" popovertarget=\"sandbox-details-card\" popovertargetaction=\"toggle\" data-field-help-trigger data-sandbox-info-trigger><span>quiet-mesa</span><svg class=\"cw-icon cw-workspace-info-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg#icon-info\"/></svg></button></h1><div class=\"cw-field-help-popover cw-workspace-details-popover\" id=\"sandbox-details-card\" popover=\"auto\" data-field-help-popover><section class=\"cw-metrics-panel\""));
         assert!(html.contains("<span class=\"cw-status cw-status--pill\" data-sandbox-state data-tone=\"success\">running</span>"));
         assert!(!html.contains("cw-visibility-pill"));
-        assert!(!html.contains("cw-workspace-specs"));
+        assert!(!header_html.contains("cw-workspace-specs"));
+        assert!(footer_html.contains("<div class=\"cw-workspace-specs\" data-workspace-specs><span class=\"cw-workspace-region\" data-sandbox-region>EU-WEST</span><span class=\"cw-workspace-resources\" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span><span class=\"cw-workspace-latency\" data-sandbox-latency hidden></span></div>"));
         assert!(html.contains("<span data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span>"));
+        assert_eq!(html.matches("data-sandbox-resources").count(), 2);
+        assert_eq!(html.matches("data-sandbox-latency").count(), 2);
+        let mut no_region_row = row.clone();
+        no_region_row.region.clear();
+        let no_region_html = render_terminal(&organization, no_region_row);
+        assert!(!no_region_html.contains("data-sandbox-region"));
         assert!(!html.contains("sandbox-details-title"));
         assert!(!html.contains(">Sandbox</h2>"));
         assert_eq!(

@@ -1183,7 +1183,7 @@ test("the status bar follows the selected terminal's connection", async ({ page 
   await expect(bar.getByRole("button")).toHaveCount(0);
   expect((await shown.boundingBox())!.width).toBeLessThanOrEqual(1);
   // Rendered text, as read: the hidden tab's group is not part of it, and no UUID clutters the footer.
-  await expect.poll(() => bar.innerText()).toMatch(/^Connected\s+Last event\s+just now\s+TTL\s+off$/);
+  await expect.poll(() => bar.innerText()).toMatch(/^Connected\s+Last event\s+just now\s+TTL\s+off\s+EU-WEST\s+1 vCPU · 2 GiB · 10 GiB$/);
   await page.clock.pauseAt(new Date(Date.now() + 1000));
   await settleReadiness(page);
   // Transport loss: the selected tab shows Reconnecting in amber, using the bar's font, with its dot on the capitals.
@@ -3844,7 +3844,7 @@ test("live detail pauses stale actions and leaves an open Resize draft unchanged
     resources: "2 vCPU · 4 GiB · 20 GiB", cpuMillicores: 2000, memoryMib: 4096, diskGib: 20,
     startEligible: false, stopEligible: true, deleteEligible: true, deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: false };
   await advance(page, 5000); // the failed read is retried 5 s later
-  await expect(page.locator("[data-sandbox-resources]")).toHaveText([state.detail.resources]);
+  await expect(page.locator("[data-sandbox-resources]")).toHaveText([state.detail.resources, state.detail.resources]);
   await expect(resize.getByLabel("CPU", { exact: true })).toHaveValue("4000");
   await expect(resize.getByRole("button", { name: "Review resize" })).toBeEnabled();
   // Closed, the dialog follows the Sandbox's current resources again.
@@ -6842,6 +6842,10 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
     await page.goto(`${origin}/reference/fixtures/sandbox-metrics.html`);
     const bar = page.locator(".cw-workspace-statusbar");
     await expect(bar.locator("[data-metrics-strip]")).toBeVisible();
+    await expect(bar.locator("[data-workspace-specs]")).toBeVisible();
+    await expect(bar.locator("[data-sandbox-region]")).toHaveText("EU-WEST");
+    await expect(bar.locator("[data-sandbox-resources]")).toHaveText("2 vCPU · 4 GiB · 20 GiB");
+    await expect(bar.locator("[data-sandbox-latency]")).toHaveText("· 24 ms");
     await expect(bar).toContainText("TTL");
     await expect(bar).not.toContainText("Auto-delete");
     await expect(bar).not.toContainText("Time to live");
@@ -6889,7 +6893,10 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
           sameRowGaps.push(items[i].left - items[i - 1].right);
         }
       }
-      const tops = items.map((r) => r.top);
+      const tops = [
+        ...items.map((r) => r.top),
+        ...[visible(document.querySelector(".cw-workspace-statusbar [data-workspace-specs]"))].filter((r): r is DOMRect => r !== null).map((r) => r.top),
+      ];
 
       return {
         padTop: parseFloat(pillStyle.paddingTop),
@@ -6941,6 +6948,92 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
     expect(maxGap - minGap, `${width}: gaps=${JSON.stringify(geometry.sameRowGaps)}`).toBeLessThanOrEqual(1);
     expect(geometry.overflowX, `${width}`).toBeLessThanOrEqual(0);
   }
+});
+
+test("the bottom status bar shows compact resources, region and live RTT latency synced with the Info popover (#8000)", async ({ page }) => {
+  await page.clock.install();
+  const state = await transport(page);
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  await openFixture(page);
+  await expect.poll(() => state.connections.length).toBe(1);
+  const conn = state.connections[0];
+  const bar = page.locator(".cw-workspace-statusbar");
+  const barSpecs = bar.locator("[data-workspace-specs]");
+  const barRegion = bar.locator("[data-sandbox-region]");
+  const barResources = bar.locator("[data-sandbox-resources]");
+  const barLatency = bar.locator("[data-sandbox-latency]");
+  const infoLatency = page.locator("#sandbox-details-card [data-sandbox-latency]");
+
+  await expect(barSpecs).toBeVisible();
+  await expect(barRegion).toHaveText("EU-WEST");
+  await expect(barResources).toHaveText("1 vCPU · 2 GiB · 10 GiB");
+  await expect(barLatency).toBeHidden();
+  await expect(infoLatency).toBeHidden();
+
+  const waitForPing = async (id: number) => {
+    await expect.poll(() => conn.frames.some((frame) => frame.type === "ping" && frame.id === id)).toBe(true);
+  };
+
+  // Good RTT (< 100 ms) updates both bottom status bar and Info popover.
+  await waitForPing(1);
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
+  await page.clock.runFor(20);
+  conn.route.send(JSON.stringify({ type: "pong", id: 1 }));
+  await expect(barLatency).toBeVisible();
+  await expect(barLatency).toHaveText(/^· \d+ ms$/);
+  await expect(barLatency).toHaveAttribute("data-tone", "good");
+  await expect(barLatency).toHaveAttribute("aria-label", /^Latency \d+ milliseconds$/);
+  const goodText = await barLatency.textContent();
+  await expect(infoLatency).toHaveText(goodText!);
+  await expect(infoLatency).toHaveAttribute("data-tone", "good");
+
+  // Desktop and mobile responsive checks: specs + live latency stay visible without horizontal overflow or crowding the terminal.
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    await expect(barSpecs).toBeVisible();
+    await expect(barRegion).toBeVisible();
+    await expect(barResources).toBeVisible();
+    await expect(barLatency).toBeVisible();
+    expect((await page.locator("[data-terminal-root]").boundingBox())!.height, `${viewport.width}`).toBeGreaterThanOrEqual(180);
+    const overflowX = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    expect(overflowX, `${viewport.width}`).toBeLessThanOrEqual(0);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Opening the Info popover shows the matching live latency readout.
+  await page.locator("[data-sandbox-info-trigger]").click();
+  await expect(infoLatency).toBeVisible();
+  await expect(infoLatency).toHaveText(goodText!);
+  await page.keyboard.press("Escape");
+
+  // Warning RTT (100..249 ms)
+  await page.clock.runFor(3000);
+  await waitForPing(2);
+  await page.clock.runFor(140);
+  conn.route.send(JSON.stringify({ type: "pong", id: 2 }));
+  await expect(barLatency).toHaveAttribute("data-tone", "warning");
+  await expect(barLatency).toHaveText(/^· \d+ ms$/);
+  expect(await barLatency.evaluate((el) => getComputedStyle(el).color)).toBe(await tokenColor(page, "--warning"));
+  const warnText = await barLatency.textContent();
+  await expect(infoLatency).toHaveText(warnText!);
+  await expect(infoLatency).toHaveAttribute("data-tone", "warning");
+
+  // Danger RTT (>= 250 ms)
+  await page.clock.runFor(3000);
+  await waitForPing(3);
+  await page.clock.runFor(280);
+  conn.route.send(JSON.stringify({ type: "pong", id: 3 }));
+  await expect(barLatency).toHaveAttribute("data-tone", "danger");
+  await expect(barLatency).toHaveText(/^· \d+ ms$/);
+  expect(await barLatency.evaluate((el) => getComputedStyle(el).color)).toBe(await tokenColor(page, "--destructive"));
+  const dangerText = await barLatency.textContent();
+  await expect(infoLatency).toHaveText(dangerText!);
+  await expect(infoLatency).toHaveAttribute("data-tone", "danger");
+
+  // Transport disconnect clears and hides both latency readouts.
+  conn.route.close({ code: 1011, reason: "upstream restarted" });
+  await expect(barLatency).toBeHidden();
+  await expect(infoLatency).toBeHidden();
 });
 
 test("metrics popover puts 15m/1h/6h top-left, diagonal expand arrows top-right, omits bottom row, and aligns all four chart baselines", async ({ page }) => {

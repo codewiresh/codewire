@@ -1823,7 +1823,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
   await stage("resize-dismissal", async () => {
     // The detail page shows the exact resources and the scheduled deletion
     // that Delete after = 1h requested.
-    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["1 vCPU · 2 GiB · 10 GiB"]);
+    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["1 vCPU · 2 GiB · 10 GiB", "1 vCPU · 2 GiB · 10 GiB"]);
     const deadline = Date.parse((await page.locator("[data-sandbox-lifetime] time").getAttribute("datetime")) ?? "");
     expect(deadline).toBeGreaterThan(Date.now());
     expect(deadline).toBeLessThanOrEqual(Date.now() + 65 * 60_000);
