@@ -911,10 +911,12 @@ fn only_bounded_canonical_capability_headers_are_copied() {
 }
 
 /// Over the generated RPCs: nothing is dialed while the broker cannot admit
-/// the environment, and the first epoch's Open reaches the daemon within a
-/// second of the running signal, on its first attempt.
+/// the environment, and the first epoch's Open reaches the daemon on its first
+/// attempt once the running signal arrives. Zero-delay scheduling after the
+/// signal is proved under paused time in
+/// `relay::the_first_epoch_starts_the_moment_the_broker_can_admit_it`.
 #[tokio::test]
-async fn the_first_epoch_is_admitted_within_a_second_of_the_running_signal() {
+async fn the_first_epoch_is_admitted_on_the_running_signal() {
     let mut fixture = Fixture::new().await;
     let (admissible, admission) = watch::channel(false);
     let shutdown = CancellationToken::new();
@@ -926,7 +928,6 @@ async fn the_first_epoch_is_admitted_within_a_second_of_the_running_signal() {
             .await
             .is_err()
     );
-    let signalled = std::time::Instant::now();
     admissible.send_replace(true);
     let mut daemon = bounded(fixture.daemon_calls.recv()).await.unwrap();
     let BrokerCall {
@@ -944,11 +945,6 @@ async fn the_first_epoch_is_admitted_within_a_second_of_the_running_signal() {
             .payload,
         Some(v1::credential_bridge_host_message::Payload::Open(_))
     ));
-    let admitted_after = signalled.elapsed();
-    assert!(
-        admitted_after < Duration::from_secs(1),
-        "admitted {admitted_after:?} after the signal"
-    );
     assert!(fixture.daemon_calls.try_recv().is_err());
     shutdown.cancel();
     bounded(relay).await.unwrap().unwrap();
