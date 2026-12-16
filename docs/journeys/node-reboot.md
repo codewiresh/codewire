@@ -13,7 +13,7 @@ at once and is the harder case. Each is observed separately.
 
 ## Where it stands
 
-Updated 2026-11-13.
+Updated 2026-12-16.
 
 | ID | What survives | Drain, Production | Reboot, Production |
 | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ Updated 2026-11-13.
 | `reboot-spread` | every multi-replica service still on two or more nodes afterwards | failure observed 2026-11-13; fixed by hand, rule pending | not yet observed |
 | `reboot-stun-relay` | STUN and the UDP peer relay | not yet observed (#4461) | not yet observed |
 | `reboot-mesh` | the Mesh API and its members' sessions | not yet observed (#3542 step 5) | not yet observed |
-| `reboot-restart-notice` | the sandbox on the lost node comes back and says why | not yet observed; a Pod deletion on Dev observed 2026-11-13 | not yet observed |
+| `reboot-restart-notice` | the sandbox on the lost node comes back and says why | not yet observed; Pod deletion, CLI `Notice:`/`Restarted:`, dashboard banner & list, and stop/start clearing observed on Dev 2026-12-16 (#6104) | not yet observed |
 
 ## Before any of these
 
@@ -232,8 +232,30 @@ Updated 2026-11-13.
     14.1 s. The walk read the JSON fields; the printed `Notice:` lines are
     not yet observed with a released `cw`. The open session ended with "the
     session attachment ended unexpectedly" (#4342).
-  - The dashboard: not yet observed. #3772's page and list ship in #4565.
-    Its review on Kind used database rows seeded per state, which is not
-    an observation.
+  - Dev, 2026-12-16, Dev source `b2e327aba5` (orchestration `sha256:d4bef12737ef`,
+    dashboard `sha256:dbb145da244c`), `cw` v0.4.80, headless Chromium at
+    `1440×900` as `personal-walk` on a disposable `standard` sandbox
+    (`cw-6104-walk-20261216`, `79f244bd-5e2a-4787-8449-785d0ef7f862`, removed
+    afterwards; #6104, #7711):
+    - Deleting the running sandbox's direct warm-Pod
+      (`d1763563-8e76-4297-b6cc-dabfdb482be1`) transitioned
+      `cw info --output json` through `state=starting`,
+      `error_code=sandbox_replacing` (`+2 s`..`+12 s`) to `state=running`,
+      `error_code=sandbox_restarted` at `+14 s` on a replacement Pod UID
+      (`faeb3806-009b-456b-bcbf-5d6e94266684`).
+    - Printed `cw info` showed both `Restarted: ... on its own: its runtime
+      was replaced. Files are safe; programs that were running stopped.` and
+      `Notice: Restarted at 08:17 UTC after its runtime was replaced. Running
+      processes were lost.`.
+    - In the dashboard (`0` CSP errors), both the Sandbox list and the Sandbox
+      detail page displayed `"Restarted at 08:17 UTC after its runtime was
+      replaced. Running processes were lost."`, and clicking `Dismiss` hid the
+      banner.
+    - Running `cw stop` followed by `cw start` cleared `error_code` and
+      `error_reason` to `null` and removed both `Restarted:` and `Notice:` from
+      `cw info`.
+    - Real worker-node loss (`NodeLost` → `node_lost`) and R16
+      readiness-timeout recovery remain covered by #7711's unit and PostgreSQL
+      17 database tests (not forced via a cluster node reboot on Dev).
   - Production: not yet observed. The drains of 2026-11-13 did not record
     what a sandbox on the drained node showed.

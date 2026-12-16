@@ -39,7 +39,7 @@ Updated 2026-12-08.
 | `sandbox-cp-upload` | cw-workspace-mount | observed 2026-11-14 (#4460) | not yet observed |
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
 | `sandbox-cp-download` | cw-workspace-mount | observed 2026-11-13 (#4394) | not yet observed |
-| `sandbox-rollout` | cw-rollout | observed 2026-11-13 (#4426) | not yet observed |
+| `sandbox-rollout` | cw-rollout | observed 2026-11-13 (#4426); durable & non-durable browser terminals 1012 at drain deadline observed 2026-12-16 (#4459) | not yet observed |
 | `sandbox-amp` | cw-integrations | partly observed 2026-12-06 (#5037), and on an isolated local Linux VM (`cw` v0.4.51); repeat `amp update` (#6554) and signed-in LLM turn not yet observed | not yet observed |
 | `sandbox-amp-orb` | cw-integrations | not yet observed | not yet observed |
 | `sandbox-claude-runner` | cw-integrations | partly observed 2026-12-06 (#5042, Dev `6435ddca96`, `cw` v0.4.51): egress policy, metadata block, `hooks/spawn-runner` create/cp/detach/idempotency/auto-`cw rm`, `--no-profile` vs `selected_credential_only` refusal, and host orchestrator hook discovery verified; live Anthropic-queued session requires an owner self-hosted environment key (`ccr:pool_id`) | not yet observed |
@@ -1897,10 +1897,29 @@ an error the client can retry.
     ends long before the 270 s deadline and later parts go to the new Pod.
     Only an upload slower than about 0.24 MB/s would leave a part open at
     the deadline. The bridge's and the CLI's tests cover it (#4460).
-  - `AttachSession` re-attaching through orchestration, and the dashboard's
-    terminals: not yet observed. The one-off terminal closing with 1012 at
-    the deadline is covered by its relay test (#4459). A `cw run` across the rollout used direct
-    UDP, not orchestration.
+  - Dev, 2026-12-16, Dev source `b2e327aba5` (orchestration
+    `sha256:d4bef12737ef`, dashboard `sha256:dbb145da244c`), headless Chromium
+    as `personal-walk` across single-replica orchestration Pod drains on Dev
+    (#4459):
+    - **Durable browser terminal** (disposable sandbox `cw-4459-walk-20261216`,
+      `5cca93a7-cb48-46dd-9727-3acc689c25d4`, removed afterwards): held open
+      across the draining Pod's 10 s `preStop` + 270 s drain deadline (`+281 s`
+      after Pod deletion); closed cleanly with WebSocket code `1012`, reason
+      `"server restarting; attach again"` (`wasClean=true`, `error=false`), and
+      the dashboard automatically reconnected `1.0 s` later with
+      `output_offset=493` to a healthy orchestration Pod.
+    - **Non-durable one-off browser terminal** (`/api/v1/organizations/.../terminal`,
+      disposable sandbox `cw-4459-nd2-20261216`,
+      `b16f81c4-e3f0-4005-92fa-01465696c7be`, removed afterwards): held open
+      with a 20 s keepalive across the draining Pod's 10 s `preStop` + 270 s
+      drain deadline (`+285.7 s` after opening / `+282 s` after Pod deletion);
+      closed cleanly with WebSocket code `1012`, reason `"server restarting"`
+      (`wasClean=true`, `error=false`, never a `1006` reset). A subsequent
+      `cw --cloud run` on the same sandbox succeeded immediately, confirming
+      the runtime admission lease settled rather than sticking in
+      `resolution_required`.
+  - `AttachSession` re-attaching through orchestration: not yet observed. A
+    `cw run` across the rollout used direct UDP, not orchestration.
   - `AttachHost` at SIGTERM: not yet observed. It needs a host agent on Dev
     (#4426).
   - The handover gap, before #6099: over 7 Production releases and 9 Dev

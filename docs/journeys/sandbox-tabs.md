@@ -12,7 +12,7 @@ running surface.
 
 ## Where the journey stands
 
-Updated 2026-12-09. `sandbox-tabs-lifecycle-transitions` partly observed on Dev (Stop detail and inventory flows for `#6952`); all other steps remain **not yet observed**.
+Updated 2026-12-16. `sandbox-tabs-lifecycle-transitions` (#6952) and `sandbox-tabs-agent-pi-durable` (#6882) are partly observed on Dev; all other steps remain **not yet observed**.
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ Updated 2026-12-09. `sandbox-tabs-lifecycle-transitions` partly observed on Dev 
 | `sandbox-tabs-agent-composer` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-attachments` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-agent-streaming` | not yet observed | not yet observed | not yet observed |
-| `sandbox-tabs-agent-pi-durable` | not yet observed | not yet observed | not yet observed |
+| `sandbox-tabs-agent-pi-durable` | not yet observed | partly observed 2026-12-16 (`b2e327aba5`, `#6882`: workspace image `@earendil-works/pi-durable`, Pi Durable picker & cross-provider models, `#icon-pi` tab/pill, 390 px layout, launch POST; live provider turn/queue/Continue/Fork require a real provider key) | not yet observed |
 | `sandbox-tabs-suspend-screen` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-usage-metrics` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-lifecycle-transitions` | not yet observed | partly observed 2026-12-09 (`7f56e5c277`, `codewire/deploy` `7e91b447`, `#6952` Stop detail + inventory flows; Hibernate/Wake not yet observed) | not yet observed |
@@ -167,7 +167,13 @@ Updated 2026-12-09. `sandbox-tabs-lifecycle-transitions` partly observed on Dev 
   - follow-up queueing, `×` cancellation, `Continue`, and `Fork` all operate through `EnvironmentAgentService` with same-origin CSRF checks and bounded payloads;
   - zero horizontal scroll at 390 px and zero CSP violations.
 - **Gotchas:** requires a Sandbox image shipping `@earendil-works/pi-durable` and at least one attached provider credential (Anthropic, OpenAI/Codex, or Google/Gemini).
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-16, Dev source `b2e327aba5` (orchestration `sha256:d4bef12737ef`, dashboard `sha256:dbb145da244c`), headless Chromium at `1440×900` and `390×844` as `personal-walk` on a disposable `standard` sandbox (`cw-6882-walk-20261216`, `7fe76d2a-dd9e-42f4-9d84-74205ae8e792`, removed afterwards; #6882):
+  - Verified `@earendil-works/pi-durable` (alongside `pi-ai`, `pi-agent-core`, `pi-coding-agent`, and `pi-mcp`) is shipped in the Dev workspace image under `/opt/codewire/agents/npm/lib/node_modules/@earendil-works/`.
+  - Opening Tab Home Page → **Agent** → composer menu → **Agent** → **Pi Durable** (enabled) exposed cross-provider models `Opus 5.5`, `Sonnet 5.5`, `GPT-6.1 Sol`, and `Gemini 4 Neon`.
+  - Selecting **Pi Durable → Opus 5.5** updated the composer pill to `Pi Durable · Opus 5.5` and switched both the composer trigger icon and the active Agent tab icon to `#icon-pi`.
+  - At `390×844`, horizontal overflow was `0` (`scrollWidth - innerWidth === 0`) with `0` CSP violations.
+  - Submitting a prompt posted a CSRF-protected JSON launch request (`agent: "pi"`, `model: "claude-opus-5-5"`, `request_id`, `_csrf`) to `/_actions/agents/launch`.
+  - Live streaming turn execution (`Queued · N` follow-up tray + `×` cancel, `Stop` → `Continue`, `Fork`) is not yet observed on Dev because the synthetic `personal-walk` account carries no live LLM provider credential (`platform agent unavailable: the live binding records no projection selection`, HTTP `503`); those UI and BFF flows remain covered by the Playwright SSR fixture suite (`apps/dashboard/e2e/ssr-dashboard.durable-terminal.ssr.ts`) and Rust tests (#6885, #7758).
 
 ## `sandbox-tabs-suspend-screen`: Cryo-Frost suspend screen and explicit Resume flow
 
