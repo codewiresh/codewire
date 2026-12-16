@@ -729,10 +729,12 @@ lanes, lane_commands, lanes_environment = cases['lanes'].result()
 assert lanes.returncode == 0 and '[product-integration] green' in lanes.stdout, lanes.stdout + lanes.stderr
 # Without a CPU share (a cloud runner, a workstation) all eighteen lanes run at
 # once, longest first, with the test threads their commands name.
-lane_start_order = ('credential-service orchestration-hosts broker-decisions broker-checked orchestration-access '
-                    'broker-sessions core-platform broker-refresh core credential-mutation-providers broker-admission '
-                    'orchestration-workspaces credential-mutations orchestration-workers orchestration '
-                    'orchestration-admin orchestration-journals orchestration-agent-journal')
+lane_start_order = ('orchestration-access orchestration-admin orchestration-hosts '
+                    'orchestration-workers credential-service orchestration-workspaces '
+                    'core-platform broker-sessions orchestration broker-refresh '
+                    'broker-checked credential-mutations broker-decisions '
+                    'credential-mutation-providers broker-admission orchestration-journals '
+                    'core orchestration-agent-journal')
 assert sorted(lane_start_order.split()) == sorted(lane_order)
 assert 'database lanes: 18 at a time: ' + lane_start_order in lanes.stdout, lanes.stdout
 assert all(command['threads'] is None for command in lane_commands), 'a lane set test threads without a CPU share'

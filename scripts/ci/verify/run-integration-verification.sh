@@ -744,36 +744,37 @@ seed_test_db_template() {
 # module across lanes, each with its own server, so that no one lane sets the
 # job's time: as one lane, the 50-test broker admission matrix took 246-626 s
 # (infra#1534, CI compute audit row 5). The times below are each lane's
-# suites' "[database suite]" times, the median of merge-queue runs 80119, 80131
-# and 80162 (2026-11-25), whose eleven lanes took 117-225 s; split from them,
-# no lane holds more than 123 s of them.
+# CODEWIRE_CI_PHASE wall time, median of 8 green CI runs on 2026-12-16
+# (116125, 116418, 116422, 116430, 116434, 116446, 116546, 116564; 155 suites,
+# 1281-1282 tests, lanes 78.0 s median / job 128.0 s median).
 readonly DATABASE_LANES=(
-  core                          # server-core migrations, revocation, Mesh ledger: 102 s
-  core-platform                 # platform credentials, OAuth, pool health, billing: 103 s
-  credential-mutations          # credential-service mutations' own tests and delegation: about 91 s
-  credential-mutation-providers # credential-service mutations by provider module: about 98 s
-  credential-service            # credential-service runtime and identity: 123 s
-  broker-admission              # broker admission itself, hosted front door, gRPC rotation: 96 s
-  broker-checked                # broker checked leases: 117 s
-  broker-decisions              # broker decisions and Codex login: 118 s
-  broker-refresh                # the live watch's mount, material cache, subscription: 103 s
-  broker-sessions               # broker SSH, keepalive and Claude sign-in: 105 s
-  orchestration                 # sandbox-stopped notices, preview and access profiles: 86 s
-  orchestration-workers         # orchestration worker loops, audit and environments: 89 s
-  orchestration-journals        # orchestration cw runtime journal and setup owner: 84 s
-  orchestration-agent-journal   # orchestration managed agent journal: 81 s
-  orchestration-workspaces      # workspace bindings, sources and sandbox identity: 94 s
-  orchestration-admin           # admin, quotas, limits and the rest of workspaces: 85 s
-  orchestration-hosts           # host sessions, lifecycle, operations and placement: 119 s
-  orchestration-access          # organizations, network and egress, billing, feedback: 106 s
+  core                          # server-core migrations (--test-threads=8): 27.5 s
+  core-platform                 # platform credentials, OAuth, billing: 48.0 s
+  credential-mutations          # credential-service mutations' core tests: 38.5 s
+  credential-mutation-providers # credential-service mutations by provider module: 36.5 s
+  credential-service            # credential-service runtime, identity and KEK rewrap: 52.5 s
+  broker-admission              # broker admission itself, hosted front door, gRPC rotation: 32.5 s
+  broker-checked                # broker checked leases: 40.0 s
+  broker-decisions              # broker decisions and Codex login: 37.0 s
+  broker-refresh                # material cache, subscription, live watch, mutation additions/claude/drain & delegation: 41.0 s
+  broker-sessions               # broker SSH, keepalive and Claude sign-in: 45.0 s
+  orchestration                 # sandbox-stopped notices, preview, access profiles and sandbox audit: 44.0 s
+  orchestration-workers         # orchestration worker loops and environments: 53.0 s
+  orchestration-journals        # cw runtime journal, setup owner, session auth, Mesh ledger and revocation: 29.0 s
+  orchestration-agent-journal   # orchestration managed agent journal: 25.0 s
+  orchestration-workspaces      # workspace bindings, sources, sandbox identity and pool health: 49.0 s
+  orchestration-admin           # admin, quotas, limits and the rest of workspaces: 74.5 s
+  orchestration-hosts           # host sessions, lifecycle, operations and placement: 63.5 s
+  orchestration-access          # organizations, network and egress, billing, feedback: 75.5 s
 )
 # The order lanes start in when not all run at once: the longest first.
 readonly DATABASE_LANE_ORDER=(
-  credential-service orchestration-hosts broker-decisions broker-checked
-  orchestration-access broker-sessions core-platform broker-refresh core
-  credential-mutation-providers broker-admission orchestration-workspaces
-  credential-mutations orchestration-workers orchestration orchestration-admin
-  orchestration-journals orchestration-agent-journal
+  orchestration-access orchestration-admin orchestration-hosts
+  orchestration-workers credential-service orchestration-workspaces
+  core-platform broker-sessions orchestration broker-refresh
+  broker-checked credential-mutations broker-decisions
+  credential-mutation-providers broker-admission orchestration-journals
+  core orchestration-agent-journal
 )
 
 # The database suites' builds. Each uses one package and feature set, as its
