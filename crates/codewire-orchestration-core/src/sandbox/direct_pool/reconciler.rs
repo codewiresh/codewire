@@ -547,25 +547,29 @@ pub async fn reconcile_once(
     }
 
     // 5. Refill deficits behind the image-cache gate (and broker lockdown gate when enabled).
+    // Allocate the shared warming budget fairly (lowest active slot count first, then lowest
+    // fill ratio) so a large pool (e.g. 100-slot burst pool) cannot starve smaller pools (#7979).
     let create_budget = refill_create_budget(in_flight_warming);
     if !wanted.draining && cache_warm && direct_pool_policy_ok && create_budget > 0 {
-        let mut create_queue: Vec<&RenderedDirectPool> = Vec::new();
-        for (pool_def, target) in rendered.iter().zip(allowed_targets.iter().copied()) {
-            let target = usize::try_from(target.max(0)).unwrap_or(0);
-            let key = (
-                pool_def.shape.clone(),
-                pool_def.profile.clone(),
-                pool_def.desired.objects.name.clone(),
-            );
-            let current = active_by_key.get(&key).map_or(0, Vec::len);
-            let needed = target.saturating_sub(current);
-            for _ in 0..needed {
-                if create_queue.len() >= create_budget {
-                    break;
-                }
-                create_queue.push(pool_def);
-            }
-        }
+        let demands: Vec<(usize, usize)> = rendered
+            .iter()
+            .zip(allowed_targets.iter().copied())
+            .map(|(pool_def, target)| {
+                let target = usize::try_from(target.max(0)).unwrap_or(0);
+                let key = (
+                    pool_def.shape.clone(),
+                    pool_def.profile.clone(),
+                    pool_def.desired.objects.name.clone(),
+                );
+                let current = active_by_key.get(&key).map_or(0, Vec::len);
+                (current, target)
+            })
+            .collect();
+        let create_queue: Vec<&RenderedDirectPool> =
+            plan_fair_refill_indices(&demands, create_budget)
+                .into_iter()
+                .map(|idx| &rendered[idx])
+                .collect();
 
         if !create_queue.is_empty() {
             let created =
@@ -1556,6 +1560,47 @@ fn refill_create_budget(in_flight_warming: usize) -> usize {
         .min(MAX_CREATES_PER_PASS)
 }
 
+/// Distribute `budget` new warming slots across pools without letting a large
+/// pool (e.g. a 100-slot burst pool) starve smaller or depleted pools (#7979).
+///
+/// Each slot goes to the deficit pool (`planned_active < target`) with:
+/// 1. fewest active (`ready + warming`) slots so empty/small pools recover first;
+/// 2. lowest fill ratio (`planned_active / target`) via exact integer cross-product;
+/// 3. smallest target (when both pools have `planned_active == 0`);
+/// 4. original pool index for determinism.
+fn plan_fair_refill_indices(demands: &[(usize, usize)], budget: usize) -> Vec<usize> {
+    if budget == 0 || demands.is_empty() {
+        return Vec::new();
+    }
+    let mut planned_active: Vec<usize> = demands.iter().map(|(active, _)| *active).collect();
+    let mut queue = Vec::with_capacity(budget);
+    for _ in 0..budget {
+        let best = demands
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &(_, target))| planned_active[idx] < target)
+            .min_by(|&(ia, &(_, ta)), &(ib, &(_, tb))| {
+                let pa = planned_active[ia];
+                let pb = planned_active[ib];
+                pa.cmp(&pb)
+                    .then_with(|| {
+                        (pa as u128)
+                            .saturating_mul(tb as u128)
+                            .cmp(&(pb as u128).saturating_mul(ta as u128))
+                    })
+                    .then_with(|| ta.cmp(&tb))
+                    .then_with(|| ia.cmp(&ib))
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = best else {
+            break;
+        };
+        planned_active[idx] += 1;
+        queue.push(idx);
+    }
+    queue
+}
+
 fn pod_is_unschedulable(pod: &Pod) -> bool {
     pod.status
         .as_ref()
@@ -1678,6 +1723,42 @@ mod tests {
         assert_eq!(refill_create_budget(10), 6);
         assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING), 0);
         assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING + 9), 0);
+    }
+
+    #[test]
+    fn fair_refill_prevents_large_pool_from_starving_smaller_pools() {
+        // Large 100-slot burst pool ordered first, followed by smaller pools.
+        // Active=64/80 on the large pool while the 2000m/8192Mi pool is at 1/4
+        // with only 1 warming slot left in the budget.
+        let demands = [(64, 80), (1, 4), (2, 2)];
+        assert_eq!(plan_fair_refill_indices(&demands, 1), vec![1]);
+        assert_eq!(plan_fair_refill_indices(&demands, 5), vec![1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn fair_refill_cold_start_gives_every_pool_headroom_in_first_wave() {
+        // Mirrors production rollout with Burst-100 + browser-16 + default-8 + small pools.
+        let demands = [(0, 100), (0, 16), (0, 8), (0, 2), (0, 1), (0, 1)];
+        let plan = plan_fair_refill_indices(&demands, MAX_CONCURRENT_WARMING);
+        assert_eq!(plan.len(), MAX_CONCURRENT_WARMING);
+        let count = |pool_idx: usize| plan.iter().filter(|&&i| i == pool_idx).count();
+        // Tiny pools (1, 1, 2) fill completely in the first wave; default-8 reaches 50% (4/8)
+        // instead of being starved to 0 behind the 100-slot pool.
+        assert_eq!(count(4), 1);
+        assert_eq!(count(5), 1);
+        assert_eq!(count(3), 2);
+        assert_eq!(count(2), 4);
+        assert_eq!(count(1), 4);
+        assert_eq!(count(0), 4);
+    }
+
+    #[test]
+    fn fair_refill_handles_zero_budget_and_satisfied_pools() {
+        assert!(plan_fair_refill_indices(&[(0, 10)], 0).is_empty());
+        assert!(plan_fair_refill_indices(&[], 16).is_empty());
+        assert!(plan_fair_refill_indices(&[(5, 5), (8, 4)], 16).is_empty());
+        // Total deficit smaller than budget stops at exact deficit.
+        assert_eq!(plan_fair_refill_indices(&[(7, 8), (0, 1)], 16), vec![1, 0]);
     }
 
     #[test]
