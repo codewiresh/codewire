@@ -8,7 +8,7 @@ walk observed on macOS 27 and on macOS 26. The format is in
 
 ## Where it stands
 
-Updated 2026-12-12.
+Updated 2026-12-16.
 
 | ID | macOS 27 | macOS 26 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Updated 2026-12-12.
 | `mac-vm-backup-excluded` | observed on a development build of #5900 (84a45bb16), a new root and an older one | not yet observed |
 | `mac-vm-image-disk` | observed on a development build of #6825 (first build, warm reuse, isolation, retention, prune, missing disk, v0.4.43 compat; mid-build kill not yet observed) | not yet observed |
 | `mac-vm-systemd` | observed on v0.4.80 (`212e0a8e0b`, #6880: `systemd` PID 1, system + user managers, masked units, guest Docker, SSH + HTTP credential forwarding, `stop`/`start`, `alpine:3.20` custom `--image` fallback) | not yet observed |
-| `mac-vm-setup-logs` | not yet observed (#5475) | not yet observed |
+| `mac-vm-setup-logs` | observed on v0.4.85 (`9176f6c5fc`, #5475: inline exit status + sanitized tail + `cw logs --setup`, >64 KiB truncation, `0700`/`0600` boundaries, zero guest output in host logs, lifecycle replacement, `stop`/`start` preservation) | not yet observed |
 
 ## Before the walk
 
@@ -572,4 +572,10 @@ Issues: #5475.
   - failed `cw create` prints exit status `42`, the `marker` line, and `cw logs <name> --setup`;
   - `cw logs <name> --setup` returns exit status `42` and the `marker` line;
   - setup log file is mode `0600` inside a mode `0700` `setup-logs/` directory and never appears in `logs/runner-*.log` or `logs/supervisor.log`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - macOS 27.2.1 `arm64` (Apple silicon, Virtualization.framework), 2026-12-16, in an isolated scratch `.noindex` `HOME` with released `cw v0.4.85` (`9176f6c5fc`, signed macOS local VM runtime `1d205af55d91`) and `alpine:3.20` (`--no-docker`):
+    - **Failing `install_command` (`mac-fail-5475`, emitting `\033[31mcompiling-step\033[0m`, unterminated `\033]0;unterminated-osc\n`, unterminated `\033[31\n`, `stdout-marker-5475`, and `stderr-marker-5475`, exit `42`):** `cw create --local` exited `1` with `✗ Couldn't create mac-fail-5475 at "Starting the VM": setup install_command exited with status 42`, sanitized `last lines of setup output:` preserving `compiling-step`, `stdout-marker-5475`, and `stderr-marker-5475` without swallowing lines after unterminated escapes, and `→ cw logs mac-fail-5475 --setup` on its own line.
+    - **`cw logs --setup` and plain-output modes:** `cw logs mac-fail-5475 --setup`, `NO_COLOR=1 cw --local logs mac-fail-5475 --setup`, and `TERM=dumb cw logs mac-fail-5475 --setup` all exited `0` with `# local VM mac-fail-5475 · install_command exited with status 42`, the sanitized lines, and `0` ESC (`0x1b`) bytes.
+    - **File permissions and host-log boundaries:** `engine/setup-logs` mode `0700`, `failed-create-mac-fail-5475.log` mode `0600` (`120` B); `logs/supervisor.log` and `logs/runner-*.log` contained only closed codes (`runner_error=guest_start_failed error_code=create_failed`) and zero guest output.
+    - **> 64 KiB truncation (`mac-big-5475`, 3000 filler lines + `FINAL_TAIL_MARKER_5475`, exit `7`):** failed `cw create --local` exited `1` with exit status `7`, `last lines of setup output (truncated to last 64 KiB):` (last 20 lines ending with `FINAL_TAIL_MARKER_5475`), and `→ cw logs mac-big-5475 --setup`; `failed-create-mac-big-5475.log` was mode `0600` and capped at `65568` B (32 B header + 64 KiB payload); `cw logs mac-big-5475 --setup` printed `(last 64 KiB; earlier output truncated)` ending in `FINAL_TAIL_MARKER_5475`; `logs/` had zero matches for any setup output.
+    - **Lifecycle replacement, unrelated-error guard, `stop`/`start` preservation, and exact-ID cleanup (`mac-fail-5475`, ID `0f531ff3-5e2f-460c-b592-4ee61b61b36f`):** subsequent succeeding create with `--install 'echo "ok-install-marker-5475"'` removed `failed-create-mac-fail-5475.log`, persisted `env-0f531ff3-5e2f-460c-b592-4ee61b61b36f.log` (`55` B, mode `0600`, exit `0`), reported `already exists` cleanly on a duplicate create without leaking stale setup logs, preserved `cw logs mac-fail-5475 --setup` across `cw --local stop` and `cw --local start`, and `cw --local rm --yes 0f531ff3-5e2f-460c-b592-4ee61b61b36f` removed both the VM and its `env-*.log` (`cw --local ls --output json` returned `[]`); the isolated scratch supervisor and `.noindex` root were removed cleanly.

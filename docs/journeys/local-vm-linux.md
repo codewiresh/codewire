@@ -6,7 +6,7 @@ This file holds the Linux steps that differ from the Mac's
 
 ## Where it stands
 
-Updated 2026-12-12.
+Updated 2026-12-16.
 
 | ID | Linux |
 | --- | --- |
@@ -14,7 +14,7 @@ Updated 2026-12-12.
 | `linux-vm-systemd` | observed on `origin/main` (`434fbf03fb`, #6880) and v0.4.58 (`a52f17f14c`); macOS twin `mac-vm-systemd` observed on v0.4.80 (`212e0a8e0b`, [local-vm-mac.md](local-vm-mac.md)) |
 | `linux-vm-wasm-runner` | not yet observed |
 | `browser-wasm-playground` | not yet observed |
-| `linux-vm-setup-logs` | observed on Linux with signed runtime `5269a726bb9b` (#5475); macOS `mac-vm-setup-logs` still pending macOS host |
+| `linux-vm-setup-logs` | observed on Linux with signed runtime `5269a726bb9b` (#5475); macOS twin `mac-vm-setup-logs` observed on v0.4.85 (`9176f6c5fc`, [local-vm-mac.md](local-vm-mac.md)) |
 
 ## `linux-vm-image-disk`: one shared image disk per image (#4646)
 
@@ -136,4 +136,4 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
         - Failing `install_command` (`walk-fail-5475`, emitting `\033[31mcompiling-step\033[0m`, unterminated `\033]0;unterminated-osc\n`, unterminated `\033[31\n`, `stdout-marker-5475`, and `stderr-marker-5475`, exit `42`): exited `1` with `x Couldn't create walk-fail-5475 at "Starting the VM": setup install_command exited with status 42`, preserved `compiling-step`, `stdout-marker-5475`, and `stderr-marker-5475` without swallowing lines after unterminated escape sequences (zero `0x1b` bytes), and printed `-> cw logs walk-fail-5475 --setup`; `NO_COLOR=1` and `TERM=dumb` `cw logs walk-fail-5475 --setup` both printed `# local VM walk-fail-5475 · install_command exited with status 42` and the sanitized lines.
         - **> 64 KiB truncation (`walk-big-5475`, 3000 filler lines + `FINAL_TAIL_MARKER_5475`, exit `7`):** failed `cw create` printed exit `7`, `(truncated to last 64 KiB)`, the last 20 lines ending in `FINAL_TAIL_MARKER_5475`, and `-> cw logs walk-big-5475 --setup`; `engine/setup-logs` was mode `0700`, `failed-create-walk-big-5475.log` was mode `0600` (`65568` B), `cw logs walk-big-5475 --setup` printed `(last 64 KiB; earlier output truncated)` ending in `FINAL_TAIL_MARKER_5475`, and `logs/supervisor.log` plus `logs/runner-failed-create-walk-big-5475.log` had zero matches for any setup output markers.
         - Subsequent succeeding create of `walk-fail-5475` (`c0e87aa7-ddc0-4452-8584-ce5b2affa412`), `stop`, `start`, and `delete` completed cleanly and left zero environments and zero running processes.
-    - **Not yet observed:** macOS `mac-vm-setup-logs` (pending a macOS host).
+    - **macOS twin:** observed on macOS 27.2.1 `arm64` with `cw v0.4.85` (`9176f6c5fc`, `mac-vm-setup-logs` in [local-vm-mac.md](local-vm-mac.md)).
