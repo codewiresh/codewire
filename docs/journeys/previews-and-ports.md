@@ -17,6 +17,7 @@ Updated 2026-12-16.
 | --- | --- | --- | --- | --- | --- |
 | `ports-local-publish` | #4347 | observed on the branch, 2026-11-13 (#4415) | not yet observed | n/a | n/a |
 | `preview-cloud-loopback` | #4357 | n/a | n/a | observed 2026-12-16 on `c6fde215e8` (#4357, #4700) | loopback observed 2026-11-25 on v0.4.32 (#4370); signed-out `creator` not yet observed |
+| `preview-error-pages` | #5473 | n/a | n/a | not yet observed | not yet observed |
 | `ssh-socket-forward` | #5608 | observed 2026-11-20 (#5625) | not yet observed | observed 2026-11-21 (#5621) | not yet observed |
 | `local-https-hostnames` | #4316 | no command yet | no command yet | n/a | n/a |
 | `preview-host-variable` | #4316 | no command yet | no command yet | no command yet | no command yet |
@@ -154,6 +155,43 @@ Issue: #4357. Code: `crates/codewire-orchestration/src/api/preview.rs`.
       in as the creator in the same browser context followed `return_to`
       through `/.codewire/preview-auth/callback` (`303 /`) back to the loopback
       preview (HTTP 200, "Directory listing for /").
+
+## `preview-error-pages`: a cloud preview failure explains itself in a browser
+
+Issue: #5473. Spec: `docs/dev/SANDBOX-PREVIEWS.md` ("How the proxy reaches the
+app"). Code: `crates/codewire-orchestration/src/api/preview.rs`,
+`crates/codewire-orchestration/src/api/preview/error_page.rs`.
+
+- **Entry points:** any cloud preview URL (`*.cwpreview-dev.sh` on Dev,
+  `*.cwpreview.sh` on Production) opened in a browser or requested from `curl`.
+- **States to exercise:**
+  - a running Sandbox with a published port where nothing is listening (502),
+    opened in a browser and requested with `curl`;
+  - a stopped Sandbox with a published port (503), opened in a browser and
+    requested with `curl`;
+  - starting a server on that port and reloading the browser tab recovers to
+    HTTP 200.
+- **Driving it:**
+
+  ```sh
+  cw ports preview-walk --publish 3999 --label idle --access public
+  cw ports preview-walk
+  curl -i https://idle-PREFIX-ORG.cwpreview-dev.sh/
+  ```
+
+  Open the same URL in a browser, then stop the Sandbox (`cw stop
+  preview-walk`) and reload it in the browser and with `curl`.
+- **Proof:**
+  - In a browser, the idle port answers HTTP 502 with Codewire's HTML page
+    ("Nothing is listening on port 3999", instructions to start the server and
+    check with `cw shell` / `cw ports`, and "Go to Codewire"), passed through
+    by the content network rather than replaced with a bare 502 page.
+  - `curl` against the same URL answers HTTP 502 with plain text
+    `preview backend unreachable: nothing in the sandbox listens on this port`.
+  - When the Sandbox is stopped, a browser gets HTTP 503 with Codewire's
+    "Sandbox is not running" page (`cw start`), and `curl` gets HTTP 503 with
+    plain text `environment is not running`.
+- **Observed:** not yet observed.
 
 ## `ssh-socket-forward`: a Unix socket in the environment, forwarded over SSH
 

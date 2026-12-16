@@ -22,8 +22,11 @@ const SUSPEND_WAKE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::f
 
 pub(crate) mod authorization;
 mod browser;
+mod error_page;
 mod headers;
 mod upstream;
+
+use error_page::PreviewFailure;
 
 pub use upstream::PreviewUpstream;
 
@@ -111,6 +114,7 @@ async fn preview_proxy_middleware(
     let uri = request.uri().clone();
     let headers = request.headers().clone();
     let body = request.into_body();
+    let is_browser = browser::top_level_navigation(&method, &headers);
 
     let host_match = match resolve_preview_host_with(
         &state.pool,
@@ -135,7 +139,7 @@ async fn preview_proxy_middleware(
 
     let target = match resolve_preview_target(&state.pool, &host_match).await {
         Ok(target) => target,
-        Err(response) => return response,
+        Err(err) => return err.into_response(&state, is_browser),
     };
 
     if target.isolation_tier == "confidential" && !state.confidential_storage_flags.enabled {
@@ -161,6 +165,7 @@ async fn preview_proxy_middleware(
             &host_match,
             &target,
             authenticated_user.as_ref(),
+            is_browser,
         )
         .await
         {
@@ -183,6 +188,7 @@ async fn preview_proxy_middleware(
         uri,
         headers,
         platform_bearer,
+        is_browser,
         body,
         &host,
         &target,
@@ -240,17 +246,20 @@ async fn wake_hibernated_preview_target(
     host_match: &PreviewHostMatch,
     target: &PreviewTarget,
     authenticated_user: Option<&codewire_server_core::auth::AuthUser>,
+    is_browser: bool,
 ) -> Result<PreviewTarget, Response> {
     if !target.hibernated {
-        return Err(preview_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "environment is not running",
+        return Err(preview_failure(
+            state,
+            is_browser,
+            PreviewFailure::SandboxNotRunning,
         ));
     }
     let Some(user) = authenticated_user else {
-        return Err(preview_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "environment is hibernated",
+        return Err(preview_failure(
+            state,
+            is_browser,
+            PreviewFailure::SandboxHibernated,
         ));
     };
     if let Err(err) =
@@ -264,9 +273,10 @@ async fn wake_hibernated_preview_target(
             codewire_server_core::AppError::Coded { code, .. } if *code == "invalid_state"
         );
         if !already_starting {
-            return Err(preview_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "failed to restore hibernated environment",
+            return Err(preview_failure(
+                state,
+                is_browser,
+                PreviewFailure::SandboxRestoreFailed,
             ));
         }
     }
@@ -279,14 +289,11 @@ async fn wake_hibernated_preview_target(
             return Ok(refreshed);
         }
         if tokio::time::Instant::now() >= deadline {
-            let mut response = preview_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "environment is restoring from hibernate; retry shortly",
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-            return Err(response);
+            return Err(preview_failure(
+                state,
+                is_browser,
+                PreviewFailure::SandboxRestoring,
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
@@ -579,11 +586,43 @@ where
     Err(PreviewHostError::NotFound)
 }
 
-#[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewTargetError {
+    NotFound,
+    Internal,
+    Failure(PreviewFailure),
+}
+
+impl PreviewTargetError {
+    fn into_response(self, state: &ApiState, is_browser: bool) -> Response {
+        match self {
+            Self::NotFound => preview_error(StatusCode::NOT_FOUND, "port mapping not found"),
+            Self::Internal => preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+            Self::Failure(failure) => preview_failure(state, is_browser, failure),
+        }
+    }
+}
+
+impl From<PreviewTargetError> for Response {
+    fn from(err: PreviewTargetError) -> Self {
+        match err {
+            PreviewTargetError::NotFound => {
+                preview_error(StatusCode::NOT_FOUND, "port mapping not found")
+            }
+            PreviewTargetError::Internal => {
+                preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+            }
+            PreviewTargetError::Failure(failure) => {
+                preview_error(failure.status(), failure.plain_message())
+            }
+        }
+    }
+}
+
 async fn resolve_preview_target(
     pool: &sqlx::PgPool,
     host_match: &PreviewHostMatch,
-) -> Result<PreviewTarget, Response> {
+) -> Result<PreviewTarget, PreviewTargetError> {
     let rows = sqlx::query(
         r#"SELECT ep.id AS port_id, ep.port, e.id,
                   ep.access, e.created_by, e.state, e.isolation_tier,
@@ -607,70 +646,65 @@ async fn resolve_preview_target(
     .bind(&host_match.org_id)
     .fetch_all(pool)
     .await
-    .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
+    .map_err(|_| PreviewTargetError::Internal)?;
 
     let [row] = rows.as_slice() else {
-        return Err(preview_error(
-            StatusCode::NOT_FOUND,
-            "port mapping not found",
-        ));
+        return Err(PreviewTargetError::NotFound);
     };
 
     let state_text: String = row
         .try_get("state")
-        .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
+        .map_err(|_| PreviewTargetError::Internal)?;
     let suspended: bool = row
         .try_get("suspended")
-        .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
+        .map_err(|_| PreviewTargetError::Internal)?;
     let hibernated: bool = row
         .try_get("hibernated")
-        .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
+        .map_err(|_| PreviewTargetError::Internal)?;
     if state_text != "running" && !(state_text == "stopped" && hibernated) {
-        return Err(preview_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "environment is not running",
+        return Err(PreviewTargetError::Failure(
+            PreviewFailure::SandboxNotRunning,
         ));
     }
 
     let pod_ip: String = row
         .try_get("pod_ip")
-        .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
+        .map_err(|_| PreviewTargetError::Internal)?;
     if state_text == "running" && pod_ip.trim().is_empty() {
-        return Err(preview_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sandbox backend unavailable",
+        return Err(PreviewTargetError::Failure(
+            PreviewFailure::BackendUnavailable,
         ));
     }
 
     Ok(PreviewTarget {
         port_id: row
             .try_get("port_id")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
         port: row
             .try_get("port")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
         env_id: row
             .try_get("id")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
         access: row
             .try_get("access")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
         created_by: row
             .try_get("created_by")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
         state: state_text,
         suspended,
         hibernated,
         pod_ip,
         namespace: row
             .try_get("namespace")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
         isolation_tier: row
             .try_get("isolation_tier")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
         org_admits_streams: row
             .try_get("org_admits_streams")
-            .map_err(|_| preview_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?,
+            .map_err(|_| PreviewTargetError::Internal)?,
     })
 }
 
@@ -681,6 +715,7 @@ async fn proxy_to_preview_target(
     uri: axum::http::Uri,
     headers: HeaderMap,
     platform_bearer: bool,
+    is_browser: bool,
     body: Body,
     original_host: &str,
     target: &PreviewTarget,
@@ -704,6 +739,7 @@ async fn proxy_to_preview_target(
             method,
             path_and_query,
             &request_headers,
+            is_browser,
             body,
             original_host,
             target,
@@ -715,6 +751,7 @@ async fn proxy_to_preview_target(
             method,
             path_and_query,
             &request_headers,
+            is_browser,
             body,
             original_host,
             target,
@@ -730,22 +767,24 @@ async fn proxy_to_preview_target(
 
 /// Send the request through the environment's daemon, over a pooled
 /// connection to the port on the workload's loopback.
+#[allow(clippy::too_many_arguments)]
 async fn proxy_forwarded(
     state: &ApiState,
     method: axum::http::Method,
     path_and_query: &str,
     request_headers: &HeaderMap,
+    is_browser: bool,
     body: Body,
     original_host: &str,
     target: &PreviewTarget,
 ) -> Response {
     let Ok(port) = u16::try_from(target.port) else {
-        return preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable");
+        return preview_failure(state, is_browser, PreviewFailure::BackendUnreachable);
     };
     let Ok(upstream_uri) =
         PreviewUpstream::uri(&target.namespace, &target.env_id, port, path_and_query)
     else {
-        return preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable");
+        return preview_failure(state, is_browser, PreviewFailure::BackendUnreachable);
     };
     let mut request = Request::builder().method(method).uri(upstream_uri);
     for (name, value) in request_headers.iter() {
@@ -757,7 +796,7 @@ async fn proxy_forwarded(
         .header("x-forwarded-proto", "https")
         .body(body)
     else {
-        return preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable");
+        return preview_failure(state, is_browser, PreviewFailure::BackendUnreachable);
     };
     match state.preview_upstream.send(request).await {
         Ok(response) => {
@@ -768,27 +807,28 @@ async fn proxy_forwarded(
                     target.env_id.clone(),
                 ))
                 .unwrap_or_else(|_| {
-                    preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable")
+                    preview_failure(state, is_browser, PreviewFailure::BackendUnreachable)
                 })
         }
-        Err(upstream::UpstreamError::NothingListens(_)) => preview_error(
-            StatusCode::BAD_GATEWAY,
-            "preview backend unreachable: nothing in the sandbox listens on this port",
-        ),
+        Err(upstream::UpstreamError::NothingListens(_)) => {
+            preview_failure(state, is_browser, PreviewFailure::NothingListens { port })
+        }
         Err(error) => {
             tracing::warn!(env = %target.env_id, error = %error, "preview proxy error");
-            preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable")
+            preview_failure(state, is_browser, PreviewFailure::BackendUnreachable)
         }
     }
 }
 
 /// Send the request to the Pod's own address, for a daemon that doesn't
 /// forward. A server bound only to loopback doesn't answer this way.
+#[allow(clippy::too_many_arguments)]
 async fn proxy_by_pod_address(
     state: &ApiState,
     method: axum::http::Method,
     path_and_query: &str,
     request_headers: &HeaderMap,
+    is_browser: bool,
     body: Body,
     original_host: &str,
     target: &PreviewTarget,
@@ -796,7 +836,7 @@ async fn proxy_by_pod_address(
     let target_url = format!("http://{}:{}{}", target.pod_ip, target.port, path_and_query);
 
     let Ok(method) = method.as_str().parse::<reqwest::Method>() else {
-        return preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable");
+        return preview_failure(state, is_browser, PreviewFailure::BackendUnreachable);
     };
     let mut req = state.http_client.request(method, target_url);
     for (name, value) in request_headers.iter() {
@@ -812,7 +852,7 @@ async fn proxy_by_pod_address(
         Ok(resp) => resp,
         Err(err) => {
             tracing::warn!(env = %target.env_id, error = %err, "preview proxy error");
-            return preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable");
+            return preview_failure(state, is_browser, PreviewFailure::BackendUnreachable);
         }
     };
 
@@ -821,7 +861,7 @@ async fn proxy_by_pod_address(
     let body = stream_preview_response(resp.bytes_stream(), target.env_id.clone());
     builder
         .body(body)
-        .unwrap_or_else(|_| preview_error(StatusCode::BAD_GATEWAY, "preview backend unreachable"))
+        .unwrap_or_else(|_| preview_failure(state, is_browser, PreviewFailure::BackendUnreachable))
 }
 
 fn private_response(mut response: Response) -> Response {
@@ -883,6 +923,15 @@ fn preview_response_builder(
 fn reserved_port_refusal(port: i32) -> Option<Response> {
     super::ports::unpublished_port_refusal(port)
         .map(|refusal| preview_error(StatusCode::FORBIDDEN, refusal))
+}
+
+fn preview_failure(state: &ApiState, is_browser: bool, failure: PreviewFailure) -> Response {
+    error_page::response(
+        &state.frontend_url,
+        &state.preview_base_domain,
+        is_browser,
+        failure,
+    )
 }
 
 fn preview_error(status: StatusCode, message: &'static str) -> Response {

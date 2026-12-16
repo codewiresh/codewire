@@ -128,7 +128,11 @@ impl Fixture {
             .await
             .map_err(|_| anyhow::anyhow!("synthetic preview host not resolved"))?
             .context("preview match missing")?;
-        let target = accepted(super::super::resolve_preview_target(&self.pool, &matched).await)?;
+        let target = accepted(
+            super::super::resolve_preview_target(&self.pool, &matched)
+                .await
+                .map_err(Response::from),
+        )?;
         Ok((matched, target))
     }
 
@@ -790,9 +794,18 @@ async fn exact_port_host_and_current_audience_membership_are_revalidated() -> Re
             sqlx::query("INSERT INTO environment_ports(id,environment_id,port,label,access) VALUES($1,$1,3000,'app','creator')")
                 .bind(id).execute(&f.pool).await?;
         }
-        rejected(super::super::resolve_preview_target(&f.pool, &matched).await, StatusCode::NOT_FOUND)?;
+        rejected(
+            super::super::resolve_preview_target(&f.pool, &matched)
+                .await
+                .map_err(Response::from),
+            StatusCode::NOT_FOUND,
+        )?;
         let literal = PreviewHostMatch { org_id: matched.org_id.clone(), label: "app".into(), env_prefix: "abcd_".into() };
-        let resolved = accepted(super::super::resolve_preview_target(&f.pool, &literal).await)?;
+        let resolved = accepted(
+            super::super::resolve_preview_target(&f.pool, &literal)
+                .await
+                .map_err(Response::from),
+        )?;
         anyhow::ensure!(resolved.env_id == "abcd_-literal" && resolved.port_id == "abcd_-literal");
         Ok(())
     }.await;
