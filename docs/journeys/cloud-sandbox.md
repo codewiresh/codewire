@@ -34,7 +34,7 @@ Updated 2026-12-08.
 | `sandbox-list-ttl-and-last-event` | cw-web | not yet observed | not yet observed |
 | `sandbox-row-menu` | cw-web | partly observed 2026-11-24 (open, held, dialog items and Escape at 1440, on every delivery) | not yet observed |
 | `sandbox-setup-retry` | cw-hosted-runtime | observed 2026-11-23 (the dashboard on every delivery; the CLI on 2026-11-21, all but the 2-minute note) | not yet observed |
-| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`), 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275), and 2026-12-16 (`a48a59a39c`, #6105): migration `0127` 8-cause schema live on Dev, R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement; restart-cause recording added under #5997/#6104, pending post-delivery re-walk), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, R9 GitHub disconnect continuity (observed in `credentials.md` under #6093/#6865), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, `platform_release`/`platform_restart`/`connection_changed` live triggers (guarded by #6092/#6093/#6103), `daemon_restarted` detection (#6096), and inbox rendering not yet walked | not yet observed |
+| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`), 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275), and 2026-12-16 (`a48a59a39c`, #6105; `ec2b92df23`, #6096): migration `0127` 8-cause schema live on Dev, R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement; restart-cause recording added under #5997/#6104, pending post-delivery re-walk), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, R9 GitHub disconnect continuity (observed in `credentials.md` under #6093/#6865), R30/D12 in-place daemon kill under custom-image supervisor (`daemon_restarted`, #6096), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, `platform_release`/`platform_restart`/`connection_changed` live triggers (guarded by #6092/#6093/#6103), and inbox rendering not yet walked | not yet observed |
 | `sandbox-attach-repaint` | cw-direct-udp | partly observed 2026-11-18 (#5120) | not yet observed |
 | `sandbox-cp-upload` | cw-workspace-mount | observed 2026-11-14 (#4460) | not yet observed |
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
@@ -1377,8 +1377,8 @@ never saw (#5950). Builds on #3772's restart notice
 - **States to exercise:**
   - each cause: `pod_failed`, `runtime_replaced`, `node_lost`,
     `configuration_changed`, `platform_release`, `platform_restart`,
-    `connection_changed` and `daemon_restarted` (not yet observed live for the
-    four causes added by #6105);
+    `connection_changed` and `daemon_restarted` (`platform_release`,
+    `platform_restart` and `connection_changed` not yet observed live);
   - a restart whose first recovery is refused and a later one succeeds, which
     records the first cause once it runs again, a member's start included
     (the owner's Dev Sandboxes on 2026-11-23 recorded nothing; #6059);
@@ -1392,8 +1392,8 @@ never saw (#5950). Builds on #3772's restart notice
   open in the Sandbox, delete its Pod (`runtime_replaced`), kill its VM with
   `scripts/runtime/dev/prove-dev-vm-death-recovery.sh` (`pod_failed`), or kill
   the `cw __hosted-daemon` process inside a running custom-image Sandbox so its
-  supervisor restarts it in place (`daemon_restarted`, #6096; not yet observed
-  live). Once it's running again:
+  supervisor restarts it in place (`daemon_restarted`, #6096). Once it's
+  running again:
 
   ```sh
   cw ls
@@ -1424,6 +1424,34 @@ never saw (#5950). Builds on #3772's restart notice
   - A deleted Pod stands in for a node drain on Dev; a lost node is walked on
     Kind or in a planned drill, never by taking a Production node away.
 - **Observed:**
+  - Dev, 2026-12-16, post-`#7976` delivery walk (`#6096`, R30/D12): Dev ran
+    source `ec2b92df23` (`codewire/deploy` `bd5fd5612e` / `08fd21e7b1`,
+    `promote-dev` #117409), with `cw` built from `ae24a13786` under the
+    synthetic Dev smoke identity:
+    - Created custom-image Sandbox `w6096-walk-175754`
+      (`cd72011b-a69c-426e-89f8-f94eefccbe99`, `--isolation gvisor`,
+      `docker.io/library/alpine:3.21`), reached `state=running` at `17:59:57Z`
+      on `sandbox-cd72011b-a69c-426e-89f8-f94eefccbe99` (`podUid`
+      `a20251c4-ee8f-4d41-9b6f-9b12ba37431c`) with initial `cw __hosted-daemon`
+      PID `4` and `restarted_at`/`restart_cause`/`error_code`/`error_reason`
+      all `null`.
+    - Killed `cw __hosted-daemon` in place (`kill -KILL 4`) at `18:00:02Z`. The
+      custom-image supervisor restarted `cw __hosted-daemon` in place as PID
+      `46` inside the same Pod (`podUid` unchanged:
+      `a20251c4-ee8f-4d41-9b6f-9b12ba37431c`), and orchestration recorded
+      `daemon_restarted` at `18:00:04Z`: `cw --cloud ls` printed `!
+      w6096-walk-175754 restarted on its own just now: the environment daemon
+      restarted. Programs that were running stopped.` and `-> cw info
+      w6096-walk-175754`; `cw --cloud info` printed `Restarted: 16 Dec 19:00
+      (just now) on its own: the environment daemon restarted. Files are safe;
+      programs that were running stopped.` and `Notice: Restarted at 18:00 UTC
+      after the environment daemon restarted. Running processes were lost.`;
+      JSON carried `"error_code": "sandbox_restarted"`, `"restart_cause":
+      "daemon_restarted"`, and `"restarted_at": "2026-12-16T18:00:04Z"`.
+    - Planned `cw --cloud stop` + `cw --cloud start` returned `state=running`
+      with `restarted_at`, `restart_cause`, `error_code`, and `error_reason`
+      all cleared to `null`. Removed `w6096-walk-175754` by exact name and
+      verified 0 leftover scratch Sandboxes/Pods.
   - Dev, 2026-12-16, post-`#7972` delivery walk (`#6105`): Dev ran source
     `a48a59a39c8ada0022fb1b89df877cfe9400feb9` (`codewire/deploy` `06fef44439`,
     `services` `sha256:17277caa1d33`, `dashboard` `sha256:58f8d25d517d`), with
