@@ -355,7 +355,9 @@ cw credentials --cloud --profile=work set ssh work-ssh
 ```
 
 There is no `github` slot: the account's GitHub connection is part of every
-profile, and `set github` is refused. `claude` is accepted as a CLI input alias
+profile, and `set github` is refused
+([Putting a credential in profiles](#putting-a-credential-in-profiles-not-yet-built-4929-4944-5480)
+says what it tells someone who has only GitHub). `claude` is accepted as a CLI input alias
 for the canonical `anthropic` profile slot (`set claude`, `unset claude`); the
 stored and wire slot name stays `anthropic`, preserving the single-slot guard
 across Claude sign-in, Claude token, and Anthropic API key (#6820).
@@ -503,6 +505,182 @@ omitting `--expires-at` clears the hard expiry. The CLI explains that before
 asking for the key. A stale identity revision or renamed record cannot be
 silently overwritten. OAuth reconnect and automatic refresh remain separate
 operations; automatic refresh never reactivates a revoked identity.
+
+#### Putting a credential in profiles (not yet built: #4929, #4944, #5480)
+
+Written before the code. Both placements behave the same through one
+implementation, `guided_credentials.rs` (#4717 C2), and only the store
+differs. The wording is the approved credentials screens' (owner,
+2026-11-15): screen 6, "Which profiles may use it", is the profile question,
+and screen 7 shows GitHub's profiles as `every profile`. Two choices wait
+for the owner, each marked with an HTML comment: `--replace`, and one name
+for the Claude entry.
+
+A profile holds one credential per entry. The entries are named for the tool
+that uses them (#4944), each with one line:
+
+| Entry | What it is for | What it takes | `set` name |
+| --- | --- | --- | --- |
+| Claude Code | Claude Code and other tools that call the Anthropic API | a Claude (sign-in), a Claude (token) or an Anthropic API key | `anthropic`, or `claude` |
+| Codex | the `codex` command | a Codex sign-in or an OpenAI API key | `codex` |
+| OpenAI API | your own code and other tools that call the OpenAI API | an OpenAI API key | `openai` |
+| SSH | `ssh` and Git over SSH | an SSH key | `ssh` |
+
+GitHub is not an entry: every profile includes the account's one GitHub
+connection.
+
+**Codex with an API key, and OpenAI API.** Both take an OpenAI API key; they
+differ in which programs use it. In Codex, the key is what the `codex` command
+in the environment uses, through the Codex home Codewire writes
+(`CODEX_HOME`); other programs don't see it. In OpenAI API, it is what every
+other program uses, through `OPENAI_API_KEY` and `OPENAI_BASE_URL`, and
+`codex` doesn't read it. A Codex sign-in fits only Codex. One API key may be
+in both entries of a profile. The which-entry question and the dashboard's
+two fields each say this in their one line.
+
+**`use`.** `cw credentials --local|--cloud --profile P use NAME` puts the
+credential NAME (or `PROVIDER/NAME`, `name:NAME`, `id:UUID`) in profile P:
+
+- The entry comes from the credential's kind. Only an OpenAI API key fits
+  two. At a terminal, `use` asks which, one row each for Codex and OpenAI API
+  with their lines. Without a terminal, or with `--output json`, it changes
+  nothing and refuses: `"NAME" fits Codex and OpenAI API; choose one with set`,
+  `→ cw credentials --profile P set codex NAME`.
+- A profile P that doesn't exist is created with the credential, as a first
+  `set` is today (`✓ Created profile "P" with NAME`); the store's first
+  profile becomes its default.
+- An entry that already holds NAME is left as it is, and `use` says so and
+  exits 0: `"P" already uses NAME`.
+- An entry that holds another credential is never replaced silently. At a
+  terminal, `use` asks screen 6's question, `Replace OLD with NAME in profile
+  P? [y/N]`; no, Esc or end of input changes nothing ("Cancelled; nothing
+  was changed."). Without a terminal, or with `--output json`, it changes
+  nothing and refuses unless `--replace` is given:
+  <!-- owner's decision pending: --replace -->
+  `"P" uses OLD for ENTRY; nothing was changed`,
+  `→ cw credentials --profile P use NAME --replace`. `--replace` replaces
+  without asking, and is the only way a command replaces an entry without a
+  person's yes; `--yes` never does.
+- The result is one line on stdout: `✓ NAME is now in profile "P"`, or
+  after a replacement `✓ NAME replaced OLD in profile "P"`; then `→ cw create --profile P`, or `→ cw
+  create` when P is the default. Never only a revision number. On this
+  computer the next step names the local profile, `→ cw create --local
+  --profile local:P` or `→ cw create --local`, since a bare profile name in a
+  local create means the cloud's; screen 6 shows the cloud form. With `--output
+  json`, stdout holds only the profile, in `--profile P get --output json`'s
+  shape, with the same exit statuses as text.
+- The write names the revision `use` read, so a profile changed in between is
+  refused, never overwritten: `"P" changed meanwhile; nothing was changed`,
+  with `use` again as the next
+  step.
+
+**`set` stays for scripts.** `--profile P set ENTRY NAME` keeps the names
+`codex`, `openai`, `anthropic` and `ssh`, and takes `claude` as `anthropic`.
+It replaces only as `use` does: after the question at a terminal, or with
+`--replace`. Today `set` replaces silently, so this change to scripted use
+ships with a release note naming `--replace`.
+
+**The question after a connect** (#4929). After every `connect`, `add` and
+`generate` at an interactive terminal (GitHub's is below), and never under
+`--yes` or `--output json`, stderr shows screen 6 once the credential is
+saved:
+
+```text
+Which profiles may use n@example.com?
+A profile is the set of credentials a sandbox or VM may use. It holds one per provider.
+  [x] personal (default)   Claude: none yet
+› [x] work                 Claude: old-key, will be replaced
+  [ ] client-acme          Claude: none yet
+  [ ] Create a new profile…
+  ↑/↓ move · Space select · Enter confirm · Esc skip
+Replace old-key with n@example.com in profile work? [y/N] y
+✓ n@example.com is now in personal and work
+→ cw create --profile work
+```
+
+- The rows are the profiles in the store the credential was saved in,
+  default first, then "Create a new profile…". Only the default starts
+  selected, and none does in a local store without a default. In the cloud
+  they are only the profiles this credential may go in under the existing
+  owner rules, so an organization's profile appears only where those rules
+  allow it. A profile the store still refuses on ownership is reported like
+  any other that didn't change; the store enforces the rule either way.
+- Each row says what the profile's entry holds now: `ENTRY: none yet`, `ENTRY:
+  OLD, will be replaced` on a selected row, `ENTRY: OLD` on an unselected one, and `ENTRY: already uses it` on a
+  profile that holds this credential, shown selected; the question only
+  adds, so clearing that row removes nothing (`--profile P unset ENTRY`
+  does). ENTRY is the screen's `Claude` for the Claude Code entry
+  <!-- owner's decision pending: one name for the Claude entry -->, and
+  `Codex`, `OpenAI API` or `SSH` for the others. An OpenAI API key first gets
+  the which-entry question.
+- "Create a new profile…" asks once for a name under the profile name rules
+  (`New profile name >`), and that profile is
+  created with the credential.
+- Each selected profile whose entry holds another credential gets the replace
+  question; no leaves that profile as it was and the others go ahead.
+- The result names every profile that changed (`personal and work`; three or
+  more as `a, b and c`). The next step names a chosen profile other than the
+  default, or is `→ cw create` when only the default was chosen.
+- Esc, or Enter with nothing selected, changes no profile and keeps the
+  credential: `Not in a profile yet.`, `→ cw
+  credentials --profile PROFILE use NAME`, with the default's name for
+  PROFILE when there is one.
+- Without a terminal, with `--yes` or with `--output json` the question isn't
+  asked and no profile changes; text output ends with that same `→` line,
+  unless the credential is already in a profile (a reconnect keeps its
+  profiles).
+- Each profile is written on its own, with the revision the question read.
+  A profile that fails or changed in between is left as it was; the command
+  says the credential was saved, names the profiles that changed and the one
+  that didn't, and exits non-zero.
+
+**Profile first in the guided flow** (#4944). `cw credentials use` or `set`
+at a terminal, missing the profile or the credential, asks the profile first
+(the profiles, default first, then "Create a new profile…"), then the
+credentials that fit, each with its kind and its entry, then the which-entry
+and replace questions where they apply. GitHub isn't listed. With nothing
+that fits, it says so with screen 1's next step, `→ cw credentials connect`.
+The configuration editor's "Set up a profile" is this flow. Its prompts
+are `Which profile?` and `Which credential
+should P use?`; today's "Which provider should this profile use?" and "Choose
+a compatible credential" go.
+
+**A profile with only GitHub** (#5480). Every profile includes the GitHub
+connection and both stores accept a profile with no entries, so a profile
+with only GitHub can create a Sandbox from `git@github.com:…`
+([initial checkout](#dashboard-github-connection-and-repositories)). The CLI
+makes one, and says how:
+
+- `connect github` at a terminal, with no profile in that store, shows
+  screen 6 with the one row "Create a new profile…"; the profile is created
+  with no entries and becomes the default (`✓ octocat is now in personal`,
+  `→ cw create`). With a profile already, nothing is asked:
+  `Every profile includes your GitHub connection.`
+- `--profile P use NAME` on the GitHub connection creates P with no entries
+  (`✓ Created profile "P" with NAME`). On an existing P it changes nothing
+  and exits 0: `"P" already includes GitHub, as every profile does`.
+- In the guided flow, a new profile's credential list ends with
+  `Only GitHub for now`, which creates it
+  with no entries.
+- Without a terminal and with no profile, `connect github` ends with `→ cw
+  credentials --profile PROFILE use NAME`.
+- `set github` stays refused, and says what to do with only GitHub:
+  `GitHub is already in every profile; to make a profile with only GitHub:`,
+  `→ cw credentials --profile P use NAME` with the P and NAME given, or `→
+  cw credentials connect github` when there is no connection. `unset github`
+  keeps today's refusal.
+
+**The dashboard** matches it in Settings → Credentials. After adding a
+credential it asks screen 8's "Which profiles may use it?": every profile,
+only the default checked, "Create a new profile…", what each profile's entry
+holds now, and a confirmation naming the credential a choice replaces (#4929).
+Its profile dialogs name the entries Claude Code, Codex, OpenAI API and SSH
+with their lines, choose the entry from a credential's kind, asking only for
+an OpenAI API key, and show GitHub as included in every profile (#4944). A
+profile it creates with no entries says that it includes GitHub (#5480). Only
+screen 8's content is approved; every other dashboard word and the layout
+need the owner's look and "land it" before they ship.
+<!-- dashboard text beyond screen 8: a preview for "land it" -->
 
 #### Credential names (#4928)
 

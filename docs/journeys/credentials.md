@@ -66,6 +66,8 @@ observed**.
 | `cred-host-bound-header` | observed, 2026-12-07, main `7d265ac37f` (#7270 enrollment refusals, delete-in-use gate, zero-canary guest scan) and main `58b0645b63` (#7294, isolated Linux KVM Cloud Hypervisor v54 `file` store with `58b0645b63` `seed=14` initramfs `sha256=194b2334d593a56a`): `add bound`, `list --output json` (0 canary bytes), forge pair selection (`walk-header` + `walk-basic` on `echo-walk.codewire-dev.sh`, `walk-second` on `httpbin.org`), bound-only VM boot (`walk5043-live`), guest projection (`vt_cwp1_` 51 chars, `cwp1_` 48 chars, `SSL_CERT_DIR=/etc/ssl/certs:/run/codewire-host/egress-ca.d`, `/run/codewire-host/ca-certificates.crt`), front-door leaf cert (`issuer=CN = Codewire environment egress CA`), header Bearer swap (`request_id=f9c7f694956c49cd99079e6f1c6bfc44`) + `/echo` redaction (`7e9248f7a136459a8bdf05a31999f231`), second-host `X-Api-Key`/`none` swap + redaction (`httpbin.org`, `200`, 0 canary bytes), cross-host and wrong-header refusals (`403 credential_not_bound_to_host`, `403 placeholder_outside_binding`), unbound `example.com` passthrough (`200`), in-place rotation (`b5e0730b157548f2a5074296fb1b75c9`), live revocation (`403 credential_revoked`), and clean teardown (`envs=[]`, `creds=[]`, 0 loaded units) | not yet observed | observed on Dev, 2026-12-06, Dev source `fd382e303a` (`codewire/deploy` `8354a0024a`, `promote-dev` #99237, carrying #7166, #7230, #7251; `cw 0.1.0` from `d527f7bb68`), via `with-dev-personal-walk.sh` (run `walk5043-20261206165348-0a35b6`): enrollment refusals, `add bound`, `list --output json` metadata (zero canary bytes), forge pair selection and duplicate-host refusal, Sandbox create (`1.2s`), guest projection (`vt_cwp1_` 51 chars, `cwp1_` 48 chars, `SSL_CERT_DIR`), front-door leaf cert, header Bearer swap (`request_id=40070ade097f438cae39e3a2c0b8e82b`) + `/echo` redaction (`cec39ab1764243bea139e5867edb13aa`), unbound host passthrough (placeholder only), all 10 runtime refusals (`credential_not_bound_to_host`, `placeholder_outside_binding`, `credential_conflict`, `selected_credential_only`), in-place rotation (`1871bf3e7de542b39859819730069e5a`), revocation (`403 credential_revoked`), and zero-canary scan passed with 0 leftovers; `locked` network policy, org-admin gate, and macOS local VMs not yet observed |
 | `cred-host-bound-basic-git` | partly observed, 2026-12-07, main `58b0645b63` (#7294, isolated Linux KVM Cloud Hypervisor v54 `file` store with `58b0645b63` `seed=14` initramfs `sha256=194b2334d593a56a`): `add bound --basic --username walk-git-bot`, forge pair beside `header` on `echo-walk.codewire-dev.sh`, guest Git credential helper + `http.https://echo-walk.codewire-dev.sh/.sslcainfo=/run/codewire-host/ca-certificates.crt` (no `insteadOf`, `git credential fill` returns `walk-git-bot` + 48-char `cwp1_` placeholder on forge host and empty on `httpbin.org`), Basic swap (`request_id=f5b6d3d82fb04884b8bc6de0187c1f2f`) + `/echo` redaction (`546a01fde0d84641bb3c396852f5d717`), cross-host and cross-presentation refusals (`403 credential_not_bound_to_host`, `403 placeholder_outside_binding`), live revocation of last active bound credential on host (`403 credential_revoked`), and clean teardown (`envs=[]`, `creds=[]`, 0 loaded units); live `git clone` against a non-GitHub forge not yet observed | not yet observed | partly observed on Dev, 2026-12-06, Dev source `fd382e303a` (`codewire/deploy` `8354a0024a`, `promote-dev` #99237, carrying #7166, #7230, #7251; `cw 0.1.0` from `d527f7bb68`), via `with-dev-personal-walk.sh` (run `walk5043-20261206165348-0a35b6`): `add bound --basic --username walk-git-bot`, forge pair beside `header` on `echo-walk.codewire-dev.sh`, Sandbox Git credential helper + `http.<host>/.sslCAInfo` (no `insteadOf`, unbound host empty), Basic swap (`request_id=fc5b1d546ebd401cab8a5cf7f22fe6c9`) + `/echo` redaction (`0e4b45f6767b4aa5aae4e66d4d2f3ad9`), cross-host and cross-presentation refusals (`credential_not_bound_to_host`, `placeholder_outside_binding`), revocation staying `403 credential_revoked` past `WATCH_INTERVAL` (4s) after revoking the last active credential on the host (#7251), and zero-canary scan passed with 0 leftovers; live `git clone` against a non-GitHub forge and macOS local VMs not yet observed |
 | `cred-first-run` | observed, main at `1b6dcccbf7` (#7150 `d2b77ca471`), 2026-12-06 (#4937): fresh scratch `HOME` signed-out and isolated local `file`-store flows (steps 1–7, PTY store picker, `--output json`, piped, `NO_COLOR=1`, and `TERM=dumb` ANSI-free) | not yet observed | observed on Dev, 2026-12-06, `cw` from main at `1b6dcccbf7` (#7150 `d2b77ca471`), via `scripts/runtime/dev/with-dev-personal-walk.sh` (empty cloud as `invitee` and populated cloud + synthetic CRUD as `personal-walk`, steps 1–2 and 5–7, #4937) |
+| `cred-profile-choice` | not yet observed (#4929, #4944) | not yet observed (#4929, #4944) | not yet observed (#4929, #4944) |
+| `cred-github-only` | not yet observed (#5480) | not yet observed (#5480) | not yet observed (#5480) |
 
 ## Before the walk
 
@@ -227,7 +229,9 @@ only what differs.
    Expect the credential with its provider, kind, status `active` and, where
    the provider gives one, an account hint.
 3. **Profile:** `cw credentials --local|--cloud --profile P set SLOT NAME`,
-   then `--profile P get`. Expect the slot to name the credential.
+   then `--profile P get`. Expect the slot to name the credential. Once
+   #4944 lands, `--profile P use NAME` does the same without the slot, and
+   the question after the enrol step is section 18's. Not yet observed.
 4. **Use:** a local VM created with `cw create --local --profile local:P …`,
    or a hosted Sandbox created with `cw create --cloud --profile P …`, then
    the section's check inside the environment. When one of P's credentials
@@ -370,7 +374,8 @@ only what differs.
   connect says "GitHub was not approved in time; no platform credential was
   stored; connect again for a new code" (#6535). Not yet observed.
 - **Profile:** every profile includes the one GitHub connection; `set github`
-  is refused.
+  is refused. A profile with only GitHub is section 19 (#5480; not yet
+  observed).
 - **Use:** `git clone` of a private repository the connection can read, inside
   the environment, through the broker's GitHub route. Expect the clone to
   succeed, with no GitHub token in the environment or on its disk.
@@ -1448,7 +1453,7 @@ dashboard's half.
       (`cli_sign_in_ended=true`, `browser_sessions_ended=1`).
   - macOS local CLI: not yet observed.
 
-## 15. `cred-pickers`: what each guided picker offers
+## 16. `cred-pickers`: what each guided picker offers
 
 Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
 #5446 (the rule and its test), #4717 (the approved credentials screens).
@@ -1559,7 +1564,7 @@ Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
     (`cli_sign_in_ended=true`).
   - Not yet observed: a completed sign-in through the picker and a Mac.
 
-## 16. `cred-github-notice`: GitHub's pending permissions, on the dashboard's Credentials page
+## 17. `cred-github-notice`: GitHub's pending permissions, on the dashboard's Credentials page
 
 The dashboard's Credentials page tells a person whose GitHub connection has not
 yet accepted Codewire's updated permissions (#2712). The notice used to be part
@@ -2658,3 +2663,167 @@ Hosted (#7159, #7166, #7230, #7251) and local (#7270, #7294) paths shipped
       units`.
   - **Not yet observed:** live `git clone` of a private repository against a
     non-GitHub forge over HTTPS and macOS local VM.
+
+## 24. `cred-profile-choice`: choose the profiles that use a credential
+
+Issues: #4929 and #4944. The rules are in
+`docs/dev/SECRETS-AND-CREDENTIALS.md`, "Putting a credential in profiles";
+the question is screen 6 of the approved credentials screens (owner,
+2026-11-15). Written before the code; every step is not yet observed.
+
+- **Entry points:** the question after `cw credentials --local|--cloud
+  connect`, `add` and `generate` at a terminal; `cw credentials
+  --PLACEMENT --profile P use NAME`; `--profile P set ENTRY NAME` where the
+  entry holds another credential; `cw credentials use` with nothing else
+  given; the configuration editor's "Set up a profile"; the dashboard's
+  question after adding a credential, and its profile dialogs.
+- **States to exercise:**
+  - no profile, one (the default) and several;
+  - "Create a new profile…" chosen;
+  - a chosen profile whose entry holds another credential, answered yes,
+    and answered no;
+  - Esc, and Enter with nothing selected;
+  - no terminal, `--yes` and `--output json`;
+  - an OpenAI API key, which fits Codex and OpenAI API;
+  - `use` on a missing profile, on a profile that already uses the
+    credential, and replacing without a terminal, with and without
+    `--replace`;
+  - `set claude`;
+  - a profile changed between the question and the write.
+- **Driving it:** the throwaway `HOME` and private store of
+  [Before the walk](#before-the-walk), synthetic API keys typed at the
+  hidden prompt in a pty, and names starting `walk-profile-`. For each
+  placement:
+  1. `cw credentials --PLACEMENT add anthropic --name walk-profile-a` at a
+     pty, in a store with no profile: choose "Create a new profile…" and
+     name it `walk-profile-personal`.
+  2. `cw credentials --PLACEMENT --profile walk-profile-work use
+     walk-profile-a`.
+  3. `add anthropic --name walk-profile-b` at a pty: select both profiles,
+     answer `y` for `walk-profile-work` and `N` for
+     `walk-profile-personal`.
+  4. `--profile walk-profile-personal use walk-profile-b < /dev/null`, then
+     the same with `--replace`.
+  5. `--profile walk-profile-personal use walk-profile-b` again.
+  6. `add openai --name walk-profile-k` at a pty; then `--profile
+     walk-profile-work use walk-profile-k < /dev/null`.
+  7. `--profile walk-profile-work set claude walk-profile-a < /dev/null`,
+     then with `--replace`.
+  8. `add anthropic --name walk-profile-c` with the key from stdin, and
+     again at a pty with `--output json`; at a pty once more, pressing Esc.
+  9. `cw credentials --PLACEMENT use` at a pty with nothing else given.
+  10. `--profile walk-profile-work use walk-profile-a --output json`.
+  11. In the dashboard, add a synthetic key and answer its question; open a
+      profile's dialog.
+- **Proof:**
+  - step 1: the question reads as screen 6, with the one row "Create a new
+    profile…" and none selected; the result is `✓ walk-profile-a is now in
+    walk-profile-personal` and `→ cw create` (on this computer, `→ cw create
+    --local`); `profiles list` shows
+    `walk-profile-personal` as the default;
+  - step 2: `✓ Created profile "walk-profile-work" with walk-profile-a`;
+  - step 3: `walk-profile-personal (default)` starts selected and reads
+    `Claude: walk-profile-a, will be replaced`; `walk-profile-work` reads
+    `Claude: walk-profile-a` until selected; the replace question names
+    each profile; the result names only `walk-profile-work`, and
+    `--profile walk-profile-personal get` still shows `walk-profile-a`;
+  - step 4: refused, naming `--replace`, and nothing changed; with it,
+    `✓ walk-profile-b replaced walk-profile-a in profile
+    "walk-profile-personal"`;
+  - step 5: says the profile already uses it, exits 0, no new revision;
+  - step 6: the which-entry question with one line each for Codex and
+    OpenAI API; piped, refused, with `→ cw credentials --profile
+    walk-profile-work set codex walk-profile-k`;
+  - step 7: `claude` acts as `anthropic`: refused without `--replace`,
+    replaced with it;
+  - step 8: from stdin and with `--output json`, no question, no profile
+    changed, and text output ends with `→ cw credentials --profile
+    walk-profile-personal use walk-profile-c`; JSON stdout holds only the
+    credential; Esc says it isn't in a profile yet, with the same `→` line;
+  - step 9: the profile is asked first, then only the credentials that fit,
+    with their kind and entry; GitHub isn't offered;
+  - step 10: stdout is only the profile, in `--profile P get --output json`'s
+    shape;
+  - step 11: the dashboard question lists every profile with only the
+    default checked, what each entry holds, and a confirmation before a
+    replacement; the dialog names Claude Code, Codex, OpenAI API and SSH;
+  - in every step, no line says only "updated to revision N", and the
+    words are the glossary's.
+- **Gotchas:**
+  - a key piped on stdin means no terminal, so step 8's first half shows no
+    question; the question needs a pty;
+  - the question is on stderr and the result line on stdout: capture both;
+  - a profile changed by another command between the question and the
+    write is refused, never overwritten; drive it with a second
+    `--replace` from another shell while the question is open;
+  - restore the account's default profile afterwards, as
+    [Before the walk](#before-the-walk) says.
+- **Observed:** not yet observed.
+
+## 25. `cred-github-only`: a profile with only GitHub
+
+Issue: #5480. The rules are in `docs/dev/SECRETS-AND-CREDENTIALS.md`,
+"Putting a credential in profiles" ("A profile with only GitHub"). Written
+before the code; every step is not yet observed.
+
+- **Entry points:** `cw credentials --local|--cloud connect github`;
+  `--profile P use NAME` on the GitHub connection; the guided flow's
+  `Only GitHub for now`; `--profile P set github NAME`; `cw create` from
+  `git@github.com:OWNER/REPO` with that profile; the dashboard's Create
+  profile.
+- **States to exercise:**
+  - no profile yet, at a terminal and without one;
+  - a profile already in the store;
+  - `use` on a missing profile and on an existing one;
+  - `set github`, with a GitHub connection and without one;
+  - a local VM whose network policy doesn't allow GitHub (#4926).
+- **Driving it:** a store whose only credential is GitHub: locally, the
+  throwaway `HOME` and private store of [Before the walk](#before-the-walk);
+  in the cloud, an account on Dev holding only a GitHub connection, not the
+  owner's, which holds more. The device code is approved by a person, once
+  per placement. A private repository the connection can read. Names start
+  `walk-gh-`.
+  1. `cw credentials --PLACEMENT --profile walk-gh-x set github walk-gh`
+     before connecting.
+  2. `cw credentials --PLACEMENT connect github --name walk-gh` at a pty:
+     choose "Create a new profile…", name it `walk-gh-only`.
+  3. `cw credentials --PLACEMENT profiles list` and `--profile walk-gh-only
+     get`.
+  4. `cw create --PLACEMENT --profile walk-gh-only --name walk-gh-env
+     git@github.com:OWNER/REPO` (locally, `--profile local:walk-gh-only`),
+     then `git fetch` in the checkout inside the environment.
+  5. `--profile walk-gh-two use walk-gh`, twice.
+  6. `--profile walk-gh-two set github walk-gh`.
+  7. `cw credentials --PLACEMENT connect github --name walk-gh --yes` (a
+     reconnect) with a profile in the store.
+  8. In a second throwaway `HOME`, `connect github` with stdout and stderr
+     piped and no profile.
+  9. In the dashboard, Create profile with no credential.
+- **Proof:**
+  - step 1: refused with `→ cw credentials connect github`;
+  - step 2: the question has the one row "Create a new profile…"; the
+    result is `✓ walk-gh is now in walk-gh-only` and `→ cw create` (on this
+    computer, `→ cw create --local`);
+  - step 3: `walk-gh-only` is the default and has no entries; `get` shows
+    the GitHub connection included;
+  - step 4: the private repository is cloned through the GitHub connection,
+    and `fetch` works; no GitHub token is in the environment;
+  - step 5: first `✓ Created profile "walk-gh-two" with walk-gh`, then that
+    it already includes GitHub, exit 0, nothing changed;
+  - step 6: refused, saying what to do when GitHub is all you have, with
+    `→ cw credentials --profile walk-gh-two use walk-gh`;
+  - step 7: no question; one line that every profile includes the GitHub
+    connection;
+  - step 8: no question, and the output ends with `→ cw credentials
+    --profile PROFILE use walk-gh`;
+  - step 9: the profile is made and says it includes GitHub;
+  - in both placements, the same words.
+- **Gotchas:**
+  - a local VM's policy must allow `github.com` and `api.github.com`, or
+    the GitHub route refuses with `network_policy_refuses_github`, which
+    says nothing about the profile;
+  - a hosted walk on the owner's account proves nothing here: it holds
+    other credentials;
+  - delete the walk's environment and profiles, and disconnect the GitHub
+    connection only if the walk made it.
+- **Observed:** not yet observed.

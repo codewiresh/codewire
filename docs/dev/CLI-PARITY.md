@@ -161,6 +161,10 @@ reconnect, show the provider step and print the result in their own way.
 | `--profile P set SLOT NAME` | Creates the profile on first set. Prints `Local access profile "P" updated to revision N.` | Creates on first set. Prints the profile: ID, `platform:user/P`, revision, then one line per slot, always including `github account connection` | **Gap C1** |
 | `set` a credential of the wrong kind | "this provider identity/capability has no supported runtime adapter" | Same (shared check) | same |
 | `set github`, `unset github` | "every profile includes your one GitHub connection; …" | Same (shared) | same |
+| `--profile P use NAME` (#4944) | Not built: the entry comes from the credential's kind, asking only for an OpenAI API key; a missing P is created; GitHub creates P with no entries | Same, one implementation | not yet built; spec in `docs/dev/SECRETS-AND-CREDENTIALS.md`, "Putting a credential in profiles" |
+| Replacing a profile's entry (#4929) | `set` replaces silently | Same | **Gap**: asks at a terminal, otherwise refused without `--replace`, in `use`, `set` and the question after a connect |
+| The question after a connect (#4929) | "Use this credential in a profile?", then one profile | Same | **Gap**: screen 6 of the approved credentials screens, several profiles, in both |
+| A profile with only GitHub (#5480) | No CLI path: `set github` is refused and no command makes an empty profile | Same; the dashboard can make one | **Gap**: `connect github` offers one, and `use` makes one |
 | `unset` a slot the profile doesn't select | "local access profile "P" does not select slot ssh" | "platform profile does not select that capability slot" | **Gap C4** |
 | `--profile P get --revision N` | Shows that revision | Shows that revision | same |
 | `--profile P revisions` | Lists every revision | Refused: "platform history listing is not supported; use --profile=NAME get --revision REVISION" | **Gap C7** |
