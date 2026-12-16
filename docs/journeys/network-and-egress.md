@@ -55,7 +55,7 @@ separately.
 | `agent-switch-off` | #3999, #4002 | retired (#4002, #7272) | retired (#4002, #7272) | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
 | `agent-hosted` | #4001, #4002 | n/a | n/a | partly observed 2026-11-29 (Dev `5f93780a58`: `platform.claude.com:443` leaf and Claude Code managed refresh, #6197; live profile edit #6736), 2026-12-01 (Dev `609828ede5`: joined front-door 120 s idle end and recovery, #4963), and 2026-12-08 (Dev `77066b9dfb`, `codewire/deploy` `edf9feea`, `cw v0.4.63`: `hosted-interception-gate.sh` pass including post-#7272/#7296 `OPENAI_API_KEY` `cwp1_` placeholder with `OPENAI_BASE_URL` unset and `api.openai.com` TLS front-door swap, `cw exec`/`cw run` parity, user-owned login preservation across stop/start, and in-Sandbox shape scan exit 0; live real-token `claude -p`/`codex exec` turns not yet walked) | no command yet |
-| `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), and 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`) | not yet observed |
+| `hosted-enforcement` | #4000, #6111 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`), and 2026-12-16, Dev source `eaee81ed6c` (`codewire/deploy` `eeb2aa3c`, #6111: isolated scratch-Pod `lockdown_not_applied` refusal and recovery in `cw info` and dashboard Sandbox details, plus stopped `UNCONFIRMED`; running `UNCONFIRMED` not forced on shared Dev nodes) | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
 `policy-select` (select at create and update, and a live edit across two VMs).
@@ -3189,7 +3189,8 @@ Issue: #4000.
     details; on an egress refusal (`FAILED_CLOSED`), `cw info` shows
     `Egress: blocked: …` with the enforcement notice, and the dashboard shows
     a danger banner, a danger status line on the Sandboxes list and the
-    `Egress` row in Sandbox details (#6111; not yet observed); when the path
+    `Egress` row in Sandbox details (#6111; partly observed on Dev
+    2026-12-16, below); when the path
     is back it reconnects by itself and its status reads `ENFORCED` again;
   - a running Sandbox keeps its egress on its last policy through a
     control-plane outage; one started or reconnecting during the outage has
@@ -3369,3 +3370,45 @@ Issue: #4000.
       https://walk5565-probe.cwpreview.sh/` stayed refused immediately
       (`rc=6`, 46 ms). All scratch Sandboxes and custom policies were
       removed and verified absent.
+  - on Dev, 2026-12-16, Dev source `eaee81ed6c` (`codewire/deploy` `eeb2aa3c`,
+    including #7966 / `8082e0f0c2`), with `cw` built from `eaee81ed6c` via
+    `scripts/runtime/dev/with-dev-personal-walk.sh --browser-sessions 1`, for
+    #6111:
+    - **Baseline (`ENFORCED`):** scratch Sandbox `w6111-20261216104250`
+      (`ce141524-41b0-4ffe-b97c-f3a1a99a5330`, `--policy web --ttl 30m`)
+      showed `NetworkPolicy: web · enforced` and `Egress: enforced` in `cw
+      --cloud info`, and `<dt>Egress</dt><dd
+      data-sandbox-egress-status>Enforced</dd>` with `data-kind="none"` on the
+      live Dev dashboard Sandbox page.
+    - **Stopped (`UNCONFIRMED`):** after `cw --cloud stop`, `cw --cloud info`
+      showed `NetworkPolicy: web · unconfirmed`, `Egress: unconfirmed`, and
+      `Notice: We can't confirm network policy web is applied to this
+      environment right now.`; the live Dev dashboard Sandbox details showed
+      `<dt>Egress</dt><dd data-sandbox-egress-status>Unconfirmed</dd>` with no
+      outage banner.
+    - **Isolated egress refusal (`FAILED_CLOSED` / `lockdown_not_applied`):**
+      applied a scratch `NetworkPolicy`
+      (`walk-6111-lockdown-probe-20261216104250`) in `dev-sandboxes` selecting
+      only `codewire.sh/environment-id: ce141524-41b0-4ffe-b97c-f3a1a99a5330`,
+      `codewire.sh/type: workspace` (zero impact on other Sandboxes or shared
+      nodes), then started the Sandbox. Within 10 s `cw --cloud info` showed
+      `State: starting`, `NetworkPolicy: web · no egress: enforcement failed`,
+      `Egress: blocked: the platform's egress lockdown is not in place`, and
+      `Notice: Network policy web couldn't be confirmed as enforced: this
+      environment's outbound connections are refused until it is.` (and JSON
+      `egress_enforcement="failed_closed"`,
+      `egress_failure="lockdown_not_applied"`). The live Dev dashboard Sandbox
+      details showed `<dt>Egress</dt><dd data-sandbox-egress-status>Blocked:
+      platform egress lockdown is not in place</dd>`. Because a start-time
+      lockdown refusal keeps the Sandbox in `starting`, the workspace banner
+      stayed on `data-kind="setup"` rather than the `running`-only danger
+      banner (covered by SSR/unit tests for running `FAILED_CLOSED`).
+    - **Recovery & cleanup:** deleting
+      `walk-6111-lockdown-probe-20261216104250` returned the Sandbox to
+      `State: running` and `Egress: enforced` within 4 s in both `cw --cloud
+      info` and the live Dev dashboard (`<dt>Egress</dt><dd
+      data-sandbox-egress-status>Enforced</dd>`). Running `UNCONFIRMED`
+      (`cw-egress` down/disconnected on a node) was not forced on shared Dev
+      nodes and is verified by CLI and dashboard unit/SSR tests. The scratch
+      `NetworkPolicy` and scratch Sandbox were deleted by exact name and
+      verified absent.
