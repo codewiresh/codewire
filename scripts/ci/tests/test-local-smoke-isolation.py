@@ -463,6 +463,83 @@ class Runner(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(scratch.iterdir()), [])
 
+    def test_provider_requests_uses_intercepted_https_when_base_urls_are_unset(self):
+        scratch = scratch_directory(self, "smoke-provider-req-")
+        fake_bin = scratch / "bin"
+        fake_bin.mkdir()
+        calls_log = scratch / "curl.calls"
+        fake_curl = fake_bin / "curl"
+        fake_curl.write_text(
+            f"#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$*\" >>\"{calls_log}\"\n"
+            f"printf 'Codewire: test couldn'\"'\"'t be reached; try again.\\n' >/tmp/smoke-body\n"
+            f"printf '502'\n"
+        )
+        fake_curl.chmod(0o755)
+        log = scratch / "cw.log"
+        log.write_text("")
+        script = (
+            f'source "{self.RUNNER}"\n'
+            f'LOG="{log}"\n'
+            'CW=/usr/bin/true\n'
+            'smoke_cw() {\n'
+            '  # $1=CW $2=exec $3=--in $4=vm $5=-- $6=sh $7=-c $8=cmd\n'
+            '  shift 5\n'
+            '  "$@"\n'
+            '}\n'
+            'provider_requests smoke-provider-unresolved smoke-u\n'
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "ANTHROPIC_API_KEY": "placeholder-a",
+            "OPENAI_API_KEY": "placeholder-b",
+        }
+        env.pop("ANTHROPIC_BASE_URL", None)
+        env.pop("OPENAI_BASE_URL", None)
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = calls_log.read_text().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("x-api-key: placeholder-a", calls[0])
+        self.assertIn("https://api.anthropic.com/v1/models", calls[0])
+        self.assertIn("Authorization: Bearer placeholder-b", calls[1])
+        self.assertIn("https://api.openai.com/v1/models", calls[1])
+
+    def test_provider_requests_honors_legacy_base_urls_when_set(self):
+        scratch = scratch_directory(self, "smoke-provider-req-legacy-")
+        fake_bin = scratch / "bin"
+        fake_bin.mkdir()
+        calls_log = scratch / "curl.calls"
+        fake_curl = fake_bin / "curl"
+        fake_curl.write_text(
+            f"#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$*\" >>\"{calls_log}\"\n"
+            f"printf '502'\n"
+        )
+        fake_curl.chmod(0o755)
+        log = scratch / "cw.log"
+        log.write_text("")
+        script = (
+            f'source "{self.RUNNER}"\n'
+            f'LOG="{log}"\n'
+            'CW=/usr/bin/true\n'
+            'smoke_cw() { shift 5; "$@"; }\n'
+            'provider_requests smoke-provider-unresolved smoke-u\n'
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:38081/_codewire/anthropic",
+            "OPENAI_BASE_URL": "http://127.0.0.1:38081/_codewire/openai/v1",
+        }
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = calls_log.read_text().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("http://127.0.0.1:38081/_codewire/anthropic/v1/models", calls[0])
+        self.assertIn("http://127.0.0.1:38081/_codewire/openai/v1/models", calls[1])
+
 
 # The fake is raw before it shows the hint, because the runner types as soon
 # as it sees the hint: typed in the cooked terminal, the line's \r arrives as

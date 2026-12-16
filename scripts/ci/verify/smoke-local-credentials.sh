@@ -246,15 +246,20 @@ broker_ready_with() {
 }
 
 # One request on each provider's route from inside VM, as an agent's client
-# makes it: `ROUTE STATUS BODY` a line.
+# makes it: `ROUTE STATUS BODY` a line. With egress interception (#7272), the
+# guest sends its placeholder straight to the provider's HTTPS origin; older
+# cw binaries that still project *_BASE_URL keep using those routes.
 provider_requests() {
   # shellcheck disable=SC2016 # the guest's shell expands these
   step_cw "$1" exec --in "$2" -- sh -c '
-    for route in "anthropic $ANTHROPIC_BASE_URL/v1/models" "openai $OPENAI_BASE_URL/models"; do
-      set -- $route
-      printf "%s %s " "$1" "$(curl -sS -m 30 -o /tmp/smoke-body -w "%{http_code}" "$2")"
-      head -c 200 /tmp/smoke-body | tr "\n" " "; echo
-    done'
+    anthropic_url="${ANTHROPIC_BASE_URL:-https://api.anthropic.com}/v1/models"
+    openai_url="${OPENAI_BASE_URL:-https://api.openai.com/v1}/models"
+    rm -f /tmp/smoke-body
+    printf "anthropic %s " "$(curl -sS -m 30 -o /tmp/smoke-body -w "%{http_code}" -H "x-api-key: ${ANTHROPIC_API_KEY:-}" "$anthropic_url")"
+    if [ -f /tmp/smoke-body ]; then head -c 200 /tmp/smoke-body | tr "\n" " "; fi; echo
+    rm -f /tmp/smoke-body
+    printf "openai %s " "$(curl -sS -m 30 -o /tmp/smoke-body -w "%{http_code}" -H "Authorization: Bearer ${OPENAI_API_KEY:-}" "$openai_url")"
+    if [ -f /tmp/smoke-body ]; then head -c 200 /tmp/smoke-body | tr "\n" " "; fi; echo'
 }
 
 # A made-up API key in PROVIDER's shape, on stdout with no newline. It carries

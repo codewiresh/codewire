@@ -12,20 +12,20 @@ person walks are in [credentials.md](credentials.md). The format is in
 
 ## Where it stands
 
-Updated 2026-11-23. Every step not listed as observed is **not yet
+Updated 2026-12-16. Every step not listed as observed is **not yet
 observed**.
 
 | ID | Linux local VM | Run by |
 | --- | --- | --- |
-| `smoke-profile-after-create` | observed, v0.4.22, 2026-11-18 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-profile-after-create` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-credential-ssh` | not yet observed | no command yet (#5220) |
 | `smoke-credential-github` | not yet observed | no command yet (#5220) |
-| `smoke-credential-claude` | not yet observed | no command yet (#5220) |
+| `smoke-credential-claude` | observed, `main` at 6557aa7e8 + #5512/#5549, 2026-11-20 (by hand, #5374) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
 | `smoke-credential-codex` | not yet observed | no command yet (#5220) |
-| `smoke-attach-restart` | observed, v0.4.22, 2026-11-18 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-attach-restart` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-upgrade` | authority left running: observed, v0.4.31 over v0.4.21, 2026-11-23; the other two cases not yet observed | `scripts/ci/verify/smoke-local-credentials.sh --previous-cw` (authority left running only) |
-| `smoke-proxy-down` | observed, `main` at 1250f23ed, 2026-11-18 (by hand); the readable refusal (#5359) with a development build of its change, 2026-11-23 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
-| `smoke-provider-unresolved` | observed, `main` at 4cae0f601, 2026-11-18 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-proxy-down` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-provider-unresolved` | observed, v0.4.80, 2026-12-16 (by hand, intercepted HTTPS) | `scripts/ci/verify/smoke-local-credentials.sh` |
 
 ## Before the walk
 
@@ -334,4 +334,13 @@ where one provider's lookup getting no answer failed the whole create.
   `ok smoke-profile-after-create`, and left nothing on the host. The same
   command with the released v0.4.22 fails this step at the create, in
   `cw`'s words: `create_failed`, "the local VM runtime gave no cause". That
-  is the failure #5286 fixed. Not yet run in CI (#5220).
+  is the failure #5286 fixed. Re-observed on v0.4.80 (2026-12-16, by hand on
+  a Linux KVM host): after #7272 retired `ANTHROPIC_BASE_URL` and
+  `OPENAI_BASE_URL`, `smoke-local-credentials.sh` failed at this step with
+  `curl: (3) URL rejected: No host part in the URL`; after updating
+  `provider_requests` to send intercepted HTTPS requests with placeholder
+  headers (`https://api.anthropic.com/v1/models` and
+  `https://api.openai.com/v1/models`), all four steps
+  (`smoke-provider-unresolved`, `smoke-profile-after-create`,
+  `smoke-attach-restart`, `smoke-proxy-down`) printed `ok` in 4m51s and left
+  nothing on the host. Not yet run in CI (#5220).
