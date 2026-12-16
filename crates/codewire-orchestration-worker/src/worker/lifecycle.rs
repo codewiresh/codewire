@@ -188,19 +188,20 @@ async fn reconcile_running_runtime_identity(
         true,
     )
     .await?;
-    if restarted {
+    if let Some(cause) = restarted {
         // Infra's unplanned-restart alert matches this line's text
         // (docs/CONFIGURATION.md, "Unplanned restarts"). It comes first, so
         // the alert fires even when the record below fails.
         tracing::warn!(
             environment_id = environment.id,
             reason = "workspace bootstrap is stale",
+            restart_cause = cause.as_str(),
             "running bootstrap check: running sandbox's runtime was restarted"
         );
         // Nobody asked for this restart: its user and the organization's
-        // owners are told (#5997).
+        // owners are told (#5997, #6105).
         Service::for_activity(ctx.pool.clone(), authority.clone())
-            .mark_restarted(&environment.id, RestartCause::ConfigurationChanged)
+            .mark_restarted(&environment.id, cause)
             .await?;
     } else if pod_replaced
         && Service::for_activity(ctx.pool.clone(), authority.clone())

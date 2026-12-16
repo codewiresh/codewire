@@ -15,8 +15,9 @@ pub(crate) struct UnplannedRestart {
     /// the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) restarted_at: Option<String>,
-    /// Why: `pod_failed`, `runtime_replaced`, `node_lost` or
-    /// `configuration_changed`.
+    /// Why: `pod_failed`, `runtime_replaced`, `node_lost`,
+    /// `configuration_changed`, `platform_release`, `platform_restart`,
+    /// `connection_changed` or `daemon_restarted`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) restart_cause: Option<String>,
 }
@@ -106,6 +107,10 @@ fn cause_clause(cause: Option<&str>) -> String {
         Some("runtime_replaced") => "its runtime was replaced",
         Some("node_lost") => "the machine it ran on stopped responding, so it moved to another",
         Some("configuration_changed") => "its credentials or settings changed",
+        Some("platform_release") => "a platform release updated its runtime",
+        Some("platform_restart") => "the platform restarted it",
+        Some("connection_changed") => "a connection changed",
+        Some("daemon_restarted") => "the environment daemon restarted",
         _ => return String::new(),
     };
     format!(": {words}")

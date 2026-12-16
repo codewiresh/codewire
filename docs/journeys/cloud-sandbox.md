@@ -1345,8 +1345,10 @@ never saw (#5950). Builds on #3772's restart notice
 - **Entry points:** `cw ls` and `cw info SANDBOX`, their `--output json`, the
   SDKs' environment fields, and the email to the organization's owners.
 - **States to exercise:**
-  - each cause: `pod_failed`, `runtime_replaced`, `node_lost` and
-    `configuration_changed`;
+  - each cause: `pod_failed`, `runtime_replaced`, `node_lost`,
+    `configuration_changed`, `platform_release`, `platform_restart`,
+    `connection_changed` and `daemon_restarted` (not yet observed live for the
+    four causes added by #6105);
   - a restart whose first recovery is refused and a later one succeeds, which
     records the first cause once it runs again, a member's start included
     (the owner's Dev Sandboxes on 2026-11-23 recorded nothing; #6059);

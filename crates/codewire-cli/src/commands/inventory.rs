@@ -2439,6 +2439,68 @@ mod tests {
         );
         assert_eq!(text.matches("cw info").count(), 1, "{text}");
 
+        // Every known cause has its own `cw ls` note text, and release,
+        // platform, connection, and daemon causes never blame credentials or
+        // settings (#6105).
+        for (cause, phrase, loss) in [
+            (
+                "pod_failed",
+                "it stopped unexpectedly",
+                "Programs that were running stopped.",
+            ),
+            (
+                "runtime_replaced",
+                "its runtime was replaced",
+                "Programs that were running stopped.",
+            ),
+            (
+                "node_lost",
+                "the machine it ran on stopped responding, so it moved to another",
+                "Its workspace disk and running programs were lost.",
+            ),
+            (
+                "configuration_changed",
+                "its credentials or settings changed",
+                "Programs that were running stopped.",
+            ),
+            (
+                "platform_release",
+                "a platform release updated its runtime",
+                "Programs that were running stopped.",
+            ),
+            (
+                "platform_restart",
+                "the platform restarted it",
+                "Programs that were running stopped.",
+            ),
+            (
+                "connection_changed",
+                "a connection changed",
+                "Programs that were running stopped.",
+            ),
+            (
+                "daemon_restarted",
+                "the environment daemon restarted",
+                "Programs that were running stopped.",
+            ),
+        ] {
+            let entry = restarted("app", "2026-11-22T13:55:00Z", cause);
+            let single = [row(&entry, Some(0), NetworkRef::NotAttached)];
+            let rendered = format_environment_inventory_at(&single, None, &[], PLAIN, now);
+            assert!(
+                rendered.contains(&format!(
+                    "! app restarted on its own 5 min ago: {phrase}. {loss}\n"
+                )),
+                "{cause}: {rendered}"
+            );
+            if cause != "configuration_changed" {
+                assert!(
+                    !rendered.contains("credentials or settings"),
+                    "{cause} must not blame credentials or settings: {rendered}"
+                );
+            }
+        }
+
         // Piped text carries no escapes; at a terminal `!` is the attention status.
         let colored = format_environment_inventory_at(
             &rows,

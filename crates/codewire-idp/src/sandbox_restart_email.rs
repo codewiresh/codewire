@@ -2,7 +2,8 @@
 //!
 //! Orchestration's lifecycle service inserts one `sandbox_restart_notices` row
 //! whenever it records an unplanned restart (`pod_failed`, `runtime_replaced`,
-//! `node_lost`, or `configuration_changed`). Because `codewire-idp` holds the
+//! `node_lost`, `configuration_changed`, `platform_release`,
+//! `platform_restart`, `connection_changed`, or `daemon_restarted`). Because `codewire-idp` holds the
 //! transactional-email credentials, every replica runs [`spawn`], which makes
 //! a [`run_pass`] every [`POLL_INTERVAL`].
 //!
@@ -69,6 +70,10 @@ pub enum RestartCause {
     RuntimeReplaced,
     NodeLost,
     ConfigurationChanged,
+    PlatformRelease,
+    PlatformRestart,
+    ConnectionChanged,
+    DaemonRestarted,
 }
 
 impl RestartCause {
@@ -78,17 +83,25 @@ impl RestartCause {
             "runtime_replaced" => Some(Self::RuntimeReplaced),
             "node_lost" => Some(Self::NodeLost),
             "configuration_changed" => Some(Self::ConfigurationChanged),
+            "platform_release" => Some(Self::PlatformRelease),
+            "platform_restart" => Some(Self::PlatformRestart),
+            "connection_changed" => Some(Self::ConnectionChanged),
+            "daemon_restarted" => Some(Self::DaemonRestarted),
             _ => None,
         }
     }
 
-    /// Plain wording for the cause, matching `cw info` / `cw ls` (#5997).
+    /// Plain wording for the cause, matching `cw info` / `cw ls` (#5997, #6105).
     pub fn phrase(self) -> &'static str {
         match self {
             Self::PodFailed => "it stopped unexpectedly",
             Self::RuntimeReplaced => "its runtime was replaced",
             Self::NodeLost => "the machine it ran on stopped responding, so it moved to another",
             Self::ConfigurationChanged => "its credentials or settings changed",
+            Self::PlatformRelease => "a platform release updated its runtime",
+            Self::PlatformRestart => "the platform restarted it",
+            Self::ConnectionChanged => "a connection changed",
+            Self::DaemonRestarted => "the environment daemon restarted",
         }
     }
 }
@@ -421,7 +434,11 @@ fn single_sandbox_email(
         }
         RestartCause::PodFailed
         | RestartCause::RuntimeReplaced
-        | RestartCause::ConfigurationChanged => {
+        | RestartCause::ConfigurationChanged
+        | RestartCause::PlatformRelease
+        | RestartCause::PlatformRestart
+        | RestartCause::ConnectionChanged
+        | RestartCause::DaemonRestarted => {
             "Its files are safe, but programs that were running in it stopped, and they haven't been started again."
         }
     };

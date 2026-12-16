@@ -107,11 +107,47 @@ pub(super) fn resolve_status_notice(
     let (message, tone) = status_notice(state, &environment.error_code, &environment.error_reason);
     if state == "running"
         && message.is_empty()
+        && let Some(restarted_message) = restart_cause_notice(environment)
+    {
+        return ("sandbox_restarted".to_owned(), restarted_message, "info");
+    }
+    if state == "running"
+        && message.is_empty()
         && let Some((code, egress_message, egress_tone)) = egress_list_status_notice(environment)
     {
         return (code.to_owned(), egress_message, egress_tone);
     }
     (environment.error_code.clone(), message, tone)
+}
+
+/// Plain notice text for a recorded `restart_cause` when the server did not
+/// supply a preformatted `error_reason` (#6105). Matches orchestration's
+/// `RestartCause::after` wording so every cause has its own banner text.
+fn restart_cause_notice(environment: &Environment) -> Option<String> {
+    let cause = environment.restart_cause.trim();
+    let after = match cause {
+        "pod_failed" => "stopping unexpectedly",
+        "runtime_replaced" => "its runtime was replaced",
+        "node_lost" => "the machine it ran on stopped responding",
+        "configuration_changed" => "its credentials or settings changed",
+        "platform_release" => "a platform release",
+        "platform_restart" => "a platform restart",
+        "connection_changed" => "a connection changed",
+        "daemon_restarted" => "the environment daemon restarted",
+        _ => return None,
+    };
+    let loss = if cause == "node_lost" {
+        "Its workspace disk and running processes were lost."
+    } else {
+        "Running processes were lost."
+    };
+    let at = environment
+        .restarted_at
+        .as_option()
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts.seconds, ts.nanos.max(0) as u32))
+        .map(|dt| format!(" at {} UTC", dt.format("%H:%M")))
+        .unwrap_or_default();
+    Some(format!("Restarted{at} after {after}. {loss}"))
 }
 
 fn egress_list_status_notice(

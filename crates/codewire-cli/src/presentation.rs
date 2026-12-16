@@ -70,7 +70,8 @@ pub struct Environment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restarted_at: Option<String>,
     /// Why, with `restarted_at`: `pod_failed`, `runtime_replaced`,
-    /// `node_lost` or `configuration_changed`.
+    /// `node_lost`, `configuration_changed`, `platform_release`,
+    /// `platform_restart`, `connection_changed` or `daemon_restarted`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_cause: Option<String>,
     /// The enrolled host it runs on (#3609); `None` when the platform runs

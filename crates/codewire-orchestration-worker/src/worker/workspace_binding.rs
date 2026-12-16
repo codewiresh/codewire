@@ -1770,9 +1770,13 @@ pub(crate) async fn workspace_binding_backfill_loop(
 }
 
 mod bootstrap;
-pub(crate) use bootstrap::workspace_bootstrap_current;
 #[cfg(test)]
-pub(crate) use bootstrap::{BootstrapCheck, binding_bootstrap_check, binding_bootstrap_current};
+pub(crate) use bootstrap::workspace_bootstrap_current;
+pub(crate) use bootstrap::workspace_bootstrap_stale_reason;
+#[cfg(test)]
+pub(crate) use bootstrap::{
+    BootstrapCheck, BootstrapStaleReason, binding_bootstrap_check, binding_bootstrap_current,
+};
 pub(crate) mod fast_bind;
 #[cfg(test)]
 pub(crate) use fast_bind::bind_before_ready;

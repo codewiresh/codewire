@@ -152,9 +152,11 @@ holds no invitation token: it tells the invitee to sign in at `FRONTEND_URL`
 `/login` with the invited address and run `cw org accept <slug>`. No setting
 controls it.
 
-Unplanned Sandbox restart emails (#5997) follow the same outbox pattern: when
-orchestration records an unplanned restart (`pod_failed`, `runtime_replaced`,
-`node_lost`, or `configuration_changed`), it queues a row in
+Unplanned Sandbox restart emails (#5997, #6105) follow the same outbox pattern:
+when orchestration records an unplanned restart (`pod_failed`,
+`runtime_replaced`, `node_lost`, `configuration_changed`, `platform_release`,
+`platform_restart`, `connection_changed`, or `daemon_restarted`), it queues a
+row in
 `sandbox_restart_notices` without ever failing the lifecycle transition. Every
 IdP replica polls every 2 seconds, locks one due organization at a time with
 `FOR UPDATE SKIP LOCKED`, waits 30 seconds for sibling restarts from the same

@@ -71,6 +71,26 @@ fn all_four_causes_use_the_approved_plain_wording() {
             RestartCause::ConfigurationChanged,
             "its credentials or settings changed",
         ),
+        (
+            "platform_release",
+            RestartCause::PlatformRelease,
+            "a platform release updated its runtime",
+        ),
+        (
+            "platform_restart",
+            RestartCause::PlatformRestart,
+            "the platform restarted it",
+        ),
+        (
+            "connection_changed",
+            RestartCause::ConnectionChanged,
+            "a connection changed",
+        ),
+        (
+            "daemon_restarted",
+            RestartCause::DaemonRestarted,
+            "the environment daemon restarted",
+        ),
     ];
     for (raw, cause, phrase) in cases {
         assert_eq!(RestartCause::parse(raw), Some(cause));

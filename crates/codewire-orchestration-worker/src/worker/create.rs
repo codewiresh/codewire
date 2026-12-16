@@ -23,7 +23,7 @@ use super::start_timing::{
 };
 use super::workspace_binding::{
     EarlyBind, FastBindContext, WriteOutcome, bind_before_ready_with, bind_workspace_runtime,
-    live_environment_binding, wake_bound_standard_pod, workspace_bootstrap_current,
+    live_environment_binding, wake_bound_standard_pod, workspace_bootstrap_stale_reason,
 };
 use super::{JobPayload, WorkerContext};
 use crate::lifecycle::{PgLifecycleStore, Service};
@@ -103,8 +103,8 @@ mod rendering_equivalence_tests;
 /// Only an exactly owned Pod with stale immutable bootstrap may be restarted.
 /// Missing/replaced identities and storage errors must never select recovery.
 #[derive(Debug, thiserror::Error)]
-#[error("workspace Pod bootstrap does not match the current environment operation")]
-pub(super) struct WorkspaceBootstrapMismatch;
+#[error("workspace Pod bootstrap does not match the current environment operation ({0:?})")]
+pub(super) struct WorkspaceBootstrapMismatch(pub(super) crate::lifecycle::RestartCause);
 
 // ── Create action policy (port of environmentlifecycle/create.go) ──────
 
@@ -893,13 +893,13 @@ async fn run_environment_create(
                 )
                 .await
                 {
-                    Ok(true) => {
+                    Ok(Some(_)) => {
                         bootstrap_recovered = true;
                         // The old probe must not overwrite the replacement's backend
                         // association or let setup act on the retired incarnation.
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(None) => {}
                     Err(error) => {
                         if env.never_ran
                             && end_failed_create(ctx, &svc, authority, env_id, &error).await?
@@ -2483,25 +2483,35 @@ pub(super) async fn reconcile_or_refresh_runtime_identity(
     states: &[&str],
     probe: &RuntimeProbe,
     allow_recovery: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<crate::lifecycle::RestartCause>> {
     let expected = WorkspacePodIdentity {
         name: probe.pod_name.clone(),
         uid: probe.pod_uid.clone(),
     };
-    match reconcile_runtime_identity_for_pod(ctx, env, backend, authority, states, Some(&expected))
-        .await
+    let restart_cause = match reconcile_runtime_identity_for_pod(
+        ctx,
+        env,
+        backend,
+        authority,
+        states,
+        Some(&expected),
+    )
+    .await
     {
         Ok(()) => {
             publish_backend_probe(authority, states, probe).await?;
-            return Ok(false);
+            return Ok(None);
         }
-        Err(error) if allow_recovery && error.is::<WorkspaceBootstrapMismatch>() => {}
+        Err(error) if allow_recovery => match error.downcast_ref::<WorkspaceBootstrapMismatch>() {
+            Some(mismatch) => mismatch.0,
+            None => return Err(error),
+        },
         Err(error) => return Err(error),
-    }
+    };
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
         direct_warm::refresh_direct_warm_pod_bootstrap(ctx, env, backend, authority, states)
             .await?;
-        return Ok(true);
+        return Ok(Some(restart_cause));
     }
     let mut intent =
         load_environment_rendering_intent(ctx, env, authority.operation_generation()).await?;
@@ -2549,7 +2559,7 @@ pub(super) async fn reconcile_or_refresh_runtime_identity(
     reconcile_runtime_identity_for_pod(ctx, env, backend, authority, states, Some(&expected))
         .await?;
     publish_backend_probe(authority, states, &probe).await?;
-    Ok(true)
+    Ok(Some(restart_cause))
 }
 
 pub(super) async fn publish_backend_probe(
@@ -2744,7 +2754,7 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
                 binding.as_ref().is_some_and(|b| b.pod_uid == member_uid),
                 "direct workspace Pod missing live workspace binding"
             );
-            if !workspace_bootstrap_current(
+            if let Some(reason) = workspace_bootstrap_stale_reason(
                 runtime,
                 &claim.placement,
                 &intent,
@@ -2753,7 +2763,7 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
             )
             .await?
             {
-                return Err(WorkspaceBootstrapMismatch.into());
+                return Err(WorkspaceBootstrapMismatch(reason.restart_cause()).into());
             }
             Ok((current, member.ip))
         })
@@ -2780,7 +2790,7 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
             "workspace Pod changed after the ready observation"
         );
         let binding = live_environment_binding(&mut **guard.transaction(), &env.id).await?;
-        if !workspace_bootstrap_current(
+        if let Some(reason) = workspace_bootstrap_stale_reason(
             runtime,
             &claim.placement,
             &intent,
@@ -2789,7 +2799,7 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
         )
         .await?
         {
-            return Err(WorkspaceBootstrapMismatch.into());
+            return Err(WorkspaceBootstrapMismatch(reason.restart_cause()).into());
         }
         runtime.reconcile_identity(&claim).await?;
         Ok(chain)
@@ -3744,7 +3754,10 @@ mod tests {
     /// start. Any change to the environment itself still makes it stale.
     #[test]
     fn a_release_that_changes_only_the_reserved_names_keeps_a_bound_bootstrap() {
-        use crate::worker::workspace_binding::{BootstrapCheck, binding_bootstrap_check};
+        use crate::lifecycle::RestartCause;
+        use crate::worker::workspace_binding::{
+            BootstrapCheck, BootstrapStaleReason, binding_bootstrap_check,
+        };
         use codewire_project::ReservedNamesVersion;
         let hex = |digest: [u8; 32]| digest.map(|byte| format!("{byte:02x}")).join("");
         let codex =
@@ -3793,7 +3806,7 @@ mod tests {
         );
         assert_eq!(
             binding_bootstrap_check(&bound("44".repeat(32)), &identity(&env, 7)),
-            BootstrapCheck::Stale("projection selection")
+            BootstrapCheck::Stale(BootstrapStaleReason::ProjectionSelection)
         );
 
         let mut republished = env.clone();
@@ -3811,15 +3824,28 @@ mod tests {
         );
         let mut new_generation = env.clone();
         new_generation.operation_generation = 8;
-        for (republished, generation, differs) in [
-            (republished, 7, "projection selection"),
-            (new_generation, 8, "generation"),
+        for (republished, generation, reason, expected_cause) in [
+            (
+                republished,
+                7,
+                BootstrapStaleReason::ProjectionSelection,
+                RestartCause::ConfigurationChanged,
+            ),
+            (
+                new_generation,
+                8,
+                BootstrapStaleReason::Generation,
+                RestartCause::PlatformRestart,
+            ),
         ] {
-            assert_eq!(
-                binding_bootstrap_check(&earlier, &identity(&republished, generation)),
-                BootstrapCheck::Stale(differs)
-            );
+            let check = binding_bootstrap_check(&earlier, &identity(&republished, generation));
+            assert_eq!(check, BootstrapCheck::Stale(reason));
+            assert_eq!(reason.restart_cause(), expected_cause);
         }
+        assert_eq!(
+            BootstrapStaleReason::LegacyScope.restart_cause(),
+            RestartCause::PlatformRelease
+        );
     }
 
     #[test]

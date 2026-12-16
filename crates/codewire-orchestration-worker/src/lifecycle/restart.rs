@@ -14,9 +14,18 @@ pub enum RestartCause {
     RuntimeReplaced,
     /// Its node was lost and it came back on another.
     NodeLost,
-    /// The bootstrap check restarted it because its credential selection,
-    /// managed clients or generation changed.
+    /// The bootstrap check restarted it because its credential selection or
+    /// settings changed.
     ConfigurationChanged,
+    /// A platform release updated its runtime bootstrap.
+    PlatformRelease,
+    /// The platform restarted it, such as a generation change without an
+    /// intended configuration change.
+    PlatformRestart,
+    /// A connected external account changed.
+    ConnectionChanged,
+    /// The environment daemon restarted in place inside a running Pod (#6096).
+    DaemonRestarted,
 }
 
 impl RestartCause {
@@ -26,6 +35,10 @@ impl RestartCause {
             Self::RuntimeReplaced => "runtime_replaced",
             Self::NodeLost => "node_lost",
             Self::ConfigurationChanged => "configuration_changed",
+            Self::PlatformRelease => "platform_release",
+            Self::PlatformRestart => "platform_restart",
+            Self::ConnectionChanged => "connection_changed",
+            Self::DaemonRestarted => "daemon_restarted",
         }
     }
 
@@ -37,6 +50,10 @@ impl RestartCause {
             Self::RuntimeReplaced => "its runtime was replaced",
             Self::NodeLost => "the machine it ran on stopped responding",
             Self::ConfigurationChanged => "its credentials or settings changed",
+            Self::PlatformRelease => "a platform release",
+            Self::PlatformRestart => "a platform restart",
+            Self::ConnectionChanged => "a connection changed",
+            Self::DaemonRestarted => "the environment daemon restarted",
         }
     }
 
@@ -46,9 +63,13 @@ impl RestartCause {
     fn loss_summary(self) -> &'static str {
         match self {
             Self::NodeLost => "Its workspace disk and running processes were lost.",
-            Self::PodFailed | Self::RuntimeReplaced | Self::ConfigurationChanged => {
-                "Running processes were lost."
-            }
+            Self::PodFailed
+            | Self::RuntimeReplaced
+            | Self::ConfigurationChanged
+            | Self::PlatformRelease
+            | Self::PlatformRestart
+            | Self::ConnectionChanged
+            | Self::DaemonRestarted => "Running processes were lost.",
         }
     }
 }
@@ -163,6 +184,14 @@ impl PgLifecycleStore {
                         || ' UTC after the machine it ran on stopped responding. Its workspace disk and running processes were lost.'
                       WHEN 'configuration_changed' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
                         || ' UTC after its credentials or settings changed. Running processes were lost.'
+                      WHEN 'platform_release' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after a platform release. Running processes were lost.'
+                      WHEN 'platform_restart' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after a platform restart. Running processes were lost.'
+                      WHEN 'connection_changed' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after a connection changed. Running processes were lost.'
+                      WHEN 'daemon_restarted' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after the environment daemon restarted. Running processes were lost.'
                       ELSE CASE WHEN e.error_code = $3 THEN e.error_reason END
                     END,
                     restarted_at = CASE WHEN prev.new_cause IS NOT NULL
@@ -484,8 +513,70 @@ mod tests {
             RestartCause::PodFailed,
             RestartCause::RuntimeReplaced,
             RestartCause::ConfigurationChanged,
+            RestartCause::PlatformRelease,
+            RestartCause::PlatformRestart,
+            RestartCause::ConnectionChanged,
+            RestartCause::DaemonRestarted,
         ] {
             assert_eq!(cause.loss_summary(), "Running processes were lost.");
+        }
+    }
+
+    #[test]
+    fn every_restart_cause_has_distinct_code_and_plain_notice_words() {
+        let all = [
+            (
+                RestartCause::PodFailed,
+                "pod_failed",
+                "stopping unexpectedly",
+            ),
+            (
+                RestartCause::RuntimeReplaced,
+                "runtime_replaced",
+                "its runtime was replaced",
+            ),
+            (
+                RestartCause::NodeLost,
+                "node_lost",
+                "the machine it ran on stopped responding",
+            ),
+            (
+                RestartCause::ConfigurationChanged,
+                "configuration_changed",
+                "its credentials or settings changed",
+            ),
+            (
+                RestartCause::PlatformRelease,
+                "platform_release",
+                "a platform release",
+            ),
+            (
+                RestartCause::PlatformRestart,
+                "platform_restart",
+                "a platform restart",
+            ),
+            (
+                RestartCause::ConnectionChanged,
+                "connection_changed",
+                "a connection changed",
+            ),
+            (
+                RestartCause::DaemonRestarted,
+                "daemon_restarted",
+                "the environment daemon restarted",
+            ),
+        ];
+
+        for (cause, code, after) in all {
+            assert_eq!(cause.as_str(), code);
+            assert_eq!(cause.after(), after);
+            if cause != RestartCause::ConfigurationChanged {
+                assert!(
+                    !cause.after().contains("credentials or settings"),
+                    "{code} must not blame credentials or settings: {}",
+                    cause.after()
+                );
+            }
         }
     }
 }

@@ -603,9 +603,9 @@ detail; this section states the contract.
   `credential_revoked` or `credential_needs_reconnect`, and a reconnect serves
   the use after it, with no restart either way. Every shipped managed-clients
   encoding stays valid, so a binding's recorded clients always decode.
-- **Unplanned restarts** (#5997, target, not shipped). When a running
+- **Unplanned restarts** (#5997, #6105). When a running
   Sandbox's runtime is restarted or replaced without a member asking, the
-  Sandbox says when and why, and its organization's owners are told. Four
+  Sandbox says when and why, and its organization's owners are told. Eight
   causes count:
   - `pod_failed`: its Pod failed on a node that is still there;
   - `runtime_replaced`: its Pod was deleted or replaced, as in a node drain or
@@ -618,7 +618,14 @@ detail; this section states the contract.
     line, `cw ls`, and the owner email) says so plainly instead of claiming
     files are safe;
   - `configuration_changed`: the bootstrap check restarted it because its
-    credential selection, managed clients or generation changed.
+    credential selection or settings changed;
+  - `platform_release`: a platform release updated its runtime bootstrap
+    (such as migrating a legacy environment-scope Pod onto claim-time binding);
+  - `platform_restart`: the platform restarted it (such as its operation
+    generation moving on without an intended configuration change);
+  - `connection_changed`: a connected external account changed;
+  - `daemon_restarted`: the environment daemon restarted in place inside a
+    running Pod (#6096).
 
   A start, stop, restart, resize, update or daemon repair that a member asked
   for is not unplanned. Orchestration records `restarted_at` (when the Sandbox

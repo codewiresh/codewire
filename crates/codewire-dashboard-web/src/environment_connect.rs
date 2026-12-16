@@ -1765,6 +1765,86 @@ mod tests {
         assert_eq!(message.chars().count(), 300);
     }
 
+    #[test]
+    fn every_restart_cause_renders_its_own_dashboard_notice() {
+        use codewire_proto::codewire::v1::EnvironmentState as S;
+
+        let restarted_at = chrono::DateTime::parse_from_rfc3339("2026-11-22T09:02:00Z")
+            .unwrap()
+            .timestamp();
+        for (cause, expected_after, expected_loss) in [
+            (
+                "pod_failed",
+                "stopping unexpectedly",
+                "Running processes were lost.",
+            ),
+            (
+                "runtime_replaced",
+                "its runtime was replaced",
+                "Running processes were lost.",
+            ),
+            (
+                "node_lost",
+                "the machine it ran on stopped responding",
+                "Its workspace disk and running processes were lost.",
+            ),
+            (
+                "configuration_changed",
+                "its credentials or settings changed",
+                "Running processes were lost.",
+            ),
+            (
+                "platform_release",
+                "a platform release",
+                "Running processes were lost.",
+            ),
+            (
+                "platform_restart",
+                "a platform restart",
+                "Running processes were lost.",
+            ),
+            (
+                "connection_changed",
+                "a connection changed",
+                "Running processes were lost.",
+            ),
+            (
+                "daemon_restarted",
+                "the environment daemon restarted",
+                "Running processes were lost.",
+            ),
+        ] {
+            let env = Environment {
+                id: "env-1".into(),
+                name: "app".into(),
+                state: S::Running.into(),
+                desired_state: DesiredState::Started.into(),
+                setup_complete: true,
+                restart_cause: cause.into(),
+                restarted_at: Some(buffa_types::Timestamp::from_unix(restarted_at, 0)).into(),
+                ..Default::default()
+            };
+            let row = environment_row(env);
+            assert_eq!(row.status_code, "sandbox_restarted", "{cause}");
+            assert_eq!(row.status_tone, "info", "{cause}");
+            let expected =
+                format!("Restarted at 09:02 UTC after {expected_after}. {expected_loss}");
+            assert_eq!(row.status_message, expected, "{cause}");
+            let notice = sandbox_notice(&row);
+            assert_eq!(notice.kind, "banner", "{cause}");
+            assert_eq!(notice.tone, "info", "{cause}");
+            assert!(notice.dismissible, "{cause}");
+            assert_eq!(notice.text, expected, "{cause}");
+            if cause != "configuration_changed" {
+                assert!(
+                    !notice.text.contains("credentials or settings"),
+                    "{cause} must not blame credentials or settings: {}",
+                    notice.text
+                );
+            }
+        }
+    }
+
     /// #3772: one notice per state, consistent with it. A Sandbox restarting
     /// by itself offers no action; one the user must act on offers exactly
     /// the action it allows; a notice beside a usable terminal can be

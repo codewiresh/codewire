@@ -3438,6 +3438,30 @@ fn format_env_info_text_says_when_and_why_a_sandbox_restarted_on_its_own() {
             "22 Nov 13:59 (just now) on its own: its credentials or settings changed.",
             "Files are safe; programs that were running stopped.",
         ),
+        (
+            "platform_release",
+            "2026-11-22T13:55:00Z",
+            "22 Nov 13:55 (5 min ago) on its own: a platform release updated its runtime.",
+            "Files are safe; programs that were running stopped.",
+        ),
+        (
+            "platform_restart",
+            "2026-11-22T13:55:00Z",
+            "22 Nov 13:55 (5 min ago) on its own: the platform restarted it.",
+            "Files are safe; programs that were running stopped.",
+        ),
+        (
+            "connection_changed",
+            "2026-11-22T13:55:00Z",
+            "22 Nov 13:55 (5 min ago) on its own: a connection changed.",
+            "Files are safe; programs that were running stopped.",
+        ),
+        (
+            "daemon_restarted",
+            "2026-11-22T13:55:00Z",
+            "22 Nov 13:55 (5 min ago) on its own: the environment daemon restarted.",
+            "Files are safe; programs that were running stopped.",
+        ),
         // A cause this `cw` does not know is left out.
         (
             "something_new",
