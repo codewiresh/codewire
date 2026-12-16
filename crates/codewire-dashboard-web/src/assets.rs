@@ -60,6 +60,8 @@ pub(crate) const SANDBOX_SETTINGS_SCRIPT_PATH: &str = "/assets/codewire/sandbox-
 pub(crate) const TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/terminal-v1.js";
 pub(crate) const DURABLE_TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/durable-terminal-v3.js";
 pub(crate) const TERMINAL_PROTOCOL_SCRIPT_PATH: &str = "/assets/codewire/terminal-protocol-v1.js";
+pub(crate) const TERMINAL_LOCAL_ECHO_SCRIPT_PATH: &str =
+    "/assets/codewire/terminal-local-echo-v1.js";
 pub(crate) const TERMINAL_READINESS_SCRIPT_PATH: &str = "/assets/codewire/terminal-readiness-v8.js";
 pub(crate) const SUSPEND_SCREEN_SCRIPT_PATH: &str = "/assets/codewire/suspend-screen-v2.js";
 pub(crate) const SANDBOX_METRICS_SCRIPT_PATH: &str = "/assets/codewire/sandbox-metrics-v1.js";
@@ -176,6 +178,8 @@ const DURABLE_TERMINAL_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/durable-terminal.js");
 const TERMINAL_PROTOCOL_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/terminal-protocol.js");
+const TERMINAL_LOCAL_ECHO_SCRIPT: &str =
+    include_str!("../../../packages/codewire-design/terminal-local-echo.js");
 const TERMINAL_READINESS_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/terminal-readiness.js");
 const SUSPEND_SCREEN_SCRIPT: &str =
@@ -326,6 +330,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         TERMINAL_PROTOCOL_SCRIPT_PATH,
         JS,
         TERMINAL_PROTOCOL_SCRIPT.as_bytes(),
+    ),
+    (
+        TERMINAL_LOCAL_ECHO_SCRIPT_PATH,
+        JS,
+        TERMINAL_LOCAL_ECHO_SCRIPT.as_bytes(),
     ),
     (
         SANDBOX_RESIZE_SCRIPT_PATH,
@@ -1199,6 +1208,7 @@ mod tests {
         }
         for path in [
             TERMINAL_PROTOCOL_SCRIPT_PATH,
+            TERMINAL_LOCAL_ECHO_SCRIPT_PATH,
             DURABLE_TERMINAL_SCRIPT_PATH,
             TERMINAL_READINESS_SCRIPT_PATH,
         ] {
@@ -1206,6 +1216,10 @@ mod tests {
         }
         assert!(
             production.find(TERMINAL_PROTOCOL_SCRIPT_PATH)
+                < production.find(TERMINAL_LOCAL_ECHO_SCRIPT_PATH)
+        );
+        assert!(
+            production.find(TERMINAL_LOCAL_ECHO_SCRIPT_PATH)
                 < production.find(DURABLE_TERMINAL_SCRIPT_PATH)
         );
         assert!(

@@ -916,6 +916,7 @@
       tab.sendQueue = [];
       tab.queuedBytes = 0;
       discardInput(tab);
+      tab.localEcho?.reset();
       if (socket && [WebSocket.OPEN, WebSocket.CONNECTING].includes(socket.readyState)) socket.close(1000, "browser detached");
       tab.toggle.hidden = tab.revoked === true || tab.ended !== undefined;
       tab.root.dataset.terminalSettled = String(tab.pendingFrames === 0);
@@ -1093,6 +1094,7 @@
       if (tab.socket !== socket) return false;
       if (socket.readyState !== WebSocket.OPEN || suspended || !authorized || runtimeBlocked() || !live(tab.state)) {
         discardInput(tab);
+        tab.localEcho?.reset();
         watchSendQueue(tab, socket);
         return false;
       }
@@ -1127,6 +1129,7 @@
       if (tab.queuedBytes + bytes > P.limits.pendingInputBytes
         || tab.sendQueue.length >= P.limits.pendingInputFrames) { pauseInput(tab); return; }
       tab.stagedInput = { data: combined, bytes, deadline: tab.stagedInput?.deadline ?? performance.now() + 5000 };
+      tab.localEcho?.onInput(data);
       // Leading-edge batching, not debounce: continuous typing never renews
       // either the 16-ms flush or the original five-second send deadline.
       if (tab.inputTimer === null) tab.inputTimer = setTimeout(() => {
@@ -1149,9 +1152,12 @@
         signal.addEventListener("abort", finish, { once: true });
         try {
           if (historyGap) tab.historyGap.hidden = false;
+          const echoBefore = historyGap ? null : tab.localEcho?.beforeServerWrite();
           tab.presentation.terminal.write(data, () => {
             try {
               if (!signal.aborted && !tab.disposed && renderEpoch === tab.renderEpoch) {
+                if (historyGap) tab.localEcho?.reset();
+                else tab.localEcho?.afterServerWrite(echoBefore);
                 tab.rendered = next;
                 tab.pendingFrames -= 1;
                 tab.pendingBytes -= bytes;
@@ -1227,6 +1233,7 @@
             if (tab.pendingPing && frame.id === tab.pendingPing.id) {
               tab.latencyMs = Math.max(0, performance.now() - tab.pendingPing.sentAt);
               tab.pendingPing = null;
+              tab.localEcho?.onLatencySample(tab.latencyMs);
               syncLatency();
             }
             return;
@@ -1322,11 +1329,17 @@
       void connect(tab);
     }
     function presentation(tab) {
+      tab.localEcho?.dispose();
+      tab.localEcho = null;
       tab.root.replaceChildren();
       tab.presentation = globalThis.CodewireTerminalPresentation.open(tab.root, styleNonce, {
-        onResize: ({ cols, rows }) => { if (tab.socket && live(tab.state)) send(tab, tab.socket, { type: "resize", columns: cols, rows }); },
+        onResize: ({ cols, rows }) => {
+          tab.localEcho?.onResize();
+          if (tab.socket && live(tab.state)) send(tab, tab.socket, { type: "resize", columns: cols, rows });
+        },
         copyButton: tab.copy, copyStatus: tab.copyStatus,
       });
+      tab.localEcho = globalThis.CodewireTerminalLocalEcho?.attach(tab.presentation.terminal, tab.root) ?? null;
       tab.input = tab.presentation.terminal.onData((data) => {
         if (tab.socket && live(tab.state)) queueInput(tab, tab.socket, data);
       });
@@ -1339,6 +1352,8 @@
         tab.disposed = true;
         tab.renderEpoch += 1;
         tab.renderAbort.abort();
+        tab.localEcho?.dispose();
+        tab.localEcho = null;
         tab.input.dispose();
         tab.presentation.dispose();
         tab.panel.remove();

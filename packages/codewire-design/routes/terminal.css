@@ -279,6 +279,15 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-terminal-panel .xterm,
 .cw-terminal-panel .xterm .xterm-viewport { background-color: var(--terminal-bg); color-scheme: dark; }
 
+/* Speculative local echo overlay (#8025): non-mutating DOM layer anchored to
+   xterm's active cursor cell so unconfirmed keystrokes appear instantly under
+   latency without ever touching xterm's authoritative VT buffer. */
+.cw-local-echo-overlay { position: absolute; top: 0; left: 0; z-index: 8; display: inline-flex; align-items: stretch; pointer-events: none; white-space: pre; background-color: var(--terminal-bg); color: var(--terminal-fg); }
+.cw-local-echo-overlay[hidden] { display: none; }
+.cw-local-echo-text { opacity: 0.72; }
+.cw-local-echo-overlay[data-underlined="true"] .cw-local-echo-text { text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 2px; }
+.cw-local-echo-caret { display: inline-block; flex: none; background-color: var(--terminal-cursor); opacity: 0.75; }
+
 /* Status bar: single-line desktop strip of metrics and Sandbox facts with
    uniform horizontal gaps starting on --cw-workspace-gutter. Healthy terminal
    "Connected" stays in the status live region for assistive tech without

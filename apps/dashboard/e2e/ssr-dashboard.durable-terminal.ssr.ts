@@ -7220,3 +7220,59 @@ test("More actions Edit stays enabled after readiness settles and hides when act
   await sandboxChanged(page);
   await expect(await sandboxAction(page, "Edit")).toBeHidden();
 });
+
+test("speculative local echo predicts under high latency, reconciles on echo, and suppresses passwords and alt-screen (#8025)", async ({ page }) => {
+  await page.clock.install();
+  const state = await transport(page);
+  await openFixture(page);
+  await automaticTerminal(page, state);
+  await expect.poll(() => state.connections[0]?.frames.length || 0).toBeGreaterThan(0);
+
+  // Render an initial shell prompt and wait for it to settle.
+  let offset = 0n;
+  offset = output(state.connections[0], "$ ", offset);
+  await expect(page.getByRole("tabpanel")).toContainText("$ ");
+
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const input = page.getByRole("textbox", { name: "Terminal input" });
+  await input.focus();
+
+  const overlay = page.locator(".cw-local-echo-overlay");
+
+  // First printable character on a fresh epoch is sent unpredicted (password-safe probe).
+  await page.keyboard.insertText("l");
+  await expect(overlay).toBeHidden();
+  await page.clock.runFor(90);
+  // Server echoes the probe after 90ms -> advance clock so xterm's rAF write
+  // callback commits the echo, confirms the epoch, and engages local echo (>= 50ms SRTT).
+  offset = output(state.connections[0], "l", offset);
+  await page.clock.runFor(20);
+  await expect(page.getByRole("tabpanel")).toContainText("$ l");
+
+  // Next characters appear immediately in the non-mutating overlay before any server echo.
+  await page.keyboard.insertText("s");
+  await expect(overlay).toBeVisible();
+  await expect(overlay.locator(".cw-local-echo-text")).toHaveText("s");
+
+  // Once the server echoes "s", the overlay reconciles and hides cleanly.
+  offset = output(state.connections[0], "s", offset);
+  await page.clock.runFor(20);
+  await expect(overlay).toBeHidden();
+  await expect(page.getByRole("tabpanel")).toContainText("$ ls");
+
+  // Pressing Enter bumps the epoch; subsequent un-echoed typing (password prompt) stays hidden.
+  await page.keyboard.insertText("\r");
+  offset = output(state.connections[0], "\r\nPassword: ", offset);
+  await page.clock.runFor(20);
+  await expect(page.getByRole("tabpanel")).toContainText("Password:");
+  for (const ch of "secret") await page.keyboard.insertText(ch);
+  await expect(overlay).toBeHidden();
+
+  // Entering alternate screen (e.g. vim/tmux) suppresses prediction even if characters echo.
+  offset = output(state.connections[0], "\x1b[?1049h", offset);
+  await page.clock.runFor(20);
+  await page.keyboard.insertText("i");
+  await expect(overlay).toBeHidden();
+  offset = output(state.connections[0], "\x1b[?1049l", offset);
+  await page.clock.runFor(20);
+});
