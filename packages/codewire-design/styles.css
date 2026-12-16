@@ -1913,6 +1913,16 @@ fieldset.cw-field > legend {
   @view-transition {
     navigation: auto;
   }
+
+  .cw-main {
+    view-transition-name: cw-main;
+  }
+
+  ::view-transition-old(cw-main),
+  ::view-transition-new(cw-main) {
+    animation-duration: 90ms;
+    animation-timing-function: ease-out;
+  }
 }
 
 /* CJK typography and layout safety: language-scoped system font stacks avoid

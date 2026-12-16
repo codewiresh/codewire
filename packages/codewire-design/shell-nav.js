@@ -329,7 +329,14 @@
     }
   };
 
-  const applySwap = async (entry, targetUrl, { pushHistory = true, restoreScrollY = null } = {}) => {
+  const prefersReducedMotion = () =>
+    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+
+  const applySwap = async (
+    entry,
+    targetUrl,
+    { pushHistory = true, restoreScrollY = null, morphInPlace = false } = {},
+  ) => {
     const doc = new DOMParser().parseFromString(entry.html, "text/html");
     if (!canSoftSwapDocument(doc)) return false;
 
@@ -352,38 +359,68 @@
       }
     }
 
-    const imported = document.importNode(nextMain, true);
-    currentMain.replaceWith(imported);
-
-    if (doc.title) document.title = doc.title;
-    const nextRoute = doc.body?.dataset?.route;
-    if (typeof nextRoute === "string") document.body.dataset.route = nextRoute;
-    app.dataset.mobileOpen = "false";
-
     const finalUrl = parseUrl(entry.finalUrl || targetUrl.href) || targetUrl;
-    syncSidebarActiveLinks(finalUrl.pathname);
+    const imported = document.importNode(nextMain, true);
+    let committed = false;
+    const commitSwap = () => {
+      if (committed) return;
+      committed = true;
 
-    if (typeof window.htmx?.process === "function") {
-      window.htmx.process(imported);
-    }
-    // Notify dashboard.js's htmx:afterSwap enhancers for the newly swapped <main>.
-    imported.dispatchEvent(new CustomEvent("htmx:afterSwap", {
-      bubbles: true,
-      detail: { target: imported, elt: imported },
-    }));
+      let activeMain;
+      if (morphInPlace && typeof window.__codewireMorph?.morphElement === "function") {
+        activeMain = window.__codewireMorph.morphElement(currentMain, imported);
+      } else {
+        currentMain.replaceWith(imported);
+        activeMain = imported;
+      }
 
-    if (typeof restoreScrollY === "number") {
-      window.scrollTo(0, restoreScrollY);
-    } else if (finalUrl.hash) {
-      const hashTarget = document.getElementById(finalUrl.hash.slice(1));
-      if (hashTarget) hashTarget.scrollIntoView();
-      else window.scrollTo(0, 0);
+      if (doc.title) document.title = doc.title;
+      const nextRoute = doc.body?.dataset?.route;
+      if (typeof nextRoute === "string") document.body.dataset.route = nextRoute;
+      if (!morphInPlace) app.dataset.mobileOpen = "false";
+
+      syncSidebarActiveLinks(finalUrl.pathname);
+
+      if (typeof window.htmx?.process === "function") {
+        window.htmx.process(activeMain);
+      }
+      // Notify dashboard.js's htmx:afterSwap enhancers for the updated <main>.
+      activeMain.dispatchEvent(new CustomEvent("htmx:afterSwap", {
+        bubbles: true,
+        detail: { target: activeMain, elt: activeMain },
+      }));
+
+      if (!morphInPlace) {
+        if (typeof restoreScrollY === "number") {
+          window.scrollTo(0, restoreScrollY);
+        } else if (finalUrl.hash) {
+          const hashTarget = document.getElementById(finalUrl.hash.slice(1));
+          if (hashTarget) hashTarget.scrollIntoView();
+          else window.scrollTo(0, 0);
+        } else {
+          window.scrollTo(0, 0);
+        }
+      }
+    };
+
+    const shouldTransition = !morphInPlace
+      && document.visibilityState === "visible"
+      && !prefersReducedMotion()
+      && typeof document.startViewTransition === "function";
+
+    if (shouldTransition) {
+      try {
+        const transition = document.startViewTransition(commitSwap);
+        await transition.updateCallbackDone;
+      } catch {
+        commitSwap();
+      }
     } else {
-      window.scrollTo(0, 0);
+      commitSwap();
     }
 
     document.dispatchEvent(new CustomEvent("codewire:shell-navigated", {
-      detail: { url: finalUrl.href, pathname: finalUrl.pathname },
+      detail: { url: finalUrl.href, pathname: finalUrl.pathname, morphed: morphInPlace },
     }));
     return true;
   };
@@ -401,7 +438,11 @@
           }
           return;
         }
-        const swapped = await applySwap(fresh, url, { pushHistory: false, restoreScrollY: window.scrollY });
+        const swapped = await applySwap(fresh, url, {
+          pushHistory: false,
+          restoreScrollY: window.scrollY,
+          morphInPlace: true,
+        });
         if (!swapped) {
           evictCache();
           window.location.assign(fresh.finalUrl || url.href);

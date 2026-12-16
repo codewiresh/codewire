@@ -2131,3 +2131,111 @@ test("persistent shell falls back to native navigation on CSP-divergent Billing 
   await page.getByRole("link", { name: "Snapshots" }).click();
   await expect(page.locator("h1")).toHaveText("Sign in required");
 });
+
+test("shell-nav morphs background SWR revalidations in place and uses View Transitions only for foreground nav (#7903)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const shellNavJs = readFileSync(new URL("../../../packages/codewire-design/shell-nav.js", import.meta.url), "utf8");
+
+  let snapshotsVersion = 1;
+  const renderPage = (title: string, route: string, bodyHtml: string) => `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="cw-shell-swap" content="1">
+    <title>${title}</title>
+    <script src="/__test__/shell-nav.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="${route}">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false">
+      <aside class="cw-sidebar-slot">
+        <nav class="cw-sidebar" data-account-id="acct-1">
+          <section data-rail-slug="example-org">
+            <a href="/example-org/members/">Members</a>
+            <a href="/example-org/snapshots/">Snapshots</a>
+          </section>
+        </nav>
+      </aside>
+      <main class="cw-main">${bodyHtml}</main>
+    </div>
+  </body>
+</html>`;
+
+  await page.route(`${origin}/__test__/shell-nav.js`, (route) =>
+    route.fulfill({ status: 200, contentType: "application/javascript", body: shellNavJs }));
+  await page.route(`${origin}/example-org/members/`, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      headers: { "x-codewire-shell-swap": "1" },
+      body: renderPage("Members · Codewire", "org-members", "<h1>Members</h1>"),
+    }));
+  await page.route(`${origin}/example-org/snapshots/`, (route) => {
+    const label = snapshotsVersion === 1 ? "Snapshots v1" : "Snapshots v2";
+    return route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      headers: { "x-codewire-shell-swap": "1" },
+      body: renderPage("Snapshots · Codewire", "org-snapshots", `<h1 id="snap-heading">${label}</h1>`),
+    });
+  });
+
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto(`${origin}/example-org/members/`, { waitUntil: "domcontentloaded" });
+
+  // Instrument startViewTransition and a minimal __codewireMorph.morphElement hook.
+  await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    win.__vtCount = 0;
+    win.__morphCount = 0;
+    document.startViewTransition = ((cb: () => void) => {
+      win.__vtCount = Number(win.__vtCount) + 1;
+      cb();
+      return {
+        updateCallbackDone: Promise.resolve(),
+        ready: Promise.resolve(),
+        finished: Promise.resolve(),
+        skipTransition() {},
+      };
+    }) as typeof document.startViewTransition;
+    win.__codewireMorph = {
+      morphElement(target: Element, incoming: Element) {
+        win.__morphCount = Number(win.__morphCount) + 1;
+        const heading = target.querySelector("#snap-heading");
+        const nextHeading = incoming.querySelector("#snap-heading");
+        if (heading && nextHeading) heading.textContent = nextHeading.textContent;
+        return target;
+      },
+    };
+  });
+
+  // Foreground nav uses startViewTransition (1) and does NOT morph (0).
+  await page.getByRole("link", { name: "Snapshots" }).click();
+  await expect(page.locator("#snap-heading")).toHaveText("Snapshots v1");
+  expect(await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    return { vt: win.__vtCount, morph: win.__morphCount };
+  })).toEqual({ vt: 1, morph: 0 });
+
+  // Go back (foreground nav -> vt=2), mark cache stale, bump server version, and return to Snapshots.
+  await page.goBack();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Members");
+  await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
+  snapshotsVersion = 2;
+
+  await page.getByRole("link", { name: "Snapshots" }).click();
+  // Wait for background SWR revalidation to morph heading to v2 in place.
+  await expect(page.locator("#snap-heading")).toHaveText("Snapshots v2");
+  const afterSwr = await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    return { vt: win.__vtCount, morph: win.__morphCount };
+  });
+  // Foreground click incremented vt to 3; background SWR revalidation morphed in place (morph=1) without another View Transition.
+  expect(afterSwr).toEqual({ vt: 3, morph: 1 });
+
+  // Reduced motion suppresses startViewTransition on foreground nav.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("link", { name: "Members" }).click();
+  await expect(page.locator("main.cw-main h1")).toHaveText("Members");
+  expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__vtCount)).toBe(3);
+});
