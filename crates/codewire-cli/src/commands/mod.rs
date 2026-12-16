@@ -945,6 +945,7 @@ pub(crate) struct HostDaemonArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum StoragePlacementArg {
     Local,
+    #[value(name = "cloud", alias = "platform")]
     Platform,
 }
 

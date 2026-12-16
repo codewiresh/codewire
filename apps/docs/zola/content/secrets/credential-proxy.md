@@ -1,7 +1,7 @@
 ---
 title: Credential proxy
 description: How Codewire's credential proxy swaps per-environment placeholders on bound HTTPS hosts, redacts responses, and keeps real keys outside the VM.
-updated: 2026-12-15
+updated: 2026-12-16
 weight: 4
 ---
 
@@ -46,6 +46,19 @@ Unbound hosts bypass the proxy untouched. Plain HTTP, non-443 ports, conflicting
 ## Live rotation & revocation
 
 Rotating an API key (`cw credentials --cloud rotate NAME`) or revoking a credential (`cw credentials --cloud revoke NAME`) takes effect on the next request without restarting running environments.
+
+## Use on your host without a VM
+
+You can run any local command, interactive shell, or Docker container behind the same credential proxy using `cw proxy` — with the same `--profile`, `--secrets`, `--user-secrets`, `--org-secrets`, and `codewire.yaml` selections as `cw create`:
+
+```sh
+cw proxy run claude
+cw proxy run --local --profile work --secrets myapp/dev --env-file .env.local pytest
+cw proxy shell --profile work --secrets myapp/dev
+cw proxy serve --bind container --profile work --secrets myapp/dev
+```
+
+Real provider keys and host-bound secrets stay outside the process behind an ephemeral name-constrained TLS proxy (`HTTPS_PROXY` + `SSL_CERT_DIR` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE` + scoped Git `sslCAInfo`), while plain secrets, `--env-file`, and `-e / --env` enter as ordinary environment variables. `cw proxy` prevents credential disclosure to child environments, files, logs, and crash dumps without VM isolation; when you also need OS and network confinement, pass the same flags or `codewire.yaml` to `cw create --local` or `cw create --cloud`.
 
 {% details(title="Limits, CA trust, OAuth refresh, and refusal codes") %}
 - **CA trust:** Codewire installs a per-boot (local VM) or per-Pod (cloud) CA cert (never its private key) via `NODE_EXTRA_CA_CERTS`, `SSL_CERT_DIR`, `CODEX_CA_CERTIFICATE`, and Git's `http.https://github.com/.sslCAInfo`.

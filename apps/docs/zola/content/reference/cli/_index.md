@@ -51,6 +51,7 @@ Every `cw` command works across cloud sandboxes (`--cloud`), local VMs (`--local
 | `cw credentials --cloud connect codex\|claude\|github --name NAME` | Connect a provider credential (`--local` for local store) |
 | `cw credentials --cloud --profile work set anthropic NAME` | Bundle credentials into a profile (`--profile work`) |
 | `cw secrets --cloud --project app set KEY` | Store a write-only application secret (`--host` for proxy-bound) |
+| `cw proxy run --profile work --secrets app claude` | Run a command, shell, or container behind the credential proxy without a VM |
 | `cw --local policy create web-only --allow 'github.com'` | Create an egress allowlist (`--policy web-only`) |
 | `cw cost` / `cw api-keys create ci` / `cw org invite EMAIL` | Check billing, create CI keys, or invite org members |
 

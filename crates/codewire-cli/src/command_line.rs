@@ -29,6 +29,22 @@ const AGENTS: &[&str] = &["claude", "codex"];
 const MISPLACED: &[&str] = &[
     "--in", "--name", "--parent", "--detach", "--local", "--cloud",
 ];
+/// `cw proxy run` options that a wrapped program is unlikely to take: after a
+/// separated command they are refused rather than passed on.
+const MISPLACED_PROXY: &[&str] = &[
+    "--profile",
+    "--no-profile",
+    "--no-credentials",
+    "--secrets",
+    "--user-secrets",
+    "--org-secrets",
+    "--org",
+    "--env-file",
+    "--dry-run",
+    "--trace",
+    "--local",
+    "--cloud",
+];
 
 /// The environment one word before `--` named, and the command after it, as
 /// written, so a word that names no environment can give both readings.
@@ -102,6 +118,9 @@ pub(crate) fn separate_command_with(
     let Some((index, name)) = subcommand_at(&args, root) else {
         return Ok(args);
     };
+    if name == "proxy" {
+        return separate_proxy_run(args, index, root);
+    }
     if !RUNS.contains(&name.as_str()) {
         return Ok(args);
     }
@@ -138,6 +157,41 @@ pub(crate) fn separate_command_with(
     if let Some(at) = (start..args.len())
         .take_while(|&at| args[at] != "--")
         .find(|&at| misplaced(&args[at]))
+    {
+        anyhow::bail!(misplaced_refusal(&args, start, at, &options));
+    }
+    let mut separated = args;
+    separated.insert(start, OsString::from("--"));
+    Ok(separated)
+}
+
+/// Separate `cw proxy run [OPTIONS] COMMAND [ARG]...` so `--` is optional,
+/// refusing misplaced `cw proxy` options written after `COMMAND`.
+fn separate_proxy_run(
+    args: Vec<OsString>,
+    proxy_index: usize,
+    root: &clap::Command,
+) -> anyhow::Result<Vec<OsString>> {
+    let Some(proxy_cmd) = root.find_subcommand("proxy") else {
+        return Ok(args);
+    };
+    let proxy_options = Options::of(root).and(proxy_cmd);
+    let Some(sub_index) = first_word(&args, proxy_index + 1, &proxy_options) else {
+        return Ok(args);
+    };
+    if args[sub_index].to_str() != Some("run") {
+        return Ok(args);
+    }
+    let Some(run_cmd) = proxy_cmd.find_subcommand("run") else {
+        return Ok(args);
+    };
+    let options = proxy_options.and(run_cmd);
+    let Some(start) = first_word(&args, sub_index + 1, &options) else {
+        return Ok(args);
+    };
+    if let Some(at) = (start..args.len())
+        .take_while(|&at| args[at] != "--")
+        .find(|&at| misplaced_in(&args[at], MISPLACED_PROXY))
     {
         anyhow::bail!(misplaced_refusal(&args, start, at, &options));
     }
@@ -189,9 +243,13 @@ fn first_word(args: &[OsString], from: usize, options: &Options) -> Option<usize
 }
 
 fn misplaced(word: &OsString) -> bool {
+    misplaced_in(word, MISPLACED)
+}
+
+fn misplaced_in(word: &OsString, list: &[&str]) -> bool {
     let word = word.to_string_lossy();
     let name = word.split('=').next().unwrap_or_default();
-    MISPLACED.contains(&name)
+    list.contains(&name)
 }
 
 /// The refusal naming the line that means it: the misplaced option, with
@@ -489,5 +547,37 @@ mod tests {
         assert_eq!(args.environment.as_deref(), Some("app"));
         assert_eq!(args.native_agent, None);
         assert_eq!(args.command, ["npm", "test", "-x"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn proxy_run_separates_command_without_double_dash_and_refuses_misplaced_flags() {
+        assert_eq!(
+            separated("cw proxy run claude").as_deref(),
+            Ok("cw proxy run -- claude")
+        );
+        assert_eq!(
+            separated("cw proxy run --local --profile work claude --resume").as_deref(),
+            Ok("cw proxy run --local --profile work -- claude --resume")
+        );
+        assert_eq!(
+            separated("cw proxy run --secrets myapp/dev --env-file .env.local pytest -q")
+                .as_deref(),
+            Ok("cw proxy run --secrets myapp/dev --env-file .env.local -- pytest -q")
+        );
+        // Explicit `--` leaves flags after it untouched for the child command.
+        assert_eq!(
+            separated("cw proxy run --profile work -- mytool --profile other").as_deref(),
+            Ok("cw proxy run --profile work -- mytool --profile other")
+        );
+        // Misplaced `cw proxy` flag after COMMAND is refused with the corrected line.
+        assert_eq!(
+            separated("cw proxy run pytest --profile work").unwrap_err(),
+            "`--profile` goes before the command: `cw proxy run --profile work pytest`. To give `--profile` to the program instead, put `--` before the command: `cw proxy run -- pytest --profile work`"
+        );
+        assert_eq!(
+            separated("cw proxy run npm start --env-file .env.local").unwrap_err(),
+            "`--env-file` goes before the command: `cw proxy run --env-file .env.local npm start`. To give `--env-file` to the program instead, put `--` before the command: `cw proxy run -- npm start --env-file .env.local`"
+        );
     }
 }

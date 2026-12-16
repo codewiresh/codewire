@@ -1,7 +1,7 @@
 ---
 title: Secrets and credentials
 description: cw secrets for application secrets and cw credentials for provider credentials and profiles.
-updated: 2026-12-06
+updated: 2026-12-16
 weight: 5
 aliases: ["/cli/secrets-and-credentials"]
 ---
@@ -205,3 +205,20 @@ Local storage made before defaults existed has none, so a local `cw create`
 there still creates without a profile, and says so, until you run
 `cw credentials --local profiles default NAME`. A profile you add there later
 does not become the default on its own.
+
+## cw proxy
+
+Run any command, interactive shell, or container on this computer behind Codewire's credential proxy without booting a VM. `cw proxy` uses the same profile, secret, and `codewire.yaml` selection rules as `cw create`:
+
+```sh
+cw proxy run [--local|--cloud] [--profile NAME|--no-profile] [--secrets PROJECT[/ENV]] [--env-file FILE] [-e KEY[=VALUE]] [--] COMMAND [ARG...]
+cw proxy shell [--local|--cloud] [--profile NAME|--no-profile] [--secrets PROJECT[/ENV]] [--env-file FILE] [-e KEY[=VALUE]]
+cw proxy serve [--local|--cloud] [--bind local|container] [--profile NAME|--no-profile] [--secrets PROJECT[/ENV]] [--env-file FILE] [-e KEY[=VALUE]] [--output text|json]
+```
+
+Every attached item arrives in one of two tiers:
+
+- **Proxied (real keys stay outside the process):** `--profile` attaches credentials from `cw credentials` (tools receive per-session `cwp1_…` placeholders, isolated agent login directories, or a sign-only `SSH_AUTH_SOCK`, never touching `~/.claude`, `~/.codex`, or `~/.gitconfig`), and host-bound secrets (`cw secrets … set KEY --host HOST`) arrive under `KEY` as `cwp1_…` placeholders swapped only on HTTPS requests to `HOST`.
+- **Plain (readable environment variables):** plain secrets (`--secrets`, `--user-secrets local|cloud`, `--org-secrets`), repeatable `--env-file FILE`, `-e / --env KEY[=VALUE]`, and `codewire.yaml` `environment:` enter under their original variable names. Precedence (highest to lowest): `-e/--env` → `--env-file` (later files win) → `codewire.yaml` → `--user-secrets` → `--secrets` → `--org-secrets`.
+
+Pass `--dry-run` on `run`, `shell`, or `serve` to preview the resolved profile, proxied hosts/keys, and plain variable names without starting the proxy or exposing any values. Pass `--trace` to stream compact host/status events to stderr. `cw proxy run` keeps stdout clean so it drops directly into pipes and stdio MCP server configs.

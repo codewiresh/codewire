@@ -15,31 +15,196 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use codewire_workload_secrets::{AntigravityLogin, ClaudeLogin, CodexLogin};
 
-/// PEM-encoded ephemeral CA certificate and combined system+CA bundle.
+/// PEM-encoded ephemeral CA certificate, combined system+CA bundle, optional
+/// Linux single-path `SSL_CERT_DIR`, and `NODE_EXTRA_CA_CERTS` file.
 pub(super) struct CaFiles {
     pub(super) ca_pem: PathBuf,
     pub(super) ca_bundle_pem: PathBuf,
+    pub(super) ca_dir: Option<PathBuf>,
+    pub(super) node_extra_ca_certs: PathBuf,
 }
 
-/// Write `ca.pem` (just the session CA) and `ca-bundle.pem` (system CA roots +
-/// session CA) into `session_dir`.
-pub(super) fn write_ca_files(session_dir: &Path, ca_der: &[u8]) -> anyhow::Result<CaFiles> {
+/// Write `ca.pem` (just the session CA), `ca-bundle.pem` (system CA roots +
+/// any parent `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE` + session CA), optional
+/// single-path `ca.d` on Linux (`publish_hosted`), and `node-extra-ca.pem`
+/// when a parent `NODE_EXTRA_CA_CERTS` PEM must be preserved.
+pub(super) fn write_ca_files(
+    session_dir: &Path,
+    ca_der: &[u8],
+    publish_ca_dir: bool,
+) -> anyhow::Result<CaFiles> {
+    write_ca_files_with_parent_env(
+        session_dir,
+        ca_der,
+        publish_ca_dir,
+        std::env::var("SSL_CERT_FILE").ok().as_deref(),
+        std::env::var("REQUESTS_CA_BUNDLE").ok().as_deref(),
+        std::env::var("NODE_EXTRA_CA_CERTS").ok().as_deref(),
+    )
+}
+
+pub(super) fn write_ca_files_with_parent_env(
+    session_dir: &Path,
+    ca_der: &[u8],
+    publish_ca_dir: bool,
+    parent_ssl_cert_file: Option<&str>,
+    parent_requests_ca_bundle: Option<&str>,
+    parent_node_extra_ca: Option<&str>,
+) -> anyhow::Result<CaFiles> {
     let ca_pem_text = der_to_pem("CERTIFICATE", ca_der);
     let ca_pem = session_dir.join("ca.pem");
-    write_private_file(&ca_pem, ca_pem_text.as_bytes(), 0o644)?;
-
-    let mut bundle = load_system_ca_bundle().unwrap_or_default();
-    if !bundle.is_empty() && !bundle.ends_with('\n') {
-        bundle.push('\n');
-    }
-    bundle.push_str(&ca_pem_text);
     let ca_bundle_pem = session_dir.join("ca-bundle.pem");
-    write_private_file(&ca_bundle_pem, bundle.as_bytes(), 0o644)?;
+    let ca_dir = publish_linux_ca_dir(session_dir, ca_der, publish_ca_dir, &ca_pem, &ca_bundle_pem);
+
+    if ca_dir.is_none() {
+        write_private_file(&ca_pem, ca_pem_text.as_bytes(), 0o644)?;
+        let bundle = build_combined_bundle(
+            load_system_ca_bundle(),
+            parent_ssl_cert_file,
+            parent_requests_ca_bundle,
+            &ca_pem_text,
+        );
+        write_private_file(&ca_bundle_pem, bundle.as_bytes(), 0o644)?;
+    } else if parent_ssl_cert_file.is_some() || parent_requests_ca_bundle.is_some() {
+        // Merge any parent SSL_CERT_FILE / REQUESTS_CA_BUNDLE into the published
+        // bundle so ambient host CA overrides are never lost.
+        let existing = fs::read_to_string(&ca_bundle_pem).unwrap_or_default();
+        if let Some(merged) = merge_parent_ca_files(
+            existing,
+            parent_ssl_cert_file,
+            parent_requests_ca_bundle,
+            &ca_pem_text,
+        ) {
+            let _ = fs::remove_file(&ca_bundle_pem);
+            write_private_file(&ca_bundle_pem, merged.as_bytes(), 0o644)?;
+        }
+    }
+
+    let node_extra_ca_certs = if let Some(parent_pem) = read_pem_file(parent_node_extra_ca) {
+        let mut combined = parent_pem;
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&ca_pem_text);
+        let path = session_dir.join("node-extra-ca.pem");
+        write_private_file(&path, combined.as_bytes(), 0o644)?;
+        path
+    } else {
+        ca_pem.clone()
+    };
 
     Ok(CaFiles {
         ca_pem,
         ca_bundle_pem,
+        ca_dir,
+        node_extra_ca_certs,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn publish_linux_ca_dir(
+    session_dir: &Path,
+    ca_der: &[u8],
+    publish_ca_dir: bool,
+    ca_pem: &Path,
+    ca_bundle_pem: &Path,
+) -> Option<PathBuf> {
+    if !publish_ca_dir {
+        return None;
+    }
+    let cert = codewire_vmm_guest_probe::EgressCaCertificate::from_der(ca_der.to_vec()).ok()?;
+    let dir = session_dir.join("ca.d");
+    let cacerts = session_dir.join("cacerts.jks");
+    codewire_vmm_guest_probe::guest::egress_trust::publish_hosted(
+        Some(&cert),
+        ca_pem,
+        ca_bundle_pem,
+        &dir,
+        &cacerts,
+    )
+    .ok()
+    .map(|()| dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_linux_ca_dir(
+    _session_dir: &Path,
+    _ca_der: &[u8],
+    _publish_ca_dir: bool,
+    _ca_pem: &Path,
+    _ca_bundle_pem: &Path,
+) -> Option<PathBuf> {
+    None
+}
+
+fn read_pem_file(path: Option<&str>) -> Option<String> {
+    let path = path.map(str::trim).filter(|p| !p.is_empty())?;
+    let contents = fs::read_to_string(path).ok()?;
+    contents.contains("BEGIN CERTIFICATE").then_some(contents)
+}
+
+fn build_combined_bundle(
+    system: Option<String>,
+    parent_ssl_cert_file: Option<&str>,
+    parent_requests_ca_bundle: Option<&str>,
+    ca_pem_text: &str,
+) -> String {
+    let mut bundle = system.unwrap_or_default();
+    for extra in [
+        read_pem_file(parent_ssl_cert_file),
+        read_pem_file(parent_requests_ca_bundle),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !bundle.contains(extra.trim()) {
+            if !bundle.is_empty() && !bundle.ends_with('\n') {
+                bundle.push('\n');
+            }
+            bundle.push_str(&extra);
+        }
+    }
+    if !bundle.is_empty() && !bundle.ends_with('\n') {
+        bundle.push('\n');
+    }
+    bundle.push_str(ca_pem_text);
+    bundle
+}
+
+fn merge_parent_ca_files(
+    mut base: String,
+    parent_ssl_cert_file: Option<&str>,
+    parent_requests_ca_bundle: Option<&str>,
+    ca_pem_text: &str,
+) -> Option<String> {
+    let mut extras = Vec::new();
+    for extra in [
+        read_pem_file(parent_ssl_cert_file),
+        read_pem_file(parent_requests_ca_bundle),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !base.contains(extra.trim()) {
+            extras.push(extra);
+        }
+    }
+    if extras.is_empty() {
+        return None;
+    }
+    for extra in extras {
+        if !base.is_empty() && !base.ends_with('\n') {
+            base.push('\n');
+        }
+        base.push_str(&extra);
+    }
+    if !base.contains(ca_pem_text.trim()) {
+        if !base.ends_with('\n') {
+            base.push('\n');
+        }
+        base.push_str(ca_pem_text);
+    }
+    Some(base)
 }
 
 fn der_to_pem(label: &str, der: &[u8]) -> String {
@@ -252,12 +417,33 @@ pub(super) struct ProxyEnvInputs<'a> {
     pub(super) claude_config_dir: Option<&'a Path>,
     pub(super) codex_home: Option<&'a Path>,
     pub(super) antigravity_token_file: Option<&'a Path>,
+    pub(super) bound_hosts: &'a [String],
+    pub(super) codex_selected: bool,
+    pub(super) for_container: bool,
     pub(super) extra_entries: &'a BTreeMap<String, String>,
 }
 
 /// Apply proxy + CA + SSH + Git + credential placeholder + secret environment
 /// variables into a map ready for child spawn or `session.env`.
 pub(super) fn build_proxy_env(inputs: &ProxyEnvInputs<'_>) -> BTreeMap<String, String> {
+    build_proxy_env_with_parent(
+        inputs,
+        std::env::var("SSL_CERT_FILE")
+            .ok()
+            .is_some_and(|v| !v.is_empty()),
+        std::env::var_os("NODE_USE_ENV_PROXY").is_some(),
+        std::env::var_os("CODEX_CA_CERTIFICATE").is_some(),
+        std::env::var_os("CARGO_NET_GIT_FETCH_WITH_CLI").is_some(),
+    )
+}
+
+pub(super) fn build_proxy_env_with_parent(
+    inputs: &ProxyEnvInputs<'_>,
+    parent_has_ssl_cert_file: bool,
+    parent_has_node_use_env_proxy: bool,
+    parent_has_codex_ca_certificate: bool,
+    parent_has_cargo_git_cli: bool,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
 
     if let Some(url) = inputs.proxy_url {
@@ -273,20 +459,41 @@ pub(super) fn build_proxy_env(inputs: &ProxyEnvInputs<'_>) -> BTreeMap<String, S
         );
         env.insert("NO_PROXY".to_owned(), no_proxy.clone());
         env.insert("no_proxy".to_owned(), no_proxy);
+        if !parent_has_node_use_env_proxy {
+            env.insert("NODE_USE_ENV_PROXY".to_owned(), "1".to_owned());
+        }
     }
 
     if let Some(ca) = inputs.ca {
         let ca_pem = ca.ca_pem.to_string_lossy().into_owned();
+        let node_ca = ca.node_extra_ca_certs.to_string_lossy().into_owned();
         let bundle = ca.ca_bundle_pem.to_string_lossy().into_owned();
         // Runtimes that append to system roots:
-        env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_pem.clone());
+        env.insert("NODE_EXTRA_CA_CERTS".to_owned(), node_ca);
         env.insert("DENO_CERT".to_owned(), ca_pem);
-        // Runtimes that replace system roots:
-        env.insert("SSL_CERT_FILE".to_owned(), bundle.clone());
+        // Single-path merged SSL_CERT_DIR on Linux hosts; SSL_CERT_FILE stays
+        // set on macOS, in serve's container session.env, or when the parent
+        // already had SSL_CERT_FILE set (so it cannot shadow ca.d).
+        if !inputs.for_container
+            && let Some(ca_dir) = &ca.ca_dir
+        {
+            env.insert(
+                "SSL_CERT_DIR".to_owned(),
+                ca_dir.to_string_lossy().into_owned(),
+            );
+            if parent_has_ssl_cert_file {
+                env.insert("SSL_CERT_FILE".to_owned(), bundle.clone());
+            }
+        } else {
+            env.insert("SSL_CERT_FILE".to_owned(), bundle.clone());
+        }
+        // Runtimes that read a combined CA bundle:
         env.insert("REQUESTS_CA_BUNDLE".to_owned(), bundle.clone());
         env.insert("CURL_CA_BUNDLE".to_owned(), bundle.clone());
-        env.insert("GIT_SSL_CAINFO".to_owned(), bundle.clone());
-        env.insert("AWS_CA_BUNDLE".to_owned(), bundle);
+        env.insert("AWS_CA_BUNDLE".to_owned(), bundle.clone());
+        if inputs.codex_selected && !parent_has_codex_ca_certificate {
+            env.insert("CODEX_CA_CERTIFICATE".to_owned(), bundle);
+        }
     }
 
     if let Some(sock) = inputs.ssh_auth_sock {
@@ -296,24 +503,38 @@ pub(super) fn build_proxy_env(inputs: &ProxyEnvInputs<'_>) -> BTreeMap<String, S
         );
     }
 
+    // Build GIT_CONFIG_* entries for GitHub credentials and per-host sslCAInfo
+    // (never global GIT_SSL_CAINFO or touching ~/.gitconfig).
+    let mut git_entries: Vec<(String, String)> = Vec::new();
     if let Some(token) = inputs.github_placeholder {
         env.insert("GH_TOKEN".to_owned(), token.to_owned());
         env.insert("GITHUB_TOKEN".to_owned(), token.to_owned());
-        // Wire git HTTPS for github.com via env vars without touching ~/.gitconfig.
-        env.insert("GIT_CONFIG_COUNT".to_owned(), "2".to_owned());
-        env.insert(
-            "GIT_CONFIG_KEY_0".to_owned(),
+        git_entries.push((
             "credential.https://github.com.username".to_owned(),
-        );
-        env.insert("GIT_CONFIG_VALUE_0".to_owned(), "x-access-token".to_owned());
-        env.insert(
-            "GIT_CONFIG_KEY_1".to_owned(),
+            "x-access-token".to_owned(),
+        ));
+        git_entries.push((
             "credential.https://github.com.helper".to_owned(),
-        );
-        env.insert(
-            "GIT_CONFIG_VALUE_1".to_owned(),
             format!("!f() {{ echo \"password={token}\"; }}; f"),
-        );
+        ));
+    }
+    if let Some(ca) = inputs.ca {
+        let bundle = ca.ca_bundle_pem.to_string_lossy().into_owned();
+        for host in inputs.bound_hosts {
+            git_entries.push((format!("http.https://{host}/.sslCAInfo"), bundle.clone()));
+        }
+    }
+    if !git_entries.is_empty() {
+        env.insert("GIT_CONFIG_COUNT".to_owned(), git_entries.len().to_string());
+        for (index, (key, value)) in git_entries.into_iter().enumerate() {
+            env.insert(format!("GIT_CONFIG_KEY_{index}"), key);
+            env.insert(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
+    }
+    if (inputs.github_placeholder.is_some() || !inputs.bound_hosts.is_empty())
+        && !parent_has_cargo_git_cli
+    {
+        env.insert("CARGO_NET_GIT_FETCH_WITH_CLI".to_owned(), "true".to_owned());
     }
 
     if let Some(dir) = inputs.claude_config_dir {
@@ -387,10 +608,11 @@ mod tests {
     #[test]
     fn dual_ca_files_separate_append_and_replace_bundles() {
         let dir = tempfile::tempdir().unwrap();
-        let files = write_ca_files(dir.path(), b"fake-der-bytes").unwrap();
+        let files = write_ca_files(dir.path(), b"fake-der-bytes", false).unwrap();
         let ca_pem = fs::read_to_string(&files.ca_pem).unwrap();
         let bundle = fs::read_to_string(&files.ca_bundle_pem).unwrap();
         assert!(ca_pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
         assert!(bundle.ends_with(&ca_pem));
+        assert_eq!(files.node_extra_ca_certs, files.ca_pem);
     }
 }

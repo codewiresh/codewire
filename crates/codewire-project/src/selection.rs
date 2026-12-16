@@ -75,7 +75,10 @@ impl<'a> StorageReference<'a> {
         }
         let (placement, selector) = if let Some(selector) = value.strip_prefix("local:") {
             (Some(StoragePlacement::Local), selector)
-        } else if let Some(selector) = value.strip_prefix("platform:") {
+        } else if let Some(selector) = value
+            .strip_prefix("platform:")
+            .or_else(|| value.strip_prefix("cloud:"))
+        {
             (Some(StoragePlacement::Platform), selector)
         } else {
             (None, value)
@@ -108,8 +111,9 @@ fn valid_exact_id(selector: &str) -> bool {
 fn invalid(field: &'static str) -> ProjectError {
     ProjectError::InvalidField {
         field,
-        detail: "expected a name or exact id, optionally qualified with local: or platform:"
-            .to_owned(),
+        detail:
+            "expected a name or exact id, optionally qualified with local:, cloud:, or platform:"
+                .to_owned(),
     }
 }
 
@@ -262,6 +266,16 @@ mod tests {
             qualified.qualified_environment().as_deref(),
             Some("platform:prod")
         );
+
+        let cloud_qualified = ProjectSecretSelector::parse("cloud:myapp/prod").unwrap();
+        assert_eq!(cloud_qualified.placement, Some(StoragePlacement::Platform));
+        assert_eq!(cloud_qualified.project, "myapp");
+        assert_eq!(cloud_qualified.environment, Some("prod"));
+        assert_eq!(cloud_qualified.project_reference(), "platform:myapp");
+
+        let cloud_profile = StorageReference::profile("cloud:work").unwrap();
+        assert_eq!(cloud_profile.placement, Some(StoragePlacement::Platform));
+        assert_eq!(cloud_profile.selector, "work");
 
         let by_id = ProjectSecretSelector::parse(
             "local:id:6bf8d155-e84c-4fc5-b479-b17022fe41dd/id:7bf8d155-e84c-4fc5-b479-b17022fe41de",

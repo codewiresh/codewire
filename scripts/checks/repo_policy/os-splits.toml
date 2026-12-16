@@ -151,6 +151,7 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/commands/native/sources.rs" = { group = "vm-backend", count = 1 }
 "crates/codewire-cli/src/commands/platform_commands.rs" = { group = "browser", count = 1 }
 "crates/codewire-cli/src/commands/platform_commands/doctor_checks.rs" = { group = "dispatch", count = 3 }
+"crates/codewire-cli/src/commands/proxy/bootstrap.rs" = { group = "credentials", count = 2 }
 "crates/codewire-cli/src/commands/sessions.rs" = { group = "member", count = 1 }
 "crates/codewire-cli/src/commands/sessions/agents.rs" = { group = "hosted", count = 53 }
 "crates/codewire-cli/src/commands/sessions/agents/host_control/tests.rs" = { group = "member", count = 1 }

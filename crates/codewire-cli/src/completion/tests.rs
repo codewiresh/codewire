@@ -484,3 +484,18 @@ fn every_visible_name_argument_in_command_tree_is_accounted_for() {
         "visible name arguments missing a completer: {missing:?}"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn proxy_subcommands_wire_profile_and_org_completers() {
+    let tree = command_with_completers();
+    for sub in ["run", "shell", "serve"] {
+        for arg_id in ["profile", "org"] {
+            let arg = find_arg(&tree, &["proxy", sub], arg_id);
+            assert!(
+                arg.get::<ArgValueCompleter>().is_some(),
+                "cw proxy {sub} --{arg_id} must have a dynamic completer"
+            );
+        }
+    }
+}

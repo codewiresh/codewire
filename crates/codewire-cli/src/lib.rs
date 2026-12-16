@@ -496,8 +496,36 @@ enum Command {
     Policy(PolicyArgs),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(
-        about = "Run host processes, shells, or containers behind Codewire's credential proxy",
-        long_about = "Run any command, shell, or container on this host behind Codewire's credential proxy.\n\nProvider credentials and host-bound secrets stay outside the child process behind a name-constrained TLS front door; the child receives per-session placeholders that die when the session ends."
+        about = "Run commands, shells, or containers on this computer behind Codewire's credential proxy",
+        long_about = "\
+Run any command, shell, or container on this computer behind Codewire's credential proxy.
+
+How credentials and environment variables work together:
+  Proxied (real keys stay outside the process):
+    • --profile attaches credentials from `cw credentials` (Claude, Codex, Antigravity,
+      OpenAI, Gemini, GitHub, SSH, host-bound tokens). Tools receive per-session `cwp1_…`
+      placeholders, isolated agent login dirs, or a sign-only `SSH_AUTH_SOCK` — never
+      touching `~/.claude`, `~/.codex`, or `~/.gitconfig`.
+    • Host-bound secrets (`cw secrets … set KEY --host HOST`) also arrive under `KEY` as
+      `cwp1_…` placeholders and are swapped only on HTTPS requests to `HOST`.
+  Plain (readable environment variables):
+    • Plain secrets (`--secrets`, `--user-secrets`, `--org-secrets`), `--env-file`, and
+      `-e / --env` are injected under their original names (`DATABASE_URL`, `PORT`).
+
+Examples:
+  cw proxy run claude                                     # default profile or codewire.yaml
+  cw proxy run --local --profile work -- codex            # profile stored on this computer
+  cw proxy run --cloud --secrets myapp/dev npm run dev    # cloud secrets + default profile
+  cw proxy run --secrets myapp/dev --env-file .env.local pytest
+  cw proxy shell --profile work --secrets myapp/dev       # interactive $SHELL session
+  cw proxy serve --bind container --secrets myapp/dev     # session.env + CA for Docker",
+        after_help = "\
+What to do next:
+  1. Connect a provider credential:   cw credentials add
+  2. Store a proxy-bound app secret:  cw secrets set STRIPE_KEY --host api.stripe.com
+  3. Store a plain app secret:        cw secrets set DATABASE_URL
+  4. Preview hosts & env vars first:  cw proxy run --dry-run -- true
+  5. Need full VM isolation instead?  cw create --local --path .   (or `cw create --cloud`)"
     )]
     Proxy(ProxyArgs),
     #[command(

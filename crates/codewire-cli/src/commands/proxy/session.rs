@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,7 @@ use codewire_access::{
     AccessProfileId, CapabilitySlot, CredentialAuthKind, EnvironmentAccessBinding, EnvironmentId,
     ManagedCredentialClient, ManagedCredentialClients, front_door_hosts,
 };
+use codewire_client::CodewireClient;
 use codewire_credential_bridge::serve_ssh_agent;
 use codewire_egress_front_door::connect::{
     ConnectEvent, ConnectProxyConfig, serve_connect_listener,
@@ -48,23 +49,60 @@ use super::bootstrap::{
 };
 use super::virtual_runner::VirtualRunner;
 use super::{ProxyBindMode, ProxySelectionArgs};
+use crate::build_record::cli_version;
 use crate::commands::credential_authority::{
     authority_config, configured_authority_store, connect_configured_authority,
 };
 use crate::commands::native::sources::{
     ResolvedSources, SourceChanges, resolve_requested_sources, select_local_default_profile,
 };
-use crate::commands::{Globals, OutputFormat, local_credential_root, project_file};
+use crate::commands::{
+    EnvironmentPlacement, Globals, OutputFormat, local_credential_root, project_file,
+    resolve_platform,
+};
 use crate::config::{OsEnv, ResolvePaths};
+use crate::error_report::with_next_step;
+use crate::output::{Capabilities, OutputMode, Status};
+use crate::parse_env_overrides;
 
 const FIRST_EPOCH_TIMEOUT: Duration = Duration::from_secs(15);
 const PROJECTION_TTL_MS: u64 = 30_000;
 const SESSION_GENERATION: u64 = 1;
 
+/// Proxy and CA control variables that plain env sources (`codewire.yaml`,
+/// `--env-file`, `-e/--env`) cannot overwrite.
+const PROXY_RESERVED_ENV_KEYS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "AWS_CA_BUNDLE",
+    "DENO_CERT",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "SSH_AUTH_SOCK",
+    "CODEWIRE_ANTIGRAVITY_OAUTH_TOKEN_FILE",
+];
+
+/// Metadata for a host-bound application secret shown in `--dry-run` (value-free).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DryRunBoundSecret {
+    pub(super) key: String,
+    pub(super) hosts: Vec<String>,
+    pub(super) source: String,
+}
+
 /// Resolved selection metadata used both for `--dry-run` and live startup.
 pub(super) struct ResolvedProxySelection {
     pub(super) spec: ProjectSpec,
     pub(super) sources: ResolvedSources,
+    pub(super) profile_placement: Option<StoragePlacement>,
+    pub(super) project_placement: Option<StoragePlacement>,
     pub(super) spec_sha256: [u8; 32],
     pub(super) managed_clients: ManagedCredentialClients,
     pub(super) local_profile_id: Option<AccessProfileId>,
@@ -73,6 +111,8 @@ pub(super) struct ResolvedProxySelection {
     pub(super) platform_binding: Option<PlatformCredentialBinding>,
     pub(super) bound_hosts: Vec<String>,
     pub(super) bound_suffixes: Vec<String>,
+    pub(super) dry_run_bound_secrets: Vec<DryRunBoundSecret>,
+    pub(super) dry_run_plain_vars: BTreeMap<String, String>,
 }
 
 /// Live `cw proxy` session with running CONNECT listener, broker, and temp dir.
@@ -127,14 +167,24 @@ impl ProxySession {
 pub(super) async fn resolve_proxy_selection(
     globals: &Globals,
     selection: &ProxySelectionArgs,
+    env_files: &[PathBuf],
     extra_env: &[String],
+    subcommand_name: &str,
 ) -> anyhow::Result<ResolvedProxySelection> {
     let mut spec = load_cwd_project_spec()?;
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+
+    let mut plain_var_sources: BTreeMap<String, String> = spec
+        .environment
+        .keys()
+        .map(|k| (k.clone(), "codewire.yaml".to_owned()))
+        .collect();
 
     // Apply explicit `--local`/`--cloud` placement prefix to bare selectors.
     let placement_prefix = match globals.placement {
-        Some(crate::commands::EnvironmentPlacement::Local) => Some("local"),
-        Some(crate::commands::EnvironmentPlacement::Platform) => Some("platform"),
+        Some(EnvironmentPlacement::Local) => Some("local"),
+        Some(EnvironmentPlacement::Platform) => Some("platform"),
         None => None,
     };
 
@@ -162,35 +212,59 @@ pub(super) async fn resolve_proxy_selection(
         spec.credentials = None;
     }
 
-    // Parse `-e KEY[=VALUE]` overrides so they participate in override/reserved
-    // precedence identically to `cw create`.
-    for entry in extra_env {
-        let (k, v) = parse_env_override(entry)?;
-        spec.environment.insert(k, v);
+    // Load repeatable `--env-file` defaults (later files win, above codewire.yaml).
+    for path in env_files {
+        let entries = parse_env_file(path)?;
+        let label = format!("--env-file {}", path.display());
+        for (k, v) in entries {
+            spec.environment.insert(k.clone(), v);
+            plain_var_sources.insert(k, label.clone());
+        }
     }
 
+    // Parse `-e KEY[=VALUE]` overrides via the shared parser (highest precedence,
+    // validates POSIX variable names before echoing).
+    for (k, v) in parse_env_overrides(extra_env, &env)? {
+        spec.environment.insert(k.clone(), v);
+        plain_var_sources.insert(k, "--env".to_owned());
+    }
+
+    validate_proxy_reserved_env(&spec.environment)?;
     spec.validate()?;
 
-    // Fall back to local default profile when no profile was named and
-    // `--no-profile` wasn't passed (same rule as `cw create`).
-    if !matches!(
-        globals.placement,
-        Some(crate::commands::EnvironmentPlacement::Platform)
-    ) {
+    let mut effective_globals = globals.clone();
+    if let Some(org) = &selection.org {
+        effective_globals.org = Some(org.clone());
+    }
+
+    // Fall back to default profile when no profile was named and `--no-profile`
+    // wasn't passed: local default for default/--local, cloud default for --cloud.
+    if matches!(globals.placement, Some(EnvironmentPlacement::Platform)) {
+        select_cloud_default_profile(
+            &effective_globals,
+            &paths,
+            &env,
+            &mut spec,
+            selection.no_profile,
+        )
+        .await?;
+    } else {
         select_local_default_profile(&mut spec, selection.no_profile, OutputFormat::Json).await?;
     }
 
     let has_any_source = spec.credentials.is_some()
         || !spec.secrets.project.is_empty()
         || spec.secrets.user.is_some()
-        || spec.secrets.organization;
-    anyhow::ensure!(
-        has_any_source,
-        "nothing selected to proxy; pass --profile, --secrets, --user-secrets, or --org-secrets (or run in a directory with codewire.yaml)"
-    );
+        || spec.secrets.organization
+        || !spec.environment.is_empty();
+    if !has_any_source {
+        return Err(empty_selection_error(
+            globals,
+            selection.no_profile,
+            subcommand_name,
+        ));
+    }
 
-    let env = OsEnv;
-    let paths = ResolvePaths::from_env(&env)?;
     let local_root = local_credential_root(&env)?;
     let mut local_client = if local_root
         .join(codewire_local_credentials::DATABASE_FILE)
@@ -203,11 +277,6 @@ pub(super) async fn resolve_proxy_selection(
     } else {
         None
     };
-
-    let mut effective_globals = globals.clone();
-    if let Some(org) = &selection.org {
-        effective_globals.org = Some(org.clone());
-    }
 
     let mut sources = resolve_requested_sources(
         &effective_globals,
@@ -226,6 +295,11 @@ pub(super) async fn resolve_proxy_selection(
         .map(|c| StorageReference::profile(&c.profile))
         .transpose()?
         .and_then(|r| r.placement);
+    let project_placement = if spec.secrets.project.is_empty() {
+        None
+    } else {
+        StorageReference::project(&spec.secrets.project)?.placement
+    };
 
     // Populate slots and Anthropic form for local profiles (platform profiles
     // already carry them from `resolve_requested_sources`).
@@ -348,10 +422,12 @@ pub(super) async fn resolve_proxy_selection(
         None
     };
 
-    // Collect static front-door hosts from provider slots plus any local
-    // bound secret hosts so `--dry-run` shows the complete bound host set.
+    // Collect static front-door hosts from provider slots plus any local/cloud
+    // bound secret hosts and plain secret names so `--dry-run` shows the
+    // complete two-tier preview without exposing values.
     let mut bound_hosts_set = BTreeSet::new();
     let mut bound_suffixes = Vec::new();
+    let mut dry_run_bound_secrets = Vec::new();
     for entry in front_door_hosts(managed_clients) {
         if entry.suffix {
             bound_suffixes.push(entry.host.to_owned());
@@ -359,6 +435,14 @@ pub(super) async fn resolve_proxy_selection(
             bound_hosts_set.insert(entry.host.to_owned());
         }
     }
+    let project_label =
+        sources
+            .project_name
+            .as_ref()
+            .map(|name| match &sources.project_environment_name {
+                Some(env_name) => format!("{name}/{env_name}"),
+                None => name.clone(),
+            });
     if let Some(projection) = &local_projection
         && let Ok(cfg) = authority_config(local_credential_root(&env)?)
         && let Ok(mut control) = LocalCredentialControlClient::connect(&cfg).await
@@ -367,6 +451,12 @@ pub(super) async fn resolve_proxy_selection(
     {
         for secret in &record {
             bound_hosts_set.extend(secret.hosts.iter().cloned());
+            let source = describe_secret_path(&secret.path, project_label.as_deref(), true);
+            dry_run_bound_secrets.push(DryRunBoundSecret {
+                key: secret.key.clone(),
+                hosts: secret.hosts.clone(),
+                source,
+            });
         }
     }
     if let Some(platform) = &platform_binding
@@ -379,8 +469,18 @@ pub(super) async fn resolve_proxy_selection(
             .await
     {
         for secret in &record.secrets {
+            let source = describe_secret_path(&secret.path, project_label.as_deref(), false);
             if let Some(bound) = &secret.bound {
                 bound_hosts_set.extend(bound.hosts.iter().cloned());
+                dry_run_bound_secrets.push(DryRunBoundSecret {
+                    key: secret.key.clone(),
+                    hosts: bound.hosts.clone(),
+                    source,
+                });
+            } else {
+                plain_var_sources
+                    .entry(secret.key.clone())
+                    .or_insert(source);
             }
         }
     }
@@ -389,6 +489,8 @@ pub(super) async fn resolve_proxy_selection(
     Ok(ResolvedProxySelection {
         spec,
         sources,
+        profile_placement,
+        project_placement,
         spec_sha256,
         managed_clients,
         local_profile_id,
@@ -397,6 +499,8 @@ pub(super) async fn resolve_proxy_selection(
         platform_binding,
         bound_hosts,
         bound_suffixes,
+        dry_run_bound_secrets,
+        dry_run_plain_vars: plain_var_sources,
     })
 }
 
@@ -404,6 +508,7 @@ pub(super) async fn resolve_proxy_selection(
 pub(super) async fn start_proxy_session(
     mut resolved: ResolvedProxySelection,
     bind_mode: ProxyBindMode,
+    for_container: bool,
     trace: bool,
 ) -> anyhow::Result<ProxySession> {
     let env_os = OsEnv;
@@ -713,7 +818,7 @@ pub(super) async fn start_proxy_session(
         let suffixes: Vec<&str> = resolved.bound_suffixes.iter().map(String::as_str).collect();
         let ca = EnvironmentCa::generate_with_suffixes(names, suffixes)
             .map_err(|e| anyhow::anyhow!("generate session CA: {e}"))?;
-        let ca_files = write_ca_files(&session_dir, ca.certificate_der().as_ref())?;
+        let ca_files = write_ca_files(&session_dir, ca.certificate_der().as_ref(), !for_container)?;
 
         let routes = RouteTable::for_intercepts(&intercepts).unwrap_or_else(RouteTable::unrouted);
         let backend = CredentialRouteBackend::new(routes, virtual_runner.front_door_bridge.clone());
@@ -754,8 +859,10 @@ pub(super) async fn start_proxy_session(
                 eprintln!("[cw-proxy] passthrough {host}:{port}");
             }
             ConnectEvent::TlsHandshakeFailed { host } => {
+                let style = Capabilities::from_process(OutputMode::Text).stderr_style();
+                let glyph = style.status(Status::Attention);
                 eprintln!(
-                    "[cw-proxy] TLS rejected by client for {host} — this runtime may ignore SSL_CERT_FILE (CA bundle: {ca_bundle_hint})"
+                    "{glyph} TLS rejected by client for {host} — check SSL_CERT_DIR / SSL_CERT_FILE (CA bundle: {ca_bundle_hint})"
                 );
             }
             ConnectEvent::AuthRejected if trace => {
@@ -789,6 +896,15 @@ pub(super) async fn start_proxy_session(
         extra_entries.insert(k.clone(), v.clone());
     }
 
+    let bound_hosts_vec: Vec<String> = all_exact_hosts.into_iter().collect();
+    let codex_selected = codex_home.is_some()
+        || resolved
+            .managed_clients
+            .contains(ManagedCredentialClient::Codex)
+        || resolved
+            .managed_clients
+            .contains(ManagedCredentialClient::OpenAi);
+
     let env = build_proxy_env(&ProxyEnvInputs {
         proxy_url: proxy_url.as_deref(),
         ca: ca_files.as_ref(),
@@ -797,6 +913,9 @@ pub(super) async fn start_proxy_session(
         claude_config_dir: claude_config_dir.as_deref(),
         codex_home: codex_home.as_deref(),
         antigravity_token_file: antigravity_token_file.as_deref(),
+        bound_hosts: &bound_hosts_vec,
+        codex_selected,
+        for_container,
         extra_entries: &extra_entries,
     });
 
@@ -805,7 +924,7 @@ pub(super) async fn start_proxy_session(
         session_dir,
         proxy_url,
         ca_files,
-        bound_hosts: all_exact_hosts.into_iter().collect(),
+        bound_hosts: bound_hosts_vec,
         env,
         authority_config: authority_cfg,
         created_local_binding,
@@ -828,7 +947,10 @@ fn load_cwd_project_spec() -> anyhow::Result<ProjectSpec> {
 }
 
 fn qualify_selector(selector: &str, placement_prefix: Option<&str>) -> String {
-    if selector.starts_with("local:") || selector.starts_with("platform:") {
+    if selector.starts_with("local:")
+        || selector.starts_with("platform:")
+        || selector.starts_with("cloud:")
+    {
         return selector.to_owned();
     }
     match placement_prefix {
@@ -930,15 +1052,146 @@ fn create_session_dir(session_uuid: Uuid) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-fn parse_env_override(raw: &str) -> anyhow::Result<(String, String)> {
-    if let Some((k, v)) = raw.split_once('=') {
-        anyhow::ensure!(!k.is_empty(), "invalid -e entry: empty variable name");
-        Ok((k.to_owned(), v.to_owned()))
+pub(super) fn empty_selection_error(
+    globals: &Globals,
+    no_profile: bool,
+    subcommand_name: &str,
+) -> anyhow::Error {
+    if no_profile {
+        let next = match subcommand_name {
+            "shell" => "cw proxy shell --no-profile --secrets PROJECT",
+            "serve" => "cw proxy serve --no-profile --secrets PROJECT",
+            _ => "cw proxy run --no-profile --secrets PROJECT -- COMMAND",
+        };
+        with_next_step(
+            anyhow::anyhow!("nothing selected to proxy with --no-profile"),
+            next,
+        )
     } else {
-        anyhow::ensure!(!raw.is_empty(), "invalid -e entry: empty variable name");
-        let val = std::env::var(raw)
-            .with_context(|| format!("environment variable `{raw}` is not set"))?;
-        Ok((raw.to_owned(), val))
+        let next = if matches!(globals.placement, Some(EnvironmentPlacement::Platform)) {
+            "cw credentials --cloud add"
+        } else {
+            "cw credentials add"
+        };
+        with_next_step(
+            anyhow::anyhow!("no profile or secrets selected to proxy"),
+            next,
+        )
+    }
+}
+
+async fn select_cloud_default_profile(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &OsEnv,
+    spec: &mut ProjectSpec,
+    no_profile: bool,
+) -> anyhow::Result<()> {
+    if no_profile || spec.credentials.is_some() {
+        return Ok(());
+    }
+    let Ok(platform) = resolve_platform(globals, paths, env) else {
+        return Ok(());
+    };
+    let Ok(client_cfg) = platform.client_config() else {
+        return Ok(());
+    };
+    let Ok(client_cfg) = client_cfg.with_user_agent(format!("codewire-cli/{}", cli_version()))
+    else {
+        return Ok(());
+    };
+    let Ok(tokens) = platform.token_provider() else {
+        return Ok(());
+    };
+    let Ok(client) = CodewireClient::with_token_provider(client_cfg, tokens) else {
+        return Ok(());
+    };
+    let Ok(profiles) = crate::commands::platform_profiles::list_profiles(&client).await else {
+        return Ok(());
+    };
+    if let Some(default_profile) = profiles.into_iter().find(|p| p.is_default) {
+        spec.credentials = Some(CredentialBinding {
+            profile: format!("platform:id:{}", default_profile.id),
+        });
+    }
+    Ok(())
+}
+
+fn validate_proxy_reserved_env(environment: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    for key in environment.keys() {
+        if PROXY_RESERVED_ENV_KEYS.contains(&key.as_str()) {
+            anyhow::bail!(
+                "invalid environment: {key} is reserved for Codewire proxy runtime control"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Parse a `.env`-style file (`KEY=VALUE`, `#` comments, blank lines, optional
+/// `export ` prefix, and matching single/double quotes). Never echoes values.
+pub(super) fn parse_env_file(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("read env file `{}`", path.display()))?;
+    parse_env_file_contents(&contents, &path.display().to_string())
+}
+
+pub(super) fn parse_env_file_contents(
+    contents: &str,
+    source_name: &str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut entries = BTreeMap::new();
+    for (index, raw_line) in contents.lines().enumerate() {
+        let line_no = index + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((raw_key, raw_value)) = body.split_once('=') else {
+            anyhow::bail!("invalid line {line_no} in `{source_name}`: expected KEY=VALUE");
+        };
+        let key = raw_key.trim();
+        anyhow::ensure!(
+            codewire_project::is_valid_environment_key(key),
+            "invalid variable name on line {line_no} in `{source_name}`"
+        );
+        let value = unquote_env_value(raw_value.trim());
+        entries.insert(key.to_owned(), value);
+    }
+    Ok(entries)
+}
+
+fn unquote_env_value(raw: &str) -> String {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        raw[1..raw.len() - 1].to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn describe_secret_path(path: &str, project_label: Option<&str>, is_local: bool) -> String {
+    if path.contains("/users/") || path.contains("user") {
+        if is_local {
+            "personal · on this computer".to_owned()
+        } else {
+            "personal · in your Codewire account".to_owned()
+        }
+    } else if path.contains("/organizations/") || path.contains("/org/") {
+        "organization · in your Codewire account".to_owned()
+    } else if let Some(project) = project_label {
+        project.to_owned()
+    } else if is_local {
+        "on this computer".to_owned()
+    } else {
+        "in your Codewire account".to_owned()
     }
 }
 
