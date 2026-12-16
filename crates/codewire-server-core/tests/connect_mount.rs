@@ -743,3 +743,173 @@ async fn protocol_version_validated_when_present_never_required() {
     // Absence is fine — proven throughout this file; asserted explicitly in
     // unary_json_roundtrip_with_standard_middleware.
 }
+
+#[tokio::test]
+async fn client_streaming_upload_interrupted_mid_upload_logs_failure_and_non_200() {
+    use axum::body::Bytes;
+    use futures::StreamExt as _;
+    use http_body_util::{BodyExt as _, StreamBody};
+
+    let log_buf = init_log_capture();
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+
+    let connect = connectrpc::Router::new().route_client_stream(
+        "codewire.testing.v1.UploadService",
+        "Upload",
+        connectrpc::client_streaming_handler_fn(
+            move |_ctx: RequestContext,
+                  mut reqs: std::pin::Pin<
+                Box<
+                    dyn futures::Stream<Item = Result<PingRequest, connectrpc::ConnectError>>
+                        + Send,
+                >,
+            >| {
+                let started_tx = Arc::clone(&started_tx);
+                async move {
+                    let mut count = 0usize;
+                    while let Some(item) = reqs.next().await {
+                        let msg = item.map_err(|err| {
+                            connectrpc::ConnectError::invalid_argument(format!(
+                                "upload stream interrupted: {err}"
+                            ))
+                        })?;
+                        count += 1;
+                        if msg.message == "hold"
+                            && let Some(tx) = started_tx.lock().unwrap().take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    }
+                    if count < 2 {
+                        return Err(connectrpc::ConnectError::invalid_argument(
+                            "upload ended before all chunks arrived",
+                        ));
+                    }
+                    Ok(connectrpc::Response::new(PingResponse {
+                        message: format!("received {count}"),
+                        ..Default::default()
+                    }))
+                }
+            },
+        ),
+    );
+
+    let router = AppBuilder::new("codewire-server-core-test")
+        .with_connect_routes(connect)
+        .into_router();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(codewire_server_core::serve_with_listener(router, listener));
+
+    let upload_url = format!("http://{addr}/codewire.testing.v1.UploadService/Upload");
+    let frame = |msg: &str| {
+        let payload = PingRequest {
+            message: msg.to_owned(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(0x00);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out
+    };
+
+    // Case 1: client stops mid-upload after only one chunk (truncated upload).
+    let partial_req = http::Request::post(&upload_url)
+        .header("content-type", "application/connect+proto")
+        .header("user-agent", "cw-test-partial-upload")
+        .body(full_body(frame("chunk-1").into()))
+        .expect("request");
+    let resp = HttpClient::plaintext_http2_only()
+        .send(partial_req)
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 200);
+    let _ = resp.into_body().collect().await.expect("drain response");
+
+    assert_log_line(&[
+        "service=codewire.testing.v1.UploadService",
+        "method=Upload",
+        "protocol=connect",
+        "code=invalid_argument",
+        "http_status=400",
+        "user_agent=cw-test-partial-upload",
+    ]);
+
+    // Case 2: client resets/drops the HTTP/2 stream mid-upload while server is waiting.
+    let (mut body_tx, body_rx) = futures::channel::mpsc::channel::<
+        Result<hyper::body::Frame<Bytes>, connectrpc::ConnectError>,
+    >(2);
+    body_tx
+        .try_send(Ok(hyper::body::Frame::data(Bytes::from(frame("hold")))))
+        .expect("send first chunk");
+    let stream_body = http_body_util::combinators::BoxBody::new(StreamBody::new(body_rx));
+    let reset_req = http::Request::post(&upload_url)
+        .header("content-type", "application/connect+proto")
+        .header("user-agent", "cw-test-reset-upload")
+        .body(stream_body)
+        .expect("request");
+    let send_task = tokio::spawn(async move {
+        let _ = HttpClient::plaintext_http2_only().send(reset_req).await;
+    });
+
+    started_rx.await.expect("server received first chunk");
+    // Abort the client mid-upload without closing the upload cleanly.
+    send_task.abort();
+    drop(body_tx);
+
+    // Wait briefly for the server's h2 stream reset to emit the log line.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let reset_line = loop {
+        let found = {
+            let logs = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+            logs.lines()
+                .find(|line| {
+                    line.contains("connect_rpc") && line.contains("user_agent=cw-test-reset-upload")
+                })
+                .map(str::to_owned)
+        };
+        if let Some(line) = found {
+            break line;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for reset upload connect_rpc log"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(
+        !reset_line.contains("code=ok") && !reset_line.contains("http_status=200"),
+        "reset upload must not log code=ok or http_status=200: {reset_line}"
+    );
+
+    // Case 3: complete upload still logs code=ok and http_status=200.
+    let mut complete = frame("chunk-1");
+    complete.extend_from_slice(&frame("chunk-2"));
+    let ok_req = http::Request::post(&upload_url)
+        .header("content-type", "application/connect+proto")
+        .header("user-agent", "cw-test-ok-upload")
+        .body(full_body(complete.into()))
+        .expect("request");
+    let resp = HttpClient::plaintext_http2_only()
+        .send(ok_req)
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 200);
+    let _ = resp.into_body().collect().await.expect("drain response");
+
+    assert_log_line(&[
+        "service=codewire.testing.v1.UploadService",
+        "method=Upload",
+        "protocol=connect",
+        "code=ok",
+        "http_status=200",
+        "user_agent=cw-test-ok-upload",
+    ]);
+}

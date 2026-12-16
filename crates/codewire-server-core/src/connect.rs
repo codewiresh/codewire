@@ -1038,6 +1038,7 @@ pub fn credential_mutation_authority(
         })
 }
 
+mod stream_log;
 mod wire_error;
 pub use wire_error::{app_error_to_wire, rpc_app_error, wire_error};
 
@@ -1135,10 +1136,15 @@ fn is_native_grpc_essence(essence: &str) -> bool {
 
 /// D7: one INFO event per RPC request — service, method, admitted wire
 /// protocol (or `unknown` for a pre-admission rejection), Connect status code,
-/// non-sensitive `google.rpc.ErrorInfo.reason` when present on non-OK unary
-/// errors, duration, credential kind, privacy-conscious principal fingerprint,
+/// non-sensitive `google.rpc.ErrorInfo.reason` when present on non-OK errors,
+/// duration, credential kind, privacy-conscious principal fingerprint,
 /// server-derived synthetic classification, and user agent. Target
 /// `connect_rpc`.
+///
+/// Streaming responses carry HTTP 200 on the wire and report their outcome in
+/// a Connect `EndStreamResponse` envelope or gRPC `grpc-status` trailer, so
+/// their log event is emitted once the response stream finishes, errors, or is
+/// dropped (including a client reset mid-upload).
 async fn log_rpc(req: Request, next: Next) -> Response {
     // Mounted paths are always "/{package}.{Service}/{method...}".
     let path = req.uri().path().to_owned();
@@ -1151,11 +1157,17 @@ async fn log_rpc(req: Request, next: Next) -> Response {
         .and_then(|value| value.to_str().ok())
         .unwrap_or("unknown")
         .to_owned();
-    let start = Instant::now();
+    let mut pre_response_guard =
+        stream_log::PreResponseGuard::new(stream_log::PreResponseContext {
+            service,
+            method,
+            user_agent,
+            start: Instant::now(),
+        });
     let resp = next.run(req).await;
-    let duration_ms = (start.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0;
+    let ctx = pre_response_guard.disarm();
 
-    let http_status = resp.status().as_u16();
+    let wire_http_status = resp.status().as_u16();
     let credential = resp
         .extensions()
         .get::<RpcCredentialKind>()
@@ -1173,24 +1185,47 @@ async fn log_rpc(req: Request, next: Next) -> Response {
         .get::<ValidatedRpcProtocol>()
         .map(|protocol| protocol.0)
         .unwrap_or("unknown");
-    let (code, error_reason, resp) = connect_code_for_response(resp).await;
-
-    tracing::info!(
-        target: "connect_rpc",
-        service = %service,
-        method = %method,
-        protocol = %protocol,
-        code = %code,
-        error_reason = error_reason.as_deref().map(tracing::field::display),
-        http_status,
-        duration_ms,
-        credential = %credential,
-        principal_fingerprint = %principal_fingerprint,
+    let meta = stream_log::RpcLogMeta {
+        service: ctx.service,
+        method: ctx.method,
+        protocol,
+        credential,
+        principal_fingerprint,
         synthetic,
-        user_agent = %user_agent,
-        "connect rpc"
-    );
+        user_agent: ctx.user_agent,
+        start: ctx.start,
+        wire_http_status,
+    };
+
+    if let Some(sniffer) = streaming_sniffer_for_response(&resp) {
+        let (parts, body) = resp.into_parts();
+        let observed = stream_log::ObservedStreamingBody::new(body, sniffer, meta);
+        return Response::from_parts(parts, Body::new(observed));
+    }
+
+    let (code, error_reason, resp) = connect_code_for_response(resp).await;
+    meta.emit(&code, error_reason.as_deref());
     resp
+}
+
+fn streaming_sniffer_for_response(resp: &Response) -> Option<stream_log::StreamSniffer> {
+    if resp.status() != StatusCode::OK {
+        return None;
+    }
+    if grpc_code_for_response_headers(resp.headers()).is_some() {
+        return None;
+    }
+    let essence = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(content_type_essence)?;
+    if is_connect_streaming_essence(&essence) {
+        Some(stream_log::StreamSniffer::connect())
+    } else if is_native_grpc_essence(&essence) {
+        Some(stream_log::StreamSniffer::grpc())
+    } else {
+        None
+    }
 }
 
 /// Cap on logged `google.rpc.ErrorInfo.reason` codes so only bounded machine
@@ -1233,12 +1268,13 @@ fn extract_error_info_reason(doc: &serde_json::Value) -> Option<String> {
 }
 
 /// Derives the Connect status code and optional `google.rpc.ErrorInfo.reason`
-/// for a served response.
+/// for a non-streaming response (or a native-gRPC trailers-only response).
 ///
 /// A native-gRPC trailers-only response echoes `grpc-status` in its response
 /// headers, and that canonical status takes precedence over HTTP 200.
-/// Otherwise HTTP 200 is `ok` (streaming end-of-stream errors that exist only
-/// in body trailers are not visible at this layer).
+/// Streaming responses (`application/connect+*` and `application/grpc*` with
+/// HTTP 200 and no header `grpc-status`) are observed by
+/// [`stream_log::ObservedStreamingBody`] instead of this function.
 /// Unary errors are `application/json` Connect error documents, so for
 /// small JSON error bodies the authoritative `code` and non-sensitive
 /// `ErrorInfo.reason` are read from the body (which is then restored
@@ -1308,6 +1344,10 @@ fn grpc_code_for_response_headers(headers: &http::HeaderMap) -> Option<&'static 
         return None;
     }
 
+    grpc_code_from_status_header(headers)
+}
+
+fn grpc_code_from_status_header(headers: &http::HeaderMap) -> Option<&'static str> {
     let raw = headers.get("grpc-status")?.to_str().ok()?;
     let Ok(status) = raw.parse::<u32>() else {
         return Some("unknown");
@@ -1320,6 +1360,29 @@ fn grpc_code_for_response_headers(headers: &http::HeaderMap) -> Option<&'static 
             .map(|code| code.as_str())
             .unwrap_or("unknown"),
     )
+}
+
+fn http_status_for_connect_code(code: &str) -> u16 {
+    let error_code = match code {
+        "canceled" => connectrpc::ErrorCode::Canceled,
+        "unknown" => connectrpc::ErrorCode::Unknown,
+        "invalid_argument" => connectrpc::ErrorCode::InvalidArgument,
+        "deadline_exceeded" => connectrpc::ErrorCode::DeadlineExceeded,
+        "not_found" => connectrpc::ErrorCode::NotFound,
+        "already_exists" => connectrpc::ErrorCode::AlreadyExists,
+        "permission_denied" => connectrpc::ErrorCode::PermissionDenied,
+        "resource_exhausted" => connectrpc::ErrorCode::ResourceExhausted,
+        "failed_precondition" => connectrpc::ErrorCode::FailedPrecondition,
+        "aborted" => connectrpc::ErrorCode::Aborted,
+        "out_of_range" => connectrpc::ErrorCode::OutOfRange,
+        "unimplemented" => connectrpc::ErrorCode::Unimplemented,
+        "internal" => connectrpc::ErrorCode::Internal,
+        "unavailable" => connectrpc::ErrorCode::Unavailable,
+        "data_loss" => connectrpc::ErrorCode::DataLoss,
+        "unauthenticated" => connectrpc::ErrorCode::Unauthenticated,
+        _ => connectrpc::ErrorCode::Unknown,
+    };
+    error_code.http_status().as_u16()
 }
 
 /// The Connect protocol's HTTP-to-error-code table (used when a response

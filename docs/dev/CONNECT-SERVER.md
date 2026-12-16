@@ -201,9 +201,9 @@ Connect path, with target `connect_rpc` and message `connect rpc`.
 | `service` | Fully qualified service name, for example `codewire.v1.ApiKeyService`. |
 | `method` | Method name from the path. |
 | `protocol` | `connect` or `grpc` once the content-type gate admits the request; `unknown` for a request rejected before that. |
-| `code` | Connect code. HTTP 200 is `ok`. A unary error reads the `code` field of the error document. A gRPC response reads `grpc-status` from the response headers. Otherwise the Connect HTTP-to-code table applies. |
-| `http_status` | HTTP status as a number. |
-| `duration_ms` | Duration in milliseconds. |
+| `code` | Connect code. A unary HTTP 200 is `ok`; a unary error reads the `code` field of the error document. A Connect streaming response reads the trailing `EndStreamResponse` envelope (`ok` when no `error` is present, or `error.code`). A gRPC response reads `grpc-status` from response headers or trailers. A streaming response that ends without its end message or trailer logs `internal`; a request or stream dropped before completion (such as a client reset) logs `canceled`. Otherwise the Connect HTTP-to-code table applies. |
+| `http_status` | HTTP status as a number. When a streaming or gRPC response carries HTTP 200 on the wire but finishes with a non-OK Connect code, the logged `http_status` uses the Connect code's canonical non-200 HTTP status (`499` for `canceled`, `400` for `invalid_argument`, etc.). |
+| `duration_ms` | Duration in milliseconds (until stream completion or drop for streaming RPCs). |
 | `credential` | `session`, `api_key`, `oidc`, or `none`. |
 | `principal_fingerprint` | Truncated domain-separated SHA-256 of the user id, or `unknown`. |
 | `synthetic` | `true` when the user id is in the mount's configured synthetic set. Request headers are never consulted. |
@@ -211,8 +211,7 @@ Connect path, with target `connect_rpc` and message `connect rpc`.
 
 Content-type rejections and unknown-method responses on mounted services
 are logged. Panics are not, because `CatchPanicLayer` sits outside the
-mount. A streaming error that exists only in body trailers is not visible
-at this layer and logs `ok`.
+mount.
 
 Reason: one structured event per RPC shows which clients, credentials and
 protocols use each method, without per-handler logging.
