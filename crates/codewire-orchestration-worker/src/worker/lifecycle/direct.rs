@@ -60,7 +60,7 @@ use crate::sandbox::direct_pool::blank_pvc::is_blank_pvc_name;
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, DirectSlotObjects, ISOLATION_TIER_CONFIDENTIAL, ISOLATION_TIER_LABEL,
     StartIdentity, pod_live_identity, pool_name_from_slot_name, render_direct_slot_objects,
-    set_pod_workspace_pvc_claim,
+    set_pod_target_node_affinity, set_pod_workspace_pvc_claim,
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::{TemplateOpts, render_sandbox_template};
@@ -76,7 +76,7 @@ const POD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Stop a direct warm-Pod environment: delete Pod (fenced by UID), wait absent,
 /// release binding, delete access stack, keep retained PVC and slot name.
-pub(super) async fn stop_direct_environment(
+pub(crate) async fn stop_direct_environment(
     ctx: &WorkerContext,
     env: &EnvironmentRow,
     backend: &BackendRow,
@@ -643,6 +643,7 @@ pub(crate) struct DirectSlotAnchor<'a> {
     pub(crate) slot_name: &'a str,
     pub(crate) pvc_name: &'a str,
     pub(crate) pvc_uid: &'a str,
+    pub(crate) target_node: Option<&'a str>,
 }
 
 pub(crate) struct PreparedDirectSlot {
@@ -772,6 +773,9 @@ pub(crate) async fn render_and_prepare_direct_slot(
         set_pod_workspace_pvc_claim(&mut objects.pod, slot.pvc_name)?;
         objects.pvc_name = slot.pvc_name.to_owned();
     }
+    if let Some(target_node) = slot.target_node {
+        set_pod_target_node_affinity(&mut objects.pod, target_node)?;
+    }
 
     Ok(PreparedDirectSlot {
         pool_name,
@@ -803,6 +807,18 @@ pub(crate) async fn attest_and_bind_recreated_pod(
     let (pod_uid, pod_ip) = pod_live_identity(live_pod)
         .filter(|(uid, _)| uid == new_pod_uid)
         .ok_or_else(|| anyhow::anyhow!("direct start Pod {slot_name} missing live UID/IP"))?;
+
+    if let Some(target_node) = slot.target_node {
+        let actual_node = live_pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.node_name.as_deref())
+            .unwrap_or_default();
+        anyhow::ensure!(
+            actual_node == target_node,
+            "recreated direct Pod {slot_name} scheduled on {actual_node:?} instead of target node {target_node:?}"
+        );
+    }
 
     let member = member_facts(live_pod)?;
     let is_confidential = is_confidential_opts(&prepared.opts);
@@ -903,6 +919,8 @@ pub(crate) async fn attest_and_bind_recreated_pod(
 /// Recreate a direct warm-Pod under its retained slot name (`backend.pod_name`)
 /// mounting its retained 1:1 PVC, verify full security invariants, commit the
 /// updated backend pointer + Pod-scoped workspace binding, and prove SSH access.
+/// When `target_node` is `Some`, pins scheduling via VAP-admitted `nodeAffinity`
+/// (never `pod.spec.nodeName`) and attests the live Pod landed on `target_node`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recreate_direct_pod_and_bind(
     ctx: &WorkerContext,
@@ -913,6 +931,7 @@ pub(crate) async fn recreate_direct_pod_and_bind(
     activity_ctx: Option<&ActivityContext>,
     observe_resume: bool,
     vm_restore_generation: Option<u64>,
+    target_node: Option<&str>,
 ) -> anyhow::Result<RecreatedDirectPod> {
     let env_id = env.id.as_str();
     let ns = backend.namespace.as_str();
@@ -969,6 +988,7 @@ pub(crate) async fn recreate_direct_pod_and_bind(
         slot_name,
         pvc_name,
         pvc_uid,
+        target_node,
     };
     let prepared = render_and_prepare_direct_slot(
         ctx,
@@ -1172,6 +1192,7 @@ pub(super) async fn start_direct_environment(
         Some(&activity_ctx),
         true,
         vm_restore_generation,
+        None,
     )
     .await
     {

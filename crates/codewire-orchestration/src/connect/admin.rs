@@ -28,7 +28,8 @@ use codewire_admin_proto::codewire::admin::v1::{
     ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest,
     ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse,
     ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse,
-    NodeCapacity, NodeMaintenanceRun as ProtoNodeMaintenanceRun,
+    MigrateEnvironmentRequest, MigrateEnvironmentResponse, NodeCapacity,
+    NodeMaintenanceRun as ProtoNodeMaintenanceRun,
     NodeMaintenanceSandbox as ProtoNodeMaintenanceSandbox, NodeReservedCapacity, NodeUsedCapacity,
     Organization as ProtoOrganization, OrganizationApiKey as ProtoOrganizationApiKey,
     OrganizationBilling as ProtoOrganizationBilling,
@@ -734,6 +735,31 @@ impl AdminService for AdminConnectService {
                 .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(CompleteNodeMaintenanceResponse {
             run: Some(proto_node_maintenance_run(run)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn migrate_environment(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, MigrateEnvironmentRequest>,
+    ) -> ServiceResult<MigrateEnvironmentResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let view = admin::migrate::migrate_environment_core(
+            &self.state,
+            &actor.user_id,
+            request.environment_id,
+            request.target_node,
+            request.sync_timeout_seconds,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(MigrateEnvironmentResponse {
+            workflow_id: view.workflow_id,
+            environment_id: view.environment_id,
+            target_node: view.target_node,
+            status: view.status.to_owned(),
             ..Default::default()
         })
     }

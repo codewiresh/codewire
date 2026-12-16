@@ -874,6 +874,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         binding_notifications: Some(workspace_binding_notifications.clone()),
         host_key_notifications: Some(host_key_notifications.clone()),
         synthetic_user_ids: Arc::clone(&synthetic_user_ids),
+        storage_replica_sync: None,
     });
     // Before its egress service decides any lockdown, this process applies
     // every bound broker Sandbox's policy again as it now renders it, so a

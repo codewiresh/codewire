@@ -1243,3 +1243,82 @@ fn attest_warming_slot_accepts_seeded_oci_pull_slot_without_pool_revision_env_an
         Err("pool_revision_env_mismatch")
     );
 }
+
+#[test]
+fn target_node_affinity_sets_vap_admitted_node_affinity_and_forbids_node_name() {
+    let opts = base_pool_opts(RUNTIME_PROFILE_RUNC);
+    let rendered = render_warm_pool("dev-sandboxes", &opts, 1, true).expect("render warm pool");
+    let slot = slot_name(&rendered.name, "cafe0123").unwrap();
+
+    // Unclaimed warm-pool Pod must be refused fail-closed.
+    let mut pool_objs = render_direct_slot_objects(
+        "dev-sandboxes",
+        &rendered.name,
+        &rendered.revision,
+        &slot,
+        &rendered.template,
+        None,
+    )
+    .expect("render pool slot");
+    assert!(set_pod_target_node_affinity(&mut pool_objs.pod, "runtime-node-2").is_err());
+
+    // Identity-labeled Start Pod accepts a valid target node via nodeAffinity,
+    // leaving spec.node_name strictly None.
+    let mut start_objs = render_direct_slot_objects(
+        "dev-sandboxes",
+        &rendered.name,
+        &rendered.revision,
+        &slot,
+        &rendered.template,
+        Some(StartIdentity {
+            environment_id: "11111111-2222-3333-4444-555555555555",
+            organization_id: "org-1",
+            operation_generation: 7,
+        }),
+    )
+    .expect("render start slot");
+    set_pod_target_node_affinity(&mut start_objs.pod, "runtime-node-2")
+        .expect("set target node affinity");
+
+    let spec = start_objs.pod.spec.as_ref().unwrap();
+    assert!(spec.node_name.is_none());
+    let affinity = spec.affinity.as_ref().unwrap();
+    assert!(affinity.pod_affinity.is_none());
+    assert!(affinity.pod_anti_affinity.is_none());
+    let node_affinity = affinity.node_affinity.as_ref().unwrap();
+    assert!(
+        node_affinity
+            .preferred_during_scheduling_ignored_during_execution
+            .is_none()
+    );
+    let terms = &node_affinity
+        .required_during_scheduling_ignored_during_execution
+        .as_ref()
+        .unwrap()
+        .node_selector_terms;
+    assert_eq!(terms.len(), 1);
+    assert!(terms[0].match_fields.is_none());
+    let exprs = terms[0].match_expressions.as_ref().unwrap();
+    assert_eq!(exprs.len(), 1);
+    assert_eq!(exprs[0].key, "kubernetes.io/hostname");
+    assert_eq!(exprs[0].operator, "In");
+    assert_eq!(
+        exprs[0].values.as_deref(),
+        Some(&["runtime-node-2".to_owned()][..])
+    );
+
+    // Invalid node names, confidential runtimeClass, and pre-set spec.nodeName are refused.
+    assert!(set_pod_target_node_affinity(&mut start_objs.pod, "").is_err());
+    assert!(set_pod_target_node_affinity(&mut start_objs.pod, "UPPERCASE").is_err());
+    assert!(set_pod_target_node_affinity(&mut start_objs.pod, "-leading-dash").is_err());
+    assert!(set_pod_target_node_affinity(&mut start_objs.pod, "node with spaces").is_err());
+
+    let mut node_name_pod = start_objs.pod.clone();
+    node_name_pod.spec.as_mut().unwrap().node_name = Some("runtime-node-2".to_owned());
+    assert!(set_pod_target_node_affinity(&mut node_name_pod, "runtime-node-2").is_err());
+
+    let mut conf_pod = start_objs.pod.clone();
+    conf_pod.spec.as_mut().unwrap().runtime_class_name =
+        Some(crate::sandbox::template::RUNTIME_CLASS_CONFIDENTIAL.to_owned());
+    assert!(set_pod_target_node_affinity(&mut conf_pod, "runtime-node-2").is_err());
+}

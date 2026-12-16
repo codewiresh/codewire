@@ -47,6 +47,7 @@ mod commands;
 mod continuation;
 mod fork;
 mod host;
+mod migrate;
 mod options;
 mod snapshot;
 mod worker;
@@ -64,6 +65,10 @@ use commands::{ensure_workflow_environment, known_environment_action};
 pub use fork::{
     ForkAbandonment, ForkActivities, ForkCaptureWorkflow, ForkCommand, ForkDeleteWorkflow,
     ForkTargetCreate, fork_capture_workflow_id, fork_delete_workflow_id,
+};
+pub use migrate::{
+    MigrateActivities, MigrateEnvironmentCommand, MigrateEnvironmentWorkflow,
+    migrate_environment_workflow_id,
 };
 pub use snapshot::{
     SnapshotAbandonment, SnapshotActivities, SnapshotCaptureWorkflow, SnapshotCommand,

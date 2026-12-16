@@ -21,7 +21,10 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{
+    Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+    PersistentVolumeClaim, Pod,
+};
 use serde_json::{Value, json};
 
 use crate::sandbox::template::{
@@ -611,4 +614,70 @@ pub fn pod_live_identity(pod: &Pod) -> Option<(String, String)> {
         return None;
     }
     Some((uid.to_owned(), ip.to_owned()))
+}
+
+/// Validates a Kubernetes runtime node name against the DNS-1123 subdomain
+/// pattern pinned by the `codewire-orchestration-direct-warm-pool` VAP.
+pub fn is_valid_target_node_name(node_name: &str) -> bool {
+    let bytes = node_name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    bytes.iter().all(|&b| is_alnum(b) || b == b'-' || b == b'.')
+}
+
+/// Pin a direct Start Pod to `target_node` via the VAP-admitted
+/// `spec.affinity.nodeAffinity` shape (`kubernetes.io/hostname In [target_node]`).
+///
+/// Refuses fail-closed if `target_node` is invalid, if the Pod is not an
+/// identity-labeled Start Pod, if the Pod is confidential, or if
+/// `pod.spec.nodeName` is set (which the VAP unconditionally forbids).
+pub fn set_pod_target_node_affinity(pod: &mut Pod, target_node: &str) -> anyhow::Result<()> {
+    let node = target_node.trim();
+    anyhow::ensure!(
+        is_valid_target_node_name(node),
+        "target node name {target_node:?} is not a valid Kubernetes node name"
+    );
+    let labels = pod.metadata.labels.as_ref();
+    let is_start_mode = labels.is_some_and(|l| l.contains_key(LABEL_ENV_ID));
+    anyhow::ensure!(
+        is_start_mode,
+        "target node affinity is only permitted on identity-labeled direct Start Pods"
+    );
+    let spec = pod
+        .spec
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("direct Start Pod missing spec"))?;
+    anyhow::ensure!(
+        spec.runtime_class_name.as_deref()
+            != Some(crate::sandbox::template::RUNTIME_CLASS_CONFIDENTIAL),
+        "target node affinity is refused for confidential Pods"
+    );
+    anyhow::ensure!(
+        spec.node_name.is_none(),
+        "direct Start Pod must never set spec.nodeName"
+    );
+
+    spec.affinity = Some(Affinity {
+        node_affinity: Some(NodeAffinity {
+            required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                node_selector_terms: vec![NodeSelectorTerm {
+                    match_expressions: Some(vec![NodeSelectorRequirement {
+                        key: "kubernetes.io/hostname".to_owned(),
+                        operator: "In".to_owned(),
+                        values: Some(vec![node.to_owned()]),
+                    }]),
+                    match_fields: None,
+                }],
+            }),
+            preferred_during_scheduling_ignored_during_execution: None,
+        }),
+        pod_affinity: None,
+        pod_anti_affinity: None,
+    });
+    Ok(())
 }

@@ -1560,6 +1560,7 @@ mod enabled {
             binding_notifications: None,
             host_key_notifications: None,
             synthetic_user_ids: Arc::default(),
+            storage_replica_sync: None,
         });
         codewire_orchestration::temporal::run_temporal_worker(
             context,

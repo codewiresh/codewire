@@ -1028,3 +1028,25 @@ class ClearUserRateLimitOverrideResponse(_message.Message):
     name: str
     cleared: bool
     def __init__(self, user_id: _Optional[str] = ..., name: _Optional[str] = ..., cleared: bool = ...) -> None: ...
+
+class MigrateEnvironmentRequest(_message.Message):
+    __slots__ = ("environment_id", "target_node", "sync_timeout_seconds")
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    TARGET_NODE_FIELD_NUMBER: _ClassVar[int]
+    SYNC_TIMEOUT_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    environment_id: str
+    target_node: str
+    sync_timeout_seconds: int
+    def __init__(self, environment_id: _Optional[str] = ..., target_node: _Optional[str] = ..., sync_timeout_seconds: _Optional[int] = ...) -> None: ...
+
+class MigrateEnvironmentResponse(_message.Message):
+    __slots__ = ("workflow_id", "environment_id", "target_node", "status")
+    WORKFLOW_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    TARGET_NODE_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    workflow_id: str
+    environment_id: str
+    target_node: str
+    status: str
+    def __init__(self, workflow_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., target_node: _Optional[str] = ..., status: _Optional[str] = ...) -> None: ...

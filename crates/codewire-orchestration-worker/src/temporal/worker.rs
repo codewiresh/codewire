@@ -12,8 +12,9 @@ use super::{
     AccountDeletionActivities, AccountDeletionWorkflow, CheckpointActivities,
     CheckpointCaptureWorkflow, CheckpointDeleteWorkflow, EnvironmentActivities,
     EnvironmentWorkflow, ForkActivities, ForkCaptureWorkflow, ForkDeleteWorkflow,
-    OrganizationDeletionActivities, OrganizationDeletionWorkflow, PortDnsActivities,
-    PortDnsWorkflow, SnapshotActivities, SnapshotCaptureWorkflow, SnapshotDeleteWorkflow,
+    MigrateActivities, MigrateEnvironmentWorkflow, OrganizationDeletionActivities,
+    OrganizationDeletionWorkflow, PortDnsActivities, PortDnsWorkflow, SnapshotActivities,
+    SnapshotCaptureWorkflow, SnapshotDeleteWorkflow,
 };
 use crate::worker::WorkerContext;
 
@@ -147,11 +148,13 @@ pub async fn run_temporal_worker_for_role(
         .register_workflow::<CheckpointDeleteWorkflow>()?
         .register_workflow::<ForkCaptureWorkflow>()?
         .register_workflow::<ForkDeleteWorkflow>()?
+        .register_workflow::<MigrateEnvironmentWorkflow>()?
         .register_activities(EnvironmentActivities { wctx: wctx.clone() })
         .register_activities(PortDnsActivities { wctx: wctx.clone() })
         .register_activities(SnapshotActivities { wctx: wctx.clone() })
         .register_activities(CheckpointActivities { wctx: wctx.clone() })
-        .register_activities(ForkActivities { wctx: wctx.clone() });
+        .register_activities(ForkActivities { wctx: wctx.clone() })
+        .register_activities(MigrateActivities { wctx: wctx.clone() });
 
     if !cell_role.is_execution() {
         builder = builder

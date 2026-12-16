@@ -756,6 +756,7 @@ async fn handle_direct_environment_resize(
         None,
         false,
         None,
+        None,
     )
     .await?;
     if storage_needs_post_restart_wait {

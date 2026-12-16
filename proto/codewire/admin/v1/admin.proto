@@ -218,6 +218,13 @@ service AdminService {
   rpc CompleteNodeMaintenance(CompleteNodeMaintenanceRequest)
       returns (CompleteNodeMaintenanceResponse);
 
+  // MigrateEnvironment initiates a Phase 1 cross-node migration of a running
+  // or suspended standard Sandbox to target_node via background DRBD replica
+  // sync and hibernate-move (#8021). Non-standard runtimes (such as
+  // confidential or gVisor) are refused fail-closed.
+  rpc MigrateEnvironment(MigrateEnvironmentRequest)
+      returns (MigrateEnvironmentResponse);
+
   // GetRateLimits returns every configurable named rate limit in
   // rate_limit::LIMITS with any global override, per-user overrides (optionally
   // filtered by user query), matching users when searching, and active
@@ -962,4 +969,20 @@ message ClearUserRateLimitOverrideResponse {
   string user_id = 1;
   string name = 2;
   bool cleared = 3;
+}
+
+message MigrateEnvironmentRequest {
+  string environment_id = 1;
+  string target_node = 2;
+  // Optional bounded timeout in seconds for background storage replica sync to
+  // reach UpToDate (0 uses the default 600s; capped at 1800s).
+  int32 sync_timeout_seconds = 3;
+}
+
+message MigrateEnvironmentResponse {
+  string workflow_id = 1;
+  string environment_id = 2;
+  string target_node = 3;
+  // Current workflow dispatch status ("started").
+  string status = 4;
 }

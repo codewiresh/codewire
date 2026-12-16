@@ -226,6 +226,7 @@ async fn recover_direct_setup_phase(
         slot_name,
         pvc_name,
         pvc_uid,
+        target_node: None,
     };
     let prepared = direct_lifecycle::render_and_prepare_direct_slot(
         ops.ctx,

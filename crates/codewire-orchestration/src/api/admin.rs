@@ -36,6 +36,7 @@ mod credit_database_tests;
 mod dedicated_cpu_database_tests;
 #[cfg(test)]
 mod gvisor_database_tests;
+pub mod migrate;
 pub mod node_maintenance;
 #[cfg(test)]
 mod quota_database_tests;

@@ -39,13 +39,13 @@ const RESTORE_ALLOW_WINDOW_DAYS: i64 = 30;
 
 /// Stored hibernate state loaded from `environments` for stop/start.
 #[derive(Debug, Clone)]
-pub(super) struct StoredHibernateState {
-    pub(super) stop_reason: Option<String>,
-    pub(super) hibernated_at: Option<DateTime<Utc>>,
-    pub(super) hibernate_record: Option<serde_json::Value>,
+pub(crate) struct StoredHibernateState {
+    pub(crate) stop_reason: Option<String>,
+    pub(crate) hibernated_at: Option<DateTime<Utc>>,
+    pub(crate) hibernate_record: Option<serde_json::Value>,
 }
 
-pub(super) async fn load_hibernate_state(
+pub(crate) async fn load_hibernate_state(
     pool: &PgPool,
     env_id: &str,
 ) -> Result<StoredHibernateState, sqlx::Error> {
@@ -67,13 +67,14 @@ pub(super) async fn load_hibernate_state(
 }
 
 /// Maps `stop_reason` on a hibernate-requested stop to the stored
-/// `hibernate_reason` (`user`, `idle`, or `maintenance`), or `None` for an
-/// ordinary stop.
-pub(super) fn hibernate_reason_for_stop(stop_reason: Option<&str>) -> Option<&'static str> {
+/// `hibernate_reason` (`user`, `idle`, `maintenance`, or `migrate`), or `None`
+/// for an ordinary stop.
+pub(crate) fn hibernate_reason_for_stop(stop_reason: Option<&str>) -> Option<&'static str> {
     match stop_reason {
         Some("hibernate_user") => Some("user"),
         Some("hibernate_idle") => Some("idle"),
         Some("hibernate_maintenance") => Some("maintenance"),
+        Some("hibernate_migrate") => Some("migrate"),
         _ => None,
     }
 }
@@ -319,7 +320,7 @@ async fn discard_hibernated_interception_ca(pool: &PgPool, env_id: &str) {
 
 /// Decision made before scaling up a stopped `standard` Sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum StartRestorePlan {
+pub(crate) enum StartRestorePlan {
     /// Ordinary cold start (was not hibernated).
     ColdStart,
     /// Restore from the recorded hibernate generation.
@@ -330,7 +331,7 @@ pub(super) enum StartRestorePlan {
     ExpiredFallback { reason: &'static str },
 }
 
-pub(super) fn plan_start_restore(
+pub(crate) fn plan_start_restore(
     runtime_profile: &str,
     state: &StoredHibernateState,
     current_runtime_image_digest: Option<&str>,
@@ -391,7 +392,7 @@ pub(super) async fn finalize_start_restore(
 /// Clears the hibernated mark after a direct warm-Pod start. Direct Pods have
 /// no `Sandbox` CR to strip `CODEWIRE_VM_RESTORE_GENERATION` from because each
 /// start renders a fresh Pod from the current `StartRestorePlan`.
-pub(super) async fn finalize_start_restore_direct(
+pub(crate) async fn finalize_start_restore_direct(
     runtime: &dyn RuntimeDriver,
     authority: &ActivityAuthority,
     states: &[&str],

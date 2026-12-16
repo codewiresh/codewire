@@ -171,6 +171,7 @@ pub(super) async fn stage_and_wait_restored_direct_slot(
         slot_name: &slot_name,
         pvc_name: &pvc_name,
         pvc_uid: &pvc_uid,
+        target_node: None,
     };
     let prepared = PreparedDirectSlot {
         pool_name,

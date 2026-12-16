@@ -122,6 +122,9 @@ const (
 	// AdminServiceCompleteNodeMaintenanceProcedure is the fully-qualified name of the AdminService's
 	// CompleteNodeMaintenance RPC.
 	AdminServiceCompleteNodeMaintenanceProcedure = "/codewire.admin.v1.AdminService/CompleteNodeMaintenance"
+	// AdminServiceMigrateEnvironmentProcedure is the fully-qualified name of the AdminService's
+	// MigrateEnvironment RPC.
+	AdminServiceMigrateEnvironmentProcedure = "/codewire.admin.v1.AdminService/MigrateEnvironment"
 	// AdminServiceGetRateLimitsProcedure is the fully-qualified name of the AdminService's
 	// GetRateLimits RPC.
 	AdminServiceGetRateLimitsProcedure = "/codewire.admin.v1.AdminService/GetRateLimits"
@@ -269,6 +272,11 @@ type AdminServiceClient interface {
 	// maintenance run that is still hibernated with reason 'maintenance', and
 	// leaves pre-existing user- or idle-hibernated Sandboxes untouched.
 	CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error)
+	// MigrateEnvironment initiates a Phase 1 cross-node migration of a running
+	// or suspended standard Sandbox to target_node via background DRBD replica
+	// sync and hibernate-move (#8021). Non-standard runtimes (such as
+	// confidential or gVisor) are refused fail-closed.
+	MigrateEnvironment(context.Context, *connect.Request[v1.MigrateEnvironmentRequest]) (*connect.Response[v1.MigrateEnvironmentResponse], error)
 	// GetRateLimits returns every configurable named rate limit in
 	// rate_limit::LIMITS with any global override, per-user overrides (optionally
 	// filtered by user query), matching users when searching, and active
@@ -494,6 +502,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("CompleteNodeMaintenance")),
 			connect.WithClientOptions(opts...),
 		),
+		migrateEnvironment: connect.NewClient[v1.MigrateEnvironmentRequest, v1.MigrateEnvironmentResponse](
+			httpClient,
+			baseURL+AdminServiceMigrateEnvironmentProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("MigrateEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
 		getRateLimits: connect.NewClient[v1.GetRateLimitsRequest, v1.GetRateLimitsResponse](
 			httpClient,
 			baseURL+AdminServiceGetRateLimitsProcedure,
@@ -560,6 +574,7 @@ type adminServiceClient struct {
 	prepareNodeMaintenance            *connect.Client[v1.PrepareNodeMaintenanceRequest, v1.PrepareNodeMaintenanceResponse]
 	getNodeMaintenanceStatus          *connect.Client[v1.GetNodeMaintenanceStatusRequest, v1.GetNodeMaintenanceStatusResponse]
 	completeNodeMaintenance           *connect.Client[v1.CompleteNodeMaintenanceRequest, v1.CompleteNodeMaintenanceResponse]
+	migrateEnvironment                *connect.Client[v1.MigrateEnvironmentRequest, v1.MigrateEnvironmentResponse]
 	getRateLimits                     *connect.Client[v1.GetRateLimitsRequest, v1.GetRateLimitsResponse]
 	setGlobalRateLimit                *connect.Client[v1.SetGlobalRateLimitRequest, v1.SetGlobalRateLimitResponse]
 	clearGlobalRateLimit              *connect.Client[v1.ClearGlobalRateLimitRequest, v1.ClearGlobalRateLimitResponse]
@@ -729,6 +744,11 @@ func (c *adminServiceClient) CompleteNodeMaintenance(ctx context.Context, req *c
 	return c.completeNodeMaintenance.CallUnary(ctx, req)
 }
 
+// MigrateEnvironment calls codewire.admin.v1.AdminService.MigrateEnvironment.
+func (c *adminServiceClient) MigrateEnvironment(ctx context.Context, req *connect.Request[v1.MigrateEnvironmentRequest]) (*connect.Response[v1.MigrateEnvironmentResponse], error) {
+	return c.migrateEnvironment.CallUnary(ctx, req)
+}
+
 // GetRateLimits calls codewire.admin.v1.AdminService.GetRateLimits.
 func (c *adminServiceClient) GetRateLimits(ctx context.Context, req *connect.Request[v1.GetRateLimitsRequest]) (*connect.Response[v1.GetRateLimitsResponse], error) {
 	return c.getRateLimits.CallUnary(ctx, req)
@@ -884,6 +904,11 @@ type AdminServiceHandler interface {
 	// maintenance run that is still hibernated with reason 'maintenance', and
 	// leaves pre-existing user- or idle-hibernated Sandboxes untouched.
 	CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error)
+	// MigrateEnvironment initiates a Phase 1 cross-node migration of a running
+	// or suspended standard Sandbox to target_node via background DRBD replica
+	// sync and hibernate-move (#8021). Non-standard runtimes (such as
+	// confidential or gVisor) are refused fail-closed.
+	MigrateEnvironment(context.Context, *connect.Request[v1.MigrateEnvironmentRequest]) (*connect.Response[v1.MigrateEnvironmentResponse], error)
 	// GetRateLimits returns every configurable named rate limit in
 	// rate_limit::LIMITS with any global override, per-user overrides (optionally
 	// filtered by user query), matching users when searching, and active
@@ -1105,6 +1130,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("CompleteNodeMaintenance")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceMigrateEnvironmentHandler := connect.NewUnaryHandler(
+		AdminServiceMigrateEnvironmentProcedure,
+		svc.MigrateEnvironment,
+		connect.WithSchema(adminServiceMethods.ByName("MigrateEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceGetRateLimitsHandler := connect.NewUnaryHandler(
 		AdminServiceGetRateLimitsProcedure,
 		svc.GetRateLimits,
@@ -1198,6 +1229,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceGetNodeMaintenanceStatusHandler.ServeHTTP(w, r)
 		case AdminServiceCompleteNodeMaintenanceProcedure:
 			adminServiceCompleteNodeMaintenanceHandler.ServeHTTP(w, r)
+		case AdminServiceMigrateEnvironmentProcedure:
+			adminServiceMigrateEnvironmentHandler.ServeHTTP(w, r)
 		case AdminServiceGetRateLimitsProcedure:
 			adminServiceGetRateLimitsHandler.ServeHTTP(w, r)
 		case AdminServiceSetGlobalRateLimitProcedure:
@@ -1335,6 +1368,10 @@ func (UnimplementedAdminServiceHandler) GetNodeMaintenanceStatus(context.Context
 
 func (UnimplementedAdminServiceHandler) CompleteNodeMaintenance(context.Context, *connect.Request[v1.CompleteNodeMaintenanceRequest]) (*connect.Response[v1.CompleteNodeMaintenanceResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.CompleteNodeMaintenance is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) MigrateEnvironment(context.Context, *connect.Request[v1.MigrateEnvironmentRequest]) (*connect.Response[v1.MigrateEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.MigrateEnvironment is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) GetRateLimits(context.Context, *connect.Request[v1.GetRateLimitsRequest]) (*connect.Response[v1.GetRateLimitsResponse], error) {

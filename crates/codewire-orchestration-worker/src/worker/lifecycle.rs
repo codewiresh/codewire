@@ -5,7 +5,7 @@
 //! publish is retired, so the recovery path chains setup itself).
 
 pub(crate) mod direct;
-mod hibernate;
+pub(crate) mod hibernate;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -46,7 +46,7 @@ pub(super) const DELETED_TIMEOUT: Duration = Duration::from_secs(120);
 const POD_IP_POLL_TIMEOUT: Duration = Duration::from_secs(300); // start: 5-minute pod IP poll
 const RUNNING_RUNTIME_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const RUNNING_RUNTIME_RECOVERY_POLL: Duration = Duration::from_millis(500);
-const START_MUTATION_STATES: &[&str] = &["starting"];
+pub(crate) const START_MUTATION_STATES: &[&str] = &["starting"];
 const RUNNING_MUTATION_STATES: &[&str] = &["running"];
 const STOP_MUTATION_STATES: &[&str] = &["stopping"];
 const DESTROY_MUTATION_STATES: &[&str] = &["destroying"];

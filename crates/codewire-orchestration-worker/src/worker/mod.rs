@@ -39,6 +39,7 @@ pub(crate) mod idle_suspend;
 pub mod image_cache;
 pub mod lifecycle;
 pub mod loops;
+pub mod migrate;
 pub mod organization_deletion;
 pub mod port_dns;
 pub mod postgres_secrets;
@@ -153,6 +154,9 @@ pub struct WorkerContext {
     /// with `ConnectAuthLayer` so async startup failure metrics match
     /// `connect_rpc`'s `synthetic` flag.
     pub synthetic_user_ids: std::sync::Arc<std::collections::BTreeSet<String>>,
+    /// Narrowly scoped storage replica-sync client for Phase 1 cross-node
+    /// Sandbox migration (#8021). `None` fails closed without mutating anything.
+    pub storage_replica_sync: Option<migrate::SharedStorageReplicaSyncClient>,
 }
 
 impl WorkerContext {

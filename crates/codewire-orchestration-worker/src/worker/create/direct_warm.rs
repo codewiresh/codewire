@@ -1238,6 +1238,7 @@ pub(super) async fn recover_direct_warm_pod_in_create(
         None,
         false,
         None,
+        None,
     )
     .await
     {
@@ -1293,7 +1294,7 @@ pub(super) async fn refresh_direct_warm_pod_bootstrap(
     states: &[&str],
 ) -> anyhow::Result<()> {
     direct_lifecycle::recreate_direct_pod_and_bind(
-        ctx, env, backend, authority, states, None, false, None,
+        ctx, env, backend, authority, states, None, false, None, None,
     )
     .await?;
     Ok(())
