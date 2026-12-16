@@ -1670,6 +1670,7 @@ run_dev_smoke_script_tests() {
   scripts/runtime/tests/test-provider-github-smoke.sh
   scripts/runtime/tests/test-provider-openai-smoke.sh
   scripts/runtime/tests/test-hosted-interception-walk.sh
+  scripts/runtime/tests/test-hosted-interception-sleep-walk.sh
   scripts/runtime/tests/test-secrets-credentials-acceptance-runner.sh
   scripts/runtime/tests/test-provider-anthropic-smoke.sh
   python3 -B scripts/runtime/tests/test-provider-anthropic-workload.py

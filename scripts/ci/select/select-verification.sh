@@ -1063,6 +1063,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-scan-token-shapes.py|\
       scripts/ci/verify/lib/local-smoke-isolation.sh|\
       scripts/ci/verify/smoke-local-credentials.sh|\
+      scripts/ci/verify/smoke-local-credentials-sleep.sh|\
       scripts/ci/tests/test-local-smoke-isolation.py|\
       scripts/dev/fetch-main-build|scripts/ci/tests/test-fetch-main-build.py|\
       scripts/ci/tests/test-pinned-tool.sh|\
@@ -2369,6 +2370,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/dev/personal-credentials-walk.sh|\
       scripts/runtime/dev/hosted-interception-gate.sh|\
       scripts/runtime/dev/hosted-interception-walk.sh|\
+      scripts/runtime/dev/hosted-interception-sleep-walk.sh|\
       scripts/runtime/dev/provision-dev-scratch-account.sh|\
       scripts/runtime/dev/invitations-journey.sh|\
       scripts/docs/record-readme-walkthrough.sh|\
@@ -2411,6 +2413,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-personal-credentials-walk.sh|\
       scripts/runtime/tests/test-hosted-interception-gate.sh|\
       scripts/runtime/tests/test-hosted-interception-walk.sh|\
+      scripts/runtime/tests/test-hosted-interception-sleep-walk.sh|\
       scripts/runtime/tests/test-provision-dev-scratch-account.sh|\
       scripts/runtime/tests/test-make-dev-acceptance-unlimited.sh|\
       scripts/runtime/tests/test-grant-dev-walk-org-credit.sh|\

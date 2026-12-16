@@ -31,7 +31,7 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 | `standard-all-orgs-default` | not yet observed | not yet observed | not yet observed |
 | `standard-suspend` | not yet observed | not yet observed | not yet observed |
 | `standard-systemd` | not yet observed | not yet observed | not yet observed |
-| `standard-hibernate` | `#7009` observed 2026-12-03 on Kind (pre-hibernate Node.js PID 17 using `NODE_EXTRA_CA_CERTS` verified `https://api.anthropic.com/v1/messages` HTTP 200 across 2 hibernate/resume cycles with identical CA SHA-256 and fresh CA after plain `cw stop`) | observed 2026-11-28 through `cw` (hibernate from `running` and `suspended`, live restore via `cw start` and start-on-access `cw exec` across 3 Pod UIDs with exact PID/files/clock intact, `commodity` `cw hibernate` refusal, ordering refusal, PVC headroom vs `120 GiB` billed `sandbox_hibernate`, `#6647`); `#7009` Dev walk, idle-timeout wait, preview URL across restore, dashboard pill, `#6367` live proxied-credential revocation across hibernate and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
+| `standard-hibernate` | `#7009` observed 2026-12-03 on Kind (pre-hibernate Node.js PID 17 using `NODE_EXTRA_CA_CERTS` verified `https://api.anthropic.com/v1/messages` HTTP 200 across 2 hibernate/resume cycles with identical CA SHA-256 and fresh CA after plain `cw stop`) | observed 2026-11-28 through `cw` (`#6647`: hibernate/restore across 3 Pod UIDs with exact PID/files/clock intact, refusals, billing) and 2026-12-16 (`#6367`, `#7009`: `scripts/runtime/dev/hosted-interception-sleep-walk.sh` passed `pre-sleep`, `suspend-resume`, `hibernate-restore` in 10.0s with identical CA SHA-256 and zero dropped first requests, and `revoke-while-suspended` returning `403 credential_revoked`); natural idle-timeout wait, preview URL across restore, dashboard pill, raw Dev PVC hibernate-image canary scan, 10-Sandbox live Dev fleet, and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
 | `standard-hibernate-fallback` | not yet observed | observed 2026-11-28 through `cw` (`generation-mismatch` host fallback and 30-day `runtime-image-expired` orchestration fallback, files kept, pre-hibernate process gone, artifacts cleared, notices in `cw start`/`cw info`, `#6647`); live disk-corruption/build-mismatch/VMM-digest-mismatch mutations covered by unit tests | not yet observed |
 | `standard-hibernate-maintenance` | not yet observed | not yet observed | not yet observed |
 | `standard-direct-udp` | not yet observed | observed 2026-12-06 (`cw v0.4.51`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and cold creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`, `#7147`); post-suspend `cw ssh` and external unauthenticated UDP probe not yet | observed 2026-12-06 (`cw v0.4.51`, `v0.4.59`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and async creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`); operator Service/NetworkPolicy read, post-suspend `cw ssh` and external unauthenticated UDP probe not yet |
@@ -575,11 +575,19 @@ workspace binding", `#6647`).
     `rebind-ok`, one-shot `rebind-ok`, old daemon credential and credential
     bridge epoch refusal, fresh tailnet node key rotation, snapshot clearing)
     are verified by automated unit/boundary tests across `#6649`–`#6703`.
+  - Observed on Dev, 2026-12-16 (`cw v0.4.80`, `scripts/runtime/dev/hosted-interception-sleep-walk.sh`, run `20261216t200949z-d7abab`, `#6367`, `#7009`):
+    - Pre-sleep: `ANTHROPIC_AUTH_TOKEN` held placeholder only (`placeholder=1 canary=0`), first proxied request to `https://api.anthropic.com/v1/messages` returned provider `401` (`refusal=none`, valid `codewire-request-id`).
+    - `cw suspend` -> `cw resume`: first proxied request after resume returned provider `401` with zero dropped first request (`#6267`) and identical interception CA SHA-256.
+    - `cw hibernate` -> `cw start` (`Restored from hibernate in 10.0s.`): first proxied request after restore returned provider `401` with zero dropped first request (`#6267`) and identical interception CA SHA-256 (`#7009`).
+    - Revocation while suspended: `cw suspend` -> `cw credentials --cloud revoke` -> `cw resume`; first proxied request after resume refused with `403` and `Codewire-Refusal: credential_revoked`. All scratch objects deleted by ID and verified absent.
   - Not yet observed live on Dev: natural `idle_hibernate` timeout expiry,
-    preview URL continuity across restore, dashboard state pill, `#6367` live
-    proxied-credential revocation across hibernate, and standalone
-    `cw update --idle-hibernate` without another update flag (currently hits
-    CLI's empty-change guard before reaching the server).
+    preview URL continuity across restore, dashboard state pill, raw Dev PVC
+    hibernate memory image canary scan, 10-Sandbox live Dev fleet across real
+    OAuth expiry (the personal-walk identity is capped at `2/2` concurrent
+    Sandboxes; 10-Sandbox concurrent refresh coalescing is proven against real
+    restricted PostgreSQL in `crates/codewire-credential-broker/src/platform/tests/sleep_and_fleet.rs`),
+    and standalone `cw update --idle-hibernate` without another update flag
+    (currently hits CLI's empty-change guard before reaching the server).
 
 ## `standard-hibernate-fallback`: an unrestorable hibernate boots cleanly from the disks
 

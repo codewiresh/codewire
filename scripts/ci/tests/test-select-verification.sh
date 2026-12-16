@@ -2131,6 +2131,10 @@ run_paths_case runtime_dev_interception_walk pull_request refs/pull/6349/head fa
   'policy dev_smoke_script_tests security security_js' \
   scripts/runtime/dev/hosted-interception-walk.sh \
   scripts/runtime/tests/test-hosted-interception-walk.sh
+run_paths_case runtime_dev_interception_sleep_walk pull_request refs/pull/8014/head false \
+  'policy dev_smoke_script_tests security security_js' \
+  scripts/runtime/dev/hosted-interception-sleep-walk.sh \
+  scripts/runtime/tests/test-hosted-interception-sleep-walk.sh
 # A walk organization's bounded credit reads and writes no secret either.
 run_paths_case runtime_dev_walk_org_credit pull_request refs/pull/3586/head false \
   'policy dev_smoke_script_tests security security_js' \

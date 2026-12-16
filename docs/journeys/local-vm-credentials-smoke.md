@@ -26,6 +26,7 @@ observed**.
 | `smoke-upgrade` | authority left running: observed, v0.4.31 over v0.4.21, 2026-11-23; the other two cases not yet observed | `scripts/ci/verify/smoke-local-credentials.sh --previous-cw` (authority left running only) |
 | `smoke-proxy-down` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-provider-unresolved` | observed, v0.4.80, 2026-12-16 (by hand, intercepted HTTPS) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-credentials-sleep` | partial, v0.4.80, 2026-12-16 (`pre-sleep`, `suspend-resume` with unchanged PID + `401`, and 4.295 GiB hibernate memory image canary scan with `real_canary_hits=0, placeholder_hits=2` passed; post-hibernate `cw exec` hit `LAUNCH_PROJECTION_DENIED` on v0.4.80, `#6367`) | `scripts/ci/verify/smoke-local-credentials-sleep.sh` |
 
 ## Before the walk
 
