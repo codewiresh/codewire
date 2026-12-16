@@ -337,6 +337,28 @@ async fn clone_guest_repositories(
         }
     }
 
+    if !env.project_spec.skills.is_empty() {
+        let planned =
+            codewire_orchestration_worker::worker::setup::skills::plan_hosted_repository_skills(
+                &env.project_spec.skills,
+                &destinations,
+                &env.project_spec.working_directory,
+            )
+            .map_err(|error| {
+                ExecOutcome::DefinitiveFailure(format!("seed repository skills: {error}"))
+            })?;
+        if let Some(cmd) = codewire_orchestration_worker::worker::setup::skills::build_seed_repository_skills_command(&planned) {
+            let code = run_guest_exec(daemon, cmd, "", &BTreeMap::new(), None, cancellation)
+                .await
+                .map_err(|_| classify_transport_loss(cancellation, "seed repository skills"))?;
+            if code != 0 {
+                let message = format!("seed repository skills exited {code}");
+                emit_phase_log(pool, pending, "git_clone", "failed", &message).await;
+                return Err(ExecOutcome::DefinitiveFailure(message));
+            }
+        }
+    }
+
     emit_phase_log(
         pool,
         pending,

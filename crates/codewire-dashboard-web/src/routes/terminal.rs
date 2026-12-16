@@ -58,10 +58,10 @@ pub(super) async fn page(
             Err(response) => return response,
         };
     timing.mark("shell");
-    let (environment, credit, image) = tokio::join!(
+    let (environment, credit, (image, skills)) = tokio::join!(
         environment_connect::environment(&state, cookie.clone(), &organization.id, &environment_id),
         crate::billing_connect::credit_facts(&state, cookie.clone(), &organization.id),
-        environment_connect::environment_image(
+        environment_connect::environment_image_and_skills(
             &state,
             cookie.clone(),
             &organization.id,
@@ -100,6 +100,7 @@ pub(super) async fn page(
         account_id: dashboard.account_id.clone(),
         organization_id: organization.id.clone(),
         environment,
+        skills,
         websocket_origin,
         list_url: list_context.list_url(&slug),
         list_context,

@@ -17,12 +17,14 @@ use axum::{
 };
 use codewire_project::create_input::{valid_repository_url, workspace_mount_path};
 use codewire_project::{
-    MAX_ENVIRONMENT_VALUES, MAX_PROJECT_DOCUMENT_BYTES, MAX_REPOSITORIES, ProjectDocument,
-    RESERVED_RUNTIME_ENVIRONMENT_KEYS, RepositorySpec, SkillSource, StoragePlacement,
-    is_valid_environment_key, parse_project_yaml, validate_repository_destinations,
+    CANONICAL_AGENT_IDS, MAX_ENVIRONMENT_VALUES, MAX_PROJECT_DOCUMENT_BYTES, MAX_REPOSITORIES,
+    MAX_SKILLS, ProjectDocument, RESERVED_RUNTIME_ENVIRONMENT_KEYS, RepositorySpec, SkillSelection,
+    SkillSource, StoragePlacement, canonical_agent_id, is_valid_environment_key,
+    parse_project_yaml, validate_repository_destinations,
 };
 use codewire_proto::codewire::v1::{
-    GithubRepositoryServiceClient, ReadGithubRepositoryProjectYamlRequest,
+    GithubRepositoryServiceClient, ProjectSkillSelection, ProjectSkillSource,
+    ReadGithubRepositoryProjectYamlRequest,
 };
 use connectrpc::{ConnectError, ErrorCode, client::ClientConfig};
 use serde::{Deserialize, Serialize};
@@ -724,6 +726,129 @@ pub(crate) fn parse_repositories_text(raw: &str) -> Result<Vec<RepositorySpec>, 
     Ok(repos)
 }
 
+/// Parses repository skill lines (`<relative/path> [agent1,agent2]`, ignoring
+/// blank lines and `#` comments) into canonical `SkillSelection` entries.
+pub(crate) fn parse_repository_skills_text(raw: &str) -> Result<Vec<SkillSelection>, String> {
+    let mut skills = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if skills.len() >= MAX_SKILLS {
+            return Err(format!("At most {MAX_SKILLS} skills are allowed."));
+        }
+        let mut parts = trimmed.split_whitespace();
+        let path_raw = parts.next().unwrap_or("");
+        let agents_raw = parts.next();
+        if parts.next().is_some() {
+            return Err(format!(
+                "Skill line {} has too many fields (expected: path [agent1,agent2]).",
+                idx + 1
+            ));
+        }
+        let reference = validate_relative_skill_path(path_raw, idx + 1)?;
+        let mut agents = Vec::new();
+        if let Some(agent_list) = agents_raw {
+            for token in agent_list.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                let Ok(Some(canonical)) = canonical_agent_id(token) else {
+                    return Err(format!(
+                        "Unknown agent '{token}' on skill line {} (supported: {}).",
+                        idx + 1,
+                        CANONICAL_AGENT_IDS.join(", ")
+                    ));
+                };
+                agents.push(canonical.to_owned());
+            }
+            agents.sort();
+            agents.dedup();
+        }
+        skills.push(SkillSelection {
+            source: SkillSource::Repository,
+            reference,
+            agents,
+        });
+    }
+    skills.sort();
+    skills.dedup();
+    Ok(skills)
+}
+
+fn validate_relative_skill_path(raw: &str, line_num: usize) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(format!("Skill path on line {line_num} is invalid."));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "Skill path '{trimmed}' on line {line_num} must be a relative path inside the repository."
+        ));
+    }
+    let mut parts = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "Skill path '{trimmed}' on line {line_num} must not contain empty, '.' or '..' segments."
+            ));
+        }
+        parts.push(segment);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Formats `SkillSelection` entries for compact read-only display.
+pub(crate) fn format_skills_display(skills: &[SkillSelection]) -> Vec<String> {
+    skills
+        .iter()
+        .filter(|skill| skill.source == SkillSource::Repository)
+        .map(|skill| {
+            if skill.agents.is_empty() {
+                skill.reference.clone()
+            } else {
+                format!("{} ({})", skill.reference, skill.agents.join(", "))
+            }
+        })
+        .collect()
+}
+
+/// Formats proto `ProjectSkillSelection` entries for compact read-only display.
+pub(crate) fn format_proto_skills_display(skills: &[ProjectSkillSelection]) -> Vec<String> {
+    skills
+        .iter()
+        .filter(|skill| {
+            skill.source
+                == buffa::EnumValue::Known(ProjectSkillSource::PROJECT_SKILL_SOURCE_REPOSITORY)
+        })
+        .map(|skill| {
+            if skill.agents.is_empty() {
+                skill.reference.clone()
+            } else {
+                format!("{} ({})", skill.reference, skill.agents.join(", "))
+            }
+        })
+        .collect()
+}
+
+/// Formats repository `SkillSelection` entries back into textarea lines.
+pub(crate) fn format_skills_input_text(skills: &[SkillSelection]) -> String {
+    skills
+        .iter()
+        .filter(|skill| skill.source == SkillSource::Repository)
+        .map(|skill| {
+            if skill.agents.is_empty() {
+                skill.reference.clone()
+            } else {
+                format!("{} {}", skill.reference, skill.agents.join(","))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,5 +1002,35 @@ workspace:
         assert_eq!(repos[0].destination, "/workspace/app");
         assert_eq!(repos[1].destination, "/workspace/lib");
         assert!(parse_repositories_text("https://user:pass@github.com/acme/app.git").is_err());
+    }
+
+    #[test]
+    fn parses_and_formats_repository_skills_text() {
+        let skills = parse_repository_skills_text(
+            "# comment\n.agents/skills/rust codex,claude-code\n.agents/skills/docs\n",
+        )
+        .unwrap();
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0].reference, ".agents/skills/docs");
+        assert!(skills[0].agents.is_empty());
+        assert_eq!(skills[1].reference, ".agents/skills/rust");
+        assert_eq!(skills[1].agents, vec!["claude-code", "codex"]);
+
+        assert_eq!(
+            format_skills_display(&skills),
+            vec![
+                ".agents/skills/docs".to_owned(),
+                ".agents/skills/rust (claude-code, codex)".to_owned(),
+            ]
+        );
+        assert_eq!(
+            format_skills_input_text(&skills),
+            ".agents/skills/docs\n.agents/skills/rust claude-code,codex"
+        );
+
+        assert!(parse_repository_skills_text("/etc/passwd").is_err());
+        assert!(parse_repository_skills_text("../escape").is_err());
+        assert!(parse_repository_skills_text(".agents/skills/rust unknown-agent").is_err());
+        assert!(parse_repository_skills_text(".agents/skills/rust codex extra").is_err());
     }
 }

@@ -4746,6 +4746,17 @@ if (app) {
     return lines.join("\n");
   };
 
+  const formatSkillsLines = (skills) => {
+    if (!Array.isArray(skills) || skills.length === 0) return "";
+    const lines = [];
+    for (const skill of skills) {
+      if (!skill?.path) continue;
+      const agents = Array.isArray(skill.agents) && skill.agents.length > 0 ? ` ${skill.agents.join(",")}` : "";
+      lines.push(`${skill.path}${agents}`);
+    }
+    return lines.join("\n");
+  };
+
   const captureSnapshot = (form, names) => {
     const state = {};
     for (const name of names) {
@@ -4764,7 +4775,7 @@ if (app) {
   };
 
   const applySandboxPayload = (form, payload) => {
-    captureSnapshot(form, ["image", "cpu", "memory", "disk", "install_command", "startup_script", "environment_vars"]);
+    captureSnapshot(form, ["image", "cpu", "memory", "disk", "install_command", "startup_script", "environment_vars", "repository_skills"]);
     if (payload.image) setFieldValue(form, "image", payload.image);
     if (payload.cpu_millicores != null) setFieldValue(form, "cpu", payload.cpu_millicores);
     if (payload.memory_mib != null) setFieldValue(form, "memory", payload.memory_mib);
@@ -4773,6 +4784,8 @@ if (app) {
     if (payload.startup_script) setFieldValue(form, "startup_script", payload.startup_script);
     const envText = formatEnvMap(payload.environment);
     if (envText) setFieldValue(form, "environment_vars", envText);
+    const skillsText = formatSkillsLines(payload.skills);
+    if (skillsText) setFieldValue(form, "repository_skills", skillsText);
 
     const addRepoBtn = form.querySelector("[data-add-repository]");
     if (Array.isArray(payload.repositories) && payload.repositories.length > 0) {
@@ -4828,7 +4841,7 @@ if (app) {
   };
 
   const applyPresetOrAutomationPayload = (form, payload, isAutomation) => {
-    captureSnapshot(form, ["image", "cpu", "memory", "disk", "install_command", "startup_script", "repositories", "environment_vars"]);
+    captureSnapshot(form, ["image", "cpu", "memory", "disk", "install_command", "startup_script", "repositories", "environment_vars", "repository_skills"]);
     if (payload.image) setFieldValue(form, "image", payload.image);
     if (payload.cpu_millicores != null) setFieldValue(form, "cpu", payload.cpu_millicores);
     if (payload.memory_mib != null) setFieldValue(form, "memory", payload.memory_mib);
@@ -4839,6 +4852,8 @@ if (app) {
     if (repoText) setFieldValue(form, "repositories", repoText);
     const envText = formatEnvMap(payload.environment);
     if (envText) setFieldValue(form, "environment_vars", envText);
+    const skillsText = formatSkillsLines(payload.skills);
+    if (skillsText) setFieldValue(form, "repository_skills", skillsText);
     if (isAutomation) {
       const details = form.querySelector("[data-automation-sandbox-config]");
       if (details instanceof HTMLDetailsElement) details.open = true;

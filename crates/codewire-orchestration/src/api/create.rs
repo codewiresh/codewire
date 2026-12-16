@@ -360,7 +360,11 @@ pub(crate) fn ensure_current_platform_runtime_support(
         .any(|repository| !repository.revision.is_empty())
     {
         Some("repositories.revision")
-    } else if !spec.skills.is_empty() {
+    } else if spec
+        .skills
+        .iter()
+        .any(|skill| skill.source != codewire_project::SkillSource::Repository)
+    {
         Some("skills")
     } else {
         let destinations = codewire_project::validate_repository_destinations(
@@ -369,6 +373,20 @@ pub(crate) fn ensure_current_platform_runtime_support(
                 .map(|repository| (repository.source.as_str(), repository.destination.as_str())),
         )
         .map_err(invalid_project_spec)?;
+        if !spec.skills.is_empty() {
+            codewire_orchestration_worker::worker::setup::skills::plan_hosted_repository_skills(
+                &spec.skills,
+                &destinations,
+                &spec.working_directory,
+            )
+            .map_err(|error| {
+                super::environments::coded_owned(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_project_spec",
+                    error.to_string(),
+                )
+            })?;
+        }
         let current_working_directory = match destinations.as_slice() {
             [destination] => destination.as_str(),
             _ => "/workspace",
@@ -2467,7 +2485,7 @@ credentials: {profile: user/work}
     fn represented_unsupported_project_features_fail_closed() {
         for yaml in [
             "repositories: [{source: https://example.test/app.git, revision: deadbeef}]\n",
-            "skills: [{source: repository, path: .agents/skills/rust}]\n",
+            "skills: [{source: user, name: personal}]\n",
             "repositories: [{source: https://example.test/app.git}]\nworking_directory: /workspace/app/subdir\n",
         ] {
             let spec = codewire_project::parse_project_yaml(yaml).unwrap().spec;
@@ -2487,6 +2505,33 @@ credentials: {profile: user/work}
                 "unexpected result for {yaml:?}: {error}"
             );
         }
+        // Repository skills with a declared repository are admitted in hosted Sandboxes.
+        let repo_skills = codewire_project::parse_project_yaml(
+            "repositories: [{source: https://example.test/app.git}]\nskills: [{source: repository, path: .agents/skills/rust, agents: [codex]}]\n",
+        )
+        .unwrap()
+        .spec;
+        ensure_current_platform_runtime_support(&CreateEnvironmentBody {
+            project_spec: repo_skills,
+            ..Default::default()
+        })
+        .unwrap();
+        // Repository skills without any declared repository are refused as invalid.
+        let orphan_skills = codewire_project::parse_project_yaml(
+            "skills: [{source: repository, path: .agents/skills/rust}]\n",
+        )
+        .unwrap()
+        .spec;
+        assert!(matches!(
+            ensure_current_platform_runtime_support(&CreateEnvironmentBody {
+                project_spec: orphan_skills,
+                ..Default::default()
+            }),
+            Err(AppError::Coded {
+                code: "invalid_project_spec",
+                ..
+            })
+        ));
         let credentials =
             codewire_project::parse_project_yaml("credentials: {profile: platform:user/work}\n")
                 .unwrap()

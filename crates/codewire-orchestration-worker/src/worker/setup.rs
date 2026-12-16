@@ -71,6 +71,7 @@ mod git_identity;
 mod github_checkout;
 pub mod host_checkout;
 mod post_start;
+pub mod skills;
 mod ssh_checkout;
 
 use clone_failure::{
@@ -238,6 +239,7 @@ pub struct Inputs {
     pub working_directory: String,
     pub install_command: String,
     pub startup_script: String,
+    pub skills: Vec<codewire_project::SkillSelection>,
     pub app_ports: Vec<(i32, String, String)>, // (port, label, access)
 }
 
@@ -684,6 +686,7 @@ pub fn to_setup_inputs(env: &EnvironmentRow, backend: &BackendRow) -> Inputs {
         working_directory: spec.working_directory.clone(),
         install_command: spec.install_command.clone(),
         startup_script: spec.startup_script.clone(),
+        skills: spec.skills.clone(),
         // A project saved before platform or unpublished ports were reserved
         // may still list one. A create refuses it now; setup never registers it.
         app_ports: spec
@@ -1824,6 +1827,30 @@ impl SetupOps for WorkerSetupOps<'_> {
         }
         if let Some(error) = results.into_iter().find_map(Result::err) {
             return Err(error);
+        }
+        if !input.skills.is_empty() {
+            let planned = skills::plan_hosted_repository_skills(
+                &input.skills,
+                &destinations,
+                &input.working_directory,
+            )?;
+            if let Some(cmd) = skills::build_seed_repository_skills_command(&planned) {
+                self.workspace_exec(
+                    &input.namespace,
+                    &input.environment_id,
+                    &cmd,
+                    "",
+                    &BTreeMap::new(),
+                )
+                .await
+                .map_err(|e| {
+                    if is_setup_control_flow(&e) {
+                        e
+                    } else {
+                        e.context("seed repository skills")
+                    }
+                })?;
+            }
         }
         Ok(())
     }

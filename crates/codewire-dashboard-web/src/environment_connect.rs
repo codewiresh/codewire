@@ -297,14 +297,14 @@ pub(crate) async fn environment(
         .map(environment_row)
 }
 
-/// Reads the saved workspace image for an environment from its ProjectSpec.
-/// Returns empty string when unavailable so detail views degrade gracefully.
-pub(crate) async fn environment_image(
+/// Reads the saved workspace image and repository skills for an environment
+/// from its ProjectSpec. Degrades gracefully when unavailable.
+pub(crate) async fn environment_image_and_skills(
     state: &AppState,
     cookie: HeaderValue,
     org_id: &str,
     environment_id: &str,
-) -> String {
+) -> (String, Vec<String>) {
     match environment_client(state, cookie)
         .get_environment_project_spec(
             codewire_proto::codewire::v1::GetEnvironmentProjectSpecRequest {
@@ -319,9 +319,14 @@ pub(crate) async fn environment_image(
             .into_owned()
             .project_spec
             .into_option()
-            .map(|spec| spec.image.trim().to_owned())
+            .map(|spec| {
+                let image = spec.image.trim().to_owned();
+                let skills =
+                    crate::routes::project_yaml_import::format_proto_skills_display(&spec.skills);
+                (image, skills)
+            })
             .unwrap_or_default(),
-        Err(_) => String::new(),
+        Err(_) => (String::new(), Vec::new()),
     }
 }
 

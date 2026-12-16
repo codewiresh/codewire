@@ -69,6 +69,7 @@
               <div><dt>Action</dt><dd><strong>{{ page.automation.action_label }}{% if !page.automation.action_agent.is_empty() %} · {{ page.automation.action_agent }}{% endif %}</strong><pre>{{ page.automation.action_input }}</pre></dd></div>
               <div><dt>Workspace image</dt><dd>{% if page.automation.is_custom_image() %}<code>{{ page.automation.image }}</code>{% else %}{{ page.automation.image_display() }}{% endif %}</dd></div>
               <div><dt>Sandbox setup</dt><dd>{{ page.automation.sandbox_summary }}</dd></div>
+              {% let skills = page.automation.skills() %}{% if !skills.is_empty() %}<div><dt>Repository skills</dt><dd>{% for skill in skills %}{% if !loop.first %}, {% endif %}<code>{{ skill }}</code>{% endfor %}</dd></div>{% endif %}
             </dl>
           </section>
 

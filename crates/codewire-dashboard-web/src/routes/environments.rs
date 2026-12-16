@@ -171,6 +171,8 @@ struct EnvironmentSubmission {
     input: CreateInput,
     environment_vars_raw: String,
     environment_vars_error: Option<String>,
+    repository_skills_raw: String,
+    repository_skills_error: Option<String>,
     network_policy: String,
     mesh_network_selection: String,
     mesh_network_custom: String,
@@ -307,12 +309,20 @@ impl EnvironmentSubmission {
                 Ok(env) => (env, None),
                 Err(err) => (BTreeMap::new(), Some(err)),
             };
+        let repository_skills_raw = take(&mut values, "repository_skills");
+        let (skills, repository_skills_error) =
+            match super::project_yaml_import::parse_repository_skills_text(&repository_skills_raw) {
+                Ok(skills) => (skills, None),
+                Err(err) => (Vec::new(), Some(err)),
+            };
 
         Ok(Self {
             csrf: take(&mut values, "_csrf"),
             draft_id: take(&mut values, "creation_draft"),
             environment_vars_raw,
             environment_vars_error,
+            repository_skills_raw,
+            repository_skills_error,
             network_policy: take(&mut values, "network_policy"),
             mesh_network_selection: take(&mut values, "mesh_network_selection"),
             mesh_network_custom: take(&mut values, "mesh_network_custom"),
@@ -342,7 +352,7 @@ impl EnvironmentSubmission {
                 application_previews_explicit: take(&mut values, "application_previews_explicit")
                     == "true",
                 environment,
-                skills: Vec::new(),
+                skills,
             },
             agent_secret_supplied,
             sources: crate::environment_source_forms::SourceSubmission::parse(bytes),
@@ -397,6 +407,8 @@ impl EnvironmentSubmission {
             startup_script: input.startup_script.clone(),
             environment_vars: self.environment_vars_raw.clone(),
             environment_vars_error: String::new(),
+            repository_skills: self.repository_skills_raw.clone(),
+            repository_skills_error: String::new(),
             cpu: input.cpu.trim().to_owned(),
             memory: input.memory.trim().to_owned(),
             disk: input.disk.trim().to_owned(),
@@ -488,6 +500,10 @@ impl EnvironmentSubmission {
         let mut project_invalid = false;
         if let Some(error) = &self.environment_vars_error {
             form.environment_vars_error = error.clone();
+            project_invalid = true;
+        }
+        if let Some(error) = &self.repository_skills_error {
+            form.repository_skills_error = error.clone();
             project_invalid = true;
         }
         let draft = match self
@@ -2599,6 +2615,8 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         startup_script: String::new(),
         environment_vars: String::new(),
         environment_vars_error: String::new(),
+        repository_skills: String::new(),
+        repository_skills_error: String::new(),
         // The platform default size matching the default warm-pool shape so a
         // dashboard create can start warm.
         cpu: codewire_project::compute_defaults::CLOUD_DEFAULT_CPU_MILLICORES.to_string(),
@@ -4255,6 +4273,7 @@ mod tests {
             account_id: "account".into(),
             organization_id: organization.id.clone(),
             environment,
+            skills: Vec::new(),
             websocket_origin: "wss://dashboard.invalid".into(),
             list_context: SandboxListContext::default(),
             list_url: "/test/".into(),
@@ -5004,6 +5023,7 @@ mod tests {
             account_id: "account".into(),
             organization_id: organization.id.clone(),
             environment: row,
+            skills: Vec::new(),
             websocket_origin: "wss://dashboard.invalid".into(),
             list_context: SandboxListContext::default(),
             list_url: "/test/".into(),

@@ -647,6 +647,9 @@ fn preset_row(preset: Preset) -> Result<PresetRow, ConnectError> {
         .default_ttl_seconds
         .map(|seconds| seconds.to_string())
         .unwrap_or_default();
+    let skills = crate::routes::project_yaml_import::format_skills_display(&project_spec.skills);
+    let repository_skills =
+        crate::routes::project_yaml_import::format_skills_input_text(&project_spec.skills);
     let form = PresetFormView {
         name: preset.name.clone(),
         slug: slug.clone(),
@@ -670,6 +673,7 @@ fn preset_row(preset: Preset) -> Result<PresetRow, ConnectError> {
         ttl: ttl_value.clone(),
         install_command: project_spec.install_command,
         startup_script: project_spec.startup_script,
+        repository_skills,
         ..Default::default()
     };
     Ok(PresetRow {
@@ -697,6 +701,7 @@ fn preset_row(preset: Preset) -> Result<PresetRow, ConnectError> {
             .default_ttl_seconds
             .map(ttl_label)
             .unwrap_or_else(|| "No TTL".to_owned()),
+        skills,
         official: preset.official,
         organization_owned: preset.org_id.is_some(),
         form,

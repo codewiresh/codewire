@@ -43,6 +43,13 @@ impl AutomationRow {
         if self.paused { "Paused" } else { "Active" }
     }
 
+    pub(crate) fn skills(&self) -> Vec<String> {
+        self.project_spec
+            .as_ref()
+            .map(|spec| crate::routes::project_yaml_import::format_skills_display(&spec.skills))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn status_tone(&self) -> &'static str {
         if self.paused { "neutral" } else { "success" }
     }

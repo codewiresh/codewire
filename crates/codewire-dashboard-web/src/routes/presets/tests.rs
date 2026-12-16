@@ -266,6 +266,7 @@ fn preset_feedback_queries_and_template_escaping() {
             memory: "1 GiB".into(),
             disk: "5 GB".into(),
             ttl: "1h TTL".into(),
+            skills: Vec::new(),
             official: false,
             organization_owned: true,
             form: PresetFormView {
@@ -548,6 +549,7 @@ fn presets_page_enables_custom_image_inputs_and_validates_refs() {
             memory: "8 GiB".into(),
             disk: "120 GB".into(),
             ttl: "No TTL".into(),
+            skills: Vec::new(),
             official: false,
             organization_owned: true,
             form: PresetFormView {

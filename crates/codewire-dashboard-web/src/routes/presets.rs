@@ -403,6 +403,7 @@ fn preset_create_form(submission: &PresetCreateSubmission) -> PresetFormView {
         startup_script: submission.startup_script.clone(),
         repositories: submission.repositories.clone(),
         environment_vars: submission.environment_vars.clone(),
+        repository_skills: submission.repository_skills.clone(),
         expanded: true,
         ..Default::default()
     }
@@ -422,6 +423,7 @@ fn preset_form(submission: &PresetUpdateSubmission) -> PresetFormView {
         startup_script: submission.startup_script.clone(),
         repositories: submission.repositories.clone(),
         environment_vars: submission.environment_vars.clone(),
+        repository_skills: submission.repository_skills.clone(),
         expanded: true,
         ..Default::default()
     }
@@ -454,6 +456,11 @@ fn validate_preset_form(
         super::project_yaml_import::parse_environment_vars_text(&form.environment_vars)
     {
         form.environment_vars_error = err;
+    }
+    if let Err(err) =
+        super::project_yaml_import::parse_repository_skills_text(&form.repository_skills)
+    {
+        form.repository_skills_error = err;
     }
     (cpu, memory, disk, ttl)
 }
@@ -489,6 +496,12 @@ fn apply_preset_project_updates(
     {
         project_spec.environment = environment;
     }
+    if let Ok(skills) =
+        super::project_yaml_import::parse_repository_skills_text(&form.repository_skills)
+        && (!skills.is_empty() || !form.repository_skills.trim().is_empty())
+    {
+        project_spec.skills = skills;
+    }
     project_spec.resources = ResourceSpec {
         cpu_millicores: cpu.and_then(|value| u32::try_from(value).ok()),
         memory_mib: memory.and_then(|value| u64::try_from(value).ok()),
@@ -517,6 +530,7 @@ fn preset_form_has_errors(form: &PresetFormView) -> bool {
         || !form.ttl_error.is_empty()
         || !form.repositories_error.is_empty()
         || !form.environment_vars_error.is_empty()
+        || !form.repository_skills_error.is_empty()
         || !form.form_error.is_empty()
 }
 

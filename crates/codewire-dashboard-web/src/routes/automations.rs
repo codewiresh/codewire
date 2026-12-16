@@ -97,6 +97,8 @@ pub(super) struct CreateSubmission {
     startup_script: String,
     #[serde(default)]
     environment_vars: String,
+    #[serde(default)]
+    repository_skills: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +172,7 @@ pub(crate) struct CreateAutomationForm {
     pub(crate) install_command: String,
     pub(crate) startup_script: String,
     pub(crate) environment_vars: String,
+    pub(crate) repository_skills: String,
     pub(crate) error: String,
 }
 
@@ -195,6 +198,7 @@ impl Default for CreateAutomationForm {
             install_command: String::new(),
             startup_script: String::new(),
             environment_vars: String::new(),
+            repository_skills: String::new(),
             error: String::new(),
         }
     }
@@ -228,6 +232,7 @@ impl CreateAutomationForm {
             || !self.install_command.trim().is_empty()
             || !self.startup_script.trim().is_empty()
             || !self.environment_vars.trim().is_empty()
+            || !self.repository_skills.trim().is_empty()
     }
 }
 
@@ -351,6 +356,7 @@ fn build_automation_project_spec(
     let repositories = super::project_yaml_import::parse_repositories_text(&form.repositories)?;
     let environment =
         super::project_yaml_import::parse_environment_vars_text(&form.environment_vars)?;
+    let skills = super::project_yaml_import::parse_repository_skills_text(&form.repository_skills)?;
     let parse_opt_u32 = |raw: &str, label: &str| -> Result<Option<u32>, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -390,6 +396,7 @@ fn build_automation_project_spec(
         install_command: form.install_command.clone(),
         startup_script: form.startup_script.clone(),
         environment,
+        skills,
         resources: codewire_project::ResourceSpec {
             cpu_millicores,
             memory_mib,
@@ -559,6 +566,7 @@ pub(super) async fn create(
         install_command: submission.install_command.clone(),
         startup_script: submission.startup_script.clone(),
         environment_vars: submission.environment_vars.clone(),
+        repository_skills: submission.repository_skills.clone(),
         error: String::new(),
     };
 

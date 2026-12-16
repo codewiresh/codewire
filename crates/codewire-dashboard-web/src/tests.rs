@@ -1609,6 +1609,7 @@ fn sandbox_workspace_and_rail_share_environment_id_hooks_for_tab_persistence() {
         account_id: "acct_1".to_owned(),
         organization_id: organization.id.clone(),
         environment: sandbox,
+        skills: Vec::new(),
         websocket_origin: "wss://codewire.test".to_owned(),
         list_url: "/acme/".to_owned(),
         list_context: crate::view::SandboxListContext::default(),

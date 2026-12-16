@@ -1994,6 +1994,7 @@ pub(crate) struct TerminalPageView {
     pub(crate) account_id: String,
     pub(crate) organization_id: String,
     pub(crate) environment: EnvironmentRow,
+    pub(crate) skills: Vec<String>,
     pub(crate) websocket_origin: String,
     pub(crate) list_context: SandboxListContext,
     pub(crate) list_url: String,
@@ -2550,6 +2551,8 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) startup_script: String,
     pub(crate) environment_vars: String,
     pub(crate) environment_vars_error: String,
+    pub(crate) repository_skills: String,
+    pub(crate) repository_skills_error: String,
     pub(crate) cpu: String,
     pub(crate) memory: String,
     pub(crate) disk: String,
@@ -3707,6 +3710,7 @@ pub(crate) struct PresetFormView {
     pub(crate) startup_script: String,
     pub(crate) repositories: String,
     pub(crate) environment_vars: String,
+    pub(crate) repository_skills: String,
     pub(crate) name_error: String,
     pub(crate) slug_error: String,
     pub(crate) image_error: String,
@@ -3716,6 +3720,7 @@ pub(crate) struct PresetFormView {
     pub(crate) ttl_error: String,
     pub(crate) repositories_error: String,
     pub(crate) environment_vars_error: String,
+    pub(crate) repository_skills_error: String,
     pub(crate) form_error: String,
     pub(crate) expanded: bool,
 }
@@ -3731,6 +3736,7 @@ pub(crate) struct PresetRow {
     pub(crate) memory: String,
     pub(crate) disk: String,
     pub(crate) ttl: String,
+    pub(crate) skills: Vec<String>,
     pub(crate) official: bool,
     pub(crate) organization_owned: bool,
     pub(crate) form: PresetFormView,
@@ -3775,6 +3781,8 @@ pub(crate) struct PresetCreateSubmission {
     pub(crate) repositories: String,
     #[serde(default)]
     pub(crate) environment_vars: String,
+    #[serde(default)]
+    pub(crate) repository_skills: String,
 }
 
 #[derive(Deserialize)]
@@ -3802,6 +3810,8 @@ pub(crate) struct PresetUpdateSubmission {
     pub(crate) repositories: String,
     #[serde(default)]
     pub(crate) environment_vars: String,
+    #[serde(default)]
+    pub(crate) repository_skills: String,
 }
 
 #[derive(Debug, Deserialize)]
