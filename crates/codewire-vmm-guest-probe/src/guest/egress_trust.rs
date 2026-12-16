@@ -104,10 +104,12 @@ pub(crate) const WORKSPACE_EGRESS_CA_DIR: &str = "/run/codewire-host/egress-ca.d
 /// #4003, #7610).
 /// `REQUESTS_CA_BUNDLE` names the merged bundle because Python `requests`
 /// defaults to `certifi.where()` and ignores `SSL_CERT_DIR` (#7611).
-pub(crate) const TRUST_ENVIRONMENT: [(&str, &str); 3] = [
+pub(crate) const TRUST_ENVIRONMENT: [(&str, &str); 5] = [
     ("NODE_EXTRA_CA_CERTS", WORKSPACE_EGRESS_CA_PATH),
     ("SSL_CERT_DIR", WORKSPACE_EGRESS_CA_DIR),
     ("REQUESTS_CA_BUNDLE", WORKSPACE_TRUST_BUNDLE_PATH),
+    ("DENO_CERT", WORKSPACE_TRUST_BUNDLE_PATH),
+    ("AWS_CA_BUNDLE", WORKSPACE_TRUST_BUNDLE_PATH),
 ];
 /// What a boot with a CA also sets while the Codex client is selected, on
 /// the same terms.
@@ -538,6 +540,14 @@ mod tests {
             Some(WORKSPACE_TRUST_BUNDLE_PATH)
         );
         assert_eq!(
+            environment_of(&plan, "DENO_CERT").as_deref(),
+            Some(WORKSPACE_TRUST_BUNDLE_PATH)
+        );
+        assert_eq!(
+            environment_of(&plan, "AWS_CA_BUNDLE").as_deref(),
+            Some(WORKSPACE_TRUST_BUNDLE_PATH)
+        );
+        assert_eq!(
             environment_of(&plan, "JAVA_TOOL_OPTIONS").as_deref(),
             Some(
                 "-Djavax.net.ssl.trustStore=/run/codewire-host/cacerts.jks \
@@ -557,7 +567,7 @@ mod tests {
                 "{replaced_store}"
             );
         }
-        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 6);
     }
 
     #[test]
@@ -569,7 +579,7 @@ mod tests {
             environment_of(&plan, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
             Some("true")
         );
-        assert_eq!(plan.environment.len(), plain.environment.len() + 5);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 7);
 
         let without_ca = with_trust_environment(plain.clone(), None, github).unwrap();
         assert_eq!(
@@ -615,7 +625,7 @@ mod tests {
             environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
             Some(WORKSPACE_TRUST_BUNDLE_PATH)
         );
-        assert_eq!(plan.environment.len(), plain.environment.len() + 5);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 7);
     }
 
     #[test]
@@ -676,7 +686,7 @@ mod tests {
             Some(WORKSPACE_EGRESS_CA_DIR)
         );
         assert_eq!(environment_of(&plan, "SSL_CERT_FILE"), None);
-        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 6);
         let mut image = plain;
         image
             .environment

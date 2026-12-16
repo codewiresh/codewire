@@ -1,0 +1,11 @@
+{
+  "policies": {
+    "Certificates": {
+      "ImportEnterpriseRoots": true,
+      "Install": [
+        "/codewire/run/egress-trust/ca.pem",
+        "/run/codewire-host/egress-ca.pem"
+      ]
+    }
+  }
+}

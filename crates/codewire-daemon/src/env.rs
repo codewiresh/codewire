@@ -253,7 +253,11 @@ pub fn projected_sandbox_env_in(
                 }
                 let is_local_trust = matches!(
                     name,
-                    "NODE_EXTRA_CA_CERTS" | "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE"
+                    "NODE_EXTRA_CA_CERTS"
+                        | "SSL_CERT_DIR"
+                        | "REQUESTS_CA_BUNDLE"
+                        | "DENO_CERT"
+                        | "AWS_CA_BUNDLE"
                 ) || (name == "CODEX_CA_CERTIFICATE" && wants_codex_ca);
                 if is_local_trust
                     && value.starts_with("/run/codewire-host/")
@@ -515,6 +519,8 @@ fn hosted_egress_ca_defaults(config: &Config) -> Vec<(&'static str, String)> {
             "REQUESTS_CA_BUNDLE",
             HOSTED_EGRESS_TRUST_BUNDLE_PATH.to_owned(),
         ),
+        ("DENO_CERT", HOSTED_EGRESS_TRUST_BUNDLE_PATH.to_owned()),
+        ("AWS_CA_BUNDLE", HOSTED_EGRESS_TRUST_BUNDLE_PATH.to_owned()),
     ];
     if config
         .managed_credential_clients
@@ -545,7 +551,10 @@ fn name_hosted_egress_ca(
         .is_some_and(|interception| interception.github().is_some());
     for (name, path) in hosted_egress_ca_defaults(config) {
         if !default_env_var(name, &path, persisted, inherited)
-            && matches!(name, "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE")
+            && matches!(
+                name,
+                "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE" | "DENO_CERT" | "AWS_CA_BUNDLE"
+            )
         {
             tracing::info!(
                 name,
@@ -996,6 +1005,8 @@ mod tests {
         let not_installed = managed_entries(&config);
         assert_eq!(value(&not_installed, "NODE_EXTRA_CA_CERTS"), None);
         assert_eq!(value(&not_installed, "REQUESTS_CA_BUNDLE"), None);
+        assert_eq!(value(&not_installed, "DENO_CERT"), None);
+        assert_eq!(value(&not_installed, "AWS_CA_BUNDLE"), None);
         assert_eq!(value(&not_installed, "CODEX_CA_CERTIFICATE"), None);
         assert_eq!(value(&not_installed, "JAVA_TOOL_OPTIONS"), None);
 
@@ -1009,6 +1020,14 @@ mod tests {
         );
         assert_eq!(
             value(&installed, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some(HOSTED_EGRESS_TRUST_BUNDLE_PATH)
+        );
+        assert_eq!(
+            value(&installed, "DENO_CERT").as_deref(),
+            Some(HOSTED_EGRESS_TRUST_BUNDLE_PATH)
+        );
+        assert_eq!(
+            value(&installed, "AWS_CA_BUNDLE").as_deref(),
             Some(HOSTED_EGRESS_TRUST_BUNDLE_PATH)
         );
         assert_eq!(
@@ -1031,6 +1050,8 @@ mod tests {
                 "REQUESTS_CA_BUNDLE".to_owned(),
                 "/opt/corp-requests.pem".to_owned(),
             ),
+            ("DENO_CERT".to_owned(), "/opt/corp-deno.pem".to_owned()),
+            ("AWS_CA_BUNDLE".to_owned(), "/opt/corp-aws.pem".to_owned()),
             (
                 "JAVA_TOOL_OPTIONS".to_owned(),
                 "-Djavax.net.ssl.trustStore=/opt/corp.jks".to_owned(),
@@ -1047,6 +1068,14 @@ mod tests {
         assert_eq!(
             value(&own, "REQUESTS_CA_BUNDLE").as_deref(),
             Some("/opt/corp-requests.pem")
+        );
+        assert_eq!(
+            value(&own, "DENO_CERT").as_deref(),
+            Some("/opt/corp-deno.pem")
+        );
+        assert_eq!(
+            value(&own, "AWS_CA_BUNDLE").as_deref(),
+            Some("/opt/corp-aws.pem")
         );
         assert_eq!(
             value(&own, "JAVA_TOOL_OPTIONS").as_deref(),

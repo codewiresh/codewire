@@ -872,6 +872,9 @@ class EmbeddedSourceTest(unittest.TestCase):
         "tests/fixtures/tailnet/tailscale_golden.json",
         # codewire-access src/front_door.rs, its #[cfg(test)] module
         "crates/codewire-access/front-door-hosts.txt",
+        # codewire-credential-broker src/runtime/local/multi_vm_refresh_tests.rs, a #[cfg(test)] module
+        "crates/codewire-access/tests/fixtures/claude-oauth-token/refresh-request.json",
+        "crates/codewire-access/tests/fixtures/codex-oauth-token/refresh-request.json",
     }
     INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"')
 
