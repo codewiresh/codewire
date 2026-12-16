@@ -18,10 +18,10 @@ observed**.
 | ID | Linux local VM | Run by |
 | --- | --- | --- |
 | `smoke-profile-after-create` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
-| `smoke-credential-ssh` | not yet observed | no command yet (#5220) |
-| `smoke-credential-github` | not yet observed | no command yet (#5220) |
+| `smoke-credential-ssh` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
+| `smoke-credential-github` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
 | `smoke-credential-claude` | observed, `main` at 6557aa7e8 + #5512/#5549, 2026-11-20 (by hand, #5374) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
-| `smoke-credential-codex` | not yet observed | no command yet (#5220) |
+| `smoke-credential-codex` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
 | `smoke-attach-restart` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-upgrade` | authority left running: observed, v0.4.31 over v0.4.21, 2026-11-23; the other two cases not yet observed | `scripts/ci/verify/smoke-local-credentials.sh --previous-cw` (authority left running only) |
 | `smoke-proxy-down` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |

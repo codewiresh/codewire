@@ -686,5 +686,211 @@ class ProxyDown(unittest.TestCase):
                                 input=samples, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.stdout, "3.100000 0.200000\n", result.stderr)
 
+
+class NativeSmokeCredentials(unittest.TestCase):
+    """Part B2 journey sub-steps in lib/native-smoke-credentials.sh (#5220)."""
+
+    LIB = ROOT / "scripts/ci/verify/lib/native-smoke-credentials.sh"
+
+    def run_harness(self, body, extra_env=None):
+        scratch = scratch_directory(self, "native-cred-steps-")
+        env = {**os.environ, **(extra_env or {})}
+        script = f"""set -euo pipefail
+SCRATCH="{scratch}"
+NAME="native-smoke"
+LAST_STDOUT="$SCRATCH/last.stdout"
+LAST_STDERR="$SCRATCH/last.stderr"
+GITHUB_CREDENTIAL_ID="00000000-0000-0000-0000-000000000001"
+CALLS="$SCRATCH/calls.log"
+: >"$CALLS"
+log() {{ printf '%s\\n' "$*"; }}
+die() {{ printf 'DIE: %s\\n' "$*" >&2; exit 1; }}
+wait_for_journal_complete() {{ return 0; }}
+source "{self.LIB}"
+RESTART_START_STDERR="$SCRATCH/restart.stderr"
+{body}
+"""
+        result = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, timeout=30, env=env
+        )
+        calls = (scratch / "calls.log").read_text().splitlines() if (scratch / "calls.log").exists() else []
+        return result, calls
+
+    def test_ssh_substep_happy_path_and_cleanup(self):
+        body = """
+SSH_STATE=active
+run_cw() {
+  printf '%s\\n' "$*" >>"$CALLS"
+  case "$*" in
+    "credentials --local generate ssh --name smoke-ssh-key-1")
+      SSH_STATE=active ;;
+    "credentials --local generate ssh --name smoke-ssh-key-2")
+      SSH_STATE=active2 ;;
+    "credentials --local list --output json")
+      cat >"$LAST_STDOUT" <<'JSON'
+[
+  {"id": "00000000-0000-0000-0000-000000000011", "provider": "ssh", "authentication_kind": "ssh_key", "name": "smoke-ssh-key-1", "ssh_public_key": {"fingerprint": "SHA256:testfp1"}},
+  {"id": "00000000-0000-0000-0000-000000000012", "provider": "ssh", "authentication_kind": "ssh_key", "name": "smoke-ssh-key-2", "ssh_public_key": {"fingerprint": "SHA256:testfp2"}}
+]
+JSON
+      ;;
+    "credentials --local revoke id:00000000-0000-0000-0000-000000000011 --yes")
+      SSH_STATE=revoked ;;
+    "credentials --local revoke id:00000000-0000-0000-0000-000000000012 --yes")
+      SSH_STATE=revoked2 ;;
+    "run --no-tty -- /bin/sh -c "*)
+      if [[ "$*" == *"smoke-ssh SHA256:testfp1"* ]]; then
+        [[ "$SSH_STATE" == active ]]
+      elif [[ "$*" == *"smoke-ssh SHA256:testfp2"* ]]; then
+        [[ "$SSH_STATE" == active2 ]]
+      else
+        [[ "$SSH_STATE" == revoked ]]
+      fi
+      ;;
+  esac
+}
+restart_failed_environment() {
+  printf 'restart %s\\n' "$*" >>"$CALLS"
+  printf "! SSH key 'smoke-ssh-key-1' in profile native-ssh is revoked\\n" >"$RESTART_START_STDERR"
+}
+run_ssh_credential_smoke
+cleanup_smoke_credential_substeps
+"""
+        result, calls = self.run_harness(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("smoke-credential-ssh: PASS", result.stdout)
+        self.assertIn("restart SSH revocation", calls)
+        self.assertIn("credentials --local --profile native-ssh delete --yes", calls)
+        self.assertIn("credentials --local delete id:00000000-0000-0000-0000-000000000011 --yes", calls)
+        self.assertIn("credentials --local delete id:00000000-0000-0000-0000-000000000012 --yes", calls)
+
+    def test_ssh_substep_fails_when_restart_omits_revoked_notice(self):
+        body = """
+run_cw() {
+  case "$*" in
+    "credentials --local list --output json")
+      printf '[{"id": "00000000-0000-0000-0000-000000000011", "provider": "ssh", "authentication_kind": "ssh_key", "name": "smoke-ssh-key-1", "ssh_public_key": {"fingerprint": "SHA256:testfp1"}}]\\n' >"$LAST_STDOUT" ;;
+  esac
+}
+restart_failed_environment() { : >"$RESTART_START_STDERR"; }
+run_ssh_credential_smoke
+"""
+        result, _ = self.run_harness(body)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("smoke-credential-ssh: the start did not say the SSH key is revoked", result.stderr)
+
+    def test_github_substep_happy_path(self):
+        body = """
+GH_STATE=active
+run_cw() {
+  printf '%s\\n' "$*" >>"$CALLS"
+  case "$*" in
+    "credentials --local revoke id:$GITHUB_CREDENTIAL_ID --yes")
+      GH_STATE=revoked ;;
+    "credentials --local connect github --name native-broker-github --yes --output json")
+      GH_STATE=active
+      printf '[{"id": "%s", "provider": "github", "authentication_kind": "oauth"}]\\n' "$GITHUB_CREDENTIAL_ID" >"$LAST_STDOUT" ;;
+    "run --no-tty -- node -e "*)
+      if [[ "$GH_STATE" == active ]]; then
+        printf '{"status":200,"refusal":null,"answered":true,"fix":false,"leaked":false}\\n' >"$LAST_STDOUT"
+      else
+        printf '{"status":403,"refusal":"credential_revoked","answered":false,"fix":true,"leaked":false}\\n' >"$LAST_STDOUT"
+      fi ;;
+  esac
+}
+restart_failed_environment() { printf 'restart %s\\n' "$*" >>"$CALLS"; }
+run_github_credential_smoke
+"""
+        result, calls = self.run_harness(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("smoke-credential-github: PASS", result.stdout)
+        self.assertIn("restart GitHub revocation", calls)
+        self.assertEqual(
+            calls.count("credentials --local revoke id:00000000-0000-0000-0000-000000000001 --yes"),
+            2,
+        )
+
+    def test_github_substep_fails_when_revoked_response_missing_refusal_header(self):
+        body = """
+GH_STATE=active
+run_cw() {
+  case "$*" in
+    "credentials --local revoke id:$GITHUB_CREDENTIAL_ID --yes") GH_STATE=revoked ;;
+    "run --no-tty -- node -e "*)
+      if [[ "$GH_STATE" == active ]]; then
+        printf '{"status":200,"refusal":null,"answered":true,"fix":false,"leaked":false}\\n' >"$LAST_STDOUT"
+      else
+        printf '{"status":403,"refusal":null,"answered":false,"fix":false,"leaked":false}\\n' >"$LAST_STDOUT"
+      fi ;;
+  esac
+}
+restart_failed_environment() { :; }
+run_github_credential_smoke
+"""
+        result, _ = self.run_harness(body)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("smoke-credential-github: the revoked GitHub sign-in was not refused as revoked", result.stderr)
+
+    def test_codex_substep_happy_path_and_cleanup(self):
+        body = """
+CODEX_ID="00000000-0000-0000-0000-000000000021"
+CODEX_STATE=active
+run_cw() {
+  printf '%s\\n' "$*" >>"$CALLS"
+  case "$*" in
+    "credentials --local connect codex --name smoke-broker-codex --yes --output json")
+      CODEX_STATE=active
+      printf '[{"id": "%s", "provider": "openai", "authentication_kind": "oauth"}]\\n' "$CODEX_ID" >"$LAST_STDOUT" ;;
+    "credentials --local revoke id:$CODEX_ID --yes")
+      CODEX_STATE=revoked ;;
+    "run --no-tty -- node -e "*)
+      if [[ "$CODEX_STATE" == active ]]; then
+        printf '{"status":200,"refusal":null,"answered":true,"fix":false,"leaked":false}\\n' >"$LAST_STDOUT"
+      else
+        printf '{"status":403,"refusal":"credential_revoked","answered":false,"fix":true,"leaked":false}\\n' >"$LAST_STDOUT"
+      fi ;;
+  esac
+}
+restart_failed_environment() {
+  printf 'restart %s\\n' "$*" >>"$CALLS"
+  printf "! Codex 'smoke-broker-codex' in profile native-codex is revoked\\n" >"$RESTART_START_STDERR"
+}
+run_codex_credential_smoke
+cleanup_smoke_credential_substeps
+"""
+        result, calls = self.run_harness(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("smoke-credential-codex: PASS", result.stdout)
+        self.assertIn("restart Codex revocation", calls)
+        self.assertIn("credentials --local --profile native-codex delete --yes", calls)
+        self.assertIn("credentials --local delete id:00000000-0000-0000-0000-000000000021 --yes", calls)
+
+    def test_codex_substep_fails_when_restart_omits_revoked_notice(self):
+        body = """
+CODEX_ID="00000000-0000-0000-0000-000000000021"
+CODEX_STATE=active
+run_cw() {
+  case "$*" in
+    "credentials --local connect codex --name smoke-broker-codex --yes --output json")
+      CODEX_STATE=active
+      printf '[{"id": "%s", "provider": "openai", "authentication_kind": "oauth"}]\\n' "$CODEX_ID" >"$LAST_STDOUT" ;;
+    "credentials --local revoke id:$CODEX_ID --yes")
+      CODEX_STATE=revoked ;;
+    "run --no-tty -- node -e "*)
+      if [[ "$CODEX_STATE" == active ]]; then
+        printf '{"status":200,"refusal":null,"answered":true,"fix":false,"leaked":false}\\n' >"$LAST_STDOUT"
+      else
+        printf '{"status":403,"refusal":"credential_revoked","answered":false,"fix":true,"leaked":false}\\n' >"$LAST_STDOUT"
+      fi ;;
+  esac
+}
+restart_failed_environment() { : >"$RESTART_START_STDERR"; }
+run_codex_credential_smoke
+"""
+        result, _ = self.run_harness(body)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("smoke-credential-codex: the start did not say the sign-in is revoked", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

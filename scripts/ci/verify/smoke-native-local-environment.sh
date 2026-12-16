@@ -3705,6 +3705,9 @@ if [[ "$MANAGED_CREDENTIAL_BROKER" -eq 1 ]]; then
     log 'checking protected injection, redaction, denial, broker recovery, revocation, and audit'
     run_managed_credential_broker_smoke
     run_claude_sign_in_smoke
+    run_ssh_credential_smoke
+    run_github_credential_smoke
+    run_codex_credential_smoke
     scan_serving_processes_for_credential_canaries
     # A VM checkpoint holds the guest's whole memory and a copy of its disks.
     # The Codex access token is in the guest by the listed direct delivery
@@ -3826,10 +3829,7 @@ if [[ "$MANAGED_CREDENTIAL_BROKER" -eq 1 ]]; then
   run_cw credentials --local delete "id:$OPENAI_CREDENTIAL_ID" --yes
   run_cw credentials --local delete "id:$ANTHROPIC_CREDENTIAL_ID" --yes
   run_cw credentials --local delete "id:$SSH_CREDENTIAL_ID" --yes
-  if [[ -n "$CLAUDE_CREDENTIAL_ID" ]]; then
-    run_cw credentials --local --profile "$CLAUDE_PROFILE_NAME" delete --yes
-    run_cw credentials --local delete "id:$CLAUDE_CREDENTIAL_ID" --yes
-  fi
+  cleanup_smoke_credential_substeps
   run_cw secrets --local --user delete CW_NATIVE_PERSONAL_ONLY
   run_cw secrets --local --user delete CW_NATIVE_SCOPE_COLLISION
   run_cw secrets --local --user delete CW_NATIVE_PRECEDENCE
