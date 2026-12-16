@@ -1017,6 +1017,67 @@ impl PgLifecycleStore {
             .await?;
         Ok(())
     }
+
+    async fn enqueue_suspension_notice_non_blocking(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: &str,
+        env_id: &str,
+        stopped_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Err(error) = sqlx::query("SAVEPOINT sandbox_suspension_notice_enqueue")
+            .execute(&mut **tx)
+            .await
+        {
+            tracing::warn!(
+                %error,
+                environment_id = %env_id,
+                "could not create savepoint for suspension stop member email notice"
+            );
+            return;
+        }
+        let insert = sqlx::query(
+            "INSERT INTO sandbox_suspension_notices (org_id, environment_id, stopped_at) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(org_id)
+        .bind(env_id)
+        .bind(stopped_at)
+        .execute(&mut **tx)
+        .await;
+        match insert {
+            Ok(_) => {
+                if let Err(error) =
+                    sqlx::query("RELEASE SAVEPOINT sandbox_suspension_notice_enqueue")
+                        .execute(&mut **tx)
+                        .await
+                {
+                    tracing::warn!(
+                        %error,
+                        environment_id = %env_id,
+                        "could not release suspension stop notice savepoint"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    environment_id = %env_id,
+                    "failed to enqueue suspension stop member email notice; continuing stop"
+                );
+                if let Err(rollback_err) =
+                    sqlx::query("ROLLBACK TO SAVEPOINT sandbox_suspension_notice_enqueue")
+                        .execute(&mut **tx)
+                        .await
+                {
+                    tracing::warn!(
+                        error = %rollback_err,
+                        environment_id = %env_id,
+                        "could not roll back suspension stop notice savepoint"
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl LifecycleStore for PgLifecycleStore {
@@ -1248,7 +1309,37 @@ impl LifecycleStore for PgLifecycleStore {
     }
 
     async fn request_stop(&self, env_id: &str, reason: StopReason) -> anyhow::Result<()> {
-        let reason = reason.as_str();
+        let reason_str = reason.as_str();
+        if reason == StopReason::Suspended {
+            let mut tx = self.pool.begin().await?;
+            let updated: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+                r#"UPDATE environments
+                   SET desired_state = 'stopped', stop_reason = $2, state_changed_at = NOW()
+                   WHERE id = $1 AND desired_state = 'started'
+                   RETURNING org_id, NOW()"#,
+            )
+            .bind(env_id)
+            .bind(reason_str)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((org_id, stopped_at)) = updated {
+                Self::append_log_and_journal(
+                    &mut tx,
+                    env_id,
+                    LogEntry {
+                        phase: "lifecycle_intent",
+                        status: "completed",
+                        message: format!("desired state -> stopped ({reason_str})"),
+                        metadata: serde_json::json!({ "kind": "desired_state", "desired_state": "stopped", "stop_reason": reason_str }),
+                    },
+                )
+                .await?;
+                Self::enqueue_suspension_notice_non_blocking(&mut tx, &org_id, env_id, stopped_at)
+                    .await;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
         self.exec_logged(
             env_id,
             sqlx::query(
@@ -1257,12 +1348,12 @@ impl LifecycleStore for PgLifecycleStore {
                    WHERE id = $1"#,
             )
             .bind(env_id)
-            .bind(reason),
+            .bind(reason_str),
             LogEntry {
                 phase: "lifecycle_intent",
                 status: "completed",
-                message: format!("desired state -> stopped ({reason})"),
-                metadata: serde_json::json!({ "kind": "desired_state", "desired_state": "stopped", "stop_reason": reason }),
+                message: format!("desired state -> stopped ({reason_str})"),
+                metadata: serde_json::json!({ "kind": "desired_state", "desired_state": "stopped", "stop_reason": reason_str }),
             },
         )
         .await?;

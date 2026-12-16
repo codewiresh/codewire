@@ -102,7 +102,7 @@ async fn db_a_stop_records_its_reason_and_a_start_clears_it() -> Result<()> {
         let pool = &db.pool;
         let svc = Service::for_pool(pool.clone());
 
-        for reason in [StopReason::User, StopReason::Credit] {
+        for reason in [StopReason::User, StopReason::Credit, StopReason::Suspended] {
             stop(&svc, pool, reason).await?;
             svc.admit_start(ENVIRONMENT, ORGANIZATION, "standard", unlimited())
                 .await?;
@@ -155,6 +155,46 @@ async fn db_a_stop_wakes_log_followers_at_commit() -> Result<()> {
             notification.payload() == ENVIRONMENT,
             "{}",
             notification.payload()
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_suspension_stop_records_reason_and_enqueues_one_notice() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+
+        stop(&svc, pool, StopReason::Suspended).await?;
+        let notices: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sandbox_suspension_notices \
+             WHERE org_id = $1 AND environment_id = $2 AND status = 'pending'",
+        )
+        .bind(ORGANIZATION)
+        .bind(ENVIRONMENT)
+        .fetch_one(pool)
+        .await?;
+        ensure!(notices == 1, "expected 1 queued notice, got {notices}");
+
+        // A second call when already stopping/stopped does not enqueue a duplicate.
+        svc.request_stop(ENVIRONMENT, StopReason::Suspended).await?;
+        let notices_after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sandbox_suspension_notices \
+             WHERE org_id = $1 AND environment_id = $2",
+        )
+        .bind(ORGANIZATION)
+        .bind(ENVIRONMENT)
+        .fetch_one(pool)
+        .await?;
+        ensure!(
+            notices_after == 1,
+            "duplicate suspension stop enqueued {notices_after} notices"
         );
         Ok(())
     }

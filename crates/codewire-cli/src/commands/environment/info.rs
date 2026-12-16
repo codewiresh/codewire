@@ -156,6 +156,11 @@ where
             codewire_project::idle_stop_notice(name, environment.idle_stop_seconds)
         ));
     }
+    if environment.stop_reason.as_deref() == Some("suspended") && !environment.hibernated() {
+        output.push_str(
+            "Notice:        Stopped because the organization or creator account was suspended. Files are kept.\n",
+        );
+    }
     // Only a cloud sandbox stops, suspends, or hibernates itself for being idle (#3384, #5529, #6647).
     if environment.environment_type == "sandbox" {
         let unenforced = super::idle_stop::unenforced_note(environment).is_some();

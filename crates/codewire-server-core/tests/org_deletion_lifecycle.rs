@@ -2122,6 +2122,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Unplanned restart email notices go with their organization (0096, #5997).
             "sandbox_restart_notices:cascade",
             "sandbox_running_sessions:cascade",
+            // Account-suspension stop email notices go with their organization (0129, #6107).
+            "sandbox_suspension_notices:cascade",
             "secret_projects:no_action",
             // Sendblue phone pairings go with their organization (0099, #6875).
             "sendblue_phone_pairings:cascade",
@@ -2211,6 +2213,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "sandbox_restart_notices:cascade",
             "sandbox_running_sessions:cascade",
             "sandbox_ssh_host_keys:cascade",
+            // Account-suspension stop email notices go with their Sandbox (0129, #6107).
+            "sandbox_suspension_notices:cascade",
             "sandbox_workspace_bindings:cascade",
             // Deleting an environment clears its direct warm-pool slot link so
             // the reconciler's orphan sweep can tear down the leased Pod/PVC

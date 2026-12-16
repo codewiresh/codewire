@@ -288,6 +288,14 @@ async fn serve() -> anyhow::Result<()> {
         ),
         &idp_cfg.frontend_url,
     );
+    // Account-suspension Sandbox stop emails to affected members (#6107).
+    codewire_idp::sandbox_suspension_email::spawn(
+        pool.clone(),
+        std::sync::Arc::new(
+            codewire_idp::sandbox_suspension_email::EmailSuspensionNoticeMailer(email.clone()),
+        ),
+        &idp_cfg.frontend_url,
+    );
     let two_factor_replacement = codewire_idp::two_factor::replacement_router(
         pool.clone(),
         cfg.session_secret.clone(),

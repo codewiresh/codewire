@@ -27,6 +27,8 @@ use sqlx::PgPool;
 mod feedback_notice;
 #[path = "invitation_email/sandbox_restart_email.rs"]
 mod sandbox_restart_email;
+#[path = "invitation_email/sandbox_suspension_email.rs"]
+mod sandbox_suspension_email;
 
 /// The configured frontend URL; the email's button goes to its `/login`.
 const FRONTEND: &str = "https://app.codewire.test";

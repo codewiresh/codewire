@@ -1975,6 +1975,22 @@ mod tests {
                 "Stopped because compute credit ran out · Files saved",
             ),
             (
+                // Stopped by an administrator's account suspension (#6107).
+                environment_row(Environment {
+                    id: "00000000-0000-4000-8000-000000000001".into(),
+                    state: S::Stopped.into(),
+                    desired_state: DesiredState::Stopped.into(),
+                    stop_reason: "suspended".into(),
+                    setup_complete: true,
+                    ..Default::default()
+                }),
+                "message",
+                "neutral",
+                ("start", "Start Sandbox"),
+                "stopped",
+                "Stopped due to account suspension · Files saved",
+            ),
+            (
                 row(S::Stopped, DesiredState::Started, "", ""),
                 "setup",
                 "neutral",
@@ -2150,6 +2166,7 @@ mod tests {
         };
         assert_eq!(stopped("credit"), "stopped (credit)");
         assert_eq!(stopped("idle"), "stopped");
+        assert_eq!(stopped("suspended"), "stopped");
         assert_eq!(stopped("user"), "stopped");
         assert_eq!(stopped(""), "stopped");
     }

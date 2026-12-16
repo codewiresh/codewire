@@ -31,7 +31,7 @@ pub struct Environment {
     pub error_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    /// Why a stopped environment was stopped: user, credit or idle (#3384).
+    /// Why a stopped environment was stopped: user, credit, idle, systemd_refused, or suspended (#3384, #6107).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     /// Seconds with no activity before a cloud sandbox stops; 0 never does.

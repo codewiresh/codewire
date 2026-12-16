@@ -4146,3 +4146,21 @@ fn cloud_create_profile_precedence_is_flag_then_no_profile_then_file() {
         assert!(matches!(init.command, Command::Init(args) if args.no_profile));
     }
 }
+
+#[test]
+fn cw_info_shows_suspended_stop_reason_and_notice() {
+    let mut env = test_environment(
+        "12345678-abcd-4000-9000-000000000099",
+        Some("dev-box"),
+        "stopped",
+    );
+    env.stop_reason = Some("suspended".into());
+    let text = format_env_info_text(&env);
+    assert!(text.contains("StopReason:    suspended\n"), "{text}");
+    assert!(
+        text.contains(
+            "Notice:        Stopped because the organization or creator account was suspended. Files are kept.\n"
+        ),
+        "{text}"
+    );
+}

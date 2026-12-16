@@ -47,6 +47,7 @@ pub mod provisioning;
 mod refresh_metrics;
 pub mod request_spans;
 pub mod sandbox_restart_email;
+pub mod sandbox_suspension_email;
 pub mod service;
 mod signup_limit;
 pub mod tokens;

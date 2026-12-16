@@ -1243,7 +1243,7 @@ pub(crate) struct UnifiedEnvironmentListEntry {
     /// A create the platform ended; `state` is then `failed` (#4482).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failed: Option<FailedCreate>,
-    /// Why a stopped cloud sandbox was stopped: user, credit or idle (#3384).
+    /// Why a stopped cloud sandbox was stopped: user, credit, idle, systemd_refused, or suspended (#3384, #6107).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stop_reason: Option<String>,
     /// A running sandbox whose VM is paused; `state` stays `running` (#5529).

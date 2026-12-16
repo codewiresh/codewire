@@ -832,17 +832,26 @@ the admin API's `SuspendAccount`. In one transaction it:
 - audits the account and each organization with the administrator's reason.
 
 A suspended organization refuses creates, starts and snapshots with
-`403 organization_suspended`, and the worker stops its running environments,
-keeping their storage. Stopping a Sandbox ends the streams into it, which
-disabling the account alone does not. An organization with another owner is
-not suspended; it is returned for the administrator to take up with that
-owner.
+`403 organization_suspended`, and the worker stops its running environments
+(and any environment the suspended account created elsewhere) with
+`stop_reason = 'suspended'`, keeping their storage. Stopping a Sandbox ends the
+streams into it, which disabling the account alone does not. Each suspension
+stop queues a `sandbox_suspension_notices` outbox row so `codewire-idp` emails
+enabled affected members (the Sandbox's creator, organization owners, members
+with `environment_access`, and all enabled members for organization-visible
+Sandboxes) without exposing the administrator's internal suspension reason. An
+organization with another owner is not suspended; it is returned for the
+administrator to take up with that owner.
 
-`UnsuspendAccount` re-enables the account and clears the marks. It revives
-nothing suspension revoked or stopped: the person signs in again and creates
-new API keys, environments stay stopped until started, and ports stay with
-their creator. The ordinary enable on Manage account access refuses a suspended account,
-so only unsuspension brings it back.
+`UnsuspendAccount` re-enables the account and clears the marks. By decision
+(#6107), it restores **only** the account's `enabled` state and clears
+`organizations.suspended_at` / `suspended_by` / `suspended_for` for
+organizations suspended for that account; it revives nothing suspension revoked
+or stopped: the person signs in again and creates new API keys, environments
+stay stopped (retaining `stop_reason = 'suspended'` until a member explicitly
+starts them, which clears `stop_reason`), and ports stay with their creator.
+The ordinary enable on Manage account access refuses a suspended account, so
+only unsuspension brings it back.
 
 ## Client use
 

@@ -140,6 +140,7 @@ mod tests {
     mod sandbox_pod_interception_trust;
     mod sandbox_restart_notices;
     mod sandbox_spawn_ancestry;
+    mod sandbox_suspension_notices;
     mod secret_bindings;
     mod secret_project_environments;
     mod session_mutation;
@@ -164,9 +165,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0128.
+    // (which equals the 41-migration history it replaced), 0002 to 0129.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "f8363fc209f4d5eded0ec0ecfaa41481ed523b540f3da0daec63b9188cd8f600";
+        "195ec0fe56c5bb626b25ae4aee5d4ed44eb2d3cd695ba5d5e2924a27cbb5d213";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -444,6 +445,8 @@ mod tests {
     const APPLIED_ENVIRONMENT_RESTART_CAUSE_VARIANTS_CHECKSUM: &str = "ba0e0cc8daaeb76e34c3145baf2ae35d91d74ff8f8437c35807d5f6d44ffcf0252f91603d60937591ebbc61c1f098769";
     // SHA-384 of 0128_warm_pool_slots_rollout_family.sql (#7979).
     const APPLIED_WARM_POOL_SLOTS_ROLLOUT_FAMILY_CHECKSUM: &str = "eeefbe3b81db1b9dce4a567839b6086f7bbc68dde59c99e993865f581a050d5894b6a9bb036dc880603a9cddc7f76649";
+    // SHA-384 of 0129_sandbox_suspension_notices.sql (#6107).
+    const APPLIED_SANDBOX_SUSPENSION_NOTICES_CHECKSUM: &str = "c8adb2f99e11e3c4138ba935dcd855526e88acf92ee0b64e26e305bbcd71b83a896f97312d314d852e85a0aa34e8b6a5";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1655,6 +1658,7 @@ mod tests {
             (126, APPLIED_MESH_ORCHESTRATION_MAILBOX_CURSORS_CHECKSUM),
             (127, APPLIED_ENVIRONMENT_RESTART_CAUSE_VARIANTS_CHECKSUM),
             (128, APPLIED_WARM_POOL_SLOTS_ROLLOUT_FAMILY_CHECKSUM),
+            (129, APPLIED_SANDBOX_SUSPENSION_NOTICES_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1824,8 +1828,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 128
-                    && first.iter().map(|migration| migration.0).eq(1..=128)
+                first.len() == 129
+                    && first.iter().map(|migration| migration.0).eq(1..=129)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

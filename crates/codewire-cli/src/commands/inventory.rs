@@ -1382,7 +1382,7 @@ fn state_cell(entry: &UnifiedEnvironmentListEntry, now: chrono::DateTime<chrono:
         }
     } else if entry.restart.restarted && !entry.restart.recorded() {
         format!("{} (restarted)", display_str(&entry.state))
-    } else if let Some(reason @ ("idle" | "credit")) = entry.stop_reason.as_deref() {
+    } else if let Some(reason @ ("idle" | "credit" | "suspended")) = entry.stop_reason.as_deref() {
         format!("{} ({reason})", display_str(&entry.state))
     } else {
         display_str(&entry.state).to_owned()
@@ -2249,7 +2249,7 @@ mod tests {
         let mut stopped = list("app", "platform", "sandbox", "stopped");
         stopped.stop_reason = Some("user".into());
         assert_eq!(state_cell(&stopped, chrono::Utc::now()), "stopped");
-        for reason in ["idle", "credit"] {
+        for reason in ["idle", "credit", "suspended"] {
             stopped.stop_reason = Some(reason.into());
             assert_eq!(
                 state_cell(&stopped, chrono::Utc::now()),

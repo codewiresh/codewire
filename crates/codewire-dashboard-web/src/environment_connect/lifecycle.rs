@@ -97,6 +97,7 @@ pub(crate) fn stop_reason_name(raw: &str) -> &'static str {
     match raw {
         "idle" => "idle",
         "credit" => "credit",
+        "suspended" => "suspended",
         "hibernate_user" => "hibernate_user",
         "hibernate_idle" => "hibernate_idle",
         "hibernate_maintenance" => "hibernate_maintenance",
@@ -200,6 +201,8 @@ pub(crate) fn stopped_meta(row: &crate::view::EnvironmentRow) -> String {
         format!("Stopped{when} after idle · Files saved")
     } else if row.stop_reason == "credit" {
         format!("Stopped{when} because compute credit ran out · Files saved")
+    } else if row.stop_reason == "suspended" {
+        format!("Stopped{when} due to account suspension · Files saved")
     } else {
         format!("Stopped{when} · Files saved")
     }

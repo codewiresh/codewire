@@ -595,7 +595,7 @@ async fn stop_suspended_environments(ctx: &WorkerContext) {
             environment_id = id,
             "reconciler: stopping a sandbox whose organization is suspended"
         );
-        if let Err(e) = svc.set_desired_state(&id, "stopped").await {
+        if let Err(e) = svc.request_stop(&id, StopReason::Suspended).await {
             tracing::error!(environment_id = id, error = %e, "reconciler: set desired_state=stopped for suspension");
             continue;
         }

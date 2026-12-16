@@ -11,6 +11,8 @@ pub enum StopReason {
     /// It is a systemd workspace whose bring-up its checks refused
     /// (docs/dev/SYSTEMD-WORKSPACE.md, "Where it is checked").
     SystemdRefused,
+    /// Its organization or creator's account was suspended by an administrator.
+    Suspended,
 }
 
 impl StopReason {
@@ -20,6 +22,7 @@ impl StopReason {
             Self::Credit => "credit",
             Self::Idle => "idle",
             Self::SystemdRefused => "systemd_refused",
+            Self::Suspended => "suspended",
         }
     }
 }

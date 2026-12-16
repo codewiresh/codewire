@@ -656,6 +656,26 @@ detail; this section states the contract.
   email, and repeated restarts of the same Sandbox deduplicated in the summary).
   The journey is
   [`sandbox-unplanned-restart`](docs/journeys/cloud-sandbox.md#sandbox-unplanned-restart-a-restart-nobody-asked-for-is-shown-and-the-owners-are-emailed).
+- **Account-suspension stops** (#6107): when an administrator suspends an
+  account (`SuspendAccount`), orchestration stops every running Sandbox in
+  organizations the account alone owns and any Sandbox the account created in
+  other organizations, recording `stop_reason = suspended` and keeping their
+  storage. `cw ls` shows `stopped (suspended)`, `cw info` shows
+  `StopReason: suspended` with a plain notice, and the dashboard shows
+  `Stopped due to account suspension · Files saved`. When orchestration records
+  a suspension stop, it queues a `sandbox_suspension_notices` outbox row
+  (non-blocking: a failed enqueue never fails the stop) and `codewire-idp`
+  emails each enabled affected member of the organization (the Sandbox's
+  creator, organization owners, members with `environment_access` on that
+  Sandbox, and all enabled members for organization-visible Sandboxes) without
+  including the administrator's internal suspension reason; simultaneous stops
+  in one organization coalesce into one email per recipient. `UnsuspendAccount`
+  restores only the account's sign-in eligibility and clears the organization
+  suspension marks (`docs/dev/AUTH-POLICY.md`, "Account suspension"): stopped
+  Sandboxes stay stopped until explicitly started (which clears `stop_reason`),
+  revoked credentials stay revoked, and narrowed ports stay restricted to their
+  creator. The journey is
+  [`interrupt-suspended`](docs/journeys/interruptions.md#interrupt-suspended-a-suspension-says-it-was-a-suspension).
 - **Docker** inside a sandbox is a daemon inside the same VM
   (`DOCKER_HOST=unix:///var/run/docker/docker.sock`), never the node's.
 - **Previews** are HTTPS URLs that orchestration forwards to one application

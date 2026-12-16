@@ -25,7 +25,7 @@ observed on Dev; none of the others is observed yet.
 | A member stops or deletes it | S2, S3 | the person who did it | `sandbox-stop-start` ([cloud-sandbox.md](cloud-sandbox.md)) | none |
 | TTL deletion | S4 | the deadline; no warning reaches the user | `interrupt-ttl-delete`, below | #4366 |
 | The credit stop | S5, S6 | the owner's emails beforehand; nothing at the stop | `interrupt-credit-stop`, below | #6108 |
-| An account suspension | S7 | a stop that reads as a person's | `interrupt-suspended`, below | #6107 |
+| An account suspension | S7 | `stopped (suspended)` in `cw ls`, `StopReason: suspended` + notice in `cw info`, dashboard stop meta, and affected-member email outbox (#6107; not yet observed on Dev) | `interrupt-suspended`, below | #6107 (Dev walk pending) |
 | An organization or account deleted | S8, S9, D7 | the deleter is warned; streams end | `org-delete-streams` ([deletion.md](deletion.md)), `access-org-deleting` ([account-access.md](account-access.md)) | #3586 |
 | A systemd image where it isn't allowed | S10 | the stop reason | `systemd-workspace-refusals` ([systemd-workspace.md](systemd-workspace.md)) | none |
 | Egress cut or unavailable | N1–N5, N12, N14, N20 | nothing, except `cw info`'s "blocked: the platform's egress lockdown is not in place" while a switch back on is refused (N2) | `interrupt-egress-unavailable`, below | #6111, #6110 |
@@ -163,14 +163,48 @@ Issue: #6108.
 
 Issue: #6107.
 
-- **Entry points:** `cw --cloud ls`, `cw --cloud info` and the dashboard,
-  for a member of the suspended account.
-- **States to exercise:** a running Sandbox when its account is suspended;
-  a start after Unsuspend.
-- **Driving it:** no command yet (#6107).
-- **Proof:** the stop reason reads as a suspension, not a person's stop,
-  and affected members are told.
-- **Gotchas:** walk only with a test account.
+- **Entry points:** Admin → Account Access (`SuspendAccount` /
+  `UnsuspendAccount`), `cw --cloud ls`, `cw --cloud info`, the dashboard
+  Sandbox page, and affected-member transactional email.
+- **States to exercise:**
+  - a running Sandbox in an organization sole-owned by a test account (with a
+    second enabled member who has access to the Sandbox) when an administrator
+    suspends that account;
+  - a running Sandbox created by the test account in a shared organization
+    (with an enabled co-owner) when the account is suspended;
+  - an attempted start while suspended (refused with `organization_suspended`);
+  - `UnsuspendAccount`: the Sandbox stays stopped with `stop_reason = suspended`
+    until a member explicitly starts it, which clears `stop_reason`.
+- **Driving it:**
+  1. Using disposable synthetic accounts (`admin`, `target`, `member`,
+     `coowner`), create a sole-owned org (`target` owner, `member` member) with
+     a running Sandbox shared with `member`, and a shared org (`target` +
+     `coowner` owners) with a running Sandbox created by `target`.
+  2. As `admin`, suspend `target` on Admin → Account Access (or
+     `AdminService/SuspendAccount`) with a synthetic reason.
+  3. Wait one reconciler tick (≤ 30 s) for both Sandboxes to reach `stopped`.
+  4. As `member` (and `coowner`), inspect `cw --cloud ls`, `cw --cloud info`,
+     the dashboard Sandbox page, and the `sandbox_suspension_notices` outbox /
+     delivered email.
+  5. As `member`, try `cw --cloud start` in the sole-owned org: refused with
+     `organization_suspended`.
+  6. As `admin`, unsuspend `target`. Verify both Sandboxes remain `stopped`
+     with `StopReason: suspended`.
+  7. Start the Sandbox again and verify it reaches `running` with `StopReason`
+     cleared, then clean up all synthetic Sandboxes, orgs, and accounts by exact
+     name/id.
+- **Proof:**
+  - `cw --cloud ls` shows `stopped (suspended)`;
+  - `cw --cloud info` shows `StopReason: suspended` and
+    `Notice:        Stopped because the organization or creator account was suspended. Files are kept.`;
+  - the dashboard Sandbox page shows `Stopped … due to account suspension · Files saved`;
+  - `sandbox_suspension_notices` records each stopped Sandbox and `codewire-idp`
+    delivers an email to enabled affected members (`member` and `coowner`)
+    without exposing the administrator's internal suspension reason;
+  - `UnsuspendAccount` restarts nothing; a subsequent explicit start succeeds
+    and clears `stop_reason`.
+- **Gotchas:** walk only with disposable test accounts; never suspend a real
+  account.
 - **Observed:** not yet observed.
 
 ## `interrupt-egress-unavailable`: a network cut is not silent
