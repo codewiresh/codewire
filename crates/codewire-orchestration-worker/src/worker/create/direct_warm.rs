@@ -27,7 +27,7 @@ use super::super::start_timing::{
 use super::super::warm_pool::notify_direct_pool_refill;
 use super::super::workspace_binding::{
     BindingRecord, CapturedBootstrap, WriteOutcome, fast_bind::record_bind_log_in_tx,
-    pod_scope_capture, wake_bound_standard_pod, write_binding_with_plain_interception,
+    pod_scope_capture, wake_bound_standard_pod_until_ready, write_binding_with_plain_interception,
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, SandboxWorkerCfg,
@@ -740,8 +740,16 @@ async fn commit_binding_and_prove(
         notifications.notify(&slot.pod_uid);
     }
     // Wake a paused `standard` warm-pool VM on port 7777 so the guest daemon
-    // resumes and reconnects `BindWorkspace` immediately (#5602, #7060).
-    wake_bound_standard_pod(outcome, &locked_env, CREATE_MUTATION_STATES, &slot.pod_ip);
+    // resumes and reconnects `BindWorkspace` immediately (#5602, #7060). Keep
+    // re-knocking while access is unproven so a Pod that paused just after the
+    // initial knock (racing `WARM_IDLE_PAUSE_GRACE`) wakes within ~400 ms
+    // instead of stalling the 10 s inline warm-create timeout (#8018).
+    let _wake_guard = wake_bound_standard_pod_until_ready(
+        outcome,
+        &locked_env,
+        CREATE_MUTATION_STATES,
+        &slot.pod_ip,
+    );
 
     let runtime = ctx.require_runtime()?;
     let daemon_svc_fut = async {

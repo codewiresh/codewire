@@ -273,8 +273,20 @@ async fn send_enforcement<R: Reports>(
 
     let send = async {
         if let Err(error) = sink.enforcement(&pod.to_string(), name, enforcement).await {
-            // The next change or refresh reports it again.
-            tracing::warn!(pod = %pod, %error, "reporting enforcement to orchestration failed");
+            // A destroyed Pod's disconnect report is routinely refused once
+            // orchestration has already removed the Pod from its active set.
+            if matches!(enforcement, Enforcement::Disconnected)
+                && matches!(error, CallError::Refused)
+            {
+                tracing::debug!(
+                    pod = %pod,
+                    %error,
+                    "disconnect enforcement report refused for already-gone pod"
+                );
+            } else {
+                // The next change or refresh reports it again.
+                tracing::warn!(pod = %pod, %error, "reporting enforcement to orchestration failed");
+            }
         }
     };
     if trace_context.is_empty() {

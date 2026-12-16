@@ -1382,31 +1382,40 @@ impl LifecycleStore for PgLifecycleStore {
         Ok(())
     }
 
-    async fn request_destroy(&self, env_id: &str, from_state: &str) -> anyhow::Result<bool> {
+    async fn request_destroy(&self, env_id: &str, _from_state: &str) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         if let Some(authority) = &self.authority {
             authority.lock_transaction(&mut tx).await?;
         }
-        let tag = sqlx::query(
-            r#"UPDATE environments
+        // Match any non-terminal state so a concurrent `creating -> running`
+        // transition does not fail a user delete with a CAS miss (#8018).
+        let prev_state: Option<(String,)> = sqlx::query_as(
+            r#"WITH prev AS (
+                   SELECT id, state AS prev_state
+                     FROM environments
+                    WHERE id = $1
+                      AND state NOT IN ('destroying', 'destroyed')
+                      AND NOT protected
+                      FOR UPDATE
+               )
+               UPDATE environments
                   SET deletion_requested_at = NULL,
                       deletion_requested_by = NULL,
                       deletion_grace_until = NULL,
                       state = 'destroying',
                       desired_state = 'destroyed',
                       state_changed_at = NOW()
-                WHERE id = $1
-                  AND state = $2
-                  AND NOT protected"#,
+                 FROM prev
+                WHERE environments.id = prev.id
+               RETURNING prev.prev_state"#,
         )
         .bind(env_id)
-        .bind(from_state)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if tag.rows_affected() == 0 {
+        let Some((prev_state,)) = prev_state else {
             tx.commit().await?;
             return Ok(false);
-        }
+        };
         Self::close_open_billing_sessions(&mut tx, env_id).await?;
         Self::append_log_and_journal(
             &mut tx,
@@ -1414,10 +1423,10 @@ impl LifecycleStore for PgLifecycleStore {
             LogEntry {
                 phase: "lifecycle_transition",
                 status: "completed",
-                message: format!("state transition {from_state} -> destroying"),
+                message: format!("state transition {prev_state} -> destroying"),
                 metadata: serde_json::json!({
                     "kind": "state_transition",
-                    "from": from_state,
+                    "from": prev_state,
                     "to": "destroying",
                 }),
             },

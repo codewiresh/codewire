@@ -1279,7 +1279,14 @@ pub(crate) async fn delete_environment_core(
                 );
                 match destroy_res {
                     Ok(true) => {}
-                    Ok(false) | Err(_) => {
+                    Ok(false) => {
+                        return Err(coded(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_state",
+                            "environment is already destroyed, destroying, or protected",
+                        ));
+                    }
+                    Err(_) => {
                         return Err(coded(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "internal_error",

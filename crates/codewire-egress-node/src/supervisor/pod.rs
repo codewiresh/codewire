@@ -215,6 +215,11 @@ struct Session<'a, P, S> {
     lost: Lost,
 }
 
+/// Minimum interval between per-Pod WARN logs when a noisy Pod continuously
+/// overflows the broker's refusal fold bound. Cumulative totals are still
+/// incremented on every batch and intermediate batches log at DEBUG.
+const LOST_REFUSALS_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Refusals this pair's reports did not carry to orchestration, since it
 /// started. Each is logged with its running total, as cw-egress counts.
 #[derive(Debug, Default)]
@@ -225,6 +230,22 @@ struct Lost {
     unbound: u64,
     /// Refusals under a digest this supervisor never sent the broker.
     unknown: u64,
+    /// When the last WARN was emitted for this Pod, for rate-limiting.
+    last_warned: Option<std::time::Instant>,
+}
+
+impl Lost {
+    fn should_warn(&mut self, now: std::time::Instant) -> bool {
+        match self.last_warned {
+            Some(prev) if now.saturating_duration_since(prev) < LOST_REFUSALS_WARN_INTERVAL => {
+                false
+            }
+            _ => {
+                self.last_warned = Some(now);
+                true
+            }
+        }
+    }
 }
 
 /// A shutdown during a drain is the drain's deadline.
@@ -504,16 +525,29 @@ impl<P: Pair, S: LeafSigner> Session<'_, P, S> {
                 lost.broker_rows = lost.broker_rows.saturating_add(broker_rows);
                 lost.unbound = lost.unbound.saturating_add(labelled.unbound);
                 lost.unknown = lost.unknown.saturating_add(labelled.unknown);
-                tracing::warn!(
-                    pod_uid = %self.pod_uid,
-                    broker_rows,
-                    unbound = labelled.unbound,
-                    unknown = labelled.unknown,
-                    total_broker_rows = lost.broker_rows,
-                    total_unbound = lost.unbound,
-                    total_unknown = lost.unknown,
-                    "egress refusals not reported: rows the broker dropped, or refused under no environment's policy or one never sent"
-                );
+                if lost.should_warn(std::time::Instant::now()) {
+                    tracing::warn!(
+                        pod_uid = %self.pod_uid,
+                        broker_rows,
+                        unbound = labelled.unbound,
+                        unknown = labelled.unknown,
+                        total_broker_rows = lost.broker_rows,
+                        total_unbound = lost.unbound,
+                        total_unknown = lost.unknown,
+                        "egress refusals not reported: rows the broker dropped, or refused under no environment's policy or one never sent"
+                    );
+                } else {
+                    tracing::debug!(
+                        pod_uid = %self.pod_uid,
+                        broker_rows,
+                        unbound = labelled.unbound,
+                        unknown = labelled.unknown,
+                        total_broker_rows = lost.broker_rows,
+                        total_unbound = lost.unbound,
+                        total_unknown = lost.unknown,
+                        "egress refusals not reported: rows the broker dropped, or refused under no environment's policy or one never sent"
+                    );
+                }
             }
             if labelled.records.is_empty() {
                 return Ok(());

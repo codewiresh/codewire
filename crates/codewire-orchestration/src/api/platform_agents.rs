@@ -61,6 +61,31 @@ async fn target_info(
             if let Some(stale) = stale_image_clients(&error) {
                 return AppError::Precondition(wire::stale_image_text(&stale).into());
             }
+            if let DaemonClientError::Status(status) = &error {
+                match status.code() {
+                    tonic::Code::Unimplemented => {
+                        tracing::debug!(
+                            environment_id = %incarnation.environment_id,
+                            "platform agent unavailable: daemon predates managed info RPC"
+                        );
+                        return AppError::Precondition(
+                            "This Sandbox's daemon predates managed agents. Recreate the Sandbox to use managed agents."
+                                .into(),
+                        );
+                    }
+                    tonic::Code::FailedPrecondition => {
+                        tracing::debug!(
+                            environment_id = %incarnation.environment_id,
+                            message = %status.message(),
+                            "platform agent unavailable: daemon refused managed info precondition"
+                        );
+                        return AppError::Precondition(
+                            "managed agents are not available for this Sandbox incarnation".into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
             tracing::warn!(
                 environment_id = %incarnation.environment_id,
                 error = %error,

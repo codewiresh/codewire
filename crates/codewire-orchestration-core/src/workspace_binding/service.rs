@@ -809,7 +809,7 @@ impl WorkspaceBindingState {
                 .await
                 .map_err(|_| BindError::Unavailable)
         };
-        let access_fut = self.access_grant(&member, &binding);
+        let access_fut = self.access_grant(&member, &binding, !was_already_bound);
         let bind_records_fut = async {
             if let Some(decided) = binding.interception {
                 return Ok::<_, BindError>(decided);
@@ -1074,7 +1074,7 @@ impl WorkspaceBindingState {
     ) -> Result<RefreshAccessResponse, BindError> {
         let bound = self.bound(headers, peer).await?;
         let access = self
-            .access_grant(&bound.caller.member, &bound.binding)
+            .access_grant(&bound.caller.member, &bound.binding, false)
             .await?;
         still_valid(&bound.caller.identity)?;
         Ok(RefreshAccessResponse {
@@ -1338,6 +1338,7 @@ impl WorkspaceBindingState {
         &self,
         member: &MemberFacts,
         binding: &LiveBinding,
+        initial_bind: bool,
     ) -> Result<WorkspaceAccess, BindError> {
         let expires_at = i64::try_from(unix_now()?)
             .map_err(|_| BindError::Unavailable)?
@@ -1427,7 +1428,8 @@ impl WorkspaceBindingState {
             zone.as_ref(),
             self.hosted_egress,
             member,
-            direct_udp_deferred_before
+            initial_bind
+                || direct_udp_deferred_before
                 || runtime.direct_udp_endpoint_deferred(&placement, &binding.environment_id),
         ) {
             MissingDirectUdpLogLevel::None => {}

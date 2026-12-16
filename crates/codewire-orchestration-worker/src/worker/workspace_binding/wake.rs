@@ -20,6 +20,29 @@ const CLAIM_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// regeneration retries on a fresh socket instead of waiting for the kernel's
 /// 1 s TCP SYN RTO.
 const CLAIM_WAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Interval between follow-up claim wake knocks while a create is still
+/// waiting for the bound `standard` Pod's daemon to record its SSH host key.
+///
+/// Guards against the TOCTOU race where the VM was still running when the
+/// initial wake knock connected (making that connect a no-op), then entered
+/// its unbound `WARM_IDLE_PAUSE_GRACE` suspend a few hundred milliseconds
+/// later before its `BindWorkspace` poll observed the binding. Dropped as soon
+/// as access is proven, so normal warm hits (~50-150 ms) never send a second
+/// knock.
+const CLAIM_WAKE_REKNOCK_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Scoped guard returned by [`wake_bound_standard_pod_until_ready`]. Aborts
+/// its background re-knock task on drop so no wake knocks are ever sent after
+/// the caller finishes proving access, loses authority, or times out.
+pub(crate) struct ClaimWakeGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for ClaimWakeGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 /// Short backoff after an immediate connect error (for example `ECONNREFUSED`
 /// or `EHOSTUNREACH` while Cilium reloads the claimed Pod's BPF program) so
 /// transient claim-time races retry instead of leaving the VM paused
@@ -178,6 +201,57 @@ pub(crate) fn wake_bound_standard_pod(
         return;
     }
     spawn_claim_wake_knock(env.id.clone(), target);
+}
+
+/// Fires an immediate claim wake knock to `pod_ip:7777` and repeats it every
+/// [`CLAIM_WAKE_REKNOCK_INTERVAL`] until the returned [`ClaimWakeGuard`] is
+/// dropped.
+///
+/// Only runs when [`claim_wake_target_for_bind`] authorizes waking `env` (so
+/// non-`standard` profiles and `running` Sandboxes return an inert guard).
+pub(crate) fn wake_bound_standard_pod_until_ready(
+    outcome: WriteOutcome,
+    env: &EnvironmentRow,
+    states: &[&str],
+    pod_ip: &str,
+) -> ClaimWakeGuard {
+    let Some(target) =
+        claim_wake_target_for_bind(outcome, &env.state, states, &env.runtime_profile, pod_ip)
+    else {
+        return ClaimWakeGuard(None);
+    };
+    #[cfg(test)]
+    if TEST_WAKE_OBSERVER
+        .try_with(|recorded| {
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((env.id.clone(), target));
+        })
+        .is_ok()
+    {
+        return ClaimWakeGuard(None);
+    }
+    spawn_periodic_claim_wake_knock(env.id.clone(), target, CLAIM_WAKE_REKNOCK_INTERVAL)
+}
+
+fn spawn_periodic_claim_wake_knock(
+    environment_id: String,
+    target: SocketAddr,
+    reknock_interval: Duration,
+) -> ClaimWakeGuard {
+    ClaimWakeGuard(Some(tokio::spawn(async move {
+        loop {
+            let _ = send_claim_wake_knock(
+                &environment_id,
+                target,
+                CLAIM_WAKE_ATTEMPT_TIMEOUT,
+                CLAIM_WAKE_CONNECT_TIMEOUT,
+            )
+            .await;
+            tokio::time::sleep(reknock_interval).await;
+        }
+    })))
 }
 
 #[cfg(test)]
@@ -403,6 +477,36 @@ mod tests {
             .unwrap();
         assert!(knocked);
         assert!(accept.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn periodic_claim_wake_guard_reknocks_until_dropped() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let guard = spawn_periodic_claim_wake_knock(
+            "env-warm-reknock".to_owned(),
+            addr,
+            Duration::from_millis(30),
+        );
+        // Initial knock + at least one periodic re-knock while held.
+        let first = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+        assert!(first.is_ok(), "initial wake knock must connect");
+        let second = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+        assert!(second.is_ok(), "periodic re-knock must connect while held");
+
+        // Dropping the guard aborts the task so no further knocks arrive.
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while tokio::time::timeout(Duration::from_millis(5), listener.accept())
+            .await
+            .is_ok()
+        {}
+        let after_drop = tokio::time::timeout(Duration::from_millis(120), listener.accept()).await;
+        assert!(
+            after_drop.is_err(),
+            "no wake knocks may be sent after ClaimWakeGuard is dropped"
+        );
     }
 
     #[tokio::test]
