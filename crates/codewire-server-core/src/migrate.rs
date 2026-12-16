@@ -164,9 +164,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0127.
+    // (which equals the 41-migration history it replaced), 0002 to 0128.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "8eb994289d4762aaa43d9b0a6dd64699286135d85348d7d8fdacfa0d85a42037";
+        "f8363fc209f4d5eded0ec0ecfaa41481ed523b540f3da0daec63b9188cd8f600";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -442,6 +442,8 @@ mod tests {
     const APPLIED_MESH_ORCHESTRATION_MAILBOX_CURSORS_CHECKSUM: &str = "33626e569813fc2e7a8b8426307969e421186bc4d8bf5ff9e539a74ce80289c6bbd32337a501a0b489ca5a23ba8452d8";
     // SHA-384 of 0127_environment_restart_cause_variants.sql (#6105).
     const APPLIED_ENVIRONMENT_RESTART_CAUSE_VARIANTS_CHECKSUM: &str = "ba0e0cc8daaeb76e34c3145baf2ae35d91d74ff8f8437c35807d5f6d44ffcf0252f91603d60937591ebbc61c1f098769";
+    // SHA-384 of 0128_warm_pool_slots_rollout_family.sql (#7979).
+    const APPLIED_WARM_POOL_SLOTS_ROLLOUT_FAMILY_CHECKSUM: &str = "eeefbe3b81db1b9dce4a567839b6086f7bbc68dde59c99e993865f581a050d5894b6a9bb036dc880603a9cddc7f76649";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1652,6 +1654,7 @@ mod tests {
             (125, APPLIED_ALLOW_DELETE_BOUND_CREDENTIAL_CHECKSUM),
             (126, APPLIED_MESH_ORCHESTRATION_MAILBOX_CURSORS_CHECKSUM),
             (127, APPLIED_ENVIRONMENT_RESTART_CAUSE_VARIANTS_CHECKSUM),
+            (128, APPLIED_WARM_POOL_SLOTS_ROLLOUT_FAMILY_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1821,8 +1824,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 127
-                    && first.iter().map(|migration| migration.0).eq(1..=127)
+                first.len() == 128
+                    && first.iter().map(|migration| migration.0).eq(1..=128)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

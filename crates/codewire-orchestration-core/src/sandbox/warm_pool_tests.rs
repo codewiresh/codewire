@@ -1057,3 +1057,132 @@ fn the_admission_policy_admits_every_rendered_egress_rule() {
         );
     }
 }
+
+#[test]
+fn pool_rollout_family_matches_across_routine_image_digests_only() {
+    let base_spec = json!({
+        "podTemplate": {
+            "spec": {
+                "runtimeClassName": "standard",
+                "containers": [{
+                    "name": "workspace",
+                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "resources": { "limits": { "cpu": "2", "memory": "8Gi" } },
+                    "env": [
+                        { "name": "CODEWIRE_WORKSPACE_POOL_REVISION", "value": "rev-a" },
+                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "image-disk" },
+                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111" },
+                        { "name": "CODEWIRE_IMAGE_DISK_ID", "value": "disk-id-a" },
+                        { "name": "CODEWIRE_IMAGE_DISK_BUILD_ID", "value": "build-id-a" },
+                        { "name": "CODEWIRE_POD_RUNTIME_IMAGE_DIGEST", "value": "sha256:aaaa" }
+                    ]
+                }],
+                "initContainers": [{
+                    "name": "codewire-daemon-init",
+                    "image": "registry.example.invalid/codewire/daemon@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }],
+                "volumes": [{
+                    "name": "image-disk",
+                    "image": {
+                        "reference": "registry.example.invalid/codewire/workspace-disk@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    }
+                }]
+            }
+        }
+    });
+
+    // Routine release bumping daemon, pod-runtime, and workspace-disk digests:
+    // pool_revision MUST differ, rollout_family MUST match.
+    let next_release = json!({
+        "podTemplate": {
+            "spec": {
+                "runtimeClassName": "standard",
+                "containers": [{
+                    "name": "workspace",
+                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                    "resources": { "limits": { "cpu": "2", "memory": "8Gi" } },
+                    "env": [
+                        { "name": "CODEWIRE_WORKSPACE_POOL_REVISION", "value": "rev-b" },
+                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "image-disk" },
+                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "registry.example.invalid/codewire/workspace@sha256:2222222222222222222222222222222222222222222222222222222222222222" },
+                        { "name": "CODEWIRE_IMAGE_DISK_ID", "value": "disk-id-b" },
+                        { "name": "CODEWIRE_IMAGE_DISK_BUILD_ID", "value": "build-id-b" },
+                        { "name": "CODEWIRE_POD_RUNTIME_IMAGE_DIGEST", "value": "sha256:dddd" }
+                    ]
+                }],
+                "initContainers": [{
+                    "name": "codewire-daemon-init",
+                    "image": "registry.example.invalid/codewire/daemon@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                }],
+                "volumes": [{
+                    "name": "image-disk",
+                    "image": {
+                        "reference": "registry.example.invalid/codewire/workspace-disk@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    }
+                }]
+            }
+        }
+    });
+
+    assert_ne!(pool_revision(&base_spec), pool_revision(&next_release));
+    let fam_a = pool_rollout_family(&base_spec, "standard", "v1");
+    let fam_b = pool_rollout_family(&next_release, "standard", "v1");
+    assert_eq!(fam_a.len(), 64);
+    assert_eq!(fam_a, fam_b);
+
+    // Bumping security epoch forces immediate hard cutover.
+    assert_ne!(fam_a, pool_rollout_family(&base_spec, "standard", "v2"));
+    // "strict" / "off" / confidential disable rollout fallback completely.
+    assert_eq!(pool_rollout_family(&base_spec, "standard", "strict"), "");
+    assert_eq!(pool_rollout_family(&base_spec, "standard", "off"), "");
+    assert_eq!(pool_rollout_family(&base_spec, "confidential", "v1"), "");
+
+    // Adding prewarm_browser MUST yield a distinct rollout_family.
+    let mut browser = base_spec.clone();
+    browser["podTemplate"]["spec"]["containers"][0]["env"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "CODEWIRE_PREWARM_BROWSER", "value": "true" }));
+    assert_ne!(fam_a, pool_rollout_family(&browser, "standard", "v1"));
+
+    // Changing resource limits MUST yield a distinct rollout_family.
+    let mut bigger = base_spec.clone();
+    bigger["podTemplate"]["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("4");
+    assert_ne!(fam_a, pool_rollout_family(&bigger, "standard", "v1"));
+
+    // OciPull custom images MUST keep CODEWIRE_WORKSPACE_IMAGE exact (never mix ubuntu & alpine).
+    let oci_ubuntu = json!({
+        "podTemplate": {
+            "spec": {
+                "runtimeClassName": "standard",
+                "containers": [{
+                    "name": "workspace",
+                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "env": [
+                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "oci-pull" },
+                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "docker.io/library/ubuntu:24.04" }
+                    ]
+                }]
+            }
+        }
+    });
+    let oci_alpine = json!({
+        "podTemplate": {
+            "spec": {
+                "runtimeClassName": "standard",
+                "containers": [{
+                    "name": "workspace",
+                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "env": [
+                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "oci-pull" },
+                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "docker.io/library/alpine:3.21" }
+                    ]
+                }]
+            }
+        }
+    });
+    assert_ne!(
+        pool_rollout_family(&oci_ubuntu, "standard", "v1"),
+        pool_rollout_family(&oci_alpine, "standard", "v1")
+    );
+}

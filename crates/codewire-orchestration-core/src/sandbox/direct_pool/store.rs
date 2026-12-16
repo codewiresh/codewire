@@ -46,6 +46,7 @@ pub struct WarmPoolSlotRow {
     pub pod_ip: String,
     pub pool_name: String,
     pub pool_revision: String,
+    pub rollout_family: String,
     pub shape: String,
     pub runtime_profile: String,
     pub workspace_pvc_name: String,
@@ -69,6 +70,7 @@ pub struct NewWarmPoolSlot<'a> {
     pub pod_ip: &'a str,
     pub pool_name: &'a str,
     pub pool_revision: &'a str,
+    pub rollout_family: &'a str,
     pub shape: &'a str,
     pub runtime_profile: &'a str,
     pub workspace_pvc_name: &'a str,
@@ -80,8 +82,9 @@ pub async fn insert_warming_slot(pool: &PgPool, slot: &NewWarmPoolSlot<'_>) -> a
     sqlx::query(
         r#"INSERT INTO warm_pool_slots
                (pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
-                shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid, state)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'warming')
+                rollout_family, shape, runtime_profile, workspace_pvc_name,
+                workspace_pvc_uid, state)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'warming')
            ON CONFLICT (pod_uid) DO NOTHING"#,
     )
     .bind(slot.pod_uid)
@@ -90,6 +93,7 @@ pub async fn insert_warming_slot(pool: &PgPool, slot: &NewWarmPoolSlot<'_>) -> a
     .bind(slot.pod_ip)
     .bind(slot.pool_name)
     .bind(slot.pool_revision)
+    .bind(slot.rollout_family)
     .bind(slot.shape)
     .bind(slot.runtime_profile)
     .bind(slot.workspace_pvc_name)
@@ -200,8 +204,8 @@ pub async fn list_reconciler_slots(
 ) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
-                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
-                  state, daemon_parked_at, leased_environment_id
+                  rollout_family, shape, runtime_profile, workspace_pvc_name,
+                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
              FROM warm_pool_slots
             WHERE namespace = $1
               AND (state IN ('warming', 'ready', 'draining')
@@ -215,7 +219,8 @@ pub async fn list_reconciler_slots(
 }
 
 /// Fast check whether at least one ready, claimable parked slot exists for the
-/// exact `(shape, runtime_profile, pool_name, pool_revision)`.
+/// exact `(shape, runtime_profile, pool_name, pool_revision)` or, during a
+/// routine rollout, a compatible non-empty `rollout_family` (#7979).
 ///
 /// Non-`standard` profiles require a live `BindWorkspace` heartbeat within the
 /// last 45 seconds. `standard` warm-pool VMs intentionally drop `BindWorkspace`
@@ -228,6 +233,7 @@ pub async fn has_ready_parked_slot(
     runtime_profile: &str,
     pool_name: &str,
     pool_revision: &str,
+    rollout_family: &str,
 ) -> anyhow::Result<bool> {
     let exists: bool = sqlx::query_scalar(
         r#"SELECT EXISTS(
@@ -235,8 +241,10 @@ pub async fn has_ready_parked_slot(
                  FROM warm_pool_slots
                 WHERE shape = $1
                   AND runtime_profile = $2
-                  AND pool_name = $3
-                  AND pool_revision = $4
+                  AND (
+                      (pool_name = $3 AND pool_revision = $4)
+                      OR ($5 <> '' AND rollout_family = $5)
+                  )
                   AND state = 'ready'
                   AND (
                       daemon_parked_at > now() - interval '45 seconds'
@@ -248,20 +256,24 @@ pub async fn has_ready_parked_slot(
     .bind(runtime_profile)
     .bind(pool_name)
     .bind(pool_revision)
+    .bind(rollout_family)
     .fetch_one(pool)
     .await?;
     Ok(exists)
 }
 
 /// Atomically lease one ready, parked slot inside the caller's fenced create
-/// transaction using `FOR UPDATE SKIP LOCKED`, keyed by `(shape, runtime_profile,
-/// pool_name, pool_revision)`. Returns `None` on pool miss.
+/// transaction using `FOR UPDATE SKIP LOCKED`, preferring exact `(pool_name,
+/// pool_revision)` and falling back to a compatible non-empty `rollout_family`
+/// only when zero current-revision slots are ready (#7979). Returns `None` on
+/// pool miss.
 pub async fn lease_ready_slot_in_tx(
     tx: &mut PgConnection,
     shape: &str,
     runtime_profile: &str,
     pool_name: &str,
     pool_revision: &str,
+    rollout_family: &str,
     env_id: &str,
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let slot = sqlx::query_as::<_, WarmPoolSlotRow>(
@@ -270,25 +282,28 @@ pub async fn lease_ready_slot_in_tx(
                  FROM warm_pool_slots
                 WHERE shape = $1
                   AND runtime_profile = $2
-                  AND pool_name = $3
-                  AND pool_revision = $4
+                  AND (
+                      (pool_name = $3 AND pool_revision = $4)
+                      OR ($5 <> '' AND rollout_family = $5)
+                  )
                   AND state = 'ready'
                   AND (
                       daemon_parked_at > now() - interval '45 seconds'
                       OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
                   )
-                ORDER BY daemon_parked_at DESC
+                ORDER BY (pool_name = $3 AND pool_revision = $4) DESC,
+                         daemon_parked_at DESC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
            )
            UPDATE warm_pool_slots AS s
               SET state = 'leased',
-                  leased_environment_id = $5,
+                  leased_environment_id = $6,
                   updated_at = now()
              FROM candidate
             WHERE s.pod_uid = candidate.pod_uid
            RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
-                     s.pool_revision, s.shape, s.runtime_profile,
+                     s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
                      s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
                      s.daemon_parked_at, s.leased_environment_id"#,
     )
@@ -296,6 +311,7 @@ pub async fn lease_ready_slot_in_tx(
     .bind(runtime_profile)
     .bind(pool_name)
     .bind(pool_revision)
+    .bind(rollout_family)
     .bind(env_id)
     .fetch_optional(&mut *tx)
     .await?;
@@ -310,8 +326,8 @@ pub async fn load_slot_for_environment_in_tx(
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let row = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
-                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
-                  state, daemon_parked_at, leased_environment_id
+                  rollout_family, shape, runtime_profile, workspace_pvc_name,
+                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
              FROM warm_pool_slots
             WHERE leased_environment_id = $1"#,
     )
@@ -328,8 +344,8 @@ pub async fn load_slot_for_environment(
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let row = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
-                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
-                  state, daemon_parked_at, leased_environment_id
+                  rollout_family, shape, runtime_profile, workspace_pvc_name,
+                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
              FROM warm_pool_slots
             WHERE leased_environment_id = $1"#,
     )
@@ -351,8 +367,8 @@ pub async fn list_stale_leased_slots(
     let min_age_secs = i64::try_from(min_age.as_secs()).unwrap_or(i64::MAX);
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
-                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
-                  state, daemon_parked_at, leased_environment_id
+                  rollout_family, shape, runtime_profile, workspace_pvc_name,
+                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
              FROM warm_pool_slots
             WHERE namespace = $1
               AND state = 'leased'

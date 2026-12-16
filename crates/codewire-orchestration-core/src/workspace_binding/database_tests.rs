@@ -455,6 +455,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                     pod_ip: "10.244.0.10",
                     pool_name: "cw-pool-1000m-4096mi-120gi-test",
                     pool_revision: REV,
+                    rollout_family: "",
                     shape: "1000m-4096mi-120gi",
                     runtime_profile: profile,
                     workspace_pvc_name: pvc,
@@ -473,6 +474,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "standard",
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
+                "",
             )
             .await?
         );
@@ -491,6 +493,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "gvisor",
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
+                "",
             )
             .await?
         );
@@ -514,6 +517,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "gvisor",
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
+                "",
             )
             .await?
         );
@@ -524,6 +528,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "standard",
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
+                "",
             )
             .await?
         );
@@ -535,6 +540,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
             "standard",
             "cw-pool-1000m-4096mi-120gi-test",
             REV,
+            "",
             ENV,
         )
         .await?;
@@ -542,6 +548,179 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
         ensure!(
             leased.as_ref().map(|s| s.pod_uid.as_str()) == Some(std_uid),
             "paused standard slot must be leased"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
+    use crate::sandbox::direct_pool::store::{
+        NewWarmPoolSlot, has_ready_parked_slot, insert_warming_slot, lease_ready_slot_in_tx,
+        promote_slot_ready, record_daemon_parked,
+    };
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, 1).await?;
+        let pool = &db.pool;
+        let shape = "1000m-4096mi-120gi";
+        let profile = "standard";
+        let old_pool = "cw-pool-1000m-4096mi-120gi-oldrev01";
+        let old_rev = "1111111111111111111111111111111111111111111111111111111111111111";
+        let new_pool = "cw-pool-1000m-4096mi-120gi-newrev02";
+        let new_rev = "2222222222222222222222222222222222222222222222222222222222222222";
+        let family_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let family_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let insert_ready = |uid: &'static str,
+                            pod: &'static str,
+                            pvc: &'static str,
+                            pvc_uid: &'static str,
+                            pool_name: &'static str,
+                            rev: &'static str,
+                            family: &'static str,
+                            ip: &'static str| async move {
+            insert_warming_slot(
+                pool,
+                &NewWarmPoolSlot {
+                    pod_uid: uid,
+                    namespace: "dev-sandboxes",
+                    pod_name: pod,
+                    pod_ip: "",
+                    pool_name,
+                    pool_revision: rev,
+                    rollout_family: family,
+                    shape,
+                    runtime_profile: profile,
+                    workspace_pvc_name: pvc,
+                    workspace_pvc_uid: pvc_uid,
+                },
+            )
+            .await?;
+            promote_slot_ready(pool, uid, ip).await?;
+            record_daemon_parked(pool, uid).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let env2 = "22222222-2222-4222-8222-222222222222";
+        sqlx::query(
+            "INSERT INTO environments \
+             (id,org_id,created_by,preset_id,type,state,desired_state,project_spec, \
+              environment_operation_generation) \
+             VALUES ($1,$2,$3,$4,'sandbox','creating','started', \
+             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,1)",
+        )
+        .bind(env2)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(PRESET)
+        .execute(pool)
+        .await?;
+
+        let uid_old_compat = "10000000-0000-4000-8000-000000000001";
+        let uid_old_other = "10000000-0000-4000-8000-000000000002";
+        let uid_old_strict = "10000000-0000-4000-8000-000000000003";
+        let uid_new_exact = "10000000-0000-4000-8000-000000000004";
+
+        // Seed: 1 old-rev compatible slot (family_a), 1 old-rev incompatible slot (family_b),
+        // 1 old-rev strict/no-fallback slot (""), and 1 new-rev exact slot (family_a).
+        insert_ready(
+            uid_old_compat,
+            "pod-old-compat",
+            "pvc-old-compat",
+            "20000000-0000-4000-8000-000000000001",
+            old_pool,
+            old_rev,
+            family_a,
+            "10.0.1.1",
+        )
+        .await?;
+        insert_ready(
+            uid_old_other,
+            "pod-old-other-family",
+            "pvc-old-other-family",
+            "20000000-0000-4000-8000-000000000002",
+            old_pool,
+            old_rev,
+            family_b,
+            "10.0.1.2",
+        )
+        .await?;
+        insert_ready(
+            uid_old_strict,
+            "pod-old-strict",
+            "pvc-old-strict",
+            "20000000-0000-4000-8000-000000000003",
+            old_pool,
+            old_rev,
+            "",
+            "10.0.1.3",
+        )
+        .await?;
+        insert_ready(
+            uid_new_exact,
+            "pod-new-exact",
+            "pvc-new-exact",
+            "20000000-0000-4000-8000-000000000004",
+            new_pool,
+            new_rev,
+            family_a,
+            "10.0.1.4",
+        )
+        .await?;
+
+        // Trigger must forbid mutating rollout_family after insert.
+        let mutate_err =
+            sqlx::query("UPDATE warm_pool_slots SET rollout_family = $1 WHERE pod_uid = $2")
+                .bind(family_b)
+                .bind(uid_old_compat)
+                .execute(pool)
+                .await
+                .expect_err("rollout_family must be immutable");
+        ensure!(
+            format!("{mutate_err}").contains("immutable"),
+            "expected immutability trigger error, got: {mutate_err}"
+        );
+
+        // 1. First lease for new_rev + family_a MUST prefer the exact new_rev slot.
+        let mut tx = pool.begin().await?;
+        let first =
+            lease_ready_slot_in_tx(&mut tx, shape, profile, new_pool, new_rev, family_a, ENV)
+                .await?;
+        tx.commit().await?;
+        ensure!(
+            first.as_ref().map(|s| s.pod_uid.as_str()) == Some(uid_new_exact),
+            "exact pool_revision slot must be preferred over N-1 rollout_family slot"
+        );
+
+        // 2. With 0 exact new_rev slots left, has_ready_parked_slot + lease_ready_slot_in_tx
+        //    MUST fall back to the compatible N-1 family_a slot.
+        ensure!(
+            has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, family_a).await?,
+            "compatible N-1 slot must count as ready"
+        );
+        let mut tx = pool.begin().await?;
+        let second =
+            lease_ready_slot_in_tx(&mut tx, shape, profile, new_pool, new_rev, family_a, env2)
+                .await?;
+        tx.commit().await?;
+        ensure!(
+            second.as_ref().map(|s| s.pod_uid.as_str()) == Some(uid_old_compat),
+            "compatible N-1 slot must be leased when 0 exact-revision slots remain"
+        );
+
+        // 3. Remaining old slots (family_b and strict "") must NOT satisfy family_a or strict "".
+        ensure!(
+            !has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, family_a).await?,
+            "incompatible family_b and strict slots must not match family_a"
+        );
+        ensure!(
+            !has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, "").await?,
+            "empty rollout_family (strict/confidential) must never match across revisions"
         );
         Ok(())
     }

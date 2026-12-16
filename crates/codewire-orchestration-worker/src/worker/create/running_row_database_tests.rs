@@ -346,6 +346,7 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                     runtime_profile: "standard".into(),
                     pool_name: "cw-dpool".into(),
                     pool_revision: "rev-1".into(),
+                    rollout_family: String::new(),
                     state: "leased".into(),
                     daemon_parked_at: None,
                     leased_environment_id: Some(env_id),
@@ -522,6 +523,7 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
             runtime_profile: "standard".into(),
             pool_name: "cw-dpool-test".into(),
             pool_revision: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            rollout_family: String::new(),
         };
 
         let make_row = |env_id: &str| {
@@ -568,6 +570,7 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
                         pod_ip: &pod_ip,
                         pool_name: &target.pool_name,
                         pool_revision: &target.pool_revision,
+                        rollout_family: &target.rollout_family,
                         shape: &target.shape,
                         runtime_profile: &target.runtime_profile,
                         workspace_pvc_name: &format!("{pod_name}-workspace"),
@@ -854,6 +857,7 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
                     runtime_profile: "standard".into(),
                     pool_name: "cw-dpool".into(),
                     pool_revision: "rev-1".into(),
+                    rollout_family: String::new(),
                     state: "leased".into(),
                     daemon_parked_at: None,
                     leased_environment_id: Some(env_id),

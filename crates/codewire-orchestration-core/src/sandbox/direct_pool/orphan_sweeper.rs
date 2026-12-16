@@ -171,6 +171,7 @@ mod tests {
             pod_ip: "10.103.0.10".to_owned(),
             pool_name: "cw-wpool-default".to_owned(),
             pool_revision: "a".repeat(64),
+            rollout_family: String::new(),
             shape: "2000m-4096mi-20gi".to_owned(),
             runtime_profile: "standard".to_owned(),
             workspace_pvc_name: format!("cw-dpool-{env_id}-workspace"),

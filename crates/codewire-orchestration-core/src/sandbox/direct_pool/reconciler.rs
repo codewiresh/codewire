@@ -6,11 +6,13 @@
 //! orchestration replicas.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod, TypedLocalObjectReference};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
+use prometheus::{IntGaugeVec, Opts, register_int_gauge_vec};
 use sqlx::PgPool;
 
 use super::attest::{
@@ -42,7 +44,9 @@ use crate::runtime::{
     Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPool, WantedPools,
 };
 use crate::sandbox::template::{RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, TemplateOpts};
-use crate::sandbox::warm_pool::{ConfiguredShape, shape_label};
+use crate::sandbox::warm_pool::{
+    ConfiguredShape, configured_rollout_epoch, pool_rollout_family, shape_label,
+};
 use crate::sandbox::{
     DIRECT_WARM_CLAIMED_NETWORK_POLICY, DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY,
     LABEL_ENV_ID, LABEL_TYPE,
@@ -76,6 +80,21 @@ const UNPARKED_READY_STUCK_AGE: Duration = Duration::from_secs(2 * 60);
 /// creates or Start-from-stopped recreations are never raced.
 const UNRECORDED_ORPHAN_GRACE: Duration = Duration::from_secs(60);
 
+static DIRECT_WARM_POOL_SLOTS: OnceLock<IntGaugeVec> = OnceLock::new();
+
+fn direct_warm_pool_slots_metric() -> &'static IntGaugeVec {
+    DIRECT_WARM_POOL_SLOTS.get_or_init(|| {
+        register_int_gauge_vec!(
+            Opts::new(
+                "codewire_direct_warm_pool_slots",
+                "Direct warm-Pod pool slots by shape, runtime profile, and state (target, ready, stale_ready, warming, draining)."
+            ),
+            &["shape", "profile", "state"]
+        )
+        .expect("direct warm pool slots metric registration must be unique")
+    })
+}
+
 /// Leader memory across direct warm-pool passes; reset on leadership loss.
 #[derive(Default)]
 pub struct DirectPoolReconcilerState {
@@ -92,6 +111,7 @@ impl DirectPoolReconcilerState {
 
 struct RenderedDirectPool {
     desired: DesiredPool,
+    rollout_family: String,
     shape: String,
     profile: String,
     opts: TemplateOpts,
@@ -205,6 +225,21 @@ pub async fn reconcile_once(
             )
         })
         .collect();
+    let by_family_key: BTreeMap<(String, String, String), (String, String, String)> = rendered
+        .iter()
+        .zip(allowed_targets.iter().copied())
+        .filter(|(p, target)| *target > 0 && !p.rollout_family.is_empty())
+        .map(|(p, _)| {
+            (
+                (p.shape.clone(), p.profile.clone(), p.rollout_family.clone()),
+                (
+                    p.shape.clone(),
+                    p.profile.clone(),
+                    p.desired.objects.name.clone(),
+                ),
+            )
+        })
+        .collect();
 
     let now = Timestamp::now();
     let mut wrote = false;
@@ -212,6 +247,14 @@ pub async fn reconcile_once(
     // 1. Evaluate warming & ready slots: promote attested warming slots, drain unhealthy/stale/excess.
     let mut active_by_key: BTreeMap<(String, String, String), Vec<&WarmPoolSlotRow>> =
         BTreeMap::new();
+    let mut current_ready_by_key: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut warming_by_key: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut unschedulable_warming_by_key: BTreeMap<(String, String, String), usize> =
+        BTreeMap::new();
+    let mut compatible_stale_by_current_key: BTreeMap<
+        (String, String, String),
+        Vec<&WarmPoolSlotRow>,
+    > = BTreeMap::new();
     let mut to_teardown: Vec<&WarmPoolSlotRow> = Vec::new();
     let mut in_flight_warming: usize = 0;
 
@@ -280,6 +323,7 @@ pub async fn reconcile_once(
                                         "direct warm pool: promoted attested slot to ready"
                                     );
                                 }
+                                *current_ready_by_key.entry(key.clone()).or_default() += 1;
                                 active_by_key.entry(key).or_default().push(slot);
                             }
                             Err(reason) => {
@@ -294,6 +338,12 @@ pub async fn reconcile_once(
                                         "direct warm pool: warming slot failed attestation"
                                     );
                                 }
+                                if pod_is_unschedulable(pod) {
+                                    *unschedulable_warming_by_key
+                                        .entry(key.clone())
+                                        .or_default() += 1;
+                                }
+                                *warming_by_key.entry(key.clone()).or_default() += 1;
                                 active_by_key.entry(key).or_default().push(slot);
                                 in_flight_warming += 1;
                             }
@@ -319,9 +369,6 @@ pub async fn reconcile_once(
                         && p.desired.objects.name == slot.pool_name
                         && p.desired.objects.revision == slot.pool_revision
                 });
-                let shape_profile_active = by_pool_key.iter().any(|((s, p, _), (_, target))| {
-                    *target > 0 && s == &slot.shape && p == &slot.runtime_profile
-                });
                 let pod_healthy = live_pods.get(&slot.pod_name).is_some_and(|pod| {
                     pod.metadata.uid.as_deref() == Some(slot.pod_uid.as_str())
                         && pod.metadata.deletion_timestamp.is_none()
@@ -335,28 +382,45 @@ pub async fn reconcile_once(
                     pvc.metadata.uid.as_deref() == Some(slot.workspace_pvc_uid.as_str())
                         && pvc.metadata.deletion_timestamp.is_none()
                 });
-                if should_drain_ready_slot(
-                    wanted_current,
-                    shape_profile_active,
-                    wanted.draining,
-                    cache_warm,
-                    pod_healthy,
-                    pvc_present,
-                    hosted_egress,
-                    direct_pool_policy_ok,
-                ) {
+                let healthy_and_locked =
+                    pod_healthy && pvc_present && (!hosted_egress || direct_pool_policy_ok);
+                if !healthy_and_locked {
                     if mark_slot_draining(pool, &slot.pod_uid).await? {
                         wrote = true;
                         to_teardown.push(slot);
                     }
                 } else if wanted_current {
+                    *current_ready_by_key.entry(key.clone()).or_default() += 1;
                     active_by_key.entry(key).or_default().push(slot);
+                } else {
+                    // Compatible N-1 rollout slot: keep ready and leasable during
+                    // surge-before-drain replacement; incompatible slots (removed
+                    // shape, security-epoch bump, confidential, or drain) tear
+                    // down immediately (#7979).
+                    let family_target = (!wanted.draining && !slot.rollout_family.is_empty())
+                        .then(|| {
+                            by_family_key.get(&(
+                                slot.shape.clone(),
+                                slot.runtime_profile.clone(),
+                                slot.rollout_family.clone(),
+                            ))
+                        })
+                        .flatten();
+                    if let Some(current_key) = family_target {
+                        compatible_stale_by_current_key
+                            .entry(current_key.clone())
+                            .or_default()
+                            .push(slot);
+                    } else if mark_slot_draining(pool, &slot.pod_uid).await? {
+                        wrote = true;
+                        to_teardown.push(slot);
+                    }
                 }
             }
         }
     }
 
-    // 2. Drain excess slots above clamped target (oldest first).
+    // 2. Drain excess current-revision slots above clamped target (oldest first).
     for (key, (_pool_def, target)) in &by_pool_key {
         let target = usize::try_from((*target).max(0)).unwrap_or(0);
         if let Some(active) = active_by_key.get_mut(key)
@@ -367,7 +431,38 @@ pub async fn reconcile_once(
                 if mark_slot_draining(pool, &slot.pod_uid).await? {
                     wrote = true;
                     to_teardown.push(slot);
+                    if let Some(ready) = current_ready_by_key.get_mut(key) {
+                        *ready = ready.saturating_sub(1);
+                    }
                 }
+            }
+        }
+    }
+
+    // 2b. Surge-before-drain for compatible N-1 stale-revision Ready slots (#7979):
+    // keep stale ready slots serving traffic while !cache_warm and while new-revision
+    // slots warm up; drain oldest stale slots 1-for-1 as new-revision slots become
+    // ready (or relieve unschedulable warming Pods on tight clusters).
+    for (current_key, stale_slots) in &mut compatible_stale_by_current_key {
+        let target = by_pool_key
+            .get(current_key)
+            .map_or(0, |(_, t)| usize::try_from((*t).max(0)).unwrap_or(0));
+        let current_ready = current_ready_by_key.get(current_key).copied().unwrap_or(0);
+        let unschedulable = unschedulable_warming_by_key
+            .get(current_key)
+            .copied()
+            .unwrap_or(0);
+        let drain_count = stale_ready_drain_count(
+            cache_warm,
+            target,
+            current_ready,
+            stale_slots.len(),
+            unschedulable,
+        );
+        for slot in stale_slots.drain(..drain_count) {
+            if mark_slot_draining(pool, &slot.pod_uid).await? {
+                wrote = true;
+                to_teardown.push(slot);
             }
         }
     }
@@ -482,6 +577,65 @@ pub async fn reconcile_once(
         }
     }
 
+    // Emit per-(shape, profile) direct warm-pool inventory gauges for alerting (#7979).
+    #[derive(Default)]
+    struct PoolSlotMetricCounts {
+        target: usize,
+        ready: usize,
+        stale_ready: usize,
+        warming: usize,
+        draining: usize,
+    }
+    let mut metrics_by_sp: BTreeMap<(String, String), PoolSlotMetricCounts> = BTreeMap::new();
+    for ((shape, profile, _), (_, target)) in &by_pool_key {
+        let entry = metrics_by_sp
+            .entry((shape.clone(), profile.clone()))
+            .or_default();
+        entry.target += usize::try_from((*target).max(0)).unwrap_or(0);
+    }
+    for ((shape, profile, _), &count) in &current_ready_by_key {
+        metrics_by_sp
+            .entry((shape.clone(), profile.clone()))
+            .or_default()
+            .ready += count;
+    }
+    for ((shape, profile, _), stale_slots) in &compatible_stale_by_current_key {
+        metrics_by_sp
+            .entry((shape.clone(), profile.clone()))
+            .or_default()
+            .stale_ready += stale_slots.len();
+    }
+    for ((shape, profile, _), &count) in &warming_by_key {
+        metrics_by_sp
+            .entry((shape.clone(), profile.clone()))
+            .or_default()
+            .warming += count;
+    }
+    for slot in &teardown_owned {
+        metrics_by_sp
+            .entry((slot.shape.clone(), slot.runtime_profile.clone()))
+            .or_default()
+            .draining += 1;
+    }
+    let slot_gauge = direct_warm_pool_slots_metric();
+    for ((shape, profile), counts) in metrics_by_sp {
+        slot_gauge
+            .with_label_values(&[&shape, &profile, "target"])
+            .set(i64::try_from(counts.target).unwrap_or(0));
+        slot_gauge
+            .with_label_values(&[&shape, &profile, "ready"])
+            .set(i64::try_from(counts.ready).unwrap_or(0));
+        slot_gauge
+            .with_label_values(&[&shape, &profile, "stale_ready"])
+            .set(i64::try_from(counts.stale_ready).unwrap_or(0));
+        slot_gauge
+            .with_label_values(&[&shape, &profile, "warming"])
+            .set(i64::try_from(counts.warming).unwrap_or(0));
+        slot_gauge
+            .with_label_values(&[&shape, &profile, "draining"])
+            .set(i64::try_from(counts.draining).unwrap_or(0));
+    }
+
     // 6. Reconcile opt-in pre-provisioned blank workspace PVCs for direct cold creates (#7414).
     match super::blank_pvc::reconcile_blank_pvc_pool(
         client,
@@ -539,6 +693,7 @@ fn render_wanted_pools(
     namespace: &str,
     wanted: &WantedPools,
 ) -> anyhow::Result<Vec<RenderedDirectPool>> {
+    let epoch = configured_rollout_epoch();
     let mut out = Vec::with_capacity(wanted.pools.len());
     for entry in &wanted.pools {
         let opts = render_cfg.pool_for_profile_and_preload(
@@ -548,9 +703,12 @@ fn render_wanted_pools(
         )?;
         let profile = opts.runtime_profile_spec().profile;
         let desired = warm_pools::render_pool_from(namespace, &opts, entry)?;
+        let rollout_family =
+            pool_rollout_family(&desired.objects.template["spec"], &profile, &epoch);
         let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
         out.push(RenderedDirectPool {
             desired,
+            rollout_family,
             shape: shape_label(entry.configured.shape),
             profile,
             opts,
@@ -634,9 +792,16 @@ async fn append_seeded_oci_warm_pools(
                 continue;
             }
         };
+        let epoch = configured_rollout_epoch();
+        let rollout_family = pool_rollout_family(
+            &desired.objects.template["spec"],
+            RUNTIME_PROFILE_STANDARD,
+            &epoch,
+        );
         let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
         rendered.push(RenderedDirectPool {
             desired,
+            rollout_family,
             shape: shape_label(shape),
             profile: RUNTIME_PROFILE_STANDARD.to_owned(),
             opts,
@@ -1303,6 +1468,7 @@ async fn create_one_slot(
             pod_ip: "",
             pool_name,
             pool_revision,
+            rollout_family: &pool_def.rollout_family,
             shape: &pool_def.shape,
             runtime_profile: &pool_def.profile,
             workspace_pvc_name: &objects.pvc_name,
@@ -1390,31 +1556,48 @@ fn refill_create_budget(in_flight_warming: usize) -> usize {
         .min(MAX_CREATES_PER_PASS)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn should_drain_ready_slot(
-    wanted_current: bool,
-    shape_profile_active: bool,
-    wanted_draining: bool,
+fn pod_is_unschedulable(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .any(|c| {
+            c.type_ == "PodScheduled"
+                && c.status == "False"
+                && c.reason.as_deref() == Some("Unschedulable")
+        })
+}
+
+/// Surge-before-drain calculation for compatible N-1 stale-revision Ready slots
+/// (#7979). Keeps stale slots serving creates while `!cache_warm` and while new
+/// revision slots warm up, draining oldest stale slots 1-for-1 as new slots
+/// become Ready (or relieving Unschedulable warming Pods on tight nodes while
+/// keeping at least 1 Ready slot when `current_ready == 0`).
+fn stale_ready_drain_count(
     cache_warm: bool,
-    pod_healthy: bool,
-    pvc_present: bool,
-    hosted_egress: bool,
-    direct_pool_policy_ok: bool,
-) -> bool {
-    if !pod_healthy || !pvc_present || (hosted_egress && !direct_pool_policy_ok) {
-        return true;
+    target: usize,
+    current_ready: usize,
+    stale_ready: usize,
+    unschedulable_current_warming: usize,
+) -> usize {
+    if stale_ready == 0 {
+        return 0;
     }
-    if wanted_current {
-        return false;
+    if target == 0 {
+        return stale_ready;
     }
-    // During a release rollout while the new image set is still pulling
-    // (!cache_warm), defer draining healthy stale-revision slots for active
-    // (shape, profile) pools until the image cache is warm. Stale slots are
-    // never leased (lease_ready_slot_in_tx requires exact pool_name +
-    // pool_revision), and holding teardown until cache_warm avoids a
-    // 130-PVC CSI deletion storm colliding with cold-create PVC provisioning
-    // (#7979).
-    wanted_draining || cache_warm || !shape_profile_active
+    if !cache_warm {
+        return 0;
+    }
+    let overlap_excess = (current_ready + stale_ready).saturating_sub(target);
+    let unschedulable_relief = if unschedulable_current_warming > 0 {
+        let keep_floor = usize::from(current_ready == 0);
+        unschedulable_current_warming.min(stale_ready.saturating_sub(keep_floor))
+    } else {
+        0
+    };
+    overlap_excess.max(unschedulable_relief).min(stale_ready)
 }
 
 #[cfg(test)]
@@ -1435,6 +1618,7 @@ mod tests {
             pod_ip: "10.244.0.10".to_owned(),
             pool_name: "cw-pool-test".to_owned(),
             pool_revision: "a".repeat(64),
+            rollout_family: String::new(),
             shape: "1000m-4096mi-120gi".to_owned(),
             runtime_profile: runtime_profile.to_owned(),
             workspace_pvc_name: "cw-dpool-test-aaaa1111-workspace".to_owned(),
@@ -1652,41 +1836,39 @@ mod tests {
             prewarm.desired.objects.revision,
             shared.desired.objects.revision
         );
+        assert_ne!(
+            prewarm.rollout_family, shared.rollout_family,
+            "browser-prewarmed and shared pools must never share a rollout_family"
+        );
     }
 
     #[test]
-    fn stale_ready_slots_defer_drain_until_image_cache_is_warm() {
-        // Stale-revision healthy slot for an active (shape, profile) while image
-        // cache is still pulling: defer drain so CSI is not flooded with 130+
-        // PVC deletions during cold creates (#7979).
-        assert!(!should_drain_ready_slot(
-            false, true, false, false, true, true, true, true,
-        ));
-        // Once image cache is warm, drain stale-revision slots normally.
-        assert!(should_drain_ready_slot(
-            false, true, false, true, true, true, true, true,
-        ));
-        // Intentional pool drain or removed shape/profile drains immediately.
-        assert!(should_drain_ready_slot(
-            false, true, true, false, true, true, true, true,
-        ));
-        assert!(should_drain_ready_slot(
-            false, false, false, false, true, true, true, true,
-        ));
-        // Unhealthy Pod, missing PVC, or drifted egress policy always drains.
-        assert!(should_drain_ready_slot(
-            false, true, false, false, false, true, true, true,
-        ));
-        assert!(should_drain_ready_slot(
-            false, true, false, false, true, false, true, true,
-        ));
-        assert!(should_drain_ready_slot(
-            false, true, false, false, true, true, true, false,
-        ));
-        // Healthy current-revision slot is kept regardless of cache_warm.
-        assert!(!should_drain_ready_slot(
-            true, true, false, false, true, true, true, true,
-        ));
+    fn surge_before_drain_keeps_stale_slots_serving_until_new_slots_are_ready() {
+        // While image cache is warming (!cache_warm), keep 100% of compatible
+        // stale slots alive and serving traffic (#7979).
+        assert_eq!(stale_ready_drain_count(false, 100, 0, 100, 0), 0);
+        assert_eq!(stale_ready_drain_count(false, 100, 0, 100, 16), 0);
+
+        // Once cache_warm flips true and first wave is warming (current_ready=0),
+        // drain 0 stale slots while nodes have surge headroom.
+        assert_eq!(stale_ready_drain_count(true, 100, 0, 100, 0), 0);
+
+        // As 16 new-revision slots become Ready, drain exactly 16 stale slots
+        // (1-for-1) so total ready never drops below target=100.
+        assert_eq!(stale_ready_drain_count(true, 100, 16, 100, 0), 16);
+        assert_eq!(stale_ready_drain_count(true, 100, 100, 16, 0), 16);
+
+        // On tight nodes where warming Pods are Unschedulable, relieve just
+        // enough stale slots to unblock scheduling while keeping >=1 Ready slot
+        // whenever current_ready == 0.
+        assert_eq!(stale_ready_drain_count(true, 2, 0, 2, 2), 1);
+        assert_eq!(stale_ready_drain_count(true, 2, 0, 1, 1), 0);
+        assert_eq!(stale_ready_drain_count(true, 2, 1, 1, 1), 1);
+        assert_eq!(stale_ready_drain_count(true, 10, 0, 10, 4), 4);
+
+        // Target clamped to 0 drains all remaining stale slots.
+        assert_eq!(stale_ready_drain_count(true, 0, 0, 5, 0), 5);
+        assert_eq!(stale_ready_drain_count(false, 0, 0, 5, 0), 5);
     }
 
     #[test]

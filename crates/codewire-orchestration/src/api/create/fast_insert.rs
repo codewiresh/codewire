@@ -72,15 +72,18 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                  FROM warm_pool_slots
                 WHERE shape = $30
                   AND runtime_profile = $31
-                  AND pool_name = $32
-                  AND pool_revision = $33
+                  AND (
+                      (pool_name = $32 AND pool_revision = $33)
+                      OR ($50 <> '' AND rollout_family = $50)
+                  )
                   AND state = 'ready'
                   AND EXISTS (SELECT 1 FROM name_free)
                   AND (
                       daemon_parked_at > now() - interval '45 seconds'
                       OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
                   )
-                ORDER BY daemon_parked_at DESC
+                ORDER BY (pool_name = $32 AND pool_revision = $33) DESC,
+                         daemon_parked_at DESC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
            ),
@@ -92,7 +95,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                  FROM slot_candidate
                 WHERE s.pod_uid = slot_candidate.pod_uid
                RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
-                         s.pool_revision, s.shape, s.runtime_profile,
+                         s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
                          s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
                          s.daemon_parked_at, s.leased_environment_id
            ),
@@ -190,6 +193,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                   s.pod_ip AS slot_pod_ip,
                   s.pool_name AS slot_pool_name,
                   s.pool_revision AS slot_pool_revision,
+                  s.rollout_family AS slot_rollout_family,
                   s.shape AS slot_shape,
                   s.runtime_profile AS slot_runtime_profile,
                   s.workspace_pvc_name AS slot_workspace_pvc_name,
@@ -254,6 +258,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(p.region)
         .bind(p.cell_id)
+        .bind(&prelease.target.rollout_family)
         .fetch_optional(&mut **transaction)
         .await
         .map_err(insert_refused)?;
@@ -281,6 +286,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
             pod_ip: row.try_get("slot_pod_ip")?,
             pool_name: row.try_get("slot_pool_name")?,
             pool_revision: row.try_get("slot_pool_revision")?,
+            rollout_family: row.try_get("slot_rollout_family")?,
             shape: row.try_get("slot_shape")?,
             runtime_profile: row.try_get("slot_runtime_profile")?,
             workspace_pvc_name: row.try_get("slot_workspace_pvc_name")?,

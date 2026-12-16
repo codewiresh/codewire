@@ -112,6 +112,7 @@ impl DirectWarmPreleasePlan {
             !slot.namespace.trim().is_empty(),
             "leased direct warm-Pod slot missing namespace"
         );
+        super::record_rollout_fallback_lease_if_stale(&self.target, &slot, &self.row.id);
         let claim_elapsed = started.elapsed();
         let authority = ActivityAuthority::from_inline_claimed(pool, &self.row.id, &self.run_id, 1);
         self.row.state = "creating".to_owned();
@@ -262,12 +263,14 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
         &target.runtime_profile,
         &target.pool_name,
         &target.pool_revision,
+        &target.rollout_family,
         &row.id,
     )
     .await?
     else {
         return Ok(DirectWarmInsertLease::NotLeased);
     };
+    super::record_rollout_fallback_lease_if_stale(target, &slot, &row.id);
     anyhow::ensure!(
         !slot.namespace.trim().is_empty(),
         "leased direct warm-Pod slot missing namespace"

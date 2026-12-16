@@ -11,12 +11,14 @@
 //! its single claiming environment — never returned to the pool.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Toleration};
 use k8s_openapi::api::node::v1::RuntimeClass;
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
+use prometheus::{IntGaugeVec, Opts, register_int_gauge_vec};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -48,12 +50,27 @@ pub const BLANK_PVC_SIZE_LABEL: &str = "codewire.sh/blank-pvc-size-gib";
 /// `WaitForFirstConsumer` StorageClasses for the selected runtime node.
 pub const SELECTED_NODE_ANNOTATION: &str = "volume.kubernetes.io/selected-node";
 
-const MAX_BLANK_PVC_CREATES_PER_PASS: usize = 2;
-const MAX_CONCURRENT_PROVISIONING: usize = 4;
+const MAX_BLANK_PVC_CREATES_PER_PASS: usize = 4;
+const MAX_CONCURRENT_PROVISIONING: usize = 8;
 const MAX_TARGET_PER_SIZE: usize = 64;
 const MAX_SIZE_GIB: i32 = 4096;
 const PROVISIONING_STUCK_AGE: Duration = Duration::from_secs(3 * 60);
 const ORPHAN_GRACE: Duration = Duration::from_secs(60);
+
+static BLANK_PVC_POOL_SLOTS: OnceLock<IntGaugeVec> = OnceLock::new();
+
+fn blank_pvc_pool_slots_metric() -> &'static IntGaugeVec {
+    BLANK_PVC_POOL_SLOTS.get_or_init(|| {
+        register_int_gauge_vec!(
+            Opts::new(
+                "codewire_blank_pvc_pool_slots",
+                "Pre-provisioned blank workspace PVC pool slots by integer GiB size and state (target, ready, provisioning)."
+            ),
+            &["size_gib", "state"]
+        )
+        .expect("blank pvc pool slots metric registration must be unique")
+    })
+}
 
 /// Parse `CODEWIRE_BLANK_PVC_POOL_SPEC` (e.g. `"151:4,129:2"`) into a map of
 /// `size_gib -> target_count`. Invalid entries are skipped with a warning.
@@ -290,6 +307,8 @@ pub async fn reconcile_blank_pvc_pool(
 
     let now = chrono::Utc::now();
     let mut kept_per_size: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut ready_per_size: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut provisioning_per_size: BTreeMap<i32, usize> = BTreeMap::new();
     let mut active_per_node: BTreeMap<String, usize> = BTreeMap::new();
     let mut concurrent_provisioning = 0usize;
     let mut recorded_uids: BTreeSet<String> = BTreeSet::new();
@@ -332,10 +351,12 @@ pub async fn reconcile_blank_pvc_pool(
                         );
                     }
                     *kept_per_size.entry(row.size_gib).or_default() += 1;
+                    *ready_per_size.entry(row.size_gib).or_default() += 1;
                     *active_per_node.entry(row.node_name.clone()).or_default() += 1;
                 } else {
                     concurrent_provisioning += 1;
                     *kept_per_size.entry(row.size_gib).or_default() += 1;
+                    *provisioning_per_size.entry(row.size_gib).or_default() += 1;
                     *active_per_node.entry(row.node_name.clone()).or_default() += 1;
                 }
             }
@@ -357,6 +378,7 @@ pub async fn reconcile_blank_pvc_pool(
                     continue;
                 }
                 *kept_per_size.entry(row.size_gib).or_default() += 1;
+                *ready_per_size.entry(row.size_gib).or_default() += 1;
                 *active_per_node.entry(row.node_name.clone()).or_default() += 1;
             }
             BlankPvcState::Draining => {
@@ -478,6 +500,7 @@ pub async fn reconcile_blank_pvc_pool(
                     created += 1;
                     wrote = true;
                     concurrent_provisioning += 1;
+                    *provisioning_per_size.entry(size_gib).or_default() += 1;
                     *active_per_node.entry(node_name).or_default() += 1;
                 }
                 Err(err) => {
@@ -492,6 +515,28 @@ pub async fn reconcile_blank_pvc_pool(
                 }
             }
         }
+    }
+
+    let gauge = blank_pvc_pool_slots_metric();
+    let all_sizes: BTreeSet<i32> = targets
+        .keys()
+        .chain(ready_per_size.keys())
+        .chain(provisioning_per_size.keys())
+        .copied()
+        .collect();
+    for size_gib in all_sizes {
+        let size_label = size_gib.to_string();
+        let target = i64::try_from(targets.get(&size_gib).copied().unwrap_or(0)).unwrap_or(0);
+        let ready = i64::try_from(ready_per_size.get(&size_gib).copied().unwrap_or(0)).unwrap_or(0);
+        let provisioning =
+            i64::try_from(provisioning_per_size.get(&size_gib).copied().unwrap_or(0)).unwrap_or(0);
+        gauge
+            .with_label_values(&[&size_label, "target"])
+            .set(target);
+        gauge.with_label_values(&[&size_label, "ready"]).set(ready);
+        gauge
+            .with_label_values(&[&size_label, "provisioning"])
+            .set(provisioning);
     }
 
     Ok(wrote)

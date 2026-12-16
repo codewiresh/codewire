@@ -386,9 +386,116 @@ pub async fn ensure_cell_pool_schema_on_pool(pool: &PgPool) -> anyhow::Result<()
         tracing::info!("cell-pool-db: applied schema v1");
     }
 
+    let applied_v2: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.cell_pool_schema_migrations WHERE version = 2)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if !applied_v2 {
+        sqlx::raw_sql(CELL_POOL_SCHEMA_V2_SQL)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO public.cell_pool_schema_migrations (version) VALUES (2)")
+            .execute(&mut *tx)
+            .await?;
+        tracing::info!("cell-pool-db: applied schema v2 (warm_pool_slots.rollout_family)");
+    }
+
     tx.commit().await?;
     Ok(())
 }
+
+/// Schema DDL for `cell-pool-db` migration 2: rollout_family fallback support (#7979).
+pub const CELL_POOL_SCHEMA_V2_SQL: &str = r#"
+ALTER TABLE public.warm_pool_slots
+    ADD COLUMN IF NOT EXISTS rollout_family text NOT NULL DEFAULT ''
+    CHECK (rollout_family = '' OR rollout_family ~ '^[0-9a-f]{64}$');
+
+CREATE INDEX IF NOT EXISTS idx_warm_pool_slots_ready_family
+    ON public.warm_pool_slots (shape, runtime_profile, rollout_family, daemon_parked_at DESC)
+    WHERE state = 'ready' AND rollout_family <> '';
+
+CREATE OR REPLACE FUNCTION public.codewire_warm_pool_slot_transition() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+    IF ROW(
+           NEW.pod_uid,
+           NEW.namespace,
+           NEW.pod_name,
+           NEW.pool_name,
+           NEW.pool_revision,
+           NEW.rollout_family,
+           NEW.shape,
+           NEW.runtime_profile,
+           NEW.workspace_pvc_name,
+           NEW.workspace_pvc_uid,
+           NEW.created_at
+       ) IS DISTINCT FROM ROW(
+           OLD.pod_uid,
+           OLD.namespace,
+           OLD.pod_name,
+           OLD.pool_name,
+           OLD.pool_revision,
+           OLD.rollout_family,
+           OLD.shape,
+           OLD.runtime_profile,
+           OLD.workspace_pvc_name,
+           OLD.workspace_pvc_uid,
+           OLD.created_at
+       ) THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'warm pool slot identity columns are immutable';
+    END IF;
+
+    IF OLD.state IN ('leased', 'draining') AND NEW.state <> OLD.state THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'warm pool slot terminal state is immutable';
+    END IF;
+
+    IF NEW.state = 'leased' AND OLD.state <> 'leased' THEN
+        IF OLD.state <> 'ready' THEN
+            RAISE EXCEPTION USING
+                ERRCODE = '23514',
+                MESSAGE = 'warm pool slot may only lease from ready state';
+        END IF;
+        IF NEW.leased_environment_id IS NULL THEN
+            RAISE EXCEPTION USING
+                ERRCODE = '23514',
+                MESSAGE = 'warm pool slot lease requires leased_environment_id';
+        END IF;
+    END IF;
+
+    IF OLD.state = 'ready' AND NEW.state = 'warming' THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'warm pool slot cannot regress from ready to warming';
+    END IF;
+
+    IF OLD.state = 'leased'
+       AND NEW.leased_environment_id IS DISTINCT FROM OLD.leased_environment_id
+    THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'warm pool slot leased_environment_id is write-once';
+    END IF;
+
+    IF OLD.state IN ('leased', 'draining')
+       AND NEW.daemon_parked_at IS DISTINCT FROM OLD.daemon_parked_at
+    THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'warm pool slot daemon_parked_at cannot change after terminal state';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+"#;
 
 #[cfg(test)]
 mod tests {

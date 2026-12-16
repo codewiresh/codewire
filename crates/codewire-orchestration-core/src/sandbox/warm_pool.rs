@@ -312,6 +312,125 @@ pub fn pool_revision(template_spec: &Value) -> String {
     ))
 }
 
+/// Environment variable controlling the warm-pool rollout compatibility epoch
+/// (#7979). Bumping this value (or setting it to `"strict"` / `"off"`) forces
+/// an immediate hard cutover on security releases so stale-revision warm slots
+/// cannot be leased.
+pub const WARM_POOL_ROLLOUT_EPOCH_ENV: &str = "CODEWIRE_WARM_POOL_ROLLOUT_EPOCH";
+
+/// Default rollout compatibility epoch for routine releases.
+pub const DEFAULT_WARM_POOL_ROLLOUT_EPOCH: &str = "v1";
+
+/// Read the active warm-pool rollout compatibility epoch from the process
+/// environment, defaulting to [`DEFAULT_WARM_POOL_ROLLOUT_EPOCH`].
+pub fn configured_rollout_epoch() -> String {
+    std::env::var(WARM_POOL_ROLLOUT_EPOCH_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_WARM_POOL_ROLLOUT_EPOCH.to_owned())
+}
+
+/// Stable compatibility family hash for a rendered SandboxTemplate spec
+/// (#7979): identical across routine releases that bump only pinned image
+/// digests (`SANDBOX_DAEMON_IMAGE`, `workspace-disk`, `pod-runtime`) while
+/// remaining distinct across shapes, runtime profiles, `prewarm_browser`,
+/// seeded OCI images, security contexts, mounts, egress settings, and explicit
+/// security-epoch bumps.
+///
+/// Returns `""` (exact `pool_revision` only, no rollout fallback) for
+/// `confidential` profiles or when `epoch` is empty / `"strict"` / `"off"`.
+pub fn pool_rollout_family(template_spec: &Value, runtime_profile: &str, epoch: &str) -> String {
+    let epoch = epoch.trim();
+    if runtime_profile == "confidential"
+        || epoch.is_empty()
+        || epoch.eq_ignore_ascii_case("strict")
+        || epoch.eq_ignore_ascii_case("off")
+    {
+        return String::new();
+    }
+    let normalized = normalize_spec_for_rollout_family(template_spec);
+    let payload = serde_json::json!({
+        "epoch": epoch,
+        "spec": normalized,
+    });
+    hex(&Sha256::digest(
+        serde_json::to_vec(&payload).expect("normalized rollout family spec serializes"),
+    ))
+}
+
+fn strip_image_digest(image: &str) -> &str {
+    match image.split_once("@sha256:") {
+        Some((prefix, digest))
+            if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            prefix
+        }
+        _ => image,
+    }
+}
+
+fn normalize_spec_for_rollout_family(template_spec: &Value) -> Value {
+    let mut spec = without_revision_marker(template_spec);
+
+    let Some(pod_spec) = spec.pointer_mut("/podTemplate/spec") else {
+        return spec;
+    };
+
+    // Strip @sha256:... digests from container & initContainer images (keeps
+    // exact registry/repository/tag so switching repos/tags changes family).
+    for field in ["containers", "initContainers"] {
+        if let Some(containers) = pod_spec.get_mut(field).and_then(Value::as_array_mut) {
+            for container in containers {
+                if let Some(img) = container.get("image").and_then(Value::as_str) {
+                    let stripped = strip_image_digest(img).to_owned();
+                    container["image"] = Value::String(stripped);
+                }
+                if container.get("name").and_then(Value::as_str) == Some("workspace")
+                    && let Some(env) = container.get_mut("env").and_then(Value::as_array_mut)
+                {
+                    let is_image_disk = env
+                        .iter()
+                        .any(|entry| entry["name"] == "CODEWIRE_IMAGE_DISK_ID");
+                    env.retain(|entry| {
+                        !matches!(
+                            entry["name"].as_str(),
+                            Some(
+                                "CODEWIRE_IMAGE_DISK_ID"
+                                    | "CODEWIRE_IMAGE_DISK_BUILD_ID"
+                                    | "CODEWIRE_POD_RUNTIME_IMAGE_DIGEST"
+                            )
+                        )
+                    });
+                    if is_image_disk {
+                        for entry in env.iter_mut() {
+                            if entry["name"] == "CODEWIRE_WORKSPACE_IMAGE"
+                                && let Some(val) = entry.get("value").and_then(Value::as_str)
+                            {
+                                entry["value"] = Value::String(strip_image_digest(val).to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Strip @sha256:... digest on the published workspace `image-disk` volume.
+    if let Some(volumes) = pod_spec.get_mut("volumes").and_then(Value::as_array_mut) {
+        for volume in volumes {
+            if volume.get("name").and_then(Value::as_str) == Some("image-disk")
+                && let Some(reference) = volume.pointer("/image/reference").and_then(Value::as_str)
+            {
+                let stripped = strip_image_digest(reference).to_owned();
+                volume["image"]["reference"] = Value::String(stripped);
+            }
+        }
+    }
+
+    spec
+}
+
 /// Program #2238 C3 review M1: every pool member's workspace container
 /// carries its pool revision in its environment. A Pod's spec is immutable,
 /// so the bind reads the revision the Pod booted with from the Pod itself;
