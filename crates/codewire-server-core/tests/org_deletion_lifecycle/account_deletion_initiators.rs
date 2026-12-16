@@ -67,7 +67,11 @@ async fn admin(pool: &PgPool) -> String {
 }
 
 async fn execute(pool: &PgPool, sql: &str, bind: &str) {
-    sqlx::query(sql).bind(bind).execute(pool).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(bind)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn exists(pool: &PgPool, user_id: &str) -> bool {

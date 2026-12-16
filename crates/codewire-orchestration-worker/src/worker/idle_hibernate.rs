@@ -34,7 +34,7 @@ pub(super) struct Candidate {
 /// orchestration's own activity timestamp, with no open agent or `cw` runtime
 /// request.
 pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"SELECT e.id, e.org_id, b.namespace, e.idle_hibernate_seconds,
                   e.suspended_at IS NOT NULL AS suspended
            FROM environments e
@@ -46,7 +46,7 @@ pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
                  < NOW() - make_interval(secs => e.idle_hibernate_seconds)
              AND {NO_OPEN_REQUEST}
            ORDER BY e.id"#
-    ))
+    )))
     .bind(RUNTIME_PROFILE_STANDARD)
     .fetch_all(pool)
     .await

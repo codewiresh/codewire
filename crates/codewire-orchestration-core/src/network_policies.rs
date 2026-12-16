@@ -537,10 +537,10 @@ async fn policy_row(
     key: &str,
     lock: &str,
 ) -> Result<Option<(String, String, i32)>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, name, current_revision FROM platform_network_policies \
          WHERE org_id = $1 AND {column} = $2 {lock}"
-    ))
+    )))
     .bind(org_id)
     .bind(key)
     .fetch_optional(&mut *connection)

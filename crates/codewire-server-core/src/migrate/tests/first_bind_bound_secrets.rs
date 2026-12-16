@@ -40,7 +40,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// The SQLSTATE of a refused statement, or `None` when it succeeded.
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),
@@ -52,7 +52,7 @@ async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
 /// version-69 code wrote them.
 async fn seed(pool: &PgPool) -> anyhow::Result<()> {
     seed_platform_credential_owners(pool).await?;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO environment_presets(id,org_id,name,slug,project_spec) VALUES('first-bind-preset',\
          'credential-org-a','First bind','first-bind','{{\"schema_version\":1,\"working_directory\":\"/workspace\"}}'::jsonb); \
          INSERT INTO environments(id,org_id,created_by,type,preset_id,state,desired_state,environment_operation_generation,project_spec) \
@@ -66,7 +66,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<()> {
          '6f2d8c1a-0e4b-4f7a-9c3d-5b8e2a1f0c42',3,'','pod',NULL,NULL); \
          INSERT INTO sandbox_pod_front_door_hosts(pod_uid,hosts) VALUES \
          ('{POD_A}',ARRAY['api.anthropic.com:443']), ('{POD_B}',ARRAY['api.anthropic.com:443']);"
-    ))
+    )))
     .execute(pool)
     .await?;
     Ok(())

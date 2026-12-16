@@ -250,22 +250,22 @@ async fn the_triggers_need_the_dml_to_run_as_the_owner() -> anyhow::Result<()> {
     let result = async {
         let mut admin = PgConnection::connect(&db.url).await?;
         for role in [&owner, &writer] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '{PASSWORD}'",
                 quote_ident(role)
-            ))
+            )))
             .execute(&mut admin)
             .await?;
             created.push(role.clone());
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER DATABASE {} OWNER TO {}",
             quote_ident(&db.name),
             quote_ident(&owner)
-        ))
+        )))
         .execute(&mut admin)
         .await?;
-        sqlx::query(&format!("ALTER SCHEMA public OWNER TO {}", quote_ident(&owner)))
+        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER SCHEMA public OWNER TO {}", quote_ident(&owner))))
             .execute(&mut admin)
             .await?;
         admin.close().await?;
@@ -300,7 +300,7 @@ async fn the_triggers_need_the_dml_to_run_as_the_owner() -> anyhow::Result<()> {
             format!("GRANT SELECT, DELETE ON org_members TO {}", quote_ident(&writer)),
             format!("GRANT SELECT, UPDATE ON organizations TO {}", quote_ident(&writer)),
         ] {
-            sqlx::query(&grant).execute(&owner_pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(grant.as_str())).execute(&owner_pool).await?;
         }
 
         sqlx::query("DELETE FROM org_members WHERE id = 'm2'")
@@ -344,9 +344,12 @@ async fn the_triggers_need_the_dml_to_run_as_the_owner() -> anyhow::Result<()> {
     let cleanup = async {
         let mut admin = PgConnection::connect(&admin_url).await?;
         for role in &created {
-            sqlx::query(&format!("DROP ROLE {}", quote_ident(role)))
-                .execute(&mut admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP ROLE {}",
+                quote_ident(role)
+            )))
+            .execute(&mut admin)
+            .await?;
         }
         admin.close().await?;
         anyhow::Ok(())

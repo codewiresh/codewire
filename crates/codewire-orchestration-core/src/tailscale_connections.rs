@@ -1090,7 +1090,7 @@ pub async fn update_environment_tailscale(
         environment_tailscale_cols!(),
         environment_tailscale_joins!(),
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(environment_id)
         .fetch_one(&mut *tx)
         .await?;

@@ -744,7 +744,7 @@ impl ManagedJournal {
         limit: i64,
         skip: &[Uuid],
     ) -> AppResult<(usize, Vec<Uuid>)> {
-        let open: Vec<Uuid> = sqlx::query_scalar(&format!(
+        let open: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT r.request_id FROM environment_platform_agent_requests r \
              JOIN organization_mutation_leases l ON l.id=r.mutation_lease_id \
              LEFT JOIN lease_owner_heartbeats o ON o.incarnation = l.owner_incarnation \
@@ -753,7 +753,7 @@ impl ManagedJournal {
                AND NOT (r.request_id = ANY($3)) \
              ORDER BY r.admitted_at, r.request_id LIMIT $2",
             crate::worker::abandoned_leases::OWNER_GONE
-        ))
+        )))
         .bind(grace.as_secs_f64())
         .bind(limit)
         .bind(skip)
@@ -1062,20 +1062,21 @@ async fn resume_predecessor_in(
     // for it. Any other start whose outcome is open or unknown may have run a
     // driver or moved the generation anywhere, and its Pod is gone; the
     // conversation ends rather than guess.
-    let (in_progress, open, child): (bool, bool, bool) = sqlx::query_as(&format!(
-        "SELECT EXISTS(SELECT 1 {STARTS} AND phase='issued' AND pod_uid=$4), \
+    let (in_progress, open, child): (bool, bool, bool) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 {STARTS} AND phase='issued' AND pod_uid=$4), \
                 EXISTS(SELECT 1 {STARTS} AND phase IN ('issued','unknown') \
                        AND NOT (phase='issued' AND pod_uid=$4)), \
                 EXISTS(SELECT 1 {STARTS} AND mutation_json->>'action'='launch' \
                        AND mutation_json->>'parent_session_id' IS NOT NULL)"
-    ))
-    .bind(&b.organization_id)
-    .bind(&b.environment_id)
-    .bind(session_id)
-    .bind(uuid(&b.pod_uid)?)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|_| unavailable())?;
+        )))
+        .bind(&b.organization_id)
+        .bind(&b.environment_id)
+        .bind(session_id)
+        .bind(uuid(&b.pod_uid)?)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| unavailable())?;
     if open {
         return Err(resume_refused(
             "this conversation's last start, restart or resume has an unknown outcome; \
@@ -1091,10 +1092,10 @@ async fn resume_predecessor_in(
              start a new conversation",
         ));
     }
-    let latest: Option<(Uuid,)> = sqlx::query_as(&format!(
+    let latest: Option<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT pod_uid {STARTS} AND phase='completed' \
           ORDER BY terminal_at DESC, admitted_at DESC, request_id DESC LIMIT 1"
-    ))
+    )))
     .bind(&b.organization_id)
     .bind(&b.environment_id)
     .bind(session_id)

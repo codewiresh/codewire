@@ -87,9 +87,9 @@ async fn sandbox_spawn_ancestry_upgrade_constrains_values_and_rolls_back() -> an
 
         // Negative bounds violate the CHECK constraints (23514).
         for column in ["spawn_depth", "spawn_max_depth", "spawn_max_children"] {
-            let rejected = sqlx::query(&format!(
+            let rejected = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE public.environments SET {column} = -1 WHERE id = 'spawn-root'"
-            ))
+            )))
             .execute(&pool)
             .await
             .expect_err("negative spawn column must fail CHECK constraint");

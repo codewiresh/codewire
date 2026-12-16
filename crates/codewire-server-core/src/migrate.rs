@@ -1475,7 +1475,7 @@ mod tests {
         query: &str,
         expected_code: &str,
     ) -> anyhow::Result<()> {
-        let error = sqlx::query(query)
+        let error = sqlx::query(sqlx::AssertSqlSafe(query))
             .execute(pool)
             .await
             .expect_err("invalid synthetic credential storage must be rejected");
@@ -1656,7 +1656,7 @@ mod tests {
         for (migration, (version, checksum)) in migrations.iter().zip(pinned) {
             anyhow::ensure!(migration.version == version);
             anyhow::ensure!(
-                format!("{:x}", Sha384::digest(migration.sql.as_bytes())) == checksum,
+                format!("{:x}", Sha384::digest(migration.sql.as_str().as_bytes())) == checksum,
                 "migration {version} changed after it was accepted"
             );
         }
@@ -2002,9 +2002,12 @@ mod tests {
                 .max_connections(1)
                 .connect(admin_url)
                 .await?;
-            sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
-                .execute(&admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {}",
+                quote_ident(&name)
+            )))
+            .execute(&admin)
+            .await?;
             admin.close().await;
 
             let mut url = url::Url::parse(admin_url)?;
@@ -2021,10 +2024,10 @@ mod tests {
                 .max_connections(1)
                 .connect(&self.admin_url)
                 .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE IF EXISTS {} WITH (FORCE)",
                 quote_ident(&self.name)
-            ))
+            )))
             .execute(&admin)
             .await?;
             admin.close().await;

@@ -434,10 +434,12 @@ mod tests {
         let temp_db = format!("cw_cell_pool_test_{}", uuid::Uuid::new_v4().simple());
 
         let admin_pool = PgPool::connect(&base_url).await.expect("connect admin db");
-        sqlx::query(&format!("CREATE DATABASE \"{temp_db}\""))
-            .execute(&admin_pool)
-            .await
-            .expect("create isolated empty cell-pool-db");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{temp_db}\""
+        )))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated empty cell-pool-db");
 
         parsed.set_path(&format!("/{temp_db}"));
         let cell_url = parsed.to_string();
@@ -503,9 +505,9 @@ mod tests {
         .await;
 
         pool.close().await;
-        let _ = sqlx::query(&format!(
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{temp_db}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin_pool)
         .await;
         admin_pool.close().await;

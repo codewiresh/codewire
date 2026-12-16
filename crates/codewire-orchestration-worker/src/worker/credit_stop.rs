@@ -147,11 +147,13 @@ mod tests {
         for (name, ..) in organizations {
             let org = format!("org_credit_stop_{name}_{suffix}");
             for table in ["environments", "environment_presets"] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE org_id = $1"))
-                    .bind(&org)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE org_id = $1"
+                )))
+                .bind(&org)
+                .execute(&pool)
+                .await
+                .unwrap();
             }
             sqlx::query("DELETE FROM organizations WHERE id = $1")
                 .bind(&org)

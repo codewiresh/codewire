@@ -34,13 +34,13 @@ async fn operation(
     columns: &str,
     values: &str,
 ) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO host_operations (operation_id, host_id, environment_id, \
          expected_generation, kind, payload{columns}) \
          VALUES ($1, (SELECT id FROM hosts WHERE name = 'ops-box'), $2, 0, 'create', \
          '\\x0a00'::bytea{values}) \
          RETURNING operation_id"
-    ))
+    )))
     .bind(id)
     .bind(environment)
     .fetch_one(pool)
@@ -291,12 +291,12 @@ async fn host_operations_upgrade_keeps_rows_constrains_new_ones_notifies_and_rol
             ),
         ] {
             let kind = if id == "bad-kind" { "'resize'" } else { "'create'" };
-            let refused = sqlx::query_scalar::<_, String>(&format!(
+            let refused = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO host_operations (operation_id, host_id, environment_id, \
                  expected_generation, kind, payload{columns}) \
                  VALUES ($1, $2, 'ops-env-2', 0, {kind}, '\\x0a00'::bytea{values}) \
                  RETURNING operation_id"
-            ))
+            )))
             .bind(id)
             .bind(&host_id)
             .fetch_one(&pool)
@@ -338,11 +338,11 @@ async fn host_operations_upgrade_keeps_rows_constrains_new_ones_notifies_and_rol
             (", vcpus", ", -1", "host_environments_shape_check"),
             (", disk_bytes", ", -1", "host_environments_shape_check"),
         ] {
-            let refused = sqlx::query(&format!(
+            let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO host_environments (host_id, environment_id, local_environment_id, \
                  generation, state{columns}) \
                  VALUES ($1, 'ops-env-2', gen_random_uuid(), 0, 'error'{values})"
-            ))
+            )))
             .bind(&host_id)
             .execute(&pool)
             .await;

@@ -189,11 +189,13 @@ async fn session(
 
 async fn cleanup(pool: &PgPool, fixture: Fixture) {
     for table in ["environments", "environment_presets"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE org_id = $1"))
-            .bind(&fixture.organization_id)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE org_id = $1"
+        )))
+        .bind(&fixture.organization_id)
+        .execute(pool)
+        .await
+        .unwrap();
     }
     sqlx::query("DELETE FROM organizations WHERE id = $1")
         .bind(&fixture.organization_id)

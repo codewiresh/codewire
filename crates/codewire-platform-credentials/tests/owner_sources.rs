@@ -186,7 +186,7 @@ async fn owner_selection_is_restricted_material_free_and_pins_exact_immutable_pr
                 "EXECUTE ON FUNCTION public.codewire_platform_lock_owner_source_authority(text,text,text)",
                 "EXECUTE ON FUNCTION public.codewire_lock_oauth_bearer_authority(text,text,text,timestamptz)",
             ] {
-                sqlx::query(&format!("GRANT {grant} TO {}", quote_ident(&role))).execute(&db.pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {grant} TO {}", quote_ident(&role)))).execute(&db.pool).await?;
             }
             let grants = evaluate(&reader, &selection, &selection.context, &binding(&selection), Some(selection.user.id())).await??;
             ensure!(grants.len() == 1);
@@ -556,11 +556,14 @@ async fn writer_waits(db: &TestDatabase, selection: &Selection, sql: &str) -> Re
     let waiter: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *writer)
         .await?;
-    let (write, release) = tokio::join!(sqlx::query(sql).execute(&mut *writer), async {
-        let observed = wait_blocked(&db.pool, waiter, holder).await;
-        tx.rollback().await?;
-        observed
-    });
+    let (write, release) = tokio::join!(
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut *writer),
+        async {
+            let observed = wait_blocked(&db.pool, waiter, holder).await;
+            tx.rollback().await?;
+            observed
+        }
+    );
     release?;
     ensure!(write?.rows_affected() == 1);
     Ok(())

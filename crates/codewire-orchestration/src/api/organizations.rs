@@ -1350,7 +1350,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
     } else {
         format!("{base} ORDER BY o.created_at DESC")
     };
-    let mut query = sqlx::query(&q).bind(&user.user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(q.as_str())).bind(&user.user_id);
     if scoped {
         query = query.bind(user.org_id.as_deref().unwrap());
     }

@@ -85,7 +85,7 @@ async fn preview_fresh_schema_constrains_digests_lifetimes_bindings_and_indexes(
             ("preview_browser_grants", "port_id='missing'", "23503"),
         ] {
             let mut tx = pool.begin().await?;
-            let error = sqlx::query(&format!("UPDATE {table} SET {assignment}"))
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET {assignment}")))
                 .execute(&mut *tx).await.expect_err("invalid preview state accepted");
             anyhow::ensure!(error.as_database_error().and_then(|e| e.code()).as_deref() == Some(code), "{table}/{assignment}: {error}");
             tx.rollback().await?;

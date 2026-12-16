@@ -201,11 +201,11 @@ impl TestDatabase {
                 .bind(TEMPLATE_LOCK_KEY)
                 .execute(&admin)
                 .await?;
-            let created = sqlx::query(&format!(
+            let created = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE DATABASE {} TEMPLATE {}",
                 quote_ident(&name),
                 quote_ident(&template)
-            ))
+            )))
             .execute(&admin)
             .await;
             let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -216,9 +216,12 @@ impl TestDatabase {
             unlocked?;
             true
         } else {
-            sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
-                .execute(&admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {}",
+                quote_ident(&name)
+            )))
+            .execute(&admin)
+            .await?;
             false
         };
         let setup = async {
@@ -242,10 +245,10 @@ impl TestDatabase {
                 url,
             }),
             Err(error) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DROP DATABASE {} WITH (FORCE)",
                     quote_ident(&name)
-                ))
+                )))
                 .execute(&admin)
                 .await?;
                 admin.close().await;
@@ -256,10 +259,10 @@ impl TestDatabase {
 
     async fn reader(&self) -> Result<PgPool> {
         let role = quote_ident(&self.role);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS \
              PASSWORD '{SYNTHETIC_PASSWORD}'"
-        ))
+        )))
         .execute(&self.admin)
         .await?;
         for grant in [
@@ -270,7 +273,7 @@ impl TestDatabase {
             "SELECT (id,is_admin,enabled) ON public.users".to_owned(),
             "SELECT (id,disabled) ON public.oidc_clients".to_owned(),
         ] {
-            sqlx::query(&format!("GRANT {grant} TO {role}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {grant} TO {role}")))
                 .execute(&self.pool)
                 .await?;
         }
@@ -289,15 +292,18 @@ impl TestDatabase {
     async fn finish(self, result: Result<()>) -> Result<()> {
         self.pool.close().await;
         let cleanup = async {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE {} WITH (FORCE)",
                 quote_ident(&self.name)
-            ))
+            )))
             .execute(&self.admin)
             .await?;
-            sqlx::query(&format!("DROP ROLE IF EXISTS {}", quote_ident(&self.role)))
-                .execute(&self.admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP ROLE IF EXISTS {}",
+                quote_ident(&self.role)
+            )))
+            .execute(&self.admin)
+            .await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -312,7 +318,7 @@ fn quote_ident(value: &str) -> String {
 }
 
 async fn denied(pool: &PgPool, sql: &str) -> Result<()> {
-    let error = sqlx::query(sql)
+    let error = sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await
         .err()

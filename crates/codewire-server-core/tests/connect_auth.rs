@@ -298,10 +298,10 @@ async fn seed(pool: &PgPool, ns: &str) -> Seeded {
             "interval '-1 minute'",
         ),
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO oidc_access_tokens (token_hash, client_id, user_id, scopes, expires_at) \
              VALUES ($1, $2, $3, $4, NOW() + {interval})"
-        ))
+        )))
         .bind(hash_oauth_token(raw))
         .bind(&client_id)
         .bind(&user_id)

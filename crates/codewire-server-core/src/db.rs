@@ -8,8 +8,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use prometheus::{IntGaugeVec, Opts, register_int_gauge_vec};
+use sqlx::PgPool;
 use sqlx::postgres::{PgConnection, PgPoolOptions};
-use sqlx::{Connection as _, PgPool};
 
 /// How a service pool proves its connections are live.
 ///
@@ -54,33 +54,10 @@ impl Default for PoolHealth {
     }
 }
 
-/// Whether a released connection is outside any transaction and may be reused.
-///
-/// sqlx 0.8.6 raises its transaction depth only after `BEGIN` is answered, and
-/// its cancel guard rolls back only above depth zero. So a request cancelled
-/// during that wait returns the connection with a transaction open that sqlx
-/// does not know about. Later statements on it report success without
-/// committing and keep their row locks, and an unrelated `ROLLBACK` discards
-/// them. sqlx does not expose the server's transaction status, but
-/// `begin_with` reads it: it fails with `BeginFailed` when its statement leaves
-/// the connection outside a transaction. This is one round trip on each
-/// release, in the task that returns the connection, not in the request.
-async fn outside_transaction(connection: &mut PgConnection) -> Result<bool, sqlx::Error> {
-    match connection.begin_with("SELECT 1").await {
-        Err(sqlx::Error::BeginFailed) => Ok(true),
-        Err(error) => Err(error),
-        Ok(_leaked) => {
-            tracing::warn!("closed a pooled connection released inside a transaction");
-            Ok(false)
-        }
-    }
-}
-
 /// How long Postgres lets a service connection sit idle inside a transaction
 /// before it ends the session and rolls the transaction back (#4089).
 ///
-/// The release check above closes a connection returned inside a transaction,
-/// but a transaction held across an await that never finishes stays open on a
+/// A transaction held across an await that never finishes stays open on a
 /// live connection, keeping its locks: on Dev one stalled 178 backends for at
 /// least 192 s (#3927). This bounds that stall. It does not protect the
 /// transaction's writes, which roll back. 60 s is about three times the longest
@@ -93,31 +70,28 @@ async fn bound_idle_transactions(
     connection: &mut PgConnection,
     timeout: Duration,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET idle_in_transaction_session_timeout = '{}ms'",
         timeout.as_millis()
-    ))
+    )))
     .execute(connection)
     .await?;
     Ok(())
 }
 
-/// `PgPoolOptions` for every long-running service pool: a connection left
-/// inside a transaction is closed on release, never reused, and Postgres ends
-/// a transaction left idle for `IDLE_TRANSACTION_TIMEOUT`.
+/// `PgPoolOptions` for every long-running service pool: Postgres ends a
+/// transaction left idle for `IDLE_TRANSACTION_TIMEOUT`.
 pub fn checked_pool_options() -> PgPoolOptions {
     checked_pool_options_bounding(IDLE_TRANSACTION_TIMEOUT)
 }
 
 fn checked_pool_options_bounding(idle_transaction_timeout: Duration) -> PgPoolOptions {
-    PgPoolOptions::new()
-        .after_connect(move |connection, _| {
-            Box::pin(bound_idle_transactions(
-                connection,
-                idle_transaction_timeout,
-            ))
-        })
-        .after_release(|connection, _| Box::pin(outside_transaction(connection)))
+    PgPoolOptions::new().after_connect(move |connection, _| {
+        Box::pin(bound_idle_transactions(
+            connection,
+            idle_transaction_timeout,
+        ))
+    })
 }
 
 /// A service pool's cap when [`MAX_CONNECTIONS_ENV`] is unset.
@@ -388,6 +362,7 @@ mod tests {
         use std::time::Instant;
 
         use anyhow::{Context as _, Result, ensure};
+        use sqlx::Connection as _;
         use sqlx::postgres::PgConnectOptions;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio::net::{TcpListener, TcpStream};
@@ -671,76 +646,82 @@ mod tests {
             Ok(pool)
         }
 
-        /// sqlx's own pool still leaks the transaction, which is what makes
-        /// the next test mean something. If this fails after a sqlx upgrade,
-        /// `outside_transaction` is no longer needed.
+        /// sqlx 0.9 claims transaction depth before the `BEGIN` round trip and
+        /// queues `ROLLBACK` on drop, so a cancelled `begin` leaves the backend
+        /// idle outside any transaction.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "requires TEST_DATABASE_URL"]
-        async fn sqlx_leaves_a_cancelled_begin_in_a_transaction() -> Result<()> {
+        async fn sqlx_rolls_back_a_cancelled_begin() -> Result<()> {
             let mut admin = PgConnection::connect_with(&database_options()?).await?;
             let pool = one_connection_pool(PgPoolOptions::new()).await?;
             let backend = database_backend(&pool).await?;
             database_connection_released(&pool).await?;
             cancel_begin(&pool).await?;
-            await_backend_state(&mut admin, backend, |state| {
-                state == Some("idle in transaction")
-            })
-            .await?;
+            await_backend_state(&mut admin, backend, |state| state == Some("idle")).await?;
             pool.close().await;
             admin.close().await?;
             Ok(())
         }
 
-        /// The connection a cancelled begin left in a transaction is closed
-        /// before any statement can run in it, so the next write commits and
-        /// locks nothing, and a later rollback cannot discard it.
+        /// A cancelled begin rolls back before any statement can run on the
+        /// connection, so the next write commits and locks nothing, and a later
+        /// rollback cannot discard it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "requires TEST_DATABASE_URL"]
         async fn a_cancelled_begin_cannot_capture_later_writes() -> Result<()> {
             let mut admin = PgConnection::connect_with(&database_options()?).await?;
             let pool = one_connection_pool(pool_options(PoolHealth::default())).await?;
-            let leaked = database_backend(&pool).await?;
+            let backend = database_backend(&pool).await?;
             database_connection_released(&pool).await?;
-            let table = format!("pool_cancelled_begin_{leaked}");
-            sqlx::raw_sql(&format!(
+            let table = format!("pool_cancelled_begin_{backend}");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "DROP TABLE IF EXISTS {table}; \
                  CREATE TABLE {table} (id int PRIMARY KEY, value int); \
                  INSERT INTO {table} VALUES (1, 0)"
-            ))
+            )))
             .execute(&mut admin)
             .await?;
 
             cancel_begin(&pool).await?;
-            await_backend_state(&mut admin, leaked, |state| state.is_none()).await?;
+            await_backend_state(&mut admin, backend, |state| {
+                state.is_none() || state == Some("idle")
+            })
+            .await?;
 
-            sqlx::query(&format!("UPDATE {table} SET value = 1 WHERE id = 1"))
-                .execute(&pool)
-                .await?;
-            let replacement = database_backend(&pool).await?;
-            ensure!(replacement != leaked, "the leaked connection was reused");
-            let committed: i32 = sqlx::query_scalar(&format!("SELECT value FROM {table}"))
-                .fetch_one(&mut admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET value = 1 WHERE id = 1"
+            )))
+            .execute(&pool)
+            .await?;
+            let committed: i32 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT value FROM {table}")))
+                    .fetch_one(&mut admin)
+                    .await?;
             ensure!(committed == 1, "the write was not committed: {committed}");
             // Not blocked: the write holds no lock after it returned.
             let mut locked = admin.begin().await?;
             sqlx::query("SET LOCAL lock_timeout = '2s'")
                 .execute(&mut *locked)
                 .await?;
-            sqlx::query(&format!("UPDATE {table} SET value = 2 WHERE id = 1"))
-                .execute(&mut *locked)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET value = 2 WHERE id = 1"
+            )))
+            .execute(&mut *locked)
+            .await?;
             locked.commit().await?;
-            sqlx::query(&format!("UPDATE {table} SET value = 3 WHERE id = 1"))
-                .execute(&pool)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET value = 3 WHERE id = 1"
+            )))
+            .execute(&pool)
+            .await?;
             pool.begin().await?.rollback().await?;
-            let survived: i32 = sqlx::query_scalar(&format!("SELECT value FROM {table}"))
-                .fetch_one(&mut admin)
-                .await?;
+            let survived: i32 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT value FROM {table}")))
+                    .fetch_one(&mut admin)
+                    .await?;
             ensure!(survived == 3, "a rollback discarded the write: {survived}");
 
-            sqlx::raw_sql(&format!("DROP TABLE {table}"))
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
                 .execute(&mut admin)
                 .await?;
             pool.close().await;
@@ -801,18 +782,20 @@ mod tests {
                 one_connection_pool(checked_pool_options_bounding(Duration::from_secs(1))).await?;
             let backend = database_backend(&pool).await?;
             let table = format!("pool_idle_transaction_{backend}");
-            sqlx::raw_sql(&format!(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "DROP TABLE IF EXISTS {table}; \
                  CREATE TABLE {table} (id int PRIMARY KEY, value int); \
                  INSERT INTO {table} VALUES (1, 0)"
-            ))
+            )))
             .execute(&mut admin)
             .await?;
 
             let mut stalled = pool.begin().await?;
-            sqlx::query(&format!("UPDATE {table} SET value = 1 WHERE id = 1"))
-                .execute(&mut *stalled)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET value = 1 WHERE id = 1"
+            )))
+            .execute(&mut *stalled)
+            .await?;
             await_backend_state(&mut admin, backend, |state| state.is_none()).await?;
             // Not blocked: the ended session's row lock is gone, and its
             // uncommitted write was rolled back.
@@ -820,17 +803,20 @@ mod tests {
             sqlx::query("SET LOCAL lock_timeout = '2s'")
                 .execute(&mut *locked)
                 .await?;
-            sqlx::query(&format!("UPDATE {table} SET value = 2 WHERE id = 1"))
-                .execute(&mut *locked)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET value = 2 WHERE id = 1"
+            )))
+            .execute(&mut *locked)
+            .await?;
             locked.commit().await?;
-            let value: i32 = sqlx::query_scalar(&format!("SELECT value FROM {table}"))
-                .fetch_one(&mut admin)
-                .await?;
+            let value: i32 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT value FROM {table}")))
+                    .fetch_one(&mut admin)
+                    .await?;
             ensure!(value == 2, "the stalled write survived: {value}");
             drop(stalled);
 
-            sqlx::raw_sql(&format!("DROP TABLE {table}"))
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
                 .execute(&mut admin)
                 .await?;
             pool.close().await;

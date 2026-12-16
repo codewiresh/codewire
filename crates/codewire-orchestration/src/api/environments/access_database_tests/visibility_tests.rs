@@ -19,7 +19,7 @@ fn session(user_id: &str) -> AuthUser {
 }
 
 async fn execute(pool: &PgPool, sql: &str, binds: &[&str]) {
-    let mut query = sqlx::query(sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for value in binds {
         query = query.bind(*value);
     }

@@ -68,9 +68,9 @@ fn limited(result: Result<StoredFeedback, SubmitFeedbackError>) -> (LimitScope, 
 
 /// Moves every row matching `filter` `minutes` into the past.
 async fn age(db: &TestDatabase, filter: &str, minutes: i32) -> anyhow::Result<()> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE feedback SET created_at = created_at - make_interval(mins => $1) WHERE {filter}"
-    ))
+    )))
     .bind(minutes)
     .execute(&db.pool)
     .await?;
@@ -248,10 +248,10 @@ async fn db_a_reply_address_reaches_no_log() -> anyhow::Result<()> {
         const UNSTORABLE: &str = "walker-log-canary-unstorable@example.test";
         // A row this database refuses, so the storage failure is logged with
         // PostgreSQL's error, whose detail holds the failing row.
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE feedback ADD CONSTRAINT synthetic_refusal \
              CHECK (reply_email IS DISTINCT FROM '{UNSTORABLE}')"
-        ))
+        )))
         .execute(&db.pool)
         .await?;
         let captured = Captured::default();

@@ -139,7 +139,7 @@ async fn insert_snapshot(
             "this organization holds the most snapshots it can; remove one first",
         ));
     }
-    let inserted = sqlx::query_as::<_, SnapshotRow>(&format!(
+    let inserted = sqlx::query_as::<_, SnapshotRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO hosted_snapshots
              (org_id, created_by, source_environment_id, name, idle_stop_seconds,
               idle_suspend_seconds, idle_hibernate_seconds, region, cell_id)
@@ -153,7 +153,7 @@ async fn insert_snapshot(
                  COALESCE((SELECT cell_id FROM environments WHERE id = $3), 'eu-1'))
          ON CONFLICT (org_id, created_by, name) DO NOTHING
          RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(org_id)
     .bind(user_id)
     .bind(environment_id)
@@ -323,15 +323,17 @@ async fn creators_snapshots(
     user_id: &str,
     org_id: &str,
 ) -> AppResult<Vec<SnapshotRow>> {
-    Ok(sqlx::query_as::<_, SnapshotRow>(&format!(
-        "SELECT {COLUMNS} FROM hosted_snapshots
+    Ok(
+        sqlx::query_as::<_, SnapshotRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM hosted_snapshots
           WHERE org_id = $1 AND created_by = $2
           ORDER BY created_at DESC, id"
-    ))
-    .bind(org_id)
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?)
+        )))
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?,
+    )
 }
 
 async fn creators_snapshot(
@@ -340,10 +342,10 @@ async fn creators_snapshot(
     org_id: &str,
     snapshot_id: &str,
 ) -> AppResult<SnapshotRow> {
-    sqlx::query_as::<_, SnapshotRow>(&format!(
+    sqlx::query_as::<_, SnapshotRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM hosted_snapshots
           WHERE id = $1 AND org_id = $2 AND created_by = $3"
-    ))
+    )))
     .bind(snapshot_id)
     .bind(org_id)
     .bind(user_id)
@@ -391,11 +393,11 @@ async fn mark_deleting(
             "an environment is being created from this snapshot; try again when it has started",
         ));
     }
-    let row = sqlx::query_as::<_, SnapshotRow>(&format!(
+    let row = sqlx::query_as::<_, SnapshotRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE hosted_snapshots SET state = 'deleting', updated_at = now()
           WHERE id = $1
           RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(snapshot_id)
     .fetch_one(&mut *transaction)
     .await?;
@@ -429,13 +431,13 @@ async fn update_snapshot_name(
     snapshot_id: &str,
     name: &str,
 ) -> AppResult<SnapshotRow> {
-    let updated = sqlx::query_as::<_, SnapshotRow>(&format!(
+    let updated = sqlx::query_as::<_, SnapshotRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE hosted_snapshots
             SET name = $1, updated_at = now()
           WHERE id = $2 AND org_id = $3 AND created_by = $4
             AND state <> 'deleting'
           RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(name)
     .bind(snapshot_id)
     .bind(org_id)

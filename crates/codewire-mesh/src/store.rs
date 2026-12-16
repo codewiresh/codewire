@@ -1543,7 +1543,7 @@ impl PostgresMeshStore {
         }
         query.push_str(" ORDER BY stream_seq ASC");
 
-        let mut q = sqlx::query(&query).bind(network_id);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(network_id);
         if let Some(node_name) = node_name {
             q = q.bind(node_name);
         }
@@ -2773,9 +2773,9 @@ impl MeshStore for PostgresMeshStore {
         network_id: &str,
         grant_id: &str,
     ) -> Result<Option<AccessGrant>, StoreError> {
-        let row = sqlx::query(&access_grant_select_sql(
+        let row = sqlx::query(sqlx::AssertSqlSafe(access_grant_select_sql(
             "WHERE network_id = $1 AND id = $2",
-        ))
+        )))
         .bind(network_id)
         .bind(grant_id)
         .fetch_optional(&self.pool)
@@ -2810,7 +2810,7 @@ impl MeshStore for PostgresMeshStore {
         }
         query.push_str(" ORDER BY created_at DESC");
 
-        let mut q = sqlx::query(&query).bind(network_id);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(network_id);
         if let Some(target_node) = target_node {
             q = q.bind(target_node);
         }
@@ -2880,10 +2880,12 @@ impl MeshStore for PostgresMeshStore {
                 event,
             }
         } else {
-            let row = sqlx::query(&task_event_select_sql("WHERE event_id = $1"))
-                .bind(&event.event_id)
-                .fetch_one(&self.pool)
-                .await?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(task_event_select_sql(
+                "WHERE event_id = $1",
+            )))
+            .bind(&event.event_id)
+            .fetch_one(&self.pool)
+            .await?;
             row_to_task_watch_event(row)?
         };
         Ok(latest_task_from_event(watch.seq, &watch.event))
@@ -4369,9 +4371,12 @@ mod migration_tests {
                 .max_connections(1)
                 .connect(admin_url)
                 .await?;
-            sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
-                .execute(&admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {}",
+                quote_ident(&name)
+            )))
+            .execute(&admin)
+            .await?;
             drop(admin);
 
             let mut url = url::Url::parse(admin_url)?;
@@ -4388,10 +4393,10 @@ mod migration_tests {
                 .max_connections(1)
                 .connect(&self.admin_url)
                 .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE IF EXISTS {} WITH (FORCE)",
                 quote_ident(&self.name)
-            ))
+            )))
             .execute(&admin)
             .await?;
             Ok(())

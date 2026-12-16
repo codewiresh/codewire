@@ -28,7 +28,10 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// The constraint `statement` broke, if any.
 async fn refused_by(pool: &PgPool, statement: &str) -> anyhow::Result<Option<String>> {
-    match sqlx::query(statement).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(pool)
+        .await
+    {
         Ok(_) => Ok(None),
         Err(sqlx::Error::Database(error)) => Ok(error.constraint().map(str::to_owned)),
         Err(error) => Err(error.into()),

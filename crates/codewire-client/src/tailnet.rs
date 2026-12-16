@@ -1189,6 +1189,7 @@ async fn pipe_websocket_stdio(
 ) -> anyhow::Result<()> {
     let token = client.bearer_token().await?;
     let url = ssh_proxy_url(client.server_url(), org_id, environment_id)?;
+    let parsed = Url::parse(&url).context("parse SSH WebSocket proxy URL")?;
     let mut request = url
         .into_client_request()
         .map_err(|err| anyhow!("invalid WebSocket request: {err}"))?;
@@ -1199,9 +1200,64 @@ async fn pipe_websocket_stdio(
         HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
             .context("build authorization header")?,
     );
-    let (ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("connect SSH WebSocket proxy")?;
+    let host = parsed
+        .host()
+        .ok_or_else(|| anyhow!("SSH WebSocket proxy URL has no host"))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("SSH WebSocket proxy URL has unsupported scheme"))?;
+    let tcp = match host {
+        url::Host::Domain(domain) => tokio::net::TcpStream::connect((domain, port)).await,
+        url::Host::Ipv4(ip) => tokio::net::TcpStream::connect((ip, port)).await,
+        url::Host::Ipv6(ip) => tokio::net::TcpStream::connect((ip, port)).await,
+    }
+    .context("connect SSH WebSocket proxy")?;
+
+    match parsed.scheme() {
+        "ws" => {
+            let (ws, _) = tokio_tungstenite::client_async(request, tcp)
+                .await
+                .context("connect SSH WebSocket proxy")?;
+            pipe_websocket_stream_stdio(ws).await
+        }
+        "wss" => {
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .context("configure WebSocket TLS protocol versions")?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let server_name = match host {
+                url::Host::Domain(domain) => {
+                    rustls_pki_types::ServerName::try_from(domain.to_owned())
+                        .map_err(|err| anyhow!("invalid TLS server name {domain:?}: {err}"))?
+                }
+                url::Host::Ipv4(ip) => rustls_pki_types::ServerName::from(IpAddr::V4(ip)),
+                url::Host::Ipv6(ip) => rustls_pki_types::ServerName::from(IpAddr::V6(ip)),
+            };
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_config))
+                .connect(server_name, tcp)
+                .await
+                .context("connect SSH WebSocket proxy TLS")?;
+            let (ws, _) = tokio_tungstenite::client_async(request, tls)
+                .await
+                .context("connect SSH WebSocket proxy")?;
+            pipe_websocket_stream_stdio(ws).await
+        }
+        scheme => Err(anyhow!("unsupported SSH WebSocket proxy scheme {scheme:?}")),
+    }
+}
+
+async fn pipe_websocket_stream_stdio<S>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = crate::stdio_heard::stdout();

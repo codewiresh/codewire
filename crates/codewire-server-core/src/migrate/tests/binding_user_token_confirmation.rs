@@ -28,11 +28,16 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// Whether `statement` is refused by the constraint `constraint`.
 async fn refused_by(pool: &PgPool, statement: &str, constraint: &str) -> anyhow::Result<bool> {
-    Ok(match sqlx::query(statement).execute(pool).await {
-        Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
-        Err(error) => return Err(error.into()),
-        Ok(_) => false,
-    })
+    Ok(
+        match sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+        {
+            Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
+            Err(error) => return Err(error.into()),
+            Ok(_) => false,
+        },
+    )
 }
 
 async fn confirmations(pool: &PgPool) -> anyhow::Result<(Option<String>, Option<String>)> {

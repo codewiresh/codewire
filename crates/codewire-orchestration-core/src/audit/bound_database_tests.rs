@@ -67,12 +67,12 @@ struct Overflow {
 
 /// The overflow rows in `table`, oldest first.
 async fn overflow(pool: &PgPool, table: &str) -> Result<Vec<Overflow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT subject, actor_type, count, (detail->>'subjects')::bigint AS subjects, \
          (detail->>'at_least')::boolean AS at_least, \
          jsonb_array_length(detail->'subject_hashes') AS hashes \
          FROM {table} WHERE kind = 'refused' AND action = 'overflow' ORDER BY first_at"
-    ))
+    )))
     .fetch_all(pool)
     .await?)
 }

@@ -111,11 +111,11 @@ impl AbandonedLeases for OwnerlessLeases {
     }
 
     async fn sweep(&self, limit: i64) -> AppResult<usize> {
-        let leases: Vec<String> = sqlx::query_scalar(&format!(
+        let leases: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT l.id FROM organization_mutation_leases l \
              LEFT JOIN lease_owner_heartbeats o ON o.incarnation = l.owner_incarnation \
              WHERE {JOURNALLESS} AND {OWNER_GONE} ORDER BY l.admitted_at, l.id LIMIT $2"
-        ))
+        )))
         .bind(self.grace.as_secs_f64())
         .bind(limit)
         .fetch_all(&self.pool)

@@ -139,7 +139,7 @@ async fn broker_store(
 
 /// A SQL statement's SQLSTATE, or `None` when it succeeded.
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),
@@ -316,7 +316,7 @@ async fn an_insert_racing_a_release_leaves_no_row() -> Result<()> {
         // The insert holds the lock; the release waits, then deletes it.
         bind(&db.pool, OTHER_POD, "env-b").await?;
         let mut inserting = broker.begin().await?;
-        sqlx::query(&sealed_row(OTHER_POD)).execute(&mut *inserting).await?;
+        sqlx::query(sqlx::AssertSqlSafe(sealed_row(OTHER_POD))).execute(&mut *inserting).await?;
         let releasing = tokio::spawn({
             let pool = db.pool.clone();
             async move { release(&pool, OTHER_POD).await }
@@ -365,7 +365,7 @@ async fn an_insert_racing_a_bind_ends_attached() -> Result<()> {
         // The insert holds the lock; the bind waits, then attaches it. Each
         // environment has one live binding, so this Pod binds env-b.
         let mut inserting = broker.begin().await?;
-        sqlx::query(&sealed_row(OTHER_POD))
+        sqlx::query(sqlx::AssertSqlSafe(sealed_row(OTHER_POD)))
             .execute(&mut *inserting)
             .await?;
         let binding = tokio::spawn({
@@ -474,7 +474,9 @@ async fn a_row_whose_certificate_carries_another_key_does_not_open() -> Result<(
                 "INSERT INTO platform_interception_cas ({columns}) SELECT {columns} FROM swapped"
             ),
         ] {
-            sqlx::query(&statement).execute(&mut *owner).await?;
+            sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                .execute(&mut *owner)
+                .await?;
         }
         owner.commit().await?;
         ensure!(row(&db.pool, POD).await? == Some(Some("env-a".to_owned())));

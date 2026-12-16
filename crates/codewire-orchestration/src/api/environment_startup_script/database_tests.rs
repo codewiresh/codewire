@@ -35,7 +35,7 @@ async fn save(
 }
 
 async fn execute(fixture: &LeaseFixture, sql: &str, binds: &[&str]) {
-    let mut query = sqlx::query(sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for value in binds {
         query = query.bind(*value);
     }

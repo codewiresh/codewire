@@ -1691,7 +1691,7 @@ async fn next_batch(
     after: Option<&str>,
     limit: i64,
 ) -> anyhow::Result<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as(query)
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(after.unwrap_or_default())
         .bind(limit)
         .fetch_all(pool)

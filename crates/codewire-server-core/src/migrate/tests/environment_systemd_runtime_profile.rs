@@ -35,7 +35,7 @@ fn history(through: bool) -> sqlx::migrate::Migrator {
 
 /// The SQLSTATE a statement failed with.
 async fn refused(pool: &PgPool, statement: &str) -> anyhow::Result<String> {
-    let error = sqlx::raw_sql(statement)
+    let error = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
         .execute(pool)
         .await
         .expect_err(statement);
@@ -72,7 +72,7 @@ async fn systemd_runtime_profile_is_recorded_once_and_only_on_a_systemd_workspac
             .connect(&db.url)
             .await?;
         seed_platform_credential_owners(&pool).await?;
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO organizations(id,name,slug,created_by) \
              VALUES ('systemd-org','Org','systemd-org','credential-user-a'); \
              INSERT INTO environment_presets(id,org_id,name,slug,project_spec) \
@@ -80,7 +80,7 @@ async fn systemd_runtime_profile_is_recorded_once_and_only_on_a_systemd_workspac
              '{{\"schema_version\":1,\"working_directory\":\"/workspace\"}}'::jsonb); \
              {ENVIRONMENT_COLUMNS}) VALUES ('old-systemd',{ENVIRONMENT_VALUES},true); \
              {ENVIRONMENT_COLUMNS}) VALUES ('old-plain',{ENVIRONMENT_VALUES},false);"
-        ))
+        )))
         .execute(&pool)
         .await?;
         let previous = fingerprint(&pool).await?;
@@ -99,12 +99,12 @@ async fn systemd_runtime_profile_is_recorded_once_and_only_on_a_systemd_workspac
         );
 
         // An insert records it, on a systemd workspace only, as one of two.
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "{ENVIRONMENT_COLUMNS},systemd_runtime_profile) \
              VALUES ('new-standard',{ENVIRONMENT_VALUES},true,'standard'); \
              {ENVIRONMENT_COLUMNS},systemd_runtime_profile) \
              VALUES ('new-commodity',{ENVIRONMENT_VALUES},true,'commodity');"
-        ))
+        )))
         .execute(&pool)
         .await?;
         for statement in [

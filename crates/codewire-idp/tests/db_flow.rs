@@ -1181,10 +1181,12 @@ async fn provider_startup_publishes_jwks_before_token_issuance() {
         .unwrap()
         .as_nanos();
     let db_name = format!("cw_idp_jwks_ready_{}_{nanos}", std::process::id());
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin)
-        .await
-        .expect("create JWKS readiness database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{db_name}""#
+    )))
+    .execute(&admin)
+    .await
+    .expect("create JWKS readiness database");
 
     let mut test_url = url::Url::parse(&url).expect("parse DATABASE_URL");
     test_url.set_path(&db_name);
@@ -1227,9 +1229,9 @@ async fn provider_startup_publishes_jwks_before_token_issuance() {
     }
     .await;
 
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-    ))
+    )))
     .execute(&admin)
     .await;
     result.expect("initial JWKS readiness");
@@ -1254,10 +1256,12 @@ async fn first_signing_key_creation_survives_concurrent_providers() {
     // pid keeps concurrent test processes from colliding on the same
     // clock tick (same class as the migrate TestDatabase name race).
     let db_name = format!("cw_idp_jwks_race_{}_{nanos}", std::process::id());
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin)
-        .await
-        .expect("create race db");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{db_name}""#
+    )))
+    .execute(&admin)
+    .await
+    .expect("create race db");
 
     let mut race_url = url::Url::parse(&url).expect("parse DATABASE_URL");
     race_url.set_path(&db_name);
@@ -1341,9 +1345,9 @@ async fn first_signing_key_creation_survives_concurrent_providers() {
     }
     .await;
 
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-    ))
+    )))
     .execute(&admin)
     .await;
     result.expect("jwks first-key race");
@@ -1365,10 +1369,12 @@ async fn signing_kek_rewrap_is_atomic_idempotent_and_writer_exclusive() {
         .unwrap()
         .as_nanos();
     let db_name = format!("cw_idp_kek_rewrap_{}_{nanos}", std::process::id());
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin)
-        .await
-        .expect("create rewrap db");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{db_name}""#
+    )))
+    .execute(&admin)
+    .await
+    .expect("create rewrap db");
 
     let mut test_url = url::Url::parse(&url).expect("parse DATABASE_URL");
     test_url.set_path(&db_name);
@@ -1712,9 +1718,9 @@ async fn signing_kek_rewrap_is_atomic_idempotent_and_writer_exclusive() {
     }
     .await;
 
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-    ))
+    )))
     .execute(&admin)
     .await;
     result.expect("transactional signing KEK rewrap");
@@ -1735,10 +1741,12 @@ async fn jwk_final_schema_uses_only_envelopes_and_fails_closed() {
         .unwrap()
         .as_nanos();
     let db_name = format!("cw_idp_jwk_final_{}_{nanos}", std::process::id());
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin)
-        .await
-        .expect("create final-schema database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{db_name}""#
+    )))
+    .execute(&admin)
+    .await
+    .expect("create final-schema database");
 
     let mut test_url = url::Url::parse(&url).expect("parse DATABASE_URL");
     test_url.set_path(&db_name);
@@ -1884,9 +1892,9 @@ async fn jwk_final_schema_uses_only_envelopes_and_fails_closed() {
     }
     .await;
 
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-    ))
+    )))
     .execute(&admin)
     .await;
     result.expect("JWK final-schema DB contract");
@@ -3660,10 +3668,12 @@ async fn isolated_database(label: &str) -> Option<(PgPool, PgPool, String)> {
         .unwrap()
         .as_nanos();
     let db_name = format!("cw_idp_{label}_{}_{nanos}", std::process::id());
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin)
-        .await
-        .expect("create isolated database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{db_name}""#
+    )))
+    .execute(&admin)
+    .await
+    .expect("create isolated database");
     let mut test_url = url::Url::parse(&url).expect("parse DATABASE_URL");
     test_url.set_path(&db_name);
     codewire_server_core::migrate::ensure_schema(test_url.as_str())
@@ -3675,9 +3685,9 @@ async fn isolated_database(label: &str) -> Option<(PgPool, PgPool, String)> {
 
 async fn drop_isolated(admin: PgPool, pool: PgPool, db_name: &str) {
     pool.close().await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-    ))
+    )))
     .execute(&admin)
     .await
     .expect("drop isolated database");
@@ -4833,11 +4843,13 @@ async fn email_password_flow(pool: PgPool, url: String) {
             .await
             .ok();
         for table in ["oidc_access_tokens", "oidc_refresh_tokens"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE user_id=$1"))
-                .bind(user)
-                .execute(&p)
-                .await
-                .ok();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE user_id=$1"
+            )))
+            .bind(user)
+            .execute(&p)
+            .await
+            .ok();
         }
         sqlx::query("DELETE FROM users WHERE id=$1")
             .bind(user)
@@ -6776,10 +6788,12 @@ where
         .unwrap()
         .as_nanos();
     let db_name = format!("{prefix}_{}_{nanos}", std::process::id());
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin)
-        .await
-        .expect("create the test database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{db_name}""#
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the test database");
     let mut test_url = url::Url::parse(url).expect("parse DATABASE_URL");
     test_url.set_path(&db_name);
     codewire_server_core::migrate::ensure_schema(test_url.as_str())
@@ -6788,9 +6802,9 @@ where
     let pool = PgPool::connect(test_url.as_str()).await.expect("connect");
     let outcome = tokio::spawn(test(pool.clone(), test_url.to_string())).await;
     pool.close().await;
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-    ))
+    )))
     .execute(&admin)
     .await;
     if let Err(error) = outcome {
@@ -6967,9 +6981,9 @@ async fn expired_oidc_rows(pool: PgPool) {
         ("oidc_refresh_tokens", "expired-rows-refresh-a", false),
         ("oidc_refresh_tokens", "expired-rows-refresh-b", true),
     ] {
-        let present: i64 = sqlx::query_scalar(&format!(
+        let present: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE token_hash = $1"
-        ))
+        )))
         .bind(hash_oauth_token(hash))
         .fetch_one(&pool)
         .await
@@ -6985,11 +6999,13 @@ async fn expired_oidc_rows(pool: PgPool) {
     );
     for user in ["u_expired_rows_a", "u_expired_rows_b"] {
         for table in ["oidc_access_tokens", "oidc_refresh_tokens"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1"))
-                .bind(user)
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE user_id = $1"
+            )))
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
     }
 }
@@ -7078,11 +7094,13 @@ async fn refresh_reuse(pool: PgPool) {
             .is_some()
     );
     for table in ["oidc_access_tokens", "oidc_refresh_tokens"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1"))
-            .bind(USER)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE user_id = $1"
+        )))
+        .bind(USER)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 
     let tokens = PgTokenStore::new(pool.clone()).with_reuse_revocation(true);

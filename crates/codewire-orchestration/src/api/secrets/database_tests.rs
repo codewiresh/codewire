@@ -141,11 +141,13 @@ impl Fixture {
             ("secret_projects", "org_id"),
             ("organizations", "id"),
         ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-                .bind(&self.id)
-                .execute(pool)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE {column} = $1"
+            )))
+            .bind(&self.id)
+            .execute(pool)
+            .await
+            .unwrap();
         }
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(["owner", "admin", "member"].map(|role| user_id(&self.id, role)))

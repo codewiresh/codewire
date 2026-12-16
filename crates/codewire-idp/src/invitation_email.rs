@@ -304,10 +304,10 @@ pub async fn record_result(
     let (recorded, result) = match outcome {
         SendOutcome::Sent => (
             Recorded::Sent,
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE org_invitation_emails \
                  SET status = 'sent', sent_at = now(), claimed_until = NULL, last_error = NULL{fence}"
-            ))
+            )))
             .bind(&email.invitation_id)
             .bind(email.attempts)
             .execute(pool)
@@ -316,11 +316,11 @@ pub async fn record_result(
         SendOutcome::Failed(reason) => match retry_delay(email.attempts) {
             Some(delay) => (
                 Recorded::Retrying,
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE org_invitation_emails \
                      SET claimed_until = NULL, last_error = $3, \
                          next_attempt_at = now() + make_interval(secs => $4){fence}"
-                ))
+                )))
                 .bind(&email.invitation_id)
                 .bind(email.attempts)
                 .bind(reason)
@@ -351,10 +351,10 @@ async fn failed(
     reason: &str,
     fence: &str,
 ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE org_invitation_emails \
          SET status = 'failed', claimed_until = NULL, last_error = $3{fence}"
-    ))
+    )))
     .bind(&email.invitation_id)
     .bind(email.attempts)
     .bind(reason)

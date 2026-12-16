@@ -33,7 +33,7 @@ async fn db_preset_source_and_runtime_projection_commit_atomically() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"CREATE FUNCTION {function_name}() RETURNS trigger
            LANGUAGE plpgsql AS $function$
            BEGIN
@@ -43,15 +43,15 @@ async fn db_preset_source_and_runtime_projection_commit_atomically() {
                RETURN NEW;
            END
            $function$"#,
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"CREATE TRIGGER {trigger_name}
            BEFORE INSERT OR UPDATE ON sandbox_template_config
            FOR EACH ROW EXECUTE FUNCTION {function_name}()"#,
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
@@ -125,16 +125,18 @@ async fn db_preset_source_and_runtime_projection_commit_atomically() {
     .await
     .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP TRIGGER {trigger_name} ON sandbox_template_config",
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!("DROP FUNCTION {function_name}()"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP FUNCTION {function_name}()"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("DELETE FROM environment_presets WHERE id = $1")
         .bind(&preset_id)
         .execute(&pool)

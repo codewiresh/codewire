@@ -81,10 +81,10 @@ pub(crate) async fn accept_invitation(
 
     // Resolve the organization only to enter its mutation barrier. The row is
     // claimed again, atomically, inside the database transaction below.
-    let org_id: String = sqlx::query_scalar(&format!(
+    let org_id: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT org_id FROM org_invitations WHERE {} = $1",
         key.column()
-    ))
+    )))
     .bind(key.value())
     .fetch_optional(pool)
     .await
@@ -116,7 +116,7 @@ pub(super) async fn accept_invitation_transaction(
     // This update is the single-use claim. Membership and assignment writes
     // commit in this same transaction, so any later failure rolls the
     // invitation back to pending.
-    let claimed = sqlx::query(&format!(
+    let claimed = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE org_invitations
            SET status = 'accepted', accepted_at = NOW()
            WHERE {} = $1
@@ -126,7 +126,7 @@ pub(super) async fn accept_invitation_transaction(
                      created_at > NOW() - make_interval(hours => {}) AS issued_within_vouch_window"#,
         key.column(),
         VOUCHED_LINK_HOURS,
-    ))
+    )))
     .bind(key.value())
     .fetch_optional(&mut *tx)
     .await
@@ -136,20 +136,21 @@ pub(super) async fn accept_invitation_transaction(
     })?;
 
     let Some(claimed) = claimed else {
-        let state_row: Option<(String, chrono::NaiveDateTime, String)> = sqlx::query_as(&format!(
-            r#"SELECT status, expires_at, email
+        let state_row: Option<(String, chrono::NaiveDateTime, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                r#"SELECT status, expires_at, email
                    FROM org_invitations
                    WHERE {} = $1
                    FOR UPDATE"#,
-            key.column()
-        ))
-        .bind(key.value())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "organizations: inspect unclaimable invitation failed");
-            AppError::InternalMsg("failed to accept invitation".into())
-        })?;
+                key.column()
+            )))
+            .bind(key.value())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "organizations: inspect unclaimable invitation failed");
+                AppError::InternalMsg("failed to accept invitation".into())
+            })?;
         let Some((status, expires_at, email)) = state_row else {
             return Err(invitation_not_found());
         };
@@ -159,12 +160,12 @@ pub(super) async fn accept_invitation_transaction(
             return Err(invitation_not_found());
         }
         if status == "pending" && chrono::Utc::now().naive_utc() > expires_at {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"UPDATE org_invitations
                    SET status = 'expired'
                    WHERE {} = $1 AND status = 'pending'"#,
                 key.column()
-            ))
+            )))
             .bind(key.value())
             .execute(&mut *tx)
             .await?;

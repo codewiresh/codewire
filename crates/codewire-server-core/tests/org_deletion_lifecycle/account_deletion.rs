@@ -274,7 +274,7 @@ async fn user_enabled(pool: &PgPool, user_id: &str) -> Option<bool> {
 }
 
 async fn scalar_i64(pool: &PgPool, sql: &str, bind: &str) -> i64 {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(bind)
         .fetch_one(pool)
         .await
@@ -466,7 +466,7 @@ async fn each_phase_resumes_and_the_email_can_sign_up_again() {
     let account = seed(&pool).await;
     // Sandbox identity records the user changed in the shared organization,
     // which name them without a foreign key (#4663).
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO environment_identity_groups (environment_id, groups, version, updated_by) \
          VALUES ('{env}', '{{data-readers}}', 1, '{user}'); \
          INSERT INTO identity_audiences (org_id, audience, created_by) \
@@ -476,7 +476,7 @@ async fn each_phase_resumes_and_the_email_can_sign_up_again() {
         env = account.shared_environment,
         org = account.shared_org,
         user = account.user_id,
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
@@ -729,21 +729,21 @@ async fn a_failure_inside_the_user_deletion_leaves_no_half_deleted_account() {
 
     // Refuse this one user's row delete, after every statement before it ran.
     let function = format!("acctdel_refuse_{}", account.namespace);
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN IF OLD.id = '{user}' THEN RAISE EXCEPTION 'injected failure'; END IF; \
          RETURN OLD; END; $$; \
          CREATE TRIGGER {function} BEFORE DELETE ON users \
          FOR EACH ROW EXECUTE FUNCTION {function}();",
         user = account.user_id,
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
     let failed = finalize_account_deletion_database(&pool, &operation.id).await;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP TRIGGER {function} ON users; DROP FUNCTION {function}();"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();

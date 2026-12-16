@@ -57,7 +57,7 @@ pub(super) struct Candidate {
 /// The running, unmarked `standard` Sandboxes whose own activity is older
 /// than their suspend timeout, with no request open.
 pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"SELECT e.id, b.namespace, b.pod_name, e.idle_suspend_seconds
            FROM environments e
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
@@ -69,7 +69,7 @@ pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
                  < NOW() - make_interval(secs => e.idle_suspend_seconds)
              AND {NO_OPEN_REQUEST}
            ORDER BY e.id"#
-    ))
+    )))
     .bind(RUNTIME_PROFILE_STANDARD)
     .fetch_all(pool)
     .await

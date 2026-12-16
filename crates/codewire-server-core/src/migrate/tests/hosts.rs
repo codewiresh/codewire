@@ -24,12 +24,12 @@ async fn insert(
     columns: &str,
     values: &str,
 ) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO hosts (org_id, owner_user_id, name, platform, capability_version, \
          public_key{columns}) \
          VALUES ('hosts-org', 'hosts-owner', $1, 'linux-x86_64-kvm', 1, \
          decode(repeat(lpad(to_hex($2), 2, '0'), 32), 'hex'){values}) RETURNING id"
-    ))
+    )))
     .bind(name)
     .bind(i32::from(key))
     .fetch_one(pool)
@@ -126,9 +126,9 @@ async fn hosts_upgrade_keeps_existing_rows_constrains_new_ones_and_rolls_back() 
             ("revoked_by = 'hosts-owner'", "hosts_revoked_by_needs_revoked_at_check"),
             ("owner_user_id = 'no-such-user'", "hosts_owner_user_id_fkey"),
         ] {
-            let refused = sqlx::query_scalar::<_, String>(&format!(
+            let refused = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
                 "UPDATE hosts SET {set} WHERE id = $1 RETURNING id"
-            ))
+            )))
             .bind(&probe)
             .fetch_one(&pool)
             .await;

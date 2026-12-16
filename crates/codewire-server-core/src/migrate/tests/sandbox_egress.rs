@@ -30,7 +30,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 }
 
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.constraint().unwrap_or("?").to_owned()),
         Err(error) => Some(error.to_string()),

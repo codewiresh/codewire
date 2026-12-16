@@ -318,11 +318,13 @@ mod tests {
             ("organizations", "id", org.as_str()),
             ("users", "id", user.as_str()),
         ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-                .bind(value)
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE {column} = $1"
+            )))
+            .bind(value)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
     }
 }

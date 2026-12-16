@@ -310,7 +310,7 @@ async fn update_preset_db(pool: &PgPool, id: &str, body: &UpdatePresetBody) -> a
             clauses.join(", "),
             sets.len() + 1
         );
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for (i, text) in texts.iter().enumerate() {
             if let Some((_, v)) = ints.iter().find(|(idx, _)| *idx == i) {
                 q = q.bind(*v);

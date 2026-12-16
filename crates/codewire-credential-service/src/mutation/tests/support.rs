@@ -684,7 +684,7 @@ impl Harness {
                 "EXECUTE ON FUNCTION public.codewire_authenticate_credential_session(text)",
                 "EXECUTE ON FUNCTION public.codewire_lock_credential_session_authority(text,text,text,timestamptz)",
             ] {
-                sqlx::query(&format!("GRANT {grant} TO {}", quote_ident(&role))).execute(&db.pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {grant} TO {}", quote_ident(&role)))).execute(&db.pool).await?;
             }
             let device = Arc::new(DeviceProvider::default());
             let codex_login = CodexDeviceLogin::new(device.clone());
@@ -926,7 +926,9 @@ async fn seed(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn denied(pool: &PgPool, statement: &str) -> Result<()> {
-    let result = sqlx::query(statement).execute(pool).await;
+    let result = sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(pool)
+        .await;
     let error = result
         .err()
         .context("restricted login unexpectedly gained authority")?;

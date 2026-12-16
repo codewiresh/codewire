@@ -145,9 +145,9 @@ async fn network_policies_upgrade_keeps_rows_constrains_new_ones_and_rolls_back(
                 "platform_network_policies_current_revision_check",
             ),
         ] {
-            let refused = sqlx::query(&format!(
+            let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE platform_network_policies SET {set} WHERE id = $1"
-            ))
+            )))
             .bind(&policy)
             .execute(&pool)
             .await;
@@ -174,10 +174,10 @@ async fn network_policies_upgrade_keeps_rows_constrains_new_ones_and_rolls_back(
                 "platform_network_policy_revisions_pkey",
             ),
         ] {
-            let refused = sqlx::query(&format!(
+            let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO platform_network_policy_revisions \
                    (policy_id, revision, document, digest) VALUES ($1, {values})"
-            ))
+            )))
             .bind(&policy)
             .execute(&pool)
             .await;
@@ -203,9 +203,9 @@ async fn network_policies_upgrade_keeps_rows_constrains_new_ones_and_rolls_back(
                 "platform_environment_network_policies_selection_check",
             ),
         ] {
-            let refused = sqlx::query(&format!(
+            let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO platform_environment_network_policies ({columns}) VALUES ({values})"
-            ))
+            )))
             .execute(&pool)
             .await;
             anyhow::ensure!(
@@ -218,10 +218,10 @@ async fn network_policies_upgrade_keeps_rows_constrains_new_ones_and_rolls_back(
             "enforced_at = now()",
             "enforced_revision = 1, enforced_digest = '\\x00'::bytea, enforced_at = now()",
         ] {
-            let refused = sqlx::query(&format!(
+            let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE platform_environment_network_policies SET {set} \
                  WHERE environment_id = 'policy-env'"
-            ))
+            )))
             .execute(&pool)
             .await;
             anyhow::ensure!(
@@ -247,9 +247,9 @@ async fn network_policies_upgrade_keeps_rows_constrains_new_ones_and_rolls_back(
             "created_by = 'policy-admin'",
             "created_at = now() - interval '1 day'",
         ] {
-            let refused = sqlx::query(&format!(
+            let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE platform_network_policy_revisions SET {set} WHERE policy_id = $1"
-            ))
+            )))
             .bind(&policy)
             .execute(&pool)
             .await;

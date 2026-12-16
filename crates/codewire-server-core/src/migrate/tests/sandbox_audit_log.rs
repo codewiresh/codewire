@@ -31,17 +31,24 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// Whether `statement` is refused by `constraint`.
 async fn refused_by(pool: &PgPool, statement: &str, constraint: &str) -> anyhow::Result<bool> {
-    Ok(match sqlx::query(statement).execute(pool).await {
-        Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
-        Err(error) => return Err(error.into()),
-        Ok(_) => false,
-    })
+    Ok(
+        match sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+        {
+            Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
+            Err(error) => return Err(error.into()),
+            Ok(_) => false,
+        },
+    )
 }
 
 async fn count(pool: &PgPool, table: &str) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-        .fetch_one(pool)
-        .await?)
+    Ok(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 async fn partitions(pool: &PgPool) -> anyhow::Result<Vec<String>> {
@@ -231,7 +238,9 @@ async fn a_flush_moves_what_is_finished(pool: &PgPool) -> anyhow::Result<()> {
             Some(7),
         ),
     ] {
-        sqlx::query(&statement).execute(pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .execute(pool)
+            .await?;
     }
     let flushed: i64 = sqlx::query_scalar(
         "SELECT codewire_flush_sandbox_audit('2026-05-23 14:30+00', interval '5 minutes')",
@@ -309,9 +318,15 @@ async fn expiry_drops_months_and_rows(pool: &PgPool) -> anyhow::Result<()> {
         ("jun-early", "2026-06-02 10:00", "2026-06-02 10:05"),
         ("jun-late", "2026-06-20 10:00", "2026-06-20 10:05"),
     ] {
-        sqlx::query(&pending(key, "refused", first, Some(last), None))
-            .execute(pool)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(pending(
+            key,
+            "refused",
+            first,
+            Some(last),
+            None,
+        )))
+        .execute(pool)
+        .await?;
     }
     sqlx::query("SELECT codewire_flush_sandbox_audit('2026-06-21 00:00+00', interval '5 minutes')")
         .execute(pool)
@@ -331,13 +346,13 @@ async fn expiry_drops_months_and_rows(pool: &PgPool) -> anyhow::Result<()> {
 }
 
 async fn the_organizations_deletion_takes_its_events(pool: &PgPool) -> anyhow::Result<()> {
-    sqlx::query(&pending(
+    sqlx::query(sqlx::AssertSqlSafe(pending(
         "open",
         "access",
         "2026-06-20 11:00",
         None,
         Some(8),
-    ))
+    )))
     .execute(pool)
     .await?;
     sqlx::query("DELETE FROM organizations WHERE id = 'audit-org'")

@@ -30,7 +30,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 }
 
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),
@@ -53,14 +53,14 @@ async fn interception_ca_kek_rewrap_allows_version_advance_only_and_rolls_back()
             .connect(&db.url)
             .await?;
 
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO platform_interception_cas (pod_uid, pod_namespace, pod_name, \
              certificate_der, not_before, not_after, kek_provider, key_name, key_version, \
              wrapped_dek, wrapped_format, ciphertext, nonce, format) VALUES ('{POD_1}', \
              'sandboxes', 'workspace', '\\x30aa', now(), now() + interval '1 day', \
              'openbao-transit', 'tenant-dek', 1, convert_to('vault:v1:AAAA', 'UTF8'), 1, \
              decode(repeat('00', 154), 'hex'), decode(repeat('00', 12), 'hex'), 1);"
-        ))
+        )))
         .execute(&pool)
         .await?;
 
@@ -84,11 +84,11 @@ async fn interception_ca_kek_rewrap_allows_version_advance_only_and_rolls_back()
         anyhow::ensure!(fingerprint(&pool).await? == previous);
 
         // After 0090, strictly advancing key_version + wrapped_dek succeeds.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE platform_interception_cas \
              SET key_version = 2, wrapped_dek = convert_to('vault:v2:BBBB', 'UTF8') \
              WHERE pod_uid = '{POD_1}'"
-        ))
+        )))
         .execute(&pool)
         .await?;
 

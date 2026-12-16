@@ -36,17 +36,16 @@ pub async fn handle_post_start_configuration(
         PhasePreparation::Ready(PhaseAcquire::AlreadyComplete(_)) => {
             return Err(crate::worker::activity_authority::AuthorityLost.into());
         }
-        PhasePreparation::Recover(owner) => ops
-            .recover_setup_phase(&input, &owner)
+        PhasePreparation::Recover(owner) => Box::pin(ops.recover_setup_phase(&input, &owner))
             .await
             .map_err(classify_setup_recovery_error)?,
     }
 
-    under_post_start_lease(&phase_authority, phase, async {
+    Box::pin(under_post_start_lease(&phase_authority, phase, async {
         ops.configure_git_identity(&input.namespace).await?;
-        run_post_start_script(&mut ops, &input).await?;
+        Box::pin(run_post_start_script(&mut ops, &input)).await?;
         ops.ensure_can_commit().await
-    })
+    }))
     .await
 }
 

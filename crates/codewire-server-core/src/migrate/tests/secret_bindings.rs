@@ -99,9 +99,9 @@ async fn secret_bindings_upgrade_leaves_secrets_plain_checks_bindings_and_rolls_
             "value_version=0",
         ] {
             let refused = constraint(
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE tenant_secrets SET {change} WHERE key='BINDING_EXISTING'"
-                ))
+                )))
                 .execute(&pool)
                 .await,
             );

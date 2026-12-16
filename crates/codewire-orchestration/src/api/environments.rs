@@ -755,7 +755,7 @@ async fn list_environment_rows(
     }
     sql.push_str(" ORDER BY e.created_at DESC");
 
-    let mut query = sqlx::query(&sql).bind(org_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(org_id);
     if let Some(user_id) = visible_to_user {
         query = query.bind(user_id);
     }
@@ -818,7 +818,7 @@ pub(crate) async fn get_environment_core(
     let sql = format!(
         "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id = $1 AND e.org_id = $2"
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(env_id)
         .bind(org_id)
         .fetch_optional(&state.pool)

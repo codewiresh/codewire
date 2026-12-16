@@ -480,11 +480,11 @@ async fn db_the_sweep_deletes_only_pods_that_are_gone() -> anyhow::Result<()> {
 }
 
 async fn status(db: &TestDatabase) -> anyhow::Result<crate::network_policies::EnforcementView> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM environments e {} WHERE e.id = $1",
         crate::network_policies::environment_policy_cols!(),
         crate::network_policies::environment_policy_joins!()
-    ))
+    )))
     .bind(ENV)
     .fetch_one(&db.pool)
     .await?;

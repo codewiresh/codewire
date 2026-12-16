@@ -90,9 +90,9 @@ async fn environment_in_org(
     environment_id: &str,
     lock: &str,
 ) -> AppResult<Option<String>> {
-    let creator: Option<Option<String>> = sqlx::query_scalar(&format!(
+    let creator: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT created_by FROM environments WHERE id = $1 AND org_id = $2 {lock}"
-    ))
+    )))
     .bind(environment_id)
     .bind(org_id)
     .fetch_optional(&mut *connection)

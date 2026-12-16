@@ -736,10 +736,10 @@ async fn unchanged_actor_or_target_lock_wait_cannot_extend_expired_authority() {
         // The request's transaction began while the actor was valid for hours.
         // It reads both session rows only after the owner lock, so after this
         // commit they are unchanged for every statement that waits on them.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE sessions SET expires_at=clock_timestamp()+interval '{ACTOR_LIFETIME_AT_GATE}' \
              WHERE id=$1"
-        ))
+        )))
         .bind("inventory_expiry_actor")
         .execute(&pool)
         .await
@@ -904,10 +904,10 @@ async fn user_token(pool: &PgPool, owner: &str, id: &str, value: &str, expires: 
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO oidc_user_tokens (id, token_hash, client_id, user_id, sign_in_id, scopes, expires_at) \
          VALUES ($1, $2, 'codewire-cli', $3, 'sign-in', ARRAY['codewire.api'], {expires})"
-    ))
+    )))
     .bind(id)
     .bind(codewire_server_core::auth::hash_oauth_token(value))
     .bind(owner)

@@ -59,7 +59,9 @@ struct MintRow {
 }
 
 async fn execute(db: &TestDatabase, statement: &str) -> Result<()> {
-    sqlx::query(statement).execute(&db.pool).await?;
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(&db.pool)
+        .await?;
     Ok(())
 }
 

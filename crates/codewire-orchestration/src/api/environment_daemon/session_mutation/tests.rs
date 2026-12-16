@@ -328,11 +328,13 @@ impl Fixture {
             } else {
                 "id"
             };
-            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-                .bind(&self.id)
-                .execute(&self.pool)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE {column} = $1"
+            )))
+            .bind(&self.id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         }
         self.pool.close().await;
     }
@@ -478,9 +480,9 @@ async fn assert_setup_rejects_without_dispatch(fixture: &Fixture) {
 async fn db_deletion_wins_without_dispatch_or_stranded_lease() {
     let fixture = Fixture::seed().await;
     for (column, value) in [("state", "destroying"), ("desired_state", "destroyed")] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE environments SET {column} = $2 WHERE id = $1"
-        ))
+        )))
         .bind(&fixture.id)
         .bind(value)
         .execute(&fixture.pool)

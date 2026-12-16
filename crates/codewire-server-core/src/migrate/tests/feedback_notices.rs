@@ -44,9 +44,9 @@ async fn outbox(pool: &PgPool, feedback: &str, update: Option<&str>) -> Result<(
         .await
         .map_err(constraint)?;
     if let Some(update) = update {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE feedback_notices SET {update} WHERE feedback_id = $1"
-        ))
+        )))
         .bind(feedback)
         .execute(&mut *tx)
         .await

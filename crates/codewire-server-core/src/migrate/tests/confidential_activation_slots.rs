@@ -39,10 +39,10 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// Inserts a slot; the error names the refusing constraint.
 async fn hold(pool: &PgPool, environment: &str, lease: &str) -> Result<(), Option<String>> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO confidential_activation_slots (environment_id, expires_at) \
          VALUES ($1, now() + interval '{lease}')"
-    ))
+    )))
     .bind(environment)
     .execute(pool)
     .await

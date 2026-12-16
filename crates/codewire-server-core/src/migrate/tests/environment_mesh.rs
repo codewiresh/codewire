@@ -65,12 +65,12 @@ async fn environment_mesh_upgrade_keeps_environments_and_constrains_attachments(
         .await?;
         anyhow::ensure!((environments, attachments) == (1, 0));
 
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO environment_mesh_attachments(environment_id,org_id,network_id,node_name,attached_by_user_id) \
              VALUES('{ENV}','credential-org-a','work','app-1','credential-user-a'); \
              INSERT INTO environment_mesh_enrollments(code_sha256,environment_id,pod_uid,operation_generation,org_id,network_id,node_name,expires_at) \
              VALUES(repeat('a',64),'{ENV}','{POD}',3,'credential-org-a','work','app-1',now()+interval '60 seconds');"
-        ))
+        )))
         .execute(&pool)
         .await?;
         // Each refusal in its own transaction.
@@ -112,7 +112,7 @@ async fn environment_mesh_upgrade_keeps_environments_and_constrains_attachments(
             ("environment_mesh_enrollments", "environment_id='missing'", "23503"),
         ] {
             let mut tx = pool.begin().await?;
-            let error = sqlx::query(&format!("UPDATE {table} SET {assignment}"))
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET {assignment}")))
                 .execute(&mut *tx)
                 .await
                 .expect_err("invalid Mesh attachment state accepted");

@@ -437,7 +437,7 @@ async fn insert_fork_target_in(
 
     let env_sql =
         format!("SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id = $1");
-    let env_row = sqlx::query(&env_sql)
+    let env_row = sqlx::query(sqlx::AssertSqlSafe(env_sql.as_str()))
         .bind(&target_env_id)
         .fetch_one(&mut **tx)
         .await?;

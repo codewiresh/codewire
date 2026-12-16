@@ -302,9 +302,9 @@ pub async fn get(
     pool: &PgPool,
     operation_id: &str,
 ) -> Result<Option<HostOperation>, HostOperationError> {
-    let row: Option<OperationRow> = sqlx::query_as(&format!(
+    let row: Option<OperationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM host_operations WHERE operation_id = $1"
-    ))
+    )))
     .bind(operation_id)
     .fetch_optional(pool)
     .await?;
@@ -317,10 +317,10 @@ pub async fn open_for_environment(
     pool: &PgPool,
     environment_id: &str,
 ) -> Result<Option<HostOperation>, HostOperationError> {
-    let row: Option<OperationRow> = sqlx::query_as(&format!(
+    let row: Option<OperationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM host_operations \
           WHERE environment_id = $1 AND state IN ('pending', 'sent')"
-    ))
+    )))
     .bind(environment_id)
     .fetch_optional(pool)
     .await?;
@@ -430,7 +430,7 @@ pub async fn claim_pending<'e>(
     host_id: &str,
     session_generation: i64,
 ) -> Result<Vec<HostOperation>, HostOperationError> {
-    let rows: Vec<OperationRow> = sqlx::query_as(&format!(
+    let rows: Vec<OperationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH current AS ( \
              SELECT id FROM hosts \
               WHERE id = $1 AND session_generation = $2 AND revoked_at IS NULL \
@@ -440,7 +440,7 @@ pub async fn claim_pending<'e>(
            FROM current \
           WHERE o.host_id = current.id AND o.state = 'pending' \
           RETURNING {CLAIMED_COLUMNS}"
-    ))
+    )))
     .bind(host_id)
     .bind(session_generation)
     .fetch_all(executor)
@@ -454,9 +454,9 @@ pub async fn sent_unanswered(
     pool: &PgPool,
     host_id: &str,
 ) -> Result<Vec<HostOperation>, HostOperationError> {
-    let rows: Vec<OperationRow> = sqlx::query_as(&format!(
+    let rows: Vec<OperationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM host_operations WHERE host_id = $1 AND state = 'sent'"
-    ))
+    )))
     .bind(host_id)
     .fetch_all(pool)
     .await?;

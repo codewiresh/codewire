@@ -58,9 +58,9 @@ async fn seed_sandbox(db: &TestDatabase) -> Result<()> {
 }
 
 async fn read_env(pool: &PgPool, env_id: &str) -> Result<Environment> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id = $1"
-    ))
+    )))
     .bind(env_id)
     .fetch_one(pool)
     .await?;
@@ -158,7 +158,9 @@ async fn db_failed_encrypted_delete_retains_project_discovery_row() -> Result<()
                CREATE TRIGGER {trigger} BEFORE DELETE ON tenant_secrets
                FOR EACH ROW EXECUTE FUNCTION {function}();"#
         );
-        sqlx::raw_sql(&trigger_sql).execute(pool).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(trigger_sql.as_str()))
+            .execute(pool)
+            .await?;
 
         let delete_res = run_organization_tenant_secret_mutation(pool, ORGANIZATION, async {
             delete_secret_project_storage(pool, &store, ORGANIZATION, &project_id).await

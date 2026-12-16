@@ -61,10 +61,10 @@ struct Row {
 
 /// Rows of `table`, oldest first.
 async fn rows(pool: &PgPool, table: &str) -> Result<Vec<Row>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT kind, action, count, actor_label, host(client_ip) AS client_ip, \
          last_at IS NOT NULL AS closed FROM {table} ORDER BY first_at, action"
-    ))
+    )))
     .fetch_all(pool)
     .await?)
 }

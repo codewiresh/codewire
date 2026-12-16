@@ -50,7 +50,7 @@ impl TestDatabase {
             .unwrap()
             .as_nanos();
         let name = format!("cw_idp_invite_{label}_{}_{nanos}", std::process::id());
-        sqlx::query(&format!(r#"CREATE DATABASE "{name}""#))
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{name}""#)))
             .execute(&admin)
             .await
             .unwrap();
@@ -125,10 +125,10 @@ impl TestDatabase {
 
     async fn drop(self) {
         self.pool.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"DROP DATABASE IF EXISTS "{}" WITH (FORCE)"#,
             self.name
-        ))
+        )))
         .execute(&self.admin)
         .await
         .unwrap();

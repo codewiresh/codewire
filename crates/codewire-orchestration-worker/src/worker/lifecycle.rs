@@ -889,7 +889,7 @@ pub async fn handle_environment_start(
         confidential_storage_manifest_uri.unwrap_or_default();
     if let Err(error) = await_reconcile_or_cancel(
         &activity_ctx,
-        restart_workspace_bootstrap_with_restore(
+        Box::pin(restart_workspace_bootstrap_with_restore(
             ctx,
             &env,
             &backend,
@@ -897,7 +897,7 @@ pub async fn handle_environment_start(
             authority,
             START_MUTATION_STATES,
             &restore_plan,
-        ),
+        )),
     )
     .await
     {

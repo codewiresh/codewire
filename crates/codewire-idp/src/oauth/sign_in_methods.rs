@@ -208,13 +208,13 @@ async fn list(
         let mut tx = state.session.pool.begin().await.map_err(database)?;
         lock_actor(&mut tx, &headers, &query.account_id, false).await?;
         let password = has_password(&mut tx, &query.account_id).await?;
-        let identities: Vec<IdentityRow> = sqlx::query_as(&format!(
+        let identities: Vec<IdentityRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT a.provider_id AS provider, {LINKED_ACCOUNT_SQL} AS account, \
                     COALESCE(a.created_at, NOW()::timestamp) AS linked_at \
                FROM accounts a \
               WHERE a.user_id = $1 AND a.provider_id = ANY($2) \
               ORDER BY array_position($2, a.provider_id)"
-        ))
+        )))
         .bind(&query.account_id)
         .bind(&providers)
         .fetch_all(&mut *tx)
@@ -566,10 +566,10 @@ async fn unlink(
         // The account row stays locked to the commit, so two disconnects
         // cannot each leave the other as the last way in.
         lock_actor(&mut tx, &headers, &request.account_id, true).await?;
-        let identities: Vec<LinkedIdentity> = sqlx::query_as(&format!(
+        let identities: Vec<LinkedIdentity> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT a.account_id AS subject, {LINKED_ACCOUNT_SQL} AS account \
                FROM accounts a WHERE a.user_id = $1 AND a.provider_id = $2"
-        ))
+        )))
         .bind(&request.account_id)
         .bind(provider.as_str())
         .fetch_all(&mut *tx)

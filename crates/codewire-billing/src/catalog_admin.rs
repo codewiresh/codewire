@@ -1358,11 +1358,11 @@ mod tests {
             .unwrap();
         assert_eq!(audited, 2);
 
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DELETE FROM audit_logs WHERE user_id = '{actor}'; \
              DELETE FROM organizations WHERE id = '{organization_id}'; \
              DELETE FROM users WHERE id = '{actor}';"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();

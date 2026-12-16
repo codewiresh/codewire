@@ -641,9 +641,11 @@ async fn a_front_door_delegation_with_no_environment_row_gets_its_owners_local_p
         let rows = |table: &'static str| {
             let pool = h.db.pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
-                    .fetch_one(&pool)
-                    .await
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM {table}"
+                )))
+                .fetch_one(&pool)
+                .await
             }
         };
         ensure!(

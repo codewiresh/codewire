@@ -99,11 +99,13 @@ impl LeaseFixture {
             ("organizations", "id"),
             ("users", "id"),
         ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-                .bind(&self.id)
-                .execute(&self.pool)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE {column} = $1"
+            )))
+            .bind(&self.id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         }
         self.pool.close().await;
     }

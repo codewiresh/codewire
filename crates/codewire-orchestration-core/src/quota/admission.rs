@@ -440,7 +440,7 @@ pub async fn lock_active_org_quota_state_in(
     let sql = format!(
         "{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1 AND o.deletion_state = 'active' FOR SHARE OF o"
     );
-    let state: Option<OrgQuotaState> = sqlx::query_as(&sql)
+    let state: Option<OrgQuotaState> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(org_id)
         .fetch_optional(&mut **transaction)
         .await?;
@@ -622,7 +622,7 @@ async fn load_org_quota_state(
     org_id: &str,
 ) -> Result<Option<OrgQuotaState>, AppError> {
     let sql = format!("{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1");
-    sqlx::query_as(&sql)
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(org_id)
         .fetch_optional(&mut **transaction)
         .await

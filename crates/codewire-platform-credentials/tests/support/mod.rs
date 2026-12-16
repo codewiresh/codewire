@@ -73,11 +73,11 @@ impl TestDatabase {
                 .bind(TEMPLATE_LOCK_KEY)
                 .execute(&admin)
                 .await?;
-            let created = sqlx::query(&format!(
+            let created = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE DATABASE {} TEMPLATE {}",
                 quote_ident(&name),
                 quote_ident(&template)
-            ))
+            )))
             .execute(&admin)
             .await;
             let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -88,9 +88,12 @@ impl TestDatabase {
             unlocked?;
             true
         } else {
-            sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
-                .execute(&admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {}",
+                quote_ident(&name)
+            )))
+            .execute(&admin)
+            .await?;
             false
         };
         let setup = async {
@@ -111,10 +114,10 @@ impl TestDatabase {
                 roles: Mutex::new(Vec::new()),
             }),
             Err(error) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DROP DATABASE {} WITH (FORCE)",
                     quote_ident(&name)
-                ))
+                )))
                 .execute(&admin)
                 .await?;
                 admin.close().await;
@@ -128,17 +131,20 @@ impl TestDatabase {
     pub async fn finish(self, result: Result<()>) -> Result<()> {
         self.pool.close().await;
         let cleanup = async {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE {} WITH (FORCE)",
                 quote_ident(&self.name)
-            ))
+            )))
             .execute(&self.admin)
             .await?;
             let roles = self.roles.lock().expect("test role registry").clone();
             for role in roles {
-                sqlx::query(&format!("DROP ROLE {}", quote_ident(&role)))
-                    .execute(&self.admin)
-                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP ROLE {}",
+                    quote_ident(&role)
+                )))
+                .execute(&self.admin)
+                .await?;
             }
             Ok::<_, anyhow::Error>(())
         }
@@ -184,10 +190,10 @@ impl TestDatabase {
         // ROLE could regain material privileges through RESET ROLE.
         const SYNTHETIC_PASSWORD: &str = "synthetic-platform-reader-test-only";
         let role = format!("cw_credential_reader_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '{SYNTHETIC_PASSWORD}'",
             quote_ident(&role)
-        ))
+        )))
         .execute(&self.admin)
         .await?;
         self.roles
@@ -211,7 +217,9 @@ impl TestDatabase {
                 quote_ident(&role)
             ),
         ] {
-            sqlx::query(&statement).execute(&self.pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                .execute(&self.pool)
+                .await?;
         }
         let mut reader_url = url::Url::parse(&self.url)?;
         reader_url
@@ -234,10 +242,10 @@ impl TestDatabase {
     pub async fn broker_pool(&self) -> Result<(PgPool, String)> {
         const SYNTHETIC_PASSWORD: &str = "synthetic-platform-broker-test-only";
         let role = format!("cw_credential_broker_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '{SYNTHETIC_PASSWORD}'",
             quote_ident(&role)
-        ))
+        )))
         .execute(&self.admin)
         .await?;
         self.roles
@@ -245,10 +253,10 @@ impl TestDatabase {
             .expect("test role registry")
             .push(role.clone());
         let role_ident = quote_ident(&role);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT CONNECT ON DATABASE {} TO {role_ident}",
             quote_ident(&self.name)
-        ))
+        )))
         .execute(&self.pool)
         .await?;
         for grant in [
@@ -275,9 +283,11 @@ impl TestDatabase {
             "SELECT (environment_id,pod_uid,released_at) ON public.sandbox_workspace_bindings",
             "EXECUTE ON FUNCTION public.forget_interception_ca(text)",
         ] {
-            sqlx::query(&format!("GRANT {grant} TO {role_ident}"))
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "GRANT {grant} TO {role_ident}"
+            )))
+            .execute(&self.pool)
+            .await?;
         }
         let mut broker_url = url::Url::parse(&self.url)?;
         broker_url
@@ -556,7 +566,7 @@ pub async fn ensure_cheap_plans(admin: &PgPool, texts: &[String]) -> Result<f64>
         }
         // The simple protocol: a generic plan keeps `$n` unbound.
         let explain = format!("EXPLAIN (GENERIC_PLAN, FORMAT JSON) {text}");
-        let plan: serde_json::Value = sqlx::raw_sql(&explain)
+        let plan: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(explain.as_str()))
             .fetch_one(admin)
             .await
             .and_then(|row| sqlx::Row::try_get(&row, 0))

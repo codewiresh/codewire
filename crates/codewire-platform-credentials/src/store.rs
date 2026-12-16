@@ -97,7 +97,7 @@ impl CredentialMetadataReader {
                AND ($4::text IS NULL OR c.provider=$4) \
              ORDER BY c.provider"
         );
-        let rows: Vec<MetadataRow> = sqlx::query_as(&sql)
+        let rows: Vec<MetadataRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(owner_kind(owner))
             .bind(owner.id().as_str())
             .bind(name)
@@ -140,7 +140,7 @@ impl CredentialMetadataReader {
              WHERE {OWNER_PREDICATE} AND ($3::text IS NULL OR c.id > $3) \
              ORDER BY c.id LIMIT $4"
         );
-        let rows: Vec<MetadataRow> = sqlx::query_as(&sql)
+        let rows: Vec<MetadataRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(owner_kind(owner))
             .bind(owner.id().as_str())
             .bind(after.map(CredentialId::as_str))
@@ -1198,7 +1198,7 @@ pub(crate) async fn load_record<'e, E: Executor<'e, Database = Postgres>>(
     let sql = format!(
         "SELECT {METADATA_COLUMNS} FROM platform_credentials c WHERE {OWNER_PREDICATE} AND c.id=$3{suffix}"
     );
-    let row: MetadataRow = sqlx::query_as(&sql)
+    let row: MetadataRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(owner_kind(owner))
         .bind(owner.id().as_str())
         .bind(id.as_str())

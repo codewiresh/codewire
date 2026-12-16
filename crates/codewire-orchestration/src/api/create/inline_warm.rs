@@ -728,7 +728,7 @@ pub(super) async fn finish_inline_create_and_load_api_environment(
              {ENV_SELECT_JOINS}
             WHERE e.id = $1"#
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(authority.environment_id())
         .bind(generation)
         .bind(active)

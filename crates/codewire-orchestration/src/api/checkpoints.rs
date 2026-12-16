@@ -179,7 +179,7 @@ pub(crate) async fn insert_checkpoint(
             "this environment holds the most checkpoints it can; remove one first",
         ));
     }
-    let inserted = sqlx::query_as::<_, CheckpointRow>(&format!(
+    let inserted = sqlx::query_as::<_, CheckpointRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO environment_checkpoints
              (org_id, environment_id, created_by, name, region, cell_id)
          VALUES ($1, $2, $3, $4,
@@ -187,7 +187,7 @@ pub(crate) async fn insert_checkpoint(
                  COALESCE((SELECT cell_id FROM environments WHERE id = $2), 'eu-1'))
          ON CONFLICT (environment_id, name) DO NOTHING
          RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(org_id)
     .bind(environment_id)
     .bind(user_id)
@@ -389,16 +389,18 @@ pub(crate) async fn creators_checkpoints(
     org_id: &str,
     environment_id: &str,
 ) -> AppResult<Vec<CheckpointRow>> {
-    Ok(sqlx::query_as::<_, CheckpointRow>(&format!(
-        "SELECT {COLUMNS} FROM environment_checkpoints
+    Ok(
+        sqlx::query_as::<_, CheckpointRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM environment_checkpoints
           WHERE org_id = $1 AND environment_id = $2 AND created_by = $3
           ORDER BY created_at DESC, id"
-    ))
-    .bind(org_id)
-    .bind(environment_id)
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?)
+        )))
+        .bind(org_id)
+        .bind(environment_id)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?,
+    )
 }
 
 pub(crate) async fn creators_checkpoint(
@@ -408,10 +410,10 @@ pub(crate) async fn creators_checkpoint(
     environment_id: &str,
     checkpoint_id: &str,
 ) -> AppResult<CheckpointRow> {
-    sqlx::query_as::<_, CheckpointRow>(&format!(
+    sqlx::query_as::<_, CheckpointRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM environment_checkpoints
           WHERE id = $1 AND environment_id = $2 AND org_id = $3 AND created_by = $4"
-    ))
+    )))
     .bind(checkpoint_id)
     .bind(environment_id)
     .bind(org_id)
@@ -461,11 +463,11 @@ pub(crate) async fn mark_deleting(
             "a restore is using this checkpoint; try again when it has finished",
         ));
     }
-    let row = sqlx::query_as::<_, CheckpointRow>(&format!(
+    let row = sqlx::query_as::<_, CheckpointRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE environment_checkpoints SET state = 'deleting', updated_at = now()
           WHERE id = $1
           RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(checkpoint_id)
     .fetch_one(&mut *tx)
     .await?;
@@ -857,23 +859,24 @@ pub(crate) async fn admit_checkpoint_restore(
     .execute(&mut *tx)
     .await?;
 
-    let operation = sqlx::query_as::<_, CheckpointRestoreOperationRow>(&format!(
-        "INSERT INTO environment_restore_operations
+    let operation =
+        sqlx::query_as::<_, CheckpointRestoreOperationRow>(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO environment_restore_operations
              (environment_id, org_id, checkpoint_id, requested_by, state, previous_state,
               allow_cold_fallback, operation_generation, previous_backend)
          VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)
          RETURNING {RESTORE_COLUMNS}"
-    ))
-    .bind(environment_id)
-    .bind(org_id)
-    .bind(checkpoint_id)
-    .bind(user_id)
-    .bind(&env.state)
-    .bind(allow_cold_fallback)
-    .bind(restore_incarnation)
-    .bind(previous_backend)
-    .fetch_one(&mut *tx)
-    .await?;
+        )))
+        .bind(environment_id)
+        .bind(org_id)
+        .bind(checkpoint_id)
+        .bind(user_id)
+        .bind(&env.state)
+        .bind(allow_cold_fallback)
+        .bind(restore_incarnation)
+        .bind(previous_backend)
+        .fetch_one(&mut *tx)
+        .await?;
 
     tx.commit().await?;
     Ok(operation)
@@ -975,10 +978,10 @@ pub(crate) async fn creators_restore_operation(
     environment_id: &str,
     operation_id: &str,
 ) -> AppResult<CheckpointRestoreOperationRow> {
-    sqlx::query_as::<_, CheckpointRestoreOperationRow>(&format!(
+    sqlx::query_as::<_, CheckpointRestoreOperationRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {RESTORE_COLUMNS} FROM environment_restore_operations
           WHERE id = $1 AND environment_id = $2 AND org_id = $3 AND requested_by = $4"
-    ))
+    )))
     .bind(operation_id)
     .bind(environment_id)
     .bind(org_id)

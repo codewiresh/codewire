@@ -29,7 +29,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// The refusing constraint's name, or `None` when the statement succeeded.
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.constraint().unwrap_or("?").to_owned()),
         Err(error) => Some(error.to_string()),
@@ -57,9 +57,14 @@ async fn account_deletion_initiator_upgrade_keeps_running_deletions_and_rolls_ba
             .connect(&db.url)
             .await?;
         let previous = fingerprint(&pool).await?;
-        sqlx::query(&operation("account-deletion/running", "running", "", ""))
-            .execute(&pool)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(operation(
+            "account-deletion/running",
+            "running",
+            "",
+            "",
+        )))
+        .execute(&pool)
+        .await?;
 
         through(24).run(&pool).await?;
         anyhow::ensure!(fingerprint(&pool).await? != previous);

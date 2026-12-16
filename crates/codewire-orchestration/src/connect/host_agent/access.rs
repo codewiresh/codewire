@@ -638,13 +638,14 @@ async fn record_once(
         Refused::Unavailable
     };
     let mut transaction = pool.begin().await.map_err(unavailable)?;
-    let facts = sqlx::query_as::<_, Facts>(&format!("{FACTS} FOR SHARE OF h, e"))
-        .bind(host_id)
-        .bind(session_generation)
-        .bind(named.environment_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(unavailable)?;
+    let facts =
+        sqlx::query_as::<_, Facts>(sqlx::AssertSqlSafe(format!("{FACTS} FOR SHARE OF h, e")))
+            .bind(host_id)
+            .bind(session_generation)
+            .bind(named.environment_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(unavailable)?;
     let operation_generation = admitted(facts, named)?;
     sqlx::query(
         "INSERT INTO host_environment_ssh_host_keys \

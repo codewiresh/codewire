@@ -550,8 +550,8 @@ async fn stage_and_abandonment_serialize_and_execution_deadline_is_rechecked_aft
         let provider = Arc::new(SyntheticKek::default());
         let first = db.store(provider.clone());
         let (second_pool, second) = replica(&db, provider).await?;
-        sqlx::raw_sql(&format!("CREATE FUNCTION pause_refresh_staging() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock({BARRIER}::bigint); RETURN NEW; END $$; \
-            CREATE TRIGGER pause_refresh_staging BEFORE UPDATE ON platform_credential_refresh_material FOR EACH ROW EXECUTE FUNCTION pause_refresh_staging()"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION pause_refresh_staging() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock({BARRIER}::bigint); RETURN NEW; END $$; \
+            CREATE TRIGGER pause_refresh_staging BEFORE UPDATE ON platform_credential_refresh_material FOR EACH ROW EXECUTE FUNCTION pause_refresh_staging()")))
             .execute(&db.pool).await?;
 
         for deadline_passes in [false, true] {
@@ -908,8 +908,8 @@ async fn reservation_owner_lock_precedes_deletion_and_exact_cascades_preserve_ot
         let unrelated = create(&store, &user, "Personal").await?;
         let (unrelated_attempt, unrelated_permit) = started(&store, &user, &unrelated).await?;
         store.stage_oauth_refresh(&unrelated_permit.prepare_result(&value(NEW_VALUE))?).await?;
-        sqlx::raw_sql(&format!("CREATE FUNCTION pause_refresh_reservation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock({BARRIER}::bigint); RETURN NEW; END $$; \
-            CREATE TRIGGER pause_refresh_reservation BEFORE INSERT ON platform_credential_refresh_attempts FOR EACH ROW EXECUTE FUNCTION pause_refresh_reservation()"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION pause_refresh_reservation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock({BARRIER}::bigint); RETURN NEW; END $$; \
+            CREATE TRIGGER pause_refresh_reservation BEFORE INSERT ON platform_credential_refresh_attempts FOR EACH ROW EXECUTE FUNCTION pause_refresh_reservation()")))
             .execute(&db.pool).await?;
         let mut blocker = db.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1::bigint)").bind(i64::from(BARRIER)).execute(&mut *blocker).await?;
@@ -1076,7 +1076,7 @@ async fn refresh_identity_scope_and_private_material_are_not_metadata_reader_cap
             "platform_credential_refresh_attempts",
             "platform_credential_refresh_material",
         ] {
-            let error = sqlx::query(&format!("SELECT * FROM {table}"))
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM {table}")))
                 .execute(&pool)
                 .await
                 .err()

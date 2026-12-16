@@ -60,7 +60,7 @@ async fn seed(database: &TestDatabase) -> Result<()> {
         database.user(id).await?;
     }
     let pool = &database.pool;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO org_members (id, org_id, user_id, role) VALUES \
            ('m-1', '{ORG}', '{MEMBER}', 'member'), ('m-2', '{OTHER_ORG}', '{OUTSIDER}', 'member'); \
          INSERT INTO environment_presets (id, org_id, name, slug, project_spec) \
@@ -71,7 +71,7 @@ async fn seed(database: &TestDatabase) -> Result<()> {
          VALUES ('{ENV}', '{ORG}', '{OWNER}', 'audit-preset', 'walk-audit', 'sandbox', \
            'running', 'started', \
            '{{\"schema_version\":1,\"working_directory\":\"/workspace\"}}'::jsonb);"
-    ))
+    )))
     .execute(pool)
     .await?;
     crate::audit::store::ensure_partitions(pool).await?;

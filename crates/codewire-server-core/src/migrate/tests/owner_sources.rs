@@ -103,7 +103,7 @@ async fn owner_source_fresh_helper_locks_only_exact_active_member_scope_without_
 }
 
 async fn denied(pool: &PgPool, sql: &str) -> anyhow::Result<()> {
-    let error = sqlx::query(sql)
+    let error = sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await
         .err()
@@ -121,10 +121,10 @@ async fn denied(pool: &PgPool, sql: &str) -> anyhow::Result<()> {
 
 async fn restricted_checks(admin: &PgPool, reader: &PgPool, role: &str) -> anyhow::Result<()> {
     denied(reader, "SELECT public.codewire_platform_lock_owner_source_authority('credential-user-a','credential-org-a',NULL)").await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT EXECUTE ON FUNCTION {SIGNATURE} TO {}",
         quote_ident(role)
-    ))
+    )))
     .execute(admin)
     .await?;
     anyhow::ensure!(
@@ -261,11 +261,14 @@ async fn writer_waits(admin: &PgPool, reader: &PgPool, mutation: &str) -> anyhow
         .fetch_one(&mut *writer)
         .await?;
     // Join both owned operations; no spawned SQL writer can outlive this proof.
-    let (write, release) = tokio::join!(sqlx::query(mutation).execute(&mut *writer), async {
-        let blocked = wait_blocked(admin, waiter, holder).await;
-        hold.commit().await?;
-        blocked
-    });
+    let (write, release) = tokio::join!(
+        sqlx::query(sqlx::AssertSqlSafe(mutation)).execute(&mut *writer),
+        async {
+            let blocked = wait_blocked(admin, waiter, holder).await;
+            hold.commit().await?;
+            blocked
+        }
+    );
     release?;
     anyhow::ensure!(write?.rows_affected() == 1);
     Ok(())
@@ -376,7 +379,7 @@ async fn owner_source_restricted_login_search_path_and_concurrent_revocation_fen
         let admin = PgPoolOptions::new().max_connections(3).connect(&db.url).await?;
         // Fixed public synthetic credential, used only with this disposable role.
         const PASSWORD: &str = "synthetic-owner-source-test-only";
-        sqlx::query(&format!("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '{PASSWORD}'", quote_ident(&role)))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '{PASSWORD}'", quote_ident(&role))))
             .execute(&admin).await?;
         created_role = true;
         let result = async {
@@ -384,7 +387,7 @@ async fn owner_source_restricted_login_search_path_and_concurrent_revocation_fen
             for grant in [
                 format!("GRANT CONNECT,TEMPORARY ON DATABASE {} TO {}", quote_ident(&db.name), quote_ident(&role)),
                 format!("GRANT USAGE ON SCHEMA public TO {}", quote_ident(&role)),
-            ] { sqlx::query(&grant).execute(&admin).await?; }
+            ] { sqlx::query(sqlx::AssertSqlSafe(grant.as_str())).execute(&admin).await?; }
             let mut url = url::Url::parse(&db.url)?;
             url.set_username(&role).map_err(|_| anyhow::anyhow!("synthetic role username"))?;
             url.set_password(Some(PASSWORD)).map_err(|_| anyhow::anyhow!("synthetic role password"))?;
@@ -403,9 +406,12 @@ async fn owner_source_restricted_login_search_path_and_concurrent_revocation_fen
     let role_cleanup = async {
         if created_role {
             let mut admin = PgConnection::connect(&admin_url).await?;
-            sqlx::query(&format!("DROP ROLE {}", quote_ident(&role)))
-                .execute(&mut admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP ROLE {}",
+                quote_ident(&role)
+            )))
+            .execute(&mut admin)
+            .await?;
             admin.close().await?;
         }
         Ok(())

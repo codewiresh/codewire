@@ -34,22 +34,32 @@ async fn refused_by_constraint(
     statement: &str,
     constraint: &str,
 ) -> anyhow::Result<bool> {
-    Ok(match sqlx::query(statement).execute(pool).await {
-        Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
-        Err(error) => return Err(error.into()),
-        Ok(_) => false,
-    })
+    Ok(
+        match sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+        {
+            Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
+            Err(error) => return Err(error.into()),
+            Ok(_) => false,
+        },
+    )
 }
 
 async fn refused_by_immutable_trigger(pool: &PgPool, statement: &str) -> anyhow::Result<bool> {
-    Ok(match sqlx::query(statement).execute(pool).await {
-        Err(sqlx::Error::Database(error)) => {
-            error.code().as_deref() == Some("23514")
-                && error.message().contains("region and cell_id are immutable")
-        }
-        Err(error) => return Err(error.into()),
-        Ok(_) => false,
-    })
+    Ok(
+        match sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+        {
+            Err(sqlx::Error::Database(error)) => {
+                error.code().as_deref() == Some("23514")
+                    && error.message().contains("region and cell_id are immutable")
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => false,
+        },
+    )
 }
 
 #[tokio::test]
@@ -104,9 +114,9 @@ async fn environment_region_cell_upgrade_enforces_immutability_and_rolls_back() 
             ("environment_checkpoints", "cp-eu-old"),
             ("environment_fork_captures", "fc-eu-old"),
         ] {
-            let (region, cell_id): (String, String) = sqlx::query_as(&format!(
+            let (region, cell_id): (String, String) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT region, cell_id FROM public.{table} WHERE id = $1"
-            ))
+            )))
             .bind(id)
             .fetch_one(&pool)
             .await?;

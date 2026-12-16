@@ -840,7 +840,7 @@ pub(crate) async fn created_by_request(
         "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} \
          WHERE e.org_id = $1 AND e.create_request_id = $2"
     );
-    let Some(row) = sqlx::query(&sql)
+    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(org_id)
         .bind(request_id)
         .fetch_optional(pool)
@@ -1319,7 +1319,7 @@ async fn insert_environment_attempt(
                        )
                        SELECT {ENV_SELECT_COLS} FROM env_ins e {ENV_SELECT_JOINS}"#
                 );
-                let row = sqlx::query(&sql)
+                let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(p.org_id)
                     .bind(&p.user.user_id)
                     .bind(preset_id)
@@ -1499,7 +1499,7 @@ async fn insert_environment_attempt(
         let sql = format!(
             "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&environment_id)
             .fetch_one(&mut *transaction)
             .await?;
@@ -1605,7 +1605,7 @@ pub(crate) async fn load_api_environment(
 ) -> AppResult<Option<Environment>> {
     let sql =
         format!("SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1");
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(environment_id)
         .fetch_optional(pool)
         .await?;

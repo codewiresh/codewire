@@ -263,10 +263,10 @@ hyper-timeout = "=0.5.2"
 
 # Database. sqlx-postgres + tokio runtime mirrors what pgx/pgxpool gives
 # Go services. macros + json so we can use query!/query_as! at compile time.
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "macros", "migrate", "json", "uuid", "chrono"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "uuid", "chrono"] }
 
 # NATS (replaces nats-io/nats.go).
-async-nats = "0.47"
+async-nats = "0.53"
 
 # Stripe (replaces stripe/stripe-go). The 1.0 rework of async-stripe —
 # NOT the unmaintained 0.x line — split into a client crate plus

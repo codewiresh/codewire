@@ -680,11 +680,11 @@ async fn db_a_selection_that_does_not_decode_never_fails_the_environment_read() 
         .bind(&web.id)
         .execute(&db.pool)
         .await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {} FROM environments e {} WHERE e.id = 'np-bad-app'",
             crate::api::environments::ENV_SELECT_COLS,
             crate::api::environments::ENV_SELECT_JOINS
-        ))
+        )))
         .fetch_one(&db.pool)
         .await?;
         let environment = crate::api::environments::scan_environment(&row)?;

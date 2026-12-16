@@ -437,7 +437,7 @@ async fn limit_reached(
             ORDER BY created_at DESC
             OFFSET $2 LIMIT 1"#
     );
-    let query = sqlx::query_scalar::<_, i64>(&sql)
+    let query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(WINDOW.as_secs_f64())
         .bind(counted.limit() - 1);
     let query = match counted {

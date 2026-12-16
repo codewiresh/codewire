@@ -226,9 +226,9 @@ async fn workspace_binding_fresh_schema_constrains_rows_pointer_trigger_and_inde
             (format!("workspace_pvc_uid='{}'", PVC_UID.to_ascii_uppercase()), "23514"),
         ] {
             let mut tx = pool.begin().await?;
-            let error = sqlx::query(&format!(
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE sandbox_environment_backend SET {assignment} WHERE environment_id='{ENV_B}'"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .expect_err("invalid backend binding pointer accepted");
@@ -240,9 +240,9 @@ async fn workspace_binding_fresh_schema_constrains_rows_pointer_trigger_and_inde
         }
         for assignment in ["bound_at=NULL", "pod_uid=NULL"] {
             let mut tx = pool.begin().await?;
-            let error = sqlx::query(&format!(
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE sandbox_environment_backend SET {assignment} WHERE environment_id='{ENV_A}'"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .expect_err("incoherent backend binding pointer accepted");
@@ -266,9 +266,9 @@ async fn workspace_binding_fresh_schema_constrains_rows_pointer_trigger_and_inde
             "bound_at=bound_at+interval '1 second'".to_owned(),
         ] {
             let mut tx = pool.begin().await?;
-            let error = sqlx::query(&format!(
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE sandbox_workspace_bindings SET {assignment} WHERE pod_uid='{POD_A}'"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .expect_err("workspace binding changed in place");
@@ -297,9 +297,9 @@ async fn workspace_binding_fresh_schema_constrains_rows_pointer_trigger_and_inde
             .await?;
         for assignment in ["released_at=NULL", "released_at=released_at+interval '1 second'"] {
             let mut tx = pool.begin().await?;
-            let error = sqlx::query(&format!(
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE sandbox_workspace_bindings SET {assignment} WHERE pod_uid='{POD_A}'"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .expect_err("released workspace binding changed");
@@ -612,7 +612,7 @@ async fn workspace_binding_interception_backfills_recorded_bindings_and_leaves_n
                 .find("    END IF;\n")
                 .context("the rule ends")?
             + "    END IF;\n".len();
-        sqlx::raw_sql(&format!("{}{}", &function[..start], &function[end..]))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{}{}", &function[..start], &function[end..])))
             .execute(&pool)
             .await?;
         sqlx::query("ALTER TABLE sandbox_workspace_bindings DROP COLUMN interception")

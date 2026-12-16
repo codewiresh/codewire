@@ -80,11 +80,11 @@ impl Harness {
                 .bind(TEMPLATE_LOCK_KEY)
                 .execute(&admin)
                 .await?;
-            let created = sqlx::query(&format!(
+            let created = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE DATABASE {} TEMPLATE {}",
                 quote(&name),
                 quote(&template)
-            ))
+            )))
             .execute(&admin)
             .await;
             let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -95,9 +95,12 @@ impl Harness {
             unlocked?;
             true
         } else {
-            sqlx::query(&format!("CREATE DATABASE {}", quote(&name)))
-                .execute(&admin)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {}",
+                quote(&name)
+            )))
+            .execute(&admin)
+            .await?;
             false
         };
         let prepared = async {
@@ -106,7 +109,7 @@ impl Harness {
             }
             let db = PgPoolOptions::new().max_connections(4).connect(url.as_str()).await?;
             seed(&db).await?;
-            sqlx::query(&format!("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '{PASSWORD}'", quote(&role))).execute(&admin).await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '{PASSWORD}'", quote(&role)))).execute(&admin).await?;
             for grant in [
                 format!("CONNECT ON DATABASE {}", quote(&name)),
                 "USAGE ON SCHEMA public".into(),
@@ -127,7 +130,7 @@ impl Harness {
                 "SELECT (org_id,user_id) ON public.org_members".into(),
                 "UPDATE (last_used_at) ON public.api_keys".into(),
             ] {
-                sqlx::query(&format!("GRANT {grant} TO {}", quote(&role))).execute(&db).await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {grant} TO {}", quote(&role)))).execute(&db).await?;
             }
             url.set_username(&role).map_err(|_| anyhow::anyhow!("set synthetic metadata role"))?;
             url.set_password(Some(PASSWORD)).map_err(|_| anyhow::anyhow!("set synthetic metadata password"))?;
@@ -258,12 +261,18 @@ impl Harness {
 }
 
 async fn cleanup(admin: &PgPool, name: &str, role: &str) -> Result<()> {
-    sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", quote(name)))
-        .execute(admin)
-        .await?;
-    sqlx::query(&format!("DROP ROLE IF EXISTS {}", quote(role)))
-        .execute(admin)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {} WITH (FORCE)",
+        quote(name)
+    )))
+    .execute(admin)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP ROLE IF EXISTS {}",
+        quote(role)
+    )))
+    .execute(admin)
+    .await?;
     Ok(())
 }
 
@@ -372,7 +381,7 @@ async fn seed(db: &PgPool) -> Result<()> {
 }
 
 pub async fn denied(pool: &PgPool, sql: &str) -> Result<()> {
-    let error = sqlx::query(sql)
+    let error = sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await
         .err()

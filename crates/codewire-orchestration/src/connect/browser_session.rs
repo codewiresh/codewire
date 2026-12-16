@@ -829,7 +829,8 @@ async fn list_browser_session_rows(
     }
     sql.push_str(" ORDER BY e.created_at DESC");
 
-    let mut query = sqlx::query_as::<_, BrowserSessionRow>(&sql).bind(org_id);
+    let mut query =
+        sqlx::query_as::<_, BrowserSessionRow>(sqlx::AssertSqlSafe(sql.as_str())).bind(org_id);
     if let Some(user_id) = visible_to_user {
         query = query.bind(user_id);
     }

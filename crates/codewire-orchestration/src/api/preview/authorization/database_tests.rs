@@ -39,9 +39,11 @@ impl Fixture {
                 .bind(TEMPLATE_LOCK_KEY)
                 .execute(&admin)
                 .await?;
-            let created = sqlx::query(&format!("CREATE DATABASE {name} TEMPLATE \"{template}\""))
-                .execute(&admin)
-                .await;
+            let created = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {name} TEMPLATE \"{template}\""
+            )))
+            .execute(&admin)
+            .await;
             let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(TEMPLATE_LOCK_KEY)
                 .execute(&admin)
@@ -50,7 +52,7 @@ impl Fixture {
             unlocked?;
             true
         } else {
-            sqlx::query(&format!("CREATE DATABASE {name}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
                 .execute(&admin)
                 .await?;
             false
@@ -111,9 +113,12 @@ impl Fixture {
 
     async fn cleanup(self) -> Result<()> {
         self.pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .execute(&self.admin)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {} WITH (FORCE)",
+            self.name
+        )))
+        .execute(&self.admin)
+        .await?;
         self.admin.close().await;
         Ok(())
     }

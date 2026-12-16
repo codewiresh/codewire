@@ -366,20 +366,20 @@ async fn db_a_start_keeps_a_recorded_failure_and_a_retry_claim_clears_it() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO environment_presets (id, org_id, name, slug, project_spec) \
          VALUES ($1, $2, 'Setup retry test', $3, {spec})"
-    ))
+    )))
     .bind(&preset_id)
     .bind(&org_id)
     .bind(format!("setup-retry-{suffix}"))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO environments (id, org_id, created_by, type, state, desired_state, preset_id, project_spec) \
          VALUES ($1, $2, $3, 'sandbox', 'running', 'started', $4, {spec})"
-    ))
+    )))
     .bind(&environment_id)
     .bind(&org_id)
     .bind(&user_id)
@@ -454,11 +454,13 @@ async fn db_a_start_keeps_a_recorded_failure_and_a_retry_claim_clears_it() {
         ("organizations", "id", &org_id),
         ("users", "id", &user_id),
     ] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE {column} = $1"
+        )))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }
 
@@ -511,7 +513,7 @@ async fn db_a_lease_with_no_run_is_outranked_by_the_run_holding_the_claim() {
             vec![&environment_id],
         ),
     ] {
-        let mut query = sqlx::query(&statement);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()));
         for bind in binds {
             query = query.bind(bind);
         }
@@ -577,10 +579,12 @@ async fn db_a_lease_with_no_run_is_outranked_by_the_run_holding_the_claim() {
         ("organizations", &org_id),
         ("users", &user_id),
     ] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE id = $1"))
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE id = $1"
+        )))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }

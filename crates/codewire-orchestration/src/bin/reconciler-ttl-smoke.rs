@@ -167,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
         let query = format!(
             "SELECT COUNT(*) FROM environment_lifecycle_journal WHERE environment_id = $1 AND {predicate}"
         );
-        let count: i64 = sqlx::query_scalar(&query)
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
             .bind(&environment_id)
             .fetch_one(&pool)
             .await

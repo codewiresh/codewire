@@ -108,7 +108,7 @@ pub(crate) struct Candidate {
 /// The running Sandboxes whose own activity is older than their timeout,
 /// with no request open. Each is idle unless its daemon saw use.
 pub(crate) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"SELECT e.id, b.namespace, e.idle_stop_seconds, e.last_activity_at,
                   e.suspended_at IS NOT NULL AS suspended
            FROM environments e
@@ -120,7 +120,7 @@ pub(crate) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
                  < NOW() - make_interval(secs => e.idle_stop_seconds)
              AND {NO_OPEN_REQUEST}
            ORDER BY e.id"#
-    ))
+    )))
     .fetch_all(pool)
     .await
 }

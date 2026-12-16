@@ -301,9 +301,9 @@ async fn fetch_host(pool: &PgPool, org_id: &str, host_id: &str) -> AppResult<Hos
     if uuid::Uuid::parse_str(host_id).is_err() {
         return Err(not_found());
     }
-    sqlx::query_as::<_, HostRow>(&format!(
+    sqlx::query_as::<_, HostRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM hosts WHERE id = $1 AND org_id = $2"
-    ))
+    )))
     .bind(host_id)
     .bind(org_id)
     .fetch_optional(pool)
@@ -384,11 +384,11 @@ pub async fn enroll_host(
             "you have the most hosts one member can hold in this organization, revoked ones included",
         ));
     }
-    let inserted = sqlx::query_as::<_, HostRow>(&format!(
+    let inserted = sqlx::query_as::<_, HostRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO hosts (org_id, owner_user_id, name, platform, capability_version, public_key)
          VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(org_id)
     .bind(&user.user_id)
     .bind(host.name)
@@ -436,9 +436,9 @@ pub async fn list_hosts(
             "must be empty: every host comes in one page",
         ));
     }
-    Ok(sqlx::query_as::<_, HostRow>(&format!(
+    Ok(sqlx::query_as::<_, HostRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM hosts WHERE org_id = $1 ORDER BY created_at, id"
-    ))
+    )))
     .bind(org_id)
     .fetch_all(pool)
     .await?)
@@ -474,7 +474,7 @@ pub async fn update_provide(
         (_, Some(limits)) => validate_limits(limits)?,
         (false, None) => {}
     }
-    let updated = sqlx::query_as::<_, HostRow>(&format!(
+    let updated = sqlx::query_as::<_, HostRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE hosts SET provide = $3,
                 max_vms = CASE WHEN $4 THEN $5 ELSE max_vms END,
                 max_vcpus = CASE WHEN $4 THEN $6 ELSE max_vcpus END,
@@ -483,7 +483,7 @@ pub async fn update_provide(
                 updated_at = now()
           WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
           RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(&host.id)
     .bind(org_id)
     .bind(provide)

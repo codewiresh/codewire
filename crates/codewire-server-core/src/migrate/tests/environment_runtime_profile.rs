@@ -39,7 +39,7 @@ fn history(through: bool) -> sqlx::migrate::Migrator {
 
 /// The SQLSTATE a statement failed with.
 async fn refused(pool: &PgPool, statement: &str) -> anyhow::Result<String> {
-    let error = sqlx::raw_sql(statement)
+    let error = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
         .execute(pool)
         .await
         .expect_err(statement);
@@ -81,7 +81,7 @@ async fn upgraded(db: &TestDatabase) -> anyhow::Result<(PgPool, String)> {
         .connect(&db.url)
         .await?;
     seed_platform_credential_owners(&pool).await?;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO organizations(id,name,slug,created_by) \
          VALUES ('profile-org','Org','profile-org','credential-user-a'); \
          INSERT INTO environment_presets(id,org_id,name,slug,project_spec) \
@@ -94,7 +94,7 @@ async fn upgraded(db: &TestDatabase) -> anyhow::Result<(PgPool, String)> {
          {COLUMNS},systemd_runtime_profile) \
          VALUES ('old-systemd-commodity',{VALUES},'standard',true,'commodity'); \
          {COLUMNS}) VALUES ('old-systemd-unrecorded',{VALUES},'standard',true);"
-    ))
+    )))
     .execute(&pool)
     .await?;
     let previous = fingerprint(&pool).await?;
@@ -107,7 +107,7 @@ async fn upgraded(db: &TestDatabase) -> anyhow::Result<(PgPool, String)> {
 /// confidential tier's default and an older Pod's insert naming only 0047's
 /// column.
 async fn insert_new(pool: &PgPool) -> anyhow::Result<()> {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "{COLUMNS},runtime_profile) VALUES ('new-standard',{VALUES},'standard',false,'standard'); \
          {COLUMNS},runtime_profile) VALUES ('new-systemd',{VALUES},'standard',true,'standard'); \
          {COLUMNS}) VALUES ('new-default',{VALUES},'standard',false); \
@@ -115,7 +115,7 @@ async fn insert_new(pool: &PgPool) -> anyhow::Result<()> {
          {COLUMNS}) VALUES ('new-confidential',{VALUES},'confidential',false); \
          {COLUMNS},systemd_runtime_profile) \
          VALUES ('new-older-pod',{VALUES},'standard',true,'standard');"
-    ))
+    )))
     .execute(pool)
     .await?;
     Ok(())

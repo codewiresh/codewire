@@ -42,7 +42,6 @@ from repo_policy.public_addresses import check_public_address_literals
 from repo_policy.private_hosts import check_private_host_literals
 from repo_policy.proto import check_proto_package_boundaries
 from repo_policy.workspace_identity import check_identity_free_workspace
-from repo_policy.webpki_roots_floor import check_webpki_roots_floor
 from repo_policy.kube_tls_backend import check_kube_tls_backend
 from repo_policy.curve25519_dalek_backend import check_curve25519_dalek_backend
 from repo_policy.rsa_floor import check_rsa_floor
@@ -163,9 +162,6 @@ def main(argv: list[str] | None = None) -> int:
     os_splits_parser.add_argument("--self-test", action="store_true")
     os_splits_parser.set_defaults(func=check_os_splits)
 
-    webpki_roots_parser = subparsers.add_parser("webpki-roots-floor")
-    webpki_roots_parser.add_argument("--self-test", action="store_true")
-    webpki_roots_parser.set_defaults(func=check_webpki_roots_floor)
     kube_tls_parser = subparsers.add_parser("kube-tls-backend")
     kube_tls_parser.add_argument("--self-test", action="store_true")
     kube_tls_parser.set_defaults(func=check_kube_tls_backend)

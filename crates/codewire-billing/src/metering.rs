@@ -150,19 +150,20 @@ async fn leader_loop(database_url: &str, is_leader: Arc<AtomicBool>) {
                 continue;
             }
         };
-        let acquired: bool =
-            match sqlx::query(&format!("SELECT pg_try_advisory_lock({ADVISORY_LOCK_ID})"))
-                .fetch_one(&mut conn)
-                .await
-                .and_then(|r| r.try_get(0))
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(error = %e, "billing leader: failed to acquire advisory lock");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-            };
+        let acquired: bool = match sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT pg_try_advisory_lock({ADVISORY_LOCK_ID})"
+        )))
+        .fetch_one(&mut conn)
+        .await
+        .and_then(|r| r.try_get(0))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "billing leader: failed to acquire advisory lock");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
         if !acquired {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;

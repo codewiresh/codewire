@@ -77,10 +77,10 @@ getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3.4", default
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2.17", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4.2", default-features = false, features = ["std", "sys_rng", "wasm_js"] }
 group = { version = "0.14.0", default-features = false, features = ["alloc"] }
-hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15.5", features = ["serde"] }
+hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15.5", default-features = false, features = ["default-hasher", "inline-more", "serde"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17.1", default-features = false, features = ["default-hasher", "inline-more"] }
-hmac-594e8ee84c453af0 = { package = "hmac", version = "0.13.0", default-features = false, features = ["zeroize"] }
-hmac-5ef9efb8ec2df382 = { package = "hmac", version = "0.12.1", default-features = false, features = ["reset"] }
+hex = { version = "0.4.3" }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 hybrid-array = { version = "0.4.15", default-features = false, features = ["alloc", "ctutils", "extra-sizes", "subtle", "zeroize"] }
 hyper = { version = "1.10.1", features = ["full"] }
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12", "webpki-roots"] }
@@ -112,7 +112,7 @@ prost-reflect = { version = "0.16.5", default-features = false, features = ["mie
 quote = { version = "1.0.45" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9.4" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10.1" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8.6" }
+rand_core = { version = "0.6.4", default-features = false, features = ["std"] }
 rcgen = { version = "0.13.2", features = ["zeroize"] }
 regex = { version = "1.12.3" }
 regex-automata = { version = "0.4.14" }
@@ -130,10 +130,10 @@ sha1 = { version = "0.11.0" }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10.9" }
 sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11.0", features = ["zeroize"] }
 signature = { version = "2.2.0", default-features = false, features = ["digest", "std"] }
+simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "std"] }
 slab = { version = "0.4.12" }
 smallvec = { version = "1.15.1", default-features = false, features = ["const_new", "serde"] }
-sqlx-core = { version = "0.8.6", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "uuid"] }
-sqlx-postgres = { version = "0.8.6", default-features = false, features = ["chrono", "json", "migrate", "offline", "uuid"] }
+sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "uuid"] }
 ssh-encoding = { version = "0.3.0", default-features = false, features = ["bigint", "bytes", "ctutils", "digest", "pem"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ed25519", "encryption", "p256", "p384", "p521", "ppk", "rsa", "sha1"] }
 subtle = { version = "2.6.1", features = ["const-generics"] }
@@ -144,11 +144,11 @@ temporalio-common = { version = "1.2.0", default-features = false, features = ["
 temporalio-common-wasm = { version = "1.2.0", default-features = false, features = ["experimental", "serde_serialize"] }
 temporalio-sdk = { version = "1.2.0", features = ["experimental"] }
 temporalio-workflow = { version = "1.2.0", default-features = false, features = ["experimental"] }
+thiserror = { version = "2.0.21" }
 time = { version = "0.3.47", features = ["macros", "serde-well-known"] }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1.18", features = ["fs", "net"] }
-tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.18", features = ["codec", "io-util", "rt"] }
 tonic = { version = "0.14.6", features = ["gzip", "tls-native-roots", "tls-ring"] }
 tower = { version = "0.5.3", default-features = false, features = ["balance", "buffer", "filter", "limit", "load-shed", "log", "retry"] }
@@ -156,7 +156,6 @@ tower-http = { version = "0.6.11", features = ["auth", "catch-panic", "cors", "m
 tracing = { version = "0.1.44", features = ["log"] }
 tracing-core = { version = "0.1.36" }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "parking_lot"] }
-tungstenite = { version = "0.28.0", default-features = false, features = ["__rustls-tls", "handshake"] }
 typenum = { version = "1.20.1", default-features = false, features = ["const-generics"] }
 url = { version = "2.5.9" }
 uuid = { version = "1.23.2", features = ["serde", "v4"] }
@@ -227,10 +226,10 @@ getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3.4", default
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2.17", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4.2", default-features = false, features = ["std", "sys_rng", "wasm_js"] }
 group = { version = "0.14.0", default-features = false, features = ["alloc"] }
-hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15.5", features = ["serde"] }
+hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15.5", default-features = false, features = ["default-hasher", "inline-more", "serde"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17.1", default-features = false, features = ["default-hasher", "inline-more"] }
-hmac-594e8ee84c453af0 = { package = "hmac", version = "0.13.0", default-features = false, features = ["zeroize"] }
-hmac-5ef9efb8ec2df382 = { package = "hmac", version = "0.12.1", default-features = false, features = ["reset"] }
+hex = { version = "0.4.3" }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 hybrid-array = { version = "0.4.15", default-features = false, features = ["alloc", "ctutils", "extra-sizes", "subtle", "zeroize"] }
 hyper = { version = "1.10.1", features = ["full"] }
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12", "webpki-roots"] }
@@ -262,7 +261,7 @@ prost-reflect = { version = "0.16.5", default-features = false, features = ["mie
 quote = { version = "1.0.45" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9.4" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10.1" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8.6" }
+rand_core = { version = "0.6.4", default-features = false, features = ["std"] }
 rcgen = { version = "0.13.2", features = ["zeroize"] }
 regex = { version = "1.12.3" }
 regex-automata = { version = "0.4.14" }
@@ -280,10 +279,10 @@ sha1 = { version = "0.11.0" }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10.9" }
 sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11.0", features = ["zeroize"] }
 signature = { version = "2.2.0", default-features = false, features = ["digest", "std"] }
+simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "std"] }
 slab = { version = "0.4.12" }
 smallvec = { version = "1.15.1", default-features = false, features = ["const_new", "serde"] }
-sqlx-core = { version = "0.8.6", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "uuid"] }
-sqlx-postgres = { version = "0.8.6", default-features = false, features = ["chrono", "json", "migrate", "offline", "uuid"] }
+sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "uuid"] }
 ssh-encoding = { version = "0.3.0", default-features = false, features = ["bigint", "bytes", "ctutils", "digest", "pem"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ed25519", "encryption", "p256", "p384", "p521", "ppk", "rsa", "sha1"] }
 subtle = { version = "2.6.1", features = ["const-generics"] }
@@ -295,12 +294,12 @@ temporalio-common = { version = "1.2.0", default-features = false, features = ["
 temporalio-common-wasm = { version = "1.2.0", default-features = false, features = ["experimental", "serde_serialize"] }
 temporalio-sdk = { version = "1.2.0", features = ["experimental"] }
 temporalio-workflow = { version = "1.2.0", default-features = false, features = ["experimental"] }
+thiserror = { version = "2.0.21" }
 time = { version = "0.3.47", features = ["macros", "serde-well-known"] }
 time-macros = { version = "0.2.27", default-features = false, features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1.18", features = ["fs", "net"] }
-tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.18", features = ["codec", "io-util", "rt"] }
 tonic = { version = "0.14.6", features = ["gzip", "tls-native-roots", "tls-ring"] }
 tower = { version = "0.5.3", default-features = false, features = ["balance", "buffer", "filter", "limit", "load-shed", "log", "retry"] }
@@ -308,7 +307,6 @@ tower-http = { version = "0.6.11", features = ["auth", "catch-panic", "cors", "m
 tracing = { version = "0.1.44", features = ["log"] }
 tracing-core = { version = "0.1.36" }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "parking_lot"] }
-tungstenite = { version = "0.28.0", default-features = false, features = ["__rustls-tls", "handshake"] }
 typenum = { version = "1.20.1", default-features = false, features = ["const-generics"] }
 url = { version = "2.5.9" }
 uuid = { version = "1.23.2", features = ["serde", "v4"] }
@@ -326,7 +324,7 @@ linux-raw-sys = { version = "0.12.1", default-features = false, features = ["aux
 nix = { version = "0.31.3", features = ["ioctl", "mman", "socket", "time", "user"] }
 num = { version = "0.4.3" }
 rustix = { version = "1.1.6", default-features = false, features = ["param", "system", "termios", "time"] }
-simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "public_imp", "std"] }
+simdutf8 = { version = "0.1.5", default-features = false, features = ["public_imp"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3.0.10", features = ["extra-traits", "fold", "full", "visit-mut"] }
 toml_datetime = { version = "1.1.1", features = ["serde"] }
 toml_parser = { version = "1.1.2" }
@@ -346,7 +344,7 @@ linux-raw-sys = { version = "0.12.1", default-features = false, features = ["aux
 nix = { version = "0.31.3", features = ["ioctl", "mman", "socket", "time", "user"] }
 num = { version = "0.4.3" }
 rustix = { version = "1.1.6", default-features = false, features = ["param", "system", "termios", "time"] }
-simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "public_imp", "std"] }
+simdutf8 = { version = "0.1.5", default-features = false, features = ["public_imp"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3.0.10", default-features = false, features = ["fold"] }
 toml_datetime = { version = "1.1.1", features = ["serde"] }
 toml_parser = { version = "1.1.2" }
@@ -361,9 +359,10 @@ hyper-rustls = { version = "0.27.9", default-features = false, features = ["webp
 hyper-util = { version = "0.1.20", default-features = false, features = ["client-proxy"] }
 ipnet = { version = "2.12.0", features = ["serde"] }
 nix = { version = "0.31.3", features = ["mman", "time", "user"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFBase", "CFData", "CFDictionary", "CFError", "CFPlugInCOM", "CFRunLoop", "CFString", "CFURL", "CFUUID", "std"] }
 rustix = { version = "1.1.6", default-features = false, features = ["param", "system", "termios"] }
 security-framework-sys = { version = "2.17.0" }
-simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "public_imp", "std"] }
+simdutf8 = { version = "0.1.5", default-features = false, features = ["public_imp"] }
 tower = { version = "0.5.3", default-features = false, features = ["timeout"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["follow-redirect"] }
 
@@ -373,9 +372,10 @@ hyper-rustls = { version = "0.27.9", default-features = false, features = ["webp
 hyper-util = { version = "0.1.20", default-features = false, features = ["client-proxy"] }
 ipnet = { version = "2.12.0", features = ["serde"] }
 nix = { version = "0.31.3", features = ["mman", "time", "user"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFBase", "CFData", "CFDictionary", "CFError", "CFPlugInCOM", "CFRunLoop", "CFString", "CFURL", "CFUUID", "std"] }
 rustix = { version = "1.1.6", default-features = false, features = ["param", "system", "termios"] }
 security-framework-sys = { version = "2.17.0" }
-simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "public_imp", "std"] }
+simdutf8 = { version = "0.1.5", default-features = false, features = ["public_imp"] }
 tower = { version = "0.5.3", default-features = false, features = ["timeout"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["follow-redirect"] }
 

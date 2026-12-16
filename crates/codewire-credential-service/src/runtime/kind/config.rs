@@ -294,9 +294,12 @@ mod tests {
     }
 
     async fn execute(pool: &PgPool, statement: &str) -> Result<()> {
-        tokio::time::timeout(TIMEOUT, sqlx::query(statement).execute(pool))
-            .await
-            .context("synthetic ACL change timed out")??;
+        tokio::time::timeout(
+            TIMEOUT,
+            sqlx::query(sqlx::AssertSqlSafe(statement)).execute(pool),
+        )
+        .await
+        .context("synthetic ACL change timed out")??;
         Ok(())
     }
 

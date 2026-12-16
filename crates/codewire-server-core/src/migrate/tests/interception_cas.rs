@@ -30,7 +30,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// The SQLSTATE of a refused statement, or `None` when it succeeded.
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),
@@ -124,7 +124,7 @@ async fn interception_cas_upgrade_holds_one_sealed_ca_per_pod_and_rolls_back() -
         anyhow::ensure!(environment.is_none());
 
         // The bind attaches it; the release deletes it.
-        sqlx::query(&binding(POD, "ca-env")).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(binding(POD, "ca-env"))).execute(&pool).await?;
         let environment: Option<String> =
             sqlx::query_scalar("SELECT environment_id FROM platform_interception_cas")
                 .fetch_one(&pool)
@@ -144,8 +144,8 @@ async fn interception_cas_upgrade_holds_one_sealed_ca_per_pod_and_rolls_back() -
         anyhow::ensure!(refused(&pool, &ca(POD, 154)).await.as_deref() == Some("23514"));
 
         // Destroying the environment deletes an attached row with it.
-        sqlx::query(&ca(other, 154)).execute(&pool).await?;
-        sqlx::query(&binding(other, "ca-other")).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ca(other, 154))).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(binding(other, "ca-other"))).execute(&pool).await?;
         sqlx::query("DELETE FROM environments WHERE id = 'ca-other'")
             .execute(&pool)
             .await?;

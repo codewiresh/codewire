@@ -168,7 +168,7 @@ impl Fixture {
             selected.projection_selection_sha256=Some(digest);
             let (pool,role)=db.metadata_pool().await?;
             let role_ident=quote_ident(&role);
-            sqlx::query(&format!("REVOKE SELECT ON public.platform_credentials FROM {role_ident}")).execute(&db.pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!("REVOKE SELECT ON public.platform_credentials FROM {role_ident}"))).execute(&db.pool).await?;
             for grant in [
                 "SELECT (id,user_id,organization_id,provider,authentication_kind,status,expires_at_unix) ON public.platform_credentials",
                 "SELECT (id,created_by,org_id,type,state,desired_state,deletion_requested_at,environment_operation_generation) ON public.environments",
@@ -186,7 +186,7 @@ impl Fixture {
                 "EXECUTE ON FUNCTION public.codewire_platform_lock_profile(text,text,text)",
                 "EXECUTE ON FUNCTION public.codewire_platform_projection_metadata(text)",
             ] {
-                sqlx::query(&format!("GRANT {grant} TO {role_ident}")).execute(&db.pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {grant} TO {role_ident}"))).execute(&db.pool).await?;
             }
             Ok::<_,anyhow::Error>((pool,role,selected,profile,context,owner))
         }.await;
@@ -780,12 +780,12 @@ async fn merged_resolve_reads_decide_each_condition_alone() -> Result<()> {
                 PlatformRuntimeError::Denied,
             ),
         ] {
-            sqlx::query(&change).execute(&fixture.db.pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(change.as_str())).execute(&fixture.db.pool).await?;
             ensure!(
                 authority.current_session().await == Err(refused),
                 "{case}"
             );
-            sqlx::query(&restore).execute(&fixture.db.pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(restore.as_str())).execute(&fixture.db.pool).await?;
             ensure!(authority.current_session().await? == admitted, "{case} restored");
         }
         // The GitHub half: the creator's connection is authorized while it can
@@ -805,12 +805,12 @@ async fn merged_resolve_reads_decide_each_condition_alone() -> Result<()> {
             ("expires_at_unix=1", "expires_at_unix=NULL"),
             ("status='revoked'", "status='active'"),
         ] {
-            sqlx::query(&format!("UPDATE platform_credentials SET {change} WHERE id=$1"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE platform_credentials SET {change} WHERE id=$1")))
                 .bind(&github)
                 .execute(&fixture.db.pool)
                 .await?;
             ensure!(authority.current_session().await? == admitted, "{change}");
-            sqlx::query(&format!("UPDATE platform_credentials SET {restore} WHERE id=$1"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE platform_credentials SET {restore} WHERE id=$1")))
                 .bind(&github)
                 .execute(&fixture.db.pool)
                 .await?;

@@ -50,9 +50,9 @@ async fn insert_and_update(
     .await
     .map_err(constraint)?;
     if let Some(update) = update {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE sandbox_restart_notices SET {update} WHERE id = $1"
-        ))
+        )))
         .bind(id)
         .execute(&mut *tx)
         .await

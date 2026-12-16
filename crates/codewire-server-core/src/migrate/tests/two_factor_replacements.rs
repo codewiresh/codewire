@@ -116,7 +116,7 @@ async fn two_factor_replacement_fresh_schema_constrains_rows_trigger_and_indexes
             ("two_factor", "last_totp_step=-1", "23514"),
         ] {
             let mut tx = pool.begin().await?;
-            let error = sqlx::query(&format!("UPDATE {table} SET {assignment}"))
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET {assignment}")))
                 .execute(&mut *tx)
                 .await
                 .expect_err("invalid two-factor replacement state accepted");

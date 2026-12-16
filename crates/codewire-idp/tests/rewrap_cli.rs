@@ -58,10 +58,12 @@ async fn command_rewraps_once_and_then_reports_idempotence() {
         .unwrap()
         .as_nanos();
     let db_name = format!("cw_idp_rewrap_cli_{}_{nanos}", std::process::id());
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{db_name}""#
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
     let mut test_url = url::Url::parse(&url).unwrap();
     test_url.set_path(&db_name);
     let db_host = test_url.host_str().unwrap().to_owned();
@@ -164,9 +166,9 @@ async fn command_rewraps_once_and_then_reports_idempotence() {
     }
     .await;
 
-    let _ = sqlx::query(&format!(
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
-    ))
+    )))
     .execute(&admin)
     .await;
     std::fs::remove_dir_all(keyring_dir).unwrap();

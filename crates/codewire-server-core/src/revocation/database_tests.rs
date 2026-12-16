@@ -92,7 +92,11 @@ async fn add_session(pool: &PgPool, user_id: &str, session_id: &str, lifetime: &
 }
 
 pub(super) async fn execute(pool: &PgPool, sql: &str, id: &str) {
-    sqlx::query(sql).bind(id).execute(pool).await.expect(sql);
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect(sql);
 }
 
 /// Admits with a re-read that passes, as a live credential's would.

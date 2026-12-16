@@ -405,10 +405,10 @@ pub(crate) async fn install_commit_barrier(pool: &PgPool, key: i32) -> Result<()
     // A deferred constraint trigger runs only when PostgreSQL executes COMMIT.
     // It is confined to the generated disposable fixture DB; no source hook,
     // wire proxy, migration edit, or production schema assertion is involved.
-    sqlx::raw_sql(&format!("CREATE FUNCTION public.mutation_commit_barrier() RETURNS trigger \
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.mutation_commit_barrier() RETURNS trigger \
         LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_advisory_xact_lock({key}); RETURN NEW; END $$; \
         CREATE CONSTRAINT TRIGGER mutation_commit_barrier AFTER INSERT ON public.platform_credential_material \
-        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.mutation_commit_barrier();"))
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.mutation_commit_barrier();")))
         .execute(pool).await?;
     Ok(())
 }

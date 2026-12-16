@@ -299,10 +299,10 @@ async fn db_the_bound_secrets_are_recorded_once_with_the_decision() -> Result<()
         for value in ["'[]'", "'null'", "NULL"] {
             ensure!(
                 refused(
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "UPDATE sandbox_workspace_bindings SET bound_secrets = {value}::jsonb \
                          WHERE pod_uid = $1"
-                    ))
+                    )))
                     .bind(POD)
                     .execute(&db.pool)
                     .await

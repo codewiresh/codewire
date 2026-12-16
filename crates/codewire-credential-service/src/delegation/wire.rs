@@ -107,9 +107,8 @@ where
         // The owner-local epoch's expiry needs no early successor here.
         // The owner whose local front door may join this epoch (#4909).
         let owner = oauth.user_id().to_owned();
-        let (output, _expires_at_unix, front_door_epoch) = self
-            .bridge
-            .serve_authenticated_delegation(owner, async {
+        let (output, _expires_at_unix, front_door_epoch) =
+            Box::pin(self.bridge.serve_authenticated_delegation(owner, async {
                 // This future is first polled AFTER the existing shared stream
                 // permit and admission deadline have been acquired.
                 let first = requests
@@ -132,9 +131,11 @@ where
                 let selection = match open.bound_secrets.as_option() {
                     None => selection,
                     Some(record) => {
-                        let verified = self
-                            .seal
-                            .verify(&selection.sealed_boot(), record_from_proto(record.clone()))
+                        let verified =
+                            Box::pin(self.seal.verify(
+                                &selection.sealed_boot(),
+                                record_from_proto(record.clone()),
+                            ))
                             .await
                             .map_err(seal_error)?;
                         selection.with_boot_record(verified)
@@ -144,7 +145,7 @@ where
                 admitted = Some(open);
                 let expiry = u64::try_from(oauth.expires_at().timestamp())
                     .map_err(|_| PlatformBridgeAuthenticationError::Denied)?;
-                let authority = OwnerLocalRuntimeAuthority::new(
+                let authority = Box::pin(OwnerLocalRuntimeAuthority::new(
                     self.pool.clone(),
                     self.provider.clone(),
                     PlatformAccessProfileStore::new(
@@ -154,7 +155,7 @@ where
                     oauth,
                     selection,
                     expiry,
-                )
+                ))
                 .await
                 .map_err(authority_error)?;
                 let keepalives = Arc::clone(&keepalives);
@@ -175,7 +176,7 @@ where
                     )
                 });
                 Ok((authority, input, front_door))
-            })
+            }))
             .await
             .map_err(wire_error)?;
         admission_guard.disarm();
@@ -223,14 +224,15 @@ where
                 decode_front_door_frame(item.to_owned_message())
             })
             .boxed();
-        let output = self
-            .bridge
-            .join_delegated_front_door(owner, &metadata, input)
-            .await
-            .map_err(|status| {
-                front_door_refused(&status);
-                wire_error(status)
-            })?;
+        let output = Box::pin(
+            self.bridge
+                .join_delegated_front_door(owner, &metadata, input),
+        )
+        .await
+        .map_err(|status| {
+            front_door_refused(&status);
+            wire_error(status)
+        })?;
         // Only now, with the epoch claimed and the bridge admitted, does the
         // caller learn it joined, and what the epoch serves.
         let admitted = proto::FrontDoorDelegationResponse {
@@ -258,8 +260,7 @@ where
     ) -> ServiceResult<proto::EnvironmentCredentialPlaceholdersResponse> {
         let oauth = oauth_bearer_authority(&ctx)?.clone();
         drop(ctx);
-        let answer = self
-            .seed_placeholders(oauth, request)
+        let answer = Box::pin(self.seed_placeholders(oauth, request))
             .await
             .map_err(seed::Refusal::status)?;
         Ok(connectrpc::Response::new(answer).with_header("cache-control", "private, no-store"))
@@ -272,8 +273,7 @@ where
     ) -> ServiceResult<proto::EnvironmentBoundSecretsResponse> {
         let oauth = oauth_bearer_authority(&ctx)?.clone();
         drop(ctx);
-        let answer = self
-            .boot_bound_secrets(oauth, request)
+        let answer = Box::pin(self.boot_bound_secrets(oauth, request))
             .await
             .map_err(bound_secrets::BoundRefusal::status)?;
         Ok(connectrpc::Response::new(answer).with_header("cache-control", "private, no-store"))

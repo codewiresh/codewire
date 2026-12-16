@@ -128,10 +128,10 @@ async fn stored(
     environment_id: &str,
     lock: &str,
 ) -> AppResult<Option<GroupsRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT groups, version, updated_by, updated_at FROM environment_identity_groups \
          WHERE environment_id = $1 {lock}"
-    ))
+    )))
     .bind(environment_id)
     .fetch_optional(&mut *connection)
     .await?)

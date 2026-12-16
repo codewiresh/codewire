@@ -30,17 +30,24 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// Whether `statement` is refused by `constraint`.
 async fn refused_by(pool: &PgPool, statement: &str, constraint: &str) -> anyhow::Result<bool> {
-    Ok(match sqlx::query(statement).execute(pool).await {
-        Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
-        Err(error) => return Err(error.into()),
-        Ok(_) => false,
-    })
+    Ok(
+        match sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+        {
+            Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
+            Err(error) => return Err(error.into()),
+            Ok(_) => false,
+        },
+    )
 }
 
 async fn count(pool: &PgPool, table: &str) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-        .fetch_one(pool)
-        .await?)
+    Ok(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 #[tokio::test]
@@ -134,13 +141,13 @@ async fn sandbox_identity_upgrade_is_checked_cascades_and_rolls_back() -> anyhow
                 file.map_or_else(|| "NULL".to_owned(), |file| format!("'{file}'"))
             )
         };
-        sqlx::query(&audience("https://a.example", 60, Some("a")))
+        sqlx::query(sqlx::AssertSqlSafe(audience("https://a.example", 60, Some("a"))))
             .execute(&pool)
             .await?;
-        sqlx::query(&audience("https://b.example", 600, None))
+        sqlx::query(sqlx::AssertSqlSafe(audience("https://b.example", 600, None)))
             .execute(&pool)
             .await?;
-        sqlx::query(&audience("https://c.example", 300, None))
+        sqlx::query(sqlx::AssertSqlSafe(audience("https://c.example", 300, None)))
             .execute(&pool)
             .await?;
         let version = |audience: &'static str| {
@@ -163,7 +170,7 @@ async fn sandbox_identity_upgrade_is_checked_cascades_and_rolls_back() -> anyhow
         sqlx::query("DELETE FROM identity_audiences WHERE audience = 'https://b.example'")
             .execute(&pool)
             .await?;
-        sqlx::query(&audience("https://b.example", 600, None))
+        sqlx::query(sqlx::AssertSqlSafe(audience("https://b.example", 600, None)))
             .execute(&pool)
             .await?;
         let again = version("https://b.example").await?;

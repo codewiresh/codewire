@@ -91,9 +91,9 @@ pub async fn lock_environment_sleep(
 ) -> AppResult<EnvironmentSleepGuard> {
     let local = SLEEP_LOCKS.lock(environment_id).await;
     let mut tx = pool.begin().await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '{SLEEP_LOCK_TIMEOUT_MS}ms'"
-    ))
+    )))
     .execute(&mut *tx)
     .await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")

@@ -76,9 +76,9 @@ async fn ssh_prepared_creation_is_atomic_owner_scoped_and_public_readable() -> R
         // tampering remains denied even though INSERT carries the new pair.
         for column in ["ssh_public_key", "ssh_fingerprint"] {
             ensure!(
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE public.platform_credentials SET {column}=NULL WHERE false"
-                ))
+                )))
                 .execute(&pool)
                 .await
                 .is_err()

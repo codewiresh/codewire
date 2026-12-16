@@ -23,7 +23,7 @@ fn app_error(error: AppError) -> anyhow::Error {
 }
 
 async fn execute(pool: &PgPool, sql: &str, binds: &[&str]) -> Result<()> {
-    let mut query = sqlx::query(sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for bind in binds {
         query = query.bind(*bind);
     }

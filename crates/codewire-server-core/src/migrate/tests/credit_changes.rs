@@ -125,9 +125,9 @@ async fn credit_changes_notify_once_at_commit_and_only_for_credit() -> anyhow::R
             ("SET credit_exhausted_at = now()", true),
             ("SET credit_exhausted_at = NULL", true),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE organizations {update} WHERE id = 'credit-org'"
-            ))
+            )))
             .execute(&pool)
             .await?;
             if notifies {

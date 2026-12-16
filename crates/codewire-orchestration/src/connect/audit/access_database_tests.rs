@@ -35,7 +35,7 @@ fn from(address: &str) -> HeaderMap {
 
 async fn seed(database: &TestDatabase) -> Result<()> {
     database.organization(ORG).await?;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO environment_presets (id, org_id, name, slug, project_spec) \
          VALUES ('access-preset', '{ORG}', 'P', 'p', \
            '{{\"schema_version\":1,\"working_directory\":\"/workspace\"}}'::jsonb); \
@@ -45,7 +45,7 @@ async fn seed(database: &TestDatabase) -> Result<()> {
            'running', 'started', \
            '{{\"schema_version\":1,\"working_directory\":\"/workspace\"}}'::jsonb); \
          SELECT codewire_ensure_sandbox_audit_partitions(now());"
-    ))
+    )))
     .execute(&database.pool)
     .await?;
     Ok(())

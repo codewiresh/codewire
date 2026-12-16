@@ -317,11 +317,14 @@ async fn metadata_reader_works_with_select_only_role_without_material_access() -
                 .fetch_one(&pool)
                 .await?;
         ensure!(identities == (role.clone(), role.clone()) && role != admin_role);
-        let escalation = sqlx::query(&format!("SET ROLE {}", quote_ident(&admin_role)))
-            .execute(&pool)
-            .await
-            .err()
-            .context("metadata login could assume its fixture administrator")?;
+        let escalation = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET ROLE {}",
+            quote_ident(&admin_role)
+        )))
+        .execute(&pool)
+        .await
+        .err()
+        .context("metadata login could assume its fixture administrator")?;
         ensure!(
             escalation
                 .as_database_error()
@@ -1157,12 +1160,12 @@ async fn publication_holds_owner_share_fence_until_commit_then_deletion_wins() -
         let store = db.store(Arc::new(SyntheticKek::default()));
         // The trigger only suspends the exact synthetic publication. It does
         // not change product assertions or substitute a production topology.
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION pause_credential_publication() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN PERFORM pg_advisory_xact_lock({BARRIER}::bigint); RETURN NEW; END $$; \
              CREATE TRIGGER pause_credential_publication BEFORE INSERT ON platform_credential_material \
              FOR EACH ROW EXECUTE FUNCTION pause_credential_publication();"
-        )).execute(&db.pool).await?;
+        ))).execute(&db.pool).await?;
         let mut blocker = db.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1::bigint)").bind(i64::from(BARRIER)).execute(&mut *blocker).await?;
         let task = {

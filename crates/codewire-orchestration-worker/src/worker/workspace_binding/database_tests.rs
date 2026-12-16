@@ -462,9 +462,9 @@ async fn db_the_bind_lookup_applies_every_bindability_condition() -> Result<()> 
             ("desired_state", "'stopped'"),
             ("deletion_requested_at", "now()"),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE environments SET {column} = {value} WHERE id = $1"
-            ))
+            )))
             .bind(ENV_A)
             .execute(&db.pool)
             .await?;

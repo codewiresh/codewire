@@ -30,7 +30,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// The SQLSTATE of a refused statement, or `None` when it succeeded.
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),
@@ -70,9 +70,9 @@ async fn pod_interception_trust_is_recorded_once_and_rolls_back() -> anyhow::Res
                 == Some("23514"),
             "a Pod UID is a UID"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given) VALUES ('{POD}', true)"
-        ))
+        )))
         .execute(&pool)
         .await?;
         anyhow::ensure!(

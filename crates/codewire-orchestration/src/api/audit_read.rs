@@ -256,12 +256,12 @@ pub async fn read(
     sqlx::query(STATEMENT_TIMEOUT)
         .execute(&mut *transaction)
         .await?;
-    let mut events: Vec<StoredEvent> = sqlx::query_as(&format!(
+    let mut events: Vec<StoredEvent> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM ({}) e \
          WHERE ($5::timestamptz IS NULL OR (first_at, id) < ($5, $6)) \
          ORDER BY first_at DESC, id DESC LIMIT $7",
         both_tables()
-    ))
+    )))
     .bind(&environment.id)
     .bind(&kinds)
     .bind(since)
@@ -309,7 +309,7 @@ async fn grouped(
         .await?;
     // Only the most recently seen groups leave the database, and the window
     // counts every group, before the limit, for `left_out`.
-    let rows: Vec<Group> = sqlx::query_as(&format!(
+    let rows: Vec<Group> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT g.*, count(*) OVER () AS groups FROM ( \
            SELECT DISTINCT ON (kind, subject) \
              id, kind, action, \
@@ -322,7 +322,7 @@ async fn grouped(
            ORDER BY kind, subject, COALESCE(last_at, first_at) DESC, id DESC \
          ) g ORDER BY COALESCE(g.last_at, g.first_at) DESC, g.id DESC LIMIT $5",
         both_tables()
-    ))
+    )))
     .bind(environment_id)
     .bind(&kinds)
     .bind(since)
@@ -332,11 +332,11 @@ async fn grouped(
     .await
     .map_err(timed_out)?;
     // An hour's overflow is counted, not listed: its subjects are left out.
-    let overflowed: i64 = sqlx::query_scalar(&format!(
+    let overflowed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COALESCE(sum((detail->>'subjects')::bigint), 0)::bigint FROM ({}) e \
          WHERE action = 'overflow'",
         both_tables()
-    ))
+    )))
     .bind(environment_id)
     .bind(&kinds)
     .bind(since)

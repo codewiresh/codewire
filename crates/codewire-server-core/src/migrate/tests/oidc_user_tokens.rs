@@ -35,12 +35,12 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// Stores a user token; the error names the refusing constraint.
 async fn store(pool: &PgPool, id: &str, digest: &str, expires: &str) -> Result<(), Option<String>> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO oidc_user_tokens \
              (id, token_hash, client_id, user_id, sign_in_id, scopes, expires_at) \
          VALUES ($1, $2, 'user-token-client', 'credential-user-a', 'sign-in-one', \
                  ARRAY['codewire.api'], {expires})"
-    ))
+    )))
     .bind(id)
     .bind(digest)
     .execute(pool)
@@ -101,7 +101,7 @@ async fn disabling_deletes_and_refuses(pool: &PgPool) -> anyhow::Result<()> {
 async fn roll_back(pool: &PgPool) -> anyhow::Result<()> {
     // Rollback, in the order the migration states: the baseline's disable
     // function first, then the table.
-    sqlx::raw_sql(&baseline_revoke_user_capabilities())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(baseline_revoke_user_capabilities()))
         .execute(pool)
         .await?;
     sqlx::raw_sql(

@@ -116,10 +116,10 @@ async fn fixture(pool: &PgPool, label: &str, lifetime_ms: i64) -> Result<(String
 }
 
 async fn grant_helper(db: &TestDatabase) -> Result<()> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT EXECUTE ON FUNCTION {LOCK_SIGNATURE} TO {}",
         quote_ident(&db.role)
-    ))
+    )))
     .execute(&db.pool)
     .await?;
     Ok(())

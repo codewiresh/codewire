@@ -32,7 +32,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 /// The SQLSTATE of a refused statement, or `None` when it succeeded. Each
 /// runs alone, so one refusal cannot abort a later statement.
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),

@@ -16,7 +16,7 @@ const AT_CREATE: &str = "echo saved-at-create";
 const UPDATED: &str = "echo saved-by-update";
 
 async fn execute(fixture: &LeaseFixture, sql: &str, binds: &[&str]) {
-    let mut query = sqlx::query(sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for value in binds {
         query = query.bind(*value);
     }

@@ -676,12 +676,12 @@ async fn profile_publication_holds_credential_and_owner_fences_against_deletion(
         let store = db.store(Arc::new(SyntheticKek::default()));
         let credential = store.create(&org, registration("Revoked selection", Kind::ApiKey), &value(OLD_VALUE)).await?;
         let revoked = store.revoke(&org, &credential.metadata.id, credential.version).await?;
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION pause_profile_publication() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN PERFORM pg_advisory_xact_lock({BARRIER}::bigint); RETURN NEW; END $$; \
              CREATE TRIGGER pause_profile_publication BEFORE INSERT ON platform_access_profile_entries \
              FOR EACH ROW EXECUTE FUNCTION pause_profile_publication();"
-        )).execute(&db.pool).await?;
+        ))).execute(&db.pool).await?;
         let mut blocker = db.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1::bigint)").bind(i64::from(BARRIER)).execute(&mut *blocker).await?;
         let task = {
@@ -743,7 +743,7 @@ async fn profile_authority_role_cannot_read_material_or_call_a_provider() -> Res
             format!("GRANT EXECUTE ON FUNCTION public.codewire_platform_lock_profile(text,text,text) TO {}", quote_ident(&role)),
             format!("GRANT EXECUTE ON FUNCTION public.codewire_platform_lock_credential(text,text,text) TO {}", quote_ident(&role)),
         ] {
-            sqlx::query(&statement).execute(&db.pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(statement.as_str())).execute(&db.pool).await?;
         }
         let authority = PlatformAccessProfileStore::new(pool.clone(), builtin_provider_catalog());
         let can_edit_owners: bool = sqlx::query_scalar(

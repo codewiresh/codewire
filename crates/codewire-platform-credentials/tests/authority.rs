@@ -125,7 +125,7 @@ async fn lock_owner(tx: &mut Transaction<'_, Postgres>, owner: &Owner) -> Result
 }
 
 async fn denied(pool: &PgPool, sql: &str) -> Result<()> {
-    let error = sqlx::query(sql)
+    let error = sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await
         .err()
@@ -1075,7 +1075,10 @@ async fn hold(
     let pid = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
         .fetch_one(&mut *holder)
         .await?;
-    sqlx::query(sql).bind(id).execute(&mut *holder).await?;
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .execute(&mut *holder)
+        .await?;
     Ok((holder, pid))
 }
 
@@ -1350,7 +1353,7 @@ async fn bound_profile_and_credential_reads_decide_each_condition_alone() -> Res
         let all = BTreeSet::from(["codex".to_string(), "github".to_string(), "openai".to_string()]);
         ensure!(slots(&runtime.evaluate_grants(&context).await?) == all);
         for change in ["expires_at_unix=1", "status='revoked'"] {
-            sqlx::query(&format!("UPDATE platform_credentials SET {change} WHERE id=$1"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE platform_credentials SET {change} WHERE id=$1")))
                 .bind(github.metadata.id.as_str()).execute(&db.pool).await?;
             ensure!(slots(&runtime.evaluate_grants(&context).await?) == both, "{change}");
             sqlx::query("UPDATE platform_credentials SET expires_at_unix=NULL,status='active' WHERE id=$1")

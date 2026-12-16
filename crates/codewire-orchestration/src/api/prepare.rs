@@ -70,7 +70,10 @@ fn scan_preset(row: &sqlx::postgres::PgRow) -> anyhow::Result<PresetWire> {
 /// Mirrors `getPreset` (full wire shape), excluding historical auto-saved rows.
 pub(crate) async fn get_preset_wire(pool: &PgPool, preset_id: &str) -> anyhow::Result<PresetWire> {
     let sql = format!("{PRESET_SELECT} WHERE et.id = $1 AND et.auto_image_ref IS NULL");
-    let row = sqlx::query(&sql).bind(preset_id).fetch_one(pool).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(preset_id)
+        .fetch_one(pool)
+        .await?;
     scan_preset(&row)
 }
 
@@ -89,7 +92,7 @@ async fn get_preset_by_slug_wire(
            ORDER BY CASE WHEN et.org_id = $2 THEN 0 ELSE 1 END
            LIMIT 1"#
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(slug)
         .bind(org_id)
         .fetch_one(pool)
@@ -127,7 +130,7 @@ pub(crate) async fn list_presets(pool: &PgPool, org_id: &str) -> anyhow::Result<
              AND (et.org_id = $1 OR (et.official = true AND et.org_id IS NULL))
            ORDER BY et.official DESC, et.created_at DESC"#
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(org_id)
         .fetch_all(pool)
         .await?

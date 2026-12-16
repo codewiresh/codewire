@@ -112,7 +112,10 @@ async fn release(db: &TestDatabase, pod: &str) -> Result<()> {
 }
 
 async fn execute(db: &TestDatabase, sql: &str) -> Result<()> {
-    sqlx::query(sql).bind(ENV).execute(&db.pool).await?;
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ENV)
+        .execute(&db.pool)
+        .await?;
     Ok(())
 }
 

@@ -126,12 +126,12 @@ pub async fn register_audience(
                 ));
             }
         }
-        let inserted: Result<AudienceView, sqlx::Error> = sqlx::query_as(&format!(
+        let inserted: Result<AudienceView, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO identity_audiences (org_id, audience, visible_groups, lifetime_seconds, \
              claim_created_by, claim_environment_name, file_name, created_by) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              RETURNING {COLUMNS}"
-        ))
+        )))
         .bind(org_id)
         .bind(audience.as_str())
         .bind(&visible_groups)
@@ -193,9 +193,9 @@ pub async fn list_audiences(
     org_id: &str,
 ) -> AppResult<Vec<AudienceView>> {
     require_org_admin(pool, user, org_id).await?;
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM identity_audiences WHERE org_id = $1 ORDER BY audience"
-    ))
+    )))
     .bind(org_id)
     .fetch_all(pool)
     .await?)

@@ -521,7 +521,7 @@ pub async fn record_result(
         "UPDATE feedback_notices SET {set} \
           WHERE feedback_id = $1 AND attempts = $2 AND status = 'pending'"
     );
-    let query = sqlx::query(&sql)
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&claimed.feedback_id)
         .bind(claimed.attempts);
     let query = match delay {

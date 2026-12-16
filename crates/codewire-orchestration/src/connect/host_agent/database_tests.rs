@@ -1891,11 +1891,11 @@ async fn db_host_mesh_access_grant_enrollment_and_report() -> Result<()> {
             next_but_pongs(&mut session).await?,
             attach_host_response::Output::MeshAttachmentRecorded(_)
         ));
-        let env_row = sqlx::query(&format!(
+        let env_row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {} FROM environments e {} WHERE e.id = $1",
             crate::api::environments::ENV_SELECT_COLS,
             crate::api::environments::ENV_SELECT_JOINS
-        ))
+        )))
         .bind(ENVIRONMENT)
         .fetch_one(&db.pool)
         .await?;

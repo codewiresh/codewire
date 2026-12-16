@@ -30,7 +30,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// The SQLSTATE of a refused statement, or `None` when it succeeded.
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),
@@ -89,15 +89,15 @@ async fn pod_front_door_hosts_are_replaced_per_admission_and_roll_back() -> anyh
                  ON CONFLICT (pod_uid) DO UPDATE SET hosts = EXCLUDED.hosts, reported_at = now()"
             )
         };
-        sqlx::query(&upsert("ARRAY['api.anthropic.com:443', 'github.com:443']"))
+        sqlx::query(sqlx::AssertSqlSafe(upsert("ARRAY['api.anthropic.com:443', 'github.com:443']")))
             .execute(&pool)
             .await?;
-        sqlx::query(&upsert("ARRAY['api.anthropic.com:443']"))
+        sqlx::query(sqlx::AssertSqlSafe(upsert("ARRAY['api.anthropic.com:443']")))
             .execute(&pool)
             .await?;
-        let hosts: Vec<String> = sqlx::query_scalar(&format!(
+        let hosts: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT hosts FROM sandbox_pod_front_door_hosts WHERE pod_uid = '{POD}'"
-        ))
+        )))
         .fetch_one(&pool)
         .await?;
         anyhow::ensure!(hosts == ["api.anthropic.com:443"], "each admission replaces the set");
@@ -110,15 +110,15 @@ async fn pod_front_door_hosts_are_replaced_per_admission_and_roll_back() -> anyh
             refused(&pool, &unserved("'{}'")).await.as_deref() == Some("23514"),
             "a refusal names at least one host"
         );
-        sqlx::query(&unserved("ARRAY['github.com']"))
+        sqlx::query(sqlx::AssertSqlSafe(unserved("ARRAY['github.com']")))
             .execute(&pool)
             .await?;
-        sqlx::query(&upsert("ARRAY['api.anthropic.com:443', 'github.com:443']"))
+        sqlx::query(sqlx::AssertSqlSafe(upsert("ARRAY['api.anthropic.com:443', 'github.com:443']")))
             .execute(&pool)
             .await?;
-        let kept: Option<Vec<String>> = sqlx::query_scalar(&format!(
+        let kept: Option<Vec<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT unserved FROM sandbox_pod_front_door_hosts WHERE pod_uid = '{POD}'"
-        ))
+        )))
         .fetch_one(&pool)
         .await?;
         anyhow::ensure!(

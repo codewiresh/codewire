@@ -46,7 +46,7 @@ async fn ssh_fresh_schema_rejects_partial_wrong_kind_and_unbounded_public_metada
             "provider='ssh',authentication_kind='ssh_key',ssh_public_key='ssh-ed25519 AAAA comment',ssh_fingerprint='SHA256:'||repeat('A',43)",
             "provider='ssh',authentication_kind='ssh_key',account_hint='not-an-SSH-field',ssh_public_key='ssh-ed25519 '||repeat('A',20),ssh_fingerprint='SHA256:'||repeat('A',43)",
         ] {
-            let error = sqlx::query(&format!("UPDATE platform_credentials SET {assignments} WHERE id='ssh-schema'"))
+            let error = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE platform_credentials SET {assignments} WHERE id='ssh-schema'")))
                 .execute(&pool).await.err().context("invalid SSH metadata accepted")?;
             anyhow::ensure!(error.as_database_error().and_then(|error| error.code()).as_deref() == Some("23514"));
         }

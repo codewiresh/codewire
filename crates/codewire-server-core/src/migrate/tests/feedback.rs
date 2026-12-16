@@ -19,10 +19,10 @@ const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab
 /// Inserts one row from its column list and values; the error is the
 /// constraint's refusal.
 async fn insert(pool: &PgPool, columns: &str, values: &str) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO feedback (message, cli_version, os, arch{columns}) \
          VALUES ('works', '0.42.0', 'linux', 'x86_64'{values}) RETURNING id"
-    ))
+    )))
     .fetch_one(pool)
     .await
 }
@@ -90,11 +90,11 @@ async fn feedback_upgrade_keeps_existing_rows_constrains_new_ones_and_rolls_back
         )
         .await?;
         let at_limit = format!(", '{}'", "x".repeat(10240));
-        sqlx::query_scalar::<_, String>(&format!(
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
             "INSERT INTO feedback (message, cli_version, os, arch) \
              VALUES ({}, '1', 'linux', 'x86_64') RETURNING id",
             &at_limit[2..]
-        ))
+        )))
         .fetch_one(&pool)
         .await?;
 
@@ -131,10 +131,10 @@ async fn feedback_upgrade_keeps_existing_rows_constrains_new_ones_and_rolls_back
             anyhow::ensure!(refused.as_deref() == expected, "{columns}: {refused:?}");
         }
         for message in ["''", "E' \\n\\t '", &format!("'{}'", "x".repeat(10241))] {
-            let refused = sqlx::query(&format!(
+            let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO feedback (message, cli_version, os, arch) \
                  VALUES ({message}, '1', 'linux', 'x86_64')"
-            ))
+            )))
             .execute(&pool)
             .await;
             anyhow::ensure!(

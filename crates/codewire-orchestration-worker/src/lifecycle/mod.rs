@@ -1208,14 +1208,14 @@ impl LifecycleStore for PgLifecycleStore {
         let rows = self
             .exec_logged(
                 env_id,
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     r#"UPDATE environments e SET desired_state = 'stopped', stop_reason = $2,
                        state_changed_at = NOW()
                        WHERE e.id = $1 AND e.desired_state = 'started'
                          AND e.last_activity_at IS NOT DISTINCT FROM $3
                          AND {}"#,
                     crate::worker::idle_stop::NO_OPEN_REQUEST
-                ))
+                )))
                 .bind(env_id)
                 .bind(reason)
                 .bind(seen_activity),

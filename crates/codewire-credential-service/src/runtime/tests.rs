@@ -958,18 +958,18 @@ async fn hosted_placeholders_require_select_and_insert_on_the_key_table() -> Res
             super::placeholder_keys_privileges(&pool).await?,
             "SELECT and INSERT are accepted"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "REVOKE INSERT ON public.platform_placeholder_keys FROM {role}"
-        ))
+        )))
         .execute(&database.pool)
         .await?;
         ensure!(
             !super::placeholder_keys_privileges(&pool).await?,
             "SELECT alone is refused"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "REVOKE SELECT ON public.platform_placeholder_keys FROM {role}"
-        ))
+        )))
         .execute(&database.pool)
         .await?;
         ensure!(
@@ -1002,19 +1002,19 @@ async fn startup_requires_select_on_the_four_binding_columns() -> Result<()> {
             refused(super::binding_columns_granted(&pool).await),
             "a login without the columns is refused"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT SELECT (path,key,scope,scope_id,dek_id,ciphertext,nonce,format,\
              storage_contract_version) ON public.tenant_secrets TO {role}"
-        ))
+        )))
         .execute(&database.pool)
         .await?;
         ensure!(
             refused(super::binding_columns_granted(&pool).await),
             "today's nine columns alone are refused"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT SELECT (binding,binding_id,binding_generation,value_version) ON public.tenant_secrets TO {role}"
-        ))
+        )))
         .execute(&database.pool)
         .await?;
         ensure!(
@@ -1022,18 +1022,18 @@ async fn startup_requires_select_on_the_four_binding_columns() -> Result<()> {
             "a login with the four columns starts"
         );
         for column in ["binding", "binding_id", "binding_generation", "value_version"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "REVOKE SELECT ({column}) ON public.tenant_secrets FROM {role}"
-            ))
+            )))
             .execute(&database.pool)
             .await?;
             ensure!(
                 refused(super::binding_columns_granted(&pool).await),
                 "a login missing {column} is refused"
             );
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "GRANT SELECT ({column}) ON public.tenant_secrets TO {role}"
-            ))
+            )))
             .execute(&database.pool)
             .await?;
         }
@@ -1063,20 +1063,20 @@ async fn startup_requires_select_on_the_first_bind_record() -> Result<()> {
             refused(super::first_bind_column_granted(&pool).await),
             "a login without the column is refused"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT SELECT (environment_id,pod_uid,claim_uid,sandbox_uid,managed_credential_clients,\
              projection_selection_sha256,credential_scope,released_at) \
              ON public.sandbox_workspace_bindings TO {role}"
-        ))
+        )))
         .execute(&database.pool)
         .await?;
         ensure!(
             refused(super::first_bind_column_granted(&pool).await),
             "the scope's columns alone are refused"
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT SELECT (bound_secrets) ON public.sandbox_workspace_bindings TO {role}"
-        ))
+        )))
         .execute(&database.pool)
         .await?;
         ensure!(

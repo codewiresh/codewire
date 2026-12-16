@@ -863,9 +863,9 @@ mod tests {
             (&identity_oauth, vec!["openid"], "1 hour"),
             (&expired_oauth, vec!["openid", "codewire.api"], "-1 minute"),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO oidc_access_tokens (token_hash, client_id, user_id, scopes, expires_at) VALUES ($1, $2, $3, $4, NOW() + interval '{interval}')"
-            ))
+            )))
             .bind(hash_oauth_token(token))
             .bind(&client_id)
             .bind(&user_id)

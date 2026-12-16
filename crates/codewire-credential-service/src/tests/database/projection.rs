@@ -63,7 +63,7 @@ async fn grant_projection(f: &Fixture) -> Result<()> {
         "SELECT (path,key,scope,scope_id,dek_id,ciphertext,nonce,format,storage_contract_version,binding,binding_id,binding_generation,value_version) ON public.tenant_secrets",
         "SELECT (dek_id,scope,scope_id,provider,key_name,key_version,wrapped_dek,format,revision) ON public.tenant_secret_deks",
     ] {
-        sqlx::query(&format!("GRANT {grant} TO {role}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {grant} TO {role}")))
             .execute(&f.db.pool)
             .await?;
     }
@@ -241,7 +241,7 @@ async fn provider_only_projection_is_authenticated_empty_and_performs_no_app_rea
     let result = async {
         // Deliberately do NOT grant tenant encrypted reads: an empty source set
         // must still seal after exact provider/runtime admission without them.
-        sqlx::query(&format!("GRANT EXECUTE ON FUNCTION public.codewire_platform_lock_projection_authority(text,text,text,text) TO {}",quote_ident(&f.role)))
+        sqlx::query(sqlx::AssertSqlSafe(format!("GRANT EXECUTE ON FUNCTION public.codewire_platform_lock_projection_authority(text,text,text,text) TO {}",quote_ident(&f.role))))
             .execute(&f.db.pool).await?;
         let provider = Arc::new(ObservedProvider::default());
         let authority = admitted(&f,provider.clone()).await?;
@@ -269,7 +269,7 @@ async fn provider_only_projection_is_authenticated_empty_and_performs_no_app_rea
 async fn a_projection_request_carries_exactly_its_bindings_digest() -> Result<()> {
     let f = Fixture::create().await?;
     let result = async {
-        sqlx::query(&format!("GRANT EXECUTE ON FUNCTION public.codewire_platform_lock_projection_authority(text,text,text,text) TO {}",quote_ident(&f.role)))
+        sqlx::query(sqlx::AssertSqlSafe(format!("GRANT EXECUTE ON FUNCTION public.codewire_platform_lock_projection_authority(text,text,text,text) TO {}",quote_ident(&f.role))))
             .execute(&f.db.pool).await?;
         let first = codewire_project::ReservedNamesVersion::newest_first().last().unwrap();
         let earlier = super::selection_under(&f.scope, &f.profile, first)?.sha256()?;

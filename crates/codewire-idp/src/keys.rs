@@ -446,17 +446,17 @@ fn rewrap_failure(class: &'static str) -> StoreError {
 }
 
 async fn validate_current_migration_ledger(conn: &mut PgConnection) -> StoreResult<()> {
-    if Migrate::dirty_version(&mut *conn)
+    let migrator = application_migrator();
+    if Migrate::dirty_version(&mut *conn, &migrator.table_name)
         .await
         .map_err(|_| rewrap_failure("migration-ledger-invalid"))?
         .is_some()
     {
         return Err(rewrap_failure("migration-ledger-invalid"));
     }
-    let applied = Migrate::list_applied_migrations(&mut *conn)
+    let applied = Migrate::list_applied_migrations(&mut *conn, &migrator.table_name)
         .await
         .map_err(|_| rewrap_failure("migration-ledger-invalid"))?;
-    let migrator = application_migrator();
     let embedded_max = migrator
         .iter()
         .map(|migration| migration.version)

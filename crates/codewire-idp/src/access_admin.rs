@@ -229,14 +229,14 @@ async fn list_accounts(
         AppError::InternalMsg("Failed to list accounts".into())
     })?;
     let ids: Vec<&str> = accounts.iter().map(|account| account.id.as_str()).collect();
-    let identities = sqlx::query_as::<_, LinkedIdentityRow>(&format!(
+    let identities = sqlx::query_as::<_, LinkedIdentityRow>(sqlx::AssertSqlSafe(format!(
         "SELECT a.user_id, a.provider_id AS provider, a.account_id AS subject, \
                 {LINKED_ACCOUNT_SQL} AS account, \
                 COALESCE(a.created_at, NOW()::timestamp) AS linked_at \
            FROM accounts a \
           WHERE a.user_id = ANY($1) AND a.provider_id IN ('github', 'google') \
           ORDER BY a.provider_id, a.created_at"
-    ))
+    )))
     .bind(&ids)
     .fetch_all(&state.pool)
     .await

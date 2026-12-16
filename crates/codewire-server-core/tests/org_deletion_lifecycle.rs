@@ -1972,14 +1972,14 @@ async fn configured_finalizer_is_dependency_ordered_idempotent_and_value_blind()
         "org_members",
         "identity_mints",
     ] {
-        let count: i64 = sqlx::query_scalar(&format!(
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table} WHERE {} = $1",
             if table == "organizations" {
                 "id"
             } else {
                 "org_id"
             }
-        ))
+        )))
         .bind(&fixture.org_id)
         .fetch_one(&pool)
         .await

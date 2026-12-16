@@ -7,30 +7,6 @@
   "exceptions": [
     {
       "kind": "osv",
-      "advisory_id": "RUSTSEC-2026-0381",
-      "package": "webpki-roots",
-      "reason": "Admits only the webpki-roots 0.26.11 semver-trick shim, which bundles no roots and re-exports webpki-roots 1 (sqlx 0.8, tokio-tungstenite and async-nats have no release off 0.26). Supplychain cannot scope an exception by version, so the policy-core guard scripts/checks/repo_policy/webpki_roots_floor.py (repo_checks.py webpki-roots-floor) narrows it: every webpki-roots in Cargo.lock, crates/codewire-desktop/Cargo.lock and deployments/docker/*.Cargo.lock must be exactly 0.26.11 or at least 1.0.10",
-      "owner": "noel",
-      "expires": "2026-12-31"
-    },
-    {
-      "kind": "osv",
-      "advisory_id": "RUSTSEC-2023-0071",
-      "package": "rsa",
-      "reason": "All compiled rsa code uses patched rsa 0.10.0 (via russh 0.65.4, ssh-key 0.7.0-rc.12 and codewire-protected-store), which fixes the Marvin timing attack (CVE-2023-49092). Only rsa 0.9.10 remains lock-only in Cargo.lock through unused optional sqlx-mysql 0.8.6 and is never compiled. Narrowed by scripts/checks/repo_policy/rsa_floor.py (repo_checks.py rsa-floor), which enforces rsa >= 0.10.0 for all compiled crates, that any rsa < 0.10.0 is locked solely under sqlx-mysql, that no manifest enables sqlx-mysql or mysql/all-databases features, and expiry (#3981). Owner approved 2026-11-10 (#3013)",
-      "owner": "noel",
-      "expires": "2026-12-31"
-    },
-    {
-      "kind": "osv",
-      "advisory_id": "GHSA-c38w-74pg-36hr",
-      "package": "rsa",
-      "reason": "OSV alias of CVE-2023-49092 / RUSTSEC-2023-0071. All compiled rsa code uses patched rsa 0.10.0 (via russh 0.65.4, ssh-key 0.7.0-rc.12 and codewire-protected-store); only rsa 0.9.10 remains lock-only in Cargo.lock through unused optional sqlx-mysql 0.8.6 and is never compiled. Narrowed by scripts/checks/repo_policy/rsa_floor.py (repo_checks.py rsa-floor) with the same scope and expiry as RUSTSEC-2023-0071 (#3981). Owner approved 2026-11-10 (#3013)",
-      "owner": "noel",
-      "expires": "2026-12-31"
-    },
-    {
-      "kind": "osv",
       "advisory_id": "RUSTSEC-2026-0543",
       "package": "chrono",
       "reason": "Informational unmaintained notice, not a vulnerability. chrono is a direct dependency of 12 workspace crates; moving to jiff or time is tracked in codewire#5199.",

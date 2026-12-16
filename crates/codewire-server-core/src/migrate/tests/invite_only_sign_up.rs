@@ -28,7 +28,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 
 /// Runs a statement; the error names the refusing constraint.
 async fn run(pool: &PgPool, statement: &str) -> Result<(), Option<String>> {
-    sqlx::query(statement)
+    sqlx::query(sqlx::AssertSqlSafe(statement))
         .execute(pool)
         .await
         .map(drop)

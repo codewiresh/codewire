@@ -29,11 +29,16 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 }
 
 async fn refused_by(pool: &PgPool, statement: &str, constraint: &str) -> anyhow::Result<bool> {
-    Ok(match sqlx::query(statement).execute(pool).await {
-        Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
-        Err(error) => return Err(error.into()),
-        Ok(_) => false,
-    })
+    Ok(
+        match sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+        {
+            Err(sqlx::Error::Database(error)) => error.constraint() == Some(constraint),
+            Err(error) => return Err(error.into()),
+            Ok(_) => false,
+        },
+    )
 }
 
 #[tokio::test]
@@ -324,8 +329,8 @@ async fn checkpoint_restore_interception_ca_parks_hands_off_mismatches_and_rolls
 
         // 1. Matching ca_cert_sha256: releasing POD_1 while restoring parks the CA,
         //    and binding POD_2 hands it off atomically with key_pod_uid = POD_1.
-        sqlx::query(&ca_sql(pod_1, cert_hex)).execute(&pool).await?;
-        sqlx::query(&bind_sql(pod_1)).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ca_sql(pod_1, cert_hex))).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(bind_sql(pod_1))).execute(&pool).await?;
         let cert_sha: String = sqlx::query_scalar(
             "SELECT encode(sha256(certificate_der), 'hex') FROM platform_interception_cas WHERE pod_uid = $1",
         )
@@ -361,7 +366,7 @@ async fn checkpoint_restore_interception_ca_parks_hands_off_mismatches_and_rolls
         sqlx::query("UPDATE environment_restore_operations SET state = 'restoring' WHERE id = 'ca-op-1'")
             .execute(&pool)
             .await?;
-        sqlx::query(&bind_sql(pod_2)).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(bind_sql(pod_2))).execute(&pool).await?;
         let handed: (String, Option<String>, bool) = sqlx::query_as(
             "SELECT pod_uid, key_pod_uid, hibernated_at IS NULL FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
         )
@@ -403,8 +408,8 @@ async fn checkpoint_restore_interception_ca_parks_hands_off_mismatches_and_rolls
         anyhow::ensure!(after_fail == 0, "failed restore must clear parked CA");
 
         // 3. Mismatched ca_cert_sha256: releasing POD_3 deletes the CA immediately (never parks).
-        sqlx::query(&ca_sql(pod_3, "30bb")).execute(&pool).await?;
-        sqlx::query(&bind_sql(pod_3)).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ca_sql(pod_3, "30bb"))).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(bind_sql(pod_3))).execute(&pool).await?;
         sqlx::raw_sql(
             "INSERT INTO environment_restore_operations(id,environment_id,org_id,checkpoint_id,requested_by,state,previous_state,operation_generation) \
              VALUES ('ca-op-mismatch','ca-restore-env','ca-restore-org','ca-ckpt-match','credential-user-a','stopping','running',4);",
@@ -442,8 +447,8 @@ async fn checkpoint_restore_interception_ca_parks_hands_off_mismatches_and_rolls
         )
         .execute(&pool)
         .await?;
-        sqlx::query(&ca_sql(pod_hib, "30cc")).execute(&pool).await?;
-        sqlx::query(&bind_sql(pod_hib)).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ca_sql(pod_hib, "30cc"))).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(bind_sql(pod_hib))).execute(&pool).await?;
         sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
             .bind(pod_hib)
             .execute(&pool)
@@ -457,7 +462,7 @@ async fn checkpoint_restore_interception_ca_parks_hands_off_mismatches_and_rolls
         .execute(&pool)
         .await?;
         // Staged Pod binds without pre-existing CA -> ELSE branch: no handoff, CA_hib preserved.
-        sqlx::query(&bind_sql(pod_4)).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(bind_sql(pod_4))).execute(&pool).await?;
         let hib_row: (String, bool) = sqlx::query_as(
             "SELECT pod_uid, hibernated_at IS NOT NULL FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
         )
@@ -474,8 +479,8 @@ async fn checkpoint_restore_interception_ca_parks_hands_off_mismatches_and_rolls
             .await?;
         // Even if the staged Pod already minted its own CA before binding (branch 1) and
         // then rolls back, CA_hib must stay untouched and only the staged CA is deleted.
-        sqlx::query(&ca_sql(pod_staged_2, "30dd")).execute(&pool).await?;
-        sqlx::query(&bind_sql(pod_staged_2)).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ca_sql(pod_staged_2, "30dd"))).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(bind_sql(pod_staged_2))).execute(&pool).await?;
         sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
             .bind(pod_staged_2)
             .execute(&pool)

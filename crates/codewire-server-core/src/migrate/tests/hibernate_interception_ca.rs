@@ -33,7 +33,7 @@ fn through(version: i64) -> sqlx::migrate::Migrator {
 }
 
 async fn refused(pool: &PgPool, sql: &str) -> Option<String> {
-    match sqlx::query(sql).execute(pool).await {
+    match sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await {
         Ok(_) => None,
         Err(sqlx::Error::Database(error)) => Some(error.code().unwrap_or_default().into_owned()),
         Err(error) => Some(error.to_string()),
@@ -109,8 +109,8 @@ async fn hibernate_interception_ca_upgrade_parks_hands_off_and_rolls_back() -> a
         anyhow::ensure!(refused(&pool, &forged_key).await.as_deref() == Some("42501"));
 
         // 1. Hibernate cycle 1: POD_1 -> park -> POD_2.
-        sqlx::query(&ca(POD_1, "30aa")).execute(&pool).await?;
-        sqlx::query(&binding(POD_1, "hib-ca-env")).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ca(POD_1, "30aa"))).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(binding(POD_1, "hib-ca-env"))).execute(&pool).await?;
 
         // Direct UPDATE to park or rebind is refused outside triggers.
         anyhow::ensure!(
@@ -163,7 +163,7 @@ async fn hibernate_interception_ca_upgrade_parks_hands_off_and_rolls_back() -> a
         )
         .execute(&pool)
         .await?;
-        sqlx::query(&binding(POD_2, "hib-ca-env")).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(binding(POD_2, "hib-ca-env"))).execute(&pool).await?;
         let handed_off: (String, Option<String>, bool, Vec<u8>) = sqlx::query_as(
             "SELECT pod_uid, key_pod_uid, hibernated_at IS NOT NULL, certificate_der \
              FROM platform_interception_cas WHERE environment_id = 'hib-ca-env'",
@@ -211,7 +211,7 @@ async fn hibernate_interception_ca_upgrade_parks_hands_off_and_rolls_back() -> a
         )
         .execute(&pool)
         .await?;
-        sqlx::query(&binding(POD_3, "hib-ca-env")).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(binding(POD_3, "hib-ca-env"))).execute(&pool).await?;
         let second_handoff: (String, Option<String>, bool) = sqlx::query_as(
             "SELECT pod_uid, key_pod_uid, hibernated_at IS NOT NULL \
              FROM platform_interception_cas WHERE environment_id = 'hib-ca-env'",
@@ -256,8 +256,8 @@ async fn hibernate_interception_ca_upgrade_parks_hands_off_and_rolls_back() -> a
         anyhow::ensure!(remaining == 0);
 
         // 4. Plain stop deletes immediately on release (never parks).
-        sqlx::query(&ca(POD_4, "30bb")).execute(&pool).await?;
-        sqlx::query(&binding(POD_4, "hib-ca-plain")).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(ca(POD_4, "30bb"))).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(binding(POD_4, "hib-ca-plain"))).execute(&pool).await?;
         sqlx::query(
             "UPDATE environments SET state = 'stopping', desired_state = 'stopped', \
              stop_reason = 'user' WHERE id = 'hib-ca-plain'",

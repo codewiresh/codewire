@@ -53,9 +53,9 @@ async fn outbox(
     .await
     .map_err(constraint)?;
     if let Some(update) = update {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE org_invitation_emails SET {update} WHERE invitation_id = $1"
-        ))
+        )))
         .bind(invitation)
         .execute(&mut *tx)
         .await
