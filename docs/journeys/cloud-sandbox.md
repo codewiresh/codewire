@@ -43,6 +43,7 @@ Updated 2026-12-08.
 | `sandbox-amp` | cw-integrations | partly observed 2026-12-06 (#5037), and on an isolated local Linux VM (`cw` v0.4.51); repeat `amp update` (#6554) and signed-in LLM turn not yet observed | not yet observed |
 | `sandbox-amp-orb` | cw-integrations | not yet observed | not yet observed |
 | `sandbox-claude-runner` | cw-integrations | partly observed 2026-12-06 (#5042, Dev `6435ddca96`, `cw` v0.4.51): egress policy, metadata block, `hooks/spawn-runner` create/cp/detach/idempotency/auto-`cw rm`, `--no-profile` vs `selected_credential_only` refusal, and host orchestrator hook discovery verified; live Anthropic-queued session requires an owner self-hosted environment key (`ccr:pool_id`) | not yet observed |
+| `sandbox-pid-ceiling-and-replacement-fuse` | cw-hosted-runtime | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -2130,4 +2131,30 @@ Issue: #5042. Tutorial:
   - Not yet observed: live Anthropic-queued session end-to-end (requires an
     owner Anthropic Team/Enterprise self-hosted environment key with
     `ccr:pool_id`), and Production.
+
+## `sandbox-pid-ceiling-and-replacement-fuse`: guest PID ceiling and outer replacement fuse
+
+Proves the hosted half of `#5384` (`docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md`,
+"Guest PID ceiling and outer Pod replacement fuse"):
+
+- **Guest PID ceiling (guard):** in a fresh hosted `standard` Sandbox (and
+  `confidential` when SEV-SNP provisioning is available), run a bounded fork
+  burst (e.g. attempting 8,192 sleeping children). The workload receives
+  `EAGAIN` before guest services starve; `pids.events` records the denial; the
+  hosted Pod UID stays unchanged and `Ready`; and the persistent workspace
+  remains intact.
+- **Outer Pod replacement fuse (boundary against churn):** trigger a first
+  unrequested terminal-Pod or runtime-replacement failure after the Sandbox has
+  been running past the crash-recovery minimum; confirm orchestration replaces
+  the Pod once and recovers `state=running` with `restarted_at` and
+  `restart_cause` recorded. Within 10 minutes of that recovery, trigger a
+  second unrequested terminal-Pod failure; confirm the environment pauses
+  durably in `state=error` (`desired_state=stopped`,
+  `error_code=sandbox_replacement_fuse`) with no third replacement occurring
+  across subsequent liveness/stuck-environment sweeps. Then run explicit
+  `cw start`; confirm the fuse resets (`restarted_at=null`, `error_code=null`)
+  and the environment recovers to `state=running` with its workspace intact.
+- **Observed:**
+  - Not yet observed on Dev or Production.
+
 

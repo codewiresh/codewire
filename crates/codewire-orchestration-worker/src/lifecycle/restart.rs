@@ -249,6 +249,44 @@ impl PgLifecycleStore {
         Ok(rows > 0)
     }
 
+    /// Trips the outer Pod replacement fuse (#5384): durably pauses the
+    /// environment in `state = error` with `desired_state = stopped` so no
+    /// automatic replacement or stuck-state sweep restarts it until an
+    /// explicit `cw start` resets the fuse.
+    pub(super) async fn trip_replacement_fuse_now(&self, env_id: &str) -> anyhow::Result<bool> {
+        let rows = self
+            .exec_logged(
+                env_id,
+                sqlx::query(
+                    r#"UPDATE environments
+                       SET state = 'error',
+                           desired_state = 'stopped',
+                           error_code = $1,
+                           error_reason = $2,
+                           restart_pending_cause = NULL,
+                           state_changed_at = NOW()
+                       WHERE id = $3 AND state = 'running'"#,
+                )
+                .bind(SANDBOX_REPLACEMENT_FUSE_ERROR_CODE)
+                .bind(SANDBOX_REPLACEMENT_FUSE_MESSAGE)
+                .bind(env_id),
+                LogEntry {
+                    phase: "lifecycle_error",
+                    status: "failed",
+                    message: SANDBOX_REPLACEMENT_FUSE_MESSAGE.to_string(),
+                    metadata: serde_json::json!({
+                        "kind": SANDBOX_REPLACEMENT_FUSE_ERROR_CODE,
+                        "code": SANDBOX_REPLACEMENT_FUSE_ERROR_CODE,
+                        "from": ["running"],
+                        "state": "error",
+                        "desired_state": "stopped",
+                    }),
+                },
+            )
+            .await?;
+        Ok(rows > 0)
+    }
+
     pub(super) async fn mark_sandbox_replacing_now(&self, env_id: &str) -> anyhow::Result<bool> {
         let rows = self
             .exec_logged(

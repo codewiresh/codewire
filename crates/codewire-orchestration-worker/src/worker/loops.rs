@@ -789,6 +789,7 @@ pub(super) async fn stuck_environment_ids(
               AND GREATEST(e.state_changed_at, COALESCE(log_activity.last_activity_at, e.state_changed_at)) < NOW() - ($2 * INTERVAL '1 second')
               AND e.state NOT IN ('destroyed', 'build_failed')
               AND (e.state != 'error' OR e.retry_count < 3)
+              AND COALESCE(e.error_code, '') != 'sandbox_replacement_fuse'
               AND NOT (e.state = 'running' AND e.desired_state = 'started'
                        AND e.suspended_at IS NOT NULL)
               AND NOT EXISTS (
@@ -1090,6 +1091,8 @@ pub(super) struct LivenessRow {
     pub(super) desired_state: String,
     pub(super) operation_generation: i64,
     pub(super) state_changed_at: chrono::DateTime<chrono::Utc>,
+    pub(super) restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) restart_cause: Option<String>,
     pub(super) namespace: String,
     pub(super) claim_name: String,
     pub(super) pod_name: String,
@@ -1169,6 +1172,7 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
     let mut rows = Vec::new();
     for row in sqlx::query(
         r#"SELECT e.id, e.state, e.desired_state, e.state_changed_at,
+                  e.restarted_at, e.restart_cause,
                   e.environment_operation_generation,
                   COALESCE(b.namespace, '') AS namespace,
                   COALESCE(b.sandbox_claim_name, '') AS claim_name,
@@ -1212,6 +1216,8 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
                 .try_get("environment_operation_generation")
                 .unwrap_or_default(),
             state_changed_at: state_changed_at.and_utc(),
+            restarted_at: row.try_get("restarted_at").unwrap_or(None),
+            restart_cause: row.try_get("restart_cause").unwrap_or(None),
             namespace: row.try_get("namespace").unwrap_or_default(),
             claim_name: row.try_get("claim_name").unwrap_or_default(),
             pod_name: row.try_get("pod_name").unwrap_or_default(),
@@ -1305,12 +1311,18 @@ pub(super) async fn observe_sandbox_liveness(
     // daemon repair deletes a running sandbox's Pod on purpose, and it holds
     // the runtime-mutation lease; resize replaces it only while `resizing`,
     // and create and start never while `running`.
-    if row.state == "running"
-        && probe.pod_deleting_at.is_some()
-        && !row.runtime_mutation_active
-        && mark_sandbox_replacing(pool, row, "workspace Pod is being deleted").await
-    {
-        return Some("workspace runtime is being replaced");
+    if row.state == "running" && probe.pod_deleting_at.is_some() && !row.runtime_mutation_active {
+        if crate::lifecycle::replacement_fuse_active(
+            row.restarted_at,
+            row.restart_cause.as_deref(),
+            now,
+        ) {
+            trip_sandbox_replacement_fuse(pool, row, "workspace Pod is being deleted").await;
+            return None;
+        }
+        if mark_sandbox_replacing(pool, row, "workspace Pod is being deleted").await {
+            return Some("workspace runtime is being replaced");
+        }
     }
 
     if running_pod_is_leaving(now, row, &probe) {
@@ -1327,24 +1339,54 @@ pub(super) async fn observe_sandbox_liveness(
         // The bound Pod is gone or replaced, so no runtime serves it until the
         // start brings the replacement up (#4311). A changed address on the
         // same Pod loses nothing and stays running.
-        if running_pod_replaced(row, &probe)
-            && !row.runtime_mutation_active
-            && mark_sandbox_replacing(pool, row, "workspace Pod was replaced").await
-        {
-            return Some("workspace runtime is being replaced");
+        if running_pod_replaced(row, &probe) && !row.runtime_mutation_active {
+            if crate::lifecycle::replacement_fuse_active(
+                row.restarted_at,
+                row.restart_cause.as_deref(),
+                now,
+            ) {
+                trip_sandbox_replacement_fuse(pool, row, "workspace Pod was replaced").await;
+                return None;
+            }
+            if mark_sandbox_replacing(pool, row, "workspace Pod was replaced").await {
+                return Some("workspace runtime is being replaced");
+            }
         }
         return Some("workspace Pod runtime identity is not current");
     }
 
     if let Some(reason) = sandbox_liveness_reason(now, row, &probe) {
         if sandbox_pod_failed_on_its_node(row, &probe) {
+            if crate::lifecycle::replacement_fuse_active(
+                row.restarted_at,
+                row.restart_cause.as_deref(),
+                now,
+            ) {
+                trip_sandbox_replacement_fuse(pool, row, &reason).await;
+                return None;
+            }
             // The user is told it is restarting, and the volume is still
             // there, so start now rather than at the next sweep.
             if mark_sandbox_stopped(pool, row, &reason).await && crash_recovery_due(now, row) {
                 return Some("sandbox stopped unexpectedly");
             }
         } else {
-            mark_sandbox_env_error(pool, row, &reason, running_failure_cause(&probe)).await;
+            let cause = running_failure_cause(&probe);
+            if row.state == "running"
+                && matches!(
+                    cause,
+                    RestartCause::PodFailed | RestartCause::RuntimeReplaced
+                )
+                && crate::lifecycle::replacement_fuse_active(
+                    row.restarted_at,
+                    row.restart_cause.as_deref(),
+                    now,
+                )
+            {
+                trip_sandbox_replacement_fuse(pool, row, &reason).await;
+            } else {
+                mark_sandbox_env_error(pool, row, &reason, cause).await;
+            }
         }
         return None;
     }
@@ -1602,6 +1644,43 @@ async fn sync_sandbox_backend_pod_info(pool: &PgPool, row: &LivenessRow, probe: 
     }
 }
 
+/// Trips the outer Pod replacement fuse (#5384) when a running sandbox suffers
+/// a second unrequested terminal-Pod or runtime-replacement failure within 10
+/// minutes.
+async fn trip_sandbox_replacement_fuse(pool: &PgPool, row: &LivenessRow, reason: &str) -> bool {
+    let authority = match ActivityAuthority::capture_required(
+        pool,
+        &row.id,
+        &row.desired_state,
+        row.operation_generation,
+    )
+    .await
+    {
+        Ok(authority) => authority,
+        Err(error) if is_authority_lost(&error) => return false,
+        Err(error) => {
+            tracing::error!(environment_id = row.id, error = %error, "sandbox liveness: capture replacement-fuse authority failed");
+            return false;
+        }
+    };
+    let svc = Service::<PgLifecycleStore>::for_activity(pool.clone(), authority);
+    match svc.trip_replacement_fuse(&row.id).await {
+        Err(e) => {
+            tracing::error!(environment_id = row.id, error = %e, "sandbox liveness: trip replacement fuse failed");
+            false
+        }
+        Ok(true) => {
+            tracing::warn!(
+                environment_id = row.id,
+                reason,
+                "sandbox liveness: replacement fuse tripped; sandbox paused until explicit start"
+            );
+            true
+        }
+        Ok(false) => false,
+    }
+}
+
 /// The internal reason stays in the worker's log; the user gets the plain message.
 /// Returns whether this call marked it.
 async fn mark_sandbox_stopped(pool: &PgPool, row: &LivenessRow, reason: &str) -> bool {
@@ -1746,6 +1825,8 @@ mod tests {
             desired_state: "started".into(),
             operation_generation: 1,
             state_changed_at: chrono::Utc::now() - chrono::Duration::seconds(age_secs),
+            restarted_at: None,
+            restart_cause: None,
             namespace: "ns".into(),
             claim_name: String::new(),
             pod_name: "p".into(),

@@ -914,8 +914,11 @@ on v0.4.22, in a 2 vCPU, 4 GiB VM, a program that forked sleeping children
 had about 6,400 alive when `cw exec` stopped answering, and the VM turned
 `error` (`guest_shutdown`). `cw --local restart` recovered it and the
 workspace survived. The journey step is `local-vm-fork-burst` in
-`docs/journeys/local-vm-limits.md`. Hosted Kata guest PID ceilings and the
-outer Pod replacement fuse in #5384 are tracked separately.
+`docs/journeys/local-vm-limits.md`. Hosted `standard` and `confidential`
+`pod-runtime` VMs enforce the same guest ceilings via
+`codewire-vmm-guest-probe` (legacy Kata `commodity` is retired, #7506); see
+`docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md`, "Guest PID ceiling and outer
+Pod replacement fuse", for hosted behavior and the outer replacement fuse.
 
 ## Troubleshooting
 

@@ -7,7 +7,8 @@ use sqlx::PgPool;
 
 use crate::lease_owner::INCARNATION_GRACE;
 use crate::lifecycle::{
-    PgLifecycleStore, RestartCause, SANDBOX_REPLACING_ERROR_CODE, SANDBOX_REPLACING_MESSAGE,
+    PgLifecycleStore, RestartCause, SANDBOX_REPLACEMENT_FUSE_ERROR_CODE,
+    SANDBOX_REPLACEMENT_FUSE_MESSAGE, SANDBOX_REPLACING_ERROR_CODE, SANDBOX_REPLACING_MESSAGE,
     SANDBOX_RESTARTED_ERROR_CODE, SANDBOX_STOPPED_ERROR_CODE, SANDBOX_STOPPED_MESSAGE, Service,
     StartQuota,
 };
@@ -16,7 +17,9 @@ use crate::runtime::RuntimeProbe;
 use crate::runtime::fake::FakeRuntimeDriver;
 use crate::test_database_support::TestDatabase;
 use crate::worker::abandoned_leases::{AbandonedLeases, OwnerlessLeases};
-use crate::worker::loops::{LivenessRow, observe_sandbox_liveness, sandbox_liveness_rows};
+use crate::worker::loops::{
+    LivenessRow, observe_sandbox_liveness, sandbox_liveness_rows, stuck_environment_ids,
+};
 
 const CREATOR: &str = "stopped-creator";
 const ORGANIZATION: &str = "stopped-organization";
@@ -230,6 +233,8 @@ fn liveness_row(generation: i64, running_for: chrono::Duration) -> LivenessRow {
         desired_state: "started".into(),
         operation_generation: generation,
         state_changed_at: chrono::Utc::now() - running_for,
+        restarted_at: None,
+        restart_cause: None,
         namespace: "stopped-sandboxes".into(),
         claim_name: String::new(),
         pod_name: "sandbox-stopped".into(),
@@ -2033,6 +2038,146 @@ async fn db_direct_warm_node_lost_and_unleased_rebind_record_restart_causes() ->
         let notices = queued_restart_notices(pool).await?;
         let causes: Vec<&str> = notices.iter().map(|n| n.cause.as_str()).collect();
         ensure!(causes == ["node_lost", "runtime_replaced"], "{notices:?}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Proves the outer Pod replacement fuse (#5384):
+/// 1. First unrequested terminal-Pod failure recovers and records `restarted_at` + `pod_failed`.
+/// 2. Second terminal-Pod failure within 10 minutes trips `sandbox_replacement_fuse`
+///    (`state = 'error'`, `desired_state = 'stopped'`) and returns no automatic recovery.
+/// 3. `stuck_environment_ids` never re-enqueues a fuse-paused environment.
+/// 4. Explicit `cw start` (`reset_for_retry`) resets the fuse (`state = 'pending'`,
+///    `desired_state = 'started'`, `restarted_at = NULL`, `restart_cause = NULL`,
+///    `error_code = NULL`, `retry_count = 0`).
+#[tokio::test]
+#[ignore = "requires CODEWIRE_TEST_DATABASE_URL"]
+async fn db_replacement_fuse_trips_on_second_failure_and_resets_on_explicit_start() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let op_gen = generation(pool).await?;
+        sqlx::query(
+            "INSERT INTO sandbox_environment_backend(environment_id, namespace) \
+             VALUES ($1, 'stopped-sandboxes')",
+        )
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+        let svc = Service::for_pool(pool.clone());
+        let failed = runtime_reporting(false, "PodFailed", "Failed");
+        let now = chrono::Utc::now();
+
+        // 1. First failure after >=60s uptime: allowed to recover once.
+        let mut first_row = liveness_row(op_gen, chrono::Duration::seconds(120));
+        first_row.restarted_at = None;
+        first_row.restart_cause = None;
+        let reason = observe_sandbox_liveness(pool, &failed, now, &first_row).await;
+        ensure!(
+            reason == Some("sandbox stopped unexpectedly"),
+            "first terminal pod should trigger recovery: {reason:?}"
+        );
+        // Simulate first replacement recovering to `running`.
+        set_state(pool, "starting").await?;
+        svc.complete_start(ENVIRONMENT).await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(
+            restart(pool).await? == (true, Some("pod_failed".into())),
+            "first recovery must record restarted_at and pod_failed"
+        );
+
+        // 2. Second failure within 10 minutes: trips replacement fuse durably.
+        let rows = sandbox_liveness_rows(pool).await?;
+        ensure!(rows.len() == 1, "expected 1 running liveness row");
+        ensure!(rows[0].restarted_at.is_some());
+        ensure!(rows[0].restart_cause.as_deref() == Some("pod_failed"));
+        let second_reason =
+            observe_sandbox_liveness(pool, &failed, chrono::Utc::now(), &rows[0]).await;
+        ensure!(
+            second_reason.is_none(),
+            "second terminal pod within 10 minutes must not enqueue replacement: {second_reason:?}"
+        );
+
+        let (state, desired, code, msg): (String, String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT state, desired_state, error_code, error_reason FROM environments WHERE id = $1",
+            )
+            .bind(ENVIRONMENT)
+            .fetch_one(pool)
+            .await?;
+        ensure!(state == "error", "expected error state, got {state}");
+        ensure!(desired == "stopped", "expected desired_state=stopped, got {desired}");
+        ensure!(
+            code.as_deref() == Some(SANDBOX_REPLACEMENT_FUSE_ERROR_CODE),
+            "unexpected error_code: {code:?}"
+        );
+        ensure!(
+            msg.as_deref() == Some(SANDBOX_REPLACEMENT_FUSE_MESSAGE),
+            "unexpected error_reason: {msg:?}"
+        );
+
+        // 3. Even after state_changed_at ages past the stuck window, sweep never retries it.
+        sqlx::query(
+            "UPDATE environments SET state_changed_at = NOW() - INTERVAL '30 minutes' WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+        let stuck = stuck_environment_ids(pool).await?;
+        ensure!(
+            !stuck.iter().any(|(id, _)| id == ENVIRONMENT),
+            "fuse-paused environment must never be retried by stuck sweep: {stuck:?}"
+        );
+
+        // 4. Explicit `cw start` (`reset_for_retry`) resets the fuse and allows recovery.
+        #[derive(sqlx::FromRow)]
+        struct FuseResetRow {
+            state: String,
+            desired_state: String,
+            error_code: Option<String>,
+            restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+            restart_cause: Option<String>,
+            retry_count: i32,
+        }
+        svc.reset_for_retry(ENVIRONMENT).await?;
+        let reset: FuseResetRow = sqlx::query_as(
+            "SELECT state, desired_state, error_code, restarted_at, restart_cause, retry_count \
+             FROM environments WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .fetch_one(pool)
+        .await?;
+        ensure!(
+            reset.state == "pending",
+            "expected pending after reset, got {}",
+            reset.state
+        );
+        ensure!(
+            reset.desired_state == "started",
+            "expected desired_state=started, got {}",
+            reset.desired_state
+        );
+        ensure!(
+            reset.error_code.is_none(),
+            "expected cleared error_code, got {:?}",
+            reset.error_code
+        );
+        ensure!(
+            reset.restarted_at.is_none(),
+            "expected cleared restarted_at"
+        );
+        ensure!(
+            reset.restart_cause.is_none(),
+            "expected cleared restart_cause"
+        );
+        ensure!(
+            reset.retry_count == 0,
+            "expected retry_count reset to 0, got {}",
+            reset.retry_count
+        );
         Ok(())
     }
     .await;

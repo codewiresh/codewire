@@ -571,6 +571,47 @@ image it pins.
   after that. The delivery's check of the disk's signature replaced the
   hosted policy's waivers, and no waiver remains.
 
+### Guest PID ceiling and outer Pod replacement fuse
+
+Every hosted VM running `pod-runtime` (`standard` and `confidential`) boots
+`codewire-vmm-guest-probe`, which enforces the same guest workload process
+ceilings as local VMs (`docs/dev/LINUX-LOCAL-VMS.md`, "Processes", `#5384`):
+
+- `/workload/pids.max = 4096` across the workspace, `dockerd`, and all nested
+  Docker containers;
+- `/workload/docker/pids.max = 1536` across nested Docker containers so a
+  fork-bursting container leaves the workspace headroom to stop it;
+- Codewire's own guest services (PID 1, the daemon, the network agent, and the
+  progress server) run outside `/workload` so a runaway workload receives
+  `EAGAIN` without starving guest management or forcing Pod replacement.
+
+Inside-guest PID limits are a **guard** against runaway workloads, not a
+security boundary against a tenant who runs privileged nested containers inside
+their own VM: a privileged nested container can mount the guest cgroup
+hierarchy and raise or bypass guest limits. The security boundary that protects
+the node and neighbouring Sandboxes is outside the guest: the Cloud Hypervisor
+VM (bounded vCPU, memory, and guest kernel) inside an unprivileged container
+with host-side cgroup limits that nothing in the guest can reach.
+
+Outside the Pod, orchestration enforces a **replacement fuse** persisted in
+environment state (`#5384`) so repeated tenant-induced guest deaths or
+readiness-probe failures cannot churn Pods indefinitely:
+
+- At most **one** unrequested terminal-Pod or runtime-replacement recovery
+  (`restart_cause` in `pod_failed`, `runtime_replaced`) is allowed per
+  environment within a rolling **10-minute** window.
+- A second unrequested failure within 10 minutes of the first recovery pauses
+  the environment in `state = error` with `desired_state = stopped` and
+  `error_code = sandbox_replacement_fuse`. Automatic recovery sweeps never
+  restart a fuse-paused environment, so no third replacement occurs.
+- Platform-driven restarts (`node_lost`, `configuration_changed`) do not trip
+  the fuse.
+- An explicit `cw start` (or dashboard Start) clears `sandbox_replacement_fuse`
+  and resets the fuse window so the environment recovers cleanly.
+
+The acceptance steps are `sandbox-pid-ceiling-and-replacement-fuse` in
+`docs/journeys/cloud-sandbox.md`.
+
 ## The `gvisor` profile
 
 Target, not shipped (`#6935`). The `gvisor` profile backs the opt-in,

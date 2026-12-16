@@ -44,7 +44,7 @@ use super::{
     await_reconcile_or_cancel, hibernate, is_lifecycle_control_loss, observe_resume_stage,
     record_environment_error, stage_meta, start_runtime_is_ready,
 };
-use crate::lifecycle::{PgLifecycleStore, RestartCause, Service};
+use crate::lifecycle::{PgLifecycleStore, RestartCause, Service, replacement_fuse_active};
 use crate::runtime::kubernetes::observation::member_facts;
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::{
@@ -410,6 +410,16 @@ pub(super) async fn try_reconcile_direct_running(
             if is_lifecycle_control_loss(&error) {
                 return Err(error);
             }
+            if environment_replacement_fuse_active(&ctx.pool, &env.id).await? {
+                if svc.trip_replacement_fuse(&env.id).await? {
+                    tracing::warn!(
+                        environment_id = env.id,
+                        error = %error,
+                        "direct runtime reconcile: replacement fuse tripped on recovery timeout"
+                    );
+                }
+                return Ok(true);
+            }
             svc.mark_running_failed(
                 &env.id,
                 &format!("environment runtime reconciliation failed: {error:#}"),
@@ -419,6 +429,23 @@ pub(super) async fn try_reconcile_direct_running(
             Ok(true)
         }
     }
+}
+
+/// Checks whether the environment's outer Pod replacement fuse is armed
+/// (an unrequested `pod_failed` or `runtime_replaced` recovery already
+/// happened within the rolling 10-minute window, #5384).
+async fn environment_replacement_fuse_active(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+) -> anyhow::Result<bool> {
+    let row: Option<(Option<chrono::DateTime<chrono::Utc>>, Option<String>)> =
+        sqlx::query_as("SELECT restarted_at, restart_cause FROM environments WHERE id = $1")
+            .bind(env_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.is_some_and(|(restarted_at, restart_cause)| {
+        replacement_fuse_active(restarted_at, restart_cause.as_deref(), chrono::Utc::now())
+    }))
 }
 
 /// Reconcile a `running` direct warm-Pod environment whose desired state is
@@ -484,14 +511,37 @@ pub(crate) async fn reconcile_direct_running_runtime(
             Ok(DirectRunningOutcome::Continue)
         }
         DirectRunningProbeAction::PodFailed => {
-            // Read `state_changed_at` before `mark_sandbox_stopped` overwrites it.
-            let state_changed_at: Option<chrono::NaiveDateTime> =
-                sqlx::query_scalar("SELECT state_changed_at FROM environments WHERE id = $1")
-                    .bind(&env.id)
-                    .fetch_optional(pool)
-                    .await?;
-            let recover_now = state_changed_at.is_some_and(|changed| {
-                chrono::Utc::now() - changed.and_utc()
+            // Read `state_changed_at` and replacement-fuse state before
+            // `mark_sandbox_stopped` or `trip_replacement_fuse` overwrites it.
+            let state_row: Option<(
+                chrono::NaiveDateTime,
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<String>,
+            )> = sqlx::query_as(
+                "SELECT state_changed_at, restarted_at, restart_cause FROM environments WHERE id = $1",
+            )
+            .bind(&env.id)
+            .fetch_optional(pool)
+            .await?;
+            let now = chrono::Utc::now();
+            if state_row
+                .as_ref()
+                .is_some_and(|(_, restarted_at, restart_cause)| {
+                    replacement_fuse_active(*restarted_at, restart_cause.as_deref(), now)
+                })
+            {
+                if svc.trip_replacement_fuse(&env.id).await? {
+                    tracing::warn!(
+                        environment_id = env.id,
+                        pod_phase = probe.pod_phase,
+                        claim_reason = probe.claim_reason,
+                        "direct runtime reconcile: replacement fuse tripped on repeated pod failure"
+                    );
+                }
+                return Ok(DirectRunningOutcome::Continue);
+            }
+            let recover_now = state_row.is_some_and(|(changed, _, _)| {
+                now - changed.and_utc()
                     >= chrono::Duration::from_std(CRASH_RECOVERY_MIN_RUNNING).unwrap()
             });
             if !svc.mark_sandbox_stopped(&env.id).await? {
@@ -516,6 +566,16 @@ pub(crate) async fn reconcile_direct_running_runtime(
             }
         }
         DirectRunningProbeAction::RuntimeReplaced => {
+            if environment_replacement_fuse_active(pool, &env.id).await? {
+                if svc.trip_replacement_fuse(&env.id).await? {
+                    tracing::warn!(
+                        environment_id = env.id,
+                        pod_exists = probe.pod_exists,
+                        "direct runtime reconcile: replacement fuse tripped on repeated runtime replacement"
+                    );
+                }
+                return Ok(DirectRunningOutcome::Continue);
+            }
             if !svc.mark_sandbox_replacing(&env.id).await? {
                 return Ok(DirectRunningOutcome::Continue);
             }

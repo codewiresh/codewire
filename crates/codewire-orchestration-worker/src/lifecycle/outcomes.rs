@@ -18,6 +18,39 @@ pub const SANDBOX_REPLACING_MESSAGE: &str = "This sandbox's runtime is being rep
 /// next start or stop: nothing else would tell its user their processes went.
 pub const SANDBOX_RESTARTED_ERROR_CODE: &str = "sandbox_restarted";
 
+/// `environments.error_code` of a sandbox whose outer Pod replacement fuse
+/// tripped after repeated unrequested terminal-Pod or runtime-replacement
+/// failures within [`REPLACEMENT_FUSE_WINDOW`] (#5384).
+pub const SANDBOX_REPLACEMENT_FUSE_ERROR_CODE: &str = "sandbox_replacement_fuse";
+/// The user's message for [`SANDBOX_REPLACEMENT_FUSE_ERROR_CODE`].
+pub const SANDBOX_REPLACEMENT_FUSE_MESSAGE: &str = "This sandbox stopped repeatedly within 10 minutes and was paused to prevent restart loops. Its files are safe; start it explicitly to reset and continue.";
+/// Rolling window during which at most one unrequested terminal-Pod or
+/// runtime-replacement recovery is permitted before the replacement fuse
+/// pauses automatic recovery (#5384).
+pub const REPLACEMENT_FUSE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Returns `true` when the environment has already undergone an unrequested
+/// terminal-Pod or runtime-replacement recovery within
+/// [`REPLACEMENT_FUSE_WINDOW`], so a second failure must trip the replacement
+/// fuse instead of replacing the Pod again (#5384).
+///
+/// Platform-driven restarts (`node_lost`, `configuration_changed`) do not arm
+/// the fuse.
+pub fn replacement_fuse_active(
+    restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+    restart_cause: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(restarted_at) = restarted_at else {
+        return false;
+    };
+    if !matches!(restart_cause, Some("pod_failed" | "runtime_replaced")) {
+        return false;
+    }
+    let window = chrono::Duration::from_std(REPLACEMENT_FUSE_WINDOW).expect("10 minutes fits");
+    now - restarted_at < window
+}
+
 /// `environments.error_code` of a create or start the cluster had no room for.
 pub const NO_CAPACITY_ERROR_CODE: &str = "no_capacity";
 
@@ -300,6 +333,36 @@ mod tests {
             expired,
             now,
         ));
+    }
+
+    #[test]
+    fn replacement_fuse_arms_only_for_unrequested_replacements_within_window() {
+        let now = chrono::Utc::now();
+        let recent = now - chrono::Duration::seconds(60);
+        let just_before_expiry = now - chrono::Duration::seconds(599);
+        let at_expiry = now - chrono::Duration::seconds(600);
+
+        // No prior restart -> not armed.
+        assert!(!replacement_fuse_active(None, Some("pod_failed"), now));
+        assert!(!replacement_fuse_active(None, None, now));
+
+        // Unrequested replacement causes inside the 10-minute window arm the fuse.
+        for cause in ["pod_failed", "runtime_replaced"] {
+            assert!(replacement_fuse_active(Some(recent), Some(cause), now));
+            assert!(replacement_fuse_active(
+                Some(just_before_expiry),
+                Some(cause),
+                now
+            ));
+            // At or past the 10-minute window -> expired.
+            assert!(!replacement_fuse_active(Some(at_expiry), Some(cause), now));
+        }
+
+        // Platform-driven causes never arm the fuse.
+        for cause in ["node_lost", "configuration_changed"] {
+            assert!(!replacement_fuse_active(Some(recent), Some(cause), now));
+        }
+        assert!(!replacement_fuse_active(Some(recent), None, now));
     }
 }
 

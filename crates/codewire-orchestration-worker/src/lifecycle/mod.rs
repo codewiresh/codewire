@@ -140,6 +140,10 @@ pub trait LifecycleStore {
         &self,
         env_id: &str,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn trip_replacement_fuse(
+        &self,
+        env_id: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
     fn mark_sandbox_replacing(
         &self,
         env_id: &str,
@@ -303,7 +307,7 @@ impl Service<PgLifecycleStore> {
         .await?;
         let entry = if isolation_tier == "confidential" {
             let changed = sqlx::query(
-                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'node_maintenance', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2 AND state = 'stopped'",
+                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'node_maintenance', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted', 'sandbox_replacement_fuse') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2 AND state = 'stopped'",
             )
             .bind(env_id)
             .bind(org_id)
@@ -320,7 +324,7 @@ impl Service<PgLifecycleStore> {
             }
         } else {
             let changed = sqlx::query(
-                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'node_maintenance', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2",
+                "UPDATE environments SET desired_state = 'started', stop_reason = NULL, error_reason = CASE WHEN error_code IN ('no_capacity', 'node_maintenance', 'sandbox_stopped', 'sandbox_replacing', 'sandbox_restarted', 'sandbox_replacement_fuse') THEN NULL ELSE error_reason END, error_code = NULL, restarted_at = NULL, restart_cause = NULL, suspended_at = NULL, state_changed_at = NOW() WHERE id = $1 AND org_id = $2",
             )
             .bind(env_id)
             .bind(org_id)
@@ -347,7 +351,12 @@ impl Service<PgLifecycleStore> {
         let mut tx = self.store.pool.begin().await?;
         let changed = sqlx::query(
             r#"UPDATE environments SET state = 'pending', desired_state = 'started', stop_reason = NULL,
-               error_reason = NULL, error_code = NULL, retry_count = retry_count + 1, state_changed_at = NOW()
+               error_reason = NULL, error_code = NULL,
+               restarted_at = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restarted_at END,
+               restart_cause = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restart_cause END,
+               restart_pending_cause = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restart_pending_cause END,
+               retry_count = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN 0 ELSE retry_count + 1 END,
+               state_changed_at = NOW()
                WHERE id = $1 AND org_id = $2 AND state = 'error'"#,
         )
         .bind(env_id)
@@ -531,6 +540,15 @@ impl<S: LifecycleStore> Service<S> {
             .mark_sandbox_stopped(env_id)
             .await
             .map_err(|e| anyhow::anyhow!("mark sandbox stopped: {e:#}"))
+    }
+
+    /// Trips the outer Pod replacement fuse (#5384) after a second unrequested
+    /// terminal-Pod or runtime-replacement failure within 10 minutes.
+    pub async fn trip_replacement_fuse(&self, env_id: &str) -> anyhow::Result<bool> {
+        self.store
+            .trip_replacement_fuse(env_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("trip replacement fuse: {e:#}"))
     }
 
     /// A running sandbox's runtime is being replaced: it is starting again, and
@@ -835,9 +853,10 @@ pub use outcomes::{
     BOUND_HOST_CONFLICT_ERROR_CODE, BOUND_HOST_RESERVED_ERROR_CODE,
     CONTAINER_START_FAILED_ERROR_CODE, FRONT_DOOR_HOSTS_UNSERVED_ERROR_CODE, FailedCreate,
     NO_CAPACITY_ERROR_CODE, NODE_MAINTENANCE_ERROR_CODE, NoCapacityRefusal,
+    REPLACEMENT_FUSE_WINDOW, SANDBOX_REPLACEMENT_FUSE_ERROR_CODE, SANDBOX_REPLACEMENT_FUSE_MESSAGE,
     SANDBOX_REPLACING_ERROR_CODE, SANDBOX_REPLACING_MESSAGE, SANDBOX_RESTARTED_ERROR_CODE,
     SANDBOX_STOPPED_ERROR_CODE, SANDBOX_STOPPED_MESSAGE, TOO_MANY_BOUND_HOSTS_ERROR_CODE,
-    TRANSIENT_SCHEDULING_ERROR_TTL, is_transient_scheduling_error_code,
+    TRANSIENT_SCHEDULING_ERROR_TTL, is_transient_scheduling_error_code, replacement_fuse_active,
     transient_scheduling_error_expired,
 };
 
@@ -988,8 +1007,15 @@ impl LifecycleStore for PgLifecycleStore {
         self.exec_logged(
             env_id,
             sqlx::query(
-                r#"UPDATE environments SET state = 'pending', error_reason = NULL, error_code = NULL,
-                   retry_count = retry_count + 1, state_changed_at = NOW()
+                r#"UPDATE environments SET state = 'pending',
+                   desired_state = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN 'started' ELSE desired_state END,
+                   stop_reason = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE stop_reason END,
+                   error_reason = NULL, error_code = NULL,
+                   restarted_at = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restarted_at END,
+                   restart_cause = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restart_cause END,
+                   restart_pending_cause = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restart_pending_cause END,
+                   retry_count = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN 0 ELSE retry_count + 1 END,
+                   state_changed_at = NOW()
                    WHERE id = $1 AND state = 'error'"#,
             )
             .bind(env_id),
@@ -1378,6 +1404,10 @@ impl LifecycleStore for PgLifecycleStore {
         self.mark_sandbox_stopped_now(env_id).await
     }
 
+    async fn trip_replacement_fuse(&self, env_id: &str) -> anyhow::Result<bool> {
+        self.trip_replacement_fuse_now(env_id).await
+    }
+
     async fn mark_sandbox_replacing(&self, env_id: &str) -> anyhow::Result<bool> {
         self.mark_sandbox_replacing_now(env_id).await
     }
@@ -1690,6 +1720,9 @@ mod tests {
             Ok(true)
         }
         async fn mark_sandbox_stopped(&self, _: &str) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn trip_replacement_fuse(&self, _: &str) -> anyhow::Result<bool> {
             Ok(true)
         }
         async fn mark_sandbox_replacing(&self, _: &str) -> anyhow::Result<bool> {
