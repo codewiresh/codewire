@@ -368,3 +368,36 @@ pub async fn list_stale_leased_slots(
     .await?;
     Ok(rows)
 }
+
+/// List `leased` slots whose owning environment is already absent or
+/// terminally destroyed with external cleanup completed, ordered oldest first
+/// and bounded to `limit`. Used only in local control-plane mode where
+/// `public.environments` lives in the same database as `warm_pool_slots`.
+pub async fn list_destroyed_leased_slots(
+    pool: &PgPool,
+    namespace: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
+    let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
+        r#"SELECT s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
+                  s.pool_revision, s.shape, s.runtime_profile,
+                  s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
+                  s.daemon_parked_at, s.leased_environment_id
+             FROM warm_pool_slots s
+             LEFT JOIN environments e ON e.id = s.leased_environment_id
+            WHERE s.namespace = $1
+              AND s.state = 'leased'
+              AND s.leased_environment_id IS NOT NULL
+              AND (
+                  e.id IS NULL
+                  OR (e.state = 'destroyed' AND e.external_cleanup_completed_at IS NOT NULL)
+              )
+            ORDER BY s.updated_at ASC
+            LIMIT $2"#,
+    )
+    .bind(namespace)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

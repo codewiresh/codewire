@@ -27,7 +27,8 @@ use super::snapshot_prebind::{
 };
 use super::store::{
     DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, delete_slot_row, insert_warming_slot,
-    list_reconciler_slots, list_stale_leased_slots, mark_slot_draining, promote_slot_ready,
+    list_destroyed_leased_slots, list_reconciler_slots, list_stale_leased_slots,
+    mark_slot_draining, promote_slot_ready,
 };
 use super::{DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects};
 use crate::cell_control::{CellControlClient, MAX_EXISTENCE_LOOKUP_IDS};
@@ -44,7 +45,7 @@ use crate::sandbox::template::{RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD,
 use crate::sandbox::warm_pool::{ConfiguredShape, shape_label};
 use crate::sandbox::{
     DIRECT_WARM_CLAIMED_NETWORK_POLICY, DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY,
-    LABEL_ENV_ID,
+    LABEL_ENV_ID, LABEL_TYPE,
 };
 use crate::worker_config::SandboxWorkerCfg;
 
@@ -168,17 +169,22 @@ pub async fn reconcile_once(
         true
     };
 
-    let live_pods: BTreeMap<String, Pod> = all_pods_list
-        .items
-        .into_iter()
-        .filter(|p| {
-            p.metadata
-                .labels
-                .as_ref()
-                .is_some_and(|l| l.contains_key(DIRECT_WARM_POOL_LABEL))
-        })
-        .filter_map(|p| Some((p.metadata.name.clone()?, p)))
-        .collect();
+    let mut live_pods: BTreeMap<String, Pod> = BTreeMap::new();
+    let mut claimed_workspace_pods: Vec<Pod> = Vec::new();
+    for pod in all_pods_list.items {
+        if is_claimed_workspace_pod(&pod) {
+            claimed_workspace_pods.push(pod.clone());
+        }
+        if pod
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(|l| l.contains_key(DIRECT_WARM_POOL_LABEL))
+            && let Some(name) = pod.metadata.name.clone()
+        {
+            live_pods.insert(name, pod);
+        }
+    }
     let live_pvcs: BTreeMap<String, PersistentVolumeClaim> = live_pvcs_list
         .items
         .into_iter()
@@ -385,6 +391,28 @@ pub async fn reconcile_once(
                 );
             }
         }
+    } else {
+        let lookup_limit = i64::try_from(MAX_TEARDOWNS_PER_PASS).unwrap_or(16);
+        match list_destroyed_leased_slots(pool, namespace, lookup_limit).await {
+            Ok(destroyed_slots) => {
+                for slot in destroyed_slots {
+                    tracing::warn!(
+                        slot = %slot.pod_name,
+                        pod_uid = %slot.pod_uid,
+                        environment_id = slot.leased_environment_id.as_deref().unwrap_or(""),
+                        "direct warm pool: tearing down leased slot of destroyed environment"
+                    );
+                    teardown_owned.push(slot);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    namespace,
+                    error = %error,
+                    "direct warm pool: failed to query destroyed leased slots; skipping local slot orphan sweep"
+                );
+            }
+        }
     }
     for slot in teardown_owned.iter().take(MAX_TEARDOWNS_PER_PASS) {
         if teardown_slot(&pods_api, &pvcs_api, pool, slot, &live_pods, &live_pvcs).await? {
@@ -392,7 +420,8 @@ pub async fn reconcile_once(
         }
     }
 
-    // 4. Sweep unrecorded orphan `cw-dpool-*` Pods and PVCs older than grace period.
+    // 4. Sweep unrecorded orphan `cw-dpool-*` Pods and PVCs older than grace period,
+    // and (in local control-plane mode) claimed workspace Pods of destroyed environments.
     let cell_pool_only = cell_control.is_some();
     if sweep_unrecorded_orphans(
         &pods_api,
@@ -406,6 +435,18 @@ pub async fn reconcile_once(
         cell_pool_only,
     )
     .await?
+    {
+        wrote = true;
+    }
+    if !cell_pool_only
+        && sweep_destroyed_environment_pods(
+            &pods_api,
+            pool,
+            &claimed_workspace_pods,
+            &teardown_owned,
+            now,
+        )
+        .await
     {
         wrote = true;
     }
@@ -909,10 +950,25 @@ async fn sweep_unrecorded_orphans(
         (pods, pvcs)
     } else {
         let pods: BTreeSet<String> = sqlx::query_scalar(
-            r#"SELECT pod_uid FROM sandbox_environment_backend
-                WHERE namespace = $1 AND pod_uid IS NOT NULL
+            r#"SELECT b.pod_uid
+                 FROM sandbox_environment_backend b
+                 JOIN environments e ON e.id = b.environment_id
+                WHERE b.namespace = $1
+                  AND b.pod_uid IS NOT NULL
+                  AND NOT (e.state = 'destroyed' AND e.external_cleanup_completed_at IS NOT NULL)
                UNION
-               SELECT pod_uid FROM warm_pool_slots WHERE namespace = $1"#,
+               SELECT s.pod_uid
+                 FROM warm_pool_slots s
+                 LEFT JOIN environments e ON e.id = s.leased_environment_id
+                WHERE s.namespace = $1
+                  AND NOT (
+                      s.state = 'leased'
+                      AND s.leased_environment_id IS NOT NULL
+                      AND (
+                          e.id IS NULL
+                          OR (e.state = 'destroyed' AND e.external_cleanup_completed_at IS NOT NULL)
+                      )
+                  )"#,
         )
         .bind(namespace)
         .fetch_all(pool)
@@ -920,10 +976,25 @@ async fn sweep_unrecorded_orphans(
         .into_iter()
         .collect();
         let pvcs: BTreeSet<String> = sqlx::query_scalar(
-            r#"SELECT workspace_pvc_uid FROM sandbox_environment_backend
-                WHERE namespace = $1 AND workspace_pvc_uid IS NOT NULL
+            r#"SELECT b.workspace_pvc_uid
+                 FROM sandbox_environment_backend b
+                 JOIN environments e ON e.id = b.environment_id
+                WHERE b.namespace = $1
+                  AND b.workspace_pvc_uid IS NOT NULL
+                  AND NOT (e.state = 'destroyed' AND e.external_cleanup_completed_at IS NOT NULL)
                UNION
-               SELECT workspace_pvc_uid FROM warm_pool_slots WHERE namespace = $1
+               SELECT s.workspace_pvc_uid
+                 FROM warm_pool_slots s
+                 LEFT JOIN environments e ON e.id = s.leased_environment_id
+                WHERE s.namespace = $1
+                  AND NOT (
+                      s.state = 'leased'
+                      AND s.leased_environment_id IS NOT NULL
+                      AND (
+                          e.id IS NULL
+                          OR (e.state = 'destroyed' AND e.external_cleanup_completed_at IS NOT NULL)
+                      )
+                  )
                UNION
                SELECT pvc_uid FROM snapshot_standby_pvcs WHERE namespace = $1"#,
         )
@@ -965,6 +1036,151 @@ async fn sweep_unrecorded_orphans(
         wrote = true;
     }
     Ok(wrote)
+}
+
+fn is_claimed_workspace_pod(pod: &Pod) -> bool {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
+    let Some(labels) = pod.metadata.labels.as_ref() else {
+        return false;
+    };
+    let has_env_id = labels
+        .get(LABEL_ENV_ID)
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_env_id {
+        return false;
+    }
+    let is_direct_slot = pod
+        .metadata
+        .name
+        .as_deref()
+        .is_some_and(|n| n.starts_with(DIRECT_SLOT_PREFIX));
+    let is_codewire_workspace = labels
+        .get("app.kubernetes.io/managed-by")
+        .is_some_and(|v| v == "codewire")
+        && labels.get(LABEL_TYPE).is_some_and(|v| v == "workspace");
+    is_direct_slot || is_codewire_workspace
+}
+
+/// Selects claimed workspace Pods whose owning environment is absent or
+/// terminally destroyed with external cleanup completed (i.e. not in
+/// `active_env_ids`). Skips Pods already queued for slot teardown, terminating
+/// Pods, and Pods younger than `UNRECORDED_ORPHAN_GRACE`.
+fn select_destroyed_environment_pods<'a>(
+    claimed_pods: &'a [Pod],
+    skip_pod_uids: &BTreeSet<&str>,
+    active_env_ids: &BTreeSet<String>,
+    now: Timestamp,
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    claimed_pods
+        .iter()
+        .filter_map(|pod| {
+            if !is_claimed_workspace_pod(pod) || !pod_older_than(pod, now, UNRECORDED_ORPHAN_GRACE)
+            {
+                return None;
+            }
+            let name = pod.metadata.name.as_deref()?;
+            let uid = pod.metadata.uid.as_deref()?;
+            if skip_pod_uids.contains(uid) {
+                return None;
+            }
+            let env_id = pod.metadata.labels.as_ref()?.get(LABEL_ENV_ID)?.trim();
+            if env_id.is_empty() || active_env_ids.contains(env_id) {
+                return None;
+            }
+            Some((name, uid, env_id))
+        })
+        .collect()
+}
+
+/// Local control-plane safety net: sweeps claimed workspace Pods whose
+/// `codewire.sh/environment-id` is absent from `environments` or already has
+/// `state = 'destroyed' AND external_cleanup_completed_at IS NOT NULL`.
+/// Fails closed on any database error so active sandboxes are never evicted.
+async fn sweep_destroyed_environment_pods(
+    pods_api: &Api<Pod>,
+    pool: &PgPool,
+    claimed_pods: &[Pod],
+    already_tearing_down: &[WarmPoolSlotRow],
+    now: Timestamp,
+) -> bool {
+    let skip_pod_uids: BTreeSet<&str> = already_tearing_down
+        .iter()
+        .map(|s| s.pod_uid.as_str())
+        .collect();
+    let candidate_env_ids: Vec<String> = claimed_pods
+        .iter()
+        .filter(|pod| {
+            is_claimed_workspace_pod(pod)
+                && pod_older_than(pod, now, UNRECORDED_ORPHAN_GRACE)
+                && pod
+                    .metadata
+                    .uid
+                    .as_deref()
+                    .is_some_and(|uid| !skip_pod_uids.contains(uid))
+        })
+        .filter_map(|pod| {
+            pod.metadata
+                .labels
+                .as_ref()?
+                .get(LABEL_ENV_ID)
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if candidate_env_ids.is_empty() {
+        return false;
+    }
+
+    let active_env_ids: BTreeSet<String> = match sqlx::query_scalar(
+        r#"SELECT id
+             FROM environments
+            WHERE id = ANY($1)
+              AND NOT (state = 'destroyed' AND external_cleanup_completed_at IS NOT NULL)"#,
+    )
+    .bind(&candidate_env_ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                candidate_count = candidate_env_ids.len(),
+                "direct warm pool: failed to query environment states; failing closed and skipping destroyed-Pod sweep"
+            );
+            return false;
+        }
+    };
+
+    let mut wrote = false;
+    for (name, uid, env_id) in
+        select_destroyed_environment_pods(claimed_pods, &skip_pod_uids, &active_env_ids, now)
+            .into_iter()
+            .take(MAX_TEARDOWNS_PER_PASS)
+    {
+        tracing::warn!(
+            pod = name,
+            uid,
+            environment_id = env_id,
+            "direct warm pool: sweeping orphaned Pod for destroyed environment"
+        );
+        if let Err(error) = delete_with_uid(pods_api, name, uid).await {
+            tracing::warn!(
+                pod = name,
+                uid,
+                environment_id = env_id,
+                error = %format!("{error:#}"),
+                "direct warm pool: failed to delete orphaned Pod for destroyed environment"
+            );
+            continue;
+        }
+        wrote = true;
+    }
+    wrote
 }
 
 async fn create_slots_bounded(
@@ -1471,5 +1687,137 @@ mod tests {
         assert!(!should_drain_ready_slot(
             true, true, false, false, true, true, true, true,
         ));
+    }
+
+    #[test]
+    fn select_destroyed_environment_pods_reaps_only_aged_destroyed_or_absent_workspace_pods() {
+        let now = Timestamp::from_second(1_765_000_600).unwrap();
+        let old = Timestamp::from_second(1_765_000_000).unwrap();
+        let fresh = Timestamp::from_second(1_765_000_580).unwrap();
+
+        let make_pod = |name: &str,
+                        uid: &str,
+                        created_at: Timestamp,
+                        labels: &[(&str, &str)],
+                        terminating: bool| {
+            Pod {
+                metadata: ObjectMeta {
+                    name: Some(name.to_owned()),
+                    uid: Some(uid.to_owned()),
+                    creation_timestamp: Some(Time(created_at)),
+                    deletion_timestamp: terminating.then_some(Time(now)),
+                    labels: Some(
+                        labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                            .collect(),
+                    ),
+                    ..ObjectMeta::default()
+                },
+                ..Pod::default()
+            }
+        };
+
+        let pods = vec![
+            // Claimed direct-pool Pod whose environment is destroyed+cleaned-up: MUST reap.
+            make_pod(
+                "cw-dpool-2000m-8192mi-120gi-aaaa1111-11112222",
+                "uid-destroyed-dpool",
+                old,
+                &[
+                    (DIRECT_WARM_POOL_LABEL, "cw-pool-test"),
+                    (LABEL_ENV_ID, "env-destroyed"),
+                    ("app.kubernetes.io/managed-by", "codewire"),
+                    (LABEL_TYPE, "workspace"),
+                ],
+                false,
+            ),
+            // Non-pool Codewire workspace Pod whose environment is absent: MUST reap.
+            make_pod(
+                "cw-ws-legacy-1",
+                "uid-absent-ws",
+                old,
+                &[
+                    (LABEL_ENV_ID, "env-absent"),
+                    ("app.kubernetes.io/managed-by", "codewire"),
+                    (LABEL_TYPE, "workspace"),
+                ],
+                false,
+            ),
+            // Active running/destroying/error/uncleaned-destroyed Pod: MUST NOT reap.
+            make_pod(
+                "cw-dpool-2000m-8192mi-120gi-aaaa1111-33334444",
+                "uid-active",
+                old,
+                &[
+                    (DIRECT_WARM_POOL_LABEL, "cw-pool-test"),
+                    (LABEL_ENV_ID, "env-active"),
+                    ("app.kubernetes.io/managed-by", "codewire"),
+                    (LABEL_TYPE, "workspace"),
+                ],
+                false,
+            ),
+            // Pod younger than UNRECORDED_ORPHAN_GRACE: MUST NOT reap.
+            make_pod(
+                "cw-dpool-2000m-8192mi-120gi-aaaa1111-55556666",
+                "uid-fresh",
+                fresh,
+                &[
+                    (DIRECT_WARM_POOL_LABEL, "cw-pool-test"),
+                    (LABEL_ENV_ID, "env-destroyed"),
+                ],
+                false,
+            ),
+            // Pod already being torn down via warm_pool_slots: skipped here.
+            make_pod(
+                "cw-dpool-2000m-8192mi-120gi-aaaa1111-77778888",
+                "uid-slot-teardown",
+                old,
+                &[
+                    (DIRECT_WARM_POOL_LABEL, "cw-pool-test"),
+                    (LABEL_ENV_ID, "env-destroyed"),
+                ],
+                false,
+            ),
+            // Pod already terminating: MUST NOT reap again.
+            make_pod(
+                "cw-dpool-2000m-8192mi-120gi-aaaa1111-99990000",
+                "uid-terminating",
+                old,
+                &[
+                    (DIRECT_WARM_POOL_LABEL, "cw-pool-test"),
+                    (LABEL_ENV_ID, "env-destroyed"),
+                ],
+                true,
+            ),
+            // Non-workspace Pod carrying environment-id: MUST NOT reap.
+            make_pod(
+                "helper-sidecar-1",
+                "uid-non-workspace",
+                old,
+                &[
+                    (LABEL_ENV_ID, "env-destroyed"),
+                    ("app.kubernetes.io/managed-by", "codewire"),
+                    (LABEL_TYPE, "helper"),
+                ],
+                false,
+            ),
+        ];
+
+        let skip_uids = BTreeSet::from(["uid-slot-teardown"]);
+        let active_env_ids = BTreeSet::from(["env-active".to_owned()]);
+
+        let selected = select_destroyed_environment_pods(&pods, &skip_uids, &active_env_ids, now);
+        assert_eq!(
+            selected,
+            vec![
+                (
+                    "cw-dpool-2000m-8192mi-120gi-aaaa1111-11112222",
+                    "uid-destroyed-dpool",
+                    "env-destroyed",
+                ),
+                ("cw-ws-legacy-1", "uid-absent-ws", "env-absent"),
+            ]
+        );
     }
 }
