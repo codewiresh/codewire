@@ -205,6 +205,10 @@ pub(crate) struct BindingClient {
     /// key of its own.
     #[cfg(target_os = "linux")]
     bind_host_key: std::sync::Mutex<Option<String>>,
+    /// True when this daemon started in a Pod whose `/codewire/run` already
+    /// held an installed binding credential from an earlier daemon instance
+    /// (#6096).
+    daemon_restarted: std::sync::atomic::AtomicBool,
 }
 
 /// The public roots the binding listener's certificate must chain to.
@@ -266,6 +270,7 @@ impl BindingClient {
             guest_carried_self_check: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             bind_host_key: std::sync::Mutex::new(None),
+            daemon_restarted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -287,7 +292,17 @@ impl BindingClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(public_key_openssh);
     }
 
+    /// Marks bind attempts from this client as an in-place daemon restart in
+    /// an already-bound Pod (#6096).
+    pub(crate) fn set_daemon_restarted(&self, restarted: bool) {
+        self.daemon_restarted
+            .store(restarted, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn bind_request(&self) -> BindWorkspaceRequest {
+        let daemon_restarted = self
+            .daemon_restarted
+            .load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         {
             let public_key_openssh = self
@@ -310,6 +325,7 @@ impl BindingClient {
                 wait_seconds: self.timing.wait_seconds,
                 public_key_openssh,
                 guest_carried_self_check,
+                daemon_restarted,
                 ..Default::default()
             }
         }
@@ -317,6 +333,7 @@ impl BindingClient {
         {
             BindWorkspaceRequest {
                 wait_seconds: self.timing.wait_seconds,
+                daemon_restarted,
                 ..Default::default()
             }
         }
@@ -382,7 +399,7 @@ impl BindingClient {
     /// host-terminated tailnet: verifies the returned Pod UID matches
     /// `expected_pod_uid`, wipes `daemon_credential` immediately so it is never
     /// held outside the guest VM, and returns `(environment_id, access)`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) async fn fetch_bound_access(
         &self,
         expected_pod_uid: &str,

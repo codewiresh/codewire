@@ -793,3 +793,133 @@ async fn db_access_grant_inputs_matches_individual_reads() -> Result<()> {
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_record_daemon_restarted_records_only_running_unleased_sandbox_and_enqueues_notice()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, 1).await?;
+        let store = PgBindingStore::from_pool(db.pool.clone());
+
+        // While creating, an in-place daemon restart is not an unplanned
+        // restart of a running Sandbox.
+        sqlx::query("UPDATE environments SET state = 'creating' WHERE id = $1")
+            .bind(ENV)
+            .execute(&db.pool)
+            .await?;
+        ensure!(!store.record_daemon_restarted(ENV).await?);
+        let (cause, notices): (Option<String>, i64) = sqlx::query_as(
+            "SELECT e.restart_cause, \
+                    (SELECT COUNT(*) FROM sandbox_restart_notices n WHERE n.environment_id = e.id) \
+               FROM environments e WHERE e.id = $1",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(cause.is_none());
+        ensure!(notices == 0);
+
+        // Mark running and hold an active runtime-dispatch mutation lease
+        // (e.g. an intentional restart/repair): must suppress recording.
+        sqlx::query("UPDATE environments SET state = 'running', desired_state = 'started' WHERE id = $1")
+            .bind(ENV)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO organization_mutation_leases \
+                 (id, organization_id, mutation_class, deadline_at, environment_id) \
+             VALUES ('lease-6096', $1, 'environment_runtime_dispatch', NOW() + INTERVAL '5 minutes', $2)",
+        )
+        .bind(ORGANIZATION)
+        .bind(ENV)
+        .execute(&db.pool)
+        .await?;
+        ensure!(!store.record_daemon_restarted(ENV).await?);
+
+        // Release the lease: now an in-place daemon restart records
+        // `daemon_restarted`, logs the checkpoint, and enqueues the owner notice.
+        sqlx::query(
+            "UPDATE organization_mutation_leases \
+                SET state = 'released', released_at = NOW() \
+              WHERE id = 'lease-6096'",
+        )
+        .execute(&db.pool)
+        .await?;
+        ensure!(store.record_daemon_restarted(ENV).await?);
+
+        let (error_code, error_reason, restart_cause, has_restarted_at): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = sqlx::query_as(
+            "SELECT error_code, error_reason, restart_cause, restarted_at IS NOT NULL \
+               FROM environments WHERE id = $1",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(error_code.as_deref() == Some("sandbox_restarted"));
+        ensure!(restart_cause.as_deref() == Some("daemon_restarted"));
+        ensure!(has_restarted_at);
+        ensure!(
+            error_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("after the environment daemon restarted. Running processes were lost.")),
+            "unexpected error_reason: {error_reason:?}"
+        );
+
+        let log_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM environment_logs \
+              WHERE environment_id = $1 \
+                AND phase = 'lifecycle_checkpoint' \
+                AND status = 'completed' \
+                AND message = 'unplanned restart recorded (daemon_restarted)'",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(log_count == 1);
+
+        let journal_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM environment_lifecycle_journal \
+              WHERE environment_id = $1 \
+                AND kind = 'checkpoint' \
+                AND checkpoint = 'unplanned_restart' \
+                AND reason = 'unplanned restart recorded (daemon_restarted)'",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(journal_count == 1);
+
+        let notice_cause: String = sqlx::query_scalar(
+            "SELECT cause FROM sandbox_restart_notices WHERE environment_id = $1",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(notice_cause == "daemon_restarted");
+
+        // Enqueue failure is non-blocking via savepoint: environments still updates.
+        sqlx::query(
+            "CREATE OR REPLACE FUNCTION fail_restart_notice_insert() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'simulated notice failure'; END; $$ LANGUAGE plpgsql",
+        )
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TRIGGER fail_restart_notice_insert_trg \
+               BEFORE INSERT ON sandbox_restart_notices \
+               FOR EACH ROW EXECUTE FUNCTION fail_restart_notice_insert()",
+        )
+        .execute(&db.pool)
+        .await?;
+        ensure!(store.record_daemon_restarted(ENV).await?);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

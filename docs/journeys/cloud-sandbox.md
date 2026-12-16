@@ -1389,9 +1389,11 @@ never saw (#5950). Builds on #3772's restart notice
   - three Sandboxes in one organization restarting within 10 minutes, which
     send one email.
 - **Driving it:** on Dev, as the smoke identity, with a long-running session
-  open in the Sandbox, delete its Pod (`runtime_replaced`), or kill its VM with
-  `scripts/runtime/dev/prove-dev-vm-death-recovery.sh` (`pod_failed`). Once
-  it's running again:
+  open in the Sandbox, delete its Pod (`runtime_replaced`), kill its VM with
+  `scripts/runtime/dev/prove-dev-vm-death-recovery.sh` (`pod_failed`), or kill
+  the `cw __hosted-daemon` process inside a running custom-image Sandbox so its
+  supervisor restarts it in place (`daemon_restarted`, #6096; not yet observed
+  live). Once it's running again:
 
   ```sh
   cw ls

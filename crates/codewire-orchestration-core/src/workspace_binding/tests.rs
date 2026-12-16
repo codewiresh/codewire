@@ -500,6 +500,10 @@ pub(super) struct FakeStore {
     unserved: Mutex<Option<Vec<String>>>,
     /// Environments whose suspended mark a wake report cleared (#5529).
     woken: Mutex<Vec<String>>,
+    /// Environments whose in-place daemon restart was recorded (#6096).
+    daemon_restarted: Mutex<Vec<String>>,
+    /// When true, `record_daemon_restarted` returns `BindingStoreUnavailable`.
+    fail_daemon_restarted: std::sync::atomic::AtomicBool,
     /// The bound secrets the binding's selection holds (#4003), or a read
     /// that fails.
     first_bind_secrets:
@@ -529,6 +533,8 @@ impl FakeStore {
             front_door_hosts: Mutex::new(Some(every_front_door_name())),
             unserved: Mutex::new(None),
             woken: Mutex::new(Vec::new()),
+            daemon_restarted: Mutex::new(Vec::new()),
+            fail_daemon_restarted: std::sync::atomic::AtomicBool::new(false),
             first_bind_secrets: Mutex::new(Ok(Vec::new())),
             bound_secrets: Mutex::new(HashMap::new()),
             refusal: Mutex::new(None),
@@ -635,6 +641,20 @@ impl BindingStore for FakeStore {
                 .insert(pod_uid.to_owned(), bound_secrets.to_vec());
         }
         Ok(*interception.entry(pod_uid.to_owned()).or_insert(decided))
+    }
+
+    async fn record_daemon_restarted(
+        &self,
+        environment_id: &str,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        if self.fail_daemon_restarted.load(Ordering::SeqCst) {
+            return Err(BindingStoreUnavailable);
+        }
+        self.daemon_restarted
+            .lock()
+            .unwrap()
+            .push(environment_id.to_owned());
+        Ok(true)
     }
 
     async fn live_binding(
@@ -1900,6 +1920,8 @@ async fn a_token_that_expires_during_the_wait_gets_no_binding() {
         front_door_hosts: Mutex::new(Some(every_front_door_name())),
         unserved: Mutex::new(None),
         woken: Mutex::new(Vec::new()),
+        daemon_restarted: Mutex::new(Vec::new()),
+        fail_daemon_restarted: std::sync::atomic::AtomicBool::new(false),
         first_bind_secrets: Mutex::new(Ok(Vec::new())),
         bound_secrets: Mutex::new(HashMap::new()),
         refusal: Mutex::new(None),
@@ -3472,6 +3494,241 @@ async fn bind_workspace_releases_pod_slot_before_notifying_host_key_recorded() {
     let tailnet_response = tailnet_result
         .expect("HostTailnetGuard bind triggered by host_key_recorded must not hit pod_slot 429");
     assert_eq!(tailnet_response.environment_id, ENVIRONMENT_ID);
+}
+
+#[tokio::test]
+async fn bind_records_daemon_restarted_only_on_rebind_with_flag() {
+    // 1. Initial bind (`interception: None`) never records `daemon_restarted`,
+    //    even if the flag were set.
+    let first_store = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    let first = fixture(FakeCluster::valid(), first_store.clone());
+    first
+        .state
+        .bind_with_restart(&valid_bearer(), Some(PEER), 0, None, false)
+        .await
+        .expect("initial bind succeeds");
+    assert!(first_store.daemon_restarted.lock().unwrap().is_empty());
+
+    let spoofed_first_store = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    let spoofed_first = fixture(FakeCluster::valid(), spoofed_first_store.clone());
+    spoofed_first
+        .state
+        .bind_with_restart(&valid_bearer(), Some(PEER), 0, None, true)
+        .await
+        .expect("first bind with flag still succeeds");
+    assert!(
+        spoofed_first_store
+            .daemon_restarted
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "initial bind must never record daemon_restarted"
+    );
+
+    // 2. Rebind (`interception: Some(_)`) with `daemon_restarted = false`
+    //    (e.g. pod-runtime's fetch_bound_access) must not record a restart.
+    let mut already_bound = binding(WorkspaceCredentialScope::Pod);
+    already_bound.interception = Some(false);
+    let rebind_store = FakeStore::returning(vec![Ok(Some(already_bound.clone()))]);
+    let rebind = fixture(FakeCluster::valid(), rebind_store.clone());
+    rebind
+        .state
+        .bind_with_restart(&valid_bearer(), Some(PEER), 0, None, false)
+        .await
+        .expect("rebind without flag succeeds");
+    assert!(rebind_store.daemon_restarted.lock().unwrap().is_empty());
+
+    // 3. Rebind with `daemon_restarted = true` records the restart.
+    rebind
+        .state
+        .bind_with_restart(&valid_bearer(), Some(PEER), 0, None, true)
+        .await
+        .expect("rebind with daemon_restarted succeeds");
+    assert_eq!(
+        *rebind_store.daemon_restarted.lock().unwrap(),
+        vec![ENVIRONMENT_ID.to_owned()]
+    );
+
+    // 4. A store failure while recording the restart must not fail the bind.
+    rebind_store
+        .fail_daemon_restarted
+        .store(true, Ordering::SeqCst);
+    rebind
+        .state
+        .bind_with_restart(&valid_bearer(), Some(PEER), 0, None, true)
+        .await
+        .expect("bind must still succeed when recording daemon_restarted fails");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_supervisor_daemon_kill_records_daemon_restarted() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let first = binding(WorkspaceCredentialScope::Pod);
+    let mut rebound = first.clone();
+    rebound.interception = Some(false);
+    // First bind reads `live_binding` twice (wait + §4.6 confirm); the
+    // restarted daemon's rebind sees the stored interception decision.
+    let store = FakeStore::returning(vec![
+        Ok(Some(first.clone())),
+        Ok(Some(first)),
+        Ok(Some(rebound)),
+    ]);
+    let fixture = fixture(FakeCluster::valid(), store.clone());
+    let router =
+        app(workspace_binding_router(fixture.state.clone())).layer(axum::middleware::from_fn(
+            |mut req: axum::http::Request<Body>, next: axum::middleware::Next| async move {
+                req.extensions_mut()
+                    .insert(PeerAddr(std::net::SocketAddr::new(PEER, 40_000)));
+                next.run(req).await
+            },
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("daemon-state");
+    let count_file = dir.path().join("count");
+    let pid_file = dir.path().join("daemon.pid");
+    let bound_count_file = dir.path().join("bound_count");
+    let daemon_err_file = dir.path().join("daemon.err");
+    let workload_alive = dir.path().join("workload.alive");
+    let daemon_script = dir.path().join("fake-daemon.sh");
+    let workload_script = dir.path().join("fake-workload.sh");
+    let token = token_expiring_at(unix_now() + 600);
+
+    // Mirror HostedStatePaths::has_installed_binding(): if the credential file
+    // already exists in the Pod's state directory, send daemonRestarted=true
+    // on BindWorkspace; then install the credential and sleep until killed.
+    std::fs::write(
+        &daemon_script,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             mkdir -p '{state_dir}'\n\
+             n=0\n\
+             if [ -f '{count}' ]; then n=$(cat '{count}'); fi\n\
+             n=$((n + 1))\n\
+             printf '%s' \"$n\" > '{count}'\n\
+             printf '%s' \"$$\" > '{pid}'\n\
+             restarted=false\n\
+             if [ -f '{state_dir}/credential' ]; then\n\
+               restarted=true\n\
+             fi\n\
+             python3 -c '\n\
+import urllib.request, json, sys\n\
+req = urllib.request.Request(\n\
+    \"http://{addr}/codewire.internal.v1.WorkspaceBindingService/BindWorkspace\",\n\
+    data=json.dumps({{\"waitSeconds\": 0, \"daemonRestarted\": sys.argv[1] == \"true\"}}).encode(),\n\
+    headers={{\"Content-Type\": \"application/json\", \"Authorization\": \"Bearer {token}\"}},\n\
+    method=\"POST\",\n\
+)\n\
+with urllib.request.urlopen(req, timeout=10) as resp: assert resp.status == 200, resp.status\n\
+' \"$restarted\"\n\
+             printf 'synthetic-credential' > '{state_dir}/credential'\n\
+             printf '%s' \"$n\" > '{bound_count}'\n\
+             trap 'exit 0' TERM INT\n\
+             while true; do sleep 0.2; done\n",
+            state_dir = state_dir.display(),
+            count = count_file.display(),
+            pid = pid_file.display(),
+            bound_count = bound_count_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &workload_script,
+        format!(
+            "#!/bin/sh\n\
+             printf 'alive' > '{workload_alive}'\n\
+             trap 'exit 0' TERM INT\n\
+             while true; do sleep 0.2; done\n",
+            workload_alive = workload_alive.display(),
+        ),
+    )
+    .unwrap();
+    for path in [&daemon_script, &workload_script] {
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    let command = crate::sandbox::template::custom_workspace_supervisor_command(
+        "",
+        "",
+        &format!(
+            "sh {} 2>>{}",
+            daemon_script.display(),
+            daemon_err_file.display()
+        ),
+        &format!("sh {}", workload_script.display()),
+    );
+    let mut supervisor = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_file = |path: std::path::PathBuf, expected: &'static str| {
+        let daemon_err_file = daemon_err_file.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while tokio::time::Instant::now() < deadline {
+                if std::fs::read_to_string(&path)
+                    .ok()
+                    .is_some_and(|v| v.trim() == expected)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let err_log = std::fs::read_to_string(&daemon_err_file).unwrap_or_default();
+            panic!(
+                "timed out waiting for {} to equal {expected}; daemon stderr:\n{err_log}",
+                path.display()
+            );
+        }
+    };
+
+    wait_file(bound_count_file.clone(), "1").await;
+    wait_file(workload_alive.clone(), "alive").await;
+    assert!(
+        store.daemon_restarted.lock().unwrap().is_empty(),
+        "initial daemon start under custom supervisor must not record daemon_restarted"
+    );
+
+    // Kill the daemon in place; the supervisor restarts it while the workload stays up.
+    let first_daemon_pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(
+        tokio::process::Command::new("kill")
+            .args(["-KILL", first_daemon_pid.trim()])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+
+    wait_file(bound_count_file.clone(), "2").await;
+    assert_eq!(
+        *store.daemon_restarted.lock().unwrap(),
+        vec![ENVIRONMENT_ID.to_owned()],
+        "killing the daemon under the custom supervisor must record daemon_restarted"
+    );
+
+    let supervisor_pid = supervisor.id().unwrap().to_string();
+    let _ = tokio::process::Command::new("kill")
+        .args(["-TERM", &supervisor_pid])
+        .status()
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), supervisor.wait()).await;
+    server.abort();
 }
 
 #[path = "authorize_tests.rs"]

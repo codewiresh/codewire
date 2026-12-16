@@ -87,6 +87,14 @@ impl HostedStatePaths {
             CREDENTIAL_MODE,
         )
     }
+
+    /// Whether a previous daemon instance in this same Pod already installed a
+    /// bound credential under `/codewire/run`. `false` on a fresh Pod; `true`
+    /// after an in-place daemon restart inside a running Pod (#6096).
+    pub fn has_installed_binding(&self) -> bool {
+        std::fs::symlink_metadata(&self.credential_file)
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +189,9 @@ mod tests {
     fn credential_file_is_read_only_owner_and_replaced_atomically() {
         let root = tempfile::tempdir().unwrap();
         let paths = HostedStatePaths::under(root.path());
+        assert!(!paths.has_installed_binding());
         paths.install_binding(&binding("", "v1:none")).unwrap();
+        assert!(paths.has_installed_binding());
         assert_eq!(mode(&paths.credential_file), 0o400);
         assert_eq!(
             fs::read_to_string(&paths.credential_file).unwrap(),

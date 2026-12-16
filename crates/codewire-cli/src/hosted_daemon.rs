@@ -35,6 +35,9 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     paths: codewire_daemon::hosted_state::HostedStatePaths,
     timing: hosted_binding::BindTiming,
 ) -> anyhow::Result<()> {
+    // Detect an in-place daemon restart inside an already-bound Pod before
+    // binding installs or refreshes the credential file (#6096).
+    let daemon_restarted = paths.has_installed_binding();
     paths
         .mark_ready()
         .context("write hosted daemon readiness marker")?;
@@ -117,6 +120,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         )
         .context("configure workspace binding client")?,
     );
+    client.set_daemon_restarted(daemon_restarted);
     // Only the Linux access server distinguishes a measured daemon.
     #[cfg(target_os = "linux")]
     let measured = config.measured().is_some();

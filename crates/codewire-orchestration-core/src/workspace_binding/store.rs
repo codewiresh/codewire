@@ -386,6 +386,19 @@ pub trait BindingStore: Send + Sync {
         Err(BindingStoreUnavailable)
     }
 
+    /// Records an in-place daemon restart inside a running custom-image Pod
+    /// (`daemon_restarted`, #6096). Updates `environments` only while the
+    /// Sandbox is `running`, `desired_state = 'started'`, and holds no active
+    /// `environment_runtime_dispatch` lease, logs the checkpoint, and enqueues
+    /// the owner restart email notice non-blocking. Returns `true` when a
+    /// restart was recorded.
+    async fn record_daemon_restarted(
+        &self,
+        _environment_id: &str,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        Ok(false)
+    }
+
     /// The managed userspace Tailscale configuration for `environment_id`, if any.
     async fn tailscale_target(
         &self,
@@ -1023,6 +1036,163 @@ impl BindingStore for PgBindingStore {
             tracing::warn!(error = %error, "workspace binding could not clear the suspended mark");
             BindingStoreUnavailable
         })
+    }
+
+    async fn record_daemon_restarted(
+        &self,
+        environment_id: &str,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        let mut tx = self.pool.begin().await.map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id = %environment_id,
+                "workspace binding could not start transaction for daemon restart"
+            );
+            BindingStoreUnavailable
+        })?;
+        let restarted: Option<(String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+            "UPDATE environments \
+                SET error_code = 'sandbox_restarted', \
+                    error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI') \
+                      || ' UTC after the environment daemon restarted. Running processes were lost.', \
+                    restarted_at = NOW(), \
+                    restart_cause = 'daemon_restarted' \
+              WHERE id = $1 \
+                AND type = 'sandbox' \
+                AND state = 'running' \
+                AND desired_state = 'started' \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM organization_mutation_leases l \
+                     WHERE l.environment_id = $1 \
+                       AND l.mutation_class = 'environment_runtime_dispatch' \
+                       AND l.state = 'active' \
+                ) \
+             RETURNING org_id, restarted_at",
+        )
+        .bind(environment_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id = %environment_id,
+                "workspace binding could not record daemon_restarted"
+            );
+            BindingStoreUnavailable
+        })?;
+        let Some((org_id, restarted_at)) = restarted else {
+            tx.commit().await.map_err(|error| {
+                tracing::warn!(error = %error, "workspace binding daemon restart commit failed");
+                BindingStoreUnavailable
+            })?;
+            return Ok(false);
+        };
+        let metadata = serde_json::json!({
+            "kind": "unplanned_restart",
+            "cause": "daemon_restarted",
+        });
+        let message = "unplanned restart recorded (daemon_restarted)";
+        sqlx::query(
+            "INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata) \
+             VALUES ($1, $2, 'lifecycle_checkpoint', 'completed', $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(environment_id)
+        .bind(message)
+        .bind(&metadata)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id = %environment_id,
+                "workspace binding could not append daemon_restarted log"
+            );
+            BindingStoreUnavailable
+        })?;
+        sqlx::query(
+            "INSERT INTO environment_lifecycle_journal \
+                (id, environment_id, kind, actor, phase, status, from_state, to_state, checkpoint, reason, metadata) \
+             VALUES ($1, $2, 'checkpoint', 'workspace_binding', 'lifecycle_checkpoint', 'completed', NULL, NULL, 'unplanned_restart', $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(environment_id)
+        .bind(message)
+        .bind(&metadata)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id = %environment_id,
+                "workspace binding could not append daemon_restarted journal entry"
+            );
+            BindingStoreUnavailable
+        })?;
+        if let Some(restarted_at) = restarted_at {
+            if let Err(error) = sqlx::query("SAVEPOINT sandbox_restart_notice_enqueue")
+                .execute(&mut *tx)
+                .await
+            {
+                tracing::warn!(
+                    error = %error,
+                    environment_id = %environment_id,
+                    "could not create savepoint for daemon_restarted email notice"
+                );
+            } else {
+                let insert = sqlx::query(
+                    "INSERT INTO sandbox_restart_notices (org_id, environment_id, cause, restarted_at) \
+                     VALUES ($1, $2, 'daemon_restarted', $3)",
+                )
+                .bind(&org_id)
+                .bind(environment_id)
+                .bind(restarted_at)
+                .execute(&mut *tx)
+                .await;
+                match insert {
+                    Ok(_) => {
+                        if let Err(error) =
+                            sqlx::query("RELEASE SAVEPOINT sandbox_restart_notice_enqueue")
+                                .execute(&mut *tx)
+                                .await
+                        {
+                            tracing::warn!(
+                                error = %error,
+                                environment_id = %environment_id,
+                                "could not release daemon_restarted email notice savepoint"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            environment_id = %environment_id,
+                            "failed to enqueue daemon_restarted owner email notice; continuing"
+                        );
+                        if let Err(rollback_error) =
+                            sqlx::query("ROLLBACK TO SAVEPOINT sandbox_restart_notice_enqueue")
+                                .execute(&mut *tx)
+                                .await
+                        {
+                            tracing::warn!(
+                                error = %rollback_error,
+                                environment_id = %environment_id,
+                                "could not roll back daemon_restarted email notice savepoint"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit().await.map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id = %environment_id,
+                "workspace binding daemon_restarted commit failed"
+            );
+            BindingStoreUnavailable
+        })?;
+        Ok(true)
     }
 
     async fn tailscale_target(

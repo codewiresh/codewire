@@ -27,14 +27,16 @@ MESH_ATTACHMENT_REPORT_REVOKED: MeshAttachmentReport
 MESH_ATTACHMENT_REPORT_REFUSED: MeshAttachmentReport
 
 class BindWorkspaceRequest(_message.Message):
-    __slots__ = ("wait_seconds", "public_key_openssh", "guest_carried_self_check")
+    __slots__ = ("wait_seconds", "public_key_openssh", "guest_carried_self_check", "daemon_restarted")
     WAIT_SECONDS_FIELD_NUMBER: _ClassVar[int]
     PUBLIC_KEY_OPENSSH_FIELD_NUMBER: _ClassVar[int]
     GUEST_CARRIED_SELF_CHECK_FIELD_NUMBER: _ClassVar[int]
+    DAEMON_RESTARTED_FIELD_NUMBER: _ClassVar[int]
     wait_seconds: int
     public_key_openssh: str
     guest_carried_self_check: GuestCarriedSelfCheck
-    def __init__(self, wait_seconds: _Optional[int] = ..., public_key_openssh: _Optional[str] = ..., guest_carried_self_check: _Optional[_Union[GuestCarriedSelfCheck, _Mapping]] = ...) -> None: ...
+    daemon_restarted: bool
+    def __init__(self, wait_seconds: _Optional[int] = ..., public_key_openssh: _Optional[str] = ..., guest_carried_self_check: _Optional[_Union[GuestCarriedSelfCheck, _Mapping]] = ..., daemon_restarted: bool = ...) -> None: ...
 
 class BindWorkspaceResponse(_message.Message):
     __slots__ = ("environment_id", "pod_uid", "operation_generation", "daemon_credential", "projection_selection_sha256", "managed_credential_clients", "access", "working_directory", "defaults", "server_url", "interception", "host_key_recorded", "build_cache")

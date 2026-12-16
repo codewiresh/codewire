@@ -81,6 +81,7 @@ type IdentityAnswer = Result<(&'static str, i64), (ErrorCode, &'static str)>;
 struct Recorded {
     authorizations: Vec<String>,
     waits: Vec<u32>,
+    daemon_restarted: Vec<bool>,
     versions: Vec<http::Version>,
     at: Vec<tokio::time::Instant>,
     host_key: Option<String>,
@@ -120,6 +121,7 @@ impl WorkspaceBindingService for ScriptedService {
                     .to_owned(),
             );
             recorded.waits.push(request.wait_seconds);
+            recorded.daemon_restarted.push(request.daemon_restarted);
             recorded.at.push(tokio::time::Instant::now());
         }
         let answer = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
@@ -1272,4 +1274,37 @@ fn an_identity_refusal_this_daemon_does_not_know_is_unrecognized() {
             "{code:?} {message}"
         );
     }
+}
+
+#[tokio::test]
+async fn daemon_restarted_flag_follows_installed_binding_and_not_fetch_bound_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = codewire_daemon::hosted_state::HostedStatePaths::under(dir.path());
+    let fixture = fixture(vec![Answer::Bound, Answer::Bound, Answer::Bound]).await;
+
+    // 1. Fresh Pod state: no installed credential -> daemon_restarted = false.
+    assert!(!paths.has_installed_binding());
+    fixture
+        .client
+        .set_daemon_restarted(paths.has_installed_binding());
+    let bound = fixture.client.attempt(&fixture.config).await.unwrap();
+    paths.install_binding(&bound.binding).unwrap();
+    assert!(paths.has_installed_binding());
+
+    // 2. Restarted daemon in same Pod: credential exists -> daemon_restarted = true.
+    let restarted_client = BindingClient::new(
+        &fixture.url,
+        BindingRoots::Mounted(fixture.config.tls_roots_file()),
+        fixture.config.token_path(),
+        BindTiming::default(),
+    )
+    .unwrap();
+    restarted_client.set_daemon_restarted(paths.has_installed_binding());
+    restarted_client.attempt(&fixture.config).await.unwrap();
+
+    // 3. pod-runtime's fetch_bound_access always sends daemon_restarted = false.
+    restarted_client.fetch_bound_access(POD).await.unwrap();
+
+    let flags = fixture.recorded.lock().unwrap().daemon_restarted.clone();
+    assert_eq!(flags, vec![false, true, false]);
 }

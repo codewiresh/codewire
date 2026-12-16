@@ -102,6 +102,11 @@ message BindWorkspaceRequest {
   // A guest-carried daemon's passed start-time egress self-check (#5602),
   // carried alongside public_key_openssh when the check already finished.
   optional GuestCarriedSelfCheck guest_carried_self_check = 3;
+  // True when a previous daemon instance in this same Pod already installed
+  // its bound credential, as after an in-place restart by the custom-image
+  // supervisor (#6096). Orchestration records an unplanned daemon_restarted
+  // restart only when the bound Sandbox is already running and unleased.
+  bool daemon_restarted = 4;
 }
 
 message BindWorkspaceResponse {

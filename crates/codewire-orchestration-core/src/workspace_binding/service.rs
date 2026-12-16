@@ -699,12 +699,28 @@ impl WorkspaceBindingState {
     }
 
     /// The whole §4 decision for one `BindWorkspace` request.
+    #[cfg(test)]
     pub(crate) async fn bind(
         &self,
         headers: &HeaderMap,
         peer: Option<IpAddr>,
         wait_seconds: u32,
         host_key: Option<BindHostKey<'_>>,
+    ) -> Result<BindWorkspaceResponse, BindError> {
+        self.bind_with_restart(headers, peer, wait_seconds, host_key, false)
+            .await
+    }
+
+    /// The whole §4 decision for one `BindWorkspace` request, recording an
+    /// in-place `daemon_restarted` unplanned restart when `daemon_restarted`
+    /// is set on a Pod that had already completed its initial bind (#6096).
+    pub(crate) async fn bind_with_restart(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+        wait_seconds: u32,
+        host_key: Option<BindHostKey<'_>>,
+        daemon_restarted: bool,
     ) -> Result<BindWorkspaceResponse, BindError> {
         if host_key
             .as_ref()
@@ -781,6 +797,7 @@ impl WorkspaceBindingState {
         // cannot wake `HostTailnetGuard` while this bind still holds `pod_slot`.
         let runtime = self.runtime()?;
         let proposed = intercepted(&member);
+        let was_already_bound = binding.interception.is_some();
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
         let is_direct = authorize::is_direct_pod(&member);
         let mark_fut = async {
@@ -840,6 +857,32 @@ impl WorkspaceBindingState {
             Ok::<_, BindError>(interception)
         };
         let ((), access, interception) = tokio::try_join!(mark_fut, access_fut, bind_records_fut)?;
+        if daemon_restarted && was_already_bound {
+            match self
+                .store
+                .record_daemon_restarted(&binding.environment_id)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(
+                        environment_id = %binding.environment_id,
+                        pod_uid,
+                        "recorded in-place daemon restart (daemon_restarted)"
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    // Never block the restarted daemon from rebinding and
+                    // recovering the Sandbox if recording the notice fails.
+                    tracing::warn!(
+                        error = %error,
+                        environment_id = %binding.environment_id,
+                        pod_uid,
+                        "failed to record in-place daemon restart; continuing bind"
+                    );
+                }
+            }
+        }
         let host_key_recorded = match host_key {
             Some(key) => self.record_bind_host_key(&member, &binding, &key).await?,
             None => false,
@@ -1716,7 +1759,13 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
         });
         let result = self
             .state
-            .bind(ctx.headers(), peer_of(&ctx), request.wait_seconds, host_key)
+            .bind_with_restart(
+                ctx.headers(),
+                peer_of(&ctx),
+                request.wait_seconds,
+                host_key,
+                request.daemon_restarted,
+            )
             .await;
         observe("bind_workspace", result)
     }

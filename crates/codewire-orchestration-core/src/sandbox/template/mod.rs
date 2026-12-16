@@ -103,7 +103,20 @@ pub use standard::{
     vcpus_for_millicores as standard_vcpus_for_millicores,
 };
 #[cfg(test)]
-use workspace::custom_workspace_supervisor_command;
+#[cfg(test)]
+pub(crate) fn custom_workspace_supervisor_command(
+    ensure_user: &str,
+    wait_daemon: &str,
+    daemon_command: &str,
+    entrypoint: &str,
+) -> String {
+    workspace::custom_workspace_supervisor_command(
+        ensure_user,
+        wait_daemon,
+        daemon_command,
+        entrypoint,
+    )
+}
 #[cfg(test)]
 pub(crate) use workspace::docker_data_image_prepare_script;
 pub(crate) use workspace::{
