@@ -787,10 +787,13 @@ fn ensure_dashboard_project_support(project_spec: &ProjectSpec) -> Result<(), &'
             valid_port_label(&port.label)
                 && matches!(port.access.as_str(), "creator" | "org_members" | "public")
         });
+    let skills_supported = project_spec
+        .skills
+        .iter()
+        .all(|skill| skill.source == codewire_project::SkillSource::Repository);
     if !project_spec.preset.is_empty()
         || project_spec.working_directory != expected_working_directory
-        || !project_spec.environment.is_empty()
-        || !project_spec.skills.is_empty()
+        || !skills_supported
         || !repositories_supported
         || !ports_supported
         || project_spec.install_command.len() > MAX_FIELD
@@ -5955,6 +5958,39 @@ mod tests {
             "ghcr.io/codewiresh/workspace@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
         );
         assert_eq!(submission.input.preset_id, "preset-id");
+    }
+
+    #[test]
+    fn dashboard_draft_admits_environment_vars_and_repository_skills_but_rejects_user_skills() {
+        let submission = EnvironmentSubmission::parse(
+            b"cpu=2000&memory=4096&disk=40&repo_url_100=https%3A%2F%2Fgithub.com%2Facme%2Fdemo.git&environment_vars=APP_ENV%3Dstaging&repository_skills=.agents%2Fskills%2Frust%20codex%2Cclaude-code",
+        )
+        .expect("parse submission with env vars and repo skills");
+        let mut form = submission.form_view("token".to_owned());
+        let draft = submission
+            .validate_and_draft("org-test", &mut form)
+            .expect("draft with env vars and repo skills");
+        let spec = validated_dashboard_project_spec(&draft, &[]).expect("admitted by dashboard");
+        assert_eq!(
+            spec.environment.get("APP_ENV").map(String::as_str),
+            Some("staging")
+        );
+        assert_eq!(spec.skills.len(), 1);
+        assert_eq!(spec.skills[0].reference, ".agents/skills/rust");
+        assert_eq!(spec.skills[0].agents, vec!["claude-code", "codex"]);
+
+        let mut with_user_skill = spec;
+        with_user_skill
+            .skills
+            .push(codewire_project::SkillSelection {
+                source: codewire_project::SkillSource::User,
+                reference: "personal".to_owned(),
+                agents: Vec::new(),
+            });
+        assert_eq!(
+            ensure_dashboard_project_support(&with_user_skill),
+            Err(PROJECT_FEATURE_UNAVAILABLE)
+        );
     }
 
     #[test]
