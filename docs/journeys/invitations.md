@@ -19,7 +19,8 @@ are observed; the email's arrival is observed on Dev only. The account's
 hourly limit is observed on Dev and on Production (v0.4.19, source
 92672c5c4). The organization's hourly limit, and the dashboard's refusal for
 both, are observed on Dev (source e8e593b86). The pending cap and the
-unverified-inviter refusal are observed on Kind (source 35bacfcbb).
+unverified-inviter refusal are observed on Kind (source 35bacfcbb), and the
+mail-off vouched-inviter flow on Kind (source 1ef5ca1f6c8f).
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -30,7 +31,7 @@ unverified-inviter refusal are observed on Kind (source 35bacfcbb).
 | `invite-revoke` | observed 2026-12-16 on `c6fde215e8` (#4508) | not yet observed |
 | `org-leave` | the CLI observed 2026-11-15 on 20f2f4b0a (#4519); the account page observed on Kind 2026-11-22, main's dashboard 253add63cd | not yet observed |
 | `invite-limits` | the account's hourly limit observed 2026-11-14 on 09c05f268; the organization's limit and the dashboard refusal observed 2026-11-15 on e8e593b86 (#4457); the pending cap observed on Kind only, 2026-11-15 on 35bacfcbb (#4457) | the account's hourly limit observed 2026-11-14 on 92672c5c4 (#4457); the rest not yet observed |
-| `invite-unverified` | observed on Kind only, 2026-11-15 on 35bacfcbb (#4457) | not yet observed |
+| `invite-unverified` | observed on Kind only, 2026-11-15 on 35bacfcbb (#4457); mail-off vouched inviter observed on Kind, 2026-12-16 on 1ef5ca1f6c8f (#4805) | not yet observed |
 | `invite-signup` | observed 2026-11-23 on 1cf36b4f61 up to the verification email being sent; its arrival, verification and Accept not observed (#3840) | not yet observed |
 
 ## Before the walk
@@ -594,4 +595,32 @@ invitations.
     - Neither refused address had an invitation or an email row.
     - After `email_verified` was set back to true, the same `cw org invite`
       was accepted.
+  - Kind (mail off), 2026-12-16, the retained profile `cwt-s6790` on source
+    `1ef5ca1f6c8f` (includes #4848; `address_proof.rs` and
+    `invitation_limits.rs` unchanged through `origin/main`), the profile's own
+    `cw` (`cw 0.1.0`), with `CODEWIRE_SES_ENABLED` unset (#4805). Before
+    #4848, the database test recorded the base symptom (`email_not_verified`
+    for `email_vouched_by = 'bootstrap'`). On the fix, with scratch accounts
+    and a scratch organization (`walk-4805-org`):
+    - As a bootstrapped admin (`email_verified = false`,
+      `email_vouched_by = 'bootstrap'`), `cw org invite` for an admin invitee
+      exited 0, printed the one-time `/accept-invite#t=...` link and "Email
+      not sent: email delivery is not configured on this server; share the
+      link instead. The link is shown only once.". **Send Invite** on the
+      Members page answered HTTP 200 with "Invitation created".
+    - Clearing the admin's vouch (`email_vouched_by = NULL`, keeping
+      `email_verified = false`) caused `cw org invite` to exit 1 with
+      "Invite: verify your email address before inviting members" and
+      **Send Invite** to answer HTTP 422 with "Verify your email address
+      before inviting members.", writing 0 invitation rows. Restoring
+      `email_vouched_by = 'bootstrap'` restored inviting.
+    - As a vouched invitee (`email_verified = false`,
+      `email_vouched_by = 'invitation'`), opening and accepting the one-time
+      link on `/accept-invite` answered HTTP 200 ("Welcome to the team") and
+      added the invitee as `admin`. Running `cw org invite` as that vouched
+      invitee exited 0 and created a pending invitation; clearing the
+      invitee's vouch caused `cw org invite` to exit 1 with "Invite: verify
+      your email address before inviting members".
+    - Every scratch user, session, token, organization, member, invitation
+      and `rate_limit` row was removed by exact ID afterwards (0 leftovers).
   - Dev and Production: not yet observed.
