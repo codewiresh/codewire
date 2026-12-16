@@ -34,7 +34,7 @@ Updated 2026-12-08.
 | `sandbox-list-ttl-and-last-event` | cw-web | not yet observed | not yet observed |
 | `sandbox-row-menu` | cw-web | partly observed 2026-11-24 (open, held, dialog items and Escape at 1440, on every delivery) | not yet observed |
 | `sandbox-setup-retry` | cw-hosted-runtime | observed 2026-11-23 (the dashboard on every delivery; the CLI on 2026-11-21, all but the 2-minute note) | not yet observed |
-| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`) and 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275): R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement; restart-cause recording added under #5997/#6104, pending post-delivery re-walk), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, R9 GitHub disconnect continuity (observed in `credentials.md` under #6093/#6865), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, and inbox rendering not yet walked | not yet observed |
+| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`), 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275), and 2026-12-16 (`a48a59a39c`, #6105): migration `0127` 8-cause schema live on Dev, R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement; restart-cause recording added under #5997/#6104, pending post-delivery re-walk), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, R9 GitHub disconnect continuity (observed in `credentials.md` under #6093/#6865), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, `platform_release`/`platform_restart`/`connection_changed` live triggers (guarded by #6092/#6093/#6103), `daemon_restarted` detection (#6096), and inbox rendering not yet walked | not yet observed |
 | `sandbox-attach-repaint` | cw-direct-udp | partly observed 2026-11-18 (#5120) | not yet observed |
 | `sandbox-cp-upload` | cw-workspace-mount | observed 2026-11-14 (#4460) | not yet observed |
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
@@ -1422,6 +1422,44 @@ never saw (#5950). Builds on #3772's restart notice
   - A deleted Pod stands in for a node drain on Dev; a lost node is walked on
     Kind or in a planned drill, never by taking a Production node away.
 - **Observed:**
+  - Dev, 2026-12-16, post-`#7972` delivery walk (`#6105`): Dev ran source
+    `a48a59a39c8ada0022fb1b89df877cfe9400feb9` (`codewire/deploy` `06fef44439`,
+    `services` `sha256:17277caa1d33`, `dashboard` `sha256:58f8d25d517d`), with
+    `cw` built from `a48a59a39c` under the synthetic Dev smoke identity:
+    - **Schema & constraints (`0127_environment_restart_cause_variants.sql`):**
+      verified `_sqlx_migrations` version `127` (`environment restart cause
+      variants`, `success=t`) and all three widened `CHECK` constraints
+      (`environments_restart_cause_check`,
+      `environments_restart_pending_cause_check`,
+      `sandbox_restart_notices_cause_check`) carrying all eight causes
+      (`pod_failed`, `runtime_replaced`, `node_lost`, `configuration_changed`,
+      `platform_release`, `platform_restart`, `connection_changed`,
+      `daemon_restarted`).
+    - **Live unplanned restart (`runtime_replaced`) + planned stop/start clear:**
+      created `w6105-walk-130308` (`640be674-4d5c-4eac-bcd6-05a7e434f27e`,
+      `cw-dpool-1000m-1024mi-120gi-3bbd785e-29e19227`, initial `podUid`
+      `8b3bb828-3ca9-44ad-872c-8a63f08abe68`), deleted its Pod at `13:03:12Z`,
+      and observed auto-recovery to `state=running` at `13:03:24Z` (12 s) on
+      replacement `podUid` `5c6bf56b-a0b5-4fb7-90df-4393f03bd0d6`. `cw --cloud
+      ls` printed `! w6105-walk-130308 restarted on its own just now: its
+      runtime was replaced. Programs that were running stopped.` and `-> cw info
+      w6105-walk-130308`; `cw --cloud info` printed `Restarted: 16 Dec 14:03
+      (just now) on its own: its runtime was replaced. Files are safe; programs
+      that were running stopped.` and `Notice: Restarted at 13:03 UTC after its
+      runtime was replaced. Running processes were lost.`; JSON carried
+      `"error_code": "sandbox_restarted"`, `"restart_cause":
+      "runtime_replaced"`, and `"restarted_at": "2026-12-16T13:03:24Z"`;
+      `sandbox_restart_notices` recorded row
+      `427198bc-6c4e-4244-b045-7992a3a8e331` (`runtime_replaced`). Planned
+      `cw --cloud stop` + `cw --cloud start` returned `state=running` at
+      `13:03:42Z` with `restarted_at`, `restart_cause`, `error_code`, and
+      `error_reason` all cleared to `null`. Removed `w6105-walk-130308` by exact
+      name and verified 0 leftover Sandboxes in `cw --cloud ls` and 0 leftover
+      Pods in `dev-sandboxes`.
+    - **Not yet observed live:** `platform_release`, `platform_restart`, and
+      `connection_changed` live triggers (prevented on healthy runs by `#6092`,
+      `#6093`, and `#6103`; per-cause rendering verified by unit tests in
+      `#7972`) and `daemon_restarted` live detection (tracked in `#6096`).
   - Dev, 2026-12-08, remaining forceable checklist items (`#5997`, R15, R16,
     R7/R8): Dev ran source `c45393c1f16ffec6d80817328bf6bf2cb2558620`
     (`dashboard` `sha256:d45bcf79fccd`, `services` `sha256:de24f52a8315`) then
