@@ -125,7 +125,7 @@
   --light-qr-light: #ffffff;
   --dark-bg-auth: #0d0f12;
   --light-bg-auth: #f8f9fb;
-  --dark-logo-filter: none;
+  --dark-logo-filter: brightness(1.08) saturate(0.54);
   --light-logo-filter: brightness(0);
   --dark-terminal-bg: #0d0f12;
   --light-terminal-bg: #0e1014;

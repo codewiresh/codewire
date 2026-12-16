@@ -315,6 +315,14 @@ test("Settings Appearance selects palettes and colour mode and persists across n
   const defaultSidebar = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--bg-sidebar").trim());
   const defaultBase = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--bg-base").trim());
   expect(defaultSidebar, "sidebar surface separates from canvas").not.toBe(defaultBase);
+  const defaultLogoFilter = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--logo-filter").trim());
+  expect(defaultLogoFilter, "Slate Cream dark logo applies brighter cream filter").toBe("brightness(1.08) saturate(0.54)");
+
+  // Enterprise Cream retains its base #DBD1AD wordmark without filter.
+  await page.locator('[data-palette-choice="enterprise-cream"]').click();
+  await expect(html).toHaveAttribute("data-palette", "enterprise-cream");
+  const enterpriseCreamLogoFilter = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--logo-filter").trim());
+  expect(enterpriseCreamLogoFilter, "Enterprise Cream dark logo keeps base wordmark").toBe("none");
 
   // Switch to Enterprise Teal and verify CSS token update + persistence.
   await page.locator('[data-palette-choice="enterprise-teal"]').click();
@@ -336,6 +344,8 @@ test("Settings Appearance selects palettes and colour mode and persists across n
   await expect(html).toHaveAttribute("data-palette", "redline");
   await expect(html).toHaveAttribute("data-theme", "light");
   await expect(page.locator(".cw-sidebar-slot [data-theme-switch]")).toHaveAttribute("data-theme-current", "light");
+  const lightLogoFilter = await page.evaluate(() => getComputedStyle(document.querySelector(".cw-console-brand img")!).filter);
+  expect(lightLogoFilter, "light mode renders black wordmark").toBe("brightness(0)");
 
   // Return to Settings and restore defaults (Slate Cream + System).
   await page.goto(`${origin}/reference/fixtures/settings-account.html`);
@@ -344,6 +354,9 @@ test("Settings Appearance selects palettes and colour mode and persists across n
   await page.locator('[data-theme-mode="system"]').click();
   await expect(html).not.toHaveAttribute("data-palette", /./);
   await expect(html).not.toHaveAttribute("data-theme", /./);
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+  const restoredLogoFilter = await page.evaluate(() => getComputedStyle(document.querySelector(".cw-console-brand img")!).filter);
+  expect(restoredLogoFilter, "restored Slate Cream dark logo applies brighter cream filter").toBe("brightness(1.08) saturate(0.54)");
 });
 
 test("terminal surface paints --terminal-bg edge to edge in both dark and light modes", async ({ page }) => {
