@@ -2496,8 +2496,34 @@ Pod's report. The status reads:
   it doesn't. `cw` says "Network policy NAME isn't enforced on this
   deployment: outbound connections are not restricted." (#3997)
 
-`cw info` shows a hosted environment's status, and with `FAILED_CLOSED` its
-reason in words, with the code under `--output json`.
+`cw info` and the dashboard show a hosted environment's egress status, and
+with `FAILED_CLOSED` its reason in words (with the code under `cw info --output
+json`). Which network cuts are announced to users (#6111):
+
+- **Announced as an egress refusal (`FAILED_CLOSED`)**: lockdown refusal
+  (`lockdown_not_applied`), self-check failure (`self_check_failed`), policy
+  digest mismatch (`policy_digest_mismatch`), or any future fail-closed code.
+  `cw info` shows `Egress: blocked: <reason>` and the enforcement notice; the
+  dashboard shows a danger banner on the Sandbox page, a danger status line on
+  the Sandboxes list when no higher-priority error is present, and the `Egress`
+  row in Sandbox details.
+- **Announced as egress unavailable (`UNCONFIRMED` on a running Sandbox)**:
+  `cw-egress` disconnected, crashed, evicted, version-skewed, or stale past 15
+  minutes (leaving a running broker Sandbox past its 30-second post-bind grace
+  without a fresh enforcement report). `cw info` shows
+  `Egress: unavailable (enforcement unconfirmed)` and the unconfirmed notice
+  (non-running Sandboxes keep `Egress: unconfirmed`); the dashboard shows a
+  warning banner on the Sandbox page, a warning status line on the Sandboxes
+  list when no higher-priority error is present, and the `Egress` row in
+  Sandbox details.
+- **Not announced as a Sandbox egress outage**: seamless `cw-egress` rolling
+  upgrades where status stays `ENFORCED` (a failed reconnect becomes
+  `UNCONFIRMED`), hosted-egress switch flips with broker settings kept (#6070),
+  release policy re-applies that match, transient control-plane, coordinator,
+  gateway, STUN or DERP blips (running Sandboxes keep their last policy on
+  `cw-egress` or fall back to DERP), and upstream DNS, KubeSpan or
+  credential-service restarts (covered by operator alerts or credential
+  front-door errors rather than egress enforcement status).
 
 `ListNetworkPolicies` and `GetNetworkPolicy` also say whether the deployment
 enforces hosted network policies, which is whether hosted egress is on.

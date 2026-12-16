@@ -323,6 +323,8 @@ mod tests {
                 ports: Vec::new(),
                 sources: None,
                 network_policy: String::new(),
+                egress_enforcement: "",
+                egress_failure: String::new(),
                 mesh_network: None,
                 tailscale: None,
                 credential_attention: Vec::new(),

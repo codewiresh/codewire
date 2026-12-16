@@ -1564,6 +1564,13 @@ pub(crate) struct EnvironmentRow {
     /// Selected network policy name (`open`, `web`, `locked`, or custom policy
     /// name), or empty when platform network policies are off.
     pub(crate) network_policy: String,
+    /// Hosted egress enforcement state (`enforced`, `enforcing`, `not_enforced`,
+    /// `unconfirmed`, `failed_closed`, `unknown`, or empty when absent).
+    pub(crate) egress_enforcement: &'static str,
+    /// Hosted egress fail-closed code (`self_check_failed`,
+    /// `policy_digest_mismatch`, `lockdown_not_applied`, or another code),
+    /// non-empty only when `egress_enforcement == "failed_closed"`.
+    pub(crate) egress_failure: String,
     /// Hosted Mesh Network attachment and state (`Environment.network`,
     /// `network_state`, `network_failure`, #5115).
     pub(crate) mesh_network: Option<EnvironmentMeshNetworkView>,
@@ -1661,6 +1668,82 @@ impl EnvironmentRow {
             "None"
         } else {
             &self.network_policy
+        }
+    }
+
+    /// Whether the Sandbox has a hosted egress enforcement status to display.
+    pub(crate) fn has_egress_status(&self) -> bool {
+        !self.egress_enforcement.is_empty()
+    }
+
+    /// Hosted egress status in words for the Sandbox details card.
+    pub(crate) fn egress_label(&self) -> String {
+        match self.egress_enforcement {
+            "not_enforced" => "Not enforced".to_owned(),
+            "unconfirmed" => {
+                if self.state == "running" {
+                    "Unavailable (enforcement unconfirmed)".to_owned()
+                } else {
+                    "Unconfirmed".to_owned()
+                }
+            }
+            "enforced" => "Enforced".to_owned(),
+            "enforcing" => "Applying the selected policy".to_owned(),
+            "failed_closed" => match self.egress_failure.as_str() {
+                "self_check_failed" => "Blocked: egress self-check failed".to_owned(),
+                "policy_digest_mismatch" => "Blocked: policy could not be confirmed".to_owned(),
+                "lockdown_not_applied" => {
+                    "Blocked: platform egress lockdown is not in place".to_owned()
+                }
+                "" => "Blocked".to_owned(),
+                code => format!("Blocked ({code})"),
+            },
+            other => other.to_owned(),
+        }
+    }
+
+    /// Banner `(tone, text)` for a running Sandbox whose egress is refused or
+    /// unavailable, or `None` when egress is healthy or the Sandbox is not running.
+    pub(crate) fn egress_banner_notice(&self) -> Option<(&'static str, String)> {
+        if self.state != "running" {
+            return None;
+        }
+        match self.egress_enforcement {
+            "failed_closed" => {
+                let text = match self.egress_failure.as_str() {
+                    "self_check_failed" => {
+                        "Outbound network access is blocked: this Sandbox's egress self-check failed."
+                            .to_owned()
+                    }
+                    "policy_digest_mismatch" => {
+                        "Outbound network access is blocked: this Sandbox's network policy could not be confirmed."
+                            .to_owned()
+                    }
+                    "lockdown_not_applied" => {
+                        "Outbound network access is blocked: the platform's egress lockdown is not in place."
+                            .to_owned()
+                    }
+                    "" => {
+                        "Outbound network access is blocked: network policy enforcement failed."
+                            .to_owned()
+                    }
+                    code => format!("Outbound network access is blocked ({code})."),
+                };
+                Some(("danger", text))
+            }
+            "unconfirmed" => {
+                let text = if self.network_policy.is_empty() {
+                    "Outbound network access is unavailable: network policy enforcement could not be confirmed on this Sandbox right now."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Outbound network access is unavailable: we can't confirm network policy {} is applied to this Sandbox right now.",
+                        self.network_policy
+                    )
+                };
+                Some(("warning", text))
+            }
+            _ => None,
         }
     }
 

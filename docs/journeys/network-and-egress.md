@@ -3040,8 +3040,9 @@ Synthetic API-key and token-shape checks observed on Dev `77066b9dfb`
 
 Issue: #4000.
 
-- **Entry points:** the environment's network policy status, in `cw info`
-  and the API; no user action starts the checks.
+- **Entry points:** the environment's network policy status, in `cw info`,
+  the dashboard (Sandbox workspace banner, Sandbox details card and Sandboxes
+  list) and the API; no user action starts the checks.
 - **States to exercise:**
   - a Sandbox on a deployment with hosted egress off;
   - with hosted egress on, a stopped Sandbox;
@@ -3181,8 +3182,15 @@ Issue: #4000.
     run anything in it; a claim that cannot confirm that within its limit
     fails, and never hands over an unrestricted Sandbox;
   - while its egress path is down the Sandbox reaches nothing, by any
-    route; when the path is back it reconnects by itself and its status
-    reads `ENFORCED` again;
+    route; while running without a fresh report (`UNCONFIRMED`) `cw info`
+    shows `Egress: unavailable (enforcement unconfirmed)` with the unconfirmed
+    notice, and the dashboard shows a warning banner on the Sandbox page, a
+    warning status line on the Sandboxes list and the `Egress` row in Sandbox
+    details; on an egress refusal (`FAILED_CLOSED`), `cw info` shows
+    `Egress: blocked: …` with the enforcement notice, and the dashboard shows
+    a danger banner, a danger status line on the Sandboxes list and the
+    `Egress` row in Sandbox details (#6111; not yet observed); when the path
+    is back it reconnects by itself and its status reads `ENFORCED` again;
   - a running Sandbox keeps its egress on its last policy through a
     control-plane outage; one started or reconnecting during the outage has
     no egress until it ends;

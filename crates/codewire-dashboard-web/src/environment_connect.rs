@@ -1337,6 +1337,27 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
                 }
             })
             .unwrap_or_default(),
+        egress_enforcement: environment
+            .network_policy
+            .as_option()
+            .map(|policy| {
+                use codewire_proto::codewire::v1::NetworkPolicyEnforcement as Enforcement;
+                match policy.enforcement.as_known() {
+                    Some(Enforcement::Unspecified) => "",
+                    Some(Enforcement::NotEnforced) => "not_enforced",
+                    Some(Enforcement::Unconfirmed) => "unconfirmed",
+                    Some(Enforcement::Enforced) => "enforced",
+                    Some(Enforcement::Enforcing) => "enforcing",
+                    Some(Enforcement::FailedClosed) => "failed_closed",
+                    None => "unknown",
+                }
+            })
+            .unwrap_or(""),
+        egress_failure: environment
+            .network_policy
+            .as_option()
+            .map(|policy| policy.failure_code.trim().to_owned())
+            .unwrap_or_default(),
         mesh_network: crate::view::EnvironmentMeshNetworkView::from_proto(
             &environment.network,
             environment.network_state,

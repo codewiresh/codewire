@@ -81,11 +81,16 @@ where
     if let Some(egress) = egress_label(environment) {
         output.push_str(&format!("{:<14} {egress}\n", "Egress:"));
     }
-    // Not enforced, or nothing confirms it: say so in a sentence (#3997).
+    // Not enforced, refused, or nothing confirms it: say so in a sentence.
     if let Some(notice) = environment
         .network_policy
         .as_ref()
-        .filter(|policy| matches!(policy.enforcement.as_str(), "not_enforced" | "unconfirmed"))
+        .filter(|policy| {
+            matches!(
+                policy.enforcement.as_str(),
+                "not_enforced" | "unconfirmed" | "failed_closed"
+            )
+        })
         .and_then(super::policy_notice::enforcement_notice)
     {
         output.push_str(&format!("{:<14} {notice}\n", "Notice:"));
@@ -233,7 +238,13 @@ pub(crate) fn env_state_label(environment: &Environment) -> &str {
 pub(crate) fn egress_label(environment: &Environment) -> Option<String> {
     let label = match environment.egress_enforcement.as_deref()? {
         "not_enforced" => "not enforced".to_owned(),
-        "unconfirmed" => "unconfirmed".to_owned(),
+        "unconfirmed" => {
+            if env_state_label(environment) == "running" {
+                "unavailable (enforcement unconfirmed)".to_owned()
+            } else {
+                "unconfirmed".to_owned()
+            }
+        }
         "enforced" => "enforced".to_owned(),
         "enforcing" => "applying the selected policy".to_owned(),
         "failed_closed" => match environment.egress_failure.as_deref() {

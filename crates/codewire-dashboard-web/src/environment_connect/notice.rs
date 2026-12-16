@@ -105,7 +105,42 @@ pub(super) fn resolve_status_notice(
         return (String::new(), String::new(), "info");
     }
     let (message, tone) = status_notice(state, &environment.error_code, &environment.error_reason);
+    if state == "running"
+        && message.is_empty()
+        && let Some((code, egress_message, egress_tone)) = egress_list_status_notice(environment)
+    {
+        return (code.to_owned(), egress_message, egress_tone);
+    }
     (environment.error_code.clone(), message, tone)
+}
+
+fn egress_list_status_notice(
+    environment: &Environment,
+) -> Option<(&'static str, String, &'static str)> {
+    use codewire_proto::codewire::v1::NetworkPolicyEnforcement as Enforcement;
+    let policy = environment.network_policy.as_option()?;
+    match policy.enforcement.as_known()? {
+        Enforcement::FailedClosed => {
+            let text = match policy.failure_code.trim() {
+                "self_check_failed" => "Egress blocked: self-check failed".to_owned(),
+                "policy_digest_mismatch" => {
+                    "Egress blocked: policy could not be confirmed".to_owned()
+                }
+                "lockdown_not_applied" => {
+                    "Egress blocked: platform lockdown not in place".to_owned()
+                }
+                "" => "Egress blocked: enforcement failed".to_owned(),
+                code => format!("Egress blocked ({code})"),
+            };
+            Some(("egress_refused", text, "danger"))
+        }
+        Enforcement::Unconfirmed => Some((
+            "egress_unavailable",
+            "Egress unavailable (enforcement unconfirmed)".to_owned(),
+            "warning",
+        )),
+        _ => None,
+    }
 }
 
 fn transient_scheduling_notice_stale(
@@ -200,6 +235,13 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
             SandboxNotice::banner(SETTING_UP.to_owned(), "neutral").kind("setup")
         }
         ("running", _) if row.suspended => SandboxNotice::none(),
+        ("running", _) if row.egress_banner_notice().is_some() => {
+            if let Some((tone, text)) = row.egress_banner_notice() {
+                SandboxNotice::banner(text, tone)
+            } else {
+                SandboxNotice::none()
+            }
+        }
         ("running", _) if !row.hibernate_fallback_reason.is_empty() => SandboxNotice {
             dismissible: true,
             ..SandboxNotice::banner(
@@ -621,5 +663,114 @@ mod tests {
         });
         assert_eq!(real_error.status_code, "container_start_failed");
         assert_eq!(real_error.status_message, "Image pull failed");
+    }
+
+    #[test]
+    fn running_egress_refusal_and_unavailable_states_surface_as_notices() {
+        use codewire_proto::codewire::v1::{EnvironmentNetworkPolicy, NetworkPolicyEnforcement};
+
+        let make_row =
+            |state: EnvironmentState, enforcement: NetworkPolicyEnforcement, failure_code: &str| {
+                environment_row(Environment {
+                    id: "00000000-0000-4000-8000-000000000021".into(),
+                    name: "egress-box".into(),
+                    state: state.into(),
+                    desired_state: DesiredState::Started.into(),
+                    setup_complete: true,
+                    network_policy: Some(EnvironmentNetworkPolicy {
+                        reference: "web".into(),
+                        name: "web".into(),
+                        enforcement: enforcement.into(),
+                        failure_code: failure_code.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+            };
+
+        // Egress refusal (FAILED_CLOSED) surfaces as a danger banner and list status.
+        for (code, expected_banner, expected_list, expected_detail) in [
+            (
+                "lockdown_not_applied",
+                "Outbound network access is blocked: the platform's egress lockdown is not in place.",
+                "Egress blocked: platform lockdown not in place",
+                "Blocked: platform egress lockdown is not in place",
+            ),
+            (
+                "self_check_failed",
+                "Outbound network access is blocked: this Sandbox's egress self-check failed.",
+                "Egress blocked: self-check failed",
+                "Blocked: egress self-check failed",
+            ),
+            (
+                "policy_digest_mismatch",
+                "Outbound network access is blocked: this Sandbox's network policy could not be confirmed.",
+                "Egress blocked: policy could not be confirmed",
+                "Blocked: policy could not be confirmed",
+            ),
+        ] {
+            let refused = make_row(
+                EnvironmentState::Running,
+                NetworkPolicyEnforcement::FailedClosed,
+                code,
+            );
+            assert_eq!(refused.egress_enforcement, "failed_closed");
+            assert_eq!(refused.egress_label(), expected_detail);
+            assert_eq!(refused.status_code, "egress_refused");
+            assert_eq!(refused.status_tone, "danger");
+            assert_eq!(refused.status_message, expected_list);
+            let notice = sandbox_notice(&refused);
+            assert_eq!(notice.kind, "banner");
+            assert_eq!(notice.tone, "danger");
+            assert_eq!(notice.text, expected_banner);
+            assert!(!notice.dismissible);
+        }
+
+        // Egress unavailable (UNCONFIRMED while running) surfaces as a warning banner and list status.
+        let unavailable = make_row(
+            EnvironmentState::Running,
+            NetworkPolicyEnforcement::Unconfirmed,
+            "",
+        );
+        assert_eq!(unavailable.egress_enforcement, "unconfirmed");
+        assert_eq!(
+            unavailable.egress_label(),
+            "Unavailable (enforcement unconfirmed)"
+        );
+        assert_eq!(unavailable.status_code, "egress_unavailable");
+        assert_eq!(unavailable.status_tone, "warning");
+        assert_eq!(
+            unavailable.status_message,
+            "Egress unavailable (enforcement unconfirmed)"
+        );
+        let notice = sandbox_notice(&unavailable);
+        assert_eq!(notice.kind, "banner");
+        assert_eq!(notice.tone, "warning");
+        assert_eq!(
+            notice.text,
+            "Outbound network access is unavailable: we can't confirm network policy web is applied to this Sandbox right now."
+        );
+        assert!(!notice.dismissible);
+
+        // Stopped Sandbox with UNCONFIRMED is not an active outage.
+        let stopped = make_row(
+            EnvironmentState::Stopped,
+            NetworkPolicyEnforcement::Unconfirmed,
+            "",
+        );
+        assert_eq!(stopped.egress_label(), "Unconfirmed");
+        assert_eq!(stopped.status_code, "");
+        assert_eq!(stopped.status_message, "");
+
+        // Healthy ENFORCED running Sandbox shows no egress banner or list error.
+        let healthy = make_row(
+            EnvironmentState::Running,
+            NetworkPolicyEnforcement::Enforced,
+            "",
+        );
+        assert_eq!(healthy.egress_label(), "Enforced");
+        assert_eq!(healthy.status_message, "");
+        assert_eq!(sandbox_notice(&healthy).kind, "none");
     }
 }

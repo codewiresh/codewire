@@ -3223,12 +3223,21 @@ fn format_env_info_text_says_why_hosted_egress_is_blocked_and_json_keeps_the_cod
     assert!(!format_env_info_text(&environment).contains("Egress:"));
     for (enforcement, failure, line) in [
         ("not_enforced", None, "Egress:        not enforced\n"),
-        ("unconfirmed", None, "Egress:        unconfirmed\n"),
+        (
+            "unconfirmed",
+            None,
+            "Egress:        unavailable (enforcement unconfirmed)\n",
+        ),
         ("enforced", None, "Egress:        enforced\n"),
         (
             "failed_closed",
             Some("lockdown_not_applied"),
             "Egress:        blocked: the platform's egress lockdown is not in place\n",
+        ),
+        (
+            "failed_closed",
+            Some("policy_digest_mismatch"),
+            "Egress:        blocked: its policy could not be confirmed\n",
         ),
         (
             "failed_closed",
@@ -3245,6 +3254,17 @@ fn format_env_info_text_says_why_hosted_egress_is_blocked_and_json_keeps_the_cod
     let json = serde_json::to_value(&environment).unwrap();
     assert_eq!(json["egress_enforcement"], "failed_closed");
     assert_eq!(json["egress_failure"], "self_check_failed");
+
+    let mut stopped = test_environment(
+        "12345678-abcd-4000-9000-000000000001",
+        Some("builder"),
+        "stopped",
+    );
+    stopped.egress_enforcement = Some("unconfirmed".to_string());
+    assert!(
+        format_env_info_text(&stopped).contains("Egress:        unconfirmed\n"),
+        "stopped unconfirmed should stay unconfirmed"
+    );
 }
 
 /// `cw info` says in a sentence that a policy isn't enforced, or that
@@ -3273,6 +3293,12 @@ fn format_env_info_text_says_whether_the_policy_is_enforced_in_a_sentence() {
             "unconfirmed",
             Some(
                 "Notice:        We can't confirm network policy open is applied to this environment right now.\n",
+            ),
+        ),
+        (
+            "failed_closed",
+            Some(
+                "Notice:        Network policy open couldn't be confirmed as enforced: this environment's outbound connections are refused until it is.\n",
             ),
         ),
         ("enforced", None),

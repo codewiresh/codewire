@@ -4113,6 +4113,8 @@ mod tests {
                 ports: Vec::new(),
                 sources: None,
                 network_policy: String::new(),
+                egress_enforcement: "",
+                egress_failure: String::new(),
                 mesh_network: None,
                 tailscale: None,
                 credential_attention: Vec::new(),
@@ -4219,6 +4221,8 @@ mod tests {
             ports: Vec::new(),
             sources: None,
             network_policy: String::new(),
+            egress_enforcement: "",
+            egress_failure: String::new(),
             mesh_network: None,
             tailscale: None,
             credential_attention: Vec::new(),
@@ -6687,6 +6691,8 @@ mod tests {
                 ports: Vec::new(),
                 sources: None,
                 network_policy: String::new(),
+                egress_enforcement: "",
+                egress_failure: String::new(),
                 mesh_network: None,
                 tailscale: None,
                 credential_attention: Vec::new(),
@@ -7381,6 +7387,79 @@ mod tests {
         assert!(hydrated_html.contains(r#"data-region-preview-domain="us.cwpreview.sh""#));
         assert!(hydrated_html.contains("US East (Newark)"));
         assert!(hydrated_html.contains(r#"data-default-preview-domain="cwpreview.sh""#));
+    }
+
+    #[test]
+    fn dashboard_renders_egress_refusal_and_unavailable_in_workspace_details_and_list() {
+        use codewire_proto::codewire::v1::{
+            DesiredState, Environment, EnvironmentNetworkPolicy, EnvironmentState,
+            NetworkPolicyEnforcement,
+        };
+
+        let organization = test_organization();
+
+        let refused = environment_connect::environment_row(Environment {
+            id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".into(),
+            name: "refused-box".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: DesiredState::Started.into(),
+            setup_complete: true,
+            network_policy: Some(EnvironmentNetworkPolicy {
+                reference: "web".into(),
+                name: "web".into(),
+                enforcement: NetworkPolicyEnforcement::FailedClosed.into(),
+                failure_code: "lockdown_not_applied".into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        });
+        let refused_workspace = render_terminal(&organization, refused.clone());
+        assert!(refused_workspace.contains(r#"data-kind="banner" data-tone="danger""#));
+        assert!(refused_workspace.contains(
+            "Outbound network access is blocked: the platform&#39;s egress lockdown is not in place."
+        ));
+        assert!(refused_workspace.contains(
+            "<dt>Egress</dt><dd data-sandbox-egress-status>Blocked: platform egress lockdown is not in place</dd>"
+        ));
+
+        let unavailable = environment_connect::environment_row(Environment {
+            id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd".into(),
+            name: "unavailable-box".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: DesiredState::Started.into(),
+            setup_complete: true,
+            network_policy: Some(EnvironmentNetworkPolicy {
+                reference: "open".into(),
+                name: "open".into(),
+                enforcement: NetworkPolicyEnforcement::Unconfirmed.into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        });
+        let unavailable_workspace = render_terminal(&organization, unavailable.clone());
+        assert!(unavailable_workspace.contains(r#"data-kind="banner" data-tone="warning""#));
+        assert!(unavailable_workspace.contains(
+            "Outbound network access is unavailable: we can&#39;t confirm network policy open is applied to this Sandbox right now."
+        ));
+        assert!(unavailable_workspace.contains(
+            "<dt>Egress</dt><dd data-sandbox-egress-status>Unavailable (enforcement unconfirmed)</dd>"
+        ));
+
+        let list_page = lifecycle_test_page(vec![refused, unavailable]);
+        let list_html = EnvironmentListTemplate {
+            organization: &organization,
+            page: &list_page,
+        }
+        .render()
+        .unwrap();
+        assert!(list_html.contains(
+            r#"data-tone="danger" title="Egress blocked: platform lockdown not in place">Egress blocked: platform lockdown not in place</small>"#
+        ));
+        assert!(list_html.contains(
+            r#"data-tone="warning" title="Egress unavailable (enforcement unconfirmed)">Egress unavailable (enforcement unconfirmed)</small>"#
+        ));
     }
 }
 
