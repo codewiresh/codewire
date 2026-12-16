@@ -187,9 +187,38 @@ pub(crate) fn cloud_export(
         )
         .with_idle_hibernate(
             (environment.idle_hibernate_seconds > 0).then_some(environment.idle_hibernate_seconds),
-        ),
+        )
+        .with_tailscale(exported_tailscale(environment.tailscale.as_deref())),
         notes,
     })
+}
+
+fn exported_tailscale(
+    status: Option<&crate::presentation::EnvironmentTailscaleStatus>,
+) -> Option<codewire_project::TailscaleConfig> {
+    let status = status.filter(|ts| ts.enabled && ts.desired_state != "disconnected")?;
+    if let Some(name) = status
+        .connection_name
+        .as_deref()
+        .or(status.connection_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(codewire_project::TailscaleConfig::Connection {
+            connection: name.to_owned(),
+        });
+    }
+    if status.auth_mode == "interactive" {
+        let control_url = status
+            .control_url
+            .as_deref()
+            .and_then(|url| codewire_project::normalize_tailscale_control_url(url).ok());
+        return Some(codewire_project::TailscaleConfig::Interactive {
+            control_url,
+            accept_routes: status.accept_routes,
+        });
+    }
+    None
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

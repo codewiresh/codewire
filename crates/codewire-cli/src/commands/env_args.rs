@@ -213,6 +213,50 @@ pub(crate) struct EnvCreateArgs {
         help = "Network policy for outbound connections: open (the default, any TCP port), web (TCP 22, 80 and 443), locked, or a policy from `cw policy`; a cloud deployment enforces it only where its hosted egress is on. Unrelated to --network, which joins a Mesh network"
     )]
     pub(crate) policy: Option<policy::PolicyName>,
+    #[arg(
+        long,
+        value_name = "CONNECTION",
+        conflicts_with_all = [
+            "tailscale_interactive",
+            "no_tailscale",
+            "tailscale_control_url",
+            "tailscale_accept_routes"
+        ],
+        help = "Connect the cloud sandbox to a managed Tailscale/Headscale organization connection (by name or ID); overrides codewire.yaml tailscale"
+    )]
+    pub(crate) tailscale: Option<String>,
+    #[arg(
+        long = "tailscale-interactive",
+        conflicts_with_all = ["tailscale", "no_tailscale"],
+        help = "Start managed userspace Tailscale in ad-hoc interactive browser sign-in mode on the cloud sandbox; overrides codewire.yaml tailscale"
+    )]
+    pub(crate) tailscale_interactive: bool,
+    #[arg(
+        long = "tailscale-control-url",
+        value_name = "URL",
+        requires = "tailscale_interactive",
+        conflicts_with_all = ["tailscale", "no_tailscale"],
+        help = "Headscale https:// control URL for --tailscale-interactive (omit for tailscale.com)"
+    )]
+    pub(crate) tailscale_control_url: Option<String>,
+    #[arg(
+        long = "tailscale-accept-routes",
+        requires = "tailscale_interactive",
+        conflicts_with_all = ["tailscale", "no_tailscale"],
+        help = "Accept advertised subnet routes with --tailscale-interactive"
+    )]
+    pub(crate) tailscale_accept_routes: bool,
+    #[arg(
+        long = "no-tailscale",
+        conflicts_with_all = [
+            "tailscale",
+            "tailscale_interactive",
+            "tailscale_control_url",
+            "tailscale_accept_routes"
+        ],
+        help = "Do not start managed Tailscale, even when codewire.yaml configures tailscale"
+    )]
+    pub(crate) no_tailscale: bool,
     #[arg(short, long, default_value_t = true, help = "Watch startup progress")]
     pub(crate) follow: bool,
     #[arg(

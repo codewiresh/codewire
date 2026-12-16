@@ -31,19 +31,26 @@ pub(crate) fn env_create_request_from_source(
         .context("invalid --ttl duration")?;
     let preset_id = trimmed_optional(args.preset_id.clone());
     let mut provenance = project_file::Provenance::new(source.clone());
-    let (mut project_spec, file_idle_stop, file_idle_suspend, file_idle_hibernate) =
+    let (mut project_spec, file_idle_stop, file_idle_suspend, file_idle_hibernate, file_tailscale) =
         match source.path() {
             Some(_) => {
                 let document = sources::load_platform_document(&source.paths())?;
                 provenance.unused_fields = document.unused_fields;
-                let (stop, suspend, hibernate) = (
+                let (stop, suspend, hibernate, tailscale) = (
                     document.idle_stop_seconds,
                     document.idle_suspend_seconds,
                     document.idle_hibernate_seconds,
+                    document.tailscale,
                 );
-                (document.spec, stop, suspend, hibernate)
+                (document.spec, stop, suspend, hibernate, tailscale)
             }
-            None => (codewire_project::ProjectSpec::default(), None, None, None),
+            None => (
+                codewire_project::ProjectSpec::default(),
+                None,
+                None,
+                None,
+                None,
+            ),
         };
     provenance.file_chose_sources =
         crate::commands::lifecycle_output::source_preview::file_chose_sources(&project_spec, args);
@@ -65,6 +72,7 @@ pub(crate) fn env_create_request_from_source(
         ),
         None => file_idle_hibernate,
     };
+    let tailscale = resolve_create_tailscale(args, file_tailscale)?;
     if let Some(preset) = &args.preset_slug {
         project_spec.preset = preset.trim().to_owned();
     } else if preset_id.is_some() {
@@ -143,12 +151,60 @@ pub(crate) fn env_create_request_from_source(
             allow_spawn: args.allow_spawn,
             spawn_max_depth: args.spawn_max_depth,
             spawn_max_children: args.spawn_max_children,
+            tailscale,
             project_spec,
             labels: crate::commands::labels::labels_from_args(&args.labels)?,
             ..Default::default()
         },
         provenance,
     ))
+}
+
+fn resolve_create_tailscale(
+    args: &EnvCreateArgs,
+    from_file: Option<codewire_project::TailscaleConfig>,
+) -> anyhow::Result<Option<crate::presentation::CreateEnvironmentTailscale>> {
+    if args.no_tailscale {
+        return Ok(None);
+    }
+    if let Some(connection) = args.tailscale.as_deref() {
+        let normalized = codewire_project::normalize_tailscale_connection_ref(connection)
+            .context("invalid --tailscale")?;
+        return Ok(Some(
+            crate::presentation::CreateEnvironmentTailscale::Connection {
+                connection_id: normalized,
+            },
+        ));
+    }
+    if args.tailscale_interactive {
+        let control_url = args
+            .tailscale_control_url
+            .as_deref()
+            .and_then(trimmed_str)
+            .map(codewire_project::normalize_tailscale_control_url)
+            .transpose()
+            .context("invalid --tailscale-control-url")?;
+        return Ok(Some(
+            crate::presentation::CreateEnvironmentTailscale::Interactive {
+                control_url,
+                accept_routes: args.tailscale_accept_routes,
+            },
+        ));
+    }
+    Ok(from_file.map(|config| match config {
+        codewire_project::TailscaleConfig::Connection { connection } => {
+            crate::presentation::CreateEnvironmentTailscale::Connection {
+                connection_id: connection,
+            }
+        }
+        codewire_project::TailscaleConfig::Interactive {
+            control_url,
+            accept_routes,
+        } => crate::presentation::CreateEnvironmentTailscale::Interactive {
+            control_url,
+            accept_routes,
+        },
+    }))
 }
 
 pub(crate) fn parse_create_memory(value: Option<&str>) -> anyhow::Result<Option<i32>> {
@@ -202,4 +258,99 @@ pub(crate) fn prepare_platform_env_create(
         }
     }
     Ok((request, provenance))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::CreateEnvironmentTailscale;
+
+    fn parse_create_args(argv: &[&str]) -> EnvCreateArgs {
+        let (_, _, command) = crate::commands::env_operation(Cli::try_parse_from(argv).unwrap());
+        let EnvCommand::Create(args) = command else {
+            panic!("expected create command");
+        };
+        *args
+    }
+
+    #[test]
+    fn create_request_reads_tailscale_from_file_and_lets_flags_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("codewire.yaml");
+        std::fs::write(
+            &file,
+            "version: 1\nimage: workspace\ntailscale:\n  connection: headscale-prod\n",
+        )
+        .unwrap();
+        let file_arg = file.to_string_lossy().into_owned();
+
+        let from_file = env_create_request_from_args(&parse_create_args(&[
+            "cw", "create", "--file", &file_arg,
+        ]))
+        .expect("from file");
+        assert_eq!(
+            from_file.tailscale,
+            Some(CreateEnvironmentTailscale::Connection {
+                connection_id: "headscale-prod".into(),
+            })
+        );
+
+        let cleared = env_create_request_from_args(&parse_create_args(&[
+            "cw",
+            "create",
+            "--file",
+            &file_arg,
+            "--no-tailscale",
+        ]))
+        .expect("--no-tailscale");
+        assert_eq!(cleared.tailscale, None);
+
+        let override_conn = env_create_request_from_args(&parse_create_args(&[
+            "cw",
+            "create",
+            "--file",
+            &file_arg,
+            "--tailscale",
+            "other-tailnet",
+        ]))
+        .expect("--tailscale override");
+        assert_eq!(
+            override_conn.tailscale,
+            Some(CreateEnvironmentTailscale::Connection {
+                connection_id: "other-tailnet".into(),
+            })
+        );
+
+        let override_interactive = env_create_request_from_args(&parse_create_args(&[
+            "cw",
+            "create",
+            "--file",
+            &file_arg,
+            "--tailscale-interactive",
+            "--tailscale-control-url",
+            "https://hs.example.com/",
+            "--tailscale-accept-routes",
+        ]))
+        .expect("--tailscale-interactive override");
+        assert_eq!(
+            override_interactive.tailscale,
+            Some(CreateEnvironmentTailscale::Interactive {
+                control_url: Some("https://hs.example.com".into()),
+                accept_routes: true,
+            })
+        );
+    }
+
+    #[test]
+    fn create_request_rejects_invalid_tailscale_control_url() {
+        let err = env_create_request_from_args(&parse_create_args(&[
+            "cw",
+            "create",
+            "--tailscale-interactive",
+            "--tailscale-control-url",
+            "http://hs.example.com",
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("https://"));
+    }
 }

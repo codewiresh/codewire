@@ -19,6 +19,7 @@ mod forks;
 mod idle;
 mod labels;
 mod network_status;
+mod tailscale;
 use create_request::{create_environment_request_from_proto, proto_create_environment_request};
 use environment_wire::environment_from_proto;
 pub(crate) use forks::ForkEnvironmentInput;
@@ -26,6 +27,10 @@ pub(crate) use forks::ForkEnvironmentInput;
 pub(crate) use forks::proto_fork_environment_request;
 pub(crate) use network_status::environment_network_policy_from_proto;
 use network_status::{egress_enforcement, network_failure, network_state};
+pub(crate) use tailscale::TailscaleUpdateAction;
+use tailscale::{
+    create_tailscale_from_proto, environment_tailscale_from_proto, proto_create_tailscale,
+};
 
 /// Typed EnvironmentService facade preserving the CLI's established
 /// presentation shapes over the shared Connect client.

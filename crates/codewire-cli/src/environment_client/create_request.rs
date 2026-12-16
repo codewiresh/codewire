@@ -51,6 +51,11 @@ pub(super) fn proto_create_environment_request(
         spawn_max_depth: request.spawn_max_depth,
         spawn_max_children: request.spawn_max_children,
         region: request.region.clone(),
+        tailscale: request
+            .tailscale
+            .as_ref()
+            .map(proto_create_tailscale)
+            .into(),
         ..Default::default()
     }
 }
@@ -106,6 +111,10 @@ pub(super) fn create_environment_request_from_proto(
         allow_spawn: value.allow_spawn,
         spawn_max_depth: value.spawn_max_depth,
         spawn_max_children: value.spawn_max_children,
+        tailscale: value
+            .tailscale
+            .into_option()
+            .and_then(create_tailscale_from_proto),
     })
 }
 
@@ -134,5 +143,29 @@ mod tests {
         assert!(decoded.allow_spawn);
         assert_eq!(decoded.spawn_max_depth, Some(2));
         assert_eq!(decoded.spawn_max_children, Some(8));
+    }
+
+    #[test]
+    fn tailscale_selection_round_trips_through_create_environment_proto() {
+        let conn_req = CreateEnvironmentRequest {
+            tailscale: Some(CreateEnvironmentTailscale::Connection {
+                connection_id: "ts-conn-123".into(),
+            }),
+            ..Default::default()
+        };
+        let wire = proto_create_environment_request("org-1", &conn_req);
+        let decoded = create_environment_request_from_proto(wire).expect("decode connection");
+        assert_eq!(decoded.tailscale, conn_req.tailscale);
+
+        let interactive_req = CreateEnvironmentRequest {
+            tailscale: Some(CreateEnvironmentTailscale::Interactive {
+                control_url: Some("https://hs.example.com".into()),
+                accept_routes: true,
+            }),
+            ..Default::default()
+        };
+        let wire = proto_create_environment_request("org-1", &interactive_req);
+        let decoded = create_environment_request_from_proto(wire).expect("decode interactive");
+        assert_eq!(decoded.tailscale, interactive_req.tailscale);
     }
 }

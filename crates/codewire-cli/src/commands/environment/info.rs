@@ -71,6 +71,13 @@ where
     if let Some(network) = environment.network.as_deref().and_then(trimmed_str) {
         output.push_str(&format!("{:<14} {}\n", "Network:", network));
     }
+    if let Some(summary) = environment
+        .tailscale
+        .as_deref()
+        .and_then(crate::commands::tailscale::env_info_tailscale_summary)
+    {
+        output.push_str(&format!("{:<14} {summary}\n", "Tailscale:"));
+    }
     if let Some(policy) = &environment.network_policy {
         output.push_str(&format!("{:<14} {}\n", "NetworkPolicy:", policy.summary()));
         // An explicit `open` allows every TCP port since #3997.

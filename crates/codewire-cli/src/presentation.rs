@@ -127,6 +127,105 @@ pub struct Environment {
     pub network_policy: Option<EnvironmentNetworkPolicy>,
     /// Keys and values its users set to find and group it (#5804).
     pub labels: BTreeMap<String, String>,
+    /// Managed userspace Tailscale state for a hosted Sandbox (#5741, #8033).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<Box<EnvironmentTailscaleStatus>>,
+}
+
+/// Per-Sandbox managed Tailscale configuration and live daemon-reported state.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EnvironmentTailscaleStatus {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_name: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_url: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub auth_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    pub accept_routes: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub desired_state: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailnet_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magic_dns: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Stored organization Tailscale/Headscale connection metadata.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TailscaleConnection {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_url: Option<String>,
+    pub auth_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_group: Option<String>,
+    pub accept_routes: bool,
+    pub environments_using: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+/// Organization Tailscale connections and OIDC issuer metadata.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TailscaleConnectionsList {
+    pub connections: Vec<TailscaleConnection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc_issuer_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc_subject_pattern: Option<String>,
+    pub sandbox_identity_enabled: bool,
+}
+
+/// Managed Tailscale selection passed when creating a cloud Sandbox.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CreateEnvironmentTailscale {
+    Connection {
+        connection_id: String,
+    },
+    Interactive {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_url: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        accept_routes: bool,
+    },
 }
 
 /// A hosted environment's network policy (#4000).
@@ -519,6 +618,9 @@ pub struct CreateEnvironmentRequest {
     /// Maximum active descendants under the root sandbox (1..=20).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_max_children: Option<i32>,
+    /// Optional managed userspace Tailscale selection to start on boot (#5741, #8033).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<CreateEnvironmentTailscale>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]

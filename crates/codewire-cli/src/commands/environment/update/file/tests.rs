@@ -14,6 +14,7 @@ fn document(yaml: &str) -> PlatformDocument {
         idle_stop_seconds: parsed.idle_stop_seconds,
         idle_suspend_seconds: parsed.idle_suspend_seconds,
         idle_hibernate_seconds: parsed.idle_hibernate_seconds,
+        tailscale: parsed.tailscale,
         unused_fields: Vec::new(),
     }
 }

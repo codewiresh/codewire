@@ -91,6 +91,8 @@ pub(crate) use credential_input::*;
 pub(crate) use proxy::{ProxyArgs, handle_proxy_command};
 mod labels;
 pub(crate) use labels::{LabelArgs, handle_label};
+pub(crate) mod tailscale;
+pub(crate) use tailscale::{TailscaleArgs, handle_tailscale};
 pub(crate) mod mesh_peer;
 pub(crate) mod report_types;
 mod rex;

@@ -99,5 +99,9 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
         egress_enforcement,
         egress_failure,
         labels: value.labels.into_iter().collect(),
+        tailscale: value
+            .tailscale
+            .into_option()
+            .map(|ts| Box::new(environment_tailscale_from_proto(ts))),
     })
 }

@@ -27,6 +27,14 @@ pub(super) fn reject_unsupported_native_create_options(args: &EnvCreateArgs) -> 
     if args.isolation.is_some() {
         unsupported.push("--isolation");
     }
+    if args.tailscale.is_some()
+        || args.tailscale_interactive
+        || args.tailscale_control_url.is_some()
+        || args.tailscale_accept_routes
+        || args.no_tailscale
+    {
+        unsupported.push("managed Tailscale");
+    }
     if !args.follow || args.no_wait {
         unsupported.push("asynchronous creation");
     }
@@ -114,6 +122,18 @@ mod tests {
         assert_eq!(
             message,
             "local environments do not support: --ttl, asynchronous creation"
+        );
+
+        let EnvCommand::Create(create) =
+            command(&["cw", "create", "--local", "--tailscale", "headscale-prod"])
+        else {
+            panic!("expected a create");
+        };
+        assert_eq!(
+            reject_unsupported_native_create_options(&create)
+                .unwrap_err()
+                .to_string(),
+            "local environments do not support: managed Tailscale"
         );
     }
 

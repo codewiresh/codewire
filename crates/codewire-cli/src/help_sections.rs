@@ -78,6 +78,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "nuke",
             "refresh-skills",
             "checkpoint",
+            "tailscale",
             "local-https",
         ],
     ),

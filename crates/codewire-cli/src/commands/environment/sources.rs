@@ -54,6 +54,8 @@ pub(super) struct PlatformDocument {
     pub(super) idle_suspend_seconds: Option<i32>,
     /// `idle_hibernate`, sent beside the spec as `idle_stop` is (#6647).
     pub(super) idle_hibernate_seconds: Option<i32>,
+    /// Managed Tailscale selection from `codewire.yaml`, sent beside the spec (#8033).
+    pub(super) tailscale: Option<codewire_project::TailscaleConfig>,
     /// Whether the file names `working_directory`, rather than leaving it to
     /// follow its repositories.
     pub(super) working_directory_explicit: bool,
@@ -97,6 +99,7 @@ pub(super) fn load_platform_document(paths: &[&Path]) -> anyhow::Result<Platform
         idle_stop_seconds: document.idle_stop_seconds,
         idle_suspend_seconds: document.idle_suspend_seconds,
         idle_hibernate_seconds: document.idle_hibernate_seconds,
+        tailscale: document.tailscale,
         unused_fields,
     })
 }

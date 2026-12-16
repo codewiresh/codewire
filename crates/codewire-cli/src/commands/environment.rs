@@ -576,7 +576,7 @@ async fn handle_platform_env_command_with_created(
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     if let EnvCommand::Create(args) = command {
-        return Box::pin(handle_platform_env_create(globals, &paths, *args)).await;
+        return Box::pin(handle_platform_env_create(globals, &paths, args)).await;
     }
     let platform = resolve_platform(globals, &paths, &env)?;
     let environment_client = EnvironmentClient::new(&platform)?;

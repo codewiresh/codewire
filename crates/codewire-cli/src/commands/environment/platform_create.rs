@@ -8,7 +8,7 @@ use crate::commands::lifecycle_output::Address;
 pub(super) async fn handle_platform_env_create(
     globals: &Globals,
     paths: &ResolvePaths,
-    mut args: EnvCreateArgs,
+    mut args: Box<EnvCreateArgs>,
 ) -> anyhow::Result<Option<Environment>> {
     // A create reads and checks its configuration, and names where it came
     // from, before it reads the platform settings or sends any request.
@@ -24,8 +24,12 @@ pub(super) async fn handle_platform_env_create(
         }
     }
     let guided_flow = args.guided && super::super::guided::available(args.output) && !args.yes;
-    let platform =
-        &super::super::launch_setup::resolve_guided_platform(globals, paths, guided_flow).await?;
+    let platform = &Box::pin(super::super::launch_setup::resolve_guided_platform(
+        globals,
+        paths,
+        guided_flow,
+    ))
+    .await?;
     // A network a cloud create can never use is refused before any request.
     refuse_requested_cloud_mesh(args.network.as_deref(), args.no_network)?;
     let environment_client = &EnvironmentClient::new(platform)?;
@@ -33,7 +37,12 @@ pub(super) async fn handle_platform_env_create(
     let org = CreateOrganization::new(platform, organization_client, globals.org.as_deref());
     if guided_flow {
         let located = globals.with_org(Some(org.for_setup(globals).await?.to_owned()));
-        super::super::launch_setup::edit_cloud_create(&located, &mut args, &prepared.0).await?;
+        Box::pin(super::super::launch_setup::edit_cloud_create(
+            &located,
+            &mut args,
+            &prepared.0,
+        ))
+        .await?;
         // Apply edits through the same resolver and file precedence as
         // the original validated request, before any create request.
         let source = project_file::select_from(
@@ -70,11 +79,23 @@ pub(super) async fn handle_platform_env_create(
         None
     };
     if let Some(mesh) = mesh {
-        require_cloud_network_membership(globals, paths, &env, &mesh).await?;
+        Box::pin(require_cloud_network_membership(
+            globals, paths, &env, &mesh,
+        ))
+        .await?;
         request.network = Some(mesh.network_id);
     }
     request.network_policy = args.policy.clone().map(String::from);
-    let (names, card_shown) = sources::prepare_create_sources(
+    if let Some(crate::presentation::CreateEnvironmentTailscale::Connection { connection_id }) =
+        request.tailscale.as_mut()
+    {
+        let resolved = Box::pin(
+            environment_client.resolve_tailscale_connection(org.id().await?, connection_id),
+        )
+        .await?;
+        *connection_id = resolved.id;
+    }
+    let (names, card_shown) = Box::pin(sources::prepare_create_sources(
         platform,
         environment_client,
         &org,
@@ -82,14 +103,17 @@ pub(super) async fn handle_platform_env_create(
         &mut request,
         provenance.card_label(),
         provenance.file_chose_sources,
-    )
+    ))
     .await?;
     // Only the guided create reviews, and it already knows its organization.
     if guided_flow {
         let org_label = org.display_label().await?;
-        let preset_resources =
-            resolve_preset_resources_for_review(organization_client, org.id().await?, &request)
-                .await;
+        let preset_resources = Box::pin(resolve_preset_resources_for_review(
+            organization_client,
+            org.id().await?,
+            &request,
+        ))
+        .await;
         if !super::super::launch_setup::review_cloud_create(
             &args,
             &request,
@@ -101,7 +125,7 @@ pub(super) async fn handle_platform_env_create(
         }
     }
     let began = Instant::now();
-    let environment = create_in_organization(environment_client, &org, &request).await?;
+    let environment = Box::pin(create_in_organization(environment_client, &org, &request)).await?;
     if args.output == OutputFormat::Text
         && let Some(asked) = args.policy.as_deref()
     {

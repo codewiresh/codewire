@@ -25,6 +25,7 @@ mod overrides;
 mod platform_projection;
 mod repository;
 mod selection;
+pub mod tailscale;
 mod vm_only;
 mod yaml;
 
@@ -64,6 +65,10 @@ pub use repository::{
     github_ssh_source, parse_repository_ssh_host,
 };
 pub use selection::{ProjectSecretSelector, StoragePlacement, StorageReference};
+pub use tailscale::{
+    MAX_TAILSCALE_CONNECTION_REF_BYTES, MAX_TAILSCALE_CONTROL_URL_BYTES, TAILSCALE_FIELD,
+    TailscaleConfig, normalize_tailscale_connection_ref, normalize_tailscale_control_url,
+};
 pub use vm_only::{
     MAX_VM_ONLY_DEPTH, MAX_VM_ONLY_MATCH_STEPS, MAX_VM_ONLY_MATCHES, MAX_VM_ONLY_PATH_BYTES,
     MAX_VM_ONLY_PATTERNS, MAX_VM_ONLY_WALK_DIRECTORIES, MAX_VM_ONLY_WALK_ENTRIES, VmOnlyCursor,
@@ -151,6 +156,10 @@ pub struct ProjectDocument {
     /// `idle_hibernate` in seconds, 0 for off; `None` when the file does not
     /// say. Like `idle_stop` and `idle_suspend`, never part of `spec` (#6647).
     pub idle_hibernate_seconds: Option<i32>,
+    /// Declarative managed userspace Tailscale configuration for cloud
+    /// Sandboxes; `None` when the file does not configure one. Like
+    /// `idle_stop`, never part of `spec`.
+    pub tailscale: Option<TailscaleConfig>,
     working_directory_explicit: bool,
 }
 
@@ -606,6 +615,8 @@ struct RawProject {
     idle_suspend: Option<idle_suspend::IdleSuspendValue>,
     #[serde(default)]
     idle_hibernate: Option<idle_hibernate::IdleHibernateValue>,
+    #[serde(default)]
+    tailscale: Option<tailscale::RawTailscaleBlock>,
 }
 
 #[derive(Debug, Default, Deserialize)]

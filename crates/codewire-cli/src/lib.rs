@@ -716,6 +716,11 @@ enum Command {
     Access(EnvAccessArgs),
     #[command(about = "Manage cloud environment collaborators")]
     Share(EnvShareArgs),
+    #[command(
+        about = "Manage userspace Tailscale on a cloud sandbox",
+        long_about = "Inspect, connect, re-authenticate, or disconnect Codewire's managed userspace Tailscale client on a cloud sandbox, or list the organization's Tailscale/Headscale connections:\n  cw tailscale status ENV\n  cw tailscale connect ENV --connection NAME\n  cw tailscale connect ENV --interactive [--control-url URL] [--accept-routes]\n  cw tailscale disconnect ENV\n  cw tailscale reauth ENV\n  cw tailscale connections"
+    )]
+    Tailscale(Box<TailscaleArgs>),
     #[command(about = "Protect a cloud environment from deletion")]
     Protect(EnvTargetArgs),
     #[command(about = "Remove deletion protection from a cloud environment")]
@@ -753,7 +758,7 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(program) = args.first_mut() {
         *program = "cw".to_string();
     }
-    run_from(args).await
+    Box::pin(run_from(args)).await
 }
 
 /// One-shot launch trampoline. The thin binary calls this before creating an
@@ -1044,7 +1049,7 @@ where
         Command::Fork(args) => handle_fork_command(&globals, args).await,
         Command::Snapshot(args) => handle_snapshot_command(&globals, args).await,
         Command::Checkpoint(args) => handle_checkpoint_command(&globals, args).await,
-        Command::Network { command } => handle_network_command(&globals, command).await,
+        Command::Network { command } => Box::pin(handle_network_command(&globals, command)).await,
         Command::Mesh { command } => handle_mesh_command(&globals, command).await,
         Command::HostedDaemon => run_hosted_daemon().await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1110,6 +1115,7 @@ where
         }
         Command::Ls(args) => flat::handle_ls(&globals, args).await,
         Command::Label(args) => handle_label(&globals, args).await,
+        Command::Tailscale(args) => Box::pin(handle_tailscale(&globals, *args)).await,
         Command::Attach(args) => {
             let globals = globals.with_org(args.org.clone());
             handle_attach_command(&globals, args).await
@@ -1156,7 +1162,7 @@ where
         | Command::RefreshSkills(_)) => {
             let operation = flat::direct_environment_command(command)
                 .map_err(|_| anyhow::anyhow!("not an environment operation"))?;
-            flat::operation(&globals, operation).await
+            Box::pin(flat::operation(&globals, operation)).await
         }
         Command::Help(args) => flat::handle_help(args),
         Command::Version => print_version(),

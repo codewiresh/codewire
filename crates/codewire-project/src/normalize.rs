@@ -76,6 +76,10 @@ pub(super) fn normalize_raw_project(raw: RawProject) -> Result<ProjectDocument, 
             .as_ref()
             .map(crate::idle_hibernate::IdleHibernateValue::seconds)
             .transpose()?,
+        tailscale: raw
+            .tailscale
+            .map(crate::tailscale::RawTailscaleBlock::normalize)
+            .transpose()?,
         working_directory_explicit,
     };
     if let (Some(suspend), Some(hibernate)) = (

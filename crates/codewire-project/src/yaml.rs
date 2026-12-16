@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use crate::{
     CredentialBinding, LocalMountMode, LocalProjectIntent, NetworkBinding, ProjectDocument,
-    ProjectError, ProjectSpec, RepositorySpec, SecretBindings, SkillSource, WorkspacePathMode,
+    ProjectError, ProjectSpec, RepositorySpec, SecretBindings, SkillSource, TailscaleConfig,
+    WorkspacePathMode,
 };
 
 impl ProjectDocument {
@@ -26,6 +27,7 @@ impl ProjectDocument {
             idle_stop_seconds: None,
             idle_suspend_seconds: None,
             idle_hibernate_seconds: None,
+            tailscale: None,
             working_directory_explicit,
         }
     }
@@ -48,12 +50,21 @@ impl ProjectDocument {
         self
     }
 
+    /// The same document with managed `tailscale` configuration set.
+    pub fn with_tailscale(mut self, tailscale: Option<TailscaleConfig>) -> Self {
+        self.tailscale = tailscale;
+        self
+    }
+
     /// The document as codewire.yaml, in the schema's key order. A host port
     /// binding is written as its application port's `host_port`/`guest_port`
     /// pair; a binding whose guest port is not an application port is
     /// appended, and so becomes one when the file is parsed.
     pub fn to_yaml(&self) -> Result<String, ProjectError> {
         self.spec.validate()?;
+        if let Some(tailscale) = &self.tailscale {
+            tailscale.validate()?;
+        }
         let spec = &self.spec;
         let local = &self.local;
         let mut ports = spec
@@ -151,6 +162,23 @@ impl ProjectDocument {
             idle_hibernate: self
                 .idle_hibernate_seconds
                 .map(crate::format_idle_hibernate),
+            tailscale: self.tailscale.as_ref().map(|config| match config {
+                TailscaleConfig::Connection { connection } => YamlTailscale {
+                    connection: Some(connection.as_str()),
+                    interactive: None,
+                    control_url: None,
+                    accept_routes: None,
+                },
+                TailscaleConfig::Interactive {
+                    control_url,
+                    accept_routes,
+                } => YamlTailscale {
+                    connection: None,
+                    interactive: Some(true),
+                    control_url: control_url.as_deref(),
+                    accept_routes: (*accept_routes).then_some(true),
+                },
+            }),
         };
         // Long one-line values, such as a pinned image or a known_hosts
         // line, stay on one line; text with newlines is a literal block.
@@ -226,6 +254,20 @@ struct YamlProject<'a> {
     idle_suspend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     idle_hibernate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tailscale: Option<YamlTailscale<'a>>,
+}
+
+#[derive(Serialize)]
+struct YamlTailscale<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interactive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accept_routes: Option<bool>,
 }
 
 #[derive(Serialize)]
