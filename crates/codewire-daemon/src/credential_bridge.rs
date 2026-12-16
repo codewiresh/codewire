@@ -247,7 +247,14 @@ impl CredentialBridge {
 
     fn effective_config(&self) -> Option<CredentialBridgeConfig> {
         let Some(rebound) = self.rebound_state() else {
-            return self.config.clone();
+            return self.config.clone().map(|mut config| {
+                if let Ok(Some(shared)) = &self.inner {
+                    let identity = shared.identity();
+                    config.environment_id = identity.environment_id;
+                    config.environment_generation = identity.environment_generation;
+                }
+                config
+            });
         };
         match rebound.projection {
             Some(projection) if projection.selection_sha256.is_none() => None,
@@ -317,6 +324,25 @@ impl CredentialBridge {
                 }
             }
             std::borrow::Cow::Owned(updated)
+        } else if let Ok(shared) = self.shared() {
+            // Local VM hibernate and checkpoint restores rotate the shared
+            // bridge identity directly through `auth_rotation` without setting
+            // hosted `rebound` state; project the rotated identity into every
+            // launch so `ProjectionContext` matches the active generation.
+            let identity = shared.identity();
+            if config.credential_bridge.as_ref().is_some_and(|bridge| {
+                bridge.environment_id != identity.environment_id
+                    || bridge.environment_generation != identity.environment_generation
+            }) {
+                let mut updated = config.clone();
+                if let Some(bridge_config) = updated.credential_bridge.as_mut() {
+                    bridge_config.environment_id = identity.environment_id;
+                    bridge_config.environment_generation = identity.environment_generation;
+                }
+                std::borrow::Cow::Owned(updated)
+            } else {
+                std::borrow::Cow::Borrowed(config)
+            }
         } else {
             std::borrow::Cow::Borrowed(config)
         };
@@ -1876,5 +1902,243 @@ mod tests {
         assert!(response.starts_with(b"HTTP/1.1 503 Service Unavailable"));
 
         harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_auth_rotation_updates_launch_config_and_projection_context() {
+        use codewire_workload_secrets::{
+            EnvironmentProjection, PROJECTION_REQUEST_LIFETIME_MS, ProjectionContext,
+            ProjectionRecipient, seal_environment_projection,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let initial_id = uuid::Uuid::new_v4();
+        let selection_sha256 = [0x42; 32];
+        let bridge_config = CredentialBridgeConfig {
+            transport: CredentialBridgeTransport::Local,
+            environment_id: initial_id,
+            environment_generation: 1,
+            ingress_socket: temp.path().join("provider.sock"),
+            ingress_uid: unsafe { libc::geteuid() },
+            ingress_gid: unsafe { libc::geteuid() },
+        };
+        let config = crate::Config {
+            listen_addr: "127.0.0.1:0".into(),
+            workspace_root: temp.path().into(),
+            home_root: temp.path().into(),
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: crate::DaemonAuthToken::new(TEST_TOKEN).unwrap(),
+            process_execution: crate::execution::ProcessExecution::Native,
+            credential_bridge: Some(bridge_config.clone()),
+            managed_credential_clients: Default::default(),
+            interception: Some(codewire_access::Interception::new(None)),
+            host: None,
+            launch_projection: Some(crate::config::LaunchProjectionConfig {
+                selection_sha256,
+                native: None,
+            }),
+            session_working_dir: None,
+            sandbox_server_url: None,
+            cache_env: Vec::new(),
+        };
+        let bridge = CredentialBridge::new(config.credential_bridge.clone()).intercepting(true);
+        let auth =
+            crate::auth_rotation::DaemonAuth::new(crate::DaemonAuthToken::new(TEST_TOKEN).unwrap());
+        let (rotation, requests) = crate::auth_rotation::rotation_channel();
+        let rotation_task = tokio::spawn(crate::auth_rotation::serve_rotations(
+            requests,
+            auth,
+            bridge.shared_bridge(),
+            #[cfg(unix)]
+            None,
+        ));
+
+        // Simulate local KVM hibernate restore: same environment_id, generation 1 -> 2.
+        rotation
+            .rotate(crate::auth_rotation::RotatedIdentity {
+                token: crate::DaemonAuthToken::new("rotated-generation-2-token").unwrap(),
+                environment_id: initial_id,
+                environment_generation: 2,
+            })
+            .await
+            .expect("rotate to generation 2");
+
+        let effective = bridge.effective_config().expect("effective config");
+        assert_eq!(effective.environment_id, initial_id);
+        assert_eq!(effective.environment_generation, 2);
+
+        // Connect generation-2 local broker.
+        let (host_tx, host_rx) = tokio::sync::mpsc::channel(8);
+        host_tx
+            .send(Ok(v1::CredentialBridgeHostMessage {
+                payload: Some(v1::credential_bridge_host_message::Payload::Open(
+                    v1::CredentialBridgeOpen {
+                        protocol_version: CREDENTIAL_BRIDGE_PROTOCOL_VERSION,
+                        environment_id: initial_id.to_string(),
+                        environment_generation: 2,
+                        capabilities: Vec::new(),
+                        placeholders: Vec::new(),
+                        managed_credential_clients: String::new(),
+                        bound_credentials: Vec::new(),
+                        registry_credentials: Vec::new(),
+                        projection_selection_sha256: Vec::new(),
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+        let mut conn = bridge
+            .connect_stream_for_test(tokio_stream::wrappers::ReceiverStream::new(host_rx))
+            .await
+            .expect("generation-2 host connects");
+        assert!(matches!(
+            conn.output.next().await.unwrap().unwrap().payload,
+            Some(GuestPayload::Ready(ready)) if ready.environment_generation == 2
+        ));
+
+        // `launch_config` must carry the rotated generation so post-hibernate
+        // `cw exec` builds a generation-2 `ProjectionContext`.
+        let launch = bridge.launch_config(&config).await;
+        let launch_identity = launch
+            .credential_bridge
+            .as_ref()
+            .expect("launch bridge identity");
+        assert_eq!(launch_identity.environment_id, initial_id);
+        assert_eq!(launch_identity.environment_generation, 2);
+
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let context = ProjectionContext {
+            environment_id: *launch_identity.environment_id.as_bytes(),
+            operation_generation: launch_identity.environment_generation,
+            selection_sha256,
+            deadline_unix_ms: now_ms + PROJECTION_REQUEST_LIFETIME_MS,
+        };
+        let recipient = ProjectionRecipient::new();
+        let public_key = recipient.public_key();
+
+        // A stale generation-1 context must still be rejected.
+        let stale = ProjectionContext {
+            operation_generation: 1,
+            ..context.clone()
+        };
+        assert!(
+            bridge
+                .project_environment_for_recipient(stale, public_key)
+                .await
+                .is_err()
+        );
+
+        let expected_context = context.clone();
+        let host_reply = tokio::spawn(async move {
+            let msg = conn
+                .output
+                .next()
+                .await
+                .expect("projection request")
+                .expect("guest frame");
+            let Some(GuestPayload::EnvironmentProjection(req)) = msg.payload else {
+                panic!("expected EnvironmentProjection request");
+            };
+            assert_eq!(req.selection_sha256, selection_sha256);
+            let projection = EnvironmentProjection::from_entries([(
+                "APP_TOKEN".into(),
+                b"synthetic-value".to_vec().into(),
+            )])
+            .expect("projection entries");
+            let sealed =
+                seal_environment_projection(projection, &expected_context, public_key, now_ms)
+                    .expect("seal projection");
+            host_tx
+                .send(Ok(v1::CredentialBridgeHostMessage {
+                    payload: Some(
+                        v1::credential_bridge_host_message::Payload::EnvironmentProjection(
+                            v1::EnvironmentProjectionResponse {
+                                request_id: req.request_id,
+                                result: Some(
+                                    v1::environment_projection_response::Result::SealedProjection(
+                                        sealed,
+                                    ),
+                                ),
+                            },
+                        ),
+                    ),
+                }))
+                .await
+                .unwrap();
+            (host_tx, conn)
+        });
+
+        let relayed = tokio::time::timeout(
+            Duration::from_secs(5),
+            bridge.project_environment_for_recipient(context.clone(), public_key),
+        )
+        .await
+        .expect("projection completes")
+        .expect("generation-2 projection succeeds");
+        let opened = recipient
+            .open(relayed.ciphertext(), &context, now_ms)
+            .expect("open generation-2 projection");
+        assert_eq!(opened.entries().len(), 1);
+        let (_host_tx, _conn) = host_reply.await.unwrap();
+
+        // Also verify checkpoint fork (new environment_id, generation 1).
+        let forked_id = uuid::Uuid::new_v4();
+        rotation
+            .rotate(crate::auth_rotation::RotatedIdentity {
+                token: crate::DaemonAuthToken::new("forked-generation-1-token").unwrap(),
+                environment_id: forked_id,
+                environment_generation: 1,
+            })
+            .await
+            .expect("rotate to forked identity");
+        let (fork_tx, fork_rx) = tokio::sync::mpsc::channel(8);
+        fork_tx
+            .send(Ok(v1::CredentialBridgeHostMessage {
+                payload: Some(v1::credential_bridge_host_message::Payload::Open(
+                    v1::CredentialBridgeOpen {
+                        protocol_version: CREDENTIAL_BRIDGE_PROTOCOL_VERSION,
+                        environment_id: forked_id.to_string(),
+                        environment_generation: 1,
+                        capabilities: Vec::new(),
+                        placeholders: Vec::new(),
+                        managed_credential_clients: String::new(),
+                        bound_credentials: Vec::new(),
+                        registry_credentials: Vec::new(),
+                        projection_selection_sha256: Vec::new(),
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+        let mut fork_conn = bridge
+            .connect_stream_for_test(tokio_stream::wrappers::ReceiverStream::new(fork_rx))
+            .await
+            .expect("forked host connects");
+        assert!(matches!(
+            fork_conn.output.next().await.unwrap().unwrap().payload,
+            Some(GuestPayload::Ready(ready))
+                if ready.environment_id == forked_id.to_string()
+                    && ready.environment_generation == 1
+        ));
+        let forked_launch = bridge.launch_config(&config).await;
+        let forked_identity = forked_launch
+            .credential_bridge
+            .as_ref()
+            .expect("forked launch identity");
+        assert_eq!(forked_identity.environment_id, forked_id);
+        assert_eq!(forked_identity.environment_generation, 1);
+
+        drop(fork_tx);
+        drop(fork_conn);
+        drop(rotation);
+        rotation_task.await.unwrap();
+        bridge.shutdown().await;
     }
 }

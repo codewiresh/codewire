@@ -226,6 +226,11 @@ async fn apply_epoch(
     let clients_changed = next_clients != *current_clients;
 
     let mut effective_config = base_config.clone();
+    let bridge_identity = bridge.identity();
+    if let Some(cb) = effective_config.credential_bridge.as_mut() {
+        cb.environment_id = bridge_identity.environment_id;
+        cb.environment_generation = bridge_identity.environment_generation;
+    }
     effective_config.managed_credential_clients = next_clients;
     effective_config.interception = crate::credential_bridge::apply_epoch_interception(
         base_config,
@@ -239,7 +244,7 @@ async fn apply_epoch(
     let wants_antigravity = effective_config.interception.is_some()
         && next_clients.contains(ManagedCredentialClient::Antigravity);
 
-    let generation = base_config
+    let generation = effective_config
         .credential_bridge
         .as_ref()
         .map_or(0, |bridge| bridge.environment_generation);
