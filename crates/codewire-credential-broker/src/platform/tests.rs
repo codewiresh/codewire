@@ -9,6 +9,7 @@ mod keepalive;
 mod material_cache;
 mod placeholders;
 mod projected;
+mod sleep_and_fleet;
 #[cfg(all(feature = "ssh-agent", target_os = "linux"))]
 mod ssh;
 mod subscription;

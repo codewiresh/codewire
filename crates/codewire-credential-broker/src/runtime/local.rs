@@ -505,6 +505,8 @@ fn map_local_lease_error(
 
 #[cfg(test)]
 mod bound_credential_tests;
+#[cfg(test)]
+mod multi_vm_refresh_tests;
 
 #[cfg(test)]
 mod tests {
