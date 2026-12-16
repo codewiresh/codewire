@@ -45,7 +45,23 @@ Issue: #4531. Code: `packages/codewire-design/dashboard.js`.
 - **Gotchas:** the focus walk must start after the page's first frame, as
   the design-contract walk does (#4529); before it, focus may still be
   moving to Name.
-- **Observed:** not yet observed.
+- **Observed:** Dev, 2026-12-16, Dev source `c6fde215e8` (dashboard
+  `sha256:5bbdf9b1b13a`), headless Chromium at `1440×900` and `390×844` as
+  `personal-walk` (#4531):
+  - Opening `Create Sandbox` with `Enter` focused `#environment-name`, left `0`
+    reachable controls outside the drawer (`inert`), and kept 30 `Tab` and 30
+    `Shift+Tab` presses inside the drawer at both viewports.
+  - A field-help popover opened and closed with `Escape` above the drawer, and
+    closing the drawer returned `document.activeElement` to the `Create
+    Sandbox` trigger (`[data-drawer-trigger]`).
+  - Opening by pointer, editing the name, and clicking the backdrop (desktop)
+    or close button (phone) opened `Leave Create Sandbox?` above the drawer;
+    `Keep editing` kept the drawer open, and `Discard draft` closed it with
+    focus returned to `Create Sandbox`.
+  - Opening `/codewire-dev-personal-walk/new/` directly focused
+    `#environment-name` with `0` reachable controls outside, and closing it
+    with the close button placed focus on `Create Sandbox`.
+  - Screen reader landmark listing: not yet observed.
 
 ## `pending-keeps-focus`: a control waiting on its request keeps focus
 
@@ -101,7 +117,21 @@ Issue: #4533. Code: `packages/codewire-design/preview-ports.js`,
 - **Gotchas:** Chromium drops focus from a button the moment it becomes
   `disabled`; a check that refocuses the control afterwards hides the bug.
   Read `document.activeElement` without focusing anything first.
-- **Observed:** not yet observed.
+- **Observed:** Dev, 2026-12-16, Dev source `c6fde215e8` (dashboard
+  `sha256:5bbdf9b1b13a`), headless Chromium at `1440×900` and `390×844` as
+  `personal-walk` on a disposable live sandbox (`p2-4533-walk-20261216`,
+  removed afterwards; #4533):
+  - In `Edit Sandbox` → `Ports`, pressing `Enter` on `Copy URL` with a held
+    clipboard write set `aria-disabled="true"`, kept `document.activeElement`
+    on `Copy URL`, ignored a second `Enter` (`calls=1`), and kept focus on
+    `Copy URL` after release ("Preview URL copied.") at both viewports.
+  - In `Edit Sandbox` → `Resources`, pressing `Enter` on `Review resize` with a
+    held `/_actions/resize/plan` POST set `aria-disabled="true"`, kept
+    `document.activeElement` on `Review resize`, ignored a second `Enter`
+    (`requests=1`), and kept focus off `<body>` after release at both
+    viewports.
+  - Other controls (`Connect`, `Retry`, `Refresh sessions`, `Rename`, `Remove`,
+    `Restore draft`) are covered by the Playwright design-fixture specs above.
 
 ## `sidebar-more-menu`: Sandbox lifecycle menu in the sidebar rail
 

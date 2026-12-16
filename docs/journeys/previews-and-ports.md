@@ -11,12 +11,12 @@ both placements. The format is in [README.md](README.md).
 
 ## Where the walk stands
 
-Updated 2026-11-21.
+Updated 2026-12-16.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
 | --- | --- | --- | --- | --- | --- |
 | `ports-local-publish` | #4347 | observed on the branch, 2026-11-13 (#4415) | not yet observed | n/a | n/a |
-| `preview-cloud-loopback` | #4357 | n/a | n/a | not yet observed | not yet observed |
+| `preview-cloud-loopback` | #4357 | n/a | n/a | observed 2026-12-16 on `c6fde215e8` (#4357, #4700) | loopback observed 2026-11-25 on v0.4.32 (#4370); signed-out `creator` not yet observed |
 | `ssh-socket-forward` | #5608 | observed 2026-11-20 (#5625) | not yet observed | observed 2026-11-21 (#5621) | not yet observed |
 | `local-https-hostnames` | #4316 | no command yet | no command yet | n/a | n/a |
 | `preview-host-variable` | #4316 | no command yet | no command yet | no command yet | no command yet |
@@ -132,13 +132,28 @@ Issue: #4357. Code: `crates/codewire-orchestration/src/api/preview.rs`.
   (`use-cases/preview-environments.md`), which passes and hides the loopback
   case.
 - **Observed:**
-  - Not yet observed for the loopback server. #4357 reports, from reading
-    the code, that it answers 502 because the proxy dials the Pod's address.
-  - Signed out, on Dev source 14fb7f56a, 2026-11-14 (#4700): a headless
+  - Before the fix, on Dev source `14fb7f56a`, 2026-11-14 (#4700): a headless
     Chromium went from the preview to the authorize step to
     "Sign in to view preview", and `curl` got a bare `401` with
-    `{"error":"unauthorized"}`. Signing in and returning is not yet
-    observed.
+    `{"error":"unauthorized"}`.
+  - Dev, 2026-12-16, Dev source `c6fde215e8`, `cw` v0.4.80, as `personal-walk`
+    on a disposable cloud sandbox (`p2-walk-20261216`, removed afterwards;
+    #4357, #4700):
+    - `python3 -m http.server 3000 --bind 127.0.0.1` (`loop`) and
+      `python3 -m http.server 3001 --bind 0.0.0.0` (`all`), both published with
+      `--access creator`, each served HTTP 200 with "Directory listing for /"
+      to the signed-in creator browser.
+    - Non-browser `curl -i` with no credential answered HTTP 401 with
+      `www-authenticate: Bearer realm="Codewire preview"`,
+      `x-codewire-service: codewire-orchestration`, and body
+      `sign-in required: open this preview in a browser, or send a Codewire
+      API key as Authorization: Bearer cw_...`.
+    - Signed-out headless Chromium opened the `loop` creator preview, followed
+      `303` to `/api/v1/preview-auth/authorize?challenge=…` and `303` to
+      `/login?return_to=…` showing "Sign in to view preview", and after signing
+      in as the creator in the same browser context followed `return_to`
+      through `/.codewire/preview-auth/callback` (`303 /`) back to the loopback
+      preview (HTTP 200, "Directory listing for /").
 
 ## `ssh-socket-forward`: a Unix socket in the environment, forwarded over SSH
 

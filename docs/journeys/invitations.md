@@ -10,7 +10,7 @@ feature on Production. The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-12-06. Invite, email, accept and remove are observed on Dev
+Updated 2026-12-16. Invite, email, accept and remove are observed on Dev
 (source 6c3651dcf), and leaving from `cw` on Dev (source 20f2f4b0a). A new
 invitee's sign-up by the link is observed on Dev up to its verification
 email being sent (source 1cf36b4f61). On
@@ -27,7 +27,7 @@ unverified-inviter refusal are observed on Kind (source 35bacfcbb).
 | `invite-email` | observed 2026-11-13 on 6c3651dcf (#3847) | sent 2026-11-14 on a9dd8b270, arrival not observed (#3847) |
 | `invite-accept` | observed 2026-11-13 on 6c3651dcf (#3840); from the invitation page in a browser 2026-11-22 on bb84688d14 (#5911) | not yet observed |
 | `invite-remove` | observed 2026-11-13 on 6c3651dcf (#3840) | not yet observed |
-| `invite-revoke` | not yet observed (#4508) | not yet observed |
+| `invite-revoke` | observed 2026-12-16 on `c6fde215e8` (#4508) | not yet observed |
 | `org-leave` | the CLI observed 2026-11-15 on 20f2f4b0a (#4519); the account page observed on Kind 2026-11-22, main's dashboard 253add63cd | not yet observed |
 | `invite-limits` | the account's hourly limit observed 2026-11-14 on 09c05f268; the organization's limit and the dashboard refusal observed 2026-11-15 on e8e593b86 (#4457); the pending cap observed on Kind only, 2026-11-15 on 35bacfcbb (#4457) | the account's hourly limit observed 2026-11-14 on 92672c5c4 (#4457); the rest not yet observed |
 | `invite-unverified` | observed on Kind only, 2026-11-15 on 35bacfcbb (#4457) | not yet observed |
@@ -331,7 +331,24 @@ Issues: #4121 (an invitation link admits a sign-up on every server) and #3840
   revoked one-time link is refused.
 - **Gotchas:** without a terminal or with `--output json`, `revoke` refuses
   unless `--yes` is passed.
-- **Observed:** not yet observed on Dev or Production (#4508).
+- **Observed:** Dev, 2026-12-16, Dev source `c6fde215e8`, `cw` v0.4.80, as the
+  Dev smoke identity in `codewire-dev-smoke` and as `personal-walk` (member
+  role) in `codewire-dev-personal-walk` (#4508):
+  - Two simulator invitations (`success+p4508-walk-1@simulator.amazonses.com`
+    and `success+p4508-walk-2@simulator.amazonses.com`) appeared in `cw org
+    invitation list` (text and `--output json`) with email, role, inviter,
+    expiry and ID.
+  - Unknown target exited 1 with `Nothing to revoke: no pending invitation for
+    "…" in this organization; cw org invitation list lists them`.
+  - Without a TTY and without `--yes`, `revoke` exited 1 naming `--yes`.
+  - Answering `n` to the interactive PTY prompt printed `Not revoked.` (exit 0).
+  - Revoking by mixed-case email (`SUCCESS+p4508-walk-1@…`) and by ID with
+    `--yes` removed both; `cw org invitation list --output json` returned `[]`.
+  - Opening the revoked one-time link in signed-out headless Chromium showed
+    `This invitation is no longer valid`.
+  - As a `member`, both `cw org invitation list` and `cw org invitation revoke`
+    exited 1 with `only owner or admin can view invitations`.
+  - Production: not yet observed.
 
 ## `invite-remove`: an owner or admin removes the member
 

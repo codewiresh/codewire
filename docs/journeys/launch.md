@@ -34,7 +34,7 @@ check emails myself."); the last two need a person, as a real inbox does:
 
 ## Where the walk stands
 
-Updated 2026-11-25. On Production, steps 3, 4 and 10, parts of step 9 and the
+Updated 2026-12-16. On Production, steps 3, 4 and 10, parts of step 9 and the
 sending of step 5's invitation are observed, step 8 is reported working, and
 nothing else is.
 
@@ -42,7 +42,7 @@ nothing else is.
 | --- | --- | --- | --- | --- |
 | 1 | `launch-signup` | below, and [signup-and-verification.md](signup-and-verification.md) | failure paths observed 2026-11-11 (#4062); a sign-up not yet observed | the owner's provider pass observed 2026-11-21 on v0.4.26, except the admin delete, which found #5767 |
 | 2 | `launch-agent-push` | below | not yet observed; the fix (#4303) is released in `v0.4.17` | not yet observed |
-| 3 | `launch-preview` | [previews-and-ports.md](previews-and-ports.md) | not yet observed | a loopback server's preview observed 2026-11-25 on v0.4.32 (#4370); the signed-out `creator` state not yet observed |
+| 3 | `launch-preview` | [previews-and-ports.md](previews-and-ports.md) | loopback & `0.0.0.0` creator previews, non-browser 401 and signed-out browser return observed 2026-12-16 on `c6fde215e8` (#4700) | a loopback server's preview observed 2026-11-25 on v0.4.32 (#4370); the signed-out `creator` state not yet observed |
 | 4 | `launch-cp` | [cloud-sandbox.md](cloud-sandbox.md) | upload, resume and download observed 2026-11-13 with builds of the fixes (#4373, #4394), which are tagged `v0.4.18`; not yet observed with it | upload, resume and download observed 2026-11-25 on v0.4.32 (#4370) |
 | 5 | `launch-invite` | [invitations.md](invitations.md) | invite, email, accept and remove observed 2026-11-13 (#3847, #3840) | the invitation and its email's send observed 2026-11-14 on `v0.4.18` (#3847); arrival, accept and remove not yet observed |
 | 6 | `launch-buy-credit` | [billing-and-credits.md](billing-and-credits.md) | card, top-up, costs and refusal observed (#3381, #3954); Add credit and the receipt not yet observed | a first €5 purchase with a new card, and Stripe's receipt, observed 2026-11-21 (#4816); costs not yet observed |
@@ -285,9 +285,15 @@ The launch adds one state to that journey: a signed-out browser that opens a
     in a detached session; `cw ports --publish 8000 --access public` gave a
     preview URL whose first fetch returned the page with HTTP 200, and after
     `--unpublish` the same URL answered 404.
-  - Dev: not yet observed. The signed-out state is not yet observed. The
-    Ports dialog is covered on Kind by
-    `apps/dashboard/e2e/ssr-dashboard.preview-ports.ssr.ts`.
+  - Dev, 2026-12-16, Dev source `c6fde215e8`, `cw` v0.4.80, as `personal-walk`
+    (#4700; details in `preview-cloud-loopback` in
+    [previews-and-ports.md](previews-and-ports.md)): both `127.0.0.1:3000` and
+    `0.0.0.0:3001` `creator` previews served HTTP 200; a non-browser `curl -i`
+    answered HTTP 401 with `WWW-Authenticate: Bearer realm="Codewire preview"`
+    and the sign-in guidance body; and a signed-out headless Chromium
+    redirected to "Sign in to view preview" and returned to the loopback
+    preview (HTTP 200) after signing in as the creator. The Ports dialog is
+    covered on Kind by `apps/dashboard/e2e/ssr-dashboard.preview-ports.ssr.ts`.
 
 ## 4. `launch-cp`: copy a file over 4 MiB in and out, and resume an upload
 
