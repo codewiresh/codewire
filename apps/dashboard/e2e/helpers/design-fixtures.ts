@@ -32,6 +32,7 @@ export const designFixtureSpecs = [
   "ssr-dashboard.setup-progress.ssr.ts",
   "ssr-dashboard.source-recovery.ssr.ts",
   "ssr-dashboard.terminal-renderer.ssr.ts",
+  "ssr-dashboard.workspace-stack.ssr.ts",
 ] as const;
 
 // Application specs that read the design origin only to stand aside when it is

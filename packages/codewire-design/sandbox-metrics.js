@@ -149,7 +149,15 @@
     return "normal";
   }
 
+  const mountedMetrics = new WeakMap();
+
   function createController(root) {
+    if (root && mountedMetrics.has(root)) return mountedMetrics.get(root);
+    const workspace = root?.closest?.(".cw-workspace") || document;
+    const disposeController = new AbortController();
+    const { signal: mountSignal } = disposeController;
+    let disposed = false;
+    let workspaceActive = !(workspace instanceof HTMLElement && workspace.hidden);
     let activeWindow = "15m";
     let paused = root.dataset.terminalSuspended === "true";
     let running = root.dataset.terminalRunning === "true";
@@ -172,7 +180,7 @@
     }
 
     function setMetricsChromeVisible(visible) {
-      document.querySelectorAll("[data-metrics-title-section], [data-metrics-title-sep], [data-metrics-summary-row], [data-metrics-menu-open]").forEach((el) => {
+      workspace.querySelectorAll("[data-metrics-title-section], [data-metrics-title-sep], [data-metrics-summary-row], [data-metrics-menu-open]").forEach((el) => {
         el.hidden = !visible;
       });
     }
@@ -288,9 +296,9 @@
       const showMetrics = hasData && (running || paused);
       setMetricsChromeVisible(showMetrics);
 
-      const strips = document.querySelectorAll("[data-metrics-strip]");
-      const pausedLabels = document.querySelectorAll("[data-metrics-paused]");
-      const summaries = document.querySelectorAll("[data-metrics-summary]");
+      const strips = workspace.querySelectorAll("[data-metrics-strip]");
+      const pausedLabels = workspace.querySelectorAll("[data-metrics-paused]");
+      const summaries = workspace.querySelectorAll("[data-metrics-summary]");
 
       strips.forEach((strip) => {
         strip.hidden = paused || !hasData || !running;
@@ -419,7 +427,7 @@
         ...samples.map((s) => Math.max(s.netRxBps, s.netTxBps))
       ) * 1.15;
 
-      document.querySelectorAll("[data-metrics-view]").forEach((view) => {
+      workspace.querySelectorAll("[data-metrics-view]").forEach((view) => {
         view.querySelectorAll("[data-metrics-range]").forEach((btn) => {
           btn.setAttribute("aria-pressed", btn.dataset.metricsRange === activeWindow ? "true" : "false");
         });
@@ -441,7 +449,7 @@
           renderCard(card, samples, netPeak);
         });
       });
-      const floatWin = document.querySelector("[data-metrics-float]");
+      const floatWin = workspace.querySelector("[data-metrics-float]");
       if (floatWin) floatWin.dataset.paused = paused ? "true" : "false";
     }
 
@@ -509,7 +517,7 @@
     function syncFloatInfo() {
       const slot = floatWin?.querySelector("[data-metrics-float-info]");
       if (!slot) return;
-      const details = document.querySelector("#sandbox-details-card > .cw-workspace-details");
+      const details = workspace.querySelector("#sandbox-details-card > .cw-workspace-details, [data-cw-stashed-id='sandbox-details-card'] > .cw-workspace-details");
       if (details) {
         const clone = details.cloneNode(true);
         clone.querySelectorAll("[data-sandbox-resources], [data-sandbox-mesh-network], [data-sandbox-latency], [data-sandbox-network-policy]").forEach((el) => {
@@ -529,7 +537,7 @@
 
     function openFloat() {
       if (!floatWin) return;
-      document.querySelectorAll("[data-field-help-popover]:popover-open").forEach((pop) => {
+      workspace.querySelectorAll("[data-field-help-popover]:popover-open").forEach((pop) => {
         if (typeof pop.hidePopover === "function") pop.hidePopover();
       });
       syncFloatInfo();
@@ -678,25 +686,26 @@
     }
 
     document.addEventListener("click", (event) => {
-      const openBtn = event.target instanceof Element ? event.target.closest("[data-metrics-float-open]") : null;
+      if (!(event.target instanceof Element) || (workspace !== document && !workspace.contains(event.target))) return;
+      const openBtn = event.target.closest("[data-metrics-float-open]");
       if (openBtn) {
         openFloat();
         return;
       }
-      const closeBtn = event.target instanceof Element ? event.target.closest("[data-metrics-float-close]") : null;
+      const closeBtn = event.target.closest("[data-metrics-float-close]");
       if (closeBtn) {
         closeFloat();
         return;
       }
-      const rangeBtn = event.target instanceof Element ? event.target.closest("[data-metrics-range]") : null;
+      const rangeBtn = event.target.closest("[data-metrics-range]");
       if (rangeBtn && WINDOWS.includes(rangeBtn.dataset.metricsRange || "")) {
         activeWindow = rangeBtn.dataset.metricsRange;
         scrubIndex = null;
         scrubMetric = null;
         renderViews();
-        if (streamEnabled) openStream();
+        if (streamEnabled && workspaceActive) openStream();
       }
-    });
+    }, { signal: mountSignal });
 
     if (streamEnabled) {
       document.addEventListener("codewire:sandbox-status", (event) => {
@@ -707,7 +716,7 @@
         const changed = nextRunning !== running || nextPaused !== paused;
         running = nextRunning;
         paused = nextPaused;
-        if (nextPaused || !nextRunning) {
+        if (nextPaused || !nextRunning || !workspaceActive) {
           closeStream();
           renderAll();
         } else if (changed || !source) {
@@ -715,24 +724,25 @@
           renderAll();
           openStream();
         }
-      });
+      }, { signal: mountSignal });
 
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") openStream();
+        if (document.visibilityState === "visible" && workspaceActive) openStream();
         else closeStream();
-      });
+      }, { signal: mountSignal });
 
-      window.addEventListener("pagehide", closeStream);
+      window.addEventListener("pagehide", closeStream, { signal: mountSignal });
       window.addEventListener("pageshow", (event) => {
-        if (event.persisted) openStream();
-      });
+        if (event.persisted && workspaceActive) openStream();
+      }, { signal: mountSignal });
 
       renderAll();
-      openStream();
+      if (workspaceActive) openStream();
     }
 
     document.addEventListener("pointermove", (event) => {
-      const svg = event.target instanceof Element ? event.target.closest("svg[data-metric-chart]") : null;
+      if (!(event.target instanceof Element) || (workspace !== document && !workspace.contains(event.target))) return;
+      const svg = event.target.closest("svg[data-metric-chart]");
       if (!svg) return;
       const samples = datasets[activeWindow] || [];
       if (samples.length < 2) return;
@@ -747,37 +757,41 @@
         scrubMetric = nextMetric;
         renderViews();
       }
-    });
+    }, { signal: mountSignal });
 
     document.addEventListener("pointerleave", (event) => {
-      if (!(event.target instanceof Element)) return;
+      if (!(event.target instanceof Element) || (workspace !== document && !workspace.contains(event.target))) return;
       if (event.target.matches("svg[data-metric-chart]") && scrubIndex !== null) {
         scrubIndex = null;
         scrubMetric = null;
         renderViews();
       }
-    }, true);
+    }, { capture: true, signal: mountSignal });
 
     // Re-render SVG viewBoxes cleanly when a popover or dialog opens so
     // non-stretched dimensions match the revealed container width.
     document.addEventListener("toggle", (event) => {
-      if (event.target instanceof HTMLElement && event.target.querySelector("[data-metrics-view]")) {
+      if (event.target instanceof HTMLElement && (workspace === document || workspace.contains(event.target)) && event.target.querySelector("[data-metrics-view]")) {
         window.requestAnimationFrame(renderViews);
       }
-    }, true);
+    }, { capture: true, signal: mountSignal });
 
-    document.addEventListener("codewire:dialog-open", () => {
-      window.requestAnimationFrame(renderViews);
-    });
+    document.addEventListener("codewire:dialog-open", (event) => {
+      if (workspace === document || (event.target instanceof Node && workspace.contains(event.target))) {
+        window.requestAnimationFrame(renderViews);
+      }
+    }, { signal: mountSignal });
 
     window.addEventListener("resize", () => {
+      if (!workspaceActive) return;
       window.requestAnimationFrame(() => {
+        if (disposed || !workspaceActive) return;
         clampFloatToViewport();
         renderViews();
       });
-    });
+    }, { signal: mountSignal });
 
-    return {
+    const handle = {
       setData(nextDatasets) {
         datasets = nextDatasets;
         scrubIndex = null;
@@ -804,8 +818,28 @@
         scrubIndex = null;
         renderViews();
       },
+      setActive(nextActive) {
+        workspaceActive = Boolean(nextActive);
+        if (!streamEnabled || disposed) return;
+        if (workspaceActive && running && !paused && document.visibilityState === "visible") {
+          openStream();
+          window.requestAnimationFrame(renderViews);
+        } else {
+          closeStream();
+        }
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        workspaceActive = false;
+        closeStream();
+        disposeController.abort();
+        if (root) mountedMetrics.delete(root);
+      },
       render: renderAll,
     };
+    if (root) mountedMetrics.set(root, handle);
+    return handle;
   }
 
   globalThis.CodewireSandboxMetrics = { mount: createController };

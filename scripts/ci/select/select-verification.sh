@@ -1800,7 +1800,8 @@ if [ "$event_selected" = false ]; then
       apps/dashboard/e2e/ssr-dashboard.sandbox-rail.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.setup-progress.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.source-recovery.ssr.ts|\
-      apps/dashboard/e2e/ssr-dashboard.terminal-renderer.ssr.ts)
+      apps/dashboard/e2e/ssr-dashboard.terminal-renderer.ssr.ts|\
+      apps/dashboard/e2e/ssr-dashboard.workspace-stack.ssr.ts)
         # Design-fixture specs run in the web gate's fixture runner and never
         # in Kind, whose dashboard projects ignore them. Keep this list equal
         # to apps/dashboard/e2e/helpers/design-fixtures.ts; its unit test checks.

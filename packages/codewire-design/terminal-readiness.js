@@ -119,15 +119,22 @@
     return previousState !== null && detail.state !== previousState;
   }
 
+  const mountedReadiness = new WeakMap();
+
   function mount(root) {
+    if (mountedReadiness.has(root)) return mountedReadiness.get(root);
     const environmentId = root.dataset.terminalEnvironmentId;
     const slug = root.dataset.terminalOrgSlug;
-    if (!P.uuid.test(environmentId || "") || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug || "") || slug.length < 3 || slug.length > 48) return;
+    if (!P.uuid.test(environmentId || "") || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug || "") || slug.length < 3 || slug.length > 48) return null;
+    const disposeController = new AbortController();
+    const { signal: mountSignal } = disposeController;
+    let disposed = false;
     // Ask for setupRunning, status, terminals and lifecycle explicitly: the
     // server omits them for pages that predate them, whose closed-shape check
     // would otherwise reject the response.
     const url = `/${encodeURIComponent(slug)}/${environmentId}/_fragments/terminal-readiness?fields=mesh`;
-    const heading = document.querySelector("[data-sandbox-observation]");
+    const heading = root.closest("[data-sandbox-observation]") || document.querySelector("[data-sandbox-observation]");
+    const scope = root.closest(".cw-workspace") || document;
     const observesDetail = heading?.dataset.sandboxEnvironmentId === environmentId;
     // Strip one-shot ?message= from the URL so reload/Back never replays it (#7010).
     try {
@@ -401,9 +408,9 @@
         root.hidden = ending;
         wasRunningUnpaused = value.running === true && sleepMode === "" && lifecycleFlow === "idle" && !ending;
         heading.querySelector("[data-sandbox-last-event]").textContent = detail.lastEvent;
-        document.querySelectorAll("[data-sandbox-resources]").forEach((node) => { node.textContent = detail.resources; });
+        scope.querySelectorAll("[data-sandbox-resources]").forEach((node) => { node.textContent = detail.resources; });
         if (Object.hasOwn(value, "meshNetwork")) {
-          document.querySelectorAll("[data-sandbox-mesh-network]").forEach((node) => {
+          scope.querySelectorAll("[data-sandbox-mesh-network]").forEach((node) => {
             if (typeof value.meshNetwork === "string" && value.meshNetwork.length > 0) {
               if (node.textContent !== value.meshNetwork || node.children.length > 0) {
                 node.textContent = value.meshNetwork;
@@ -420,7 +427,7 @@
         heading.querySelectorAll("[data-sandbox-lifetime]").forEach((node) => { showDeadline(node, detail); });
         // Never overwrite a draft while the Resize dialog is open or focused.
         // Its no-script form sits in <noscript>, so it is never here (#4542).
-        const resize = document.querySelector('dialog[data-resize-enhanced="true"]');
+        const resize = scope.querySelector('dialog[data-resize-enhanced="true"]');
         if (resize && !resize.open && !resize.contains(document.activeElement)) {
           for (const [name, key] of [["cpu_millicores", "cpuMillicores"], ["memory_mb", "memoryMib"], ["disk_gb", "diskGib"]]) {
             showResource(resize.querySelector(`[name="${name}"]`), detail[key]);
@@ -454,7 +461,7 @@
       status.hidden = status.textContent.length === 0;
       if (reload) reload.hidden = !returnedAfterSubmission;
       const isStandard = root.dataset.terminalStandard !== "false";
-      for (const control of document.querySelectorAll("[data-sandbox-action]")) {
+      for (const control of scope.querySelectorAll("[data-sandbox-action]")) {
         const action = control.dataset.sandboxAction;
         const life = value?.lifecycle;
         const busyInPlace = lifecycleFlow !== "idle" || restartPendingStart;
@@ -511,12 +518,12 @@
       }
       // Resize waits while setup owns the running Sandbox, as New terminal
       // does, and says why. The rendered reason stands until status settles.
-      const setupNote = document.querySelector("[data-resize-setup-note]");
+      const setupNote = scope.querySelector("[data-resize-setup-note]");
       if (setupNote && settled) {
         const waiting = available && !submissionPending && !resizeLocked && value.setupRunning === true
           && detail.actionsAllowed && !detail.pending;
         setupNote.hidden = !waiting;
-        for (const control of document.querySelectorAll('[data-resize-open], [data-sandbox-action="resize"]')) {
+        for (const control of scope.querySelectorAll('[data-resize-open], [data-sandbox-action="resize"]')) {
           if (waiting) control.setAttribute("aria-describedby", setupNote.id);
           else control.removeAttribute("aria-describedby");
         }
@@ -542,7 +549,7 @@
     // it on a timer (#4762).
     document.addEventListener("codewire:sandbox-status-request", (event) => {
       if (event.detail?.environmentId === environmentId && lastStatus) sendStatus();
-    });
+    }, { signal: mountSignal });
     const report = (available, value) => {
       lastObservation = { available, value };
       observe(available, value);
@@ -579,7 +586,7 @@
       // Lock lifecycle controls without reporting the terminal unavailable or
       // detaching it. Only source-owned running/setup observation can do that.
       if (lastObservation) observe(lastObservation.available, lastObservation.value);
-    });
+    }, { signal: mountSignal });
     // The status line is busy while a check runs, so a screen reader waits for
     // its result instead of reading a line about to change (#4542).
     const checking = () => {
@@ -673,20 +680,20 @@
     }
     document.body.addEventListener("codewire:live:sandbox", (event) => {
       if (event.detail?.environment === environmentId && !deleted) void refresh();
-    });
+    }, { signal: mountSignal });
     document.body.addEventListener("codewire:live:resync", () => {
       if (!deleted) void refresh();
-    });
+    }, { signal: mountSignal });
     // An open Resize dialog keeps its draft; closing it shows the last
     // observed resources at once, with no read to wait for.
     document.addEventListener("close", (event) => {
-      if (event.target instanceof HTMLDialogElement && event.target.dataset.resizeEnhanced === "true" && lastObservation) {
+      if (event.target instanceof HTMLDialogElement && event.target.dataset.resizeEnhanced === "true" && scope.contains(event.target) && lastObservation) {
         if (event.target.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
           document.activeElement.blur();
         }
         observe(lastObservation.available, lastObservation.value);
       }
-    }, true);
+    }, { capture: true, signal: mountSignal });
     document.addEventListener("visibilitychange", () => {
       paused = document.hidden;
       if (paused) invalidate();
@@ -694,8 +701,8 @@
         resumeGuardDeferred = false;
         void resumeTimedOut();
       } else void refresh();
-    });
-    window.addEventListener("pagehide", () => { paused = true; invalidate(); });
+    }, { signal: mountSignal });
+    window.addEventListener("pagehide", () => { paused = true; invalidate(); }, { signal: mountSignal });
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) {
         returnedAfterSubmission = submissionPending;
@@ -704,10 +711,10 @@
         report(false);
         void refresh();
       }
-    });
+    }, { signal: mountSignal });
     window.addEventListener("focus", () => {
       if (!paused && Date.now() - lastRequest >= 1000) void refresh();
-    });
+    }, { signal: mountSignal });
     async function postLifecycle(actionUrl, body) {
       const response = await fetch(actionUrl, {
         method: "POST",
@@ -731,7 +738,7 @@
       const menu = heading?.querySelector("[data-sandbox-menu]");
       if (menu instanceof HTMLDetailsElement) menu.open = false;
       for (const id of ["sandbox-stop", "sandbox-hibernate"]) {
-        const dlg = document.getElementById(id);
+        const dlg = scope.querySelector(`#${CSS.escape(id)}, [data-cw-stashed-id="${CSS.escape(id)}"]`) || document.getElementById(id);
         if (dlg instanceof HTMLDialogElement && dlg.open) dlg.close();
       }
       inlineError = "";
@@ -940,7 +947,7 @@
         return_to: "detail",
       });
       void submitLifecycle(`/${encodeURIComponent(slug)}/_actions/sandboxes/restart`, body, "restart", onResult);
-    });
+    }, { signal: mountSignal });
 
     // Intercept sidebar rail actions for the currently open Sandbox so they run
     // in-place instead of triggering a full-page reload (#7010).
@@ -960,10 +967,10 @@
         return_to: "detail",
       });
       void submitLifecycle(`/${encodeURIComponent(slug)}/_actions/sandboxes/${encodeURIComponent(action)}`, body, action);
-    });
+    }, { signal: mountSignal });
 
     document.addEventListener("submit", (event) => {
-      if (!observesDetail || !(event.target instanceof HTMLFormElement)) return;
+      if (!observesDetail || !(event.target instanceof HTMLFormElement) || !scope.contains(event.target)) return;
       const submit = event.submitter;
       if (!(submit instanceof HTMLButtonElement) || !submit.matches("[data-sandbox-action]")) return;
       const action = submit.dataset.sandboxAction;
@@ -994,11 +1001,26 @@
       // Disable controls on the next task without falsely flashing "unavailable".
       setTimeout(() => {
         if (event.defaultPrevented) submissionPending = false;
-        if (root.isConnected && lastObservation) observe(lastObservation.available, lastObservation.value);
+        if (!disposed && root.isConnected && lastObservation) observe(lastObservation.available, lastObservation.value);
       }, 0);
-    });
+    }, { signal: mountSignal });
+    const handle = {
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        paused = true;
+        clearActionBanner();
+        clearResumeGuard();
+        invalidate();
+        disposeController.abort();
+        mountedReadiness.delete(root);
+      },
+    };
+    mountedReadiness.set(root, handle);
     report(false);
     void refresh();
+    return handle;
   }
+  globalThis.CodewireTerminalReadiness = { mount };
   document.querySelectorAll("[data-terminal-readiness]").forEach(mount);
 })();

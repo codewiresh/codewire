@@ -29,13 +29,19 @@
     pasted: "Pasted to the desktop.",
   };
 
+  const mountedDesktop = new WeakMap();
+
   function boot(panel) {
+    if (mountedDesktop.has(panel)) return mountedDesktop.get(panel);
+    const disposeController = new AbortController();
+    const { signal: mountSignal } = disposeController;
     const document = panel.ownerDocument;
     const body = document.body;
+    const workspace = panel.closest(".cw-workspace") || document;
     const slug = panel.dataset.desktopOrgSlug;
     const orgId = panel.dataset.desktopOrgId;
     const environmentId = panel.dataset.desktopEnvironmentId;
-    const csrf = document.querySelector('input[name="_csrf"]')?.value || "";
+    const csrf = workspace.querySelector('input[name="_csrf"]')?.value || "";
     const status = panel.querySelector("[data-desktop-status]");
     const note = panel.querySelector("[data-desktop-note]");
     const screen = panel.querySelector("[data-desktop-screen]");
@@ -318,12 +324,12 @@
       password = "";
       disconnect();
       show("sandbox");
-    });
+    }, { signal: mountSignal });
     // A tab shown again connects to a desktop that runs: a Start or a retry
     // answered while the tab was hidden left no stream.
     document.addEventListener("visibilitychange", () => {
       if (visible() && password && !rfb) connect();
-    });
+    }, { signal: mountSignal });
     // Shown again: connect to a desktop that runs. Hidden: let the stream go,
     // so a hidden panel holds none of the desktop's viewer places.
     const shown = new MutationObserver(() => {
@@ -340,18 +346,32 @@
       if (event.detail?.environmentId !== environmentId) return;
       disconnect();
       void act("/_actions/desktop/stop", "stopping");
-    });
+    }, { signal: mountSignal });
     document.addEventListener("codewire:desktop-state-request", (event) => {
       if (event.detail?.environmentId !== environmentId) return;
       document.dispatchEvent(new CustomEvent("codewire:desktop-state", { detail: { environmentId, state: currentState } }));
-    });
+    }, { signal: mountSignal });
+    const handle = {
+      dispose() {
+        clearTimeout(retry);
+        password = "";
+        disconnect();
+        shown.disconnect();
+        disposeController.abort();
+        mountedDesktop.delete(panel);
+      },
+    };
+    mountedDesktop.set(panel, handle);
     show("loading");
     // Readiness may have reported before this script arrived. A report that
     // the Sandbox runs after all reads the desktop itself.
     const rendered = sandboxRunning;
     document.dispatchEvent(new CustomEvent("codewire:sandbox-status-request", { detail: { environmentId } }));
     if (sandboxRunning === rendered) read();
+    return handle;
   }
+
+  globalThis.CodewireDesktopViewer = { mount: boot };
 
   for (const panel of document.querySelectorAll("[data-desktop-panel]")) boot(panel);
 })();

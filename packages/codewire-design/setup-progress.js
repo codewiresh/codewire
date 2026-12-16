@@ -15,10 +15,12 @@
 // stay done and the failed one runs again.
 (() => {
   "use strict";
-  function ensureSetupSection() {
-    const existing = document.querySelector("[data-setup-progress]");
+  const mountedSetup = new WeakMap();
+
+  function ensureSetupSection(scope = document) {
+    const existing = scope.querySelector("[data-setup-progress]");
     if (existing instanceof HTMLElement) return existing;
-    const root = document.querySelector("[data-terminal-readiness]");
+    const root = scope.querySelector("[data-terminal-readiness]");
     const notice = root?.querySelector("[data-sandbox-notice]");
     if (!(root instanceof HTMLElement) || !(notice instanceof HTMLElement)) return null;
     const envId = root.dataset.terminalEnvironmentId || "";
@@ -75,23 +77,54 @@
     return sec;
   }
 
-  let section = document.querySelector("[data-setup-progress]");
-  if (!(section instanceof HTMLElement)) {
-    // Pages loaded while running omit setup markup at SSR; mount lazily on
-    // in-place Start/Wake (#7010).
-    document.addEventListener("codewire:setup-start", (event) => {
-      if (section instanceof HTMLElement) return;
-      section = ensureSetupSection();
-      if (section instanceof HTMLElement) {
-        boot(section, { activate: true, waking: event.detail?.waking === true });
-      }
-    });
-    return;
+  function mountWorkspace(scope = document) {
+    const key = scope instanceof Element ? scope : document.documentElement;
+    if (mountedSetup.has(key)) return mountedSetup.get(key);
+    const scopeEnvId = scope.querySelector?.("[data-terminal-readiness]")?.dataset.terminalEnvironmentId
+      || (scope instanceof HTMLElement ? scope.dataset.sandboxEnvironmentId : "")
+      || "";
+    let bootedHandle = null;
+    const lazyController = new AbortController();
+    const section = scope.querySelector("[data-setup-progress]");
+    if (section instanceof HTMLElement) {
+      bootedHandle = boot(section, { activate: false, waking: false });
+    } else {
+      // Pages loaded while running omit setup markup at SSR; mount lazily on
+      // in-place Start/Wake (#7010).
+      document.addEventListener("codewire:setup-start", (event) => {
+        if (bootedHandle) return;
+        if (scopeEnvId && event.detail?.environmentId && event.detail.environmentId !== scopeEnvId) return;
+        const created = ensureSetupSection(scope);
+        if (created instanceof HTMLElement) {
+          bootedHandle = boot(created, { activate: true, waking: event.detail?.waking === true });
+        }
+      }, { signal: lazyController.signal });
+    }
+    const handle = {
+      dispose() {
+        lazyController.abort();
+        bootedHandle?.dispose();
+        bootedHandle = null;
+        mountedSetup.delete(key);
+      },
+    };
+    mountedSetup.set(key, handle);
+    return handle;
   }
-  boot(section, { activate: false, waking: false });
+
+  globalThis.CodewireSetupProgress = { mount: mountWorkspace };
+
+  const initialWorkspaces = document.querySelectorAll(".cw-workspace");
+  if (initialWorkspaces.length) {
+    initialWorkspaces.forEach((ws) => mountWorkspace(ws));
+  } else {
+    mountWorkspace(document);
+  }
 
   function boot(section, initial) {
-  if (typeof EventSource !== "function") return;
+  if (typeof EventSource !== "function") return null;
+  const disposeController = new AbortController();
+  const { signal: mountSignal } = disposeController;
   const environmentId = section.dataset.setupEnvironmentId || "";
   const slug = section.dataset.setupOrgSlug || "";
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(environmentId)
@@ -829,7 +862,7 @@
   document.addEventListener("codewire:setup-start", (event) => {
     if (event.detail?.environmentId !== environmentId) return;
     activateStart(event.detail?.waking === true);
-  });
+  }, { signal: mountSignal });
 
   document.addEventListener("codewire:sandbox-status", (message) => {
     const detail = message.detail;
@@ -882,8 +915,14 @@
     progress();
     finish();
     section.hidden = true;
-  });
+  }, { signal: mountSignal });
   // Readiness may have reported before this script arrived.
   document.dispatchEvent(new CustomEvent("codewire:sandbox-status-request", { detail: { environmentId } }));
+  return {
+    dispose() {
+      disposeController.abort();
+      finish();
+    },
+  };
   }
 })();

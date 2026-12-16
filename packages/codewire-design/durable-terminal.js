@@ -509,7 +509,16 @@
     } catch { /* Storage can be unavailable; terminal output is never stored. */ }
   }
 
+  const mountedControllers = new WeakMap();
+
   function mount(root) {
+    if (mountedControllers.has(root)) return mountedControllers.get(root);
+    const workspace = root.closest(".cw-workspace") || document;
+    const isWorkspaceActive = () => !(workspace instanceof HTMLElement && workspace.hidden);
+    const disposeController = new AbortController();
+    const { signal: mountSignal } = disposeController;
+    let disposed = false;
+    let stripObserver = null;
     const tabs = new Map();
     const tabList = root.querySelector("[data-terminal-tabs]");
     const panels = root.querySelector("[data-terminal-panels]");
@@ -812,7 +821,7 @@
       store();
       syncLatency();
       const activeTab = tabs.get(id);
-      if (activeTab) {
+      if (activeTab && isWorkspaceActive()) {
         const sessionId = activeTab.kind === "agent"
           ? activeTab.agentSession?.sessionId || null
           : activeTab.kind === "desktop"
@@ -916,7 +925,7 @@
       else connectionText(tab, text, tone);
       stopLatency(tab);
     }
-    const latencyNodes = Array.from(document.querySelectorAll("[data-sandbox-latency]"));
+    const latencyNodes = Array.from(workspace.querySelectorAll("[data-sandbox-latency]"));
     const latencyPingIntervalMs = 3000;
     const latencyPingTimeoutMs = 5000;
     function renderLatency(ms) {
@@ -3682,7 +3691,7 @@
               queueFollowUps: agent.id === "pi",
             };
             publishSidebarSessionState("working", "");
-            if (active === tab.id) {
+            if (active === tab.id && isWorkspaceActive()) {
               document.dispatchEvent(new CustomEvent("codewire:workspace:active-session", {
                 detail: { environmentId: environment, kind: "agent", sessionId: payload.sessionId },
               }));
@@ -3981,7 +3990,14 @@
         }
       } catch (error) {
         if (current !== epoch || suspended) return;
-        if (error.authorization) { clearReferences(); clearPresentations(); account = null; }
+        if (error.authorization) {
+          clearReferences();
+          clearPresentations();
+          account = null;
+          document.dispatchEvent(new CustomEvent("codewire:workspace:evict", {
+            detail: { environmentId: environment, reason: "auth" },
+          }));
+        }
         else if (error.deleting) organizationDeleted();
         else for (const tab of terminalTabs()) if (automatic(tab)) lose(tab, "Terminal sessions are unavailable.");
         if (tabs.size) {
@@ -4260,7 +4276,7 @@
       desktopState = event.detail.state;
       hydrateLiveDesktop();
       refreshHomes();
-    });
+    }, { signal: mountSignal });
     document.dispatchEvent(new CustomEvent("codewire:desktop-state-request", { detail: { environmentId: environment } }));
     renameInput.addEventListener("input", () => renameInput.setCustomValidity(""));
     renameForm.addEventListener("submit", (event) => {
@@ -4332,7 +4348,8 @@
     // A narrower window or a rotated phone keeps the selected tab in view.
     const strip = tabList.closest("nav");
     if (strip && typeof ResizeObserver === "function") {
-      new ResizeObserver(() => { if (tabs.has(active)) reveal(tabs.get(active)); }).observe(strip);
+      stripObserver = new ResizeObserver(() => { if (tabs.has(active)) reveal(tabs.get(active)); });
+      stripObserver.observe(strip);
     }
     window.addEventListener("pagehide", () => {
       suspended = true;
@@ -4349,13 +4366,13 @@
       for (const tab of terminalTabs()) detach(tab, "Disconnected", true);
       dialog.close();
       desktopCloseDialog?.close();
-    });
+    }, { signal: mountSignal });
     window.addEventListener("pageshow", (event) => {
       if (!event.persisted) return;
       suspended = false;
       accessRevokedState = false;
       void refresh();
-    });
+    }, { signal: mountSignal });
     // An identity doubt pauses every terminal and hides output until a full
     // refresh re-reads the account, clearing this page's terminals if it
     // changed or access ended.
@@ -4426,25 +4443,25 @@
       syncLatency();
     }
     function foreground() {
-      if (suspended || runtimeSuspended || accessRevokedState || document.hidden) return;
+      if (disposed || !isWorkspaceActive() || suspended || runtimeSuspended || accessRevokedState || document.hidden) return;
       if (pending) { foregroundCheck = true; return; }
       void checkAccount();
     }
     document.addEventListener("visibilitychange", () => {
       syncVisibilityLatency();
       foreground();
-    });
-    window.addEventListener("focus", foreground);
+    }, { signal: mountSignal });
+    window.addEventListener("focus", foreground, { signal: mountSignal });
     document.addEventListener("codewire:sandbox-resumed", (event) => {
       if (event.detail?.environmentId !== environment || runtimeSuspended) return;
       const tab = tabs.get(active);
       if (tab?.kind === "terminal") tab.presentation?.terminal?.focus();
       else if (tab?.kind === "agent") tab.panel?.querySelector("[data-agent-input]")?.focus();
-    });
+    }, { signal: mountSignal });
     document.addEventListener("codewire:workspace:focus-session", (event) => {
       if (event.detail?.environmentId !== environment) return;
       focusOrOpenSession(event.detail);
-    });
+    }, { signal: mountSignal });
     document.addEventListener("codewire:workspace:focus-sandbox", (event) => {
       if (event.detail?.environmentId !== environment) return;
       if (!authorized || pending || suspended || !runtimeReady()) return;
@@ -4462,7 +4479,7 @@
         showSessions(true);
         choose(tabs.has(active) ? active : tabs.keys().next().value);
       }
-    });
+    }, { signal: mountSignal });
     document.addEventListener("codewire:sandbox-status", (event) => {
       const status = event.detail;
       if (!status || status.environmentId !== environment || typeof status.running !== "boolean"
@@ -4521,7 +4538,7 @@
           for (const tab of waiting) scheduleReconnect(tab);
         }
       }
-    });
+    }, { signal: mountSignal });
     document.addEventListener("submit", (event) => {
       const form = event.target;
       if (!(form instanceof HTMLFormElement) || form.method.toLowerCase() !== "post") return;
@@ -4534,15 +4551,78 @@
         clearReferences();
         clearPresentations();
       }
-    }, true);
+    }, { capture: true, signal: mountSignal });
+    function getActiveSession() {
+      const activeTab = tabs.get(active);
+      if (!activeTab) return null;
+      const sessionId = activeTab.kind === "agent"
+        ? activeTab.agentSession?.sessionId || null
+        : activeTab.kind === "desktop"
+          ? "desktop"
+          : activeTab.kind === "terminal"
+            ? activeTab.id
+            : null;
+      return { environmentId: environment, kind: activeTab.kind, sessionId };
+    }
+    function activateWorkspace(openSpec = null) {
+      if (disposed) return;
+      if (openSpec) {
+        pendingOpenSpec = openSpec;
+        if (authorized) applyPendingOpen();
+      }
+      const activeTab = tabs.get(active);
+      if (activeTab) {
+        if (activeTab.kind === "terminal") {
+          activeTab.presentation?.fitAndResize();
+          requestAnimationFrame(() => {
+            if (!disposed && !activeTab.disposed && active === activeTab.id && isWorkspaceActive()) {
+              activeTab.presentation?.fitAndResize();
+            }
+          });
+        }
+        reveal(activeTab);
+        const session = getActiveSession();
+        if (session) {
+          document.dispatchEvent(new CustomEvent("codewire:workspace:active-session", {
+            detail: session,
+          }));
+        }
+      }
+    }
+    function disposeWorkspace(reason = "lru") {
+      if (disposed) return;
+      disposed = true;
+      suspended = true;
+      authorized = false;
+      epoch += 1;
+      disposeController.abort();
+      stripObserver?.disconnect();
+      stripObserver = null;
+      clearTimeout(revokedRedirectTimer);
+      revokedRedirectTimer = null;
+      requestController?.abort();
+      agentRequestController?.abort();
+      if (reason === "sign-out" || reason === "auth") clearReferences();
+      clearPresentations();
+      mountedControllers.delete(root);
+    }
+    const handle = {
+      activate: activateWorkspace,
+      dispose: disposeWorkspace,
+      getActiveSession,
+    };
+    mountedControllers.set(root, handle);
     if (!P.organizationId(org) || !P.uuid.test(environment || "") || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug || "") || !csrf) {
       announce("Terminal settings are unavailable. Reload this page.");
-      return;
+      return handle;
     }
     // Until a Sandbox status arrives, the empty state explains the wait.
     announce("");
     updateControls();
+    return handle;
   }
+
+  globalThis.CodewireDurableTerminal = { mount };
 
   if (P && globalThis.CodewireTerminalPresentation) {
     for (const root of document.querySelectorAll("[data-durable-terminal]")) mount(root);

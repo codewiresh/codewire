@@ -58,7 +58,13 @@
       ? new SetupInProgress("Setup is still running") : new Error("Resize response unavailable");
   }
 
+  const mountedResize = new WeakMap();
+
   function mount(dialog) {
+    if (mountedResize.has(dialog)) return mountedResize.get(dialog);
+    const disposeController = new AbortController();
+    const { signal: mountSignal } = disposeController;
+    const workspace = dialog.closest(".cw-workspace") || document;
     const actor = dialog.dataset.resizeAccountId;
     const environment = dialog.dataset.resizeEnvironmentId;
     const slug = dialog.dataset.resizeOrgSlug;
@@ -74,7 +80,7 @@
     const observeButton = dialog.querySelector("[data-resize-observe]");
     const inputs = dialog.querySelector("[data-resize-inputs]");
     const consents = dialog.querySelector("[data-resize-consents]");
-    const opener = document.querySelector("[data-resize-open]");
+    const opener = workspace.querySelector("[data-resize-open]");
     const back = dialog.querySelector("[data-resize-back]");
     const cancel = dialog.querySelector("[data-resize-cancel]");
     const done = dialog.querySelector("[data-resize-done]");
@@ -324,25 +330,35 @@
       if (result) { result = false; status.textContent = ""; }
       invalidate();
     };
-    dialog.addEventListener("codewire:dialog-open", onOpen);
-    dialog.addEventListener("codewire:resize-embed-open", onOpen);
-    dialog.addEventListener("close", onClose);
-    dialog.addEventListener("codewire:resize-embed-close", onClose);
-    window.addEventListener("pagehide", invalidate);
-    window.addEventListener("pageshow", (event) => { if (event.persisted && attempt?.operationId) void poll(); });
-    document.addEventListener("visibilitychange", () => { if (document.hidden) invalidate(); else if (attempt?.operationId) void poll(); });
+    dialog.addEventListener("codewire:dialog-open", onOpen, { signal: mountSignal });
+    dialog.addEventListener("codewire:resize-embed-open", onOpen, { signal: mountSignal });
+    dialog.addEventListener("close", onClose, { signal: mountSignal });
+    dialog.addEventListener("codewire:resize-embed-close", onClose, { signal: mountSignal });
+    window.addEventListener("pagehide", invalidate, { signal: mountSignal });
+    window.addEventListener("pageshow", (event) => { if (event.persisted && attempt?.operationId) void poll(); }, { signal: mountSignal });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) invalidate(); else if (attempt?.operationId) void poll(); }, { signal: mountSignal });
     document.body.addEventListener("codewire:live:resize", (event) => {
       if (event.detail?.environment === environment) void poll();
-    });
-    document.body.addEventListener("codewire:live:resync", () => { void poll(); });
+    }, { signal: mountSignal });
+    document.body.addEventListener("codewire:live:resync", () => { void poll(); }, { signal: mountSignal });
     document.addEventListener("codewire:sandbox-status", (event) => {
       if (event.detail?.environmentId !== environment) return;
       eligible = event.detail.available === true && event.detail.actionsAllowed === true && event.detail.pending === false
         && event.detail.setupRunning !== true;
       controls();
-    });
+    }, { signal: mountSignal });
     // Readiness may have reported before this script arrived.
     document.dispatchEvent(new CustomEvent("codewire:sandbox-status-request", { detail: { environmentId: environment } }));
+    const handle = {
+      dispose() {
+        invalidate();
+        disposeController.abort();
+        mountedResize.delete(dialog);
+      },
+    };
+    mountedResize.set(dialog, handle);
+    return handle;
   }
+  globalThis.CodewireSandboxResize = { mount };
   document.querySelectorAll("dialog[data-resize-account-id]").forEach(mount);
 })();

@@ -155,6 +155,8 @@ const DASHBOARD_SCRIPT: &str = concat!(
     include_str!("../../../packages/codewire-design/morph.js"),
     "\n",
     include_str!("../../../packages/codewire-design/shell-nav.js"),
+    "\n",
+    include_str!("../../../packages/codewire-design/workspace-stack.js"),
 );
 const PUBLIC_SCRIPT: &str = include_str!("../../../packages/codewire-design/public.js");
 const PRICING_SCRIPT: &str = include_str!("../../../packages/codewire-design/pricing.js");

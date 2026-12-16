@@ -3828,7 +3828,10 @@ if (app) {
   };
 
   const currentWorkspaceEnv = () =>
-    document.querySelector("[data-durable-terminal]")?.dataset.terminalEnvironmentId || "";
+    document.querySelector(".cw-workspace:not([hidden]) [data-durable-terminal]")?.dataset.terminalEnvironmentId
+    || document.querySelector(".cw-workspace:not([hidden])")?.dataset.sandboxEnvironmentId
+    || document.querySelector("[data-durable-terminal]")?.dataset.terminalEnvironmentId
+    || "";
 
   const currentActor = () =>
     (document.querySelector("[data-account-id]")?.getAttribute("data-account-id")
@@ -4796,7 +4799,15 @@ if (app) {
           detail: { environmentId: envId, newKind: kind },
         }));
       } else if (slug) {
-        window.location.assign(`/${encodeURIComponent(slug)}/${encodeURIComponent(envId)}/?open=new-${encodeURIComponent(kind)}`);
+        const launchHref = `/${encodeURIComponent(slug)}/${encodeURIComponent(envId)}/?open=new-${encodeURIComponent(kind)}`;
+        if (globalThis.CodewireWorkspaceStack?.canHandleUrl?.(launchHref)) {
+          void globalThis.CodewireWorkspaceStack.navigate(launchHref, {
+            environmentId: envId,
+            openSpec: `new-${kind}`,
+          });
+        } else {
+          window.location.assign(launchHref);
+        }
       }
       return;
     }
@@ -4831,10 +4842,30 @@ if (app) {
         }
         return;
       }
+      if (envId && globalThis.CodewireWorkspaceStack?.canHandleUrl?.(sandboxLink.href)) {
+        event.preventDefault();
+        const rail = sandboxLink.closest("[data-sandbox-rail]");
+        const slug = rail?.closest("[data-rail-slug]")?.dataset.railSlug || "";
+        if (rail instanceof HTMLElement && rail.dataset.railStaticSessions !== "true" && slug) {
+          saveRailScroll(slug, rail.scrollTop);
+        }
+        if (app?.getAttribute("data-mobile-open") === "true") {
+          app.setAttribute("data-mobile-open", "false");
+        }
+        void globalThis.CodewireWorkspaceStack.navigate(sandboxLink.href, {
+          environmentId: envId,
+        });
+        return;
+      }
     }
 
     const sessionLink = target.closest("[data-rail-session-link]");
     if (sessionLink instanceof HTMLAnchorElement) {
+      const unmodifiedPrimary = event.button === 0
+        && !event.metaKey
+        && !event.ctrlKey
+        && !event.shiftKey
+        && !event.altKey;
       const envId = sessionLink.dataset.envId || "";
       const sessionId = sessionLink.dataset.sessionId || "";
       const kind = sessionLink.dataset.sessionKind || "";
@@ -4844,7 +4875,7 @@ if (app) {
         saveRailScroll(slug, rail.scrollTop);
       }
       const readChanged = envId && sessionId ? markRead(envId, sessionId, { render: false }) : false;
-      if (envId && currentWorkspaceEnv() === envId) {
+      if (unmodifiedPrimary && envId && currentWorkspaceEnv() === envId) {
         event.preventDefault();
         const activeChanged = activeSession.environmentId !== envId
           || activeSession.kind !== kind
@@ -4859,6 +4890,21 @@ if (app) {
         if (app?.getAttribute("data-mobile-open") === "true") {
           app.setAttribute("data-mobile-open", "false");
         }
+      } else if (unmodifiedPrimary && envId && globalThis.CodewireWorkspaceStack?.canHandleUrl?.(sessionLink.href)) {
+        event.preventDefault();
+        activeSession.environmentId = envId;
+        activeSession.kind = kind;
+        activeSession.sessionId = sessionId;
+        renderAllRails();
+        if (app?.getAttribute("data-mobile-open") === "true") {
+          app.setAttribute("data-mobile-open", "false");
+        }
+        const openSpec = kind === "desktop" ? "desktop" : (kind && sessionId ? `${kind}:${sessionId}` : null);
+        void globalThis.CodewireWorkspaceStack.navigate(sessionLink.href, {
+          environmentId: envId,
+          openSpec,
+          sessionDetail: { environmentId: envId, kind, sessionId },
+        });
       } else if (readChanged) {
         renderAllRails();
       }
@@ -4868,6 +4914,8 @@ if (app) {
   document.addEventListener("codewire:workspace:active-session", (event) => {
     const detail = event.detail;
     if (!detail?.environmentId) return;
+    const currentEnv = currentWorkspaceEnv();
+    if (currentEnv && detail.environmentId !== currentEnv) return;
     const nextEnv = detail.environmentId;
     const nextKind = detail.kind || null;
     const nextId = detail.sessionId || null;
@@ -4879,6 +4927,31 @@ if (app) {
     activeSession.sessionId = nextId;
     const readChanged = nextId ? markRead(nextEnv, nextId, { render: false }) : false;
     if (activeChanged || readChanged) renderAllRails();
+  });
+
+  document.addEventListener("codewire:workspace:switched", (event) => {
+    const detail = event.detail;
+    if (!detail?.environmentId) return;
+    const envId = String(detail.environmentId);
+    for (const rail of document.querySelectorAll("[data-sandbox-rail]")) {
+      for (const item of rail.querySelectorAll(".cw-rail-item[data-rail-sandbox-id]")) {
+        const row = item.querySelector(".cw-rail-row");
+        if (!(row instanceof HTMLAnchorElement)) continue;
+        if (item.dataset.railSandboxId === envId) row.setAttribute("aria-current", "page");
+        else if (row.getAttribute("aria-current") === "page") row.removeAttribute("aria-current");
+      }
+    }
+    if (detail.sessionDetail && detail.sessionDetail.environmentId === envId) {
+      activeSession.environmentId = envId;
+      activeSession.kind = detail.sessionDetail.kind || null;
+      activeSession.sessionId = detail.sessionDetail.sessionId || null;
+      if (activeSession.sessionId) markRead(envId, activeSession.sessionId, { render: false });
+    } else if (activeSession.environmentId !== envId) {
+      activeSession.environmentId = envId;
+      activeSession.kind = null;
+      activeSession.sessionId = null;
+    }
+    renderAllRails();
   });
 
   document.addEventListener("codewire:workspace:session-state", (event) => {

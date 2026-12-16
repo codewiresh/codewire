@@ -186,7 +186,8 @@
   // Live SSE updates (zero polling): refresh Workspace header Tailscale indicator
   // when Postgres notifies environment_changes via /_events/live.
   document.body.addEventListener("codewire:live:sandbox", async (event) => {
-    const slot = document.querySelector("[data-workspace-tailscale-slot]");
+    const slot = document.querySelector(".cw-workspace:not([hidden]) [data-workspace-tailscale-slot]")
+      || document.querySelector("[data-workspace-tailscale-slot]");
     if (!slot) return;
     const envId = slot.dataset.environmentId;
     const url = slot.dataset.refreshUrl;
