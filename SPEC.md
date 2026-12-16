@@ -2392,6 +2392,26 @@ replaces nothing. The journey is
 `hosted-enforcement` in `docs/journeys/network-and-egress.md`, not yet
 observed.
 
+Accepted beta limits for cw-egress (#6110):
+
+- **One cw-egress per node, no failover:** cw-egress runs as a DaemonSet with
+  a node-local Service (`internalTrafficPolicy: Local`). The 8089 stream is
+  plaintext on the Pod network and admission refuses cross-node Pods by
+  design; planned rollouts use `maxSurge: 1` / `maxUnavailable: 0` with a
+  30-minute drain, and an unexpected crash or eviction recovers when
+  Kubernetes restarts the Pod while the guest drains its TUN and redials
+  every 0.5–5 s (keeping its CA trust and platform/SSH paths). A dead node
+  already loses its single-node Sandboxes. User-facing notices when egress is
+  unavailable are tracked under #6111.
+- **Session-version skew fails closed:** cw-egress accepts the current and
+  previous shipped session protocol versions (`N-1..=N`) and rolls out ahead
+  of daemons speaking a new version. Any daemon speaking an unaccepted version
+  receives the constant version refusal (`CWEGRSV\0` with the accepted range)
+  before its token is read, drains its TUN, logs both ranges, reports
+  `egress_version_unsupported` in `GetHealth`, and paces redials at 30–60 s
+  until the Sandbox or cw-egress is updated. Failing closed without fallback
+  is required by the egress security boundary.
+
 Target, not shipped (#4001): with hosted interception on and recorded on a
 Sandbox's binding, cw-egress runs one TLS front door for that Sandbox, a
 child of its supervisor confined as the local one is (no filesystem, no new

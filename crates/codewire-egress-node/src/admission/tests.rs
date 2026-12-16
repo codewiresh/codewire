@@ -251,6 +251,212 @@ async fn an_unaccepted_session_version_gets_exactly_the_version_answer_whatever_
 }
 
 #[tokio::test]
+async fn a_skewed_daemon_loop_against_cw_egress_fails_closed_drains_tun_and_paces_slowly() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixDatagram;
+    use std::time::{Duration, Instant};
+
+    use codewire_network_session::guest::GuestSession;
+    use codewire_network_session::guest::hosted::{
+        EgressConnector, EgressEvents, HostedEgressConfig, RoundEnd, VersionRefused, run,
+    };
+    use codewire_network_session::{EgressTrust, SelfCheck};
+    use tokio::io::unix::AsyncFd;
+
+    #[derive(Debug)]
+    enum SkewError {
+        Version(VersionRefused),
+        Other(String),
+    }
+
+    impl std::fmt::Display for SkewError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Version(v) => write!(
+                    f,
+                    "cw-egress accepts {}..={}, daemon speaks {}",
+                    v.lowest, v.highest, v.spoken
+                ),
+                Self::Other(msg) => f.write_str(msg),
+            }
+        }
+    }
+
+    impl std::error::Error for SkewError {}
+
+    struct SkewedConnector {
+        address: SocketAddr,
+        spoken: u16,
+    }
+
+    impl EgressConnector for SkewedConnector {
+        type Stream = TcpStream;
+        type Error = SkewError;
+
+        fn version_refused(error: &Self::Error) -> Option<VersionRefused> {
+            match error {
+                SkewError::Version(refused) => Some(*refused),
+                SkewError::Other(_) => None,
+            }
+        }
+
+        async fn connect(&self) -> Result<GuestSession<TcpStream>, SkewError> {
+            let mut stream = TcpStream::connect(self.address)
+                .await
+                .map_err(|e| SkewError::Other(e.to_string()))?;
+            let hello = GuestHello {
+                purpose: StreamPurpose::Workload,
+                version: self.spoken,
+                token: Zeroizing::new(TOKEN.to_owned()),
+                nonce: [7; NONCE_LEN],
+            }
+            .encode()
+            .map_err(|e| SkewError::Other(e.to_string()))?;
+            stream
+                .write_all(&hello)
+                .await
+                .map_err(|e| SkewError::Other(e.to_string()))?;
+            let mut magic = [0_u8; ANSWER_MAGIC_LEN];
+            stream
+                .read_exact(&mut magic)
+                .await
+                .map_err(|e| SkewError::Other(e.to_string()))?;
+            let tail_len = answer_tail_len(&magic).map_err(|e| SkewError::Other(e.to_string()))?;
+            let mut tail = vec![0_u8; tail_len];
+            stream
+                .read_exact(&mut tail)
+                .await
+                .map_err(|e| SkewError::Other(e.to_string()))?;
+            match decode_answer(&magic, &tail).map_err(|e| SkewError::Other(e.to_string()))? {
+                Answer::VersionRefused { lowest, highest } => {
+                    Err(SkewError::Version(VersionRefused {
+                        lowest,
+                        highest,
+                        spoken: self.spoken,
+                    }))
+                }
+                Answer::Admitted { .. } => Err(SkewError::Other(
+                    "skewed version was unexpectedly admitted".into(),
+                )),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum LoopEvent {
+        Trust,
+        Ready,
+        VersionRefused(VersionRefused),
+        Other(String),
+    }
+
+    struct Recorder(mpsc::UnboundedSender<(LoopEvent, Instant)>);
+
+    impl EgressEvents for Recorder {
+        fn egress_trust(&mut self, _trust: &EgressTrust) {
+            let _ = self.0.send((LoopEvent::Trust, Instant::now()));
+        }
+        fn ready(&mut self) {
+            let _ = self.0.send((LoopEvent::Ready, Instant::now()));
+        }
+        fn round_ended(&mut self, end: &RoundEnd) {
+            let event = match end {
+                RoundEnd::VersionRefused(refused) => LoopEvent::VersionRefused(*refused),
+                other => LoopEvent::Other(format!("{other:?}")),
+            };
+            let _ = self.0.send((event, Instant::now()));
+        }
+    }
+
+    let fake = Fake::admitting();
+    let running = running(&fake).await;
+    let below = ACCEPTED_VERSIONS.start() - 1;
+    let above = ACCEPTED_VERSIONS.end() + 1;
+    let slow = Duration::from_millis(120);
+
+    for spoken in [below, above] {
+        let (tun_sock, peer) = UnixDatagram::pair().unwrap();
+        tun_sock.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        #[allow(deprecated)]
+        let tun = Arc::new(AsyncFd::new(OwnedFd::from(tun_sock)).unwrap());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let config = HostedEgressConfig {
+            mtu: 1_500,
+            self_check_bound: Duration::from_millis(200),
+            first_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(30),
+            steady_after: Duration::from_millis(100),
+            unhealed_backoff: slow,
+            unhealed_max_backoff: slow * 2,
+        };
+        let connector = SkewedConnector {
+            address: running.address,
+            spoken,
+        };
+        let task = tokio::spawn(async move {
+            let mut recorder = Recorder(tx);
+            run(
+                &config,
+                &connector,
+                || async { SelfCheck::Passed },
+                tun,
+                &mut recorder,
+            )
+            .await;
+        });
+
+        let expected = LoopEvent::VersionRefused(VersionRefused {
+            lowest: *ACCEPTED_VERSIONS.start(),
+            highest: *ACCEPTED_VERSIONS.end(),
+            spoken,
+        });
+
+        let (ev1, t1) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev1, expected);
+
+        // Packets written to the TUN while skewed are drained so the guest
+        // fails closed and never queues them.
+        peer.send(&[0x45; 60]).unwrap();
+
+        let (ev2, t2) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev2, expected);
+        assert!(
+            t2 - t1 >= slow,
+            "version {spoken} should pace at unhealed_backoff ({slow:?}), got {:?}",
+            t2 - t1
+        );
+
+        let (ev3, t3) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev3, expected);
+        assert!(
+            t3 - t2 >= slow * 2,
+            "version {spoken} should double to unhealed_max_backoff ({:?}), got {:?}",
+            slow * 2,
+            t3 - t2
+        );
+
+        task.abort();
+    }
+
+    assert_eq!(
+        fake.admits.load(Ordering::SeqCst),
+        0,
+        "skewed streams must never reach orchestration admission"
+    );
+    running.stop.cancel();
+}
+
+#[tokio::test]
 async fn an_accepted_version_with_a_bad_token_gets_the_same_silent_close_as_any_refusal() {
     let fake = Fake::admitting();
     let running = running(&fake).await;

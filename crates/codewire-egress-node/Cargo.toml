@@ -47,6 +47,7 @@ x509-parser = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+codewire-network-session = { workspace = true, features = ["hosted-guest"] }
 codewire-server-core = { workspace = true, features = ["otel-test-support"] }
 tempfile = { workspace = true }
 # A test signer's CA and a TLS client that trusts only it, on the front
