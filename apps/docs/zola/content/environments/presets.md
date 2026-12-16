@@ -1,7 +1,7 @@
 ---
 title: Images & presets
 description: The default Codewire workspace image (Ubuntu 24.04 + systemd + toolchains + Docker + agents), warm snapshots, and org-shared presets for cloud sandboxes.
-updated: 2026-12-07
+updated: 2026-12-16
 weight: 3
 aliases: ["/guides/presets", "/environments/workspace-image"]
 ---
@@ -35,7 +35,7 @@ Snapshots keep `/workspace` and `/home/codewire` (including Cargo, npm, and Go c
 
 ## Org-shared presets (cloud)
 
-A **preset** saves an image, install/startup commands, default CPU/RAM/disk, and TTL once for your whole organization—like a server-side `codewire.yaml` shown in `cw create --preset` and the dashboard's **Create Sandbox** form:
+A **preset** saves an image, install/startup commands, default CPU/RAM/disk, and TTL once for your whole organization, like a server-side `codewire.yaml` shown in `cw create --preset` and the dashboard's **Create Sandbox** form:
 
 ```sh
 cw preset create team-web --name 'Team web' --image workspace \

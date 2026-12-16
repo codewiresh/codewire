@@ -1,12 +1,12 @@
 ---
 title: Ports and preview URLs
 description: Publish a port inside an environment as an HTTPS preview URL (hosted) or on 127.0.0.1 and *.cw.localhost (local VM).
-updated: 2026-12-15
+updated: 2026-12-16
 weight: 5
 aliases: ["/guides/previews", "/concepts/preview-environments"]
 ---
 
-Ports inside an environment stay private until you publish them. Publishing a port such as `3000` gives you an HTTPS preview URL for a cloud sandbox (scoped to you, your org, or the public) or a local `127.0.0.1` and `*.cw.localhost` endpoint for a local VM, without opening a firewall or leaking your Codewire login to the app.
+Ports inside an environment stay private until you publish them. Publishing a port such as `3000` creates an HTTPS preview URL for a cloud sandbox (scoped to you, your org, or the public), or a `127.0.0.1` and `*.cw.localhost` endpoint for a local VM. Codewire handles routing without opening a firewall or forwarding your Codewire login cookies to the app.
 
 {% figure(source="ports-previews", alt="A browser or script reaches a hosted sandbox over HTTPS through the Preview gateway, which checks creator, org_members, or public access and strips Codewire auth cookies and headers before forwarding to the VM port, returning a sign-in redirect or 401 when denied. For a local VM, traffic stays on 127.0.0.1 or *.cw.localhost directly into the VM port.") %}
   Hosted previews enforce `creator`, `org_members`, or `public` access at the gateway and strip Codewire's own cookies before forwarding to your app. Local VMs bind only to `127.0.0.1` or `*.cw.localhost`.
@@ -63,7 +63,7 @@ ports:
     guest_port: 3000
 ```
 
-Host ports listen on `127.0.0.1` only—nothing else on your LAN can reach them, and the VM's SSH and credential ports cannot be published this way. When one guest port maps to multiple host ports, pass `--host-port` to `--unpublish`.
+Host ports listen on `127.0.0.1` only. Nothing else on your LAN can reach them, and the VM's SSH and credential ports cannot be published this way. When one guest port maps to multiple host ports, pass `--host-port` to `--unpublish`.
 
 ## Local VM: HTTPS hostnames
 
@@ -85,7 +85,7 @@ sudo cw local-https setup # Linux only: allow non-root bind on port 443
 ```
 
 {% details(title="Local HTTPS CA details, ports, and CLI tools") %}
-- **Manage the CA:** `cw local-https status` prints the CA path; `untrust` removes it; `rotate` replaces it cleanly. On Linux, `trust` updates user NSS databases (Firefox/Chromium via `certutil`); restart open browsers. On macOS, Safari/Chromium read the login keychain, which `cw` does not modify yet—pass the CA path per CLI command instead.
+- **Manage the CA:** `cw local-https status` prints the CA path; `untrust` removes it; `rotate` replaces it cleanly. On Linux, `trust` updates user NSS databases (Firefox/Chromium via `certutil`); restart open browsers. On macOS, Safari/Chromium read the login keychain, which `cw` does not modify yet; pass the CA path per CLI command instead.
 - **CLI tools:** pass `--cacert PATH` (`curl`), `SSL_CERT_FILE=PATH` (OpenSSL tools), or `NODE_EXTRA_CA_CERTS=PATH` (Node.js). Never install this CA into a system or code-signing trust store.
 - **Port 443 conflicts:** if another process uses 443, `cw` offers port `8443` (`:8443` URLs). Change later with `cw local-https port 8443|443|off`.
 - **Naming & cookies:** `{label}-{environment}` must be a single valid DNS label (≤ 63 chars, lowercase letters/digits/inner hyphens) and unique across running local VMs. Leave `Domain` unset on app cookies to keep them isolated per environment (setting `Domain=cw.localhost` shares them across local environments).

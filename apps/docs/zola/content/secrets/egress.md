@@ -1,12 +1,12 @@
 ---
 title: Egress policies
 description: Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom allowlists.
-updated: 2026-12-15
+updated: 2026-12-16
 weight: 5
 aliases: ["/networking/egress"]
 ---
 
-**Egress policies** control which public internet hosts and ports an environment can reach, from open internet access down to locked allowlists for specific APIs and registries. Under every policy, private networks, loopback, link-local, cloud metadata, and your host's own addresses are blocked, along with all UDP traffic except DNS.
+**Egress policies** control which public internet hosts and ports an environment can reach, from open internet access down to locked allowlists for specific APIs and registries. Every policy blocks private networks, loopback, link-local, cloud metadata, your host's own addresses, and all UDP traffic except DNS.
 
 ## Built-in policies
 
@@ -18,7 +18,7 @@ cw --local policy list
 | --- | --- |
 | `open` *(default)* | Any public destination on any TCP port |
 | `web` | Any public destination on TCP `22`, `80`, and `443` |
-| `locked` | Nothing—except model providers of your selected credentials |
+| `locked` | Nothing, except model providers of your selected credentials |
 
 Test any destination against a policy with `cw policy check`:
 
@@ -38,7 +38,7 @@ cw create --cloud --name app --policy web-only
 cw --cloud policy ls
 ```
 
-Check enforcement on a sandbox with `cw info NAME`. Cloud policies are enforced only on deployments with hosted egress enabled (commands warn when it is off). Under `locked`, workloads inside a cloud sandbox also cannot reach Codewire's API, dashboard (`codewire.sh`), or previews (`*.cwpreview.sh`)—allow `codewire.sh` in a custom policy if `cw` runs inside the sandbox (`cw shell`, `cw exec`, SSH, previews, and Mesh from outside keep working).
+Check enforcement on a sandbox with `cw info NAME`. Cloud policies are enforced only on deployments with hosted egress enabled (commands warn when it is off). Under `locked`, workloads inside a cloud sandbox also cannot reach Codewire's API, dashboard (`codewire.sh`), or previews (`*.cwpreview.sh`). Allow `codewire.sh` in a custom policy if `cw` runs inside the sandbox (`cw shell`, `cw exec`, SSH, previews, and Mesh from outside keep working).
 <!-- tab -->
 ```sh
 cw --local policy create web-only \

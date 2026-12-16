@@ -1,11 +1,11 @@
 ---
 title: Rivet sandbox-agent
 description: Connect Rivet Actors and sandbox-agent to Codewire cloud microVMs using the stateless @codewire/rivet-sandbox provider adapter.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 7
 ---
 
-If you orchestrate agents with [Rivet `sandbox-agent`](https://github.com/rivet-dev/sandbox-agent) or `@rivet-dev/sandbox-adapter`, `@codewire/rivet-sandbox` provides a stateless Codewire sandbox provider built on `@codewire/sdk`. No per-Actor handles are cached in memory, so Actors can sleep, wake, and recover the in-VM `sandbox-agent` daemon cleanly.
+`@codewire/rivet-sandbox` is a stateless Codewire provider for [Rivet `sandbox-agent`](https://github.com/rivet-dev/sandbox-agent) and `@rivet-dev/sandbox-adapter`, built on `@codewire/sdk`. Because it caches no per-Actor handles in memory, Actors can sleep, wake, and reconnect to the in-VM `sandbox-agent` daemon cleanly.
 
 ## Install
 

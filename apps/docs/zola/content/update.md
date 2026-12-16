@@ -1,7 +1,7 @@
 ---
 title: Update and roll back
-description: Upgrade cw from signed releases, roll back to any previous version instantly, and move local VMs onto the new runtime.
-updated: 2026-12-05
+description: Upgrade cw from signed releases, roll back to any previous version without re-downloading, and move local VMs onto the new runtime.
+updated: 2026-12-16
 weight: 7
 ---
 

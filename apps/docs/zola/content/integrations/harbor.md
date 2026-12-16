@@ -1,11 +1,11 @@
 ---
 title: Harbor (Terminal-Bench)
 description: Run Terminal-Bench evaluations and RL rollouts on hardware-isolated Codewire microVMs using the codewire-harbor environment provider.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 5
 ---
 
-If you run [Harbor](https://harborframework.com) benchmarks such as Terminal-Bench or parallel RL rollouts, `codewire-harbor` replaces local Docker containers with hardware-isolated Codewire cloud microVMs backed by warm pools, disk snapshots, and `locked` [egress policies](@/secrets/egress.md).
+`codewire-harbor` runs [Harbor](https://harborframework.com) benchmarks (such as Terminal-Bench) and parallel RL rollouts on Codewire cloud microVMs instead of local Docker containers. Each trial runs in its own hardware-isolated VM with warm pools, disk snapshots, and a `locked` [egress policy](@/secrets/egress.md).
 
 ## Install
 

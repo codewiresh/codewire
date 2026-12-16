@@ -1,11 +1,11 @@
 ---
 title: Amp
 description: Run Sourcegraph Amp as a durable terminal session in a Codewire local VM or cloud sandbox, sign in with device code or AMP_API_KEY, and update it cleanly.
-updated: 2026-12-13
+updated: 2026-12-16
 weight: 4
 ---
 
-**Amp** (`@sourcegraph/amp`) is pre-installed in Codewire's default `workspace` image. It runs as a durable terminal session in both local VMs and cloud sandboxes—not as a managed conversation (`--agent amp` is not supported today).
+**Amp** (`@sourcegraph/amp`) is pre-installed in Codewire's default `workspace` image. It runs as a durable terminal session in both local VMs and cloud sandboxes, not as a managed conversation (`--agent amp` is not supported today).
 
 ## 1. Create an environment and verify Amp
 
@@ -50,7 +50,7 @@ cw stop amp-demo --session amp
 
 ## 3. Run unattended (YOLO mode)
 
-Because each Codewire environment is an isolated VM, you can let Amp execute shell commands and edits without stopping on confirmation prompts. Unlike Claude Code, Codex, and Antigravity, Codewire does not pre-configure bypass mode for Amp automatically—opt in with `--dangerously-allow-all` per run or `amp.dangerouslyAllowAll` in the environment's Amp settings.
+Because each Codewire environment is an isolated VM, you can let Amp execute shell commands and edits without stopping on confirmation prompts. Unlike Claude Code, Codex, and Antigravity, Codewire does not pre-configure bypass mode for Amp automatically. Opt in with `--dangerously-allow-all` per run or `amp.dangerouslyAllowAll` in the environment's Amp settings.
 
 **Per session (`--dangerously-allow-all`):**
 
@@ -79,7 +79,7 @@ Use `--dangerously-allow-all` and `amp.dangerouslyAllowAll` only inside an isola
 
 ## 4. Sign in or supply `AMP_API_KEY`
 
-**Codewire has no built-in Amp credential profile slot today.** `cw credentials` brokers Codex, Claude, Antigravity, OpenAI, Anthropic, Gemini, GitHub, and SSH—not Amp. Authenticate Amp in one of three ways:
+**Codewire has no built-in Amp credential profile slot today.** `cw credentials` brokers Codex, Claude, Antigravity, OpenAI, Anthropic, Gemini, GitHub, and SSH, not Amp. Authenticate Amp in one of three ways:
 
 ### Option A: Device-code sign-in inside the environment
 

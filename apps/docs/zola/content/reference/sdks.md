@@ -124,7 +124,7 @@ Each setting is resolved in this order, highest first:
 - **Credential unit precedence:** the key or user token comes as a unit from
   the highest source that sets either; within that source, an API key wins over
   a user token. A key or token in a lower source is ignored and reported once
-  by variable name, never by value — unless the lower source carries the exact
+  by variable name, never by value, unless the lower source carries the exact
   same credential kind and value as the chosen source (for example,
   `new Codewire({ apiKey: process.env.CODEWIRE_API_KEY })`).
 - **Organization precedence:** the organization comes from the highest source
@@ -150,7 +150,7 @@ and pass explicit confirmation; the SDK reads the profile's current revision
 and pins it automatically. Credentials attached with a user token stay behind
 the [credential proxy](@/secrets/credential-proxy.md) as placeholders only,
 with no direct delivery of Codex or Claude sign-ins. Calling create with a
-profile using an API key—or without explicit confirmation—is refused before any
+profile using an API key, or without explicit confirmation, is refused before any
 request is sent.
 
 {% tabs(labels=["Go", "Python", "TypeScript", "Rust"]) %}

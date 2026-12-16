@@ -1,12 +1,12 @@
 ---
 title: Docker inside an environment
 description: Every cloud sandbox and local VM runs its own isolated Docker daemon with no access to your host's Docker socket.
-updated: 2026-12-07
+updated: 2026-12-16
 weight: 7
 aliases: ["/guides/docker"]
 ---
 
-Every cloud sandbox and local VM runs its own Docker daemon inside the VM. `docker build`, `docker compose up`, and test containers stay isolated inside the VM—your host's Docker socket is never mounted.
+Every cloud sandbox and local VM runs its own Docker daemon inside the VM. `docker build`, `docker compose up`, and test containers stay isolated inside the VM; your host's Docker socket is never mounted.
 
 ```sh
 cw run --in app --no-tty -- docker run --rm hello-world

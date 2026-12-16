@@ -371,10 +371,10 @@
       "description": "A cloud Sandbox gets a short-lived OIDC token that proves which organization's Sandbox it is, for a verifier your organization registered, with no long-lived secret inside it."
     },
     "/docs/update": {
-      "file": "og/update.55aed62bd3.jpg",
-      "hash": "55aed62bd3",
+      "file": "og/update.994a9899a3.jpg",
+      "hash": "994a9899a3",
       "title": "Update and roll back",
-      "description": "Upgrade cw from signed releases, roll back to any previous version instantly, and move local VMs onto the new runtime."
+      "description": "Upgrade cw from signed releases, roll back to any previous version without re-downloading, and move local VMs onto the new runtime."
     },
     "/docs/use-cases": {
       "file": "og/use-cases.8980d3d6d8.jpg",

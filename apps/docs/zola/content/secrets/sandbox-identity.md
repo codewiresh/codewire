@@ -1,21 +1,15 @@
 ---
 title: Sandbox identity tokens
 description: A cloud Sandbox gets a short-lived OIDC token that proves which organization's Sandbox it is, for a verifier your organization registered, with no long-lived secret inside it.
-updated: 2026-11-24
+updated: 2026-12-16
 weight: 3
 ---
 
-**Not in a release yet.** Sandbox identity is being tested on Codewire's
-development deployment. The `cw identity` commands and the issuer described
-here come with a later release; until then, nothing on this page works on
-codewire.sh.
+A cloud Sandbox can request a short-lived OIDC token that proves its Sandbox ID, organization, and identity groups to a verifier your organization registers. Systems you run (such as Kubernetes, OpenBao, or a cloud provider's workload identity federation) verify the token against your organization's public keys and grant access with no long-lived password, API key, or certificate inside the Sandbox. Each token expires within 10 minutes.
 
-A cloud Sandbox can ask for a token that says "I am Sandbox X of organization
-Y, in these groups". A system you run, such as a Kubernetes cluster, an
-OpenBao server or a cloud provider's workload identity federation, checks the
-token against your organization's public keys and grants access. The Sandbox
-holds no password, API key or certificate for that system, and each token
-expires within 10 minutes.
+{% aside(kind="note") %}
+**Not in a release yet.** Sandbox identity is currently tested on Codewire's development deployment. The `cw identity` commands and issuer described here ship in a later release; until then, they are not active on `codewire.sh`.
+{% end %}
 
 Use it when code in a Sandbox needs to reach infrastructure you control. For
 model providers and Git hosts, use [credentials](@/secrets/credentials.md);

@@ -5,7 +5,7 @@ weight: 36
 sort_by: weight
 ---
 
-Measure Codewire startup, snapshot, and live-fork latency directly against your own organization and workload instead of relying on synthetic single-request numbers. Every harness below creates real `standard` Cloud Hypervisor KVM microVMs, runs a real command inside the guest, reports p50/p95/p99 wall-clock timings, and deletes every sandbox in `finally`.
+This section holds reproducible harnesses for measuring Codewire startup, warm snapshot boot, live fork, and checkpoint latency against your own organization. Each script creates real `standard` Cloud Hypervisor KVM microVMs, runs a command inside the guest, reports p50/p95/p99 wall-clock timings, and deletes every sandbox in `finally`.
 
 ## Independent cross-provider leaderboard
 

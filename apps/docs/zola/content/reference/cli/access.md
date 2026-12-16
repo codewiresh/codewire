@@ -1,7 +1,7 @@
 ---
 title: Access
 description: CLI reference for cw run, exec, ls, attach, logs, send, wait, stop, and restart.
-updated: 2026-12-12
+updated: 2026-12-16
 weight: 3
 aliases: ["/cli/sessions"]
 ---
@@ -57,7 +57,7 @@ Without `ENV`, lists all environments ([Environments](@/reference/cli/environmen
 cw attach [ENV] [--session SESSION]
 ```
 
-Attaches to a running or exited terminal session (auto-picks if only one exists; opens a picker at a terminal if several). Refused for managed conversations—use `cw msg`, `cw steer`, and `cw logs`.
+Attaches to a running or exited terminal session (auto-picks if only one exists; opens a picker at a terminal if several). Refused for managed conversations; use `cw msg`, `cw steer`, and `cw logs` instead.
 
 | Keys | Action |
 | --- | --- |

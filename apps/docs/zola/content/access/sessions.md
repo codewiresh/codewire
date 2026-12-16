@@ -57,7 +57,7 @@ cw send app --session shell 'echo hello from send'      # --no-newline or --key 
 cw logs app --session shell
 ```
 
-You can also use `cw msg` with a terminal session: text is written followed by Enter, or `--key` sends a single named key (`enter`, `escape`, `tab`, `up`, `down`, `left`, `right`, `ctrl-c`) with no Enter appended—useful for moving through and confirming an interactive menu in a detached session without attaching:
+You can also use `cw msg` with a terminal session. Text is written followed by Enter, or `--key` sends a single named key (`enter`, `escape`, `tab`, `up`, `down`, `left`, `right`, `ctrl-c`) with no Enter appended, which is useful for navigating an interactive menu in a detached session without attaching:
 
 ```sh
 cw msg app --session menu --key down

@@ -1,7 +1,7 @@
 ---
 title: Sandboxes
 description: Run untrusted code or reproducible project environments in an isolated VM, with a copy, clone, or live mount of your workspace and optional credentials.
-updated: 2026-12-15
+updated: 2026-12-16
 weight: 3
 aliases: ["/use-cases/untrusted-code", "/use-cases/development-sandboxes", "/use-cases/local-first", "/use-cases/team-workspaces"]
 ---
@@ -24,7 +24,7 @@ cw rm --local scratch                                        # deletes VM and it
 | --- | --- | --- |
 | `--path-mode clone` | Fresh Git clone of committed state only | Yes (safest) |
 | `--path-mode copy` | One-time copy of folder (including uncommitted edits) | Yes |
-| `--path-mode mount` *(default)* | Live read-write mount of your folder | **No**—guest root can edit/delete host files |
+| `--path-mode mount` *(default)* | Live read-write mount of your folder | **No** (guest root can edit or delete host files) |
 
 {% aside(kind="caution") %}
 With a live mount (`--path-mode mount`), untrusted code can modify `.git` hooks or config that `git` on your host runs later. Use `clone` or `copy` for untrusted code, and pull commits rather than copying `.git` out with `cw cp`.
@@ -37,7 +37,7 @@ With a live mount (`--path-mode mount`), untrusted code can modify `.git` hooks 
 
 ## What's isolated (and what isn't)
 
-- **Kernel & Docker:** the VM has its own Linux kernel and its own Docker daemon—root inside the VM is never root on your machine.
+- **Kernel & Docker:** the VM has its own Linux kernel and its own Docker daemon. Root inside the VM is never root on your machine.
 - **Credentials:** without `--profile`, no provider credentials, SSH keys, or application secrets exist in the VM.
 - **Network:** outbound internet is `open` by default. Add `--policy locked` (or a custom allowlist) to restrict network access; see [Egress policies](@/secrets/egress.md).
 - **Keep it off your machine entirely:** drop `--local` to run the same workflow in a hosted sandbox.

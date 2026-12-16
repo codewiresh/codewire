@@ -1,11 +1,11 @@
 ---
 title: Evals & RL
 description: Run high-concurrency coding evaluations and reinforcement-learning rollouts on hardware-isolated Codewire microVMs with snapshots, live forks, checkpoints, and locked egress.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 5
 ---
 
-If you run Terminal-Bench, SWE-bench-style coding evaluations, or parallel RL rollouts, shared-kernel containers force a trade-off between safety and capability: either you block Docker and kernel features inside the task, or you expose the host kernel to untrusted model-generated code. Codewire runs every rollout in its own Cloud Hypervisor KVM microVM with `locked` egress by default, warm disk snapshots, live forks (`cw fork`), and in-place VM checkpoints (`cw checkpoint`).
+Codewire runs Terminal-Bench, SWE-bench-style coding evaluations, and parallel RL rollouts in dedicated Cloud Hypervisor KVM microVMs. Each trial gets `locked` egress by default, warm disk snapshots, live forks (`cw fork`), and in-place VM checkpoints (`cw checkpoint`). Unlike shared-kernel containers, tasks can run Docker and full Linux tooling without exposing the host kernel to model-generated code.
 
 {% aside(kind="note") %}
 **Pieces used:** **Environment** (hosted `standard` microVM per trial) · **Warm snapshot** (pre-built dependencies and repo state) · **Live fork / checkpoint** (`cw fork` and `cw checkpoint`) · **Egress policy** (`locked` or allowlist) · **Harness provider** ([Harbor](@/integrations/harbor.md) or [UK AISI Inspect AI](@/integrations/inspect-ai.md)).

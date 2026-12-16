@@ -5,7 +5,7 @@ weight: 37
 sort_by: weight
 ---
 
-Understand the concrete isolation, capability, and operational trade-offs behind Codewire's architecture before choosing a runtime for your agents or evaluation suite.
+Architectural comparisons of how Codewire microVMs differ from shared-kernel containers across kernel isolation, nested Docker, `systemd`, live checkpoints, and credential controls.
 
 {{ card_grid(
   titles=["MicroVMs vs containers"],

@@ -1,7 +1,7 @@
 ---
 title: Messages, inbox & orchestration
 description: Launch a lead and workers, send tasks with cw msg, read replies with cw inbox, steer or interrupt turns, and resume after stops.
-updated: 2026-12-05
+updated: 2026-12-16
 weight: 2
 aliases: ["/guides/run-agents", "/agents/messages"]
 ---
@@ -10,7 +10,7 @@ Managed conversations (`cw run --agent`) take work as messages, keep an inbox of
 
 ## 1. Launch a lead and workers
 
-Attach workers to a lead with `--parent`. When a worker finishes, Codewire delivers its result to the lead's inbox automatically (waking an idle lead, queuing on a busy one, or adopting on restart—never delivered twice):
+Attach workers to a lead with `--parent`. When a worker finishes, Codewire delivers its result to the lead's inbox automatically (waking an idle lead, queuing on a busy one, or adopting on restart, and never delivering twice):
 
 ```sh
 cw run --in "$ENV" --name lead --agent codex --detach --output json \
@@ -49,7 +49,7 @@ cw logs "$ENV" --session check
 - `cw stop "$ENV" --session lead --all` stops the lead and all child workers.
 - `cw restart "$ENV" --session NAME` resumes from the saved thread/session.
 - **After a cloud sandbox stops and starts:** managed conversations stay listed; send `cw msg` or `cw restart ENV --session NAME` to resume with earlier turns intact (in-flight work is not replayed).
-- A conversation cannot resume if credentials/secrets changed, its working directory is gone, its last outcome is unknown, or it is a child worker (resume the parent instead)—start a new one with `cw run --agent`.
+- A conversation cannot resume if credentials/secrets changed, its working directory is gone, its last outcome is unknown, or it is a child worker (resume the parent instead). Start a new one with `cw run --agent`.
 
 ## Cross-machine orchestration (Mesh)
 

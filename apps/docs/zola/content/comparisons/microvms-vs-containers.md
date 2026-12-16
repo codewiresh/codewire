@@ -1,11 +1,11 @@
 ---
 title: MicroVMs vs containers
 description: Compare hardware-virtualized Codewire microVMs (Cloud Hypervisor KVM) against shared-kernel Linux containers for untrusted agent code, Docker-in-sandbox, systemd, and live forks.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 1
 ---
 
-If you run AI coding agents, untrusted repositories, or evaluation harnesses, you eventually hit the choice between a shared-kernel container (Docker or Kubernetes Pods) and a hardware-virtualized microVM. Codewire runs every cloud sandbox and local VM in its own microVM (Cloud Hypervisor on KVM on Linux and in the cloud, Virtualization.framework on Apple Silicon) so untrusted code gets a full Linux environment without ever sharing a kernel with your host or another tenant.
+Codewire runs every cloud sandbox and local VM in its own hardware-virtualized microVM (Cloud Hypervisor on KVM for Linux and cloud, Virtualization.framework on Apple Silicon) rather than a shared-kernel container. Each environment gets its own Linux kernel, `systemd`, and Docker daemon without sharing a kernel with your host or another tenant. This page compares that boundary against Docker and Kubernetes containers for coding agents, untrusted repositories, and evaluation harnesses.
 
 ## Side-by-side comparison
 

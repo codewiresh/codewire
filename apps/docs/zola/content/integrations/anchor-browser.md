@@ -1,11 +1,11 @@
 ---
 title: Anchor Browser
 description: Run agent and automation code in a locked Codewire cloud sandbox or local VM and drive an Anchor Browser cloud session over HTTPS and CDP, with your Anchor API key held outside the VM.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 13
 ---
 
-If your agent needs a real browser that handles bot detection, residential proxies, and live view without running Chromium inside your VM, pair a Codewire sandbox with [Anchor Browser](https://docs.anchorbrowser.io/integrations/sandboxes). Your code runs in a Codewire cloud sandbox or local VM, Chromium runs on Anchor Cloud over HTTPS and Chrome DevTools Protocol (CDP), and your Anchor API key stays outside the VM behind Codewire's [credential proxy](@/secrets/credential-proxy.md).
+Pair a Codewire environment with [Anchor Browser](https://docs.anchorbrowser.io/integrations/sandboxes) to run agent code in an isolated VM while Chromium runs remotely on Anchor Cloud. Anchor handles bot detection, residential proxies, and live view over HTTPS and Chrome DevTools Protocol (CDP), while your Anchor API key stays outside the VM behind Codewire's [credential proxy](@/secrets/credential-proxy.md).
 
 ## What you are integrating
 

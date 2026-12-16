@@ -1,7 +1,7 @@
 ---
 title: codewire.yaml
 description: Describe an environment once in codewire.yaml so cw create builds it the same way locally or on the platform.
-updated: 2026-12-05
+updated: 2026-12-16
 weight: 1
 aliases: ["/guides/project-file", "/environments/services"]
 ---
@@ -57,7 +57,7 @@ workspace:
     - .venv
 ```
 
-Unknown keys are rejected. Never put secret values in `codewire.yaml`—select them by name via `secrets` and `credentials`. See [codewire.yaml keys](@/reference/codewire-yaml.md) for every field and limit.
+Unknown keys are rejected. Never put secret values in `codewire.yaml`; select them by name via `secrets` and `credentials`. See [codewire.yaml keys](@/reference/codewire-yaml.md) for every field and limit.
 
 ## How files are discovered
 

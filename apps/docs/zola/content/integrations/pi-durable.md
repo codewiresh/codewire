@@ -1,11 +1,11 @@
 ---
 title: Pi (pi-durable)
 description: Run a durable TypeScript agent with pi-durable and pi-env whose tools execute inside a Codewire microVM over SSH and survive host process restarts.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 4
 ---
 
-If you want a TypeScript agent whose host process can crash or restart mid-turn without losing its workspace or conversation state, pair [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) with a Codewire environment. Tools run inside the Codewire microVM through [pi-env](https://www.npmjs.com/package/@earendil-works/pi-env)'s `RemoteExecutionEnv` over SSH (`cw --cloud shell --stdio` and `cw --cloud ssh known-hosts` in an isolated SSH config, leaving `~/.ssh/config` untouched).
+[pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) runs a TypeScript agent whose host process can crash or restart mid-turn without losing its workspace or conversation state. Paired with Codewire, its tools run inside a microVM through [pi-env](https://www.npmjs.com/package/@earendil-works/pi-env)'s `RemoteExecutionEnv` over SSH (`cw --cloud shell --stdio` and `cw --cloud ssh known-hosts` in an isolated SSH config, leaving `~/.ssh/config` untouched).
 
 ## Prerequisites
 

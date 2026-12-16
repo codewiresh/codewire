@@ -1,7 +1,7 @@
 ---
 title: Mesh networks & your own machines
 description: Connect cloud sandboxes, local VMs, and your own Linux machines on one private Mesh network for service-to-service traffic and remote cw --member agents.
-updated: 2026-12-05
+updated: 2026-12-16
 weight: 3
 aliases: ["/networking", "/networking/mesh", "/networking/environment-to-environment", "/networking/your-own-machines"]
 ---
@@ -41,7 +41,7 @@ cw ports api --publish 8000                        # expose port 8000 on api
 printf 'GET / HTTP/1.0\r\n\r\n' | cw network connect api 8000
 ```
 
-`cw network connect NODE PORT` opens a TCP stream on stdin/stdout—ideal for `curl`, SSH `ProxyCommand`, database clients, or agents testing a service in another VM.
+`cw network connect NODE PORT` opens a TCP stream on stdin/stdout for `curl`, SSH `ProxyCommand`, database clients, or agents testing a service in another VM.
 
 ## Drive your own Linux machines (`cw --member`)
 
@@ -55,10 +55,10 @@ cw --member build-box wait --message MESSAGE_ID --timeout 10m
 cw --member build-box logs --session session-UUID
 ```
 
-`--member` supports `run`, `ls`, `send`, `logs`, `wait`, `stop`, `restart`, `msg`, `steer`, `interrupt`, and `inbox` (using `session-UUID` IDs and `--no-tty`; `attach` is unavailable). Linux hosts only—on macOS, use a local VM instead.
+`--member` supports `run`, `ls`, `send`, `logs`, `wait`, `stop`, `restart`, `msg`, `steer`, `interrupt`, and `inbox` (using `session-UUID` IDs and `--no-tty`; `attach` is unavailable). Linux hosts only; on macOS, use a local VM instead.
 
 {% aside(kind="caution") %}
-A trusted host has no VM isolation—an agent on it can read and modify anything your user account can. See [Environments](@/environments/_index.md#trusted-host-session).
+A trusted host has no VM isolation. An agent on it can read and modify anything your user account can. See [Environments](@/environments/_index.md#trusted-host-session).
 {% end %}
 
 {% details(title="Set up and grant a trusted Linux host member") %}

@@ -1,16 +1,16 @@
 ---
 title: Claude Code's self-hosted runner
 description: Run each Claude Code self-hosted session in its own Codewire cloud sandbox with restricted egress, created on demand by the orchestrator hook and removed when the runner exits.
-updated: 2026-12-06
+updated: 2026-12-16
 weight: 5
 ---
 
-Claude Code's self-hosted runner executes Claude Code cloud sessions on your own compute. An **orchestrator** polls Anthropic for queued sessions and invokes a `spawn-runner` hook for each work order; the hook starts a disposable runner that claims the session and exits when it finishes.
+Claude Code's self-hosted runner executes Claude Code cloud sessions on your own compute. An **orchestrator** polls Anthropic for queued sessions and invokes a `spawn-runner` hook for each work order. The hook starts a disposable runner that claims the session and exits when it finishes.
 
-With Codewire, `hooks/spawn-runner` creates one cloud sandbox per session from a warm pool, attaches a restricted egress policy, copies the single-use work order into the sandbox, launches `claude self-hosted-runner --capacity 1` in a detached session, and removes the sandbox automatically when the runner exits.
+With Codewire, `hooks/spawn-runner` creates one cloud sandbox per session from a warm pool with a restricted egress policy. It copies the single-use work order into the sandbox, starts `claude self-hosted-runner --capacity 1` in a detached session, and removes the sandbox when the runner exits.
 
 {% aside(kind="note") %}
-Run `claude self-hosted-runner orchestrator` and `hooks/spawn-runner` on a machine you control—not inside a sandbox. That host holds your two long-lived credentials: Claude Code's environment key and `CODEWIRE_API_KEY`. Neither enters any runner sandbox; each sandbox receives only its single-use work order and runs with `--no-profile`.
+Run `claude self-hosted-runner orchestrator` and `hooks/spawn-runner` on a machine you control, not inside a sandbox. That host holds your two long-lived credentials: Claude Code's environment key and `CODEWIRE_API_KEY`. Neither enters any runner sandbox; each sandbox receives only its single-use work order and runs with `--no-profile`.
 {% end %}
 
 ## Before you start
@@ -18,7 +18,7 @@ Run `claude self-hosted-runner orchestrator` and `hooks/spawn-runner` on a machi
 - `cw` signed in on the orchestrator machine with a Codewire API key (`CODEWIRE_API_KEY`; see [API keys](@/organizations/api-keys.md)).
 - `jq` installed on the orchestrator machine.
 - `claude` (Claude Code CLI with the `self-hosted-runner` subcommand) installed on the orchestrator machine.
-- A Claude Code self-hosted environment key from Anthropic (`claude.ai/admin-settings/cloud-environments`, under **Self-hosted environments**—not a Claude Console key), saved in a `0600` file such as `~/.config/claude-runner/secret`.
+- A Claude Code self-hosted environment key from Anthropic (`claude.ai/admin-settings/cloud-environments`, under **Self-hosted environments**, not a Claude Console key), saved in a `0600` file such as `~/.config/claude-runner/secret`.
 - Organization owner or admin role (once) to create the cloud egress policy.
 
 ## 1. Create a restricted cloud egress policy
@@ -97,7 +97,7 @@ What each step does:
 | Check active state in `cw ls --cloud --output json` | The orchestrator retries failed hooks. Matching only active states (`running`, `starting`, `pending`, `creating`) avoids creating duplicate sandboxes while still retrying after a failed create. |
 | `cw create --cloud --no-file --no-profile --policy claude-runner --ttl 9h --yes` | Ignores any local `codewire.yaml`, skips any default credential profile (see [Profile interaction](#profile-interaction-and-github)), applies the egress policy, and sets a 9-hour TTL backstop in case the host watcher stops. |
 | `cw cp` the work order | Copies the single-use JWT into `/home/codewire/work-order` before the orchestrator deletes `CLAUDE_RUNNER_WORK_ORDER_FILE` after the hook exits. |
-| `cw run --name runner --detach --no-tty` | Starts `claude self-hosted-runner --capacity 1` and returns immediately—typically in ~1 second from a warm pool, well inside the orchestrator's default 60-second `--hook-timeout`. |
+| `cw run --name runner --detach --no-tty` | Starts `claude self-hosted-runner --capacity 1` and returns immediately (typically in ~1 second from a warm pool, well inside the orchestrator's default 60-second `--hook-timeout`). |
 | `setsid ... cw wait ...; cw rm --cloud --yes` | Runs detached from the hook process group so the hook exits `0` immediately while the watcher removes the sandbox as soon as the runner exits. |
 
 Redirecting stdout (`>/dev/null`) while leaving stderr intact keeps successful hooks quiet and lets error lines reach stderr, whose tail the orchestrator captures on non-zero exit (`1` retries with backoff; `>= 2` circuit-breaks, and the last stderr line starting with `user-message: ` is surfaced to the session user).

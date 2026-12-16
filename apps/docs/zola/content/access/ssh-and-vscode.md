@@ -1,7 +1,7 @@
 ---
 title: SSH, VS Code & files
 description: Connect to any cloud sandbox or local VM with OpenSSH, scp, rsync, cw cp, port forwarding, or VS Code Remote-SSH.
-updated: 2026-12-05
+updated: 2026-12-16
 weight: 2
 aliases: ["/guides/ssh-and-vscode", "/access/files"]
 ---
@@ -53,7 +53,7 @@ Forwards reach the environment's loopback only (external hosts, metadata address
 
 ### Unix sockets
 
-Forward a Unix socket by absolute path (≤ 107 bytes; runs as the environment's user—e.g. `/run/docker/docker.sock`):
+Forward a Unix socket by absolute path (≤ 107 bytes; runs as the environment's user, e.g. `/run/docker/docker.sock`):
 
 ```sh
 ssh -N -L "$PWD/app.sock:/home/codewire/app.sock" cw-cloud-my-app

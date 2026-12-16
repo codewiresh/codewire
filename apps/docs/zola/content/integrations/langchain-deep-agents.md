@@ -1,11 +1,11 @@
 ---
 title: LangChain Deep Agents
 description: Use langchain-codewire to run LangChain Deep Agents and LangGraph workflows inside hardware-isolated Codewire microVMs with snapshots and egress policies.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 1
 ---
 
-If you are building agents with [LangChain Deep Agents](https://docs.langchain.com/oss/python/deepagents/overview) or LangGraph and need real Linux VM isolation instead of a shared host shell or container, use `langchain-codewire`. `CodewireSandbox` implements Deep Agents' `BaseSandbox` and `SandboxBackendProtocol`, so you can switch to Codewire microVMs, warm snapshots, and egress policies with a one-line backend change.
+`langchain-codewire` runs [LangChain Deep Agents](https://docs.langchain.com/oss/python/deepagents/overview) and LangGraph tools inside Codewire microVMs instead of a shared host shell or container. `CodewireSandbox` implements Deep Agents' `BaseSandbox` and `SandboxBackendProtocol`, giving your agent warm snapshots and egress policies with a one-line backend swap.
 
 ## Install
 

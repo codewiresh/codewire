@@ -1,11 +1,11 @@
 ---
 title: UK AISI Inspect AI
 description: Run UK AISI Inspect AI evaluations in hardware-isolated Codewire cloud microVMs with the inspect-codewire SandboxEnvironment plugin.
-updated: 2026-12-14
+updated: 2026-12-16
 weight: 6
 ---
 
-If you run safety or capability evaluations with [UK AISI Inspect AI](https://inspect.aisi.org.uk) and want a dedicated Linux kernel per sample instead of shared-kernel containers, install `inspect-codewire`. The package registers the `codewire` sandbox provider via the standard `inspect_ai` entry point so Inspect discovers it automatically.
+`inspect-codewire` runs [UK AISI Inspect AI](https://inspect.aisi.org.uk) safety and capability evaluations inside Codewire cloud microVMs, giving each sample its own Linux kernel instead of a shared-kernel container. The package registers the `codewire` sandbox provider via the standard `inspect_ai` entry point so Inspect discovers it automatically.
 
 ## Install
 
