@@ -13,7 +13,7 @@ use codewire_daemon_bridge::session::{
     EnvironmentSessionAttachment as BridgeAttachment, EnvironmentSessionBackend, FieldViolation,
 };
 use codewire_daemon_proto::daemon::v1;
-use codewire_server_core::connect::{auth_user, is_synthetic, wire_error};
+use codewire_server_core::connect::{auth_caller, auth_user, is_synthetic, wire_error};
 use codewire_server_core::{AppError, ValidationIssue};
 use connectrpc::RequestContext;
 
@@ -25,6 +25,7 @@ use crate::api::environment_daemon::{
     restart_environment_daemon_session_core, send_environment_daemon_session_input_core,
     stop_environment_daemon_session_core,
 };
+use crate::connect::sandbox_self::resolve_self_read_caller;
 use crate::connect::{
     rendered_workspace_error, rendered_workspace_error_with_reason, workspace_rpc_error,
 };
@@ -64,19 +65,24 @@ impl PlatformSessionBackend {
         let synthetic = is_synthetic(ctx);
         tracing::Span::current().record("codewire.synthetic", synthetic);
         let started = Instant::now();
-        let user = auth_user(ctx)?.clone();
+        let (user, org_id, environment_id) = resolve_self_read_caller(ctx, org_id, environment_id)
+            .map_err(|error| workspace_rpc_error(&error, ctx))?;
         match launch_environment_daemon_session_core(
             &self.state,
             &user,
-            org_id,
-            environment_id,
+            &org_id,
+            &environment_id,
             request,
         )
         .await
         {
             Ok(record) => {
-                crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id)
-                    .await;
+                crate::api::live::notify_session_changed(
+                    &self.state.pool,
+                    &org_id,
+                    &environment_id,
+                )
+                .await;
                 crate::terminal_session_metrics::record_launch_success(
                     started.elapsed(),
                     synthetic,
@@ -117,8 +123,9 @@ impl PlatformSessionBackend {
         let synthetic = is_synthetic(ctx);
         tracing::Span::current().record("codewire.synthetic", synthetic);
         let started = Instant::now();
-        let user = auth_user(ctx)?.clone();
-        match list_environment_daemon_sessions_core(&self.state, &user, org_id, environment_id)
+        let (user, org_id, environment_id) = resolve_self_read_caller(ctx, org_id, environment_id)
+            .map_err(|error| workspace_rpc_error(&error, ctx))?;
+        match list_environment_daemon_sessions_core(&self.state, &user, &org_id, &environment_id)
             .await
         {
             Ok(records) => {
@@ -294,7 +301,7 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
     }
 
     fn authorize(&self, ctx: &RequestContext) -> Result<(), connectrpc::ConnectError> {
-        auth_user(ctx).map(|_| ())
+        auth_caller(ctx).map(|_| ())
     }
 
     async fn admit_stream(
@@ -361,10 +368,17 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         environment_id: &str,
         session_id: &str,
     ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
-        get_environment_daemon_session_core(&self.state, &user, org_id, environment_id, session_id)
-            .await
-            .map_err(|error| workspace_rpc_error(&error, ctx))
+        let (user, org_id, environment_id) = resolve_self_read_caller(ctx, org_id, environment_id)
+            .map_err(|error| workspace_rpc_error(&error, ctx))?;
+        get_environment_daemon_session_core(
+            &self.state,
+            &user,
+            &org_id,
+            &environment_id,
+            session_id,
+        )
+        .await
+        .map_err(|error| workspace_rpc_error(&error, ctx))
     }
 
     async fn stop(
@@ -374,17 +388,18 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         environment_id: &str,
         session_id: &str,
     ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
+        let (user, org_id, environment_id) = resolve_self_read_caller(ctx, org_id, environment_id)
+            .map_err(|error| workspace_rpc_error(&error, ctx))?;
         let record = stop_environment_daemon_session_core(
             &self.state,
             &user,
-            org_id,
-            environment_id,
+            &org_id,
+            &environment_id,
             session_id,
         )
         .await
         .map_err(|error| workspace_rpc_error(&error, ctx))?;
-        crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id).await;
+        crate::api::live::notify_session_changed(&self.state.pool, &org_id, &environment_id).await;
         Ok(record)
     }
 
@@ -396,18 +411,19 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         session_id: &str,
         expected_launch_generation: Option<u64>,
     ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
+        let (user, org_id, environment_id) = resolve_self_read_caller(ctx, org_id, environment_id)
+            .map_err(|error| workspace_rpc_error(&error, ctx))?;
         let record = restart_environment_daemon_session_core(
             &self.state,
             &user,
-            org_id,
-            environment_id,
+            &org_id,
+            &environment_id,
             session_id,
             expected_launch_generation,
         )
         .await
         .map_err(|error| workspace_rpc_error(&error, ctx))?;
-        crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id).await;
+        crate::api::live::notify_session_changed(&self.state.pool, &org_id, &environment_id).await;
         Ok(record)
     }
 
@@ -418,12 +434,13 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         environment_id: &str,
         request: v1::SendSessionInputRequest,
     ) -> Result<(), connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
+        let (user, org_id, environment_id) = resolve_self_read_caller(ctx, org_id, environment_id)
+            .map_err(|error| workspace_rpc_error(&error, ctx))?;
         send_environment_daemon_session_input_core(
             &self.state,
             &user,
-            org_id,
-            environment_id,
+            &org_id,
+            &environment_id,
             request,
         )
         .await
@@ -437,12 +454,13 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         environment_id: &str,
         request: v1::ReadSessionOutputRequest,
     ) -> Result<v1::ReadSessionOutputResponse, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
+        let (user, org_id, environment_id) = resolve_self_read_caller(ctx, org_id, environment_id)
+            .map_err(|error| workspace_rpc_error(&error, ctx))?;
         read_environment_daemon_session_output_core(
             &self.state,
             &user,
-            org_id,
-            environment_id,
+            &org_id,
+            &environment_id,
             request,
         )
         .await

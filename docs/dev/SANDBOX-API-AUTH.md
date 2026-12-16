@@ -94,7 +94,41 @@ untrusted guest VM (#6978).
 | `/codewire.v1.EnvironmentService/GetEnvironment` | `self` (empty `org_id`/`environment_id`, or matching `self.org_id` + `self.environment_id`/name) | `403 permission_denied` |
 | `/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus` | `self` only | `403 permission_denied` |
 | `/codewire.v1.PortService/ListPorts` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentSessionService/LaunchSession` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentSessionService/ListSessions` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentSessionService/GetSession` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentSessionService/StopSession` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentSessionService/RestartSession` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentSessionService/SendSessionInput` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentSessionService/ReadSessionOutput` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentAgentService/GetEnvironmentAgentInfo` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentAgentService/ListEnvironmentAgents` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentAgentService/ReadEnvironmentAgent` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentAgentService/MutateEnvironmentAgent` | `self` only | `403 permission_denied` |
+| `/codewire.v1.EnvironmentAgentService/ObserveEnvironmentAgent` | `self` only | `403 permission_denied` |
 | All other `codewire.v1.*` / `codewire.admin.v1.*` RPCs | Refused | `403 permission_denied` |
+
+### Self-VM Agent Sessions
+
+Because an agent running inside a Sandbox already has code execution inside that
+same VM, allowing `self`-scoped `EnvironmentSessionService` and
+`EnvironmentAgentService` RPCs over `/codewire/run/cw-api.sock` grants zero new
+cross-environment authority and injects zero user or LLM credentials into the
+guest:
+
+- Any newly launched agent or durable session runs inside the **same** microVM
+  and automatically inherits the VM's already-bound LLM credential profile /
+  external credential proxy (zero new secrets requested or exposed).
+- Because the launch goes through the control plane (`EnvironmentAgentService` /
+  `EnvironmentSessionService`), orchestration notifies `LiveService`
+  (`SessionChanged`) and the new session immediately appears alongside the
+  calling agent in the dashboard sidebar for that VM.
+- `EnvironmentSessionService/AttachSession` (interactive bidirectional terminal
+  attach) remains outside the sandbox allowlist; in-sandbox agents use detached
+  launch (`--detach`), `cw msg` / `cw steer` / `cw interrupt` / `cw inbox`,
+  `cw logs --session`, and `cw stop --session`.
+- Any request targeting another `org_id` or `environment_id` is refused with
+  `403 sandbox_permission_denied`.
 
 Additionally, `pod-runtime` serves `GET /_codewire/sandbox/self` directly on
 `/codewire/run/cw-api.sock` returning JSON
@@ -115,9 +149,15 @@ mint grant (returning `503` if the Sandbox is not yet bound or disabled).
 - **`cw ports`:** Inside a sandbox with `/codewire/run/cw-api.sock`, `cw ports`
   accepts an omitted `ENV` argument (or explicit self ID/name) and lists the
   current sandbox's ports.
-- **Refused actions:** Calling sibling sandboxes (`cw info OTHER`), `cw ls`,
-  `cw api-keys create`, etc. returns a clear refusal naming the sandbox scope
-  limit.
+- **Self-VM sessions (`cw run`, `cw ls ENV`, `cw msg`, `cw steer`, `cw interrupt`,
+  `cw inbox`, `cw logs --session`, `cw stop --session`, `cw restart --session`):**
+  Inside a sandbox with `/codewire/run/cw-api.sock` (and no explicit `--local`),
+  omitting `ENV` / `--in` or passing `self` / `$CW_ENVIRONMENT` / this sandbox's
+  ID or name targets the current sandbox directly over `/codewire/run/cw-api.sock`
+  without calling `ListOrganizations` or `ListEnvironments`.
+- **Refused actions:** Calling sibling sandboxes (`cw info OTHER`, `cw run --in OTHER`),
+  `cw ls` (org environment inventory), `cw api-keys create`, etc. returns a clear
+  refusal naming the sandbox scope limit.
 
 ## Phase 3: Local VM Parity (`cw-api.sock` via Host Supervisor, #7193)
 
@@ -170,6 +210,12 @@ placing any credential inside the guest VM.
        only) returns the live daemon status for this VM.
      - `POST /codewire.v1.PortService/ListPorts` (self only) returns the local
        VM's published host loopback ports (`http://127.0.0.1:<host_port>`).
+     - `POST /codewire.v1.EnvironmentSessionService/{LaunchSession,ListSessions,GetSession,StopSession,RestartSession,SendSessionInput,ReadSessionOutput}`
+       (self only) proxies durable session operations to this local VM's own
+       daemon so an in-VM agent or shell can launch, list, inspect, message,
+       read logs from, restart, or stop sibling sessions inside the same local
+       VM (and see them in the sidebar) with zero credentials in the guest.
+       `AttachSession` remains refused.
      - Any non-self target returns `403 permission_denied` (`"a sandbox token
        can only inspect its own sandbox"`).
      - Every other path or method (`ListEnvironments`, `CreateEnvironment`,

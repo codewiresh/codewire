@@ -23,6 +23,11 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
+use codewire_daemon::client::{SessionClient, v1 as daemon_v1};
+use codewire_daemon_bridge::session::{
+    EnvironmentSessionAttachment as BridgeAttachment, EnvironmentSessionBackend,
+    EnvironmentSessionBridge, FieldViolation,
+};
 use codewire_daemon_proto::SANDBOX_API_SELF_PATH;
 use codewire_proto::codewire::v1 as proto;
 use codewire_vmm_guest_probe::hosted_control::{
@@ -37,6 +42,7 @@ use tower::limit::ConcurrencyLimitLayer;
 use uuid::Uuid;
 
 use super::public_api::daemon_status::{fixed_daemon_status, project_daemon_status};
+use super::public_api::session_error::local_session_error;
 use super::public_api::{REQUIRED_LOCAL_DAEMON_CAPABILITIES, public_environment};
 use super::{StoredEnvironmentState, Supervisor};
 use crate::host::path::PrivateRoot;
@@ -54,6 +60,13 @@ const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const GET_ENVIRONMENT_PATH: &str = "/codewire.v1.EnvironmentService/GetEnvironment";
 const GET_DAEMON_STATUS_PATH: &str = "/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus";
 const LIST_PORTS_PATH: &str = "/codewire.v1.PortService/ListPorts";
+const LAUNCH_SESSION_PATH: &str = "/codewire.v1.EnvironmentSessionService/LaunchSession";
+const LIST_SESSIONS_PATH: &str = "/codewire.v1.EnvironmentSessionService/ListSessions";
+const GET_SESSION_PATH: &str = "/codewire.v1.EnvironmentSessionService/GetSession";
+const STOP_SESSION_PATH: &str = "/codewire.v1.EnvironmentSessionService/StopSession";
+const RESTART_SESSION_PATH: &str = "/codewire.v1.EnvironmentSessionService/RestartSession";
+const SEND_SESSION_INPUT_PATH: &str = "/codewire.v1.EnvironmentSessionService/SendSessionInput";
+const READ_SESSION_OUTPUT_PATH: &str = "/codewire.v1.EnvironmentSessionService/ReadSessionOutput";
 const NON_SELF_DENIED_MESSAGE: &str = "a sandbox token can only inspect its own sandbox";
 
 /// JSON response returned on `GET /_codewire/sandbox/self`.
@@ -115,11 +128,107 @@ pub(crate) trait LocalSandboxApiBackend: Send + Sync + 'static {
             "local sandbox is not running".into(),
         ))
     }
+    async fn launch_session(
+        &self,
+        _environment_id: Uuid,
+        _request: daemon_v1::LaunchSessionRequest,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        Err(ConnectError::unimplemented(
+            "launch_session not implemented",
+        ))
+    }
+    async fn list_sessions(
+        &self,
+        _environment_id: Uuid,
+    ) -> Result<Vec<daemon_v1::SessionRecord>, ConnectError> {
+        Err(ConnectError::unimplemented("list_sessions not implemented"))
+    }
+    async fn get_session(
+        &self,
+        _environment_id: Uuid,
+        _session_id: &str,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        Err(ConnectError::unimplemented("get_session not implemented"))
+    }
+    async fn stop_session(
+        &self,
+        _environment_id: Uuid,
+        _session_id: &str,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        Err(ConnectError::unimplemented("stop_session not implemented"))
+    }
+    async fn restart_session(
+        &self,
+        _environment_id: Uuid,
+        _session_id: &str,
+        _expected_launch_generation: Option<u64>,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        Err(ConnectError::unimplemented(
+            "restart_session not implemented",
+        ))
+    }
+    async fn send_session_input(
+        &self,
+        _environment_id: Uuid,
+        _request: daemon_v1::SendSessionInputRequest,
+    ) -> Result<(), ConnectError> {
+        Err(ConnectError::unimplemented(
+            "send_session_input not implemented",
+        ))
+    }
+    async fn read_session_output(
+        &self,
+        _environment_id: Uuid,
+        _request: daemon_v1::ReadSessionOutputRequest,
+    ) -> Result<daemon_v1::ReadSessionOutputResponse, ConnectError> {
+        Err(ConnectError::unimplemented(
+            "read_session_output not implemented",
+        ))
+    }
 }
 
 struct SupervisorSandboxBackend {
     supervisor: Arc<Supervisor>,
     vm_sockets_dir: PathBuf,
+}
+
+impl SupervisorSandboxBackend {
+    async fn session_client(&self, environment_id: Uuid) -> Result<SessionClient, ConnectError> {
+        let name = {
+            let core = self.supervisor.core();
+            let Some(record) = core
+                .state
+                .environments
+                .values()
+                .find(|env| env.id == environment_id)
+            else {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            };
+            if record.state != StoredEnvironmentState::Running {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            record.name.clone()
+        };
+        let access =
+            self.supervisor.daemon_access(&name).await.map_err(|_| {
+                ConnectError::unavailable("local environment daemon is unavailable")
+            })?;
+        if access.hybrid_socket.is_empty() || access.generation_capability.is_empty() {
+            return Err(ConnectError::unavailable(
+                "local environment daemon is unavailable",
+            ));
+        }
+        let capability = zeroize::Zeroizing::new(access.generation_capability);
+        let client = crate::hybrid_vsock::connect_daemon(
+            Path::new(&access.hybrid_socket),
+            access.guest_port,
+            capability.as_str(),
+        )
+        .await
+        .map_err(|_| ConnectError::unavailable("local environment daemon is unavailable"))?;
+        client.require_ready().await.map_err(local_session_error)?;
+        Ok(client)
+    }
 }
 
 #[async_trait]
@@ -286,6 +395,90 @@ impl LocalSandboxApiBackend for SupervisorSandboxBackend {
             mesh_peer::connect_supervisor_guest_clients(&self.supervisor, environment_id).await?;
         crate::local_mesh_guest::execute_local_mesh_task(&clients, task).await
     }
+
+    async fn launch_session(
+        &self,
+        environment_id: Uuid,
+        request: daemon_v1::LaunchSessionRequest,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        self.session_client(environment_id)
+            .await?
+            .launch(request)
+            .await
+            .map_err(local_session_error)
+    }
+
+    async fn list_sessions(
+        &self,
+        environment_id: Uuid,
+    ) -> Result<Vec<daemon_v1::SessionRecord>, ConnectError> {
+        self.session_client(environment_id)
+            .await?
+            .list()
+            .await
+            .map_err(local_session_error)
+    }
+
+    async fn get_session(
+        &self,
+        environment_id: Uuid,
+        session_id: &str,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        self.session_client(environment_id)
+            .await?
+            .get(session_id)
+            .await
+            .map_err(local_session_error)
+    }
+
+    async fn stop_session(
+        &self,
+        environment_id: Uuid,
+        session_id: &str,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        self.session_client(environment_id)
+            .await?
+            .stop(session_id)
+            .await
+            .map_err(local_session_error)
+    }
+
+    async fn restart_session(
+        &self,
+        environment_id: Uuid,
+        session_id: &str,
+        expected_launch_generation: Option<u64>,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        self.session_client(environment_id)
+            .await?
+            .restart_with_generation(session_id, expected_launch_generation)
+            .await
+            .map_err(local_session_error)
+    }
+
+    async fn send_session_input(
+        &self,
+        environment_id: Uuid,
+        request: daemon_v1::SendSessionInputRequest,
+    ) -> Result<(), ConnectError> {
+        self.session_client(environment_id)
+            .await?
+            .send_input(&request.session_id, request.data)
+            .await
+            .map_err(local_session_error)
+    }
+
+    async fn read_session_output(
+        &self,
+        environment_id: Uuid,
+        request: daemon_v1::ReadSessionOutputRequest,
+    ) -> Result<daemon_v1::ReadSessionOutputResponse, ConnectError> {
+        self.session_client(environment_id)
+            .await?
+            .read_output(request)
+            .await
+            .map_err(local_session_error)
+    }
 }
 
 struct ArmedSandboxApiProxy {
@@ -417,6 +610,164 @@ struct SandboxApiState {
     backend: Arc<dyn LocalSandboxApiBackend>,
 }
 
+struct DeniedSandboxAttachment;
+
+#[async_trait]
+impl BridgeAttachment for DeniedSandboxAttachment {
+    async fn send_input(
+        &self,
+        _message: daemon_v1::SessionAttachMessage,
+    ) -> Result<(), ConnectError> {
+        Err(ConnectError::permission_denied(
+            "AttachSession is not allowed on the sandbox API socket",
+        ))
+    }
+
+    async fn next_output(
+        &mut self,
+    ) -> Result<Option<daemon_v1::SessionAttachMessage>, ConnectError> {
+        Err(ConnectError::permission_denied(
+            "AttachSession is not allowed on the sandbox API socket",
+        ))
+    }
+
+    async fn session(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        Err(ConnectError::permission_denied(
+            "AttachSession is not allowed on the sandbox API socket",
+        ))
+    }
+}
+
+#[async_trait]
+impl EnvironmentSessionBackend for SandboxApiState {
+    type Attachment = DeniedSandboxAttachment;
+
+    fn authorize(&self, _ctx: &RequestContext) -> Result<(), ConnectError> {
+        Ok(())
+    }
+
+    fn validation_error(
+        &self,
+        violations: Vec<FieldViolation>,
+        _request_id: Option<&str>,
+    ) -> ConnectError {
+        let fields = violations
+            .iter()
+            .map(|violation| violation.path.as_ref())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ConnectError::invalid_argument(format!("local session request is invalid: {fields}"))
+    }
+
+    fn invalid_daemon_frame(&self, _request_id: Option<&str>) -> ConnectError {
+        ConnectError::internal("local environment daemon returned an invalid frame")
+    }
+
+    async fn launch(
+        &self,
+        _ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+        request: daemon_v1::LaunchSessionRequest,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        let _ = require_active_self(self, org_id, environment_id).await?;
+        self.backend
+            .launch_session(self.environment_id, request)
+            .await
+    }
+
+    async fn list(
+        &self,
+        _ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+    ) -> Result<Vec<daemon_v1::SessionRecord>, ConnectError> {
+        let _ = require_active_self(self, org_id, environment_id).await?;
+        self.backend.list_sessions(self.environment_id).await
+    }
+
+    async fn get(
+        &self,
+        _ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+        session_id: &str,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        let _ = require_active_self(self, org_id, environment_id).await?;
+        self.backend
+            .get_session(self.environment_id, session_id)
+            .await
+    }
+
+    async fn stop(
+        &self,
+        _ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+        session_id: &str,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        let _ = require_active_self(self, org_id, environment_id).await?;
+        self.backend
+            .stop_session(self.environment_id, session_id)
+            .await
+    }
+
+    async fn restart(
+        &self,
+        _ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+        session_id: &str,
+        expected_launch_generation: Option<u64>,
+    ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+        let _ = require_active_self(self, org_id, environment_id).await?;
+        self.backend
+            .restart_session(self.environment_id, session_id, expected_launch_generation)
+            .await
+    }
+
+    async fn send_input(
+        &self,
+        _ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+        request: daemon_v1::SendSessionInputRequest,
+    ) -> Result<(), ConnectError> {
+        let _ = require_active_self(self, org_id, environment_id).await?;
+        self.backend
+            .send_session_input(self.environment_id, request)
+            .await
+    }
+
+    async fn read_output(
+        &self,
+        _ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+        request: daemon_v1::ReadSessionOutputRequest,
+    ) -> Result<daemon_v1::ReadSessionOutputResponse, ConnectError> {
+        let _ = require_active_self(self, org_id, environment_id).await?;
+        self.backend
+            .read_session_output(self.environment_id, request)
+            .await
+    }
+
+    async fn attach(
+        &self,
+        _ctx: &RequestContext,
+        _org_id: &str,
+        _environment_id: &str,
+        _start: daemon_v1::AttachSessionRequest,
+    ) -> Result<Self::Attachment, ConnectError> {
+        Err(ConnectError::permission_denied(
+            "AttachSession is not allowed on the sandbox API socket",
+        ))
+    }
+}
+
 /// Builds the fail-closed Axum router for one local VM's `/codewire/run/cw-api.sock`.
 pub(crate) fn sandbox_api_router(
     environment_id: Uuid,
@@ -481,7 +832,8 @@ pub(crate) fn sandbox_api_router(
                     async move { mesh_peer::handle_read_self_inbox(state, req).await }
                 },
             ),
-        );
+        )
+        .add_service(Arc::new(EnvironmentSessionBridge::new(state.clone())));
     let connect_service = connectrpc::ConnectRpcService::new(connect_router);
 
     Router::new()
@@ -490,7 +842,14 @@ pub(crate) fn sandbox_api_router(
         .route_service(GET_DAEMON_STATUS_PATH, connect_service.clone())
         .route_service(LIST_PORTS_PATH, connect_service.clone())
         .route_service(mesh_peer::LIST_SELF_SESSIONS_PATH, connect_service.clone())
-        .route_service(mesh_peer::READ_SELF_INBOX_PATH, connect_service)
+        .route_service(mesh_peer::READ_SELF_INBOX_PATH, connect_service.clone())
+        .route_service(LAUNCH_SESSION_PATH, connect_service.clone())
+        .route_service(LIST_SESSIONS_PATH, connect_service.clone())
+        .route_service(GET_SESSION_PATH, connect_service.clone())
+        .route_service(STOP_SESSION_PATH, connect_service.clone())
+        .route_service(RESTART_SESSION_PATH, connect_service.clone())
+        .route_service(SEND_SESSION_INPUT_PATH, connect_service.clone())
+        .route_service(READ_SESSION_OUTPUT_PATH, connect_service)
         .route(
             mesh_peer::LIST_MESH_PEERS_PATH,
             axum::routing::post(mesh_peer::forward_mesh_peer_rpc),
@@ -545,7 +904,16 @@ async fn enforce_sandbox_boundary(mut req: Request, next: Next) -> Response {
         || (method == Method::POST
             && (matches!(
                 path,
-                GET_ENVIRONMENT_PATH | GET_DAEMON_STATUS_PATH | LIST_PORTS_PATH
+                GET_ENVIRONMENT_PATH
+                    | GET_DAEMON_STATUS_PATH
+                    | LIST_PORTS_PATH
+                    | LAUNCH_SESSION_PATH
+                    | LIST_SESSIONS_PATH
+                    | GET_SESSION_PATH
+                    | STOP_SESSION_PATH
+                    | RESTART_SESSION_PATH
+                    | SEND_SESSION_INPUT_PATH
+                    | READ_SESSION_OUTPUT_PATH
             ) || mesh_peer::is_allowed_mesh_peer_post_path(path)));
     if !allowed {
         return forbidden_for_path(path);
@@ -799,6 +1167,123 @@ mod tests {
                 "local daemon ready",
             ))
         }
+
+        async fn launch_session(
+            &self,
+            environment_id: Uuid,
+            request: daemon_v1::LaunchSessionRequest,
+        ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+            if environment_id != self.snapshot.environment_id || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            Ok(daemon_v1::SessionRecord {
+                session_id: "session-00000000-0000-4000-8000-000000000001".to_owned(),
+                name: request.name,
+                parent_session_id: request.parent_session_id,
+                command: request.command,
+                state: daemon_v1::SessionLifecycleState::Running as i32,
+                launch_generation: 1,
+                ..Default::default()
+            })
+        }
+
+        async fn list_sessions(
+            &self,
+            environment_id: Uuid,
+        ) -> Result<Vec<daemon_v1::SessionRecord>, ConnectError> {
+            if environment_id != self.snapshot.environment_id || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            Ok(vec![daemon_v1::SessionRecord {
+                session_id: "session-00000000-0000-4000-8000-000000000001".to_owned(),
+                name: "worker".to_owned(),
+                command: vec!["claude".to_owned()],
+                state: daemon_v1::SessionLifecycleState::Running as i32,
+                launch_generation: 1,
+                ..Default::default()
+            }])
+        }
+
+        async fn get_session(
+            &self,
+            environment_id: Uuid,
+            session_id: &str,
+        ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+            if environment_id != self.snapshot.environment_id || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            Ok(daemon_v1::SessionRecord {
+                session_id: session_id.to_owned(),
+                name: "worker".to_owned(),
+                state: daemon_v1::SessionLifecycleState::Running as i32,
+                launch_generation: 1,
+                ..Default::default()
+            })
+        }
+
+        async fn stop_session(
+            &self,
+            environment_id: Uuid,
+            session_id: &str,
+        ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+            if environment_id != self.snapshot.environment_id || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            Ok(daemon_v1::SessionRecord {
+                session_id: session_id.to_owned(),
+                name: "worker".to_owned(),
+                state: daemon_v1::SessionLifecycleState::Stopped as i32,
+                launch_generation: 1,
+                ..Default::default()
+            })
+        }
+
+        async fn restart_session(
+            &self,
+            environment_id: Uuid,
+            session_id: &str,
+            _expected_launch_generation: Option<u64>,
+        ) -> Result<daemon_v1::SessionRecord, ConnectError> {
+            if environment_id != self.snapshot.environment_id || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            Ok(daemon_v1::SessionRecord {
+                session_id: session_id.to_owned(),
+                name: "worker".to_owned(),
+                state: daemon_v1::SessionLifecycleState::Running as i32,
+                launch_generation: 2,
+                ..Default::default()
+            })
+        }
+
+        async fn send_session_input(
+            &self,
+            environment_id: Uuid,
+            _request: daemon_v1::SendSessionInputRequest,
+        ) -> Result<(), ConnectError> {
+            if environment_id != self.snapshot.environment_id || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            Ok(())
+        }
+
+        async fn read_session_output(
+            &self,
+            environment_id: Uuid,
+            _request: daemon_v1::ReadSessionOutputRequest,
+        ) -> Result<daemon_v1::ReadSessionOutputResponse, ConnectError> {
+            if environment_id != self.snapshot.environment_id || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(ConnectError::permission_denied("sandbox is not running"));
+            }
+            Ok(daemon_v1::ReadSessionOutputResponse::default())
+        }
     }
 
     fn sample_backend() -> (Uuid, Uuid, Arc<MockBackend>) {
@@ -986,11 +1471,50 @@ mod tests {
             "http://127.0.0.1:18080"
         );
 
+        // 5b. Self-VM session LaunchSession and ListSessions succeed.
+        let launch_resp = client
+            .post(format!("http://localhost{LAUNCH_SESSION_PATH}"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "orgId": "local",
+                    "environmentId": env_id.to_string(),
+                    "name": "worker",
+                    "command": ["claude"],
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .expect("launch session self");
+        assert_eq!(launch_resp.status(), StatusCode::OK);
+        let launch_json: serde_json::Value = launch_resp.json().await.expect("launch json");
+        assert_eq!(launch_json["session"]["name"], "worker");
+
+        let list_sessions_resp = client
+            .post(format!("http://localhost{LIST_SESSIONS_PATH}"))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "orgId": "local",
+                    "environmentId": env_id.to_string(),
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .expect("list sessions self");
+        assert_eq!(list_sessions_resp.status(), StatusCode::OK);
+        let list_sessions_json: serde_json::Value =
+            list_sessions_resp.json().await.expect("list sessions json");
+        assert_eq!(list_sessions_json["sessions"][0]["name"], "worker");
+
         // 6. Sibling environment ID is refused with 403 permission_denied.
         for path in [
             GET_ENVIRONMENT_PATH,
             GET_DAEMON_STATUS_PATH,
             LIST_PORTS_PATH,
+            LIST_SESSIONS_PATH,
         ] {
             let denied = client
                 .post(format!("http://localhost{path}"))
@@ -1022,6 +1546,10 @@ mod tests {
         for (method, path) in [
             (Method::GET, "/"),
             (Method::GET, "/_codewire/sandbox/self?extra=1"),
+            (
+                Method::POST,
+                "/codewire.v1.EnvironmentSessionService/AttachSession",
+            ),
             (
                 Method::POST,
                 "/codewire.v1.EnvironmentService/CreateEnvironment",

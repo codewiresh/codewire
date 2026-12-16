@@ -1,8 +1,8 @@
 //! Authenticated Connect surface for captured platform managed conversations.
 use crate::api::{ApiState, platform_agents as service};
+use crate::connect::sandbox_self::resolve_self_read_caller;
 use crate::connect::workspace_rpc_error;
 use codewire_proto::codewire::v1 as proto;
-use codewire_server_core::connect::auth_user;
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use std::sync::Arc;
 
@@ -37,8 +37,13 @@ impl proto::EnvironmentAgentService for AgentService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::GetEnvironmentAgentInfoRequest>,
     ) -> ServiceResult<proto::GetEnvironmentAgentInfoResponse> {
-        let user = auth_user(&ctx)?;
-        let value = service::info(&self.state, user, &request.to_owned_message())
+        let mut req = request.to_owned_message();
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, &req.org_id, &req.environment_id)
+                .map_err(|e| workspace_rpc_error(&e, &ctx))?;
+        req.org_id = org_id;
+        req.environment_id = environment_id;
+        let value = service::info(&self.state, &user, &req)
             .await
             .map_err(|e| workspace_rpc_error(&e, &ctx))?;
         connectrpc::Response::ok(value)
@@ -48,8 +53,13 @@ impl proto::EnvironmentAgentService for AgentService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::MutateEnvironmentAgentRequest>,
     ) -> ServiceResult<proto::MutateEnvironmentAgentResponse> {
-        let user = auth_user(&ctx)?.clone();
-        let value = service::mutate(self.state.clone(), user, request.to_owned_message())
+        let mut req = request.to_owned_message();
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, &req.org_id, &req.environment_id)
+                .map_err(|e| workspace_rpc_error(&e, &ctx))?;
+        req.org_id = org_id;
+        req.environment_id = environment_id;
+        let value = service::mutate(self.state.clone(), user, req)
             .await
             .map_err(|e| workspace_rpc_error(&e, &ctx))?;
         connectrpc::Response::ok(value)
@@ -59,8 +69,13 @@ impl proto::EnvironmentAgentService for AgentService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::ObserveEnvironmentAgentRequest>,
     ) -> ServiceResult<proto::ObserveEnvironmentAgentResponse> {
-        let user = auth_user(&ctx)?;
-        let value = service::observe(&self.state, user, &request.to_owned_message())
+        let mut req = request.to_owned_message();
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, &req.org_id, &req.environment_id)
+                .map_err(|e| workspace_rpc_error(&e, &ctx))?;
+        req.org_id = org_id;
+        req.environment_id = environment_id;
+        let value = service::observe(&self.state, &user, &req)
             .await
             .map_err(|e| workspace_rpc_error(&e, &ctx))?;
         connectrpc::Response::ok(value)
@@ -70,8 +85,13 @@ impl proto::EnvironmentAgentService for AgentService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::ListEnvironmentAgentsRequest>,
     ) -> ServiceResult<proto::ListEnvironmentAgentsResponse> {
-        let user = auth_user(&ctx)?;
-        let value = service::list(&self.state, user, &request.to_owned_message())
+        let mut req = request.to_owned_message();
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, &req.org_id, &req.environment_id)
+                .map_err(|e| workspace_rpc_error(&e, &ctx))?;
+        req.org_id = org_id;
+        req.environment_id = environment_id;
+        let value = service::list(&self.state, &user, &req)
             .await
             .map_err(|e| workspace_rpc_error(&e, &ctx))?;
         connectrpc::Response::ok(value)
@@ -81,8 +101,13 @@ impl proto::EnvironmentAgentService for AgentService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::ReadEnvironmentAgentRequest>,
     ) -> ServiceResult<proto::ReadEnvironmentAgentResponse> {
-        let user = auth_user(&ctx)?;
-        let value = service::read(&self.state, user, &request.to_owned_message())
+        let mut req = request.to_owned_message();
+        let (user, org_id, environment_id) =
+            resolve_self_read_caller(&ctx, &req.org_id, &req.environment_id)
+                .map_err(|e| workspace_rpc_error(&e, &ctx))?;
+        req.org_id = org_id;
+        req.environment_id = environment_id;
+        let value = service::read(&self.state, &user, &req)
             .await
             .map_err(|e| workspace_rpc_error(&e, &ctx))?;
         connectrpc::Response::ok(value)

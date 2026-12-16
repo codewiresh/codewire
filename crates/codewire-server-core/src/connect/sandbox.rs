@@ -29,6 +29,54 @@ const SANDBOX_METHOD_CAPABILITIES: &[(&str, SandboxCapability)] = &[
         SandboxCapability::SelfRead,
     ),
     (
+        "/codewire.v1.EnvironmentSessionService/LaunchSession",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentSessionService/ListSessions",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentSessionService/GetSession",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentSessionService/StopSession",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentSessionService/RestartSession",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentSessionService/SendSessionInput",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentSessionService/ReadSessionOutput",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentAgentService/GetEnvironmentAgentInfo",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentAgentService/ListEnvironmentAgents",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentAgentService/ReadEnvironmentAgent",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentAgentService/MutateEnvironmentAgent",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.EnvironmentAgentService/ObserveEnvironmentAgent",
+        SandboxCapability::SelfRead,
+    ),
+    (
         "/codewire.v1.MeshPeerService/ListSelfSessions",
         SandboxCapability::SelfRead,
     ),
@@ -195,8 +243,28 @@ mod tests {
             .is_ok()
         );
         assert!(require_sandbox_capability(caps, "/codewire.v1.PortService/ListPorts").is_ok());
+        for allowed_self_session in [
+            "/codewire.v1.EnvironmentSessionService/LaunchSession",
+            "/codewire.v1.EnvironmentSessionService/ListSessions",
+            "/codewire.v1.EnvironmentSessionService/GetSession",
+            "/codewire.v1.EnvironmentSessionService/StopSession",
+            "/codewire.v1.EnvironmentSessionService/RestartSession",
+            "/codewire.v1.EnvironmentSessionService/SendSessionInput",
+            "/codewire.v1.EnvironmentSessionService/ReadSessionOutput",
+            "/codewire.v1.EnvironmentAgentService/GetEnvironmentAgentInfo",
+            "/codewire.v1.EnvironmentAgentService/ListEnvironmentAgents",
+            "/codewire.v1.EnvironmentAgentService/ReadEnvironmentAgent",
+            "/codewire.v1.EnvironmentAgentService/MutateEnvironmentAgent",
+            "/codewire.v1.EnvironmentAgentService/ObserveEnvironmentAgent",
+        ] {
+            assert!(
+                require_sandbox_capability(caps, allowed_self_session).is_ok(),
+                "self-VM session/agent method must be allowed for SelfRead: {allowed_self_session}"
+            );
+        }
 
         for denied in [
+            "/codewire.v1.EnvironmentSessionService/AttachSession",
             "/codewire.v1.EnvironmentService/ListEnvironments",
             "/codewire.v1.EnvironmentService/CreateEnvironment",
             "/codewire.v1.EnvironmentService/DeleteEnvironment",

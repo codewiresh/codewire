@@ -23,6 +23,12 @@ pub(super) async fn resolve_environment_session_target_with(
     env: &impl config::Env,
     environment: Option<&str>,
 ) -> anyhow::Result<EnvironmentSessionTarget> {
+    if globals.placement != Some(EnvironmentPlacement::Local)
+        && let Ok(platform) = resolve_platform(globals, paths, env)
+        && let Some(socket) = platform.sandbox_api_socket.as_deref()
+    {
+        return resolve_sandbox_api_session_target(&platform, socket, environment).await;
+    }
     let Some(placement) = globals.placement else {
         return resolve_unplaced_session_target(globals, paths, env, environment).await;
     };
@@ -280,6 +286,40 @@ pub(super) async fn environment_session_target_from_current(
         }
         _ => Err(no_environment_selected()),
     }
+}
+
+async fn resolve_sandbox_api_session_target(
+    platform: &config::ResolvedPlatformConfig,
+    socket: &std::path::Path,
+    environment: Option<&str>,
+) -> anyhow::Result<EnvironmentSessionTarget> {
+    let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
+    let requested = match environment.and_then(trimmed_str) {
+        None | Some("self") => self_ctx.environment_id.as_str(),
+        Some(other) => other,
+    };
+    let client = codewire_client(platform)?;
+    let env_record = EnvironmentClient::from_client(client.clone())
+        .get_environment(&self_ctx.org_id, requested)
+        .await?;
+    let name = env_record
+        .name
+        .as_deref()
+        .and_then(trimmed_str)
+        .unwrap_or(&env_record.id)
+        .to_owned();
+    Ok(EnvironmentSessionTarget::Platform {
+        target: config::CurrentTargetConfig {
+            kind: "env".to_owned(),
+            target_ref: env_record.id.clone(),
+            name,
+        },
+        org_id: self_ctx.org_id,
+        environment_id: env_record.id.clone(),
+        host: env_record.host.as_ref().map(|host| host.name.clone()),
+        hibernated: env_record.hibernated(),
+        client: Box::new(client),
+    })
 }
 
 /// The repair for a session command with no environment named or selected.
@@ -593,5 +633,132 @@ mod tests {
             error.contains("the selected environment prod is a cloud environment"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandbox_api_socket_defaults_session_target_to_self_and_refuses_non_self() {
+        use axum::routing::get;
+        use codewire_proto::codewire::v1 as proto;
+        use connectrpc::{ConnectError, ConnectRpcService, RequestContext, handler_fn};
+        use tokio::net::UnixListener;
+
+        let (_dir, paths) = scratch_paths();
+        let sock_dir = tempfile::tempdir().unwrap();
+        let sock_path = sock_dir.path().join("cw-api.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let self_env_id = "00000000-0000-4000-8000-0000000000aa";
+        let self_org_id = "org-sandbox-1";
+        let connect_router = connectrpc::Router::new().route(
+            "codewire.v1.EnvironmentService",
+            "GetEnvironment",
+            handler_fn(
+                move |_ctx: RequestContext, req: proto::GetEnvironmentRequest| async move {
+                    if req.environment_id == self_env_id
+                        || req.environment_id == "self"
+                        || req.environment_id == "my-sandbox"
+                    {
+                        connectrpc::Response::ok(proto::GetEnvironmentResponse {
+                            environment: Some(proto::Environment {
+                                id: self_env_id.to_owned(),
+                                org_id: self_org_id.to_owned(),
+                                name: "my-sandbox".to_owned(),
+                                state: proto::EnvironmentState::Running.into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            ..Default::default()
+                        })
+                    } else {
+                        Err(ConnectError::permission_denied(
+                            "a sandbox token can only inspect its own sandbox",
+                        ))
+                    }
+                },
+            ),
+        );
+        let app = axum::Router::new()
+            .route(
+                "/_codewire/sandbox/self",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "environment_id": self_env_id,
+                        "org_id": self_org_id,
+                        "server_url": "https://codewire.example",
+                        "capabilities": ["self-read"],
+                    }))
+                }),
+            )
+            .route_service(
+                "/codewire.v1.EnvironmentService/GetEnvironment",
+                ConnectRpcService::new(connect_router),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let env =
+            config::MapEnv::new([("CODEWIRE_SANDBOX_API_SOCKET", sock_path.to_str().unwrap())]);
+        let globals = Globals {
+            server: None,
+            placement: None,
+            org: None,
+        };
+
+        // Omitted ENV defaults to self.
+        let target = resolve_environment_session_target_with(&globals, &paths, &env, None)
+            .await
+            .expect("omitted ENV should resolve to self");
+        match target {
+            EnvironmentSessionTarget::Platform {
+                org_id,
+                environment_id,
+                target,
+                ..
+            } => {
+                assert_eq!(org_id, self_org_id);
+                assert_eq!(environment_id, self_env_id);
+                assert_eq!(target.name, "my-sandbox");
+            }
+            _ => panic!("expected Platform target for sandbox API socket"),
+        }
+
+        // Explicit "self" and self name resolve to self.
+        for alias in ["self", "my-sandbox", self_env_id] {
+            let target =
+                resolve_environment_session_target_with(&globals, &paths, &env, Some(alias))
+                    .await
+                    .unwrap_or_else(|err| panic!("expected {alias} to resolve to self: {err:#}"));
+            assert_eq!(target.current_target().target_ref, self_env_id);
+        }
+
+        // Sibling environment is refused without calling ListEnvironments.
+        let err = resolve_environment_session_target_with(
+            &globals,
+            &paths,
+            &env,
+            Some("00000000-0000-4000-8000-0000000000bb"),
+        )
+        .await
+        .err()
+        .expect("sibling env must be refused");
+        assert!(
+            format!("{err:#}").contains("can only inspect its own sandbox"),
+            "unexpected error: {err:#}"
+        );
+
+        // Explicit --local ignores the sandbox API socket.
+        let local_err =
+            resolve_environment_session_target_with(&local_globals(), &paths, &env, None)
+                .await
+                .err()
+                .expect("--local should not use sandbox API socket");
+        assert!(
+            format!("{local_err:#}").contains("no environment selected"),
+            "unexpected --local error: {local_err:#}"
+        );
+
+        server.abort();
     }
 }

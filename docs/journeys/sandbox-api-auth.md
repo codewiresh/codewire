@@ -38,6 +38,8 @@ calling `ListOrganizations`, and `cw exec` calling `MeshPeerService` instead of
 | `sandbox-spawn-egress-monotonicity` | #7192 | not yet observed | observed 2026-12-13 | not yet observed |
 | `sandbox-spawn-descendant-isolation` | #7192 | not yet observed | observed 2026-12-13 | not yet observed |
 | `sandbox-spawn-parent-cleanup` | #7192 | not yet observed | observed 2026-12-13 | not yet observed |
+| `sandbox-api-self-vm-agent-sessions` | self-VM sessions | not yet observed | not yet observed | not yet observed |
+| `sandbox-api-local-vm-self-sessions` | self-VM sessions | n/a (host local VM) | n/a | not yet observed |
 
 ## Before the walk
 
@@ -350,3 +352,43 @@ calling `ListOrganizations`, and `cw exec` calling `MeshPeerService` instead of
   3. Delete `P` from host; confirm `child-1` transitions to `destroyed`.
 - **Proof:** No orphaned running or live descendants remain after parent stop or delete.
 - **Observed:** Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity): with two running descendants (`c1`, `c2`) under `P`, `cw --cloud stop sp7192-125641-p` stopped both children (`stopped` on first poll) and `cw --cloud rm sp7192-125641-p --yes` removed both children (no longer listed; 0 matching live sandboxes remaining after walk cleanup).
+
+## 13. `sandbox-api-self-vm-agent-sessions`: an agent inside a Cloud Sandbox launches and controls a second agent in the same VM
+
+- **Entry points:** `cw run --agent claude|codex|noel --name worker --parent "$CW_SESSION_ID" --detach --prompt "..."`,
+  `cw ls self`, `cw msg`, `cw inbox`, `cw logs --session worker`, and `cw stop --session worker` inside `A`.
+- **States to exercise:** Running `standard` Sandbox `A` with zero login /
+  `CODEWIRE_API_KEY` inside the guest, sibling Sandbox `B` in the same org, and
+  the dashboard open on `A`.
+- **Driving it:**
+  1. Inside an active agent session in `A`: run
+     `cw run --agent noel --name worker --parent "$CW_SESSION_ID" --detach --prompt "say hello"`.
+  2. Verify the new `worker` session pops up immediately in the dashboard
+     sidebar under `A` alongside the calling agent session.
+  3. Inside `A`: run `cw ls self`, `cw logs --session worker`, and
+     `cw stop --session worker`.
+  4. Inside `A`: attempt `cw run --in "$B_ID" --detach -- echo hi` and
+     `cw ls "$B_ID"`.
+- **Proof:** Launch, list, logs, and stop all succeed inside `A` with exit `0`
+  and zero credentials inside the guest; `worker` appears in `A`'s sidebar;
+  targeting sibling `B` fails closed with `403 sandbox_permission_denied`.
+- **Gotchas:** Ensure `~/.config/cw` is absent inside `A` so saved host logins
+  cannot mask `/codewire/run/cw-api.sock`.
+- **Observed:** Not yet observed.
+
+## 14. `sandbox-api-local-vm-self-sessions`: a process inside a Local VM launches and manages sibling sessions in the same VM
+
+- **Entry points:** `cw run --name worker --detach -- sleep 60`, `cw ls self`,
+  `cw logs --session worker`, and `cw stop --session worker` inside local VM `L1`.
+- **States to exercise:** Running local Linux Cloud Hypervisor VM `L1` and
+  sibling local VM `L2`, with zero login / `CODEWIRE_API_KEY` inside `L1`.
+- **Driving it:**
+  1. Inside `L1`: run `cw run --name worker --detach -- sh -c 'echo hi && sleep 60'`.
+  2. Inside `L1`: run `cw ls self` and `cw logs --session worker` and verify
+     `worker` is listed and prints `hi`.
+  3. Inside `L1`: run `cw stop --session worker` and verify it stops cleanly.
+  4. Inside `L1`: attempt `cw ls "$L2_ID"` and verify `403 permission_denied`.
+- **Proof:** All self-VM session commands succeed offline over
+  `/codewire/run/cw-api.sock` while targeting `L2` is refused with `403`.
+- **Gotchas:** Works completely offline without any cloud login.
+- **Observed:** Not yet observed.

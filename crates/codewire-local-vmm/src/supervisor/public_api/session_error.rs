@@ -2,7 +2,9 @@
 
 use codewire_daemon::client::SessionClientError;
 
-pub(super) fn local_session_error(error: SessionClientError) -> connectrpc::ConnectError {
+pub(in crate::supervisor) fn local_session_error(
+    error: SessionClientError,
+) -> connectrpc::ConnectError {
     match error {
         SessionClientError::Status(status) => match status.code() {
             tonic::Code::NotFound => {

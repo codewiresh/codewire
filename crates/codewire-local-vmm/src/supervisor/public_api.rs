@@ -35,7 +35,7 @@ mod file_errors;
 mod files;
 mod labels;
 mod semantics;
-mod session_error;
+pub(super) mod session_error;
 use connect_only::enforce_connect_only;
 use daemon_status::{fixed_daemon_status, project_daemon_status};
 use exec_error::local_exec_error;
