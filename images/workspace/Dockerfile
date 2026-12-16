@@ -543,6 +543,7 @@ RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     rm -f /etc/apt/sources.list.d/codewire-chromium.sources /etc/apt/preferences.d/codewire-chromium && \
     rm -rf /var/lib/apt/lists/* && \
     test -z "$(find /usr/lib/chromium -perm /6000 -print -quit)" && chromium --version
+RUN install -d -m 0755 /etc/firefox /etc/firefox/policies
 COPY --chown=0:0 --chmod=0644 images/workspace/firefox/policies.json /etc/firefox/policies/policies.json
 
 # A user's own tailnet (#5741): the binaries only. Nothing in the image starts
