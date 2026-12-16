@@ -313,6 +313,9 @@ pub async fn reconcile_once(
                         && p.desired.objects.name == slot.pool_name
                         && p.desired.objects.revision == slot.pool_revision
                 });
+                let shape_profile_active = by_pool_key.iter().any(|((s, p, _), (_, target))| {
+                    *target > 0 && s == &slot.shape && p == &slot.runtime_profile
+                });
                 let pod_healthy = live_pods.get(&slot.pod_name).is_some_and(|pod| {
                     pod.metadata.uid.as_deref() == Some(slot.pod_uid.as_str())
                         && pod.metadata.deletion_timestamp.is_none()
@@ -326,16 +329,21 @@ pub async fn reconcile_once(
                     pvc.metadata.uid.as_deref() == Some(slot.workspace_pvc_uid.as_str())
                         && pvc.metadata.deletion_timestamp.is_none()
                 });
-                if !wanted_current
-                    || !pod_healthy
-                    || !pvc_present
-                    || (hosted_egress && !direct_pool_policy_ok)
-                {
+                if should_drain_ready_slot(
+                    wanted_current,
+                    shape_profile_active,
+                    wanted.draining,
+                    cache_warm,
+                    pod_healthy,
+                    pvc_present,
+                    hosted_egress,
+                    direct_pool_policy_ok,
+                ) {
                     if mark_slot_draining(pool, &slot.pod_uid).await? {
                         wrote = true;
                         to_teardown.push(slot);
                     }
-                } else {
+                } else if wanted_current {
                     active_by_key.entry(key).or_default().push(slot);
                 }
             }
@@ -1166,6 +1174,33 @@ fn refill_create_budget(in_flight_warming: usize) -> usize {
         .min(MAX_CREATES_PER_PASS)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_drain_ready_slot(
+    wanted_current: bool,
+    shape_profile_active: bool,
+    wanted_draining: bool,
+    cache_warm: bool,
+    pod_healthy: bool,
+    pvc_present: bool,
+    hosted_egress: bool,
+    direct_pool_policy_ok: bool,
+) -> bool {
+    if !pod_healthy || !pvc_present || (hosted_egress && !direct_pool_policy_ok) {
+        return true;
+    }
+    if wanted_current {
+        return false;
+    }
+    // During a release rollout while the new image set is still pulling
+    // (!cache_warm), defer draining healthy stale-revision slots for active
+    // (shape, profile) pools until the image cache is warm. Stale slots are
+    // never leased (lease_ready_slot_in_tx requires exact pool_name +
+    // pool_revision), and holding teardown until cache_warm avoids a
+    // 130-PVC CSI deletion storm colliding with cold-create PVC provisioning
+    // (#7979).
+    wanted_draining || cache_warm || !shape_profile_active
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -1401,5 +1436,40 @@ mod tests {
             prewarm.desired.objects.revision,
             shared.desired.objects.revision
         );
+    }
+
+    #[test]
+    fn stale_ready_slots_defer_drain_until_image_cache_is_warm() {
+        // Stale-revision healthy slot for an active (shape, profile) while image
+        // cache is still pulling: defer drain so CSI is not flooded with 130+
+        // PVC deletions during cold creates (#7979).
+        assert!(!should_drain_ready_slot(
+            false, true, false, false, true, true, true, true,
+        ));
+        // Once image cache is warm, drain stale-revision slots normally.
+        assert!(should_drain_ready_slot(
+            false, true, false, true, true, true, true, true,
+        ));
+        // Intentional pool drain or removed shape/profile drains immediately.
+        assert!(should_drain_ready_slot(
+            false, true, true, false, true, true, true, true,
+        ));
+        assert!(should_drain_ready_slot(
+            false, false, false, false, true, true, true, true,
+        ));
+        // Unhealthy Pod, missing PVC, or drifted egress policy always drains.
+        assert!(should_drain_ready_slot(
+            false, true, false, false, false, true, true, true,
+        ));
+        assert!(should_drain_ready_slot(
+            false, true, false, false, true, false, true, true,
+        ));
+        assert!(should_drain_ready_slot(
+            false, true, false, false, true, true, true, false,
+        ));
+        // Healthy current-revision slot is kept regardless of cache_warm.
+        assert!(!should_drain_ready_slot(
+            true, true, false, false, true, true, true, true,
+        ));
     }
 }

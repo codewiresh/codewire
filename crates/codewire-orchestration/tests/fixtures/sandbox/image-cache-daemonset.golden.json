@@ -3,7 +3,7 @@
   "kind": "DaemonSet",
   "metadata": {
     "annotations": {
-      "codewire.sh/image-cache-state": "{\"version\":3,\"generation\":2,\"sets\":[{\"release\":2,\"generation\":2,\"images\":[\"registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"registry.example.invalid/codewire/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"docker.io/library/docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977\"]},{\"release\":1,\"generation\":1,\"images\":[\"registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"registry.example.invalid/codewire/gateway@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"docker.io/library/docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977\"]}],\"retired\":[],\"spec_sha256\":\"7d637330553048a399b72c9a1c38ace76f8c0c3eae91c9145291a5daae5c425f\"}"
+      "codewire.sh/image-cache-state": "{\"version\":4,\"generation\":2,\"sets\":[{\"release\":2,\"generation\":2,\"images\":[\"registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"registry.example.invalid/codewire/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"docker.io/library/docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977\"]},{\"release\":1,\"generation\":1,\"images\":[\"registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"registry.example.invalid/codewire/gateway@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"docker.io/library/docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977\"]}],\"retired\":[],\"spec_sha256\":\"d69823a1797682fc7401af10f47e9d320bd7974171ec1500b5d768203ee3e90e\"}"
     },
     "labels": {
       "app.kubernetes.io/component": "image-cache",
@@ -135,7 +135,7 @@
     },
     "updateStrategy": {
       "rollingUpdate": {
-        "maxSurge": 1,
+        "maxSurge": "100%",
         "maxUnavailable": 0
       },
       "type": "RollingUpdate"

@@ -12,8 +12,8 @@
 //! Deployment revision of the Pod that rendered them. Each orchestration Pod
 //! adds its own set when it is missing, and the oldest release's set is
 //! dropped once a third arrives, so a rolling deploy keeps the running
-//! release's images while the next release's images pull (`maxSurge: 1`,
-//! `maxUnavailable: 0`). The merge is monotonic: a set older than every held
+//! release's images while the next release's images pull (`maxSurge: "100%"`,
+//! `maxUnavailable: 0`, so every runtime node pre-pulls in parallel). The merge is monotonic: a set older than every held
 //! set is never added, and a dropped set is remembered and never re-added, so
 //! a leftover Pod of an older release cannot evict newer images. A rollback
 //! gets a new revision, so the rolled-back release becomes current again.
@@ -82,7 +82,7 @@ pub const IMAGE_CACHE_IDLE_IMAGE: &str = DEFAULT_DIND_IMAGE;
 /// Bumped whenever the rendered Pod shape changes for the same image sets.
 /// A Pod never rewrites a DaemonSet rendered by a newer renderer. A test
 /// fails until a render change bumps it.
-pub const IMAGE_CACHE_RENDER_VERSION: u32 = 3;
+pub const IMAGE_CACHE_RENDER_VERSION: u32 = 4;
 /// What follows an approved registry prefix
 /// ([`super::runtime_images::APPROVED_IMAGE_REGISTRIES_ENV`]): a repository
 /// path, an optional tag and a mandatory digest. The admission policy matches
@@ -482,7 +482,7 @@ pub fn render_spec(sets: &[ImageSet]) -> Value {
         "selector": { "matchLabels": { "app.kubernetes.io/name": IMAGE_CACHE_NAME } },
         "updateStrategy": {
             "type": "RollingUpdate",
-            "rollingUpdate": { "maxUnavailable": 0, "maxSurge": 1 },
+            "rollingUpdate": { "maxUnavailable": 0, "maxSurge": "100%" },
         },
         "template": {
             "metadata": { "labels": labels() },
@@ -722,6 +722,13 @@ mod tests {
         (
             3,
             "7d637330553048a399b72c9a1c38ace76f8c0c3eae91c9145291a5daae5c425f",
+        ),
+        // Parallelize DaemonSet image pre-pull across all runtime nodes
+        // (maxSurge: "100%", maxUnavailable: 0) instead of serializing 1 node
+        // at a time (#7979).
+        (
+            4,
+            "d69823a1797682fc7401af10f47e9d320bd7974171ec1500b5d768203ee3e90e",
         ),
     ];
 
@@ -1220,7 +1227,7 @@ mod tests {
         }
         assert_eq!(
             spec["updateStrategy"]["rollingUpdate"],
-            json!({ "maxUnavailable": 0, "maxSurge": 1 })
+            json!({ "maxUnavailable": 0, "maxSurge": "100%" })
         );
     }
 
