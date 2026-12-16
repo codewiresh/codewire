@@ -119,6 +119,15 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-suspend-error { max-inline-size: var(--measure); margin: 0; text-align: start; }
 .cw-suspend-error[hidden] { display: none; }
 
+/* Centered deleting/deleted state panel (#8007): matches the calm, boxless
+   viewport layout of .cw-suspend-overlay while the terminal section is hidden. */
+.cw-workspace-main > .cw-sandbox-deleted { flex: 1 1 auto; display: grid; place-content: center; justify-items: center; gap: var(--space-3); padding: var(--space-6) var(--space-4); background: var(--bg-base); text-align: center; }
+.cw-workspace-main > .cw-sandbox-deleted[data-deletion-mode="deleted"] { gap: var(--space-4); }
+.cw-workspace-main > .cw-sandbox-deleted[hidden] { display: none; }
+.cw-sandbox-deleted-copy { display: grid; justify-items: center; gap: var(--space-1-5); max-inline-size: var(--measure); }
+.cw-sandbox-deleted-copy[hidden] { display: none; }
+.cw-sandbox-deleted-title { margin: 0; color: var(--fg-heading); font-size: var(--text-title); font-weight: var(--weight-semibold); line-height: var(--leading-tight); }
+
 /* Tabs scroll inside the bar, never the page. Pill tabs with concentric equal
    padding on all sides and circular close buttons; the first tab icon starts
    on --cw-workspace-gutter to share the vertical left rail with the back arrow

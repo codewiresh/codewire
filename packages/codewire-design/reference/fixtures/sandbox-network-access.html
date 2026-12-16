@@ -370,7 +370,6 @@
         <div class="cw-workspace-notices">
           <p class="cw-alert" role="status" id="fixture-lifecycle-message" data-sandbox-action-message="" hidden>Sandbox start accepted. Waiting for its observed state.</p>
           <p class="cw-alert" data-sandbox-observation-status role="status" hidden></p>
-          <p class="cw-field-help" data-sandbox-deleted hidden><a class="cw-link-button" href="sandboxes.html?search=quiet-mesa&amp;state=running">Back to Sandboxes</a></p>
           <a class="cw-field-help" href="terminal-tabs.html?list_search=quiet-mesa&amp;list_state=running" data-sandbox-observation-reload hidden>Reload Sandbox status</a>
         </div>
         <dialog class="cw-dialog" data-dialog data-sandbox-resize id="sandbox-resize" data-resize-account-id="account-a" data-resize-environment-id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" data-resize-org-slug="fixture-org" aria-labelledby="sandbox-resize-title">
@@ -457,6 +456,15 @@
           <p class="cw-desktop-note" role="status" data-desktop-note hidden></p>
           <div class="cw-desktop-screen" aria-label="Desktop" data-desktop-screen hidden></div>
           <noscript><p class="cw-desktop-status">The desktop viewer needs JavaScript. Open it with <code>cw desktop bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</code>.</p></noscript>
+        </section>
+        <section class="cw-sandbox-deleted" aria-label="Sandbox deletion status" data-sandbox-deleted data-deletion-mode="" hidden>
+          <div class="cw-sleep-progress" role="status" data-deletion-progress hidden><span class="cw-spinner" aria-hidden="true"></span><span>Deleting Sandbox…</span></div>
+          <p class="cw-suspend-meta" data-deletion-progress-meta hidden>Removing the VM and workspace files.</p>
+          <div class="cw-sandbox-deleted-copy" role="status" data-deletion-complete hidden>
+            <h2 class="cw-sandbox-deleted-title">This Sandbox was deleted</h2>
+            <p class="cw-suspend-meta">walk-docs and its workspace files were permanently removed.</p>
+          </div>
+          <a class="cw-button" href="sandboxes.html?search=quiet-mesa&amp;state=running" data-sandbox-deleted-action hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg><span>Back to Sandboxes</span></a>
         </section>
       </main>
     </div>

@@ -34,6 +34,15 @@
   };
   const terminal = $("[data-journey-terminal]");
   const workspace = $(".cw-durable-terminal");
+  const headerActions = $("[data-sandbox-actions]");
+  const deletedPanel = $("[data-sandbox-deleted]");
+  const deletionProgress = $("[data-deletion-progress]");
+  const deletionProgressLabel = $("[data-deletion-progress-label]");
+  const deletionProgressMeta = $("[data-deletion-progress-meta]");
+  const deletionComplete = $("[data-deletion-complete]");
+  const deletionTitle = $("[data-deletion-title]");
+  const deletionMeta = $("[data-deletion-meta]");
+  const deletionBackAction = $("[data-sandbox-deleted-action]");
   const suspendOverlay = $("[data-suspend-overlay]");
   const suspendResume = $("[data-suspend-resume]");
   const sleepWake = $("[data-sleep-wake]");
@@ -75,6 +84,24 @@
       suspendOverlay.hidden = false;
       suspendOverlay.dataset.visible = "true";
     }
+  };
+  const setDeletionPanel = (deletionMode) => {
+    const active = deletionMode === "deleting" || deletionMode === "deleted";
+    if (workspace) workspace.hidden = active;
+    if (headerActions) headerActions.hidden = active;
+    if (!deletedPanel) return;
+    deletedPanel.hidden = !active;
+    deletedPanel.dataset.deletionMode = active ? deletionMode : "";
+    if (deletionProgress) deletionProgress.hidden = deletionMode !== "deleting";
+    if (deletionProgressLabel && config.deletingTitle) deletionProgressLabel.textContent = config.deletingTitle;
+    if (deletionProgressMeta) {
+      deletionProgressMeta.hidden = deletionMode !== "deleting";
+      if (config.deletingMeta) deletionProgressMeta.textContent = config.deletingMeta;
+    }
+    if (deletionComplete) deletionComplete.hidden = deletionMode !== "deleted";
+    if (deletionTitle && config.deletedTitle) deletionTitle.textContent = config.deletedTitle;
+    if (deletionMeta && config.deletedMeta) deletionMeta.textContent = config.deletedMeta;
+    if (deletionBackAction) deletionBackAction.hidden = deletionMode !== "deleted";
   };
   const tabs = $("[data-journey-tabs]");
   const newTerminal = $("[data-journey-new]");
@@ -186,6 +213,7 @@
   function render() {
     if (mode !== "journey") return;
     const done = current >= activeSteps.length;
+    setDeletionPanel("none");
     setSleepOverlay("none");
     setNotice(done ? { kind: "none" } : { kind: "setup" });
     if (done) setPill("running", "success");
@@ -256,6 +284,7 @@
     pauseButton.textContent = "Play";
     mode = target;
     items.forEach(({ item }) => setState(item, ""));
+    setDeletionPanel("none");
     setSleepOverlay("none");
     showTerminal(false);
     if (target === "ready") {
@@ -352,6 +381,24 @@
       setPill("running", "success");
       showTerminal(true);
       setNotice({ kind: "banner", tone: "info", text: config.restartedText, button: "Dismiss" });
+    } else if (target === "deleting-play") {
+      setPill("running", "success");
+      setNotice({ kind: "none" });
+      showTerminal(true);
+      flowTimer = setTimeout(() => {
+        setPill("deleting…", "warning");
+        setDeletionPanel("deleting");
+        flowTimer = setTimeout(() => {
+          setPill("deleted", "neutral");
+          setDeletionPanel("deleted");
+        }, 2000);
+      }, 600);
+    } else if (target === "deleting") {
+      setPill("deleting…", "warning");
+      setDeletionPanel("deleting");
+    } else if (target === "deleted") {
+      setPill("deleted", "neutral");
+      setDeletionPanel("deleted");
     }
   }
 
@@ -386,6 +433,9 @@
     ["no-capacity", "No capacity"],
     ["crashed", "Crashed"],
     ["restarted", "Restarted (banner)"],
+    ["deleting-play", "Delete flow (plays)"],
+    ["deleting", "Deleting…"],
+    ["deleted", "Deleted"],
   ];
   for (const [value, label] of jumps) jumpSelect.add(new Option(label, value));
 

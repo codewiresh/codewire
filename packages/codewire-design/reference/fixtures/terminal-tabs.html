@@ -393,7 +393,6 @@
         <div class="cw-workspace-notices">
           <p class="cw-alert cw-alert--banner" role="status" id="fixture-lifecycle-message" data-sandbox-action-message="" hidden>Sandbox start accepted. Waiting for its observed state.</p>
           <p class="cw-alert cw-alert--banner" data-sandbox-observation-status role="status" hidden></p>
-          <p class="cw-field-help" data-sandbox-deleted hidden><a class="cw-link-button" href="sandboxes.html?search=quiet-mesa&amp;state=running">Back to Sandboxes</a></p>
           <a class="cw-field-help" href="terminal-tabs.html?list_search=quiet-mesa&amp;list_state=running" data-sandbox-observation-reload hidden>Reload Sandbox status</a>
           <section class="cw-alert cw-alert--banner cw-alert--warning cw-workspace-attention" aria-labelledby="sandbox-attention-title"><h2 id="sandbox-attention-title">Needs attention</h2><ul class="cw-credential-attention"><li><a class="cw-link-button" href="settings-credentials.html?dialog=credential-fixture-codex-reconnect#credential-fixture-codex-reconnect">Codex needs Reconnect</a></li></ul></section>
         </div>
@@ -509,6 +508,15 @@
             <dl class="cw-workspace-facts"><div><dt>Last event</dt><dd data-sandbox-last-event>just now</dd></div><div><dt>TTL</dt><dd data-sandbox-lifetime>off</dd></div></dl>
             <div class="cw-workspace-specs" data-workspace-specs><span class="cw-workspace-region" data-sandbox-region>EU-WEST</span><span class="cw-workspace-resources" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span><span class="cw-workspace-latency" data-sandbox-latency hidden></span></div>
           </footer>
+        </section>
+        <section class="cw-sandbox-deleted" aria-label="Sandbox deletion status" data-sandbox-deleted data-deletion-mode="" hidden>
+          <div class="cw-sleep-progress" role="status" data-deletion-progress hidden><span class="cw-spinner" aria-hidden="true"></span><span>Deleting Sandbox…</span></div>
+          <p class="cw-suspend-meta" data-deletion-progress-meta hidden>Removing the VM and workspace files.</p>
+          <div class="cw-sandbox-deleted-copy" role="status" data-deletion-complete hidden>
+            <h2 class="cw-sandbox-deleted-title">This Sandbox was deleted</h2>
+            <p class="cw-suspend-meta">Fixture Sandbox and its workspace files were permanently removed.</p>
+          </div>
+          <a class="cw-button" href="sandboxes.html?search=quiet-mesa&amp;state=running" data-sandbox-deleted-action hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg><span>Back to Sandboxes</span></a>
         </section>
       </main>
     </div>

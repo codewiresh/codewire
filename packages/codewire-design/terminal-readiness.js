@@ -403,8 +403,19 @@
         }
         const actions = heading.querySelector("[data-sandbox-actions]");
         if (actions) actions.hidden = ending;
-        const back = heading.querySelector("[data-sandbox-deleted]");
-        if (back) back.hidden = !deleted;
+        const deletedPanel = heading.querySelector("[data-sandbox-deleted]");
+        if (deletedPanel) {
+          deletedPanel.hidden = !ending;
+          deletedPanel.dataset.deletionMode = deleted ? "deleted" : ending ? "deleting" : "";
+          const progress = deletedPanel.querySelector("[data-deletion-progress]");
+          const progressMeta = deletedPanel.querySelector("[data-deletion-progress-meta]");
+          const complete = deletedPanel.querySelector("[data-deletion-complete]");
+          const backAction = deletedPanel.querySelector("[data-sandbox-deleted-action]");
+          if (progress) progress.hidden = !ending || deleted;
+          if (progressMeta) progressMeta.hidden = !ending || deleted;
+          if (complete) complete.hidden = !deleted;
+          if (backAction) backAction.hidden = !deleted;
+        }
         root.hidden = ending;
         wasRunningUnpaused = value.running === true && sleepMode === "" && lifecycleFlow === "idle" && !ending;
         heading.querySelector("[data-sandbox-last-event]").textContent = detail.lastEvent;
@@ -445,8 +456,7 @@
         : showError ? inlineError
         : !available ? !settled ? everSettled ? "" : status.textContent
           : "Sandbox status is unavailable. Last known values are shown; actions are paused."
-        : detail.state === "destroyed" ? "This Sandbox was deleted."
-        : detail.state === "destroying" ? "This Sandbox is being deleted."
+        : detail.state === "destroyed" || detail.state === "destroying" ? ""
         // The notice says the state and offers its action.
         : noticed ? ""
         : detail.pending ? "A Sandbox operation is pending. Waiting for the observed state to match its requested state."

@@ -4938,22 +4938,23 @@ mod tests {
             |state| render_terminal(&organization, lifecycle_test_row(ID, "quiet-mesa", state));
         let deleting = detail(EnvironmentState::Destroying);
         assert!(deleting.contains("data-sandbox-state data-tone=\"warning\">deleting…</span>"));
-        assert!(deleting.contains(
-            "data-sandbox-observation-status role=\"status\">This Sandbox is being deleted.</p>"
-        ));
+        assert!(deleting.contains("data-sandbox-observation-status role=\"status\" hidden></p>"));
         assert!(
             deleting.contains("<div class=\"cw-workspace-actions\" data-sandbox-actions hidden>")
         );
         assert!(deleting.contains("data-terminal-running=\"false\" hidden>"));
-        assert!(deleting.contains("data-sandbox-deleted hidden><a class=\"cw-link-button\""));
+        assert!(deleting.contains("data-sandbox-deleted data-deletion-mode=\"deleting\">"));
+        assert!(deleting.contains("Deleting Sandbox…"));
+        assert!(deleting.contains("data-sandbox-deleted-action hidden>"));
         let deleted = detail(EnvironmentState::Destroyed);
         assert!(deleted.contains("data-sandbox-state data-tone=\"neutral\">deleted</span>"));
-        assert!(deleted.contains(
-            "data-sandbox-observation-status role=\"status\">This Sandbox was deleted.</p>"
-        ));
-        assert!(deleted.contains(
-            "<p class=\"cw-field-help\" data-sandbox-deleted><a class=\"cw-link-button\" href=\"/test/\">Back to Sandboxes</a></p>"
-        ));
+        assert!(deleted.contains("data-sandbox-observation-status role=\"status\" hidden></p>"));
+        assert!(deleted.contains("data-sandbox-deleted data-deletion-mode=\"deleted\">"));
+        assert!(deleted.contains("This Sandbox was deleted"));
+        assert!(deleted.contains("quiet-mesa and its workspace files were permanently removed."));
+        assert!(
+            deleted.contains("<a class=\"cw-button\" href=\"/test/\" data-sandbox-deleted-action>")
+        );
         assert!(
             deleted.contains("<div class=\"cw-workspace-actions\" data-sandbox-actions hidden>")
         );
@@ -4961,7 +4962,7 @@ mod tests {
         let running = detail(EnvironmentState::Running);
         assert!(running.contains("data-sandbox-observation-status role=\"status\" hidden></p>"));
         assert!(running.contains("<div class=\"cw-workspace-actions\" data-sandbox-actions>"));
-        assert!(running.contains("data-sandbox-deleted hidden>"));
+        assert!(running.contains("data-sandbox-deleted data-deletion-mode=\"\" hidden>"));
         assert!(running.contains("data-terminal-running=\"true\">"));
     }
 

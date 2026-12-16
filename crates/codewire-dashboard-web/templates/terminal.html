@@ -83,8 +83,7 @@
             {% if page.environment.lifecycle_only %}<p class="cw-alert cw-alert--banner" role="status">This Private Sandbox belongs to another member. As an organization admin, you can review metadata and audit logs or Stop and Delete it for billing, but cannot open sessions or edit it.</p>{% endif %}
             {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--banner" role="status" data-sandbox-action-message="{{ message_code }}">{{ page.message }}</p>{% endif %}
             {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--banner cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
-            <p class="cw-alert cw-alert--banner" data-sandbox-observation-status role="status"{% if !page.environment.deletion_started() %} hidden{% endif %}>{% if page.environment.state == "destroyed" %}{{ view.i18n.t("sandbox.deleted") }}{% else if page.environment.state == "destroying" %}{{ view.i18n.t("sandbox.deleting") }}{% endif %}</p>
-            <p class="cw-field-help" data-sandbox-deleted{% if page.environment.state != "destroyed" %} hidden{% endif %}><a class="cw-link-button" href="{{ page.list_url }}">{{ view.i18n.t("sandbox.action.back_to_list") }}</a></p>
+            <p class="cw-alert cw-alert--banner" data-sandbox-observation-status role="status" hidden></p>
             <a class="cw-field-help" href="{{ page.list_context.detail_url(organization.slug, page.environment.id) }}" data-sandbox-observation-reload hidden>{{ view.i18n.t("sandbox.reload_status") }}</a>
             {% if !page.environment.credential_attention.is_empty() %}<section class="cw-alert cw-alert--banner cw-alert--warning cw-workspace-attention" aria-labelledby="sandbox-attention-title"><h2 id="sandbox-attention-title">{{ view.i18n.t("sandbox.needs_attention") }}</h2><ul class="cw-credential-attention">{% for notice in page.environment.credential_attention %}<li><a class="cw-link-button" href="{{ notice.href() }}">{{ notice.notice }}</a></li>{% endfor %}</ul></section>{% endif %}
           </div>
@@ -259,6 +258,15 @@
               <dl class="cw-workspace-facts"><div><dt>Last event</dt><dd data-sandbox-last-event>{{ page.environment.last_event }}</dd></div><div><dt>TTL</dt><dd data-sandbox-lifetime>{% if let Some(deadline) = page.environment.shutdown_at %}<time datetime="{{ deadline }}">{{ page.environment.shutdown_at_label }}</time>{% else %}{{ page.environment.auto_delete_label() }}{% endif %}</dd></div></dl>
               <div class="cw-workspace-specs" data-workspace-specs>{% if !page.environment.region.is_empty() %}<span class="cw-workspace-region" data-sandbox-region>{{ page.environment.region.to_ascii_uppercase() }}</span>{% endif %}<span class="cw-workspace-resources" data-sandbox-resources>{{ page.environment.resources }}</span><span class="cw-workspace-latency" data-sandbox-latency hidden></span></div>
             </footer>
+          </section>
+          <section class="cw-sandbox-deleted" aria-label="{{ view.i18n.t("sandbox.deleted.region_label") }}" data-sandbox-deleted data-deletion-mode="{% if page.environment.state == "destroyed" %}deleted{% else if page.environment.state == "destroying" %}deleting{% endif %}"{% if !page.environment.deletion_started() %} hidden{% endif %}>
+            <div class="cw-sleep-progress" role="status" data-deletion-progress{% if page.environment.state != "destroying" %} hidden{% endif %}><span class="cw-spinner" aria-hidden="true"></span><span>{{ view.i18n.t("sandbox.deleting.title") }}</span></div>
+            <p class="cw-suspend-meta" data-deletion-progress-meta{% if page.environment.state != "destroying" %} hidden{% endif %}>{{ view.i18n.t("sandbox.deleting.meta") }}</p>
+            <div class="cw-sandbox-deleted-copy" role="status" data-deletion-complete{% if page.environment.state != "destroyed" %} hidden{% endif %}>
+              <h2 class="cw-sandbox-deleted-title">{{ view.i18n.t("sandbox.deleted.title") }}</h2>
+              <p class="cw-suspend-meta">{{ view.i18n.t1("sandbox.deleted.meta", "name", page.environment.name) }}</p>
+            </div>
+            <a class="cw-button" href="{{ page.list_url }}" data-sandbox-deleted-action{% if page.environment.state != "destroyed" %} hidden{% endif %}><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg><span>{{ view.i18n.t("sandbox.action.back_to_list") }}</span></a>
           </section>
         </main>
       </div>

@@ -2045,18 +2045,23 @@ test("a Sandbox deleted while its page is open ends with a way back and no dead 
   page.on("request", (request) => { if (request.url().includes("/_fragments/terminal-readiness")) polls.push(request.url()); });
   await openDeletingFixture(page);
   const status = page.locator("[data-sandbox-observation-status]");
-  const back = page.locator("[data-sandbox-deleted]");
-  await expect(status).toHaveText("This Sandbox is being deleted.");
+  const panel = page.locator("[data-sandbox-deleted]");
+  await expect(status).toBeHidden();
+  await expect(panel).toBeVisible();
+  await expect(panel).toHaveAttribute("data-deletion-mode", "deleting");
+  await expect(panel.locator("[data-deletion-progress]")).toContainText("Deleting Sandbox…");
+  await expect(panel.locator("[data-sandbox-deleted-action]")).toBeHidden();
   await expect(page.locator("[data-sandbox-state]")).toHaveText("deleting…");
   await expect(page.locator("[data-sandbox-actions]")).toBeHidden();
   await expect(page.getByRole("region", { name: "Sandbox terminal", exact: true })).toBeHidden();
-  await expect(back).toBeHidden();
   state.detail = { ...deletingDetail, state: "destroyed", tone: "neutral", pending: false };
   await sandboxChanged(page);
-  await expect(status).toHaveText("This Sandbox was deleted.");
+  await expect(status).toBeHidden();
   await expect(page.locator("[data-sandbox-state]")).toHaveText("deleted");
-  await expect(back).toBeVisible();
-  await expect(back.getByRole("link", { name: "Back to Sandboxes", exact: true }))
+  await expect(panel).toBeVisible();
+  await expect(panel).toHaveAttribute("data-deletion-mode", "deleted");
+  await expect(panel.getByRole("heading", { name: "This Sandbox was deleted", exact: true })).toBeVisible();
+  await expect(panel.getByRole("link", { name: "Back to Sandboxes", exact: true }))
     .toHaveAttribute("href", "sandboxes.html?search=quiet-mesa&state=running");
   await expect(page.locator("[data-sandbox-actions]")).toBeHidden();
   await expect(page.getByRole("region", { name: "Sandbox terminal", exact: true })).toBeHidden();
@@ -2074,7 +2079,10 @@ test("a failed deletion restores the actions that recover the Sandbox", async ({
   state.detail = deletingDetail;
   await openDeletingFixture(page);
   const status = page.locator("[data-sandbox-observation-status]");
-  await expect(status).toHaveText("This Sandbox is being deleted.");
+  const panel = page.locator("[data-sandbox-deleted]");
+  await expect(status).toBeHidden();
+  await expect(panel).toBeVisible();
+  await expect(panel.locator("[data-deletion-progress]")).toContainText("Deleting Sandbox…");
   state.detail = { ...deletingDetail, state: "error", tone: "danger", pending: false, startEligible: true, deleteEligible: true };
   await sandboxChanged(page);
   await expect(status).toHaveText("This Sandbox could not be deleted. Choose Delete to try again.");
@@ -2082,7 +2090,7 @@ test("a failed deletion restores the actions that recover the Sandbox", async ({
   await expect(page.locator("[data-sandbox-actions]")).toBeVisible();
   await expect(await sandboxAction(page, "Delete")).toBeEnabled();
   await expect(page.getByRole("region", { name: "Sandbox terminal", exact: true })).toBeVisible();
-  await expect(page.locator("[data-sandbox-deleted]")).toBeHidden();
+  await expect(panel).toBeHidden();
 });
 
 test("a terminal refit after copying keeps the copy announcement", { tag: "@mobile" }, async ({ page }) => {
