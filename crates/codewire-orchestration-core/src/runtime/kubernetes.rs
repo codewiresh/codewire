@@ -598,6 +598,11 @@ impl RuntimeObservations for KubernetesDriver {
             .transpose()
     }
 
+    fn cached_member(&self, placement: &Placement, member_name: &str) -> Option<MemberFacts> {
+        self.attestation_cache
+            .get_pod(&placement.namespace, member_name)
+    }
+
     async fn current_member_facts(
         &self,
         placement: &Placement,

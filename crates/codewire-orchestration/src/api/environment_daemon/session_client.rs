@@ -83,16 +83,40 @@ pub(super) async fn daemon_channel(
                     "sandbox client not configured".into(),
                 ));
             }
+            let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
+                &target.namespace,
+                &target.environment_id,
+                Some(&target.pod_ip),
+            );
+            if let Some((pod_uid, scope)) = &target.daemon_binding {
+                let token = crate::worker::environment_auth::daemon_credential_for(
+                    &state.session_secret,
+                    &target.environment_id,
+                    pod_uid,
+                    *scope,
+                )
+                .map_err(|error| {
+                    tracing::error!(
+                        environment_id = %target.environment_id,
+                        %error,
+                        "issue environment daemon credential from resolved binding failed"
+                    );
+                    AppError::InternalMsg("failed to authorize environment daemon".into())
+                })?;
+                return daemon_channel_for_endpoint_with_token(
+                    &target.environment_id,
+                    endpoint,
+                    token,
+                    budget,
+                )
+                .await;
+            }
             daemon_channel_for_endpoint(
                 &state.pool,
                 state.runtime.as_deref(),
                 &state.session_secret,
                 &target.environment_id,
-                state.environment_daemon_endpoints.endpoint_for_pod(
-                    &target.namespace,
-                    &target.environment_id,
-                    Some(&target.pod_ip),
-                ),
+                endpoint,
                 budget,
             )
             .await?

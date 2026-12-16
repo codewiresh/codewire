@@ -648,6 +648,20 @@ pub async fn daemon_channel_for_endpoint(
     Ok((channel, token))
 }
 
+/// Connects to an already-resolved daemon endpoint using a caller-derived
+/// binding credential, avoiding a redundant `sandbox_workspace_bindings` query
+/// when the caller just read and verified the live binding.
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
+pub async fn daemon_channel_for_endpoint_with_token(
+    environment_id: &str,
+    endpoint: String,
+    token: String,
+    budget: DaemonRequestBudget,
+) -> AppResult<(Channel, String)> {
+    let channel = connect_daemon_endpoint(environment_id, endpoint, budget).await?;
+    Ok((channel, token))
+}
+
 /// A failed connection's whole cause. The transport's own message is only
 /// "transport error", which can't tell DNS from a refused connection (#3684).
 pub fn daemon_connect_failure(error: tonic::transport::Error) -> String {

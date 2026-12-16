@@ -600,6 +600,13 @@ pub trait RuntimeObservations: Send + Sync {
         member_name: &str,
     ) -> anyhow::Result<Option<MemberFacts>>;
 
+    /// Returns a freshly cached, positively attested settled Pod snapshot for
+    /// `(placement.namespace, member_name)` when available, or `None` to force
+    /// a live `observe_member` read.
+    fn cached_member(&self, _placement: &Placement, _member_name: &str) -> Option<MemberFacts> {
+        None
+    }
+
     /// The incarnation the environment's claim names now, through its runtime.
     async fn current_member_facts(
         &self,

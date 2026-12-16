@@ -74,9 +74,9 @@ impl DirectDaemonRead {
         let pod_ip = slot.pod_ip.clone();
         Self(tokio::spawn(async move {
             let token = token?;
-            let timeout = Duration::from_millis(750);
+            let timeout = Duration::from_millis(2500);
             let deadline = tokio::time::Instant::now() + timeout;
-            let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {

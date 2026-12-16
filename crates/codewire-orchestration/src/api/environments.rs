@@ -1208,147 +1208,130 @@ pub(crate) async fn delete_environment_core(
     org_id: &str,
     env_id: &str,
 ) -> AppResult<()> {
-    require_org_member(&state.pool, user, org_id).await?;
-    require_environment_lifecycle_access(
-        &state.pool,
-        user,
-        env_id,
-        org_id,
-        "only environment owners can delete environments",
-    )
-    .await?;
-    let env = fetch_env_summary(&state.pool, org_id, env_id).await?;
+    let (org_member, lifecycle_access, env_summary) = tokio::join!(
+        require_org_member(&state.pool, user, org_id),
+        require_environment_lifecycle_access(
+            &state.pool,
+            user,
+            env_id,
+            org_id,
+            "only environment owners can delete environments",
+        ),
+        fetch_env_summary(&state.pool, org_id, env_id),
+    );
+    org_member?;
+    lifecycle_access?;
+    let env = env_summary?;
 
-    let dispatch_ambiguous = AtomicBool::new(false);
     // The admitted operation outlives a dropped request, so it owns its inputs.
     let owned_state = state.clone();
     let cascade_org_id = org_id.to_owned();
-    run_environment_runtime_mutation(&state.pool, org_id, env_id, async move {
-        let state = &owned_state;
-        let result: AppResult<()> = async {
-            if env.state == "destroyed" || env.state == "destroying" {
-                return Err(coded(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_state",
-                    "environment is already destroyed or destroying",
-                ));
-            }
-            if env.protected {
-                return Err(coded(
-                    StatusCode::BAD_REQUEST,
-                    "environment_protected",
-                    "environment is protected from deletion",
-                ));
-            }
+    let ids_to_trigger =
+        run_environment_runtime_mutation(&state.pool, org_id, env_id, async move {
+            let state = &owned_state;
+            let result: AppResult<Vec<String>> = async {
+                if env.state == "destroyed" || env.state == "destroying" {
+                    return Err(coded(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_state",
+                        "environment is already destroyed or destroying",
+                    ));
+                }
+                if env.protected {
+                    return Err(coded(
+                        StatusCode::BAD_REQUEST,
+                        "environment_protected",
+                        "environment is protected from deletion",
+                    ));
+                }
 
-            // Explicit user deletes are immediate: clear pending grace-period
-            // metadata, transition to destroying, then the worker tears down
-            // asynchronously.
-            let lifecycle = crate::lifecycle::Service::for_pool(state.pool.clone());
-            if lifecycle.clear_deletion_grace(&env.id).await.is_err() {
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to clear pending deletion metadata",
-                ));
-            }
-            let snap = crate::lifecycle::Snapshot {
-                id: env.id.clone(),
-                state: env.state.clone(),
-                ..Default::default()
-            };
-            if lifecycle.prepare_destroy(&snap).await.is_err() {
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to mark environment for deletion",
-                ));
-            }
-            if lifecycle
-                .set_desired_state(&env.id, "destroyed")
-                .await
-                .is_err()
-            {
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to destroy environment",
-                ));
-            }
-            if let Err(error) = sqlx::query(
-                "UPDATE browser_sessions \
-                    SET ended_at = COALESCE(ended_at, NOW()), \
-                        end_reason = COALESCE(end_reason, 'destroyed') \
-                  WHERE environment_id = $1",
-            )
-            .bind(&env.id)
-            .execute(&state.pool)
-            .await
-            {
-                tracing::warn!(
-                    environment_id = %env.id,
-                    %error,
-                    "failed to mark browser session destroyed during environment delete"
+                // Explicit user deletes are immediate: atomically clear pending
+                // grace-period metadata, transition to destroying, set
+                // desired_state = destroyed, and close open billing sessions in one
+                // transaction; then trigger Temporal asynchronously (the worker
+                // reconciler sweeps any destroying/desired_state=destroyed rows as
+                // a durable backstop).
+                let lifecycle = crate::lifecycle::Service::for_pool(state.pool.clone());
+                let (destroy_res, browser_res, descendants_res) = tokio::join!(
+                    lifecycle.request_destroy(&env.id, &env.state),
+                    sqlx::query(
+                        "UPDATE browser_sessions \
+                        SET ended_at = COALESCE(ended_at, NOW()), \
+                            end_reason = COALESCE(end_reason, 'destroyed') \
+                      WHERE environment_id = $1",
+                    )
+                    .bind(&env.id)
+                    .execute(&state.pool),
+                    super::spawn::list_descendants_for_cascade(
+                        &state.pool,
+                        &cascade_org_id,
+                        &env.id,
+                        false,
+                    ),
                 );
-            }
-            if let Some(runtime) = state.runtime.as_deref() {
-                runtime.invalidate_environment_attestation(None, &env.id);
-            }
-            if trigger_environment(state, &env.id, "destroy")
-                .await
-                .is_err()
-            {
-                dispatch_ambiguous.store(true, Ordering::Release);
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to request environment destroy",
-                ));
-            }
-            // Parent-bound auto-cleanup (#7192): cascade deletion to any
-            // non-destroyed descendants so no orphaned children remain.
-            if let Ok(descendants) = super::spawn::list_descendants_for_cascade(
-                &state.pool,
-                &cascade_org_id,
-                &env.id,
-                false,
-            )
-            .await
-            {
-                for child_id in descendants {
-                    let _ = lifecycle.clear_deletion_grace(&child_id).await;
-                    let child_snap = crate::lifecycle::Snapshot {
-                        id: child_id.clone(),
-                        state: String::new(),
-                        ..Default::default()
-                    };
-                    let _ = lifecycle.prepare_destroy(&child_snap).await;
-                    let _ = lifecycle.set_desired_state(&child_id, "destroyed").await;
-                    if let Some(runtime) = state.runtime.as_deref() {
-                        runtime.invalidate_environment_attestation(None, &child_id);
-                    }
-                    if let Err(error) = trigger_environment(state, &child_id, "destroy").await {
-                        tracing::warn!(
-                            parent_id = %env.id,
-                            child_id = %child_id,
-                            error = %error,
-                            "failed to trigger cascade destroy for spawned descendant"
-                        );
+                match destroy_res {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        return Err(coded(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            "failed to mark environment for deletion",
+                        ));
                     }
                 }
+                if let Err(error) = browser_res {
+                    tracing::warn!(
+                        environment_id = %env.id,
+                        %error,
+                        "failed to mark browser session destroyed during environment delete"
+                    );
+                }
+                if let Some(runtime) = state.runtime.as_deref() {
+                    runtime.invalidate_environment_attestation(None, &env.id);
+                }
+
+                let mut trigger_ids = vec![env.id.clone()];
+                // Parent-bound auto-cleanup (#7192): cascade deletion to any
+                // non-destroyed descendants so no orphaned children remain.
+                if let Ok(descendants) = descendants_res {
+                    for child_id in descendants {
+                        let _ = lifecycle.clear_deletion_grace(&child_id).await;
+                        let child_snap = crate::lifecycle::Snapshot {
+                            id: child_id.clone(),
+                            state: String::new(),
+                            ..Default::default()
+                        };
+                        let _ = lifecycle.prepare_destroy(&child_snap).await;
+                        let _ = lifecycle.set_desired_state(&child_id, "destroyed").await;
+                        if let Some(runtime) = state.runtime.as_deref() {
+                            runtime.invalidate_environment_attestation(None, &child_id);
+                        }
+                        trigger_ids.push(child_id);
+                    }
+                }
+                Ok(trigger_ids)
             }
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
-                Err(OrganizationRuntimeMutationError::ambiguous(error))
+            .await;
+            result.map_err(Into::into)
+        })
+        .await?;
+
+    // Dispatch Temporal destroy signals off the HTTP critical path now that
+    // state='destroying' and desired_state='destroyed' are durably committed.
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        for target_id in ids_to_trigger {
+            if let Err(error) = trigger_environment(&bg_state, &target_id, "destroy").await {
+                tracing::warn!(
+                    environment_id = %target_id,
+                    error = %error,
+                    "async destroy trigger failed; reconciler will drive teardown"
+                );
             }
-            Err(error) => Err(error.into()),
         }
-    })
-    .await
+    });
+
+    Ok(())
 }
 
 #[tracing::instrument(level = "debug", name = "stop_environment", skip_all, fields(environment_id = %env_id))]

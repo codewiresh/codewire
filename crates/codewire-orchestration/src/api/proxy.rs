@@ -20,6 +20,13 @@ pub(crate) struct SandboxTarget {
     pub namespace: String,
     pub pod_name: String,
     pub pod_ip: String,
+    /// Live workspace binding `(pod_uid, credential_scope)` already loaded and
+    /// verified during target resolution so daemon callers can derive the
+    /// Pod-scoped credential in memory without a redundant DB round-trip.
+    pub daemon_binding: Option<(
+        String,
+        crate::worker::environment_auth::WorkspaceCredentialScope,
+    )>,
 }
 
 /// Resolves a running sandbox target or returns its typed gate failure.
@@ -97,40 +104,50 @@ async fn resolve_running_target_inner(
     env_id: &str,
     required_role: &str,
 ) -> Result<RunningTarget, (StatusCode, &'static str)> {
-    if user_org_role(&state.pool, user, org_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    // Run the independent authorization, org-deletion, and environment+backend
+    // reads in parallel (1 DB RTT instead of 5 sequential RTTs), then check
+    // their outcomes in the exact same precedence order.
+    let (org_role, env_access, env_backend_row, admits_streams) = tokio::join!(
+        user_org_role(&state.pool, user, org_id),
+        require_environment_access(
+            &state.pool,
+            user,
+            env_id,
+            org_id,
+            required_role,
+            "access denied",
+        ),
+        sqlx::query(
+            "SELECT e.id, e.state, e.desired_state, e.type, e.isolation_tier, \
+                    e.runtime_backend, e.host_id, e.environment_operation_generation, \
+                    COALESCE(b.namespace, '') AS namespace, \
+                    COALESCE(b.sandbox_claim_name, '') AS claim_name, \
+                    COALESCE(b.pod_name, '') AS pod_name, \
+                    COALESCE(b.pod_ip, '') AS pod_ip, \
+                    COALESCE(b.pod_uid, '') AS pod_uid, \
+                    b.setup_owner_generation, \
+                    COALESCE(b.setup_owner_status, '') AS setup_owner_status, \
+                    COALESCE(sb.pod_uid, '') AS binding_pod_uid, \
+                    COALESCE(sb.credential_scope, '') AS binding_credential_scope \
+             FROM environments e \
+             LEFT JOIN sandbox_environment_backend b \
+               ON b.environment_id = e.id \
+             LEFT JOIN sandbox_workspace_bindings sb \
+               ON sb.environment_id = e.id AND sb.released_at IS NULL \
+             WHERE e.id = $1 AND e.org_id = $2",
+        )
+        .bind(env_id)
+        .bind(org_id)
+        .fetch_optional(&state.pool),
+        org_admits_streams(&state.pool, org_id),
+    );
+    if org_role.ok().flatten().is_none() {
         return Err((StatusCode::NOT_FOUND, "organization not found"));
     }
-    if require_environment_access(
-        &state.pool,
-        user,
-        env_id,
-        org_id,
-        required_role,
-        "access denied",
-    )
-    .await
-    .is_err()
-    {
+    if env_access.is_err() {
         return Err((StatusCode::FORBIDDEN, "access denied"));
     }
-
-    let row = sqlx::query(
-        "SELECT id, state, desired_state, type, isolation_tier, runtime_backend, host_id, \
-                environment_operation_generation \
-         FROM environments WHERE id = $1 AND org_id = $2",
-    )
-    .bind(env_id)
-    .bind(org_id)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
-    let Some(row) = row else {
+    let Some(row) = env_backend_row.ok().flatten() else {
         return Err((StatusCode::NOT_FOUND, "environment not found"));
     };
     let id: String = row.get("id");
@@ -139,7 +156,7 @@ async fn resolve_running_target_inner(
     let environment_type: String = row.get("type");
     let isolation_tier: String = row.get("isolation_tier");
     let operation_generation: i64 = row.get("environment_operation_generation");
-    match org_admits_streams(&state.pool, org_id).await {
+    match admits_streams {
         Ok(true) => {}
         Ok(false) => return Err((StatusCode::CONFLICT, ORGANIZATION_DELETING)),
         Err(_) => return Err((StatusCode::SERVICE_UNAVAILABLE, "organization unavailable")),
@@ -179,39 +196,12 @@ async fn resolve_running_target_inner(
             .map(RunningTarget::Host);
     }
 
-    let backend = sqlx::query(
-        "SELECT b.namespace, \
-                COALESCE(b.sandbox_claim_name, '') AS claim_name, \
-                COALESCE(b.pod_name, '') AS pod_name, \
-                COALESCE(b.pod_ip, '') AS pod_ip, \
-                COALESCE(b.pod_uid, '') AS pod_uid, \
-                b.setup_owner_generation, \
-                COALESCE(b.setup_owner_status, '') AS setup_owner_status, \
-                COALESCE(sb.pod_uid, '') AS binding_pod_uid \
-         FROM sandbox_environment_backend b \
-         LEFT JOIN sandbox_workspace_bindings sb \
-           ON sb.environment_id = b.environment_id AND sb.released_at IS NULL \
-         WHERE b.environment_id = $1",
-    )
-    .bind(&id)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
-    let namespace: String = backend
-        .as_ref()
-        .map(|row| row.get::<String, _>("namespace"))
-        .unwrap_or_default();
+    let namespace: String = row.get("namespace");
     if namespace.is_empty() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "sandbox backend not found"));
     }
-    let setup_owner_generation: Option<i64> = backend
-        .as_ref()
-        .and_then(|row| row.get::<Option<i64>, _>("setup_owner_generation"));
-    let setup_owner_status: String = backend
-        .as_ref()
-        .map(|row| row.get::<String, _>("setup_owner_status"))
-        .unwrap_or_default();
+    let setup_owner_generation: Option<i64> = row.get("setup_owner_generation");
+    let setup_owner_status: String = row.get("setup_owner_status");
     if let Some(refusal) = setup_recovery_refusal(
         operation_generation,
         setup_owner_generation,
@@ -219,30 +209,26 @@ async fn resolve_running_target_inner(
     ) {
         return Err(refusal);
     }
-    let claim_name: String = backend
-        .as_ref()
-        .map(|row| row.get::<String, _>("claim_name"))
-        .unwrap_or_default();
-    let pod_name: String = backend
-        .as_ref()
-        .map(|row| row.get::<String, _>("pod_name"))
-        .unwrap_or_default();
-    let pod_ip: String = backend
-        .as_ref()
-        .map(|row| row.get::<String, _>("pod_ip"))
-        .unwrap_or_default();
-    let pod_uid: String = backend
-        .as_ref()
-        .map(|row| row.get::<String, _>("pod_uid"))
-        .unwrap_or_default();
-    let binding_pod_uid: String = backend
-        .map(|row| row.get::<String, _>("binding_pod_uid"))
-        .unwrap_or_default();
+    let claim_name: String = row.get("claim_name");
+    let pod_name: String = row.get("pod_name");
+    let pod_ip: String = row.get("pod_ip");
+    let pod_uid: String = row.get("pod_uid");
+    let binding_pod_uid: String = row.get("binding_pod_uid");
+    let binding_credential_scope: String = row.get("binding_credential_scope");
+    let daemon_binding = (!binding_pod_uid.is_empty())
+        .then(|| {
+            crate::worker::environment_auth::WorkspaceCredentialScope::parse(
+                &binding_credential_scope,
+            )
+            .map(|scope| (binding_pod_uid.clone(), scope))
+        })
+        .flatten();
 
     let runtime = state.runtime.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "sandbox backend not configured",
     ))?;
+    let placement = Placement::new(&namespace);
     if claim_name
         .strip_prefix(crate::sandbox::DIRECT_CLAIM_PREFIX)
         .is_some_and(|env_id| env_id == id)
@@ -253,41 +239,29 @@ async fn resolve_running_target_inner(
                 "environment runtime is not current",
             ));
         }
-        let member = runtime
-            .observe_member(&Placement::new(&namespace), &pod_name)
-            .await
-            .map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "environment runtime is unavailable",
-                )
-            })?
-            .ok_or((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "environment runtime is not current",
-            ))?;
-        if !direct_member_is_current(&id, &pod_uid, &pod_ip, &member) {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "environment runtime is not current",
-            ));
-        }
+        let member = resolve_direct_member(
+            runtime.as_ref(),
+            &placement,
+            &id,
+            &pod_name,
+            &pod_uid,
+            &pod_ip,
+        )
+        .await?;
         return Ok(RunningTarget::Sandbox(SandboxTarget {
             environment_id: id,
             namespace,
             pod_name,
             pod_ip: member.ip,
+            daemon_binding,
         }));
     }
-    let probe = runtime
-        .probe(&Placement::new(&namespace), &id)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "environment runtime is unavailable",
-            )
-        })?;
+    let probe = runtime.probe(&placement, &id).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "environment runtime is unavailable",
+        )
+    })?;
     if !runtime_is_current(&pod_name, &pod_ip, &probe) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -302,7 +276,47 @@ async fn resolve_running_target_inner(
         namespace,
         pod_name,
         pod_ip,
+        daemon_binding,
     }))
+}
+
+/// Resolves a direct warm-Pod's live `MemberFacts`, reusing a freshly attested
+/// cache entry when it matches `(env_id, pod_uid, pod_ip)` to avoid a live
+/// kube-apiserver `GET Pod` on every Exec, and failing closed to live
+/// `observe_member` on any cache miss or mismatch.
+async fn resolve_direct_member(
+    runtime: &dyn crate::runtime::RuntimeObservations,
+    placement: &Placement,
+    env_id: &str,
+    pod_name: &str,
+    pod_uid: &str,
+    pod_ip: &str,
+) -> Result<crate::runtime::MemberFacts, (StatusCode, &'static str)> {
+    if let Some(cached) = runtime.cached_member(placement, pod_name)
+        && direct_member_is_current(env_id, pod_uid, pod_ip, &cached)
+    {
+        return Ok(cached);
+    }
+    let member = runtime
+        .observe_member(placement, pod_name)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "environment runtime is unavailable",
+            )
+        })?
+        .ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "environment runtime is not current",
+        ))?;
+    if !direct_member_is_current(env_id, pod_uid, pod_ip, &member) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "environment runtime is not current",
+        ));
+    }
+    Ok(member)
 }
 
 /// The host environment's daemon, as its host last reported it: running,
@@ -654,5 +668,171 @@ mod tests {
             "10.244.0.12",
             &wrong_sa
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_direct_member_reuses_valid_cache_and_falls_back_on_mismatch() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CachedTestObservations {
+            cached: Option<crate::runtime::MemberFacts>,
+            live: Option<crate::runtime::MemberFacts>,
+            observe_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::runtime::RuntimeObservations for CachedTestObservations {
+            async fn observe(
+                &self,
+                _: &crate::runtime::ClaimRef,
+            ) -> anyhow::Result<crate::runtime::RuntimeObservation> {
+                anyhow::bail!("unused")
+            }
+            async fn observe_member(
+                &self,
+                _: &Placement,
+                _: &str,
+            ) -> anyhow::Result<Option<crate::runtime::MemberFacts>> {
+                self.observe_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.live.clone())
+            }
+            fn cached_member(&self, _: &Placement, _: &str) -> Option<crate::runtime::MemberFacts> {
+                self.cached.clone()
+            }
+            async fn current_member_facts(
+                &self,
+                _: &Placement,
+                _: &str,
+            ) -> anyhow::Result<crate::runtime::MemberFacts> {
+                anyhow::bail!("unused")
+            }
+            async fn workspace_volume(
+                &self,
+                _: &Placement,
+                _: &crate::runtime::VolumeRef,
+            ) -> anyhow::Result<crate::runtime::WorkspaceVolume> {
+                anyhow::bail!("unused")
+            }
+            async fn wait_member_change(
+                &self,
+                _: &Placement,
+                _: &crate::runtime::RuntimeObservation,
+                _: std::time::Duration,
+                _: std::time::Duration,
+            ) {
+            }
+            async fn wait_claim_change(
+                &self,
+                _: &Placement,
+                _: &crate::runtime::RuntimeObservation,
+                _: std::time::Duration,
+            ) {
+            }
+            async fn wait_runtime_identity(
+                &self,
+                _: &crate::runtime::ClaimRef,
+                _: &crate::runtime::VerifiedChain,
+                _: std::time::Duration,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn repin_daemon_image(
+                &self,
+                _: &Placement,
+                _: &str,
+                _: &str,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn mark_vm_state_existing(
+                &self,
+                _: &Placement,
+                _: &crate::runtime::RuntimeFacts,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn set_vm_restore_generation(
+                &self,
+                _: &Placement,
+                _: &str,
+                _: Option<u64>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn delete_refused_member(
+                &self,
+                _: &Placement,
+                _: &crate::runtime::Incarnation,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn volume_created_at(
+                &self,
+                _: &Placement,
+                _: &crate::runtime::RuntimeProbe,
+            ) -> anyhow::Result<Option<k8s_openapi::jiff::Timestamp>> {
+                Ok(None)
+            }
+        }
+
+        let valid_facts = |uid: &str, ip: &str| {
+            let mut labels = BTreeMap::new();
+            labels.insert(crate::sandbox::LABEL_ENV_ID.into(), "env-1".into());
+            labels.insert(
+                crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+                "cw-pool-standard".into(),
+            );
+            crate::runtime::MemberFacts {
+                name: Some("cw-dpool-pod-1".into()),
+                namespace: Some("sandboxes".into()),
+                uid: Some(uid.into()),
+                terminating: false,
+                service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.into()),
+                controllers: Vec::new(),
+                labels,
+                annotations: BTreeMap::new(),
+                has_spec: false,
+                volumes: Vec::new(),
+                containers: Vec::new(),
+                init_containers: Vec::new(),
+                image_ids: Vec::new(),
+                ip: ip.into(),
+                ips: vec![ip.into()],
+                phase: Some("Running".into()),
+                node_name: None,
+                spec_json: serde_json::Value::Null,
+            }
+        };
+
+        let placement = Placement::new("sandboxes");
+        let uid = "10000000-0000-0000-0000-000000000001";
+        let ip = "10.244.0.12";
+
+        // 1. Fresh matching cached entry avoids live observe_member completely.
+        let rt_hit = CachedTestObservations {
+            cached: Some(valid_facts(uid, ip)),
+            live: None,
+            observe_calls: AtomicUsize::new(0),
+        };
+        let resolved =
+            resolve_direct_member(&rt_hit, &placement, "env-1", "cw-dpool-pod-1", uid, ip)
+                .await
+                .expect("cached attested member must resolve");
+        assert_eq!(resolved.ip, ip);
+        assert_eq!(rt_hit.observe_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Stale/mismatched cached entry fails closed to live observe_member.
+        let rt_stale = CachedTestObservations {
+            cached: Some(valid_facts("99999999-0000-0000-0000-000000000009", ip)),
+            live: Some(valid_facts(uid, ip)),
+            observe_calls: AtomicUsize::new(0),
+        };
+        let resolved =
+            resolve_direct_member(&rt_stale, &placement, "env-1", "cw-dpool-pod-1", uid, ip)
+                .await
+                .expect("mismatch must fall back to live observe_member");
+        assert_eq!(resolved.uid.as_deref(), Some(uid));
+        assert_eq!(rt_stale.observe_calls.load(Ordering::SeqCst), 1);
     }
 }

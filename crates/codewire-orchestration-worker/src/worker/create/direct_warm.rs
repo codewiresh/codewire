@@ -754,6 +754,11 @@ async fn commit_binding_and_prove(
     };
     let host_keys = RecordedHostKeys(&ctx.pool);
     let gateway_started = std::time::Instant::now();
+    // Overlap the direct daemon readiness probe with SSH access proof so
+    // `GetCapabilities` + `GetHealth` complete as soon as the woken guest
+    // daemon finishes binding instead of paying a serial gRPC connect after
+    // `access_ready`. Dropped (and aborted) automatically if proof fails.
+    let daemon_read = DirectDaemonRead::spawn(&ctx.sandbox_cfg.session_secret, env_id, slot);
     let (proven_pod_uid, post_bind_access) = authority
         .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
             let prove_fut = prove_direct_warm_access(
@@ -768,7 +773,6 @@ async fn commit_binding_and_prove(
         })
         .await?;
     let gateway_elapsed = gateway_started.elapsed();
-    let daemon_read = DirectDaemonRead::spawn(&ctx.sandbox_cfg.session_secret, env_id, slot);
     Ok((
         proven_pod_uid,
         gateway_elapsed,

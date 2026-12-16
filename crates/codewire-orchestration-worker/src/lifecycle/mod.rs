@@ -126,6 +126,11 @@ pub trait LifecycleStore {
         &self,
         env_id: &str,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+    fn request_destroy(
+        &self,
+        env_id: &str,
+        from_state: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
     fn mark_ttl_warning_sent(
         &self,
         env_id: &str,
@@ -512,6 +517,18 @@ impl<S: LifecycleStore> Service<S> {
             .clear_deletion_grace(env_id)
             .await
             .map_err(|e| anyhow::anyhow!("clear deletion grace: {e:#}"))
+    }
+
+    /// Atomically clears deletion grace metadata, transitions `from_state` ->
+    /// `destroying`, sets `desired_state = 'destroyed'`, closes open billing
+    /// sessions, and records the lifecycle logs and journal in one transaction.
+    /// Returns `Ok(false)` when the environment is protected or no longer in
+    /// `from_state`.
+    pub async fn request_destroy(&self, env_id: &str, from_state: &str) -> anyhow::Result<bool> {
+        self.store
+            .request_destroy(env_id, from_state)
+            .await
+            .map_err(|e| anyhow::anyhow!("request destroy ({from_state} -> destroying): {e:#}"))
     }
 
     pub async fn mark_ttl_warning_sent(&self, env_id: &str) -> anyhow::Result<()> {
@@ -1274,6 +1291,65 @@ impl LifecycleStore for PgLifecycleStore {
         Ok(())
     }
 
+    async fn request_destroy(&self, env_id: &str, from_state: &str) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(authority) = &self.authority {
+            authority.lock_transaction(&mut tx).await?;
+        }
+        let tag = sqlx::query(
+            r#"UPDATE environments
+                  SET deletion_requested_at = NULL,
+                      deletion_requested_by = NULL,
+                      deletion_grace_until = NULL,
+                      state = 'destroying',
+                      desired_state = 'destroyed',
+                      state_changed_at = NOW()
+                WHERE id = $1
+                  AND state = $2
+                  AND NOT protected"#,
+        )
+        .bind(env_id)
+        .bind(from_state)
+        .execute(&mut *tx)
+        .await?;
+        if tag.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        Self::close_open_billing_sessions(&mut tx, env_id).await?;
+        Self::append_log_and_journal(
+            &mut tx,
+            env_id,
+            LogEntry {
+                phase: "lifecycle_transition",
+                status: "completed",
+                message: format!("state transition {from_state} -> destroying"),
+                metadata: serde_json::json!({
+                    "kind": "state_transition",
+                    "from": from_state,
+                    "to": "destroying",
+                }),
+            },
+        )
+        .await?;
+        Self::append_log_and_journal(
+            &mut tx,
+            env_id,
+            LogEntry {
+                phase: "lifecycle_intent",
+                status: "completed",
+                message: "desired state -> destroyed".into(),
+                metadata: serde_json::json!({
+                    "kind": "desired_state",
+                    "desired_state": "destroyed",
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn mark_ttl_warning_sent(&self, env_id: &str) -> anyhow::Result<()> {
         self.exec_logged(
             env_id,
@@ -1708,6 +1784,12 @@ mod tests {
         async fn clear_deletion_grace(&self, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
+        async fn request_destroy(&self, _: &str, from_state: &str) -> anyhow::Result<bool> {
+            let mut s = self.0.lock().unwrap();
+            s.calls
+                .push(format!("request_destroy:{from_state}->destroying"));
+            Ok(s.cas_result)
+        }
         async fn mark_ttl_warning_sent(&self, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
@@ -1989,5 +2071,19 @@ mod tests {
             format!("{err:#}").contains("transition starting->running"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn request_destroy_delegates_atomic_destroy_transition() {
+        let store = MockStore::new(true);
+        let svc = Service::new(store.clone());
+        assert!(svc.request_destroy("env-1", "running").await.unwrap());
+        assert_eq!(
+            store.calls(),
+            vec!["request_destroy:running->destroying".to_string()]
+        );
+
+        let rejected = Service::new(MockStore::new(false));
+        assert!(!rejected.request_destroy("env-1", "running").await.unwrap());
     }
 }
