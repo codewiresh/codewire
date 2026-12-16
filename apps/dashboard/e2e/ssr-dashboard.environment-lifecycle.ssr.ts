@@ -658,16 +658,14 @@ test.describe.serial("server-rendered environment lifecycle", () => {
     await resizeDialog.getByRole("button", { name: "Done", exact: true }).click();
     const [deferred] = await sql`SELECT state, cpu_millicores, memory_mb FROM environments WHERE id = ${environmentId}`;
     expect(deferred).toMatchObject({ state: "stopped", cpu_millicores: 2000, memory_mb: 4096 });
-    await expect(page.locator("[data-sandbox-resources]")).toHaveCount(3);
-    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["2 vCPU · 4 GiB · 120 GiB", "2 vCPU · 4 GiB · 120 GiB", "2 vCPU · 4 GiB · 120 GiB"], { timeout: 30_000 });
+    await expect(page.locator("[data-sandbox-resources]")).toHaveCount(1);
+    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["2 vCPU · 4 GiB · 120 GiB"], { timeout: 30_000 });
     await page.goto(`/${slug}/`);
     row = page.locator("tr", { hasText: environmentName }).first();
     await expect(row.locator(".cw-status")).toContainText("stopped");
     await expect(row.locator(".cw-sandbox-lifetime time")).toHaveAttribute("datetime", await sourceDeletionDeadline());
 
-    await openRowActions(row);
-    await row.getByRole("button", { name: "Secrets and credentials", exact: true }).click();
-    await row.getByRole("link", { name: "Edit secrets and credentials", exact: true }).click();
+    await page.goto(`/${slug}/?sources=${environmentId}`);
     const sourceEditor = page.getByRole("dialog", { name: "Edit Sandbox sources", exact: true });
     await expect(sourceEditor).toBeVisible();
     await expect(sourceEditor.getByLabel("Secret project", { exact: true })).toHaveValue(secretProjectId);

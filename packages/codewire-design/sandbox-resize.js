@@ -80,7 +80,7 @@
     const done = dialog.querySelector("[data-resize-done]");
     const reviewButton = dialog.querySelector("[data-resize-review]");
     const applyButton = dialog.querySelector("[data-resize-apply]");
-    if (!planForm || !applyForm || !content || !review || !status || !observeButton || !inputs || !consents || !opener
+    if (!planForm || !applyForm || !content || !review || !status || !observeButton || !inputs || !consents
       || !back || !cancel || !done || !reviewButton || !applyButton) return;
     let plan = null;
     let attempt = null;
@@ -107,10 +107,12 @@
       detail: { environmentId: environment, locked: locked() },
     }));
     function controls() {
-      opener.hidden = false;
-      // Recovery must remain inspectable even when lifecycle mutation is
-      // locked or the last readiness observation is unavailable.
-      opener.disabled = !locked() && !eligible;
+      if (opener) {
+        opener.hidden = false;
+        // Recovery must remain inspectable even when lifecycle mutation is
+        // locked or the last readiness observation is unavailable.
+        opener.disabled = !locked() && !eligible;
+      }
       inputs.disabled = !eligible || !!busy || locked();
       consents.disabled = !eligible || !!busy || locked() || plan === null;
       content.inert = !!busy;

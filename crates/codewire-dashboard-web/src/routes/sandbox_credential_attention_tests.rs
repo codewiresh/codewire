@@ -269,17 +269,12 @@ fn count(calls: &[String], operation: &str) -> usize {
 #[tokio::test]
 async fn sandbox_row_and_page_name_the_capability_that_needs_reconnect() {
     let [(list, list_calls), (page, page_calls)] = render("reconnect").await;
-    for html in [&list, &page] {
-        // Only the refresh-failed Codex credential: the Anthropic key is healthy.
-        assert_eq!(html.matches(NOTICE).count(), 1);
-        assert_eq!(html.matches("needs Reconnect").count(), 1);
-        assert!(!html.contains("needs replacing"));
-        assert!(!html.contains(CANARY));
-    }
-    assert!(list.contains(&format!("<dt>Needs attention</dt><dd>{NOTICE}</dd>")));
-    // The viewer's own profile reads by name, not its storage reference.
-    assert!(list.contains("<dt>Credential profile</dt><dd>work · revision"));
-    // The workspace names it in a notice under its header.
+    // The workspace names the refresh-failed Codex credential in a notice under its header.
+    assert_eq!(page.matches(NOTICE).count(), 1);
+    assert_eq!(page.matches("needs Reconnect").count(), 1);
+    assert!(!page.contains("needs replacing"));
+    assert!(!page.contains(CANARY));
+    assert!(!list.contains(CANARY));
     assert!(page.contains(&format!(
         "<h2 id=\"sandbox-attention-title\">Needs attention</h2>{NOTICE}</section>"
     )));
@@ -367,7 +362,6 @@ async fn one_rows_fragment_is_the_lists_row_or_204() {
         "{row}"
     );
     assert_eq!(row.matches("<tr").count(), 1, "{row}");
-    assert_eq!(row.matches(NOTICE).count(), 1, "{row}");
     assert!(!row.contains(CANARY));
     let (_, list) = fetch("/synthetic/_fragments/sandboxes".to_owned()).await;
     // The same row, up to the indentation the list's include adds and the

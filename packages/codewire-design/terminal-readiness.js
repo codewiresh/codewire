@@ -681,6 +681,9 @@
     // observed resources at once, with no read to wait for.
     document.addEventListener("close", (event) => {
       if (event.target instanceof HTMLDialogElement && event.target.dataset.resizeEnhanced === "true" && lastObservation) {
+        if (event.target.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
         observe(lastObservation.available, lastObservation.value);
       }
     }, true);

@@ -47,7 +47,7 @@ fn sandbox_details_renders_mesh_network_attached_pending_revoked_detached_and_ev
         "<dt>Mesh Network</dt><dd data-sandbox-mesh-network>Not on a Mesh Network · <a class=\"cw-link-button\" href=\"/{}/networks/\">Mesh Networks</a></dd>",
         organization.slug
     );
-    assert_eq!(detached_html.matches(&detached_line).count(), 2);
+    assert_eq!(detached_html.matches(&detached_line).count(), 1);
 
     // Attached, joining, revoked, unspecified state, and every failure reason
     // match `cw info` wording verbatim.
@@ -116,8 +116,8 @@ fn sandbox_details_renders_mesh_network_attached_pending_revoked_detached_and_ev
         );
         assert_eq!(
             html.matches(&line).count(),
-            2,
-            "expected {line} in both details views"
+            1,
+            "expected {line} in the unified Info panel"
         );
     }
 

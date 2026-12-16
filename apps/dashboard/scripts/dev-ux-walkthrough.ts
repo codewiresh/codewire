@@ -322,7 +322,7 @@ async function rowMenu(walk: Page, slug: string, name: string): Promise<void> {
     }],
     ["dialog-items", async () => {
       const panel = menu.locator(".cw-menu-panel");
-      for (const item of ["Secrets and credentials", "Resize", "Delete"]) {
+      for (const item of ["Edit", "Resize", "Delete"]) {
         await expect(panel.getByRole("button", { name: item, exact: true })).toHaveAttribute("aria-haspopup", "dialog");
       }
       await expect(panel.locator("details.cw-disclosure:not([data-inventory-stop-fallback])")).toHaveCount(0);
@@ -1815,7 +1815,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
   await stage("resize-dismissal", async () => {
     // The detail page shows the exact resources and the scheduled deletion
     // that Delete after = 1h requested.
-    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["1 vCPU · 2 GiB · 10 GiB", "1 vCPU · 2 GiB · 10 GiB", "1 vCPU · 2 GiB · 10 GiB"]);
+    await expect(page.locator("[data-sandbox-resources]")).toHaveText(["1 vCPU · 2 GiB · 10 GiB"]);
     const deadline = Date.parse((await page.locator("[data-sandbox-lifetime] time").getAttribute("datetime")) ?? "");
     expect(deadline).toBeGreaterThan(Date.now());
     expect(deadline).toBeLessThanOrEqual(Date.now() + 65 * 60_000);

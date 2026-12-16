@@ -379,11 +379,14 @@ test("the header keeps its actions on one line and the selected tab carries the 
   await openFixture(page);
   await expect(page.getByRole("tab")).toHaveCount(3);
   const actions = [
-    page.getByRole("button", { name: "Ports", exact: true }),
-    page.getByRole("button", { name: "Stop", exact: true }),
+    page.getByRole("button", { name: "Edit", exact: true }),
+    page.getByRole("button", { name: "Suspend", exact: true }),
     page.locator("[data-sandbox-menu] > summary"),
   ];
-  const title = [page.getByRole("heading", { level: 1 }), page.locator("[data-sandbox-state]")];
+  const title = [
+    page.getByRole("heading", { level: 1 }),
+    page.locator("[data-sandbox-state]"),
+  ];
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width > 1024 ? 900 : 844 });
     // Actions share one centre line; on a desktop the name and state share it too.
@@ -449,16 +452,16 @@ test("More actions lists Open in VS Code, marked as opening outside the page, wi
   await expect(menu.getByRole("link", { name: "Audit log", exact: true })).toHaveAttribute("href", "sandbox-audit.html");
   const items = menu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
   await expect(items).toHaveText([
-    "Edit",
+    "Edit(ports, network, size, etc.)",
     "Open in VS Code",
     "Audit log",
     "Suspend",
     "Hibernate",
+    "Stop",
+    "Snapshots",
     "Save checkpoint…",
     "Restore checkpoint…",
     "Fork",
-    "Snapshots",
-    "Resize",
     "Delete",
   ]);
 });
@@ -3444,7 +3447,7 @@ test("inventory retains usable Actions at each responsive breakpoint and quick s
   await expect(search).not.toBeVisible();
 });
 
-test("inventory Resize opens a dialog from the row menu, guards edits and returns focus without mutation", async ({ page }) => {
+test("inventory row menu opens a dialog, guards edits and returns focus without mutation", async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
   let mutations = 0;
@@ -3452,22 +3455,22 @@ test("inventory Resize opens a dialog from the row menu, guards edits and return
   await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
   const row = page.locator("#quiet-mesa");
   const actions = row.locator(".cw-row-menu");
-  const opener = actions.getByRole("button", { name: "Resize", exact: true });
-  const resize = page.getByRole("dialog", { name: "Resize quiet-mesa", exact: true });
-  const cpu = resize.getByLabel("CPU", { exact: true });
+  const opener = actions.getByRole("button", { name: "Save checkpoint…", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Save checkpoint of quiet-mesa", exact: true });
+  const checkpointName = dialog.getByLabel("Checkpoint name", { exact: true });
   // A menu of plain items: nothing in it is a disclosure with its own marker.
   await actions.locator(":scope > summary").click();
   await expect(actions.locator(".cw-menu-panel details")).toHaveCount(1); // the no-script Stop fallback only
   await opener.click();
-  await expect(resize).toBeVisible();
-  await cpu.selectOption("8000");
-  // An edited resize asks before it is thrown away.
+  await expect(dialog).toBeVisible();
+  await checkpointName.fill("before-refactor");
+  // An edited form asks before it is thrown away.
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Keep editing", exact: true }).click();
-  await expect(cpu).toHaveValue("8000");
+  await expect(checkpointName).toHaveValue("before-refactor");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Discard changes", exact: true }).click();
-  await expect(resize).not.toBeVisible();
+  await expect(dialog).not.toBeVisible();
   await expect(opener).toBeFocused();
   await expect(actions).toHaveJSProperty("open", true);
   await page.keyboard.press("Escape");
@@ -3475,7 +3478,7 @@ test("inventory Resize opens a dialog from the row menu, guards edits and return
   await expect(actions.locator(":scope > summary")).toBeFocused();
   await actions.locator(":scope > summary").click();
   await opener.click();
-  await expect(cpu).toHaveValue("4000");
+  await expect(checkpointName).toHaveValue("quiet-mesa-checkpoint");
   expect(mutations).toBe(0);
 });
 
@@ -3560,8 +3563,7 @@ test("Sandbox Resize keeps a no-JavaScript form that scripts never draw", async 
     const page = await context.newPage();
     let posts = 0;
     page.on("request", (request) => { if (request.method() === "POST") posts += 1; });
-    await page.goto(`${origin}/reference/fixtures/terminal-tabs.html`);
-    await page.locator("[data-sandbox-menu] > summary").click();
+    await page.goto(`${origin}/reference/fixtures/sandbox-resize.html`);
     const fallback = page.locator("details[data-sandbox-resize]");
     await fallback.locator(":scope > summary").click();
     await expect(fallback.getByLabel("CPU", { exact: true })).toBeVisible();
@@ -3571,20 +3573,21 @@ test("Sandbox Resize keeps a no-JavaScript form that scripts never draw", async 
   } finally { await context.close(); }
   const scripted = await browser.newPage();
   try {
-    await scripted.goto(`${origin}/reference/fixtures/terminal-tabs.html`);
-    const menu = scripted.locator("[data-sandbox-menu]");
-    await menu.locator(":scope > summary").click();
-    await expect(menu.getByRole("button", { name: "Resize", exact: true })).toBeVisible();
+    await scripted.goto(`${origin}/reference/fixtures/sandbox-resize.html`);
+    await expect(scripted.getByRole("button", { name: "Resize", exact: true })).toBeVisible();
     await expect(scripted.locator("details[data-sandbox-resize]")).toHaveCount(0);
   } finally { await scripted.close(); }
 });
 
-test("Sandbox info card opens on title hover or focus and matches the More actions menu without uppercase heading", { tag: "@mobile" }, async ({ page }) => {
+test("unified Info panel opens from title or Info button with safe-triangle hover and standardized More actions menu", { tag: "@mobile" }, async ({ page }) => {
   await transport(page);
   await openFixture(page);
   const titleTrigger = page.locator(".cw-workspace-title h1 > button.cw-workspace-title-trigger");
+  const infoTrigger = page.locator("[data-sandbox-info-trigger]");
   const card = page.locator("#sandbox-details-card");
   const expectedTerms = [
+    "Privacy",
+    "Region",
     "Preset",
     "Resources",
     "Credential profile",
@@ -3597,6 +3600,8 @@ test("Sandbox info card opens on title hover or focus and matches the More actio
     "ID",
   ];
   const expectedValues = [
+    "Private",
+    "EU-WEST",
     "Custom",
     "1 vCPU · 2 GiB · 10 GiB",
     "Work",
@@ -3609,15 +3614,31 @@ test("Sandbox info card opens on title hover or focus and matches the More actio
     "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
   ];
 
-  // Neither copy renders the old uppercase Sandbox heading.
+  // Header metadata is collapsed into the Info panel rather than scattered across the title bar.
+  await expect(page.locator(".cw-workspace-title .cw-visibility-pill")).toHaveCount(0);
+  await expect(page.locator(".cw-workspace-title .cw-workspace-resources")).toHaveCount(0);
   await expect(page.locator(".cw-workspace-details .cw-menu-heading")).toHaveCount(0);
   await expect(page.locator("#sandbox-details-title")).toHaveCount(0);
 
-  // Opening via title hover (desktop) or tap (mobile) displays the full info card within the viewport.
+  // Opening via title hover (desktop) or tap (mobile) displays metadata at the top of the unified Info panel.
   await expect(card).toBeHidden();
-  if ((page.viewportSize()?.width ?? 0) > 672) await titleTrigger.hover();
-  else await titleTrigger.tap();
-  await expect(card).toBeVisible();
+  if ((page.viewportSize()?.width ?? 0) > 672) {
+    await titleTrigger.hover();
+    await expect(card).toBeVisible();
+    // Safe-triangle hover: moving diagonally across the gap toward the far corner of the panel keeps it open.
+    const triggerBox = (await titleTrigger.boundingBox())!;
+    const cardBox = (await card.boundingBox())!;
+    const midX = Math.round(triggerBox.x + triggerBox.width * 0.5 + (cardBox.x + cardBox.width - (triggerBox.x + triggerBox.width * 0.5)) * 0.5);
+    const midY = Math.round((triggerBox.y + triggerBox.height + cardBox.y) / 2);
+    await page.mouse.move(midX, midY, { steps: 6 });
+    await page.waitForTimeout(180);
+    await expect(card).toBeVisible();
+    await page.mouse.move(Math.round(cardBox.x + cardBox.width - 16), Math.round(cardBox.y + 16), { steps: 4 });
+    await expect(card).toBeVisible();
+  } else {
+    await titleTrigger.tap();
+    await expect(card).toBeVisible();
+  }
   await expect(card.locator(".cw-workspace-details")).toHaveAttribute("aria-label", "Sandbox details");
   await expect(card.locator(".cw-workspace-details dt")).toHaveText(expectedTerms);
   await expect(card.locator(".cw-workspace-details dd")).toHaveText(expectedValues);
@@ -3630,7 +3651,17 @@ test("Sandbox info card opens on title hover or focus and matches the More actio
   await page.keyboard.press("Escape");
   await expect(card).toBeHidden();
 
-  // Keyboard focus from the Back link reaches the title trigger and reveals the info card.
+  // Clicking the info icon beside the Sandbox name pins the Info panel open; clicking again closes it.
+  await infoTrigger.click();
+  await expect(card).toBeVisible();
+  const infoBounds = await card.boundingBox();
+  expect(infoBounds).not.toBeNull();
+  expect(infoBounds!.x).toBeGreaterThanOrEqual(0);
+  expect(infoBounds!.x + infoBounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
+  await infoTrigger.click();
+  await expect(card).toBeHidden();
+
+  // Keyboard focus from the Back link reaches the title trigger and reveals the Info panel.
   await page.getByRole("link", { name: "Back to Sandboxes", exact: true }).focus();
   await page.keyboard.press("Tab");
   await expect(titleTrigger).toBeFocused();
@@ -3638,13 +3669,13 @@ test("Sandbox info card opens on title hover or focus and matches the More actio
   await page.keyboard.press("Escape");
   await expect(card).toBeHidden();
 
-  // The More actions menu shows the exact same details card without the uppercase heading.
+  // The standardized More actions menu holds actions only (no inline details wall, no top-level Resize).
   const menu = await openMenu(page, "More actions");
-  const menuDetails = menu.locator(".cw-workspace-details");
-  await expect(menuDetails).toBeVisible();
-  await expect(menuDetails).toHaveAttribute("aria-label", "Sandbox details");
-  await expect(menuDetails.locator("dt")).toHaveText(expectedTerms);
-  await expect(menuDetails.locator("dd")).toHaveText(expectedValues);
+  await expect(menu.locator(".cw-workspace-details")).toHaveCount(0);
+  await expect(menu.getByRole("button", { name: "Resize", exact: true })).toHaveCount(0);
+  for (const label of ["Edit", "Suspend", "Hibernate", "Stop", "Snapshots", "Save checkpoint…", "Restore checkpoint…", "Fork", "Delete"]) {
+    await expect(menu.getByRole("button", { name: label, exact: true })).toBeVisible();
+  }
 });
 
 test("inventory Stop retains its native fallback when refreshed metadata is invalid", async ({ page }) => {
@@ -3685,7 +3716,7 @@ test("live deletion metadata preserves nanoseconds, terminal and open confirmati
   await expect(lifetime.locator("time")).toHaveAttribute("datetime", state.detail.shutdownAt!);
   await expect(lifetime).toHaveText("01 Jan 1970, 00:00 UTC");
   await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
-  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await (await sandboxAction(page, "Stop")).click();
   const dialog = page.getByRole("dialog", { name: "Stop Fixture Sandbox?" });
   state.detail = { ...state.detail, shutdownAt: "2026-09-17T00:26:00.987654321Z" };
   await checkReadinessNow(page);
@@ -3735,12 +3766,12 @@ test("malformed or contradictory deletion metadata fails closed and retains last
     await checkReadinessNow(page);
     await expect(page.locator("[data-sandbox-observation-status]")).toContainText("unavailable");
     await expect(lifetime).toHaveText("17 Sep 2026, 00:26 UTC");
-    await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeDisabled();
+    await expect(await sandboxAction(page, "Stop")).toBeDisabled();
     // Re-establish a valid observation so every invalid case proves a fresh
     // transition, rather than merely inheriting the first unavailable result.
     state.detail = { ...state.detail, deletionState: "scheduled", shutdownAt: "2026-09-17T00:26:00.123456789Z" };
     await checkReadinessNow(page);
-    await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
+    await expect(await sandboxAction(page, "Stop")).toBeEnabled();
   }
   expect(state.launches).toBe(0);
   expect(state.stops).toBe(0);
@@ -3754,7 +3785,7 @@ test("live detail distinguishes pending desired state and preserves terminal and
   output(state.connections[0], "live-status-preserved-output\r\n");
   await expect(page.getByRole("tabpanel")).toContainText("live-status-preserved-output");
   const terminal = await page.locator("[data-terminal-root]").elementHandle();
-  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await (await sandboxAction(page, "Stop")).click();
   const dialog = page.getByRole("dialog", { name: "Stop Fixture Sandbox?" });
   await expect(dialog).toBeVisible();
   state.detail = { state: "running", desiredState: "stopped", tone: "success", lastEvent: "a moment ago",
@@ -3776,7 +3807,7 @@ test("live detail distinguishes pending desired state and preserves terminal and
     stopEligible: false, deleteEligible: true, pending: false };
   await checkReadinessNow(page);
   await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped");
-  await expect(page.getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+  await expect(page.locator('#sandbox-start-form button[data-sandbox-action="start"]')).toBeEnabled();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
   await expect(page.getByRole("button", { name: "New tab", exact: true })).toBeDisabled();
   expect(await terminal!.evaluate((node) => node.isConnected)).toBe(true);
@@ -3792,7 +3823,14 @@ test("live detail pauses stale actions and leaves an open Resize draft unchanged
   await openFixture(page);
   await pauseClock(page);
   await settleReadiness(page);
-  await (await sandboxAction(page, "Resize")).click();
+  await page.evaluate(() => {
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.dataset.dialogOpen = "sandbox-resize";
+    trigger.textContent = "Resize";
+    document.body.append(trigger);
+    trigger.click();
+  });
   const resize = page.getByRole("dialog", { name: "Resize Fixture Sandbox", exact: true });
   await resize.getByLabel("CPU", { exact: true }).selectOption("4000");
   state.statusAvailable = false;
@@ -3806,7 +3844,7 @@ test("live detail pauses stale actions and leaves an open Resize draft unchanged
     resources: "2 vCPU · 4 GiB · 20 GiB", cpuMillicores: 2000, memoryMib: 4096, diskGib: 20,
     startEligible: false, stopEligible: true, deleteEligible: true, deletionState: "unscheduled", shutdownAt: null, actionsAllowed: true, pending: false };
   await advance(page, 5000); // the failed read is retried 5 s later
-  await expect(page.locator("[data-sandbox-resources]")).toHaveText([state.detail.resources, state.detail.resources, state.detail.resources]);
+  await expect(page.locator("[data-sandbox-resources]")).toHaveText([state.detail.resources]);
   await expect(resize.getByLabel("CPU", { exact: true })).toHaveValue("4000");
   await expect(resize.getByRole("button", { name: "Review resize" })).toBeEnabled();
   // Closed, the dialog follows the Sandbox's current resources again.
@@ -3826,7 +3864,7 @@ test("displayed lifecycle state is not inferred from policy-gated terminal readi
   await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
   await expect(page.getByRole("button", { name: "Start", exact: true })).toBeHidden();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
-  await expect(await sandboxAction(page, "Resize")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Edit", exact: true })).toBeHidden();
   await expect(page.getByRole("button", { name: "New tab", exact: true })).toBeDisabled();
   expect(state.launches).toBe(0);
 });
@@ -5398,7 +5436,8 @@ test("in-place Stop shows centered Stopping… with zero duplicate banners and s
   });
   await gotoFixture(page);
   await settleReadiness(page);
-  await page.locator('[data-dialog-open="sandbox-stop"]').click();
+  const stopMenu = await openMenu(page, "More actions");
+  await stopMenu.locator('[data-dialog-open="sandbox-stop"]').click();
   await page.locator('#sandbox-stop [data-sandbox-action="stop"]').click();
 
   // In-flight: centered Stopping… immediately, zero "unavailable" or action banners.
@@ -7005,8 +7044,8 @@ test("Sandbox details Mesh Network line updates live across attachment states wi
   await settleStartup(page);
 
   const meshLines = page.locator("[data-sandbox-mesh-network]");
-  await expect(meshLines).toHaveCount(2);
-  await expect(meshLines).toHaveText(["team · attached", "team · attached"]);
+  await expect(meshLines).toHaveCount(1);
+  await expect(meshLines).toHaveText(["team · attached"]);
 
   const readsBefore = state.readinessReads;
   await page.waitForTimeout(300);
@@ -7026,7 +7065,7 @@ test("Sandbox details Mesh Network line updates live across attachment states wi
     await page.evaluate((envId) => {
       document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: envId } }));
     }, environment);
-    await expect(meshLines).toHaveText([label, label]);
+    await expect(meshLines).toHaveText([label]);
   }
 
   state.meshNetwork = null;
@@ -7035,7 +7074,6 @@ test("Sandbox details Mesh Network line updates live across attachment states wi
   }, environment);
   await expect(meshLines).toHaveText([
     "Not on a Mesh Network · Mesh Networks",
-    "Not on a Mesh Network · Mesh Networks",
   ]);
   await page.locator(".cw-workspace-title h1 > button.cw-workspace-title-trigger").click();
   const cardLink = page.locator("#sandbox-details-card [data-sandbox-mesh-network]").getByRole("link", { name: "Mesh Networks", exact: true });
@@ -7043,10 +7081,9 @@ test("Sandbox details Mesh Network line updates live across attachment states wi
   await expect(cardLink).toHaveAttribute("href", "/docs/agents/mesh");
   await page.keyboard.press("Escape");
 
-  await page.locator("[data-sandbox-menu] > summary").click();
-  const menuLink = page.locator("[data-sandbox-menu] [data-sandbox-mesh-network]").getByRole("link", { name: "Mesh Networks", exact: true });
-  await expect(menuLink).toBeVisible();
-  await expect(menuLink).toHaveAttribute("href", "/docs/agents/mesh");
+  await page.locator("[data-sandbox-info-trigger]").click();
+  await expect(cardLink).toBeVisible();
+  await expect(cardLink).toHaveAttribute("href", "/docs/agents/mesh");
 });
 
 test("More actions Edit stays enabled after readiness settles and hides when actionsAllowed is false", async ({ page }) => {

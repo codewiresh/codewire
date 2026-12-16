@@ -4323,15 +4323,14 @@ mod tests {
         assert!(!list.contains("millicores)"));
 
         let terminal = render_terminal(&organization, off_catalog);
-        // The Resize dialog and its no-script fallback render the same fields.
-        for form in ["resize", "resize-fallback"] {
-            assert!(terminal.contains(&format!(
-                "<label class=\"cw-label\" for=\"{form}-cpu\">CPU</label><select class=\"cw-select\" id=\"{form}-cpu\" name=\"cpu_millicores\" required><option value=\"750\" selected data-resize-current>750 millicores (current)</option><option value=\"1000\">1 vCPU</option>"
-            )));
-            assert!(terminal.contains(&format!(
-                "id=\"{form}-memory\" name=\"memory_mb\" required><option value=\"1536\" selected data-resize-current>1536 MiB (current)</option>"
-            )));
-        }
+        // The Resize dialog (embedded under Edit -> Resources) renders the same fields.
+        let form = "resize";
+        assert!(terminal.contains(&format!(
+            "<label class=\"cw-label\" for=\"{form}-cpu\">CPU</label><select class=\"cw-select\" id=\"{form}-cpu\" name=\"cpu_millicores\" required><option value=\"750\" selected data-resize-current>750 millicores (current)</option><option value=\"1000\">1 vCPU</option>"
+        )));
+        assert!(terminal.contains(&format!(
+            "id=\"{form}-memory\" name=\"memory_mb\" required><option value=\"1536\" selected data-resize-current>1536 MiB (current)</option>"
+        )));
         assert!(!terminal.contains("millicores)"));
         // One footer submits each step's form; no text Close duplicates
         // Cancel or Done. Only controllers from v2 reveal Apply in that footer,
@@ -4560,7 +4559,6 @@ mod tests {
     fn resize_waits_for_setup_and_says_why_without_script() {
         const READY: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
         const SETUP: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
-        const NOTE: &str = "Resize is available when setup finishes.";
         let organization = test_organization();
         let ready = resize_test_row(READY, 1_000, 2_048);
         let setup = crate::view::EnvironmentRow {
@@ -4589,32 +4587,17 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert_eq!(list.matches(">Resize</button>").count(), 1);
+        assert_eq!(list.matches(">Resize</button>").count(), 0);
         assert!(list.contains(&format!("id=\"resize-{READY}-cpu\"")));
         assert!(!list.contains(&format!("id=\"resize-{SETUP}-cpu\"")));
-        assert_eq!(
-            list.matches(&format!("<p class=\"cw-row-menu-note\">{NOTE}</p>"))
-                .count(),
-            1
-        );
 
         let waiting = render_terminal(&organization, setup);
-        assert!(waiting.contains(&format!(
-            "<p class=\"cw-row-menu-note\" id=\"sandbox-resize-setup-note\" data-resize-setup-note>{NOTE}</p>"
-        )));
-        assert!(waiting.contains(
-            "data-resize-open aria-describedby=\"sandbox-resize-setup-note\" hidden>Resize</button>"
-        ));
-        assert!(waiting.contains(
-            "data-sandbox-action=\"resize\" data-sandbox-confirm disabled aria-describedby=\"sandbox-resize-setup-note\">Review resize</button>"
-        ));
+        assert!(!waiting.contains(">Resize</button>"));
+        assert!(waiting.contains("data-resize-review>Review resize</button>"));
 
         let offered = render_terminal(&organization, ready);
-        assert!(offered.contains(&format!("data-resize-setup-note hidden>{NOTE}</p>")));
-        assert!(!offered.contains("aria-describedby=\"sandbox-resize-setup-note\""));
-        assert!(offered.contains(
-            "data-sandbox-action=\"resize\" data-sandbox-confirm>Review resize</button>"
-        ));
+        assert!(!offered.contains(">Resize</button>"));
+        assert!(offered.contains("data-resize-review>Review resize</button>"));
         // Only the readiness v4 and Resize v3 controllers keep this reason
         // and the Resize button in step. A cached older script would leave
         // the reason stale beside an enabled Resize, so both URLs moved.
@@ -4787,13 +4770,25 @@ mod tests {
         }
         let running = sandbox(RUNNING);
         for action in [
+            ">Open Sandbox</a>",
+            "<span>Edit</span><span class=\"cw-menu-meta\" aria-hidden=\"true\">(ports, network, size, etc.)</span>",
+            "<span>Open in VS Code</span>",
+            ">Audit log</a>",
             ">Stop</button>",
-            ">Resize</button>",
-            ">Ports</a>",
-            ">Terminal</a>",
             ">Delete</button>",
         ] {
             assert!(running.contains(action), "a running Sandbox lacks {action}");
+        }
+        for removed in [
+            "Secrets and credentials",
+            ">Ports</button>",
+            ">Resize</button>",
+            ">Terminal</a>",
+        ] {
+            assert!(
+                !running.contains(removed),
+                "standardized row menu should not scatter {removed} at top level"
+            );
         }
         let failed = sandbox(FAILED);
         assert!(failed.contains(">error</span>"));
@@ -4954,10 +4949,11 @@ mod tests {
         row.resources = "1 vCPU · 2 GiB · 10 GiB".into();
         row.last_event = "6m ago".into();
         let html = render_terminal(&organization, row.clone());
-        assert!(html.contains("<h1><button class=\"cw-workspace-title-trigger\" type=\"button\" popovertarget=\"sandbox-details-card\" popovertargetaction=\"show\" data-field-help-trigger>quiet-mesa</button></h1><div class=\"cw-field-help-popover cw-workspace-details-popover\" id=\"sandbox-details-card\" popover=\"auto\" data-field-help-popover>"));
+        assert!(html.contains("<h1><button class=\"cw-workspace-title-trigger\" type=\"button\" popovertarget=\"sandbox-details-card\" popovertargetaction=\"toggle\" data-field-help-trigger data-sandbox-info-trigger><span>quiet-mesa</span><svg class=\"cw-icon cw-workspace-info-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg#icon-info\"/></svg></button></h1><div class=\"cw-field-help-popover cw-workspace-details-popover\" id=\"sandbox-details-card\" popover=\"auto\" data-field-help-popover><section class=\"cw-metrics-panel\""));
         assert!(html.contains("<span class=\"cw-status cw-status--pill\" data-sandbox-state data-tone=\"success\">running</span>"));
-        assert!(html.contains("<button class=\"cw-visibility-pill\" type=\"button\" data-dialog-open=\"sandbox-ports\" data-open-workspace-detail=\"privacy\""));
-        assert!(html.contains("<span class=\"cw-workspace-resources\" data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span>"));
+        assert!(!html.contains("cw-visibility-pill"));
+        assert!(!html.contains("cw-workspace-specs"));
+        assert!(html.contains("<span data-sandbox-resources>1 vCPU · 2 GiB · 10 GiB</span>"));
         assert!(!html.contains("sandbox-details-title"));
         assert!(!html.contains(">Sandbox</h2>"));
         assert_eq!(
@@ -4965,10 +4961,10 @@ mod tests {
                 "<section class=\"cw-workspace-details\" aria-label=\"Sandbox details\"><dl>"
             )
             .count(),
-            2
+            1
         );
         assert!(html.contains("<dt>Last event</dt><dd data-sandbox-last-event>6m ago</dd>"));
-        assert!(html.contains("<dt>Privacy</dt><dd>Private</dd>"));
+        assert!(html.contains("<dt>Privacy</dt><dd><button class=\"cw-link-button\" type=\"button\" data-dialog-open=\"sandbox-ports\" data-open-workspace-detail=\"privacy\""));
         assert!(html.contains(&format!("href=\"vscode://vscode-remote/ssh-remote+cw-cloud-{ID}/workspace\" data-sandbox-action=\"connect\"><span>Open in VS Code</span><svg class=\"cw-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg#icon-external\"/></svg></a>")));
         for (state, label) in [
             ("unscheduled", "off"),
@@ -5044,7 +5040,7 @@ mod tests {
             "<dt>Secrets</dt><dd>None</dd>",
             "<dt>Network policy</dt><dd data-sandbox-network-policy>None</dd>",
         ] {
-            assert_eq!(bare_html.matches(expected).count(), 2, "missing {expected}");
+            assert_eq!(bare_html.matches(expected).count(), 1, "missing {expected}");
         }
 
         // Bound profile, secret project + personal + organization secrets, and custom network policy.
@@ -5091,11 +5087,11 @@ mod tests {
                 "<section class=\"cw-workspace-details\" aria-label=\"Sandbox details\"><dl>"
             )
             .count(),
-            2
+            1
         );
         for expected in [
             "<dt>Preset</dt><dd>Rust</dd>",
-            "<dt>Resources</dt><dd data-sandbox-resources>2 vCPU · 4 GiB · 20 GiB</dd>",
+            "<dt>Resources</dt><dd><span data-sandbox-resources>2 vCPU · 4 GiB · 20 GiB</span>",
             "<dt>Credential profile</dt><dd>Work</dd>",
             "<dt>Secrets</dt><dd>backend-api · Personal · Organization</dd>",
             "<dt>Network policy</dt><dd data-sandbox-network-policy>docs-and-crates</dd>",
@@ -5105,8 +5101,8 @@ mod tests {
         ] {
             assert_eq!(
                 html.matches(expected).count(),
-                2,
-                "expected 2 copies of {expected}"
+                1,
+                "expected 1 copy of {expected} in the unified Info panel"
             );
         }
     }

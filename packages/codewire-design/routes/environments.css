@@ -40,6 +40,7 @@
 .cw-sandbox-event-time { margin-top: var(--space-0-5); color: var(--fg-tertiary); font-size: var(--text-small); }
 .cw-environment-table .cw-status > span { width: var(--icon-size-sm); text-align: center; }
 .cw-row-menu { display: inline-block; }
+.cw-row-menu > .cw-menu-panel { width: min(var(--control-width), calc(100vw - var(--space-8))); }
 /* A click anywhere on a row opens its Sandbox: the name link's hit area
    covers the row, and the row's menu cell sits above it. */
 .cw-sandbox-table tbody tr { position: relative; }

@@ -1123,15 +1123,9 @@ mod tests {
                 "<p role=\"status\" data-terminal-empty>",
                 "data-terminal-loading-spinner",
                 "<button class=\"cw-button cw-button--outline cw-button--small\" type=\"button\" data-terminal-retry hidden>Retry</button>",
-                "id=\"sandbox-resize-setup-note\" data-resize-setup-note",
             ] {
                 assert!(html.contains(marker), "missing {marker}");
             }
-            assert!(
-                html.contains("Resize is available when setup finishes.")
-                    || html.contains("view.i18n.t(\"sandbox.resize.setup_note\")"),
-                "missing resize setup note"
-            );
             assert_eq!(
                 crate::i18n::I18n::default().t("sandbox.resize.setup_note"),
                 "Resize is available when setup finishes."

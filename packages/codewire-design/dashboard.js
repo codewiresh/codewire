@@ -116,11 +116,15 @@ function cwT(key) {
   };
   // Help triggers need no id: remember each open help's trigger by reference.
   const fieldHelpTriggers = new WeakMap();
+  const fieldHelpPinned = new WeakSet();
+  const fieldHelpExitPoints = new WeakMap();
   const positionFieldHelp = (trigger, help) => {
     const bounds = trigger.getBoundingClientRect();
     const measured = help.matches(":popover-open") ? help.getBoundingClientRect().width : 0;
     const width = measured > 0 ? measured : Math.min(288, window.innerWidth - 16);
-    help.style.left = `${Math.max(8, Math.min(bounds.left, window.innerWidth - width - 8))}px`;
+    const alignEnd = trigger.dataset.popoverAlign === "end";
+    const idealLeft = alignEnd ? bounds.right - width : bounds.left;
+    help.style.left = `${Math.max(8, Math.min(idealLeft, window.innerWidth - width - 8))}px`;
     help.style.top = `${bounds.bottom + 8}px`;
     if (help.matches(":popover-open")) {
       const height = help.getBoundingClientRect().height;
@@ -132,19 +136,59 @@ function cwT(key) {
   const showFieldHelp = (trigger) => {
     const help = fieldHelp(trigger);
     if (!help || typeof help.showPopover !== "function") return;
+    window.clearTimeout(fieldHelpHideTimer);
+    fieldHelpExitPoints.delete(help);
     fieldHelpTriggers.set(help, trigger);
     positionFieldHelp(trigger, help);
     if (!help.matches(":popover-open")) help.showPopover();
     positionFieldHelp(trigger, help);
   };
+  const cross2d = (p1, p2, p3) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+  const pointInTriangle = (pt, v1, v2, v3) => {
+    const d1 = cross2d(pt, v1, v2);
+    const d2 = cross2d(pt, v2, v3);
+    const d3 = cross2d(pt, v3, v1);
+    return !(((d1 < 0) || (d2 < 0) || (d3 < 0)) && ((d1 > 0) || (d2 > 0) || (d3 > 0)));
+  };
+  const pointInSafeCone = (pt, exit, rect) => {
+    const pad = 12;
+    const left = rect.left - pad;
+    const right = rect.right + pad;
+    const top = rect.top - pad;
+    const bottom = rect.bottom + pad;
+    if (pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom) return true;
+    const tl = { x: left, y: top };
+    const tr = { x: right, y: top };
+    const bl = { x: left, y: bottom };
+    const br = { x: right, y: bottom };
+    if (exit.y <= top && pointInTriangle(pt, exit, tl, tr)) return true;
+    if (exit.y >= bottom && pointInTriangle(pt, exit, bl, br)) return true;
+    if (exit.x <= left && pointInTriangle(pt, exit, tl, bl)) return true;
+    if (exit.x >= right && pointInTriangle(pt, exit, tr, br)) return true;
+    return false;
+  };
   let fieldHelpHideTimer;
-  const hideFieldHelpAfterPointerExit = (help) => {
+  const scheduleFieldHelpHide = (help, delayMs = 160) => {
     window.clearTimeout(fieldHelpHideTimer);
     fieldHelpHideTimer = window.setTimeout(() => {
+      if (fieldHelpPinned.has(help)) return;
       const trigger = fieldHelpTriggers.get(help);
       if (help.matches(":popover-open") && !help.matches(":hover") &&
-          !trigger?.matches(":hover") && !trigger?.matches(":focus-visible")) help.hidePopover();
-    }, 120);
+          !trigger?.matches(":hover") && !trigger?.matches(":focus-visible")) {
+        fieldHelpExitPoints.delete(help);
+        help.hidePopover();
+      }
+    }, delayMs);
+  };
+  const hideFieldHelpAfterPointerExit = (help, exitPoint = null) => {
+    if (fieldHelpPinned.has(help)) return;
+    if (exitPoint) {
+      fieldHelpExitPoints.set(help, exitPoint);
+      scheduleFieldHelpHide(help, 280);
+    } else {
+      fieldHelpExitPoints.delete(help);
+      scheduleFieldHelpHide(help, 140);
+    }
   };
   // A switch saves as soon as it changes; its form's own button saves it
   // without script.
@@ -371,14 +415,50 @@ function cwT(key) {
   });
   document.addEventListener("pointerover", (event) => {
     if (event.pointerType !== "mouse" || !(event.target instanceof Element)) return;
+    const popover = event.target.closest("[data-field-help-popover]");
+    if (popover) {
+      window.clearTimeout(fieldHelpHideTimer);
+      fieldHelpExitPoints.delete(popover);
+      return;
+    }
     const trigger = event.target.closest("[data-field-help-trigger]");
-    if (trigger && !(event.relatedTarget instanceof Node && trigger.contains(event.relatedTarget))) showFieldHelp(trigger);
+    if (trigger && !(event.relatedTarget instanceof Node && trigger.contains(event.relatedTarget))) {
+      const help = fieldHelp(trigger);
+      if (help && !fieldHelpPinned.has(help)) showFieldHelp(trigger);
+    }
   });
   document.addEventListener("pointerout", (event) => {
     if (event.pointerType !== "mouse" || !(event.target instanceof Element)) return;
     const target = event.target.closest("[data-field-help-trigger], [data-field-help-popover]");
-    const help = target?.matches("[data-field-help-trigger]") ? fieldHelp(target) : target;
-    if (help && !(event.relatedTarget instanceof Node && target.contains(event.relatedTarget))) hideFieldHelpAfterPointerExit(help);
+    if (!target || (event.relatedTarget instanceof Node && target.contains(event.relatedTarget))) return;
+    const isTrigger = target.matches("[data-field-help-trigger]");
+    const help = isTrigger ? fieldHelp(target) : target;
+    if (!help) return;
+    if (isTrigger) {
+      hideFieldHelpAfterPointerExit(help, { x: event.clientX, y: event.clientY });
+    } else {
+      hideFieldHelpAfterPointerExit(help);
+    }
+  });
+  document.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "mouse") return;
+    const help = document.querySelector("[data-field-help-popover]:popover-open");
+    if (!help || fieldHelpPinned.has(help)) return;
+    const exit = fieldHelpExitPoints.get(help);
+    if (!exit) return;
+    const trigger = fieldHelpTriggers.get(help);
+    if (help.matches(":hover") || trigger?.matches(":hover")) {
+      window.clearTimeout(fieldHelpHideTimer);
+      fieldHelpExitPoints.delete(help);
+      return;
+    }
+    const pt = { x: event.clientX, y: event.clientY };
+    if (pointInSafeCone(pt, exit, help.getBoundingClientRect())) {
+      scheduleFieldHelpHide(help, 280);
+    } else {
+      fieldHelpExitPoints.delete(help);
+      scheduleFieldHelpHide(help, 120);
+    }
   });
   document.addEventListener("focusin", (event) => {
     const trigger = event.target instanceof Element && event.target.closest("[data-field-help-trigger]");
@@ -393,10 +473,24 @@ function cwT(key) {
     const trigger = event.target instanceof Element && event.target.closest("[data-field-help-trigger]");
     const help = fieldHelp(trigger);
     if (!help) return;
-    fieldHelpTriggers.set(help, trigger);
-    positionFieldHelp(trigger, help);
+    event.preventDefault();
+    if (help.matches(":popover-open") && fieldHelpPinned.has(help) && fieldHelpTriggers.get(help) === trigger) {
+      fieldHelpPinned.delete(help);
+      fieldHelpExitPoints.delete(help);
+      help.hidePopover();
+      return;
+    }
+    fieldHelpPinned.add(help);
+    showFieldHelp(trigger);
     window.requestAnimationFrame(() => { if (help.matches(":popover-open")) positionFieldHelp(trigger, help); });
   });
+  document.addEventListener("toggle", (event) => {
+    const help = event.target;
+    if (help instanceof HTMLElement && help.matches("[data-field-help-popover]") && event.newState === "closed") {
+      fieldHelpPinned.delete(help);
+      fieldHelpExitPoints.delete(help);
+    }
+  }, true);
   document.addEventListener("scroll", () => {
     const help = document.querySelector("[data-field-help-popover]:popover-open");
     if (!help) return;

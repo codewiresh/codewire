@@ -111,18 +111,17 @@ test("a Sandbox being deleted stays listed as Deleting with only its detail page
   await expect(page.getByRole("status")).toHaveClass(/cw-toast/);
 });
 
-// #2361: a bound capability whose credential needs the owner is named in
-// the broker's words, with a link that opens that credential's own Reconnect
-// dialog (#4905).
-test("a Sandbox names the bound capability that needs Reconnect and links to its Reconnect", async ({ page }) => {
+test("standardized row menu keeps Secrets, Ports, and Network policy inside Edit", async ({ page }) => {
   await openInventory(page);
   const row = page.locator(`tr[data-environment-id="${quietMesa}"]`);
   await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
-  await row.getByRole("button", { name: "Secrets and credentials", exact: true }).click();
-  const sources = page.getByRole("dialog", { name: "Secrets and credentials of quiet-mesa", exact: true });
-  await expect(sources.locator(".cw-credential-attention > li")).toHaveCount(1);
-  await expect(sources.getByRole("link", { name: "Codex needs Reconnect", exact: true }))
-    .toHaveAttribute("href", "settings-credentials.html?dialog=credential-fixture-codex-reconnect#credential-fixture-codex-reconnect");
+  const panel = row.locator(".cw-row-menu > .cw-menu-panel");
+  await expect(panel.getByRole("link", { name: "Open Sandbox", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Secrets and credentials", exact: true })).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Ports", exact: true })).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Resize", exact: true })).toHaveCount(0);
+  await expect(panel.getByRole("link", { name: "Terminal", exact: true })).toHaveCount(0);
 });
 
 test("a deleted Sandbox is announced once and leaves the list", async ({ page }) => {
@@ -318,8 +317,7 @@ test("a row menu's actions open dialogs, with no caret, and Cancel returns to th
     .map((summary) => summary.textContent));
   expect(carets).toEqual([]);
   for (const [action, dialogName] of [
-    ["Secrets and credentials", "Secrets and credentials of quiet-mesa"],
-    ["Resize", "Resize quiet-mesa"],
+    ["Hibernate", "Hibernate quiet-mesa?"],
     ["Delete", "Delete quiet-mesa?"],
   ]) {
     const item = panel.getByRole("button", { name: action, exact: true });
@@ -407,11 +405,11 @@ test("a replaced row's menu works as the first one did: Stop and its dialogs ope
   // Cancel returns to the open menu. The row's own dialog closes from its
   // backdrop, as before the update.
   await expect(row.locator("details.cw-row-menu")).toHaveJSProperty("open", true);
-  await row.getByRole("button", { name: "Secrets and credentials", exact: true }).click();
-  const sources = page.getByRole("dialog", { name: "Secrets and credentials of quiet-mesa", exact: true });
-  await expect(sources).toBeVisible();
+  await row.getByRole("button", { name: "Hibernate", exact: true }).click();
+  const hibernate = page.getByRole("dialog", { name: "Hibernate quiet-mesa?", exact: true });
+  await expect(hibernate).toBeVisible();
   await page.mouse.click(4, 4);
-  await expect(sources).toBeHidden();
+  await expect(hibernate).toBeHidden();
 });
 
 test("an open row menu holds its row's update until it closes, then runs it once", async ({ page }) => {
@@ -868,23 +866,15 @@ test("row overflow menu opens Edit and Ports cleanly in the shared modal (#7515)
 
   await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
   await expect(menu).toHaveJSProperty("open", true);
-  await row.getByRole("button", { name: "Ports", exact: true }).click();
-  await expect(menu).toHaveJSProperty("open", false);
-  await expect(dialog).toBeVisible();
-  await assertFitsViewport(dialog);
-  await expect(dialog.locator("[data-workspace-settings-title]")).toHaveText("Ports");
-  await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
-  await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
-  await expect(dialog).toBeHidden();
-
-  await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
-  await expect(menu).toHaveJSProperty("open", true);
   await row.getByRole("button", { name: "Edit", exact: true }).click();
   await expect(menu).toHaveJSProperty("open", false);
   await expect(dialog).toBeVisible();
   await assertFitsViewport(dialog);
   await expect(dialog.locator("[data-workspace-settings-title]")).toHaveText("Edit quiet-mesa");
   await expect(dialog.locator("[data-workspace-settings-overview]")).toBeVisible();
+  await dialog.locator('[data-workspace-detail-open="ports"]').click();
+  await expect(dialog.locator("[data-workspace-settings-title]")).toHaveText("Ports");
+  await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
   await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
   await expect(dialog).toBeHidden();
 });
@@ -986,12 +976,12 @@ test("repeat-opening Ports from row menu across sandboxes via HTMX lands on Port
       'id="sandbox-ports" aria-labelledby="sandbox-ports-title" hx-trigger="codewire:dialog-open" hx-target="#sandbox-settings-content">',
     );
     html = html.replace(
-      `data-inventory-ports data-environment-id="${quietMesa}" data-environment-name="quiet-mesa"`,
-      `data-inventory-ports data-environment-id="${quietMesa}" data-environment-name="quiet-mesa" data-settings-url="/example-org/${quietMesa}/_fragments/sandbox-settings"`,
+      `data-inventory-edit data-environment-id="${quietMesa}" data-environment-name="quiet-mesa"`,
+      `data-inventory-edit data-environment-id="${quietMesa}" data-environment-name="quiet-mesa" data-settings-url="/example-org/${quietMesa}/_fragments/sandbox-settings"`,
     );
     html = html.replace(
-      `data-inventory-ports data-environment-id="${dryHarbor}" data-environment-name="dry-harbor"`,
-      `data-inventory-ports data-environment-id="${dryHarbor}" data-environment-name="dry-harbor" data-settings-url="/example-org/${dryHarbor}/_fragments/sandbox-settings"`,
+      `data-inventory-edit data-environment-id="${dryHarbor}" data-environment-name="dry-harbor"`,
+      `data-inventory-edit data-environment-id="${dryHarbor}" data-environment-name="dry-harbor" data-settings-url="/example-org/${dryHarbor}/_fragments/sandbox-settings"`,
     );
     await route.fulfill({ status: 200, contentType: "text/html", body: html });
   });
@@ -1024,23 +1014,25 @@ test("repeat-opening Ports from row menu across sandboxes via HTMX lands on Port
   await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
   const dialog = page.locator("#sandbox-ports");
 
-  // First open: quiet-mesa Ports
+  // First open: quiet-mesa Edit -> Ports
   const firstRow = page.locator(`tr[data-environment-id="${quietMesa}"]`);
   await firstRow.getByLabel("Actions for quiet-mesa", { exact: true }).click();
-  await firstRow.getByRole("button", { name: "Ports", exact: true }).click();
+  await firstRow.getByRole("button", { name: "Edit", exact: true }).click();
   await expect(dialog).toBeVisible();
+  await dialog.locator('[data-workspace-detail-open="ports"]').click();
   await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
   await expect(dialog.locator("#sandbox-ports-content")).toContainText("quiet-mesa ports");
   await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
   await expect(dialog).toBeHidden();
 
-  // Second open: dry-harbor Ports (held briefly to prove detached first fragment does not consume pendingWorkspaceDetail)
+  // Second open: dry-harbor Edit -> Ports
   const secondRow = page.locator(`tr[data-environment-id="${dryHarbor}"]`);
   await secondRow.getByLabel("Actions for dry-harbor", { exact: true }).click();
-  await secondRow.getByRole("button", { name: "Ports", exact: true }).click();
+  await secondRow.getByRole("button", { name: "Edit", exact: true }).click();
   await secondArrived;
   await expect(dialog.locator("[data-workspace-back]")).toBeHidden();
   releaseSecond();
+  await dialog.locator('[data-workspace-detail-open="ports"]').click();
   await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
   await expect(dialog.locator("[data-workspace-settings-overview]")).toBeHidden();
   await expect(dialog.locator("#sandbox-ports-content")).toContainText("dry-harbor ports");

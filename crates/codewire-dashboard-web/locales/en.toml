@@ -737,7 +737,7 @@
 "sandbox.action.fork" = "Fork"
 "sandbox.action.resize" = "Resize"
 "sandbox.action.open_vscode" = "Open in VS Code"
-"sandbox.action.usage_history" = "Usage & history"
+"sandbox.action.usage_history" = "Info & usage"
 "sandbox.action.more" = "More actions"
 "sandbox.action.back_to_list" = "Back to Sandboxes"
 "sandbox.stop_body" = "Running processes and terminal sessions will end. Workspace files are kept so you can start the Sandbox again. Stopping does not cancel automatic deletion."

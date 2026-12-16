@@ -506,11 +506,33 @@
       window.requestAnimationFrame(renderViews);
     }
 
+    function syncFloatInfo() {
+      const slot = floatWin?.querySelector("[data-metrics-float-info]");
+      if (!slot) return;
+      const details = document.querySelector("#sandbox-details-card > .cw-workspace-details");
+      if (details) {
+        const clone = details.cloneNode(true);
+        clone.querySelectorAll("[data-sandbox-resources], [data-sandbox-mesh-network], [data-sandbox-latency], [data-sandbox-network-policy]").forEach((el) => {
+          if (el.hasAttribute("data-sandbox-resources")) el.closest("div")?.setAttribute("data-info-wide", "");
+          el.removeAttribute("data-sandbox-resources");
+          el.removeAttribute("data-sandbox-mesh-network");
+          el.removeAttribute("data-sandbox-latency");
+          el.removeAttribute("data-sandbox-network-policy");
+        });
+        slot.replaceChildren(clone);
+        slot.hidden = false;
+      } else {
+        slot.replaceChildren();
+        slot.hidden = true;
+      }
+    }
+
     function openFloat() {
       if (!floatWin) return;
       document.querySelectorAll("[data-field-help-popover]:popover-open").forEach((pop) => {
         if (typeof pop.hidePopover === "function") pop.hidePopover();
       });
+      syncFloatInfo();
       floatWin.hidden = false;
       clampFloatToViewport();
       window.requestAnimationFrame(renderViews);
