@@ -128,7 +128,8 @@ files on every build.
 
 ## Writing voice
 
-User documentation speaks directly to the reader:
+User documentation follows [docs/TONE-OF-VOICE.md](../../../docs/TONE-OF-VOICE.md).
+In short:
 
 - **Define it plainly first.** Open each page with a calm, direct sentence
   stating what the feature is and what you can do with it. Put threat models,

@@ -22,6 +22,8 @@ directory each.
   together on Kubernetes: CRDs, warm pools, runtime profiles, the workspace
   Pod and the environment lifecycle.
 - [GLOSSARY.md](GLOSSARY.md): canonical terms.
+- [TONE-OF-VOICE.md](TONE-OF-VOICE.md): writing voice across docs, landing
+  pages, CLI output, and UI copy.
 - [CONFIGURATION.md](CONFIGURATION.md): the registries and hosts a
   deployment configures, and which values are required.
 - [SELF-HOSTING.md](SELF-HOSTING.md): self-hosting the Codewire control plane
