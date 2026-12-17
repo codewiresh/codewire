@@ -11,17 +11,15 @@ contract is in [SPEC.md](../../SPEC.md) ("Networking and egress") and
 
 ## Where the walk stands
 
-Updated 2026-12-13. Phase 1 (`#7478`) verified live on Dev at `bf19e89140` and
+Updated 2026-12-17. Phase 1 (`#7478`) verified live on Dev at `bf19e89140` and
 `0b76365c49` (including `--policy locked` Cloud Sandbox Mesh discovery,
 managed messaging, and peer commands) with `CODEWIRE_AGENT_MESH_ENABLED=true`.
-Phase 2 (`#7478`, Local VM + Trusted Local Host + offline `cw mesh up`)
-observed end-to-end on Linux local (`cw mesh up` + Cloud Hypervisor `v55.0` KVM
-Local VM + Trusted Local Hosts) and across all three active placements on
-2-replica live Dev (`0b76365c49`: bidirectional `Cloud Sandbox (open & locked) ↔
-KVM Local VM ↔ Trusted Local Host` managed messaging, multi-connection peer
-`cw exec`, `cw run --detach`, `cw msg --terminal`, zero guest credentials, and
-`--access` boundaries; only `BYOM Metal Host VM --on host:NAME` remains pending
-an enrolled BYOM host on Dev).
+Phase 2 (`#7478`, Local VM + Trusted Local Host + BYOM Metal Host VM + offline
+`cw mesh up`) is observed end-to-end on Linux local (`cw mesh up` + Cloud
+Hypervisor `v55.0` KVM Local VM + Trusted Local Hosts) and across all four
+placements on 2-replica live Dev (`0b76365c49` for `Cloud Sandbox (open &
+locked) ↔ KVM Local VM ↔ Trusted Local Host`, and `21b4c97582` after `#8065`
+for `Cloud Sandbox ↔ BYOM Metal Host VM --on host:NAME`).
 
 | ID | Phase | Kind | Dev | Production |
 | --- | --- | --- | --- | --- |
@@ -29,7 +27,7 @@ an enrolled BYOM host on Dev).
 | `agent-mesh-commands-policy` | Phase 1 (#7478) | live Dev walk | pass (2026-12-10, `bf19e89140`) | not yet observed |
 | `agent-mesh-boundaries` | Phase 1 (#7478) | live Dev walk (partial: multi-user `operator` grant covered by PG integration test) | pass (2026-12-10, `bf19e89140`) | not yet observed |
 | `agent-mesh-revocation-and-loops` | Phase 1 (#7478) | live Dev walk + PG integration test | pass (2026-12-10, `bf19e89140`: instant downgrade to `ports`) | not yet observed |
-| `agent-mesh-local-vm-and-host` | Phase 2 (#7478) | Linux local (`cw mesh up` + KVM Local VM + Trusted Local Host): pass (2026-12-13, built from `29429a34bd` + fixes) | pass for `cloud` ↔ `local-vm` ↔ `host` (2026-12-13, `0b76365c49` on 2-replica Dev; BYOM `--on host:NAME` not yet observed: no BYOM host enrolled on Dev) | not yet observed |
+| `agent-mesh-local-vm-and-host` | Phase 2 (#7478) | Linux local (`cw mesh up` + KVM Local VM + Trusted Local Host): pass (2026-12-13, built from `29429a34bd` + fixes) | pass for all four placements: `cloud` ↔ `local-vm` ↔ `host` (2026-12-13, `0b76365c49`) and `cloud` ↔ `host-vm` BYOM `--on host:NAME` (2026-12-17, `21b4c97582`, `#8065`) on 2-replica Dev | not yet observed |
 
 ## Before the walk
 
@@ -227,7 +225,31 @@ an enrolled BYOM host on Dev).
     zero standby `forbidden` errors; cross-placement `cw run --detach` +
     `cw msg --terminal` in both `Cloud → KVM Local VM` and `Trusted Local Host →
     Cloud Sandbox` directions; and exact-name cleanup leaving `[]` locally and
-    zero scratch Cloud Sandboxes or networks on Dev. Only `Cloud Sandbox ↔ BYOM
-    Metal Host VM` (`--on host:NAME`, covered by PostgreSQL tunnel integration
-    tests) remains **not yet observed** on Dev because no BYOM host is enrolled
-    in the Dev test organization (`cw hosts` empty).
+    zero scratch Cloud Sandboxes or networks on Dev.
+  - **2026-12-17 on Dev (`723e9fa6da` base, then `21b4c97582` after `#8065`,
+    `promote-dev.yaml #119087`):** Walked the `Cloud Sandbox ↔ BYOM Metal Host
+    VM` (`--on host:NAME --network cloud:NAME`) leg on 2-replica Dev using a
+    scratch Linux x86_64 KVM host (`--key-store file`, isolated scratch state
+    root). At base `723e9fa6da`, `Cloud → BYOM` `cw exec` failed when the host
+    attached to a standby replica (`the environment's host is unavailable; try
+    again`, `trace 4313a5a35ed854b4bef55dfc47345c4f`) because
+    `MeshPeerServiceImpl` unconditionally forwarded BYOM-targeted RPCs to the
+    leader. After `#8065` delivered on `21b4c97582`, re-observed the full
+    10-step walk end-to-end (`cw-mesh-7478-20261217-111028z-107412`, Cloud
+    Sandbox `mesh-cloud-7478-107412` / `d89ee454-f4d0-4fd5-a356-ef6e74d1d24b`,
+    BYOM Host VM `mesh-byom-7478-107412` /
+    `2c299d66-26c5-4752-a12f-43fa0acf6314`, throwaway network
+    `mesh-byom-7478-107412`): `/codewire/run/cw-api.sock` (`0600`) and zero
+    guest credentials in both VMs; `cw whoami` (`self-read, mesh-message`) and
+    uniform `cw network nodes` (`host-vm` + `cloud`) from both VMs; `--access
+    managed` refusing `cw exec` in both directions; live upgrade to `--access
+    commands` refreshing `mesh-command` on both peers; bidirectional `cw exec`
+    (`Cloud ↔ BYOM`, with retries on 2-replica Dev's in-memory `OpenHostTunnel`
+    routing, `#4511`); bidirectional `cw run --detach` + `cw msg --terminal` +
+    `cw wait --message` (`BYOM → Cloud`: `session-93013ae4-f870-42c3-8048-4b20b1d8e04f`,
+    `aedd42a9-ecc9-4205-a0d5-f71dd6da23f9` `completed`; `Cloud → BYOM`:
+    `session-8a6b1978-1037-4f1b-a91e-ca311ff7cc9d`,
+    `8f69c66a-0389-4d5f-b8a0-b5c223cb290a` `completed`); instant revocation on
+    `cw network policy --access ports` blocking `cw network nodes` immediately
+    in both VMs; and exact-name cleanup of both environments, the throwaway Mesh
+    network, and the scratch BYOM host.
