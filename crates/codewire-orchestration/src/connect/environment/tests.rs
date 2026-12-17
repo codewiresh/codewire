@@ -718,6 +718,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         state: state.into(),
         desired_state: "started".into(),
         isolation_tier: "standard".into(),
+        dedicated_cpu: false,
         error_reason: None,
         error_code: None,
         stop_reason: None,

@@ -76,6 +76,7 @@ pub(super) fn normalize_raw_project(raw: RawProject) -> Result<ProjectDocument, 
             .as_ref()
             .map(crate::idle_hibernate::IdleHibernateValue::seconds)
             .transpose()?,
+        reserved_cpu: raw.reserved_cpu,
         tailscale: raw
             .tailscale
             .map(crate::tailscale::RawTailscaleBlock::normalize)

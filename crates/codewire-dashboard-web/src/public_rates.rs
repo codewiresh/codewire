@@ -187,6 +187,9 @@ impl PublicPlanLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rates {
     cpu: u64,
+    gvisor_cpu: u64,
+    reserved_cpu: u64,
+    confidential_cpu: u64,
     memory: u64,
     disk: u64,
     gvisor_compute_multiplier_bps: u32,
@@ -302,8 +305,24 @@ async fn read(state: &AppState) -> Option<Rates> {
             }
         })
         .collect();
+    let cpu = u64::try_from(response.cpu_nano_eur_per_vcpu_hour).ok()?;
+    let gvisor_cpu = u64::try_from(response.gvisor_cpu_nano_eur_per_vcpu_hour)
+        .ok()
+        .filter(|&v| v > 0 || cpu == 0)
+        .unwrap_or(cpu / 2);
+    let reserved_cpu = u64::try_from(response.reserved_cpu_nano_eur_per_vcpu_hour)
+        .ok()
+        .filter(|&v| v > 0 || cpu == 0)
+        .unwrap_or(cpu);
+    let confidential_cpu = u64::try_from(response.confidential_cpu_nano_eur_per_vcpu_hour)
+        .ok()
+        .filter(|&v| v > 0 || cpu == 0)
+        .unwrap_or(cpu);
     Some(Rates {
-        cpu: u64::try_from(response.cpu_nano_eur_per_vcpu_hour).ok()?,
+        cpu,
+        gvisor_cpu,
+        reserved_cpu,
+        confidential_cpu,
         memory: u64::try_from(response.memory_nano_eur_per_gib_hour).ok()?,
         disk: u64::try_from(response.disk_nano_eur_per_gib_hour).ok()?,
         gvisor_compute_multiplier_bps,
@@ -315,16 +334,28 @@ async fn read(state: &AppState) -> Option<Rates> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PricingRatesView {
     /// Each rate in dollars per unit-hour, exactly, for the calculator
-    /// ("0.0438").
+    /// ("0.010").
     pub(crate) cpu: String,
+    pub(crate) gvisor_cpu: String,
+    pub(crate) reserved_cpu: String,
+    pub(crate) confidential_cpu: String,
     pub(crate) memory: String,
     pub(crate) disk: String,
     /// The default size's hourly cost of each resource and their total, as
-    /// the calculator writes them ("$0.0876").
+    /// the calculator writes them ("$0.072").
     pub(crate) cpu_cost: String,
     pub(crate) memory_cost: String,
     pub(crate) disk_cost: String,
     pub(crate) total: String,
+    /// Example hourly totals for the 4 compute tiers (2/8/120 and 4/8/120).
+    pub(crate) gvisor_2_8_120: String,
+    pub(crate) shared_2_8_120: String,
+    pub(crate) reserved_2_8_120: String,
+    pub(crate) confidential_2_8_120: String,
+    pub(crate) gvisor_4_8_120: String,
+    pub(crate) shared_4_8_120: String,
+    pub(crate) reserved_4_8_120: String,
+    pub(crate) confidential_4_8_120: String,
     pub(crate) gvisor_compute_multiplier_bps: u32,
     pub(crate) plans: Vec<PublicPlanLimits>,
 }
@@ -334,14 +365,26 @@ impl PricingRatesView {
         let cpu_cost = rates.cpu * DEFAULT_CPU;
         let memory_cost = rates.memory * DEFAULT_MEMORY_GB;
         let disk_cost = rates.disk * DEFAULT_DISK_GB;
+        let base_8_120 = rates.memory * 8 + rates.disk * 120;
         Self {
             cpu: rate_euros(rates.cpu),
+            gvisor_cpu: rate_euros(rates.gvisor_cpu),
+            reserved_cpu: rate_euros(rates.reserved_cpu),
+            confidential_cpu: rate_euros(rates.confidential_cpu),
             memory: rate_euros(rates.memory),
             disk: rate_euros(rates.disk),
             cpu_cost: cost_text(cpu_cost),
             memory_cost: cost_text(memory_cost),
             disk_cost: cost_text(disk_cost),
             total: cost_text(cpu_cost + memory_cost + disk_cost),
+            gvisor_2_8_120: cost_text(rates.gvisor_cpu * 2 + base_8_120),
+            shared_2_8_120: cost_text(rates.cpu * 2 + base_8_120),
+            reserved_2_8_120: cost_text(rates.reserved_cpu * 2 + base_8_120),
+            confidential_2_8_120: cost_text(rates.confidential_cpu * 2 + base_8_120),
+            gvisor_4_8_120: cost_text(rates.gvisor_cpu * 4 + base_8_120),
+            shared_4_8_120: cost_text(rates.cpu * 4 + base_8_120),
+            reserved_4_8_120: cost_text(rates.reserved_cpu * 4 + base_8_120),
+            confidential_4_8_120: cost_text(rates.confidential_cpu * 4 + base_8_120),
             gvisor_compute_multiplier_bps: rates.gvisor_compute_multiplier_bps,
             plans: rates.plans,
         }
@@ -394,9 +437,12 @@ fn cost_text(nano_eur: u64) -> String {
 #[cfg(test)]
 pub(crate) fn fixture_rates() -> PricingRatesView {
     PricingRatesView::of(Rates {
-        cpu: 43_800_000,
-        memory: 14_100_000,
-        disk: 87_000,
+        cpu: 10_000_000,
+        gvisor_cpu: 5_000_000,
+        reserved_cpu: 35_000_000,
+        confidential_cpu: 55_000_000,
+        memory: 5_000_000,
+        disk: 100_000,
         gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
         plans: Vec::new(),
     })
@@ -416,6 +462,9 @@ mod tests {
     fn regular_rates() -> Rates {
         Rates {
             cpu: 43_800_000,
+            gvisor_cpu: 5_000_000,
+            reserved_cpu: 35_000_000,
+            confidential_cpu: 55_000_000,
             memory: 14_100_000,
             disk: 87_000,
             gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
@@ -426,6 +475,9 @@ mod tests {
     fn raised_rates() -> Rates {
         Rates {
             cpu: 50_000_000,
+            gvisor_cpu: 5_000_000,
+            reserved_cpu: 35_000_000,
+            confidential_cpu: 55_000_000,
             memory: 14_100_000,
             disk: 87_000,
             gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
@@ -462,11 +514,11 @@ mod tests {
         let view = fixture_rates();
         assert_eq!(
             (view.cpu.as_str(), view.memory.as_str(), view.disk.as_str()),
-            ("0.0438", "0.0141", "0.000087")
+            ("0.01", "0.005", "0.0001")
         );
         assert_eq!(
             [view.cpu_cost, view.memory_cost, view.disk_cost, view.total],
-            ["$0.0876", "$0.1128", "$0.01044", "$0.2108"]
+            ["$0.02", "$0.04", "$0.012", "$0.072"]
         );
     }
 
@@ -634,9 +686,9 @@ mod tests {
             ..Default::default()
         }))
         .await;
-        assert!(html.contains(
-            r#"data-rate-cpu="0.05" data-rate-memory="0.0141" data-rate-disk="0.000087""#
-        ));
+        assert!(html.contains(r#"data-rate-cpu="0.05""#));
+        assert!(html.contains(r#"data-rate-memory="0.0141""#));
+        assert!(html.contains(r#"data-rate-disk="0.000087""#));
         assert!(html.contains("$0.05 per vCPU-hour"));
         assert!(html.contains(r#"data-pricing-cost="total">$0.2232</output>"#));
         assert!(html.contains("Up to 75 concurrent sandboxes"));

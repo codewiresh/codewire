@@ -2278,4 +2278,33 @@ Proves the hosted half of `#5384` (`docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md`
 - **Observed:**
   - Not yet observed on Dev or Production.
 
+## `sandbox-reserved-cpu-and-tier-pricing`: per-VM Reserved (1:1) CPU and four-tier pricing
+
+Proves `#7982`:
+
+- **Create Sandbox selector:** open Create Sandbox in the dashboard; confirm
+  the Compute tier selector lists **Shared VM** (default), **Reserved VM**
+  (enabled for all users), **gVisor** (disabled with "(available later)" when
+  org lacks `gvisor_environments_enabled`), and **Confidential VM** (disabled
+  with "(available later)" when org lacks confidential access).
+- **Per-VM Reserved CPU on a shared cluster:** with
+  `CODEWIRE_SANDBOX_CPU_SHARING_RATIO=2`, create one default Shared VM and one
+  Reserved VM (`cw create --reserved-cpu` or **Reserved VM** in UI) in the same
+  organization. Confirm the Shared VM claims a shared warm-pool member with
+  1:2 CPU request, while the Reserved VM starts cold (`ColdReason::DedicatedCpu`)
+  and renders a 1:1 CPU request (`requests.cpu == limits.cpu` for workspace
+  vCPUs). Confirm `cw info` shows `(reserved)` and Sandbox details shows
+  `Compute tier: Reserved VM` and the Reserved hourly rate (`$0.122/h` at
+  2 vCPU / 8 GiB / 120 GiB on Regular). Confirm stop + start and resize
+  preserve 1:1 CPU.
+- **Public pricing & admin pricing:** confirm `/pricing` shows the four-tier
+  table (`$0.005` gVisor, `$0.010` Shared VM, `$0.035` Reserved VM, `$0.055`
+  Confidential VM vCPU/hr; `$0.005` RAM GB/hr; `$0.0001` Disk GB/hr;
+  2/8/120 totals `$0.062 / $0.072 / $0.122 / $0.162` and 4/8/120 totals
+  `$0.072 / $0.092 / $0.192 / $0.272`) and the interactive calculator switches
+  vCPU rate and totals live across all four tiers.
+- **Observed:**
+  - Not yet observed on Dev or Production.
+
+
 

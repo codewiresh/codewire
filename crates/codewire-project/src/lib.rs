@@ -156,6 +156,9 @@ pub struct ProjectDocument {
     /// `idle_hibernate` in seconds, 0 for off; `None` when the file does not
     /// say. Like `idle_stop` and `idle_suspend`, never part of `spec` (#6647).
     pub idle_hibernate_seconds: Option<i32>,
+    /// `reserved_cpu`: opt into Reserved VM (1:1 dedicated host CPU) on cloud
+    /// clusters (#7982). Never part of `spec`.
+    pub reserved_cpu: Option<bool>,
     /// Declarative managed userspace Tailscale configuration for cloud
     /// Sandboxes; `None` when the file does not configure one. Like
     /// `idle_stop`, never part of `spec`.
@@ -615,6 +618,8 @@ struct RawProject {
     idle_suspend: Option<idle_suspend::IdleSuspendValue>,
     #[serde(default)]
     idle_hibernate: Option<idle_hibernate::IdleHibernateValue>,
+    #[serde(default)]
+    reserved_cpu: Option<bool>,
     #[serde(default)]
     tailscale: Option<tailscale::RawTailscaleBlock>,
 }

@@ -27,6 +27,9 @@ pub(super) fn reject_unsupported_native_create_options(args: &EnvCreateArgs) -> 
     if args.isolation.is_some() {
         unsupported.push("--isolation");
     }
+    if args.reserved_cpu {
+        unsupported.push("--reserved-cpu");
+    }
     if args.tailscale.is_some()
         || args.tailscale_interactive
         || args.tailscale_control_url.is_some()

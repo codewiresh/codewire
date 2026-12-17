@@ -610,6 +610,10 @@ impl BillingCatalogService for BillingCatalogConnectService {
             rate_card,
             catalog_admin::RateCardUpdate {
                 cpu_nano_eur_per_vcpu_hour: request.cpu_nano_eur_per_vcpu_hour,
+                gvisor_cpu_nano_eur_per_vcpu_hour: request.gvisor_cpu_nano_eur_per_vcpu_hour,
+                reserved_cpu_nano_eur_per_vcpu_hour: request.reserved_cpu_nano_eur_per_vcpu_hour,
+                confidential_cpu_nano_eur_per_vcpu_hour: request
+                    .confidential_cpu_nano_eur_per_vcpu_hour,
                 memory_nano_eur_per_gib_hour: request.memory_nano_eur_per_gib_hour,
                 disk_nano_eur_per_gib_hour: request.disk_nano_eur_per_gib_hour,
                 parked_storage_nano_eur_per_gib_hour: request.parked_storage_nano_eur_per_gib_hour,
@@ -869,6 +873,9 @@ fn proto_rate_card(card: catalog_admin::RateCard) -> ProtoRateCard {
         rate_card: card.rate_card,
         display_name: card.display_name,
         cpu_nano_eur_per_vcpu_hour: card.rates.cpu_nano_eur_per_vcpu_hour,
+        gvisor_cpu_nano_eur_per_vcpu_hour: card.rates.gvisor_cpu_nano_eur_per_vcpu_hour,
+        reserved_cpu_nano_eur_per_vcpu_hour: card.rates.reserved_cpu_nano_eur_per_vcpu_hour,
+        confidential_cpu_nano_eur_per_vcpu_hour: card.rates.confidential_cpu_nano_eur_per_vcpu_hour,
         memory_nano_eur_per_gib_hour: card.rates.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: card.rates.disk_nano_eur_per_gib_hour,
         parked_storage_nano_eur_per_gib_hour: card.rates.parked_storage_nano_eur_per_gib_hour,

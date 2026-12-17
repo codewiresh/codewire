@@ -26,17 +26,52 @@ pub const CREDIT_METERING_INTERVAL: Duration = Duration::from_secs(60);
 /// The rate card that is never charged.
 pub const UNLIMITED_RATE_CARD: &str = "unlimited";
 
+/// Execution / CPU-allocation billing tier recorded on `sandbox_running_sessions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuntimeTier {
+    #[default]
+    Standard,
+    Gvisor,
+    Reserved,
+    Confidential,
+}
+
+impl RuntimeTier {
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "gvisor" => Self::Gvisor,
+            "reserved" => Self::Reserved,
+            "confidential" => Self::Confidential,
+            _ => Self::Standard,
+        }
+    }
+}
+
 /// A rate card's prices, in nano-euros per unit-hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rates {
     pub cpu_per_vcpu_hour: i64,
+    pub gvisor_cpu_per_vcpu_hour: i64,
+    pub reserved_cpu_per_vcpu_hour: i64,
+    pub confidential_cpu_per_vcpu_hour: i64,
     pub memory_per_gib_hour: i64,
     pub disk_per_gib_hour: i64,
     /// A GiB-hour of disk while a Sandbox is suspended.
     pub parked_storage_per_gib_hour: i64,
-    /// Compute (CPU + memory) multiplier in basis points for `gvisor`
-    /// sandboxes (`0..=10_000`; `5_000` = 50% off compute).
+    /// Legacy gVisor compute multiplier in basis points (`0..=10_000`), kept
+    /// for wire compatibility. Explicit tier vCPU rates govern per-tier billing.
     pub gvisor_compute_multiplier_bps: i32,
+}
+
+impl Rates {
+    pub fn cpu_rate_for(self, tier: RuntimeTier) -> i64 {
+        match tier {
+            RuntimeTier::Standard => self.cpu_per_vcpu_hour,
+            RuntimeTier::Gvisor => self.gvisor_cpu_per_vcpu_hour,
+            RuntimeTier::Reserved => self.reserved_cpu_per_vcpu_hour,
+            RuntimeTier::Confidential => self.confidential_cpu_per_vcpu_hour,
+        }
+    }
 }
 
 /// Basis-point denominator for full-rate compute (`100%`).
@@ -73,10 +108,12 @@ pub struct SessionWindow {
     /// A paused `standard` session's (#5529): only its disk is drawn, at
     /// the storage rate.
     pub paused: bool,
-    /// Compute (CPU + memory) multiplier in basis points (`10_000` = full rate,
-    /// `5_000` = 50% off compute for `gvisor`). Persistent disk stays at full
-    /// rate.
+    /// Compute (CPU + memory) multiplier in basis points (`10_000` = full rate).
+    /// Per-tier vCPU pricing uses `runtime_tier` with `BASIS_POINTS_FULL`.
     pub compute_multiplier_bps: i32,
+    /// Billing tier selecting the vCPU rate (`standard`, `gvisor`, `reserved`,
+    /// `confidential`).
+    pub runtime_tier: RuntimeTier,
 }
 
 const HOUR_MICROSECONDS: i128 = 3_600_000_000;
@@ -100,7 +137,7 @@ pub fn usage_nano_eur(rates: Rates, windows: &[SessionWindow]) -> i64 {
             let bps = i128::from(window.compute_multiplier_bps.max(0));
             let cpu = i128::from(window.cpu_millicores.max(0))
                 * 1_024
-                * i128::from(rates.cpu_per_vcpu_hour)
+                * i128::from(rates.cpu_rate_for(window.runtime_tier))
                 * bps;
             let memory = i128::from(window.memory_mib.max(0))
                 * 1_000
@@ -152,8 +189,12 @@ pub async fn draw_due_usage(pool: &PgPool) -> anyhow::Result<DrawSummary> {
 /// is open, its last observation, and returns the amount drawn, in nano-euros.
 pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::Result<i64> {
     let mut transaction = pool.begin().await?;
-    let card: Option<(String, i64, i64, i64, i64, i32)> = sqlx::query_as(
+    type RateCardRow = (String, i64, i64, i64, i64, i64, i64, i64, i32);
+    let card: Option<RateCardRow> = sqlx::query_as(
         r#"SELECT o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
+                  r.gvisor_cpu_nano_eur_per_vcpu_hour,
+                  r.reserved_cpu_nano_eur_per_vcpu_hour,
+                  r.confidential_cpu_nano_eur_per_vcpu_hour,
                   r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
                   r.parked_storage_nano_eur_per_gib_hour,
                   r.gvisor_compute_multiplier_bps
@@ -164,7 +205,18 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     .bind(organization_id)
     .fetch_optional(&mut *transaction)
     .await?;
-    let Some((rate_card, cpu, memory, disk, parked_storage, gvisor_multiplier_bps)) = card else {
+    let Some((
+        rate_card,
+        cpu,
+        gvisor_cpu,
+        reserved_cpu,
+        confidential_cpu,
+        memory,
+        disk,
+        parked_storage,
+        gvisor_multiplier_bps,
+    )) = card
+    else {
         // Deleted since it was listed; its sessions went with it.
         return Ok(0);
     };
@@ -217,10 +269,8 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
                 disk_gib: *disk,
                 microseconds: (*to - *from).num_microseconds().unwrap_or(i64::MAX),
                 paused: *paused,
-                compute_multiplier_bps: compute_multiplier_bps_for(
-                    runtime_tier,
-                    gvisor_multiplier_bps,
-                ),
+                compute_multiplier_bps: BASIS_POINTS_FULL,
+                runtime_tier: RuntimeTier::parse(runtime_tier),
             },
         )
         .collect();
@@ -230,6 +280,9 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         usage_nano_eur(
             Rates {
                 cpu_per_vcpu_hour: cpu,
+                gvisor_cpu_per_vcpu_hour: gvisor_cpu,
+                reserved_cpu_per_vcpu_hour: reserved_cpu,
+                confidential_cpu_per_vcpu_hour: confidential_cpu,
                 memory_per_gib_hour: memory,
                 disk_per_gib_hour: disk,
                 parked_storage_per_gib_hour: parked_storage,
@@ -1526,6 +1579,9 @@ mod tests {
 
     const REGULAR: Rates = Rates {
         cpu_per_vcpu_hour: 50_000_000,
+        gvisor_cpu_per_vcpu_hour: 25_000_000,
+        reserved_cpu_per_vcpu_hour: 35_000_000,
+        confidential_cpu_per_vcpu_hour: 55_000_000,
         memory_per_gib_hour: 16_000_000,
         disk_per_gib_hour: 100_000,
         parked_storage_per_gib_hour: 0,
@@ -1541,6 +1597,7 @@ mod tests {
             microseconds,
             paused: false,
             compute_multiplier_bps: BASIS_POINTS_FULL,
+            runtime_tier: RuntimeTier::Standard,
         }
     }
 
@@ -1631,6 +1688,9 @@ mod tests {
     fn discounted_and_unlimited_rates_scale_and_nothing_negative_is_charged() {
         let half = Rates {
             cpu_per_vcpu_hour: 25_000_000,
+            gvisor_cpu_per_vcpu_hour: 12_500_000,
+            reserved_cpu_per_vcpu_hour: 17_500_000,
+            confidential_cpu_per_vcpu_hour: 27_500_000,
             memory_per_gib_hour: 8_000_000,
             disk_per_gib_hour: 50_000,
             parked_storage_per_gib_hour: 0,
@@ -1642,6 +1702,9 @@ mod tests {
         );
         let zero = Rates {
             cpu_per_vcpu_hour: 0,
+            gvisor_cpu_per_vcpu_hour: 0,
+            reserved_cpu_per_vcpu_hour: 0,
+            confidential_cpu_per_vcpu_hour: 0,
             memory_per_gib_hour: 0,
             disk_per_gib_hour: 0,
             parked_storage_per_gib_hour: 0,
@@ -1883,7 +1946,7 @@ mod tests {
             .unwrap();
         // Two hours of the default sandbox: the open one was last observed an
         // hour after it started.
-        assert_eq!(first, 2 * 229_000_000);
+        assert_eq!(first, 2 * 61_000_000);
         let entries = ledger(&pool, &fixture).await;
         assert_eq!(
             entries,
@@ -1941,7 +2004,7 @@ mod tests {
             .unwrap();
         // An hour of the default sandbox running, and an hour of its 10 GiB
         // paused, at the card's storage rate.
-        assert_eq!(drawn, 229_000_000 + 10 * rate);
+        assert_eq!(drawn, 61_000_000 + 10 * rate);
         let undrawn: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sandbox_running_sessions WHERE organization_id = $1 \
              AND credit_drawn_through IS DISTINCT FROM last_observed_at",
@@ -1994,7 +2057,7 @@ mod tests {
             .await
             .unwrap();
         // An hour running + an hour hibernated at 10 GiB (only disk at parked storage rate).
-        assert_eq!(drawn, 229_000_000 + 10 * rate);
+        assert_eq!(drawn, 61_000_000 + 10 * rate);
         let undrawn: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sandbox_running_sessions WHERE organization_id = $1 \
              AND credit_drawn_through IS DISTINCT FROM last_observed_at",
@@ -2071,7 +2134,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(balance, -229_000_000);
+        assert_eq!(balance, -61_000_000);
         cleanup(&pool, fixture).await;
     }
 
@@ -2085,12 +2148,12 @@ mod tests {
         let draw = || draw_organization(&pool, &fixture.organization_id);
 
         observe(&pool, &fixture, 60).await;
-        assert_eq!(draw().await.unwrap(), 229_000_000);
+        assert_eq!(draw().await.unwrap(), 61_000_000);
         // No new observation, nothing more to draw.
         assert_eq!(draw().await.unwrap(), 0);
         // Heartbeats resume: the time since the last draw is drawn, once.
         observe(&pool, &fixture, 90).await;
-        assert_eq!(draw().await.unwrap(), 229_000_000 / 2);
+        assert_eq!(draw().await.unwrap(), 61_000_000 / 2);
         assert_eq!(draw().await.unwrap(), 0);
 
         // A close later than the last observation draws through the close.
@@ -2102,7 +2165,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(draw().await.unwrap(), 229_000_000 / 2);
+        assert_eq!(draw().await.unwrap(), 61_000_000 / 2);
         assert_eq!(draw().await.unwrap(), 0);
         cleanup(&pool, fixture).await;
     }
@@ -2119,7 +2182,7 @@ mod tests {
             draw_organization(&pool, &fixture.organization_id),
         );
         let (left, right) = (left.unwrap(), right.unwrap());
-        assert_eq!(left + right, 229_000_000, "{left} {right}");
+        assert_eq!(left + right, 61_000_000, "{left} {right}");
         assert_eq!(ledger(&pool, &fixture).await.len(), 1);
         cleanup(&pool, fixture).await;
     }
@@ -2163,7 +2226,7 @@ mod tests {
         let drawn = draw_organization(&pool, &fixture.organization_id)
             .await
             .unwrap();
-        assert_eq!(drawn, 229_000_000 / 2);
+        assert_eq!(drawn, 61_000_000 / 2);
         let entries = ledger(&pool, &fixture).await;
         assert_eq!(
             entries.last(),
@@ -3110,11 +3173,11 @@ mod tests {
         // 4. Credit returning above €0 right before draw_organization draws
         //    usage back below €0 clears the stale mark before debiting, so
         //    the next settlement records a fresh timestamp.
-        adjust("fund-before-draw", 3_100_000_000).await;
-        assert_eq!(balance(&pool, &fixture).await, 100_000_000);
+        adjust("fund-before-draw", 3_050_000_000).await;
+        assert_eq!(balance(&pool, &fixture).await, 50_000_000);
         session(&pool, &fixture, "drain", "2 hours", Some("1 hour")).await;
         let drawn = draw_organization(&pool, &org).await.unwrap();
-        assert_eq!(drawn, 229_000_000);
+        assert_eq!(drawn, 61_000_000);
         assert!(balance(&pool, &fixture).await < 0);
         assert_eq!(
             exhausted_at().await,
@@ -3302,5 +3365,43 @@ mod tests {
                 .unwrap();
         }
         cleanup(&pool, fixture).await;
+    }
+
+    #[test]
+    fn four_tier_hourly_pricing_matches_rate_schedule() {
+        let regular = Rates {
+            cpu_per_vcpu_hour: 10_000_000,
+            gvisor_cpu_per_vcpu_hour: 5_000_000,
+            reserved_cpu_per_vcpu_hour: 35_000_000,
+            confidential_cpu_per_vcpu_hour: 55_000_000,
+            memory_per_gib_hour: 5_000_000,
+            disk_per_gib_hour: 100_000,
+            parked_storage_per_gib_hour: 0,
+            gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
+        };
+        let hour = |cpu_millicores: i32, runtime_tier: RuntimeTier| {
+            usage_nano_eur(
+                regular,
+                &[SessionWindow {
+                    cpu_millicores,
+                    memory_mib: 8 * 1024,
+                    disk_gib: 120,
+                    microseconds: 3_600_000_000,
+                    paused: false,
+                    compute_multiplier_bps: BASIS_POINTS_FULL,
+                    runtime_tier,
+                }],
+            )
+        };
+        // 2 vCPU / 8 GiB / 120 GiB
+        assert_eq!(hour(2_000, RuntimeTier::Gvisor), 62_000_000);
+        assert_eq!(hour(2_000, RuntimeTier::Standard), 72_000_000);
+        assert_eq!(hour(2_000, RuntimeTier::Reserved), 122_000_000);
+        assert_eq!(hour(2_000, RuntimeTier::Confidential), 162_000_000);
+        // 4 vCPU / 8 GiB / 120 GiB
+        assert_eq!(hour(4_000, RuntimeTier::Gvisor), 72_000_000);
+        assert_eq!(hour(4_000, RuntimeTier::Standard), 92_000_000);
+        assert_eq!(hour(4_000, RuntimeTier::Reserved), 192_000_000);
+        assert_eq!(hour(4_000, RuntimeTier::Confidential), 272_000_000);
     }
 }

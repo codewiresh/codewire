@@ -107,6 +107,7 @@ pub(super) fn proto_environment(
         spawn_max_depth: environment.spawn_max_depth,
         spawn_max_children: environment.spawn_max_children,
         region: environment.region,
+        dedicated_cpu: environment.dedicated_cpu,
         ..Default::default()
     })
 }
@@ -201,6 +202,7 @@ mod tests {
             cpu_millicores: 2000,
             memory_mb: 4096,
             disk_gb: 20,
+            dedicated_cpu: false,
             total_running_seconds: 0,
             created_at: changed_at.to_rfc3339(),
             started_at: None,

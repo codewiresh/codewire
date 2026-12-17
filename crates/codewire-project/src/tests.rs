@@ -76,7 +76,7 @@ fn an_unknown_key_is_named_at_its_own_position() {
     );
     assert!(
         message.ends_with(
-            "workspace, idle_stop, idle_suspend, idle_hibernate, tailscale at line 6, column 1"
+            "workspace, idle_stop, idle_suspend, idle_hibernate, reserved_cpu, tailscale at line 6, column 1"
         ),
         "{message}"
     );

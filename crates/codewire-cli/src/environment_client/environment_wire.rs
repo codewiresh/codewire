@@ -73,6 +73,7 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
         ttl_seconds: value.ttl_seconds,
         shutdown_at: value.shutdown_at.into_option().map(timestamp_to_rfc3339),
         cpu_millicores: value.cpu_millicores,
+        dedicated_cpu: value.dedicated_cpu,
         memory_mb: value.memory_mb,
         disk_gb: value.disk_gb,
         total_running_seconds: value.total_running_seconds,

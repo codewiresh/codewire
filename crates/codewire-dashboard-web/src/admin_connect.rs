@@ -309,8 +309,6 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) billing_exempt: bool,
     pub(crate) effective_plan: String,
     pub(crate) subscriptions: Vec<AdminSubscriptionRow>,
-    /// New sandboxes reserve a CPU per vCPU instead of sharing (#3635).
-    pub(crate) dedicated_cpu: bool,
     /// Agent chat tabs enabled in the Sandbox view (on by default; can be
     /// disabled per organization by a global admin).
     pub(crate) agent_chat: bool,
@@ -906,7 +904,6 @@ pub(crate) async fn organization(
     let quota = response.quota.into_option().unwrap_or_default();
     let usage = response.usage.into_option().unwrap_or_default();
     Ok(AdminOrganizationView {
-        dedicated_cpu: organization.dedicated_cpu,
         agent_chat: organization.agent_chat,
         automations: organization.automations,
         gvisor_environments: organization.gvisor_environments,

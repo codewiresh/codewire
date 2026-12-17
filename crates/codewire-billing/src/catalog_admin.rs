@@ -394,6 +394,9 @@ const UNLIMITED_RATE_CARD: &str = "unlimited";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct RateCardRates {
     pub cpu_nano_eur_per_vcpu_hour: i64,
+    pub gvisor_cpu_nano_eur_per_vcpu_hour: i64,
+    pub reserved_cpu_nano_eur_per_vcpu_hour: i64,
+    pub confidential_cpu_nano_eur_per_vcpu_hour: i64,
     pub memory_nano_eur_per_gib_hour: i64,
     pub disk_nano_eur_per_gib_hour: i64,
     /// Per GiB-hour of disk while a Sandbox is suspended or hibernated.
@@ -404,11 +407,23 @@ pub struct RateCardRates {
 
 impl RateCardRates {
     /// Each unit rate by its column name, which is also its request field.
-    fn named_unit_rates(self) -> [(&'static str, i64); 4] {
+    fn named_unit_rates(self) -> [(&'static str, i64); 7] {
         [
             (
                 "cpu_nano_eur_per_vcpu_hour",
                 self.cpu_nano_eur_per_vcpu_hour,
+            ),
+            (
+                "gvisor_cpu_nano_eur_per_vcpu_hour",
+                self.gvisor_cpu_nano_eur_per_vcpu_hour,
+            ),
+            (
+                "reserved_cpu_nano_eur_per_vcpu_hour",
+                self.reserved_cpu_nano_eur_per_vcpu_hour,
+            ),
+            (
+                "confidential_cpu_nano_eur_per_vcpu_hour",
+                self.confidential_cpu_nano_eur_per_vcpu_hour,
             ),
             (
                 "memory_nano_eur_per_gib_hour",
@@ -426,11 +441,14 @@ impl RateCardRates {
     }
 }
 
-/// Update payload for [`update_rate_card_core`]. When
-/// `gvisor_compute_multiplier_bps` is `None`, the stored multiplier is kept.
+/// Update payload for [`update_rate_card_core`]. Optional fields keep the
+/// stored value when `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateCardUpdate {
     pub cpu_nano_eur_per_vcpu_hour: i64,
+    pub gvisor_cpu_nano_eur_per_vcpu_hour: Option<i64>,
+    pub reserved_cpu_nano_eur_per_vcpu_hour: Option<i64>,
+    pub confidential_cpu_nano_eur_per_vcpu_hour: Option<i64>,
     pub memory_nano_eur_per_gib_hour: i64,
     pub disk_nano_eur_per_gib_hour: i64,
     pub parked_storage_nano_eur_per_gib_hour: i64,
@@ -441,6 +459,11 @@ impl From<RateCardRates> for RateCardUpdate {
     fn from(rates: RateCardRates) -> Self {
         Self {
             cpu_nano_eur_per_vcpu_hour: rates.cpu_nano_eur_per_vcpu_hour,
+            gvisor_cpu_nano_eur_per_vcpu_hour: Some(rates.gvisor_cpu_nano_eur_per_vcpu_hour),
+            reserved_cpu_nano_eur_per_vcpu_hour: Some(rates.reserved_cpu_nano_eur_per_vcpu_hour),
+            confidential_cpu_nano_eur_per_vcpu_hour: Some(
+                rates.confidential_cpu_nano_eur_per_vcpu_hour,
+            ),
             memory_nano_eur_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
             disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
             parked_storage_nano_eur_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
@@ -463,6 +486,9 @@ pub struct RateCard {
 pub async fn list_rate_cards_core(pool: &PgPool) -> AppResult<Vec<RateCard>> {
     sqlx::query_as(
         r#"SELECT rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
+                  gvisor_cpu_nano_eur_per_vcpu_hour,
+                  reserved_cpu_nano_eur_per_vcpu_hour,
+                  confidential_cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at
@@ -481,7 +507,11 @@ pub async fn regular_rates_core<'e>(
     executor: impl sqlx::PgExecutor<'e>,
 ) -> AppResult<RateCardRates> {
     let rates: Option<RateCardRates> = sqlx::query_as(
-        r#"SELECT cpu_nano_eur_per_vcpu_hour, memory_nano_eur_per_gib_hour,
+        r#"SELECT cpu_nano_eur_per_vcpu_hour,
+                  gvisor_cpu_nano_eur_per_vcpu_hour,
+                  reserved_cpu_nano_eur_per_vcpu_hour,
+                  confidential_cpu_nano_eur_per_vcpu_hour,
+                  memory_nano_eur_per_gib_hour,
                   disk_nano_eur_per_gib_hour, parked_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps
              FROM billing_rate_cards
@@ -544,6 +574,13 @@ pub async fn update_rate_card_core(
     let update = update.into();
     let probe = RateCardRates {
         cpu_nano_eur_per_vcpu_hour: update.cpu_nano_eur_per_vcpu_hour,
+        gvisor_cpu_nano_eur_per_vcpu_hour: update.gvisor_cpu_nano_eur_per_vcpu_hour.unwrap_or(0),
+        reserved_cpu_nano_eur_per_vcpu_hour: update
+            .reserved_cpu_nano_eur_per_vcpu_hour
+            .unwrap_or(0),
+        confidential_cpu_nano_eur_per_vcpu_hour: update
+            .confidential_cpu_nano_eur_per_vcpu_hour
+            .unwrap_or(0),
         memory_nano_eur_per_gib_hour: update.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: update.disk_nano_eur_per_gib_hour,
         parked_storage_nano_eur_per_gib_hour: update.parked_storage_nano_eur_per_gib_hour,
@@ -559,6 +596,9 @@ pub async fn update_rate_card_core(
     let mut transaction = pool.begin().await.map_err(failed)?;
     let previous: Option<RateCard> = sqlx::query_as(
         r#"SELECT rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
+                  gvisor_cpu_nano_eur_per_vcpu_hour,
+                  reserved_cpu_nano_eur_per_vcpu_hour,
+                  confidential_cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at
@@ -580,6 +620,15 @@ pub async fn update_rate_card_core(
     }
     let rates = RateCardRates {
         cpu_nano_eur_per_vcpu_hour: update.cpu_nano_eur_per_vcpu_hour,
+        gvisor_cpu_nano_eur_per_vcpu_hour: update
+            .gvisor_cpu_nano_eur_per_vcpu_hour
+            .unwrap_or(previous.rates.gvisor_cpu_nano_eur_per_vcpu_hour),
+        reserved_cpu_nano_eur_per_vcpu_hour: update
+            .reserved_cpu_nano_eur_per_vcpu_hour
+            .unwrap_or(previous.rates.reserved_cpu_nano_eur_per_vcpu_hour),
+        confidential_cpu_nano_eur_per_vcpu_hour: update
+            .confidential_cpu_nano_eur_per_vcpu_hour
+            .unwrap_or(previous.rates.confidential_cpu_nano_eur_per_vcpu_hour),
         memory_nano_eur_per_gib_hour: update.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: update.disk_nano_eur_per_gib_hour,
         parked_storage_nano_eur_per_gib_hour: update.parked_storage_nano_eur_per_gib_hour,
@@ -614,17 +663,29 @@ pub async fn update_rate_card_core(
     }
     let updated: RateCard = sqlx::query_as(
         r#"UPDATE billing_rate_cards
-              SET cpu_nano_eur_per_vcpu_hour = $2, memory_nano_eur_per_gib_hour = $3,
-                  disk_nano_eur_per_gib_hour = $4, parked_storage_nano_eur_per_gib_hour = $5,
-                  gvisor_compute_multiplier_bps = $6, updated_at = NOW()
+              SET cpu_nano_eur_per_vcpu_hour = $2,
+                  gvisor_cpu_nano_eur_per_vcpu_hour = $3,
+                  reserved_cpu_nano_eur_per_vcpu_hour = $4,
+                  confidential_cpu_nano_eur_per_vcpu_hour = $5,
+                  memory_nano_eur_per_gib_hour = $6,
+                  disk_nano_eur_per_gib_hour = $7,
+                  parked_storage_nano_eur_per_gib_hour = $8,
+                  gvisor_compute_multiplier_bps = $9,
+                  updated_at = NOW()
             WHERE rate_card = $1
         RETURNING rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
+                  gvisor_cpu_nano_eur_per_vcpu_hour,
+                  reserved_cpu_nano_eur_per_vcpu_hour,
+                  confidential_cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at"#,
     )
     .bind(rate_card)
     .bind(rates.cpu_nano_eur_per_vcpu_hour)
+    .bind(rates.gvisor_cpu_nano_eur_per_vcpu_hour)
+    .bind(rates.reserved_cpu_nano_eur_per_vcpu_hour)
+    .bind(rates.confidential_cpu_nano_eur_per_vcpu_hour)
     .bind(rates.memory_nano_eur_per_gib_hour)
     .bind(rates.disk_nano_eur_per_gib_hour)
     .bind(rates.parked_storage_nano_eur_per_gib_hour)
@@ -1442,6 +1503,9 @@ mod tests {
     fn a_rate_card_refuses_negative_rates_and_any_charge_on_unlimited() {
         let rates = RateCardRates {
             cpu_nano_eur_per_vcpu_hour: 1,
+            gvisor_cpu_nano_eur_per_vcpu_hour: 0,
+            reserved_cpu_nano_eur_per_vcpu_hour: 0,
+            confidential_cpu_nano_eur_per_vcpu_hour: 0,
             memory_nano_eur_per_gib_hour: 0,
             disk_nano_eur_per_gib_hour: -1,
             parked_storage_nano_eur_per_gib_hour: 0,
@@ -1647,6 +1711,9 @@ mod tests {
         let mut transaction = pool.begin().await.unwrap();
         let changed = RateCardRates {
             cpu_nano_eur_per_vcpu_hour: 1,
+            gvisor_cpu_nano_eur_per_vcpu_hour: 5,
+            reserved_cpu_nano_eur_per_vcpu_hour: 6,
+            confidential_cpu_nano_eur_per_vcpu_hour: 7,
             memory_nano_eur_per_gib_hour: 2,
             disk_nano_eur_per_gib_hour: 3,
             parked_storage_nano_eur_per_gib_hour: 4,
@@ -1654,6 +1721,9 @@ mod tests {
         };
         sqlx::query(
             "UPDATE billing_rate_cards SET cpu_nano_eur_per_vcpu_hour = $1, \
+                    gvisor_cpu_nano_eur_per_vcpu_hour = $6, \
+                    reserved_cpu_nano_eur_per_vcpu_hour = $7, \
+                    confidential_cpu_nano_eur_per_vcpu_hour = $8, \
                     memory_nano_eur_per_gib_hour = $2, disk_nano_eur_per_gib_hour = $3, \
                     parked_storage_nano_eur_per_gib_hour = $4, \
                     gvisor_compute_multiplier_bps = $5 \
@@ -1664,6 +1734,9 @@ mod tests {
         .bind(changed.disk_nano_eur_per_gib_hour)
         .bind(changed.parked_storage_nano_eur_per_gib_hour)
         .bind(changed.gvisor_compute_multiplier_bps)
+        .bind(changed.gvisor_cpu_nano_eur_per_vcpu_hour)
+        .bind(changed.reserved_cpu_nano_eur_per_vcpu_hour)
+        .bind(changed.confidential_cpu_nano_eur_per_vcpu_hour)
         .execute(&mut *transaction)
         .await
         .unwrap();

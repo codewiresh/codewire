@@ -181,7 +181,7 @@ async fn configured_billing_wire_contract() {
                 .as_option()
                 .expect("rates")
                 .cpu_nano_eur_per_vcpu_hour,
-            50_000_000
+            10_000_000
         );
 
         // Automatic top-up: a member may not change it; the owner may, within

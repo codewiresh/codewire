@@ -419,7 +419,7 @@ class ListRateCardsRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class RateCard(_message.Message):
-    __slots__ = ("rate_card", "display_name", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "updated_at", "gvisor_compute_multiplier_bps")
+    __slots__ = ("rate_card", "display_name", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "updated_at", "gvisor_compute_multiplier_bps", "gvisor_cpu_nano_eur_per_vcpu_hour", "reserved_cpu_nano_eur_per_vcpu_hour", "confidential_cpu_nano_eur_per_vcpu_hour")
     RATE_CARD_FIELD_NUMBER: _ClassVar[int]
     DISPLAY_NAME_FIELD_NUMBER: _ClassVar[int]
     CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
@@ -428,6 +428,9 @@ class RateCard(_message.Message):
     PARKED_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
     GVISOR_COMPUTE_MULTIPLIER_BPS_FIELD_NUMBER: _ClassVar[int]
+    GVISOR_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
+    RESERVED_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
+    CONFIDENTIAL_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     rate_card: str
     display_name: str
     cpu_nano_eur_per_vcpu_hour: int
@@ -436,7 +439,10 @@ class RateCard(_message.Message):
     parked_storage_nano_eur_per_gib_hour: int
     updated_at: _timestamp_pb2.Timestamp
     gvisor_compute_multiplier_bps: int
-    def __init__(self, rate_card: _Optional[str] = ..., display_name: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
+    gvisor_cpu_nano_eur_per_vcpu_hour: int
+    reserved_cpu_nano_eur_per_vcpu_hour: int
+    confidential_cpu_nano_eur_per_vcpu_hour: int
+    def __init__(self, rate_card: _Optional[str] = ..., display_name: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ..., gvisor_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., reserved_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., confidential_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ...) -> None: ...
 
 class ListRateCardsResponse(_message.Message):
     __slots__ = ("rate_cards",)
@@ -445,7 +451,7 @@ class ListRateCardsResponse(_message.Message):
     def __init__(self, rate_cards: _Optional[_Iterable[_Union[RateCard, _Mapping]]] = ...) -> None: ...
 
 class UpdateRateCardRequest(_message.Message):
-    __slots__ = ("rate_card", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "expected_updated_at", "gvisor_compute_multiplier_bps")
+    __slots__ = ("rate_card", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "expected_updated_at", "gvisor_compute_multiplier_bps", "gvisor_cpu_nano_eur_per_vcpu_hour", "reserved_cpu_nano_eur_per_vcpu_hour", "confidential_cpu_nano_eur_per_vcpu_hour")
     RATE_CARD_FIELD_NUMBER: _ClassVar[int]
     CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     MEMORY_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
@@ -453,6 +459,9 @@ class UpdateRateCardRequest(_message.Message):
     PARKED_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
     GVISOR_COMPUTE_MULTIPLIER_BPS_FIELD_NUMBER: _ClassVar[int]
+    GVISOR_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
+    RESERVED_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
+    CONFIDENTIAL_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     rate_card: str
     cpu_nano_eur_per_vcpu_hour: int
     memory_nano_eur_per_gib_hour: int
@@ -460,7 +469,10 @@ class UpdateRateCardRequest(_message.Message):
     parked_storage_nano_eur_per_gib_hour: int
     expected_updated_at: _timestamp_pb2.Timestamp
     gvisor_compute_multiplier_bps: int
-    def __init__(self, rate_card: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., expected_updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
+    gvisor_cpu_nano_eur_per_vcpu_hour: int
+    reserved_cpu_nano_eur_per_vcpu_hour: int
+    confidential_cpu_nano_eur_per_vcpu_hour: int
+    def __init__(self, rate_card: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., expected_updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ..., gvisor_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., reserved_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., confidential_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ...) -> None: ...
 
 class UpdateRateCardResponse(_message.Message):
     __slots__ = ("rate_card",)

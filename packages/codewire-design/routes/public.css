@@ -2680,6 +2680,9 @@ body[data-route="pricing"] .pricing-compare-tile {
   display: grid;
   gap: var(--bento-26);
 }
+body[data-route="pricing"] .pricing-tiers-tile {
+  margin-bottom: var(--space-xl);
+}
 body[data-route="pricing"] .pricing-compare-head {
   display: flex;
   align-items: flex-end;

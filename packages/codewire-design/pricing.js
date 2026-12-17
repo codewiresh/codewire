@@ -88,14 +88,27 @@
   // hours in each period; a month is 730 hours
   const HOURS = { second: 1 / 3600, hour: 1, day: 24, week: 168, month: 730 };
   const rates = Object.fromEntries(NAMES.map((n) => [n, Number(form.dataset['rate' + n[0].toUpperCase() + n.slice(1)])]));
+  const tierCpuRates = {
+    gvisor: Number(form.dataset.rateCpuGvisor ?? rates.cpu),
+    standard: Number(form.dataset.rateCpuStandard ?? rates.cpu),
+    reserved: Number(form.dataset.rateCpuReserved ?? rates.cpu),
+    confidential: Number(form.dataset.rateCpuConfidential ?? rates.cpu),
+  };
+  const tierCpuRateText = {
+    gvisor: form.dataset.rateCpuGvisor ?? form.dataset.rateCpu,
+    standard: form.dataset.rateCpuStandard ?? form.dataset.rateCpu,
+    reserved: form.dataset.rateCpuReserved ?? form.dataset.rateCpu,
+    confidential: form.dataset.rateCpuConfidential ?? form.dataset.rateCpu,
+  };
   const inputs = Object.fromEntries(NAMES.map((n) => [n, $(`[data-pricing-input="${n}"]`, form)]));
   // A slider with data-pricing-steps moves over those sizes only; its value is the step's index.
   const steps = (n) => (inputs[n].dataset.pricingSteps || '').split(' ').filter(Boolean).map(Number);
   const read = (n) => (steps(n).length ? steps(n)[Number(inputs[n].value)] : Number(inputs[n].value));
   const write = (n, value) => { inputs[n].value = steps(n).length ? String(steps(n).indexOf(value)) : String(value); };
-  const presets = $$('[data-preset-cpu]', form), periods = $$('[data-period]', form);
-  const shape = $('[data-pricing-shape]', form), periodLabel = $('[data-pricing-period-label]', form);
+  const presets = $$('[data-preset-cpu]', form), periods = $$('[data-period]', form), tiers = $$('[data-tier]', form);
+  const shape = $('[data-pricing-shape]', form), periodLabel = $('[data-pricing-period-label]', form), cpuRateCell = $('[data-pricing-rate="cpu"]', form);
   let period = 'hour';
+  let tier = 'standard';
   // the controls need this script; without it the page shows the hourly price of the default size
   $$('[data-pricing-controls]', form).forEach((el) => { el.hidden = false; });
 
@@ -106,6 +119,10 @@
   };
   const press = (buttons, active) => buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === active)));
   const render = () => {
+    rates.cpu = tierCpuRates[tier] ?? rates.cpu;
+    if (cpuRateCell && tierCpuRateText[tier] !== undefined) {
+      cpuRateCell.textContent = `$${tierCpuRateText[tier]} per vCPU-hour`;
+    }
     const size = Object.fromEntries(NAMES.map((n) => [n, read(n)]));
     let total = 0;
     NAMES.forEach((n) => {
@@ -122,6 +139,7 @@
     press(presets, presets.find((b) => Number(b.dataset.presetCpu) === size.cpu && Number(b.dataset.presetMemory) === size.memory) || null);
   };
   presets.forEach((b) => b.addEventListener('click', () => { write('cpu', Number(b.dataset.presetCpu)); write('memory', Number(b.dataset.presetMemory)); render(); }));
+  tiers.forEach((b) => b.addEventListener('click', () => { tier = b.dataset.tier; press(tiers, b); render(); }));
   periods.forEach((b) => b.addEventListener('click', () => { period = b.dataset.period; press(periods, b); render(); }));
   NAMES.forEach((n) => inputs[n].addEventListener('input', render));
   render();

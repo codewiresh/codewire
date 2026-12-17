@@ -378,6 +378,9 @@ message RateCard {
   // gVisor compute (CPU + memory) multiplier in basis points (0..=10000;
   // 5000 = 50% off compute, persistent disk stays at full rate).
   int32 gvisor_compute_multiplier_bps = 8;
+  int64 gvisor_cpu_nano_eur_per_vcpu_hour = 9;
+  int64 reserved_cpu_nano_eur_per_vcpu_hour = 10;
+  int64 confidential_cpu_nano_eur_per_vcpu_hour = 11;
 }
 
 message ListRateCardsResponse {
@@ -395,6 +398,11 @@ message UpdateRateCardRequest {
   // Optional gVisor compute multiplier in basis points (0..=10000). When
   // omitted, the card's stored multiplier is preserved.
   optional int32 gvisor_compute_multiplier_bps = 7;
+  // Optional per-tier vCPU rates in nano-euros per vCPU-hour. When omitted,
+  // the card's stored rate is preserved.
+  optional int64 gvisor_cpu_nano_eur_per_vcpu_hour = 8;
+  optional int64 reserved_cpu_nano_eur_per_vcpu_hour = 9;
+  optional int64 confidential_cpu_nano_eur_per_vcpu_hour = 10;
 }
 
 message UpdateRateCardResponse {

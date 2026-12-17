@@ -24,21 +24,35 @@ pub(crate) const MAX_GVISOR_MULTIPLIER_BPS: i32 = 10_000;
 /// The card that is never charged; the call refuses any rate above 0 on it.
 const UNLIMITED: &str = "unlimited";
 
-/// One of a card's four rates.
+/// One of a card's seven unit rates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rate {
     Cpu,
+    GvisorCpu,
+    ReservedCpu,
+    ConfidentialCpu,
     Memory,
     Disk,
     Storage,
 }
 
 impl Rate {
-    pub(crate) const ALL: [Self; 4] = [Self::Cpu, Self::Memory, Self::Disk, Self::Storage];
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Cpu,
+        Self::GvisorCpu,
+        Self::ReservedCpu,
+        Self::ConfidentialCpu,
+        Self::Memory,
+        Self::Disk,
+        Self::Storage,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Cpu => "vCPU, per hour",
+            Self::Cpu => "Shared VM vCPU, per hour",
+            Self::GvisorCpu => "gVisor vCPU, per hour",
+            Self::ReservedCpu => "Reserved VM vCPU, per hour",
+            Self::ConfidentialCpu => "Confidential VM vCPU, per hour",
             Self::Memory => "Memory, per GiB-hour",
             Self::Disk => "Disk, per GiB-hour",
             Self::Storage => "Storage while suspended or hibernated, per GiB-hour",
@@ -49,6 +63,9 @@ impl Rate {
     pub(crate) fn field(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
+            Self::GvisorCpu => "gvisor_cpu",
+            Self::ReservedCpu => "reserved_cpu",
+            Self::ConfidentialCpu => "confidential_cpu",
             Self::Memory => "memory",
             Self::Disk => "disk",
             Self::Storage => "storage",
@@ -56,11 +73,14 @@ impl Rate {
     }
 }
 
-/// A card's four rates (in nano-euros per unit-hour) and gVisor compute
+/// A card's unit rates (in nano-euros per unit-hour) and legacy gVisor compute
 /// multiplier (in basis points, 0..=10000).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rates {
     pub(crate) cpu: i64,
+    pub(crate) gvisor_cpu: i64,
+    pub(crate) reserved_cpu: i64,
+    pub(crate) confidential_cpu: i64,
     pub(crate) memory: i64,
     pub(crate) disk: i64,
     pub(crate) storage: i64,
@@ -71,6 +91,9 @@ impl Default for Rates {
     fn default() -> Self {
         Self {
             cpu: 0,
+            gvisor_cpu: 0,
+            reserved_cpu: 0,
+            confidential_cpu: 0,
             memory: 0,
             disk: 0,
             storage: 0,
@@ -83,6 +106,9 @@ impl Rates {
     pub(crate) fn get(self, rate: Rate) -> i64 {
         match rate {
             Rate::Cpu => self.cpu,
+            Rate::GvisorCpu => self.gvisor_cpu,
+            Rate::ReservedCpu => self.reserved_cpu,
+            Rate::ConfidentialCpu => self.confidential_cpu,
             Rate::Memory => self.memory,
             Rate::Disk => self.disk,
             Rate::Storage => self.storage,
@@ -393,6 +419,9 @@ pub(crate) async fn update_rate_card(
     let mut request = UpdateRateCardRequest {
         rate_card,
         cpu_nano_eur_per_vcpu_hour: rates.cpu,
+        gvisor_cpu_nano_eur_per_vcpu_hour: Some(rates.gvisor_cpu),
+        reserved_cpu_nano_eur_per_vcpu_hour: Some(rates.reserved_cpu),
+        confidential_cpu_nano_eur_per_vcpu_hour: Some(rates.confidential_cpu),
         memory_nano_eur_per_gib_hour: rates.memory,
         disk_nano_eur_per_gib_hour: rates.disk,
         parked_storage_nano_eur_per_gib_hour: rates.storage,
@@ -540,6 +569,9 @@ fn card_view(card: RateCard) -> RateCardView {
         version,
         Rates {
             cpu: card.cpu_nano_eur_per_vcpu_hour,
+            gvisor_cpu: card.gvisor_cpu_nano_eur_per_vcpu_hour,
+            reserved_cpu: card.reserved_cpu_nano_eur_per_vcpu_hour,
+            confidential_cpu: card.confidential_cpu_nano_eur_per_vcpu_hour,
             memory: card.memory_nano_eur_per_gib_hour,
             disk: card.disk_nano_eur_per_gib_hour,
             storage: card.parked_storage_nano_eur_per_gib_hour,
@@ -755,6 +787,9 @@ mod tests {
             },
             Rates {
                 cpu: 43_800_000,
+                gvisor_cpu: 5_000_000,
+                reserved_cpu: 35_000_000,
+                confidential_cpu: 55_000_000,
                 memory: 14_100_000,
                 disk: 87_000,
                 storage: 0,
@@ -786,7 +821,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("vCPU, per hour", "$0.0438", "$0.0538", false),
+                ("Shared VM vCPU, per hour", "$0.0438", "$0.0538", false),
                 (
                     "Storage while suspended or hibernated, per GiB-hour",
                     "$0",

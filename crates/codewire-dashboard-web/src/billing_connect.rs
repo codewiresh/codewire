@@ -185,6 +185,9 @@ fn facts_of(overview: &GetBillingOverviewResponse) -> CreditFacts {
         billing_enabled: overview.billing_enabled,
         unmetered: overview.unmetered,
         cpu_nano_eur_per_vcpu_hour: rates.cpu_nano_eur_per_vcpu_hour,
+        gvisor_cpu_nano_eur_per_vcpu_hour: rates.gvisor_cpu_nano_eur_per_vcpu_hour,
+        reserved_cpu_nano_eur_per_vcpu_hour: rates.reserved_cpu_nano_eur_per_vcpu_hour,
+        confidential_cpu_nano_eur_per_vcpu_hour: rates.confidential_cpu_nano_eur_per_vcpu_hour,
         memory_nano_eur_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
         exhausted_at: overview

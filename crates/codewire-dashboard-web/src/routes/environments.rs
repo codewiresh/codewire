@@ -168,6 +168,7 @@ pub(super) struct ResizeApplySubmission {
 struct EnvironmentSubmission {
     csrf: String,
     draft_id: String,
+    dedicated_cpu: bool,
     input: CreateInput,
     environment_vars_raw: String,
     environment_vars_error: Option<String>,
@@ -336,6 +337,10 @@ impl EnvironmentSubmission {
             source_snapshot_id: take(&mut values, "source_snapshot_id").trim().to_owned(),
             preset_name: take(&mut values, "preset_name"),
             save_preset: take(&mut values, "save_preset") == "true",
+            dedicated_cpu: matches!(
+                take(&mut values, "dedicated_cpu").as_str(),
+                "1" | "true" | "on"
+            ),
             input: CreateInput {
                 name: take(&mut values, "name"),
                 preset_id: take(&mut values, "preset_id"),
@@ -418,6 +423,7 @@ impl EnvironmentSubmission {
             } else {
                 input.ttl.trim().to_owned()
             },
+            dedicated_cpu: self.dedicated_cpu,
             isolation_tier: input.isolation_tier.trim().to_owned(),
             confidential_available: false,
             show_confidential_controls: false,
@@ -552,6 +558,11 @@ impl EnvironmentSubmission {
                     form.preset_error =
                         "Presets cannot pin a host placement. Choose Cloud first.".to_owned();
                 }
+                if self.dedicated_cpu {
+                    form.placement_error =
+                        "Reserved CPU is only supported on hosted cloud VMs, not enrolled hosts."
+                            .to_owned();
+                }
                 if !self.source_snapshot_id.is_empty() {
                     form.placement_error =
                         "Environments on a host cannot start from a hosted snapshot.".to_owned();
@@ -628,6 +639,10 @@ impl EnvironmentSubmission {
             &default_selection
         };
         let mut request = codewire_project_proto::create_request(org_id, draft?, selection);
+        request.dedicated_cpu = self.dedicated_cpu
+            && selected_host.is_none()
+            && request.isolation_tier.as_known()
+                == Some(codewire_proto::codewire::v1::IsolationTier::Standard);
         if !self.source_snapshot_id.is_empty() {
             request.source_snapshot_id = self.source_snapshot_id.clone();
         }
@@ -2626,6 +2641,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         memory: codewire_project::compute_defaults::CLOUD_DEFAULT_MEMORY_MIB.to_string(),
         disk: codewire_project::compute_defaults::CLOUD_DEFAULT_DISK_GIB.to_string(),
         ttl: String::new(),
+        dedicated_cpu: false,
         isolation_tier: "standard".to_owned(),
         confidential_available: false,
         show_confidential_controls: false,
@@ -3959,23 +3975,12 @@ mod tests {
         .unwrap();
         assert!(hidden.contains("environment-isolation-tier"));
         assert!(hidden.contains("data-sandbox-open=\"isolation\""));
-        assert!(!hidden.contains(r#"value="confidential""#));
+        assert!(hidden.contains("data-create-reserved-cpu"));
+        assert!(hidden.contains(r#"value="standard" selected>Standard</option>"#));
         assert!(!hidden.contains(r#"value="gvisor""#));
+        assert!(!hidden.contains(r#"value="confidential""#));
 
         form.show_confidential_controls = true;
-        let visible = EnvironmentCreateFormTemplate {
-            organization: &organization,
-            form: &form,
-        }
-        .render()
-        .unwrap();
-        assert!(visible.contains("environment-isolation-tier"));
-        assert!(visible.contains("data-sandbox-open=\"isolation\""));
-        assert!(visible.contains("data-sandbox-detail=\"isolation\""));
-        assert!(!visible.contains("data-create-isolation hidden"));
-        assert!(!visible.contains(r#"value="gvisor""#));
-
-        form.show_confidential_controls = false;
         form.gvisor_available = true;
         form.isolation_tier = "gvisor".to_owned();
         let gvisor_only = EnvironmentCreateFormTemplate {
@@ -3986,13 +3991,13 @@ mod tests {
         .unwrap();
         assert!(gvisor_only.contains("environment-isolation-tier"));
         assert!(gvisor_only.contains("data-sandbox-open=\"isolation\""));
-        assert!(gvisor_only.contains(r#"value="gvisor""#));
+        assert!(
+            gvisor_only.contains(r#"value="gvisor" selected>gVisor (50% off compute)</option>"#)
+        );
         assert!(gvisor_only.contains(
             "<span class=\"cw-sandbox-section-name\">Isolation</span> <span class=\"cw-sandbox-section-value\" data-sandbox-summary>gVisor (50% off compute)</span>"
         ));
-        assert!(!gvisor_only.contains(r#"value="confidential""#));
 
-        form.show_confidential_controls = true;
         for available in [true, false] {
             form.confidential_available = available;
             let both = EnvironmentCreateFormTemplate {
@@ -4086,6 +4091,7 @@ mod tests {
                 image: String::new(),
                 region: String::new(),
                 isolation_tier: "confidential",
+                dedicated_cpu: true,
                 last_event: String::new(),
                 created: String::new(),
                 deletion_state: "unscheduled",
@@ -4195,6 +4201,7 @@ mod tests {
             image: String::new(),
             region: String::new(),
             isolation_tier: "standard",
+            dedicated_cpu: false,
             last_event: String::new(),
             created: String::new(),
             deletion_state: "unscheduled",
@@ -6681,6 +6688,7 @@ mod tests {
                 image: String::new(),
                 region: String::new(),
                 isolation_tier: "standard",
+                dedicated_cpu: false,
                 last_event: String::new(),
                 created: String::new(),
                 deletion_state: "unscheduled",
@@ -7359,6 +7367,21 @@ mod tests {
             Some(host_id)
         );
         assert_eq!(host_request.region, None);
+    }
+
+    #[test]
+    fn reserved_cpu_checkbox_sets_dedicated_cpu_on_create_request() {
+        let reserved = EnvironmentSubmission::parse(
+            b"_csrf=tok&name=res-app&image=example.test/workspace&cpu=2000&memory=8192&disk=120&isolation_tier=standard&dedicated_cpu=1",
+        )
+        .unwrap();
+        let mut form = reserved.form_view("tok".into());
+        let request = reserved.validate_and_draft("org-1", &mut form).unwrap();
+        assert!(request.dedicated_cpu);
+        assert_eq!(
+            request.isolation_tier.as_known(),
+            Some(codewire_proto::codewire::v1::IsolationTier::Standard)
+        );
     }
 
     #[test]

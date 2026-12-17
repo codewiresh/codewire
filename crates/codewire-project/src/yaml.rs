@@ -27,6 +27,7 @@ impl ProjectDocument {
             idle_stop_seconds: None,
             idle_suspend_seconds: None,
             idle_hibernate_seconds: None,
+            reserved_cpu: None,
             tailscale: None,
             working_directory_explicit,
         }
@@ -47,6 +48,12 @@ impl ProjectDocument {
     /// The same document with `idle_hibernate` set: seconds, 0 for off.
     pub fn with_idle_hibernate(mut self, seconds: Option<i32>) -> Self {
         self.idle_hibernate_seconds = seconds;
+        self
+    }
+
+    /// The same document with `reserved_cpu` set.
+    pub fn with_reserved_cpu(mut self, reserved_cpu: Option<bool>) -> Self {
+        self.reserved_cpu = reserved_cpu;
         self
     }
 
@@ -162,6 +169,7 @@ impl ProjectDocument {
             idle_hibernate: self
                 .idle_hibernate_seconds
                 .map(crate::format_idle_hibernate),
+            reserved_cpu: self.reserved_cpu,
             tailscale: self.tailscale.as_ref().map(|config| match config {
                 TailscaleConfig::Connection { connection } => YamlTailscale {
                     connection: Some(connection.as_str()),
@@ -254,6 +262,8 @@ struct YamlProject<'a> {
     idle_suspend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     idle_hibernate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_cpu: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tailscale: Option<YamlTailscale<'a>>,
 }

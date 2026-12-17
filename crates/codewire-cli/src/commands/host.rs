@@ -371,6 +371,7 @@ pub(crate) fn validate_host_create(
         || args.docker_disk.is_some()
         || args.no_docker
         || args.isolation.is_some()
+        || args.reserved_cpu
         || args.branch.is_some()
         || args.image.is_some()
         || args.install.is_some()

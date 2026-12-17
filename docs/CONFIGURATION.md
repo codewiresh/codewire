@@ -579,7 +579,7 @@ A workspace's CPU request can be lower than its vCPUs, so more sandboxes fit on 
 
 The setting applies to sandboxes created after it changes, and a change rotates the warm pools like a release. An existing sandbox keeps the ratio it runs at, through a stop, a start or a resize, until it is replaced. Confidential environments are always 1:1.
 
-A global administrator can give an organization dedicated CPU (`SetOrganizationDedicatedCpu`): its new sandboxes are 1:1 whatever this setting says. While the deployment shares, they start cold, because the warm pools share.
+Any user may opt an individual standard cloud Sandbox into Reserved (1:1) CPU at creation (`CreateEnvironmentRequest.dedicated_cpu`, `cw create --reserved-cpu`, or **Reserved VM** in the Create Sandbox selector; #7982). A global administrator can also give an entire organization dedicated CPU (`SetOrganizationDedicatedCpu`), in which case all of its new sandboxes are 1:1 regardless of the per-VM flag. While the deployment shares CPU, Reserved VMs start cold, because the warm pools share. Reserved VMs are billed at the rate card's Reserved VM vCPU rate (`reserved_cpu_nano_eur_per_vcpu_hour`).
 
 When the scheduler refuses a workspace Pod for lack of a resource for 60 seconds without a break, a create or start ends there instead of waiting out its timeout, with the error code `no_capacity` and a message for the user. A sandbox that has never run is removed; any other goes back to stopped, with its files. A resize that replaces the Pod still waits out its timeout. `codewire_environment_no_capacity_total` counts refusals by `outcome`: `destroyed` or `stopped`.
 

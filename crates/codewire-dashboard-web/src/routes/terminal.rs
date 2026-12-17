@@ -296,6 +296,7 @@ mod tests {
                 image: String::new(),
                 region: String::new(),
                 isolation_tier: "standard",
+                dedicated_cpu: false,
                 last_event: String::new(),
                 created: String::new(),
                 deletion_state: "unscheduled",

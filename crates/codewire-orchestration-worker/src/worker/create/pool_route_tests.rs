@@ -7,7 +7,8 @@ use super::*;
 use crate::runtime::RenderingIntent;
 use crate::sandbox::template::render_sandbox_template;
 use crate::sandbox::template::{
-    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_GVISOR,
+    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
+    RUNTIME_PROFILE_GVISOR,
 };
 use crate::sandbox::warm_pool::WarmPoolObjects;
 use crate::worker::create::{environment_rendering_intent, environment_template_opts};
@@ -196,12 +197,17 @@ fn only_an_exact_canonical_standard_binding_shape_is_a_pool_candidate() {
 fn a_dedicated_organization_goes_cold_only_while_the_pools_share() {
     let shared = SandboxWorkerCfg {
         cpu_sharing_ratio: CpuSharingRatio::parse(Some("2")).unwrap(),
+        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
         ..dev_cfg(SHAPES)
     };
-    let sharing = environment(1000, 4096, 10);
+    let sharing = EnvironmentRow {
+        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        ..environment(1000, 4096, 10)
+    };
     let dedicated = EnvironmentRow {
         dedicated_cpu: true,
         never_ran: false,
+        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
         ..environment(1000, 4096, 10)
     };
     assert!(candidate(&shared, &sharing).is_ok());
@@ -211,7 +217,10 @@ fn a_dedicated_organization_goes_cold_only_while_the_pools_share() {
     );
     assert_eq!(ColdReason::DedicatedCpu.as_str(), "cold_dedicated_cpu");
 
-    let off = dev_cfg(SHAPES);
+    let off = SandboxWorkerCfg {
+        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        ..dev_cfg(SHAPES)
+    };
     assert!(candidate(&off, &dedicated).is_ok());
 
     let workspace_cpu = |opts: &TemplateOpts| {

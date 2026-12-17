@@ -1135,7 +1135,6 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
             status: "active".into(),
             updated: "2026-10-28".into(),
         }],
-        dedicated_cpu: false,
         agent_chat: false,
         automations: false,
         gvisor_environments: false,
@@ -1434,7 +1433,6 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
     for on in [false, true] {
         let html = form(&render(AdminOrganizationView {
             confidential_environments: Some(on),
-            dedicated_cpu: !on,
             agent_chat: on,
             ..unsafe_organization(false)
         }));
@@ -1447,7 +1445,6 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
         assert!(html.contains(r#"<input type="hidden" name="_csrf" value="csrf-safe">"#));
         for (name, label, value) in [
             ("confidential", "Confidential environments", on),
-            ("dedicated_cpu", "Dedicated CPU", !on),
             ("agent_chat", "Agent chat", on),
         ] {
             assert!(
@@ -1456,6 +1453,9 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
             );
             assert!(html.contains(&was(name, value)), "{name} was {value}");
         }
+        assert!(!html.contains("Dedicated CPU"));
+        assert!(!html.contains(r#"name="dedicated_cpu""#));
+        assert!(!html.contains(r#"name="dedicated_cpu_was""#));
         assert!(!html.contains("Systemd workspaces"));
         assert!(!html.contains(r#"name="systemd""#));
         assert!(!html.contains(r#"name="systemd_was""#));
@@ -1477,7 +1477,7 @@ fn admin_organization_switches_are_one_checkbox_list_that_follows_each_setting()
     assert!(!html.contains(r#"name="confidential""#));
     assert!(!html.contains(r#"name="confidential_was""#));
     assert!(!html.contains("Systemd workspaces"));
-    assert!(html.contains(r#"name="dedicated_cpu_was""#));
+    assert!(!html.contains(r#"name="dedicated_cpu_was""#));
     assert!(html.contains(r#"name="agent_chat_was""#));
 }
 

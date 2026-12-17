@@ -64,7 +64,11 @@
     for (const name of ["cpu", "memory", "disk"]) {
       const control = root.querySelector(`[name="${name}"]`);
       if (control instanceof HTMLSelectElement && control.selectedOptions[0]) {
-        parts.push(control.selectedOptions[0].textContent.trim() + (name === "disk" && diskLabel ? " " + diskLabel : ""));
+        const label = control.selectedOptions[0].textContent.trim();
+        const suffix = name === "cpu" && root.querySelector('[name="dedicated_cpu"]:checked')
+          ? " reserved"
+          : name === "disk" && diskLabel ? " " + diskLabel : "";
+        parts.push(label + suffix);
       }
     }
     const ttl = root.querySelector('[name="ttl"]')?.value?.trim();
@@ -388,6 +392,33 @@
       const meshCustomFields = form.querySelector("[data-mesh-custom-fields]");
       if (meshCustomFields) meshCustomFields.hidden = mesh?.value !== "custom";
       const tier = field("isolation_tier");
+      const reservedCpuBox = field("dedicated_cpu");
+      if (reservedCpuBox instanceof HTMLInputElement) {
+        const isHostPlacement = Boolean(field("placement")?.value?.startsWith("host:"));
+        const disallowReserved = isHostPlacement || (tier instanceof HTMLSelectElement && tier.value !== "standard");
+        reservedCpuBox.disabled = disallowReserved;
+        if (disallowReserved) reservedCpuBox.checked = false;
+      }
+      const priceEl = form.querySelector("[data-create-hourly-price]");
+      if (priceEl) {
+        const wrap = priceEl.closest("[data-create-reserved-cpu]");
+        const cpu = Number(field("cpu")?.value || 0) / 1000;
+        const mem = Number(field("memory")?.value || 0) / 1024;
+        const disk = Number(field("disk")?.value || 0);
+        const reserved = Boolean(form.querySelector('[name="dedicated_cpu"]:checked'));
+        const iso = tier?.value || "standard";
+        const cpuRate = iso === "confidential"
+          ? Number(wrap?.dataset.confidentialCpuRate || 0.055)
+          : iso === "gvisor"
+            ? Number(wrap?.dataset.gvisorCpuRate || 0.005)
+            : reserved
+              ? Number(wrap?.dataset.reservedCpuRate || 0.035)
+              : Number(wrap?.dataset.cpuRate || 0.010);
+        const memRate = Number(wrap?.dataset.memoryRate || 0.005);
+        const diskRate = Number(wrap?.dataset.diskRate || 0.0001);
+        const hourly = cpu * cpuRate + mem * memRate + disk * diskRate;
+        priceEl.textContent = cpu > 0 ? `$${hourly.toFixed(3)}/hr` : "";
+      }
       const command = [install.value, script.value].map((text) => text.trim().split("\n").find((line) => !line.startsWith("#!"))).find(Boolean);
       const channels = field("inbound_channels_enabled")?.checked;
       const values = {
@@ -553,6 +584,13 @@
         const reason = form.querySelector("[data-isolation-reason]");
         reason.textContent = isHost ? copy.hostOnly : hasSnapshot ? copy.snapshotOnly : "";
         reason.hidden = !reason.textContent;
+      }
+      const reservedCpu = form.elements.namedItem("dedicated_cpu");
+      if (reservedCpu instanceof HTMLInputElement) {
+        const disallowReserved = isHost
+          || (isolationSelect instanceof HTMLSelectElement && isolationSelect.value !== "standard");
+        reservedCpu.disabled = disallowReserved;
+        if (disallowReserved) reservedCpu.checked = false;
       }
 
       const conflictNote = form.querySelector("[data-snapshot-preset-conflict]");

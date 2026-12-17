@@ -274,9 +274,10 @@ async fn resolve_identity(
     }
 
     let row = sqlx::query(
-        "SELECT org_id, isolation_tier, state, desired_state
-           FROM environments
-          WHERE id = $1",
+        "SELECT e.org_id, e.isolation_tier, e.state, e.desired_state,
+                (e.dedicated_cpu OR COALESCE((SELECT o.dedicated_cpu FROM organizations AS o WHERE o.id = e.org_id), false)) AS dedicated_cpu
+           FROM environments AS e
+          WHERE e.id = $1",
     )
     .bind(&env_id)
     .fetch_optional(pool)
@@ -286,9 +287,15 @@ async fn resolve_identity(
         return Ok(IdentityResolution::Unresolved("environment_not_found"));
     };
     let stored_org_id: String = row.try_get(0).unwrap_or_default();
-    let runtime_tier: String = row.try_get(1).unwrap_or_default();
+    let isolation_tier: String = row.try_get(1).unwrap_or_default();
     let env_state: String = row.try_get(2).unwrap_or_default();
     let desired_state: String = row.try_get(3).unwrap_or_default();
+    let dedicated_cpu: bool = row.try_get(4).unwrap_or(false);
+    let runtime_tier = if isolation_tier == "standard" && dedicated_cpu {
+        "reserved".to_owned()
+    } else {
+        isolation_tier
+    };
     let destroying_or_destroyed =
         matches!(env_state.as_str(), "destroying" | "destroyed") || desired_state == "destroyed";
     if org_id.is_empty() {

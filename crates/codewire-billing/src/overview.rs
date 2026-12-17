@@ -60,6 +60,9 @@ pub struct SubscriptionSummary {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CreditRates {
     pub cpu_per_vcpu_hour: i64,
+    pub gvisor_cpu_per_vcpu_hour: i64,
+    pub reserved_cpu_per_vcpu_hour: i64,
+    pub confidential_cpu_per_vcpu_hour: i64,
     pub memory_per_gib_hour: i64,
     pub disk_per_gib_hour: i64,
 }
@@ -349,6 +352,9 @@ async fn credit_overview(
         i64,
         i64,
         i64,
+        i64,
+        i64,
+        i64,
         bool,
         i32,
         Option<DateTime<Utc>>,
@@ -357,6 +363,9 @@ async fn credit_overview(
     let row: Row = sqlx::query_as(
         r#"SELECT
                o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
+               r.gvisor_cpu_nano_eur_per_vcpu_hour,
+               r.reserved_cpu_nano_eur_per_vcpu_hour,
+               r.confidential_cpu_nano_eur_per_vcpu_hour,
                r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
                COALESCE((SELECT balance_nano_eur FROM billing_credit_balances
                          WHERE organization_id = o.id), 0),
@@ -372,7 +381,20 @@ async fn credit_overview(
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
-    let (rate_card, cpu, memory, disk, balance, enabled, cents, exhausted_at, has_customer) = row;
+    let (
+        rate_card,
+        cpu,
+        gvisor_cpu,
+        reserved_cpu,
+        confidential_cpu,
+        memory,
+        disk,
+        balance,
+        enabled,
+        cents,
+        exhausted_at,
+        has_customer,
+    ) = row;
     let unmetered = rate_card == crate::credit::UNLIMITED_RATE_CARD;
     let month = crate::usage_cost::month_usage_nano_eur(pool, org_id, month_start).await?;
     let effective_balance = if allowance_remaining_nano_usd > 0 {
@@ -397,6 +419,9 @@ async fn credit_overview(
         balance_nano_eur: balance,
         rates: CreditRates {
             cpu_per_vcpu_hour: cpu,
+            gvisor_cpu_per_vcpu_hour: gvisor_cpu,
+            reserved_cpu_per_vcpu_hour: reserved_cpu,
+            confidential_cpu_per_vcpu_hour: confidential_cpu,
             memory_per_gib_hour: memory,
             disk_per_gib_hour: disk,
         },

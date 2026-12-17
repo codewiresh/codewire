@@ -77,6 +77,8 @@ pub struct CreateEnvironmentBody {
     /// `<= idle_suspend_seconds`.
     pub idle_hibernate_seconds: Option<i32>,
     pub isolation_tier: String,
+    /// Per-VM Reserved (1:1) CPU reservation opt-in (#7982).
+    pub dedicated_cpu: bool,
     pub project_spec: codewire_project::ProjectSpec,
     pub expected_profile_revision: Option<u64>,
     pub confirm_personal_credentials: bool,
@@ -530,6 +532,31 @@ fn validate_confidential_storage_size(isolation_tier: &str, disk_gib: u64) -> Ap
 /// The isolation tier a create names, standard when it names none. A tier
 /// held while hosted egress is on is refused here, before anything is
 /// recorded ([`confidential_hold`]).
+fn validate_dedicated_cpu(
+    dedicated_cpu: bool,
+    has_placement_host: bool,
+    isolation_tier: &str,
+) -> AppResult<()> {
+    if !dedicated_cpu {
+        return Ok(());
+    }
+    if has_placement_host {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_dedicated_cpu",
+            "reserved CPU is only supported on hosted cloud VMs, not enrolled hosts",
+        ));
+    }
+    if isolation_tier != "standard" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_dedicated_cpu",
+            "reserved CPU is only configurable with standard isolation",
+        ));
+    }
+    Ok(())
+}
+
 fn create_isolation_tier(
     body: &CreateEnvironmentBody,
     sandbox_cfg: &SandboxWorkerCfg,
@@ -1038,11 +1065,11 @@ async fn insert_environment_attempt(
                  labels, visibility,
                  parent_environment_id, root_environment_id,
                  spawn_depth, spawn_max_depth, spawn_max_children,
-                 region, cell_id)
+                 region, cell_id, dedicated_cpu)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                  CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                  $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                 $24, $25, $26, $27, $28, $32, $33)
+                 $24, $25, $26, $27, $28, $32, $33, $34)
              RETURNING id
          ),
          lease_ins AS (
@@ -1153,6 +1180,7 @@ async fn insert_environment_attempt(
                 p.memory_mb,
                 p.disk_gb,
                 p.isolation_tier,
+                p.body.dedicated_cpu,
                 p.ttl_seconds,
                 &org_state,
                 &p.runtime,
@@ -1219,11 +1247,11 @@ async fn insert_environment_attempt(
                             labels, visibility,
                             parent_environment_id, root_environment_id,
                             spawn_depth, spawn_max_depth, spawn_max_children,
-                            region, cell_id)
+                            region, cell_id, dedicated_cpu)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28, $32, $33)
+                            $24, $25, $26, $27, $28, $32, $33, $34)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1278,6 +1306,7 @@ async fn insert_environment_attempt(
                     .bind(lease_incarnation)
                     .bind(&env_region)
                     .bind(&env_cell_id)
+                    .bind(p.body.dedicated_cpu)
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1289,6 +1318,9 @@ async fn insert_environment_attempt(
                     idle_stop_seconds,
                     idle_suspend_seconds,
                     idle_hibernate_seconds,
+                    p.body.dedicated_cpu
+                        || org_state.dedicated_cpu()
+                        || p.isolation_tier == "confidential",
                 )?
             } else {
                 let sql = format!(
@@ -1302,11 +1334,11 @@ async fn insert_environment_attempt(
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
                                 spawn_depth, spawn_max_depth, spawn_max_children,
-                                region, cell_id)
+                                region, cell_id, dedicated_cpu)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28, $32, $33)
+                                $24, $25, $26, $27, $28, $32, $33, $34)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1357,6 +1389,7 @@ async fn insert_environment_attempt(
                     .bind(lease_incarnation)
                     .bind(&env_region)
                     .bind(&env_cell_id)
+                    .bind(p.body.dedicated_cpu)
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1418,6 +1451,7 @@ async fn insert_environment_attempt(
             .bind(lease_incarnation)
             .bind(&env_region)
             .bind(&env_cell_id)
+            .bind(p.body.dedicated_cpu)
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
@@ -1520,6 +1554,7 @@ async fn insert_environment_attempt(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_plain_inserted_environment(
     row: &sqlx::postgres::PgRow,
     p: &InsertEnvironmentParams<'_>,
@@ -1528,6 +1563,7 @@ fn build_plain_inserted_environment(
     idle_stop_seconds: i32,
     idle_suspend_seconds: i32,
     idle_hibernate_seconds: i32,
+    dedicated_cpu: bool,
 ) -> Result<Environment, sqlx::Error> {
     let operation_generation = u64::try_from(
         row.try_get::<i64, _>("environment_operation_generation")?,
@@ -1577,6 +1613,7 @@ fn build_plain_inserted_environment(
         memory_mb: p.memory_mb,
         disk_gb: p.disk_gb,
         isolation_tier: p.isolation_tier.to_owned(),
+        dedicated_cpu,
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
         started_at: None,
@@ -1878,6 +1915,11 @@ pub(crate) async fn create_environment_core(
     )
     .await?;
     require_gvisor_access(pool, &state.sandbox_cfg, user, org_id, isolation_tier).await?;
+    validate_dedicated_cpu(
+        body.dedicated_cpu,
+        body.placement_host.is_some(),
+        isolation_tier,
+    )?;
     apply_project_spec_defaults(&mut body)?;
     let had_image = !body.project_spec.image.is_empty();
     let mut runtime = if had_image {
@@ -5078,5 +5120,17 @@ credentials: {profile: user/work}
         share_tx.rollback().await.unwrap();
         assert_eq!(fixture.environment_count().await, 1);
         fixture.cleanup().await;
+    }
+
+    #[test]
+    fn dedicated_cpu_refused_outside_standard_cloud_vms() {
+        assert!(validate_dedicated_cpu(false, false, "standard").is_ok());
+        assert!(validate_dedicated_cpu(false, false, "gvisor").is_ok());
+        assert!(validate_dedicated_cpu(false, false, "confidential").is_ok());
+        assert!(validate_dedicated_cpu(false, true, "standard").is_ok());
+        assert!(validate_dedicated_cpu(true, false, "standard").is_ok());
+        assert!(validate_dedicated_cpu(true, true, "standard").is_err());
+        assert!(validate_dedicated_cpu(true, false, "gvisor").is_err());
+        assert!(validate_dedicated_cpu(true, false, "confidential").is_err());
     }
 }

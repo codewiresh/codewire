@@ -73,6 +73,7 @@ struct ForkSourceRow {
     state: String,
     deletion_requested: bool,
     isolation_tier: String,
+    dedicated_cpu: bool,
     runtime_profile: String,
     cpu_millicores: i32,
     memory_mb: i32,
@@ -214,6 +215,7 @@ async fn load_and_check_fork_source_in(
                 e.state,
                 e.deletion_requested_at IS NOT NULL AS deletion_requested,
                 e.isolation_tier,
+                e.dedicated_cpu,
                 e.runtime_profile,
                 e.cpu_millicores,
                 e.memory_mb,
@@ -358,11 +360,11 @@ async fn insert_fork_target_in(
                 shutdown_at, project_spec, source_snapshot_id,
                 runtime_backend, host_id, create_request_id, idle_stop_seconds,
                 systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-                labels, visibility, region, cell_id)
+                labels, visibility, region, cell_id, dedicated_cpu)
             VALUES ($1, $2, NULL, 'sandbox', $3, $4, $5, $6, 'standard', $7,
                 CASE WHEN $8::int IS NOT NULL THEN NOW() + make_interval(secs => $8::int) END,
                 $9, NULL, 'kubernetes', NULL, $10, $11, $12, 'standard', $13, $14, $15, $16,
-                $17, $18)
+                $17, $18, $19)
             RETURNING id"#,
     )
     .bind(p.org_id)
@@ -383,6 +385,7 @@ async fn insert_fork_target_in(
     .bind(p.input.visibility.as_str())
     .bind(&p.source.region)
     .bind(&p.source.cell_id)
+    .bind(p.source.dedicated_cpu)
     .fetch_one(&mut **tx)
     .await
     .map_err(insert_refused)?;
@@ -517,6 +520,7 @@ pub(crate) async fn admit_fork_environment(
         idle_suspend_seconds: input.idle_suspend_seconds,
         idle_hibernate_seconds: input.idle_hibernate_seconds,
         isolation_tier: String::new(),
+        dedicated_cpu: source.dedicated_cpu,
         project_spec: target_spec.clone(),
         expected_profile_revision: input.expected_profile_revision,
         confirm_personal_credentials: input.confirm_personal_credentials,

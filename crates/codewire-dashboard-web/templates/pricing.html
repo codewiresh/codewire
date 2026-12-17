@@ -466,12 +466,79 @@
 
   <section id="estimate" data-st="3" data-st-key="mesh" aria-labelledby="estimate-title">
     {% if let Some(rates) = rates -%}
-    <form class="pricing-calc-row" aria-label="Sandbox price calculator" data-pricing-estimator data-rate-cpu="{{ rates.cpu }}" data-rate-memory="{{ rates.memory }}" data-rate-disk="{{ rates.disk }}">
+    <div class="tile tile--light pricing-compare-tile pricing-tiers-tile" aria-labelledby="tiers-title">
+      <div class="pricing-compare-head">
+        <div class="statement-block">
+          <p class="kicker"><i aria-hidden="true"></i>Compute options</p>
+          <h2 class="statement statement--lg" id="tiers-title">Performance and security, however you need it.</h2>
+          <p class="statement-sub">Performance is available on demand with clear, transparent pricing, from lightweight agent execution to 1:1 reserved cores and hardware-encrypted Confidential VMs.</p>
+        </div>
+      </div>
+      <div class="pricing-compare-wrap">
+        <table class="pricing-compare-table">
+          <thead>
+            <tr>
+              <th scope="col">Resource</th>
+              <th scope="col">gVisor<span>Budget agent execution</span></th>
+              <th scope="col" class="is-featured">Shared VM<span>Default, full Linux VM with Docker</span></th>
+              <th scope="col">Reserved VM<span>1:1 CPU reservation</span></th>
+              <th scope="col">Confidential VM<span>1:1 CPU with AMD SEV-SNP</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">vCPU / hour</th>
+              <td class="m">${{ rates.gvisor_cpu }}</td>
+              <td class="m is-featured">${{ rates.cpu }}</td>
+              <td class="m">${{ rates.reserved_cpu }}</td>
+              <td class="m">${{ rates.confidential_cpu }}</td>
+            </tr>
+            <tr>
+              <th scope="row">RAM GB / hour</th>
+              <td class="m">${{ rates.memory }}</td>
+              <td class="m is-featured">${{ rates.memory }}</td>
+              <td class="m">${{ rates.memory }}</td>
+              <td class="m">${{ rates.memory }}</td>
+            </tr>
+            <tr>
+              <th scope="row">Disk GB / hour</th>
+              <td class="m">${{ rates.disk }}</td>
+              <td class="m is-featured">${{ rates.disk }}</td>
+              <td class="m">${{ rates.disk }}</td>
+              <td class="m">${{ rates.disk }}</td>
+            </tr>
+            <tr>
+              <th scope="row">2 CPU / 8 GB / 120 GB</th>
+              <td class="m">{{ rates.gvisor_2_8_120 }}/hr</td>
+              <td class="m is-featured">{{ rates.shared_2_8_120 }}/hr</td>
+              <td class="m">{{ rates.reserved_2_8_120 }}/hr</td>
+              <td class="m">{{ rates.confidential_2_8_120 }}/hr</td>
+            </tr>
+            <tr>
+              <th scope="row">4 CPU / 8 GB / 120 GB</th>
+              <td class="m">{{ rates.gvisor_4_8_120 }}/hr</td>
+              <td class="m is-featured">{{ rates.shared_4_8_120 }}/hr</td>
+              <td class="m">{{ rates.reserved_4_8_120 }}/hr</td>
+              <td class="m">{{ rates.confidential_4_8_120 }}/hr</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <form class="pricing-calc-row" aria-label="Sandbox price calculator" data-pricing-estimator data-rate-cpu="{{ rates.cpu }}" data-rate-cpu-gvisor="{{ rates.gvisor_cpu }}" data-rate-cpu-standard="{{ rates.cpu }}" data-rate-cpu-reserved="{{ rates.reserved_cpu }}" data-rate-cpu-confidential="{{ rates.confidential_cpu }}" data-rate-memory="{{ rates.memory }}" data-rate-disk="{{ rates.disk }}">
       <div class="tile tile--light pricing-calc-card">
         <div class="statement-block">
           <p class="kicker"><i aria-hidden="true"></i>{{ i18n.t("pricing.hero.calculator") }}</p>
           <h2 class="statement statement--lg" id="estimate-title">{{ i18n.t("pricing.calc.title") }}</h2>
           <p class="statement-sub">{{ i18n.t("pricing.calc.sub") }}</p>
+        </div>
+
+        <div class="seg-pills" role="group" aria-label="Compute tier" hidden data-pricing-controls>
+          <button type="button" class="cw-site-segment" data-tier="gvisor" aria-pressed="false">gVisor</button>
+          <button type="button" class="cw-site-segment" data-tier="standard" aria-pressed="true">Shared VM</button>
+          <button type="button" class="cw-site-segment" data-tier="reserved" aria-pressed="false">Reserved VM</button>
+          <button type="button" class="cw-site-segment" data-tier="confidential" aria-pressed="false">Confidential VM</button>
         </div>
 
         <div class="seg-pills" role="group" aria-label="Common sizes" hidden data-pricing-controls>
@@ -518,7 +585,7 @@
           <table>
             <thead><tr><th scope="col">Resource</th><th scope="col">Rate</th><th scope="col" class="r">Cost</th></tr></thead>
             <tbody>
-              <tr><td>vCPU</td><td class="m">${{ rates.cpu }} per vCPU-hour</td><td class="m r" data-pricing-cost="cpu">{{ rates.cpu_cost }}</td></tr>
+              <tr><td>vCPU</td><td class="m" data-pricing-rate="cpu">${{ rates.cpu }} per vCPU-hour</td><td class="m r" data-pricing-cost="cpu">{{ rates.cpu_cost }}</td></tr>
               <tr><td>Memory</td><td class="m">${{ rates.memory }} per GB-hour</td><td class="m r" data-pricing-cost="memory">{{ rates.memory_cost }}</td></tr>
               <tr><td>Disk</td><td class="m">${{ rates.disk }} per GB-hour</td><td class="m r" data-pricing-cost="disk">{{ rates.disk_cost }}</td></tr>
             </tbody>

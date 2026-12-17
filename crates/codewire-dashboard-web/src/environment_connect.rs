@@ -1281,6 +1281,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
             Some(codewire_proto::codewire::v1::IsolationTier::Gvisor) => "gvisor",
             _ => "standard",
         },
+        dedicated_cpu: environment.dedicated_cpu,
         last_event: environment
             .state_changed_at
             .into_option()

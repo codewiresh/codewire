@@ -94,6 +94,9 @@ pub(crate) async fn prepare_direct_warm_insert<'a>(
     }
     let plain_sandbox = body.placement_host.is_none()
         && body.source_snapshot_id.is_none()
+        && !(body.dedicated_cpu
+            && wctx.sandbox_cfg.cpu_sharing_ratio
+                != crate::sandbox::template::CpuSharingRatio::NONE)
         && body.project_spec.secrets.project.is_empty()
         && body.project_spec.credentials.is_none()
         && body.network.is_none()
@@ -222,6 +225,7 @@ pub(super) fn build_plain_inline_row_for_insert(
     memory_mb: i32,
     disk_gb: i32,
     isolation_tier: &str,
+    dedicated_cpu: bool,
     ttl_seconds: Option<i32>,
     org_state: &OrgQuotaState,
     runtime: &RecordedRuntime,
@@ -239,7 +243,7 @@ pub(super) fn build_plain_inline_row_for_insert(
         memory_mb,
         disk_gb,
         isolation_tier: isolation_tier.to_owned(),
-        dedicated_cpu: org_state.dedicated_cpu(),
+        dedicated_cpu: dedicated_cpu || org_state.dedicated_cpu(),
         systemd_workspace: runtime.systemd_workspace,
         runtime_profile: runtime.profile.clone(),
         systemd_environments_enabled: org_state.systemd_environments_enabled(),
@@ -284,7 +288,7 @@ pub(super) fn build_plain_inline_row(
         memory_mb: env.memory_mb,
         disk_gb: env.disk_gb,
         isolation_tier: env.isolation_tier.clone(),
-        dedicated_cpu: org_state.dedicated_cpu(),
+        dedicated_cpu: env.dedicated_cpu || org_state.dedicated_cpu(),
         systemd_workspace: runtime.systemd_workspace,
         runtime_profile: runtime.profile.clone(),
         systemd_environments_enabled: org_state.systemd_environments_enabled(),
@@ -807,6 +811,7 @@ mod tests {
             memory_mb: 1024,
             disk_gb: 120,
             isolation_tier: "standard".to_owned(),
+            dedicated_cpu: false,
             total_running_seconds: 0,
             created_at: "2026-12-08T08:00:00Z".to_owned(),
             started_at: None,

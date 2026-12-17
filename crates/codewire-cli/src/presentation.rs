@@ -25,6 +25,8 @@ pub struct Environment {
     pub environment_type: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub isolation_tier: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dedicated_cpu: bool,
     pub name: Option<String>,
     pub state: String,
     pub desired_state: String,
@@ -578,6 +580,8 @@ pub struct CreateEnvironmentRequest {
     pub idle_hibernate_seconds: Option<i32>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub isolation_tier: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dedicated_cpu: bool,
     pub project_spec: codewire_project::ProjectSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_profile_revision: Option<u64>,

@@ -5,6 +5,9 @@ use crate::credit::{GVISOR_COMPUTE_MULTIPLIER_BPS, compute_multiplier_bps, draw_
 
 const REGULAR: Rates = Rates {
     cpu_per_vcpu_hour: 50_000_000,
+    gvisor_cpu_per_vcpu_hour: 25_000_000,
+    reserved_cpu_per_vcpu_hour: 35_000_000,
+    confidential_cpu_per_vcpu_hour: 55_000_000,
     memory_per_gib_hour: 16_000_000,
     disk_per_gib_hour: 100_000,
     parked_storage_per_gib_hour: 0,
@@ -19,6 +22,7 @@ fn window(cpu_millicores: i32, memory_mib: i32, disk_gib: i32, seconds: i64) -> 
         microseconds: seconds * 1_000_000,
         paused: false,
         compute_multiplier_bps: BASIS_POINTS_FULL,
+        runtime_tier: RuntimeTier::Standard,
     }
 }
 

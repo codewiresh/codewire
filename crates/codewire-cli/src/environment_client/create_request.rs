@@ -51,6 +51,7 @@ pub(super) fn proto_create_environment_request(
         spawn_max_depth: request.spawn_max_depth,
         spawn_max_children: request.spawn_max_children,
         region: request.region.clone(),
+        dedicated_cpu: request.dedicated_cpu,
         tailscale: request
             .tailscale
             .as_ref()
@@ -82,6 +83,7 @@ pub(super) fn create_environment_request_from_proto(
                 String::new()
             }
         },
+        dedicated_cpu: value.dedicated_cpu,
         project_spec,
         expected_profile_revision: value.expected_profile_revision,
         confirm_personal_credentials: value.confirm_personal_credentials,

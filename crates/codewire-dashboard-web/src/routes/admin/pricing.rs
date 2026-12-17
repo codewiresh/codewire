@@ -62,12 +62,24 @@ pub(in crate::routes) struct ReviewSubmission {
     display_name: String,
     expected_updated_at: String,
     now_cpu: i64,
+    #[serde(default)]
+    now_gvisor_cpu: i64,
+    #[serde(default)]
+    now_reserved_cpu: i64,
+    #[serde(default)]
+    now_confidential_cpu: i64,
     now_memory: i64,
     now_disk: i64,
     now_storage: i64,
     #[serde(default = "default_gvisor_bps")]
     now_gvisor_bps: i32,
     cpu: String,
+    #[serde(default)]
+    gvisor_cpu: Option<String>,
+    #[serde(default)]
+    reserved_cpu: Option<String>,
+    #[serde(default)]
+    confidential_cpu: Option<String>,
     memory: String,
     disk: String,
     storage: String,
@@ -83,6 +95,12 @@ pub(in crate::routes) struct UpdateSubmission {
     rate_card: String,
     expected_updated_at: String,
     cpu_nano: i64,
+    #[serde(default)]
+    gvisor_cpu_nano: Option<i64>,
+    #[serde(default)]
+    reserved_cpu_nano: Option<i64>,
+    #[serde(default)]
+    confidential_cpu_nano: Option<i64>,
     memory_nano: i64,
     disk_nano: i64,
     storage_nano: i64,
@@ -180,8 +198,23 @@ pub(in crate::routes) async fn review(
     let Some(mut card) = submitted_card(&submission) else {
         return pricing_redirect(&[("error", "invalid")], &headers);
     };
+    let gvisor_cpu_text = submission
+        .gvisor_cpu
+        .clone()
+        .unwrap_or_else(|| card.fields[1].value.clone());
+    let reserved_cpu_text = submission
+        .reserved_cpu
+        .clone()
+        .unwrap_or_else(|| card.fields[2].value.clone());
+    let confidential_cpu_text = submission
+        .confidential_cpu
+        .clone()
+        .unwrap_or_else(|| card.fields[3].value.clone());
     let typed = [
         &submission.cpu,
+        &gvisor_cpu_text,
+        &reserved_cpu_text,
+        &confidential_cpu_text,
         &submission.memory,
         &submission.disk,
         &submission.storage,
@@ -191,8 +224,18 @@ pub(in crate::routes) async fn review(
         Some(text) => percent_bps(text),
         None => Some(card.rates.gvisor_multiplier_bps),
     };
-    let ([Some(cpu), Some(memory), Some(disk), Some(storage)], Some(gvisor_multiplier_bps)) =
-        (amounts, gvisor_multiplier_bps)
+    let (
+        [
+            Some(cpu),
+            Some(gvisor_cpu),
+            Some(reserved_cpu),
+            Some(confidential_cpu),
+            Some(memory),
+            Some(disk),
+            Some(storage),
+        ],
+        Some(gvisor_multiplier_bps),
+    ) = (amounts, gvisor_multiplier_bps)
     else {
         // The edit form again, as typed, with each refused amount marked.
         for ((field, text), amount) in card.fields.iter_mut().zip(typed).zip(amounts) {
@@ -212,6 +255,9 @@ pub(in crate::routes) async fn review(
     };
     let new = Rates {
         cpu,
+        gvisor_cpu,
+        reserved_cpu,
+        confidential_cpu,
         memory,
         disk,
         storage,
@@ -254,6 +300,9 @@ pub(in crate::routes) async fn update(
         .is_none_or(|bps| (0..=MAX_GVISOR_MULTIPLIER_BPS).contains(&bps));
     let provisional = Rates {
         cpu: submission.cpu_nano,
+        gvisor_cpu: submission.gvisor_cpu_nano.unwrap_or(0),
+        reserved_cpu: submission.reserved_cpu_nano.unwrap_or(0),
+        confidential_cpu: submission.confidential_cpu_nano.unwrap_or(0),
         memory: submission.memory_nano,
         disk: submission.disk_nano,
         storage: submission.storage_nano,
@@ -281,6 +330,15 @@ pub(in crate::routes) async fn update(
         return pricing_redirect(&[("error", "invalid")], &headers);
     }
     let new = Rates {
+        gvisor_cpu: submission
+            .gvisor_cpu_nano
+            .unwrap_or(current.rates.gvisor_cpu),
+        reserved_cpu: submission
+            .reserved_cpu_nano
+            .unwrap_or(current.rates.reserved_cpu),
+        confidential_cpu: submission
+            .confidential_cpu_nano
+            .unwrap_or(current.rates.confidential_cpu),
         gvisor_multiplier_bps: submission
             .gvisor_bps
             .unwrap_or(current.rates.gvisor_multiplier_bps),
@@ -477,6 +535,9 @@ fn submitted_card(submission: &ReviewSubmission) -> Option<RateCardView> {
     let version = CardVersion::parse(&submission.expected_updated_at)?;
     let rates = Rates {
         cpu: submission.now_cpu,
+        gvisor_cpu: submission.now_gvisor_cpu,
+        reserved_cpu: submission.now_reserved_cpu,
+        confidential_cpu: submission.now_confidential_cpu,
         memory: submission.now_memory,
         disk: submission.now_disk,
         storage: submission.now_storage,

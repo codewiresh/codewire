@@ -1520,6 +1520,7 @@ pub(crate) struct EnvironmentRow {
     pub(crate) image: String,
     pub(crate) region: String,
     pub(crate) isolation_tier: &'static str,
+    pub(crate) dedicated_cpu: bool,
     pub(crate) last_event: String,
     pub(crate) created: String,
     pub(crate) deletion_state: &'static str,
@@ -2645,6 +2646,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) memory: String,
     pub(crate) disk: String,
     pub(crate) ttl: String,
+    pub(crate) dedicated_cpu: bool,
     pub(crate) isolation_tier: String,
     pub(crate) confidential_available: bool,
     pub(crate) show_confidential_controls: bool,
@@ -2845,7 +2847,11 @@ impl EnvironmentCreateFormView {
             .into_iter()
             .find(|choice| choice.selected)
         {
-            parts.push(cpu.label);
+            if self.dedicated_cpu {
+                parts.push(format!("{} reserved", cpu.label));
+            } else {
+                parts.push(cpu.label);
+            }
         }
         if let Some(mem) = self
             .memory_choices()
@@ -2906,7 +2912,7 @@ impl EnvironmentCreateFormView {
     pub(crate) fn isolation_summary(&self) -> String {
         match self.isolation_tier.as_str() {
             "gvisor" if self.gvisor_available => self.gvisor_option_label(),
-            "confidential" if self.show_confidential_controls => "Confidential".to_owned(),
+            "confidential" if self.confidential_available => "Confidential".to_owned(),
             _ => "Standard".to_owned(),
         }
     }

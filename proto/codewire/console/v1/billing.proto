@@ -214,6 +214,9 @@ message GetPublicRatesResponse {
   // gVisor compute (CPU + memory) multiplier in basis points (0..=10000).
   int32 gvisor_compute_multiplier_bps = 5;
   repeated PublicPlanDefinition plans = 6;
+  int64 gvisor_cpu_nano_eur_per_vcpu_hour = 7;
+  int64 reserved_cpu_nano_eur_per_vcpu_hour = 8;
+  int64 confidential_cpu_nano_eur_per_vcpu_hour = 9;
 }
 
 message GetBillingOverviewRequest {
@@ -311,6 +314,9 @@ message CreditRates {
   int64 cpu_nano_eur_per_vcpu_hour = 1;
   int64 memory_nano_eur_per_gib_hour = 2;
   int64 disk_nano_eur_per_gib_hour = 3;
+  int64 gvisor_cpu_nano_eur_per_vcpu_hour = 4;
+  int64 reserved_cpu_nano_eur_per_vcpu_hour = 5;
+  int64 confidential_cpu_nano_eur_per_vcpu_hour = 6;
 }
 
 message UpdateAutoTopUpRequest {

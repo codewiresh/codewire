@@ -43,6 +43,9 @@ pub(crate) struct CreditFacts {
     pub(crate) billing_enabled: bool,
     pub(crate) unmetered: bool,
     pub(crate) cpu_nano_eur_per_vcpu_hour: i64,
+    pub(crate) gvisor_cpu_nano_eur_per_vcpu_hour: i64,
+    pub(crate) reserved_cpu_nano_eur_per_vcpu_hour: i64,
+    pub(crate) confidential_cpu_nano_eur_per_vcpu_hour: i64,
     pub(crate) memory_nano_eur_per_gib_hour: i64,
     pub(crate) disk_nano_eur_per_gib_hour: i64,
     /// When the organization ran out, in Unix seconds. Billing reports it
@@ -92,14 +95,58 @@ impl CreditFacts {
     }
 }
 
-const BASIS_POINTS_FULL: i128 = 10_000;
-const GVISOR_COMPUTE_MULTIPLIER_BPS: i128 = 5_000;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ComputeTier {
+    #[default]
+    Shared,
+    Gvisor,
+    Reserved,
+    Confidential,
+}
 
-fn compute_multiplier_bps(isolation_tier: &str) -> i128 {
-    if isolation_tier == "gvisor" {
-        GVISOR_COMPUTE_MULTIPLIER_BPS
-    } else {
-        BASIS_POINTS_FULL
+impl ComputeTier {
+    pub(crate) fn from_row(isolation_tier: &str, dedicated_cpu: bool) -> Self {
+        match isolation_tier {
+            "gvisor" => Self::Gvisor,
+            "confidential" => Self::Confidential,
+            _ if dedicated_cpu => Self::Reserved,
+            _ => Self::Shared,
+        }
+    }
+}
+
+impl CreditFacts {
+    fn cpu_rate_for(&self, tier: ComputeTier) -> i64 {
+        match tier {
+            ComputeTier::Shared => self.cpu_nano_eur_per_vcpu_hour,
+            ComputeTier::Gvisor => {
+                if self.gvisor_cpu_nano_eur_per_vcpu_hour > 0
+                    || self.cpu_nano_eur_per_vcpu_hour == 0
+                {
+                    self.gvisor_cpu_nano_eur_per_vcpu_hour
+                } else {
+                    self.cpu_nano_eur_per_vcpu_hour / 2
+                }
+            }
+            ComputeTier::Reserved => {
+                if self.reserved_cpu_nano_eur_per_vcpu_hour > 0
+                    || self.cpu_nano_eur_per_vcpu_hour == 0
+                {
+                    self.reserved_cpu_nano_eur_per_vcpu_hour
+                } else {
+                    self.cpu_nano_eur_per_vcpu_hour
+                }
+            }
+            ComputeTier::Confidential => {
+                if self.confidential_cpu_nano_eur_per_vcpu_hour > 0
+                    || self.cpu_nano_eur_per_vcpu_hour == 0
+                {
+                    self.confidential_cpu_nano_eur_per_vcpu_hour
+                } else {
+                    self.cpu_nano_eur_per_vcpu_hour
+                }
+            }
+        }
     }
 }
 
@@ -111,7 +158,7 @@ pub(crate) struct SandboxLoad {
     pub(crate) cpu_millicores: i32,
     pub(crate) memory_mib: i32,
     pub(crate) disk_gib: i32,
-    pub(crate) compute_multiplier_bps: i128,
+    pub(crate) compute_tier: ComputeTier,
 }
 
 impl From<&EnvironmentRow> for SandboxLoad {
@@ -121,7 +168,7 @@ impl From<&EnvironmentRow> for SandboxLoad {
             cpu_millicores: row.cpu_millicores,
             memory_mib: row.memory_mb,
             disk_gib: row.disk_gb,
-            compute_multiplier_bps: compute_multiplier_bps(row.isolation_tier),
+            compute_tier: ComputeTier::from_row(row.isolation_tier, row.dedicated_cpu),
         }
     }
 }
@@ -309,7 +356,7 @@ pub(crate) fn price_sandbox(facts: &CreditFacts, row: &mut EnvironmentRow) {
         cpu_millicores: row.cpu_millicores,
         memory_mib: row.memory_mb,
         disk_gib: row.disk_gb,
-        compute_multiplier_bps: compute_multiplier_bps(row.isolation_tier),
+        compute_tier: ComputeTier::from_row(row.isolation_tier, row.dedicated_cpu),
     };
     let hourly = hourly_cost_scaled(facts, &[size]);
     row.hourly_rate = format!("{}/h", euro_text((hourly / SIZE_DENOMINATOR) as i64));
@@ -324,15 +371,11 @@ fn hourly_cost_scaled(facts: &CreditFacts, sandboxes: &[SandboxLoad]) -> i128 {
         .iter()
         .filter(|load| load.running)
         .map(|load| {
-            let compute = (i128::from(load.cpu_millicores.max(0))
-                * 1_024
-                * i128::from(facts.cpu_nano_eur_per_vcpu_hour)
+            let cpu_rate = facts.cpu_rate_for(load.compute_tier);
+            i128::from(load.cpu_millicores.max(0)) * 1_024 * i128::from(cpu_rate)
                 + i128::from(load.memory_mib.max(0))
                     * 1_000
-                    * i128::from(facts.memory_nano_eur_per_gib_hour))
-                * load.compute_multiplier_bps.max(0)
-                / BASIS_POINTS_FULL;
-            compute
+                    * i128::from(facts.memory_nano_eur_per_gib_hour)
                 + i128::from(load.disk_gib.max(0))
                     * SIZE_DENOMINATOR
                     * i128::from(facts.disk_nano_eur_per_gib_hour)
@@ -381,6 +424,9 @@ mod tests {
             billing_enabled: true,
             unmetered: false,
             cpu_nano_eur_per_vcpu_hour: 43_800_000,
+            gvisor_cpu_nano_eur_per_vcpu_hour: 21_900_000,
+            reserved_cpu_nano_eur_per_vcpu_hour: 35_000_000,
+            confidential_cpu_nano_eur_per_vcpu_hour: 55_000_000,
             memory_nano_eur_per_gib_hour: 14_100_000,
             disk_nano_eur_per_gib_hour: 87_000,
             exhausted_at: None,
@@ -404,7 +450,7 @@ mod tests {
             cpu_millicores: 2_000,
             memory_mib: 8_192,
             disk_gib: 10,
-            compute_multiplier_bps: BASIS_POINTS_FULL,
+            compute_tier: ComputeTier::Shared,
         }
     }
     const HOURLY: i64 = 2 * 43_800_000 + 8 * 14_100_000 + 10 * 87_000;
@@ -793,11 +839,20 @@ mod tests {
         price_sandbox(&facts(), &mut row);
         assert_eq!(row.hourly_rate, "$0.14487/h");
         assert_eq!(row.cost, "$0.43461");
-        // Same shape on gvisor: 50% off compute ($0.07200/h) + full disk ($0.00087/h) = $0.07287/h.
+        // Same shape on gvisor: gvisor vCPU ($0.0219 * 2 = $0.0438) + full RAM ($0.0564) + disk ($0.00087) = $0.10107/h.
         row.isolation_tier = "gvisor";
         price_sandbox(&facts(), &mut row);
-        assert_eq!(row.hourly_rate, "$0.07287/h");
-        assert_eq!(row.cost, "$0.21861");
+        assert_eq!(row.hourly_rate, "$0.10107/h");
+        assert_eq!(row.cost, "$0.30321");
+        // Reserved VM: reserved vCPU ($0.035 * 2 = $0.070) + full RAM ($0.0564) + disk ($0.00087) = $0.12727/h.
+        row.isolation_tier = "standard";
+        row.dedicated_cpu = true;
+        price_sandbox(&facts(), &mut row);
+        assert_eq!(row.hourly_rate, "$0.12727/h");
+        // Confidential VM: confidential vCPU ($0.055 * 2 = $0.110) + full RAM ($0.0564) + disk ($0.00087) = $0.16727/h.
+        row.isolation_tier = "confidential";
+        price_sandbox(&facts(), &mut row);
+        assert_eq!(row.hourly_rate, "$0.16727/h");
         // Never run: nothing spent, at the same rate.
         let mut fresh = crate::environment_connect::environment_row(
             codewire_proto::codewire::v1::Environment {

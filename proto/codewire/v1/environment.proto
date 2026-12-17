@@ -288,6 +288,9 @@ message Environment {
   // set once it enters its pre-stop warning window (#6109). Absent otherwise;
   // cleared on activity, start, or stop.
   google.protobuf.Timestamp idle_stop_at = 62;
+  // Whether this Sandbox reserves dedicated (1:1) host CPU (Reserved VM,
+  // Confidential VM, or organization-wide dedicated CPU).
+  bool dedicated_cpu = 63;
 }
 
 // The host an environment runs on, as it is now.
@@ -432,6 +435,9 @@ message CreateEnvironmentRequest {
   // (`eu`), or inherits the source snapshot's region when `source_snapshot_id`
   // is set. Mutually exclusive with `placement.host`.
   optional string region = 46;
+  // Opt into dedicated (1:1) host CPU reservation (Reserved VM). Allowed for
+  // all standard cloud creates; starts cold on shared-CPU clusters.
+  bool dedicated_cpu = 47;
 }
 
 // An environment's placement (#3609, #7668). At most one field is set.

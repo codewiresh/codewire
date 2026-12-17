@@ -465,12 +465,79 @@
   </section>
 
   <section id="estimate" data-st="3" data-st-key="mesh" aria-labelledby="estimate-title">
-    <form class="pricing-calc-row" aria-label="Sandbox price calculator" data-pricing-estimator data-rate-cpu="0.0438" data-rate-memory="0.0141" data-rate-disk="0.000087">
+    <div class="tile tile--light pricing-compare-tile pricing-tiers-tile" aria-labelledby="tiers-title">
+      <div class="pricing-compare-head">
+        <div class="statement-block">
+          <p class="kicker"><i aria-hidden="true"></i>Compute options</p>
+          <h2 class="statement statement--lg" id="tiers-title">Performance and security, however you need it.</h2>
+          <p class="statement-sub">Performance is available on demand with clear, transparent pricing, from lightweight agent execution to 1:1 reserved cores and hardware-encrypted Confidential VMs.</p>
+        </div>
+      </div>
+      <div class="pricing-compare-wrap">
+        <table class="pricing-compare-table">
+          <thead>
+            <tr>
+              <th scope="col">Resource</th>
+              <th scope="col">gVisor<span>Budget agent execution</span></th>
+              <th scope="col" class="is-featured">Shared VM<span>Default, full Linux VM with Docker</span></th>
+              <th scope="col">Reserved VM<span>1:1 CPU reservation</span></th>
+              <th scope="col">Confidential VM<span>1:1 CPU with AMD SEV-SNP</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">vCPU / hour</th>
+              <td class="m">$0.005</td>
+              <td class="m is-featured">$0.01</td>
+              <td class="m">$0.035</td>
+              <td class="m">$0.055</td>
+            </tr>
+            <tr>
+              <th scope="row">RAM GB / hour</th>
+              <td class="m">$0.005</td>
+              <td class="m is-featured">$0.005</td>
+              <td class="m">$0.005</td>
+              <td class="m">$0.005</td>
+            </tr>
+            <tr>
+              <th scope="row">Disk GB / hour</th>
+              <td class="m">$0.0001</td>
+              <td class="m is-featured">$0.0001</td>
+              <td class="m">$0.0001</td>
+              <td class="m">$0.0001</td>
+            </tr>
+            <tr>
+              <th scope="row">2 CPU / 8 GB / 120 GB</th>
+              <td class="m">$0.062/hr</td>
+              <td class="m is-featured">$0.072/hr</td>
+              <td class="m">$0.122/hr</td>
+              <td class="m">$0.162/hr</td>
+            </tr>
+            <tr>
+              <th scope="row">4 CPU / 8 GB / 120 GB</th>
+              <td class="m">$0.072/hr</td>
+              <td class="m is-featured">$0.092/hr</td>
+              <td class="m">$0.192/hr</td>
+              <td class="m">$0.272/hr</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <form class="pricing-calc-row" aria-label="Sandbox price calculator" data-pricing-estimator data-rate-cpu="0.01" data-rate-cpu-gvisor="0.005" data-rate-cpu-standard="0.01" data-rate-cpu-reserved="0.035" data-rate-cpu-confidential="0.055" data-rate-memory="0.005" data-rate-disk="0.0001">
       <div class="tile tile--light pricing-calc-card">
         <div class="statement-block">
           <p class="kicker"><i aria-hidden="true"></i>Calculator</p>
           <h2 class="statement statement--lg" id="estimate-title">Price a sandbox.</h2>
           <p class="statement-sub">Pick a size, or set each resource yourself. You pay per second while a sandbox runs, and nothing while it’s stopped.</p>
+        </div>
+
+        <div class="seg-pills" role="group" aria-label="Compute tier" hidden data-pricing-controls>
+          <button type="button" class="cw-site-segment" data-tier="gvisor" aria-pressed="false">gVisor</button>
+          <button type="button" class="cw-site-segment" data-tier="standard" aria-pressed="true">Shared VM</button>
+          <button type="button" class="cw-site-segment" data-tier="reserved" aria-pressed="false">Reserved VM</button>
+          <button type="button" class="cw-site-segment" data-tier="confidential" aria-pressed="false">Confidential VM</button>
         </div>
 
         <div class="seg-pills" role="group" aria-label="Common sizes" hidden data-pricing-controls>
@@ -510,16 +577,16 @@
           <button type="button" class="cw-site-segment" data-period="month" aria-pressed="false">Month</button>
         </div>
 
-        <p class="pricing-total"><output for="estimate-cpu estimate-memory estimate-disk" data-pricing-cost="total">$0.2108</output> <span class="pricing-total-unit" data-pricing-period-label>per hour</span></p>
+        <p class="pricing-total"><output for="estimate-cpu estimate-memory estimate-disk" data-pricing-cost="total">$0.072</output> <span class="pricing-total-unit" data-pricing-period-label>per hour</span></p>
         <p class="pricing-shape" data-pricing-shape>2 vCPU · 8 GB memory · 120 GB disk</p>
 
         <div class="tw">
           <table>
             <thead><tr><th scope="col">Resource</th><th scope="col">Rate</th><th scope="col" class="r">Cost</th></tr></thead>
             <tbody>
-              <tr><td>vCPU</td><td class="m">$0.0438 per vCPU-hour</td><td class="m r" data-pricing-cost="cpu">$0.0876</td></tr>
-              <tr><td>Memory</td><td class="m">$0.0141 per GB-hour</td><td class="m r" data-pricing-cost="memory">$0.1128</td></tr>
-              <tr><td>Disk</td><td class="m">$0.000087 per GB-hour</td><td class="m r" data-pricing-cost="disk">$0.01044</td></tr>
+              <tr><td>vCPU</td><td class="m" data-pricing-rate="cpu">$0.01 per vCPU-hour</td><td class="m r" data-pricing-cost="cpu">$0.02</td></tr>
+              <tr><td>Memory</td><td class="m">$0.005 per GB-hour</td><td class="m r" data-pricing-cost="memory">$0.04</td></tr>
+              <tr><td>Disk</td><td class="m">$0.0001 per GB-hour</td><td class="m r" data-pricing-cost="disk">$0.012</td></tr>
             </tbody>
           </table>
         </div>

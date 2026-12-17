@@ -115,6 +115,13 @@ pub(crate) struct EnvCreateArgs {
     #[arg(long, value_parser = ["standard", "gvisor", "confidential"], help = "Product isolation tier")]
     pub(crate) isolation: Option<String>,
     #[arg(
+        long = "reserved-cpu",
+        visible_alias = "dedicated-cpu",
+        conflicts_with = "on",
+        help = "Reserve dedicated (1:1) host CPUs (Reserved VM); starts cold on shared-CPU clusters"
+    )]
+    pub(crate) reserved_cpu: bool,
+    #[arg(
         long,
         value_name = "REGION",
         conflicts_with = "on",

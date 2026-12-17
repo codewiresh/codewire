@@ -145,6 +145,9 @@ impl BillingService for BillingConnectService {
             .collect();
         connectrpc::Response::ok(GetPublicRatesResponse {
             cpu_nano_eur_per_vcpu_hour: rates.cpu_nano_eur_per_vcpu_hour,
+            gvisor_cpu_nano_eur_per_vcpu_hour: rates.gvisor_cpu_nano_eur_per_vcpu_hour,
+            reserved_cpu_nano_eur_per_vcpu_hour: rates.reserved_cpu_nano_eur_per_vcpu_hour,
+            confidential_cpu_nano_eur_per_vcpu_hour: rates.confidential_cpu_nano_eur_per_vcpu_hour,
             memory_nano_eur_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
             disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
             parked_storage_nano_eur_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
@@ -707,6 +710,12 @@ fn proto_billing_overview(value: BillingOverviewResponse) -> AppResult<GetBillin
         credit_balance_nano_eur: value.credit.balance_nano_eur,
         rates: Some(ProtoCreditRates {
             cpu_nano_eur_per_vcpu_hour: value.credit.rates.cpu_per_vcpu_hour,
+            gvisor_cpu_nano_eur_per_vcpu_hour: value.credit.rates.gvisor_cpu_per_vcpu_hour,
+            reserved_cpu_nano_eur_per_vcpu_hour: value.credit.rates.reserved_cpu_per_vcpu_hour,
+            confidential_cpu_nano_eur_per_vcpu_hour: value
+                .credit
+                .rates
+                .confidential_cpu_per_vcpu_hour,
             memory_nano_eur_per_gib_hour: value.credit.rates.memory_per_gib_hour,
             disk_nano_eur_per_gib_hour: value.credit.rates.disk_per_gib_hour,
             ..Default::default()

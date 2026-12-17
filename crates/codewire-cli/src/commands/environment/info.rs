@@ -102,7 +102,14 @@ where
     {
         output.push_str(&format!("{:<14} {notice}\n", "Notice:"));
     }
-    output.push_str(&format!("CPU:           {}m\n", environment.cpu_millicores));
+    if environment.dedicated_cpu {
+        output.push_str(&format!(
+            "CPU:           {}m (reserved)\n",
+            environment.cpu_millicores
+        ));
+    } else {
+        output.push_str(&format!("CPU:           {}m\n", environment.cpu_millicores));
+    }
     output.push_str(&format!(
         "Isolation:     {}\n",
         trimmed_str(&environment.isolation_tier).unwrap_or("standard")

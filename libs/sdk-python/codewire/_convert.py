@@ -41,6 +41,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     60: "spawn_max_children",
     61: "region",
     62: "idle_stop_at",
+    63: "dedicated_cpu",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -68,6 +69,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     44: "spawn_max_depth",
     45: "spawn_max_children",
     46: "region",
+    47: "dedicated_cpu",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {

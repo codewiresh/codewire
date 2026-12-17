@@ -394,12 +394,12 @@ async fn the_page_shows_each_card_and_edits_only_the_charged_ones() {
         "<a class=\"cw-nav-link\" href=\"/admin/pricing/\" aria-current=\"page\">Pricing</a>",
         "<h2 id=\"rate-card-regular-title\" class=\"cw-section-title\">Regular</h2><p class=\"cw-section-description\">Updated <time datetime=\"2026-11-23T00:00:00Z\">Nov 23, 2026, 00:00 UTC</time></p>",
         "<input type=\"hidden\" name=\"expected_updated_at\" value=\"1795392000.123456000\">",
-        "<label class=\"cw-label\" for=\"rate-regular-cpu\">vCPU, per hour<span class=\"cw-sr-only\">, in dollars</span></label><span class=\"cw-input-group\"><span aria-hidden=\"true\">$</span><input id=\"rate-regular-cpu\" name=\"cpu\" type=\"text\" inputmode=\"decimal\" value=\"0.0438\"",
+        "<label class=\"cw-label\" for=\"rate-regular-cpu\">Shared VM vCPU, per hour<span class=\"cw-sr-only\">, in dollars</span></label><span class=\"cw-input-group\"><span aria-hidden=\"true\">$</span><input id=\"rate-regular-cpu\" name=\"cpu\" type=\"text\" inputmode=\"decimal\" value=\"0.0438\"",
         "name=\"memory\" type=\"text\" inputmode=\"decimal\" value=\"0.0141\"",
         "name=\"disk\" type=\"text\" inputmode=\"decimal\" value=\"0.000087\"",
         "for=\"rate-regular-storage\">Storage while suspended or hibernated, per GiB-hour<",
         "<button class=\"cw-button\" type=\"submit\">Review</button>",
-        "<dt>vCPU, per hour</dt><dd>$0</dd>",
+        "<dt>Shared VM vCPU, per hour</dt><dd>$0</dd>",
         "<p class=\"cw-muted\">Unlimited is never charged.</p>",
     ] {
         assert!(page.body.contains(text), "missing {text}");
@@ -463,8 +463,8 @@ async fn the_review_shows_now_and_new_for_changed_rates_only() {
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     for text in [
         "<h2 id=\"price-review-title\" class=\"cw-section-title\">Review Regular's prices</h2>",
-        "<thead><tr><th scope=\"col\">Rate</th><th scope=\"col\">Now</th><th scope=\"col\">New</th></tr></thead><tbody><tr><th scope=\"row\">vCPU, per hour</th><td>$0.0438</td><td>$0.0538</td></tr></tbody>",
-        "<input type=\"hidden\" name=\"rate_card\" value=\"regular\"><input type=\"hidden\" name=\"expected_updated_at\" value=\"1795392000.123456000\"><input type=\"hidden\" name=\"cpu_nano\" value=\"53800000\"><input type=\"hidden\" name=\"memory_nano\" value=\"14100000\"><input type=\"hidden\" name=\"disk_nano\" value=\"87000\"><input type=\"hidden\" name=\"storage_nano\" value=\"0\">",
+        "<thead><tr><th scope=\"col\">Rate</th><th scope=\"col\">Now</th><th scope=\"col\">New</th></tr></thead><tbody><tr><th scope=\"row\">Shared VM vCPU, per hour</th><td>$0.0438</td><td>$0.0538</td></tr></tbody>",
+        "<input type=\"hidden\" name=\"rate_card\" value=\"regular\"><input type=\"hidden\" name=\"expected_updated_at\" value=\"1795392000.123456000\"><input type=\"hidden\" name=\"cpu_nano\" value=\"53800000\"><input type=\"hidden\" name=\"gvisor_cpu_nano\" value=\"0\"><input type=\"hidden\" name=\"reserved_cpu_nano\" value=\"0\"><input type=\"hidden\" name=\"confidential_cpu_nano\" value=\"0\"><input type=\"hidden\" name=\"memory_nano\" value=\"14100000\"><input type=\"hidden\" name=\"disk_nano\" value=\"87000\"><input type=\"hidden\" name=\"storage_nano\" value=\"0\">",
         "<a class=\"cw-button cw-button--outline\" href=\"/admin/pricing/\">Back</a><button class=\"cw-button\" type=\"submit\">Save prices</button>",
     ] {
         assert!(page.body.contains(text), "missing {text}");

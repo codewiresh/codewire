@@ -31,27 +31,35 @@ pub(crate) fn env_create_request_from_source(
         .context("invalid --ttl duration")?;
     let preset_id = trimmed_optional(args.preset_id.clone());
     let mut provenance = project_file::Provenance::new(source.clone());
-    let (mut project_spec, file_idle_stop, file_idle_suspend, file_idle_hibernate, file_tailscale) =
-        match source.path() {
-            Some(_) => {
-                let document = sources::load_platform_document(&source.paths())?;
-                provenance.unused_fields = document.unused_fields;
-                let (stop, suspend, hibernate, tailscale) = (
-                    document.idle_stop_seconds,
-                    document.idle_suspend_seconds,
-                    document.idle_hibernate_seconds,
-                    document.tailscale,
-                );
-                (document.spec, stop, suspend, hibernate, tailscale)
-            }
-            None => (
-                codewire_project::ProjectSpec::default(),
-                None,
-                None,
-                None,
-                None,
-            ),
-        };
+    let (
+        mut project_spec,
+        file_idle_stop,
+        file_idle_suspend,
+        file_idle_hibernate,
+        file_reserved_cpu,
+        file_tailscale,
+    ) = match source.path() {
+        Some(_) => {
+            let document = sources::load_platform_document(&source.paths())?;
+            provenance.unused_fields = document.unused_fields;
+            (
+                document.spec,
+                document.idle_stop_seconds,
+                document.idle_suspend_seconds,
+                document.idle_hibernate_seconds,
+                document.reserved_cpu,
+                document.tailscale,
+            )
+        }
+        None => (
+            codewire_project::ProjectSpec::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    };
     provenance.file_chose_sources =
         crate::commands::lifecycle_output::source_preview::file_chose_sources(&project_spec, args);
     let idle_stop_seconds = match args.idle_stop.as_deref() {
@@ -146,6 +154,7 @@ pub(crate) fn env_create_request_from_source(
             idle_suspend_seconds,
             idle_hibernate_seconds,
             isolation_tier: args.isolation.clone().unwrap_or_default(),
+            dedicated_cpu: args.reserved_cpu || file_reserved_cpu.unwrap_or(false),
             region: trimmed_optional(args.region.clone()),
             network_access: args.network_access.map(|a| a.as_str().to_owned()),
             allow_spawn: args.allow_spawn,

@@ -17,8 +17,7 @@ use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
 
 use crate::credit::{
-    BASIS_POINTS_FULL, Rates, SessionWindow, UNLIMITED_RATE_CARD, compute_multiplier_bps_for,
-    usage_nano_eur,
+    BASIS_POINTS_FULL, Rates, RuntimeTier, SessionWindow, UNLIMITED_RATE_CARD, usage_nano_eur,
 };
 
 const MICROSECONDS_PER_HOUR: f64 = 3_600_000_000.0;
@@ -48,15 +47,22 @@ pub struct HourCost {
 
 /// The rates the organization is charged now; zero on Unlimited.
 pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
-    let (rate_card, cpu, memory, disk, parked_storage, gvisor_compute_multiplier_bps): (
-        String,
-        i64,
-        i64,
-        i64,
-        i64,
-        i32,
-    ) = sqlx::query_as(
+    type RateRow = (String, i64, i64, i64, i64, i64, i64, i64, i32);
+    let (
+        rate_card,
+        cpu,
+        gvisor_cpu,
+        reserved_cpu,
+        confidential_cpu,
+        memory,
+        disk,
+        parked_storage,
+        gvisor_compute_multiplier_bps,
+    ): RateRow = sqlx::query_as(
         r#"SELECT o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
+                  r.gvisor_cpu_nano_eur_per_vcpu_hour,
+                  r.reserved_cpu_nano_eur_per_vcpu_hour,
+                  r.confidential_cpu_nano_eur_per_vcpu_hour,
                   r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
                   r.parked_storage_nano_eur_per_gib_hour,
                   r.gvisor_compute_multiplier_bps
@@ -71,6 +77,9 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
     if rate_card == UNLIMITED_RATE_CARD {
         return Ok(Rates {
             cpu_per_vcpu_hour: 0,
+            gvisor_cpu_per_vcpu_hour: 0,
+            reserved_cpu_per_vcpu_hour: 0,
+            confidential_cpu_per_vcpu_hour: 0,
             memory_per_gib_hour: 0,
             disk_per_gib_hour: 0,
             parked_storage_per_gib_hour: 0,
@@ -79,6 +88,9 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
     }
     Ok(Rates {
         cpu_per_vcpu_hour: cpu,
+        gvisor_cpu_per_vcpu_hour: gvisor_cpu,
+        reserved_cpu_per_vcpu_hour: reserved_cpu,
+        confidential_cpu_per_vcpu_hour: confidential_cpu,
         memory_per_gib_hour: memory,
         disk_per_gib_hour: disk,
         parked_storage_per_gib_hour: parked_storage,
@@ -155,10 +167,8 @@ pub async fn sandbox_costs(
             disk_gib,
             microseconds,
             paused,
-            compute_multiplier_bps: compute_multiplier_bps_for(
-                &runtime_tier,
-                rates.gvisor_compute_multiplier_bps,
-            ),
+            compute_multiplier_bps: BASIS_POINTS_FULL,
+            runtime_tier: RuntimeTier::parse(&runtime_tier),
         });
     }
     let mut costs: Vec<SandboxCost> = order
@@ -190,6 +200,10 @@ fn sandbox_cost(id: String, name: String, rates: Rates, windows: &[SessionWindow
             .last()
             .map(|w| w.compute_multiplier_bps)
             .unwrap_or(BASIS_POINTS_FULL),
+        runtime_tier: windows
+            .last()
+            .map(|w| w.runtime_tier)
+            .unwrap_or(RuntimeTier::Standard),
     };
     SandboxCost {
         id,
@@ -252,10 +266,8 @@ pub async fn hourly_costs(
             disk_gib,
             microseconds,
             paused,
-            compute_multiplier_bps: compute_multiplier_bps_for(
-                &runtime_tier,
-                rates.gvisor_compute_multiplier_bps,
-            ),
+            compute_multiplier_bps: BASIS_POINTS_FULL,
+            runtime_tier: RuntimeTier::parse(&runtime_tier),
         };
         match hours.last_mut() {
             Some((last, windows)) if *last == hour => windows.push(window),
