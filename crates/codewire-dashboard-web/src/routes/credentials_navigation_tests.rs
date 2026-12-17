@@ -4,6 +4,7 @@ use super::*;
 const PATH: &str = "/settings/credentials/";
 const CREATE: &str = "/settings/credentials/_actions/profiles/create";
 const RENAME: &str = "/settings/credentials/_actions/profiles/rename";
+const SET_DEFAULT: &str = "/settings/credentials/_actions/profiles/default";
 
 #[tokio::test]
 async fn github_native_authorize_records_only_fresh_verified_navigation() {
@@ -674,6 +675,121 @@ async fn profile_rename_sends_only_the_observed_view_and_new_label() {
                 ("expected_revision", "9"),
                 ("expected_name", "work"),
                 ("name", "personal"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{mode}");
+        assert!(!calls.lock().unwrap().iter().any(|(path, _)| mutation(path)));
+    }
+}
+
+#[tokio::test]
+async fn profile_set_default_route_calls_rpc_preserves_draft_and_enforces_csrf() {
+    for (mode, profile_id, outcome, writes) in [
+        ("success", PROJECT, "message=profile-default", 1),
+        ("success", "not-a-uuid", "error=profile-invalid", 0),
+        ("success", "", "error=profile-invalid", 0),
+        ("mutation denied", PROJECT, "error=request-failed", 1),
+        ("mutation unavailable", PROJECT, "error=request-failed", 1),
+        ("default ack false", PROJECT, "error=request-failed", 1),
+        ("mutation unauthenticated", PROJECT, "/login", 1),
+    ] {
+        let (upstream, calls) = fixture(mode).await;
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let csrf = crate::security::new_csrf_token();
+        let response = client()
+            .post(format!(
+                "{}{SET_DEFAULT}?creation_draft={DRAFT}",
+                dashboard.origin
+            ))
+            .headers(authority(&csrf))
+            .form(&[("_csrf", csrf.as_str()), ("profile_id", profile_id)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "{mode} {profile_id}"
+        );
+        let target = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(target.contains(outcome), "{mode} {profile_id}: {target}");
+        if outcome.starts_with("error=") {
+            assert_eq!(
+                target,
+                format!("{PATH}?creation_draft={DRAFT}&{outcome}"),
+                "{mode} {profile_id}"
+            );
+        } else if outcome.starts_with("message=") {
+            assert_eq!(
+                target,
+                format!("{PATH}?creation_draft={DRAFT}&message=profile-default")
+            );
+        } else {
+            let continuation =
+                url::form_urlencoded::parse(target.split_once('?').unwrap().1.as_bytes())
+                    .find(|(key, _)| key == "return_to")
+                    .unwrap()
+                    .1
+                    .into_owned();
+            assert_eq!(continuation, format!("{PATH}?creation_draft={DRAFT}"));
+        }
+        let calls = calls.lock().unwrap();
+        let sent: Vec<_> = calls.iter().filter(|(path, _)| mutation(path)).collect();
+        assert_eq!(sent.len(), writes, "{mode} {profile_id}");
+        if let Some((path, bytes)) = sent.first() {
+            assert!(path.ends_with("/codewire.v1.AccessProfileService/SetDefaultAccessProfile"));
+            let mut input = bytes.as_slice();
+            let request =
+                codewire_proto::codewire::v1::SetDefaultAccessProfileRequest::decode(&mut input)
+                    .unwrap();
+            assert_eq!(request.access_profile_id, PROJECT);
+            assert!(!String::from_utf8_lossy(bytes).contains(DRAFT));
+        }
+    }
+
+    // Redirect target keeps the Profiles tab active with the confirmation banner.
+    let (upstream, _) = fixture("success").await;
+    let dashboard = serve(crate::app(config(&upstream.origin))).await;
+    let page = client()
+        .get(format!(
+            "{}{PATH}?message=profile-default",
+            dashboard.origin
+        ))
+        .headers(authority("unused"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let body = page.text().await.unwrap();
+    assert!(body.contains("Default profile updated."));
+    assert!(body.contains("id=\"profiles-title\""));
+
+    for (mode, expected) in [
+        ("foreign origin", StatusCode::FORBIDDEN),
+        ("bad csrf", StatusCode::FORBIDDEN),
+    ] {
+        let (upstream, calls) = fixture("success").await;
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let csrf = crate::security::new_csrf_token();
+        let mut headers = authority(&csrf);
+        if mode == "foreign origin" {
+            headers.insert(header::ORIGIN, "https://foreign.invalid".parse().unwrap());
+        }
+        let response = client()
+            .post(format!("{}{SET_DEFAULT}", dashboard.origin))
+            .headers(headers)
+            .form(&[
+                (
+                    "_csrf",
+                    if mode == "bad csrf" {
+                        "bad-token"
+                    } else {
+                        csrf.as_str()
+                    },
+                ),
+                ("profile_id", PROJECT),
             ])
             .send()
             .await

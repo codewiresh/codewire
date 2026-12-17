@@ -34,6 +34,7 @@ pub(crate) fn approved_message(code: &str) -> &'static str {
         "profile-updated" => "Profile updated.",
         "profile-renamed" => "Profile renamed.",
         "profile-deleted" => "Profile deleted.",
+        "profile-default" => "Default profile updated.",
         code => {
             let msg = claude_sign_in::approved_message(code);
             if msg.is_empty() {
@@ -186,7 +187,9 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
         "profile-rename-conflict" => {
             "Another profile already uses that name, or this profile changed. Choose a different name, or reload and try again."
         }
-        "profile-in-use" => "The profile is still in use and cannot be deleted.",
+        "profile-in-use" => {
+            "This profile cannot be deleted while it is in use or set as your default profile."
+        }
         "request-failed" => "The profile change could not be completed. Try again.",
         code => {
             let err = claude_sign_in::approved_error(code);

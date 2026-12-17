@@ -1194,6 +1194,13 @@ pub(crate) struct CredentialProfileDeleteSubmission {
     pub(crate) expected_revision: u64,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CredentialProfileDefaultSubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    pub(crate) profile_id: String,
+}
+
 // Deliberately not Debug: submitted API-key material must not enter derived
 // diagnostics or a retained form model.
 #[derive(Deserialize)]

@@ -35,10 +35,10 @@ use crate::{
     state::AppState,
     templates::CredentialSettingsTemplate,
     view::{
-        CredentialApiKeySubmission, CredentialOAuthSubmission, CredentialProfileDeleteSubmission,
-        CredentialProfileRenameSubmission, CredentialRenameSubmission,
-        CredentialRevisionSubmission, CredentialRotateSubmission, CredentialSettingsView,
-        CredentialSshGenerateSubmission, CredentialSshImportSubmission,
+        CredentialApiKeySubmission, CredentialOAuthSubmission, CredentialProfileDefaultSubmission,
+        CredentialProfileDeleteSubmission, CredentialProfileRenameSubmission,
+        CredentialRenameSubmission, CredentialRevisionSubmission, CredentialRotateSubmission,
+        CredentialSettingsView, CredentialSshGenerateSubmission, CredentialSshImportSubmission,
         CredentialSubscriptionTokenSubmission, GitHubAppAuthorizationSubmission,
         GitIdentitySubmission,
     },
@@ -272,7 +272,20 @@ async fn render_page(
             .is_some_and(|rejected| rejected.delivery.is_some())
         || matches!(
             message,
-            "profile-created" | "profile-updated" | "profile-renamed" | "profile-deleted"
+            "profile-created"
+                | "profile-updated"
+                | "profile-renamed"
+                | "profile-deleted"
+                | "profile-default"
+        )
+        || message.starts_with("profile-updated-")
+        || matches!(
+            error,
+            "profile-invalid"
+                | "profile-conflict"
+                | "profile-rename-conflict"
+                | "profile-in-use"
+                | "request-failed"
         ) {
         String::from("profiles")
     } else {
@@ -632,6 +645,27 @@ pub(super) async fn delete_profile_action(
     {
         Ok(()) => page_redirect("profile-deleted", false, &query, &headers),
         Err(error) => mutation_error(error.code, true, &dialog, &query, &headers),
+    }
+}
+
+/// Make one of the user's profiles their default. Setting the current default
+/// again is a no-op; there is no way to clear the default while profiles exist.
+pub(super) async fn set_default_profile_action(
+    State(state): State<AppState>,
+    CredentialQuery(query): CredentialQuery,
+    headers: HeaderMap,
+    Form(form): Form<CredentialProfileDefaultSubmission>,
+) -> Response {
+    let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
+    };
+    if exact_id(&form.profile_id).is_err() {
+        return page_redirect("profile-invalid", true, &query, &headers);
+    }
+    match credentials_connect::set_default_profile(&state, cookie, form.profile_id).await {
+        Ok(()) => page_redirect("profile-default", false, &query, &headers),
+        Err(error) => mutation_error(error.code, false, "", &query, &headers),
     }
 }
 
@@ -1663,8 +1697,13 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
         || antigravity_sign_in::approved_dialog(requested, data)
         || requested_row_id(requested, "profile").is_some_and(|id| {
             // Rows open their actions directly; there is no per-row manage dialog.
+            // The default profile cannot be deleted while it is default.
             requested != row_dialog("profile", id)
-                && data.profiles.iter().any(|profile| profile.id == id)
+                && data.profiles.iter().any(|profile| {
+                    profile.id == id
+                        && !(profile.is_default
+                            && requested == row_action_dialog("profile", id, "delete"))
+                })
         });
     if allowed {
         requested.to_owned()
@@ -2022,6 +2061,7 @@ mod tests {
             "credentials/ssh/import",
             "profiles/create",
             "profiles/rename",
+            "profiles/default",
             "profiles/update",
             "profiles/delete",
             "git-identity",
@@ -2041,6 +2081,104 @@ mod tests {
             }
         }
         assert!(!html.contains("/settings/?org=sample-org&amp;creation_draft="));
+    }
+
+    #[test]
+    fn profiles_tab_renders_make_default_and_delete_only_on_non_default_profiles() {
+        let default_id = "00000000-0000-4000-8000-000000000011";
+        let other_id = "00000000-0000-4000-8000-000000000012";
+        let mut data = dialog_data();
+        data.profiles = vec![
+            CredentialProfileRowView {
+                id: default_id.into(),
+                name: "default".into(),
+                revision: 2,
+                is_default: true,
+                entries: vec![],
+                attention: Vec::new(),
+                codex: String::new(),
+                openai: String::new(),
+                anthropic: String::new(),
+                gemini: String::new(),
+                antigravity: String::new(),
+                gmail: String::new(),
+                slack: String::new(),
+                messaging: String::new(),
+                notion: String::new(),
+                ssh: String::new(),
+                registries: vec![],
+                bound_tokens: vec![],
+            },
+            CredentialProfileRowView {
+                id: other_id.into(),
+                name: "work".into(),
+                revision: 1,
+                is_default: false,
+                entries: vec![],
+                attention: Vec::new(),
+                codex: String::new(),
+                openai: String::new(),
+                anthropic: String::new(),
+                gemini: String::new(),
+                antigravity: String::new(),
+                gmail: String::new(),
+                slack: String::new(),
+                messaging: String::new(),
+                notion: String::new(),
+                ssh: String::new(),
+                registries: vec![],
+                bound_tokens: vec![],
+            },
+        ];
+
+        assert!(approved_dialog(&format!("profile-{default_id}-delete"), &data).is_empty());
+        assert_eq!(
+            approved_dialog(&format!("profile-{default_id}-rename"), &data),
+            format!("profile-{default_id}-rename")
+        );
+        assert_eq!(
+            approved_dialog(&format!("profile-{default_id}-edit"), &data),
+            format!("profile-{default_id}-edit")
+        );
+        assert_eq!(
+            approved_dialog(&format!("profile-{other_id}-delete"), &data),
+            format!("profile-{other_id}-delete")
+        );
+
+        let navigation = "?creation_draft=00000000-0000-4000-8000-000000000003";
+        let mut page = page_view("", "", data, navigation, "");
+        page.active_tab = String::from("profiles");
+        let html = render_view(&page);
+
+        let rows: Vec<&str> = html
+            .split("<li class=\"cw-profile-row\">")
+            .skip(1)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        let default_row = rows[0];
+        let other_row = rows[1];
+
+        assert!(default_row.contains("<span class=\"cw-badge\">Default</span>"));
+        assert!(!default_row.contains("Make default"));
+        assert!(!default_row.contains("/settings/credentials/_actions/profiles/default"));
+        assert!(!default_row.contains(&format!("profile-{default_id}-delete")));
+        assert!(default_row.contains(&format!("profile-{default_id}-rename")));
+        assert!(default_row.contains(&format!("profile-{default_id}-edit")));
+
+        assert!(!other_row.contains("<span class=\"cw-badge\">Default</span>"));
+        assert!(other_row.contains("Make default"));
+        assert!(other_row.contains(&format!(
+            "action=\"/settings/credentials/_actions/profiles/default{navigation}\""
+        )));
+        assert!(other_row.contains(&format!(
+            "<input type=\"hidden\" name=\"profile_id\" value=\"{other_id}\">"
+        )));
+        assert!(other_row.contains(&format!("profile-{other_id}-delete")));
+        assert_eq!(
+            approved_message("profile-default"),
+            "Default profile updated."
+        );
+        assert!(approved_error("profile-in-use").contains("default profile"));
     }
 
     #[test]
@@ -2591,7 +2729,10 @@ mod tests {
             .skip(1)
             .map(|item| item.split('>').nth(1).unwrap().split('<').next().unwrap())
             .collect();
-        assert_eq!(items, ["Rename", "Edit credentials", "Delete"]);
+        assert_eq!(
+            items,
+            ["Make default", "Rename", "Edit credentials", "Delete"]
+        );
         assert!(menu.contains(&format!(
             "action=\"{PATH}#profile-{id}-rename\"><input type=\"hidden\" name=\"dialog\" value=\"profile-{id}-rename\">"
         )));

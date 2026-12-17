@@ -77,6 +77,7 @@ fn mutation(path: &str) -> bool {
         "/RenameProjectEnvironmentSecret",
         "/CreateAccessProfile",
         "/RenameAccessProfile",
+        "/SetDefaultAccessProfile",
         "/CompleteGithubAppAuthorization",
         "/AddApiKeyCredential",
         "/AddClaudeSubscriptionTokenCredential",
@@ -203,6 +204,22 @@ async fn fixture(mode: &'static str) -> (TestServer, Calls) {
                     // A rename acknowledges the same identity at the same revision.
                     let revision = if mode == "rename advances revision" { request.expected_revision + 1 } else { request.expected_revision };
                     RenameAccessProfileResponse { access_profile: Some(AccessProfile { id: request.access_profile_id, name: request.name, revision, entries: Vec::new(), ..Default::default() }).into(), ..Default::default() }.encode_to_vec()
+                } else if path.ends_with("/SetDefaultAccessProfile") {
+                    use codewire_proto::codewire::v1::{AccessProfile, SetDefaultAccessProfileRequest, SetDefaultAccessProfileResponse};
+                    let mut input = body.as_ref();
+                    let request = SetDefaultAccessProfileRequest::decode(&mut input).unwrap();
+                    SetDefaultAccessProfileResponse {
+                        access_profile: Some(AccessProfile {
+                            id: request.access_profile_id,
+                            name: "work".into(),
+                            revision: 1,
+                            is_default: mode != "default ack false",
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
                 } else if path.ends_with("/CompleteGithubAppAuthorization") {
                     use codewire_proto::codewire::v1::{CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse};
                     let mut input = body.as_ref();

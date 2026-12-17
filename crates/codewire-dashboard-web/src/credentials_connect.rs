@@ -13,8 +13,8 @@ use codewire_proto::codewire::v1::{
     EnrollCodexResponse, GenerateSshCredentialRequest, GetAccessProfileRequest,
     GetCredentialRequest, GithubAppAccountKind, GithubAppPendingPermissions,
     ListAccessProfilesRequest, ListCredentialsRequest, RenameAccessProfileRequest,
-    RenameCredentialRequest, RotateApiKeyCredentialRequest, enroll_codex_response,
-    get_access_profile_request, get_credential_request,
+    RenameCredentialRequest, RotateApiKeyCredentialRequest, SetDefaultAccessProfileRequest,
+    enroll_codex_response, get_access_profile_request, get_credential_request,
 };
 use connectrpc::{
     ConnectError, ErrorCode,
@@ -1033,6 +1033,36 @@ pub(crate) async fn delete_profile(
             ..Default::default()
         })
         .await?;
+    Ok(())
+}
+
+/// Make one of the user's profiles their default; the acknowledged profile
+/// must match the requested identity and report `is_default == true`.
+pub(crate) async fn set_default_profile(
+    state: &AppState,
+    cookie: HeaderValue,
+    profile_id: String,
+) -> Result<(), ConnectError> {
+    let response = profile_client(state, cookie)
+        .set_default_access_profile(SetDefaultAccessProfileRequest {
+            access_profile_id: profile_id.clone(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    let profile = response
+        .access_profile
+        .into_option()
+        .ok_or_else(invalid_metadata)?;
+    if exact_id(&profile.id).is_err()
+        || profile.id != profile_id
+        || !profile.is_default
+        || codewire_access::AccessProfileName::parse(&profile.name).is_err()
+        || profile.revision == 0
+        || profile.revision > i64::MAX as u64
+    {
+        return Err(invalid_metadata());
+    }
     Ok(())
 }
 
