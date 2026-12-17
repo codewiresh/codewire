@@ -490,6 +490,13 @@ class RunnerAndCliTests(unittest.TestCase):
             self.assertEqual(summary["gate"]["failed_runs"], 0)
             self.assertGreaterEqual(summary["gate"]["total_runs"], 4)
 
+    def test_default_image_is_canonical_warm_pool_alias(self) -> None:
+        self.assertIn(
+            soak.DEFAULT_IMAGE,
+            ("workspace", "codewiresh/workspace", "ghcr.io/codewiresh/workspace"),
+        )
+        self.assertNotIn(":latest", soak.DEFAULT_IMAGE)
+
 
 if __name__ == "__main__":
     unittest.main()

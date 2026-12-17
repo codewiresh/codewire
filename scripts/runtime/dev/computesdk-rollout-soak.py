@@ -86,7 +86,10 @@ TERMINAL_ERROR_STATES = frozenset(
     }
 )
 
-DEFAULT_IMAGE = "ghcr.io/codewiresh/codewire-workspace:latest"
+# Canonical workspace alias resolved by orchestration (`normalize_image_ref`)
+# to the deployment's active `standard` workspace disk image so ComputeSDK-parity
+# creates claim directly from the warm pool rather than falling back to cold OCI pull.
+DEFAULT_IMAGE = "workspace"
 DEFAULT_NAME_PREFIX = "cw-rollout-soak"
 DEFAULT_P99_CREATE_BUDGET_S = 10.0
 DEFAULT_CREATE_TIMEOUT_S = 20.0
