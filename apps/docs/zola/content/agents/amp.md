@@ -1,39 +1,186 @@
 ---
 title: Amp
-description: Run Sourcegraph Amp as a durable terminal session in a Codewire local VM or cloud sandbox, sign in with device code or AMP_API_KEY, and update it cleanly.
+description: Host Sourcegraph Amp self-hosted orbs on Codewire cloud sandboxes, or run the Amp CLI directly in a local VM or cloud sandbox.
 updated: 2026-12-17
 weight: 4
 ---
 
-**Amp** (`@sourcegraph/amp`) is pre-installed in Codewire's default `workspace` image. It runs as a durable terminal session in both local VMs and cloud sandboxes, not as a managed conversation (`--agent amp` is not supported today).
+There are two ways to run **Amp** (`@sourcegraph/amp`) on Codewire:
 
-## 1. Create an environment and verify Amp
+1. **[Self-hosted Amp Orbs on Codewire](#self-hosted-amp-orbs-on-codewire):** run `amp orb provider` on a host you control and dispatch each Amp cloud thread to its own Codewire cloud sandbox.
+2. **[Run Amp CLI directly in a Codewire sandbox](#run-amp-cli-directly-in-a-codewire-sandbox):** use the `amp` binary pre-installed in Codewire's default `workspace` image inside a durable terminal session in a local VM or cloud sandbox.
 
-Create a local VM (no account required) or a cloud sandbox from your project directory, then check the pre-installed `amp` binary:
+## Self-hosted Amp Orbs on Codewire {#self-hosted-amp-orbs-on-codewire}
+
+Amp's self-hosted orbs execute Amp cloud threads on your own compute. One long-running `amp orb provider` process connects **outbound only over HTTPS** to Amp (`ampcode.com`)—no inbound ports, webhooks, or public listeners are required. When Amp schedules work, the provider invokes your dispatch script with `ORB_OPERATION` (`spawn`, `pause`, or `delete`), `ORB_ID`, `ORB_SNAPSHOT_ID`, and a short-lived, thread-scoped `ORB_TOKEN`.
+
+With Codewire, each orb maps to one cloud sandbox created from an `amp-orb` preset with a restricted egress policy. Every sandbox connects outbound to Amp over HTTPS and keeps its disk across `pause` and `spawn`.
+
+{% aside(kind="note") %}
+Run `amp orb provider` and the dispatch script on a machine you control, not inside a sandbox. That host holds your two long-lived credentials: `AMP_ORB_PROVIDER_TOKEN` and `CODEWIRE_API_KEY`. Neither enters any orb sandbox; each orb receives only its short-lived `ORB_TOKEN` via `cw run --env` and runs with `--no-profile`.
+{% end %}
+
+### Before you start
+
+- `cw` signed in on the provider host with `CODEWIRE_API_KEY` ([API keys](@/organizations/api-keys.md)).
+- `jq` and `amp` (with `amp orb provider`) installed on the provider host.
+- An `AMP_ORB_PROVIDER_TOKEN` from Amp's self-hosted orb settings (run only one `amp orb provider` process per token).
+- Organization owner or admin role (once) to create the `amp-orb` preset and egress policy.
+
+### 1. Create the `amp-orb` preset
+
+Amp's orb image contract requires glibc, `git` 2.34+, `/usr/local/bin/amp`, and a `user` account with `/home/user` and passwordless `sudo`. Codewire's default `workspace` image already ships glibc, `git`, and `amp`, so a preset `--startup` script provisions the `user` account, persistent home, sudoers rule, and `/usr/local/bin/amp` link on every boot:
+
+```sh
+cat > amp-orb-startup.sh <<'SCRIPT'
+set -eu
+kept=/workspace/.amp-orb
+for path in "$kept" "$kept/home"; do
+  if [ -L "$path" ]; then echo "amp-orb: $path is a link; refusing" >&2; exit 1; fi
+done
+sudo mkdir -p "$kept/home"
+for path in "$kept" "$kept/home"; do
+  if [ -L "$path" ]; then echo "amp-orb: $path is a link; refusing" >&2; exit 1; fi
+done
+getent group user >/dev/null || sudo groupadd --gid 1100 user
+id -u user >/dev/null 2>&1 || sudo useradd --uid 1100 --gid 1100 \
+  --no-create-home --home-dir /home/user --shell /bin/bash user
+sudo chown -h user:user "$kept/home"
+sudo find "$kept/home" -maxdepth 0 -type d -exec chmod 0700 {} +
+sudo ln -sfn "$kept/home" /home/user
+staged=$(sudo mktemp /etc/sudoers.d/.amp-orb.XXXXXX)
+printf 'user ALL=(ALL) NOPASSWD:ALL\n' | sudo tee "$staged" >/dev/null
+sudo chown root:root "$staged"
+sudo chmod 0440 "$staged"
+sudo visudo -cf "$staged" >/dev/null || { sudo rm -f "$staged"; exit 1; }
+sudo mv -f "$staged" /etc/sudoers.d/90-amp-orb
+sudo ln -sfn /opt/codewire/agents/npm/bin/amp /usr/local/bin/amp
+SCRIPT
+
+cw preset create amp-orb --name 'Amp orb' --image workspace \
+  --startup "$(cat amp-orb-startup.sh)" \
+  --description "Meets Amp's self-hosted orb image contract"
+```
+
+Why the startup script is structured this way:
+
+- **Runs on every start (`--startup`, not `--install`):** `cw stop` and `cw start` keep `/workspace` and `/home/codewire`, while recreating the image rootfs. Running the idempotent script on startup restores `user`, `/etc/sudoers.d/90-amp-orb`, and `/usr/local/bin/amp` after every pause/resume.
+- **Persistent `/home/user` with fixed UID/GID 1100:** symlinking `/home/user` to `/workspace/.amp-orb/home` keeps orb state across `cw stop`/`cw start` and includes it in snapshots.
+- **Safe against workspace symlinks:** the script refuses symlinks under `/workspace/.amp-orb` before changing ownership or permissions, and validates the staged sudoers file with `visudo -cf` before moving it into place.
+- **No `ORB_TOKEN` in the preset or on disk:** Amp's thread-scoped token is passed only at bootstrap time via `cw run --env`.
+
+### 2. Create a restricted cloud egress policy
+
+Allow outbound HTTPS to Amp's orb endpoints while blocking everything else. Codewire always blocks `169.254.169.254`, private, loopback, and link-local addresses under every [egress policy](@/secrets/egress.md):
+
+```sh
+cw --cloud policy create amp-orb --allow ampcode.com,tunnel.ampcode.com,static.ampcode.com
+```
+
+Add your Git forge or package registries (for example `cw --cloud policy allow amp-orb github.com,api.github.com`) if your orb threads clone repositories or install packages directly.
+
+### 3. Write the orb dispatch script
+
+Amp calls your dispatch script once per job with no arguments and expects every operation to be idempotent and complete within five minutes:
+
+| `ORB_OPERATION` | Codewire action |
+| --- | --- |
+| `spawn` (new) | `cw create --cloud --name "$ORB_ID" --preset amp-orb` (or `--snapshot "$ORB_SNAPSHOT_ID"` when set) |
+| `spawn` (paused) | `cw start "$ORB_ID"` (boots the kept disk and re-runs the startup script) |
+| `spawn` (bootstrap) | `cw run --in "$ORB_ID" --name orb-bootstrap --detach --no-tty --env ORB_TOKEN="$ORB_TOKEN" -- sudo -u user -E amp orb bootstrap` |
+| `pause` | `cw stop "$ORB_ID"` (plus `cw --cloud snapshot create "$ORB_ID" --name "$ORB_SNAPSHOT_ID"` when `ORB_SNAPSHOT_ID` is set) |
+| `delete` | `cw rm --cloud --yes "$ORB_ID"` |
+
+Save this executable script as `amp-orb-dispatch.sh` (`chmod +x amp-orb-dispatch.sh`):
+
+```sh
+#!/usr/bin/env bash
+# Called by `amp orb provider` once per spawn, pause, or delete job.
+set -euo pipefail
+
+POLICY="${AMP_ORB_POLICY:-amp-orb}"
+PRESET="${AMP_ORB_PRESET:-amp-orb}"
+ORB_ID="${ORB_ID:?}"
+
+case "${ORB_OPERATION:?}" in
+  spawn)
+    state="$(cw ls --cloud --output json | jq -r --arg n "$ORB_ID" '.[] | select(.name == $n) | .state')"
+    case "$state" in
+      ""|failed)
+        if [ -n "${ORB_SNAPSHOT_ID:-}" ]; then
+          cw create --cloud --name "$ORB_ID" --snapshot "$ORB_SNAPSHOT_ID" \
+            --no-file --no-profile --policy "$POLICY" --yes >/dev/null
+        else
+          cw create --cloud --name "$ORB_ID" --preset "$PRESET" \
+            --no-file --no-profile --policy "$POLICY" --yes >/dev/null
+        fi
+        ;;
+      stopped|hibernated|pending|errored)
+        cw start "$ORB_ID" >/dev/null
+        ;;
+      running|starting|creating)
+        ;;
+    esac
+
+    env_args=(--env "ORB_TOKEN=${ORB_TOKEN:?}")
+    if [ -n "${AMP_URL:-}" ]; then
+      env_args+=(--env "AMP_URL=${AMP_URL}")
+    fi
+    cw run --in "$ORB_ID" --name orb-bootstrap --detach --no-tty "${env_args[@]}" -- \
+      sudo -u user -E amp orb bootstrap >/dev/null
+    ;;
+
+  pause)
+    state="$(cw ls --cloud --output json | jq -r --arg n "$ORB_ID" '.[] | select(.name == $n) | .state')"
+    case "$state" in
+      running|starting|creating)
+        cw stop "$ORB_ID" >/dev/null
+        ;;
+    esac
+    if [ -n "${ORB_SNAPSHOT_ID:-}" ]; then
+      cw --cloud snapshot create "$ORB_ID" --name "$ORB_SNAPSHOT_ID" >/dev/null
+    fi
+    ;;
+
+  delete)
+    cw rm --cloud --yes "$ORB_ID" >/dev/null 2>&1 || true
+    ;;
+
+  *)
+    echo "unsupported ORB_OPERATION: $ORB_OPERATION" >&2
+    exit 1
+    ;;
+esac
+```
+
+`cw stop` preserves the sandbox disk natively, `cw --cloud snapshot create` implements `ORB_SNAPSHOT_ID` directly, and warm pools keep cold `spawn` calls well inside Amp's five-minute timeout.
+
+### 4. Start `amp orb provider`
+
+Export your credentials on the provider host and start the provider:
+
+```sh
+export CODEWIRE_API_KEY="cw_..."
+export AMP_ORB_PROVIDER_TOKEN="..."
+amp orb provider ./amp-orb-dispatch.sh
+```
+
+Inspect active orbs, bootstrap logs, or blocked egress at any time:
+
+```sh
+cw ls --cloud
+cw logs ORB_ID --session orb-bootstrap --follow
+cw --cloud policy log ORB_ID
+```
+
+## Run Amp CLI directly in a Codewire sandbox {#run-amp-cli-directly-in-a-codewire-sandbox}
+
+If you want to drive the Amp CLI yourself rather than hosting Amp Orbs, `amp` is pre-installed in Codewire's default `workspace` image. It runs as a durable terminal session in both local VMs and cloud sandboxes (managed conversations via `--agent amp` are not supported today).
+
+### 1. Create an environment and start Amp
 
 ```sh
 cw create --local --name amp-demo --path .     # or: cw create --name amp-demo
-cw run --in amp-demo --no-tty -- sh -lc 'command -v amp; amp --version'
-```
-
-On a fresh `workspace` image, `amp` resolves to Codewire's read-only image wrapper and prints the pinned version:
-
-```text
-/opt/codewire/agents/upgrade/amp
-0.0.1794830433-g119204 (released 2026-11-16T12:00:33.000Z, 19d ago)
-```
-
-If you use a custom image without Amp, install it into the environment's home with `@ampcode/cli`'s postinstall script enabled:
-
-```sh
-cw run --in amp-demo --no-tty -- npm install --global --allow-scripts=@ampcode/cli @sourcegraph/amp
-```
-
-## 2. Start Amp as a terminal session
-
-Start Amp in a named durable terminal session and attach to its UI:
-
-```sh
 cw run --in amp-demo --name amp --tty --detach -- amp
 cw attach amp-demo --session amp               # Ctrl-B, then d detaches
 ```
@@ -46,29 +193,27 @@ cw logs amp-demo --session amp
 cw stop amp-demo --session amp
 ```
 
-**Managed conversations are not supported for Amp today.** Running `cw run --in amp-demo --agent amp` is refused (`invalid value 'amp' for '--agent <AGENT>'`); Codewire does not queue messages via `cw msg`, collect replies in `cw inbox`, or steer Amp turns.
+### 2. Authenticate Amp
 
-## 3. Run unattended (YOLO mode)
+- **Built-in `amp` credential (recommended):** store `AMP_API_KEY` in Codewire's [credential proxy](@/secrets/credential-proxy.md) so the real key never enters the VM—Codewire projects a `cwp1_` placeholder in `AMP_API_KEY` and swaps it at the TLS front door on `ampcode.com` (use `--local` instead of `--cloud` for local VMs):
+  ```sh
+  printf '%s' "$AMP_API_KEY" | cw credentials --cloud add amp --name work
+  cw credentials --cloud --profile work set amp work
+  cw create --name amp-demo --profile work
+  ```
+- **Device-code sign-in:** run `amp` (or `amp login`) without `AMP_API_KEY`, open the printed `https://ampcode.com/auth/cli/device?...` URL, and confirm the code. The login lives in the environment's persistent home and survives `cw stop` and `cw start`.
+- **Per-run environment variable or application secret:** forward `AMP_API_KEY` for one run (`cw run --in amp-demo --no-tty --env AMP_API_KEY -- sh -lc 'amp -x "..." </dev/null'`) or attach a personal/project [application secret](@/secrets/application-secrets.md). Unlike the built-in `amp` credential, plain application secrets and `--env` values are readable by workload processes inside the VM.
 
-Because each Codewire environment is an isolated VM, you can let Amp execute shell commands and edits without stopping on confirmation prompts. Unlike Claude Code, Codex, and Antigravity, Codewire does not pre-configure bypass mode for Amp automatically. Opt in with `--dangerously-allow-all` per run or `amp.dangerouslyAllowAll` in the environment's Amp settings.
+### 3. Run unattended (YOLO mode) and one-shot tasks
 
-**Per session (`--dangerously-allow-all`):**
+Codewire does not pre-configure bypass mode for Amp automatically. Inside an isolated VM, opt in per run with `--dangerously-allow-all` or persist it in `~/.config/amp/settings.json`:
 
 ```sh
-# Interactive durable terminal session without command confirmation prompts
-cw run --in amp-demo --name amp --tty --detach -- amp --dangerously-allow-all
-cw attach amp-demo --session amp
-
-# Non-interactive one-shot task
+# One-shot non-interactive task
 cw run --in amp-demo --no-tty -- sh -lc \
   'amp --dangerously-allow-all -x "Run the test suite and fix any failures." </dev/null'
-```
 
-**Persistent default inside this environment (`~/.config/amp/settings.json`):**
-
-Write `"amp.dangerouslyAllowAll": true` once so every `amp` invocation in this VM skips command confirmations (it lives in the persistent home and survives `cw stop` and `cw start`):
-
-```sh
+# Persist bypass mode in this environment's home
 cw run --in amp-demo --no-tty -- sh -lc \
   'mkdir -p ~/.config/amp && printf "{\"amp.dangerouslyAllowAll\": true}\n" > ~/.config/amp/settings.json'
 ```
@@ -77,101 +222,29 @@ cw run --in amp-demo --no-tty -- sh -lc \
 Use `--dangerously-allow-all` and `amp.dangerouslyAllowAll` only inside an isolated local VM or cloud sandbox, never on an unisolated trusted host.
 {% end %}
 
-## 4. Sign in or supply `AMP_API_KEY`
+### 4. Update Amp and clean up
 
-### Option A: Built-in `amp` credential (recommended)
-
-Store your `AMP_API_KEY` in Codewire's [credential proxy](@/secrets/credential-proxy.md) so the real key never enters the VM—Codewire projects a `cwp1_` placeholder in `AMP_API_KEY` and swaps it at the TLS front door on `ampcode.com`:
+`amp update` installs the latest `@sourcegraph/amp` into `/home/codewire/.npm-global/bin/amp`, which precedes the image wrapper on `PATH` and persists across `cw stop` and `cw start`:
 
 ```sh
-printf '%s' "$AMP_API_KEY" | cw credentials --cloud add amp --name work
-cw credentials --cloud --profile work set amp work
-cw create --name amp-demo --profile work
-```
-
-Use `--local` instead of `--cloud` to store the key in your workstation's keyring for local VMs.
-
-### Option B: Device-code sign-in inside the environment
-
-Start `amp` (or `amp login`) with no `AMP_API_KEY` set. Amp prints a device-code link:
-
-```text
-No API key found. Starting login flow...
-To log in, visit:
-
-https://ampcode.com/auth/cli/device?user_code=ABCD-EFGH
-
-and confirm that the code shown matches: ABCD-EFGH
-
-Waiting for confirmation in the browser...
-```
-
-Open the URL on any device and confirm the code. Amp stores its login in the environment's persistent home, so it survives `cw stop` and `cw start` and is removed when you delete the environment.
-
-### Option C: Pass `AMP_API_KEY` for one run (`cw run --env`)
-
-Forward `AMP_API_KEY` from your local shell into a single session without storing it in the environment's config or disk:
-
-```sh
-cw run --in amp-demo --no-tty --env AMP_API_KEY -- sh -lc 'amp -x "Summarize this repository." </dev/null'
-```
-
-### Option D: Store `AMP_API_KEY` as an application secret
-
-For repeat runs across sessions or sandboxes, store `AMP_API_KEY` in a personal or project [application secret](@/secrets/application-secrets.md) and select it on the environment:
-
-```sh
-printf '%s\n' "$AMP_API_KEY" | cw secrets --cloud --user set AMP_API_KEY
-cw create --name amp-demo --user-secrets platform
-```
-
-{% aside(kind="note") %}
-Plain application secrets and `cw run --env` values are readable by workload processes inside the VM, unlike built-in provider [credentials](@/secrets/credentials.md) handled by the credential proxy.
-{% end %}
-
-## 5. Run a task end to end
-
-Once signed in via device code (or with `AMP_API_KEY` supplied via `--env` or an application secret), run a non-interactive task with `amp -x` (adding `--dangerously-allow-all` to run unattended) or work interactively in the attached `amp` session:
-
-```sh
-cw run --in amp-demo --no-tty -- sh -lc 'amp --dangerously-allow-all -x "Inspect git status and summarize what is in /workspace." </dev/null'
-```
-
-When authenticated, `amp -x` runs the prompt in execute mode and prints the final assistant message. Without a valid key, it either starts the device-code flow (no key) or exits `1` with `Error: Invalid or missing API key. Run 'amp login' to authenticate.`
-
-When finished, stop or remove the environment:
-
-```sh
+cw run --in amp-demo --no-tty -- amp update   # or: --target-version VERSION
 cw stop amp-demo                               # keeps workspace and saved login
 cw rm --yes amp-demo                           # removes environment and disk
 ```
 
-## 6. Update Amp
-
-On a fresh environment, `amp update` installs the latest `@sourcegraph/amp` into `/home/codewire/.npm-global/bin/amp`, which comes ahead of the image wrapper on `PATH` and persists across `cw stop` and `cw start`:
-
-```sh
-cw run --in amp-demo --no-tty -- amp update
-cw run --in amp-demo --no-tty -- sh -lc 'command -v amp; amp --version'
-```
-
-```text
-/home/codewire/.npm-global/bin/amp
-0.0.1796544052-gbc7ca7 (released 2026-12-06T08:00:52.000Z, 2h ago)
-```
-
-To pin a specific release, pass `--target-version VERSION`. Later `amp update` runs keep updating that home install through `/home/codewire/.npm-global/bin/amp`.
-
 ## Gotchas
 
 - **Close stdin for non-interactive `amp -x`:** `amp -x` waits on stdin if the stream stays open. In `cw run --no-tty`, wrap the command with `</dev/null` (`sh -lc 'amp -x "..." </dev/null'`); otherwise Amp exits with `Error: Timeout while reading from stdin`.
-- **Manual `npm install` needs `--allow-scripts=@ampcode/cli`:** plain `npm install --global @sourcegraph/amp` skips `@ampcode/cli`'s postinstall script, leaves a stub that prints `Amp native binary not installed`, and replaces `/home/codewire/.npm-global/bin/amp` with npm's direct symlink. Run `/opt/codewire/agents/upgrade/amp update` to restore a working home install.
-- **Wrapper `amp update` flags:** `amp update` (and `amp up`) accepts only `--target-version VERSION`; passing any other option (such as `--porcelain`) exits with code `2`.
-- **Amp self-hosted orbs:** if you want Amp's own servers to launch Codewire sandboxes as self-hosted orbs instead of running Amp inside a sandbox yourself, see the Amp orb preset recipe in [Presets](@/environments/presets.md).
+- **Use `--startup`, not `--install`, for `amp-orb`:** `cw stop` and `cw start` replace the image rootfs while keeping `/workspace`, so `user`, `/etc/sudoers.d/90-amp-orb`, and `/usr/local/bin/amp` must be recreated on every boot.
+- **Custom images without Amp:** install with `npm install --global --allow-scripts=@ampcode/cli @sourcegraph/amp` so `@ampcode/cli`'s postinstall script fetches the native binary (without it, `amp` fails with `Amp native binary not installed`).
+- **Wrapper `amp update` flags:** `amp update` (and `amp up`) accepts only `--target-version VERSION`; other options exit with code `2`.
 
 ## Related
 
 - [Agents & skills](@/agents/_index.md)
+- [Images & presets](@/environments/presets.md)
+- [Credential proxy](@/secrets/credential-proxy.md)
+- [Egress policies](@/secrets/egress.md)
+- [API keys](@/organizations/api-keys.md)
 - [Terminal sessions](@/access/sessions.md)
 - [Application secrets](@/secrets/application-secrets.md)
-- [Presets](@/environments/presets.md)

@@ -53,10 +53,10 @@
       "description": "Run Claude Code, Codex, and other coding agents interactively or as managed conversations, and attach local-VM skills."
     },
     "/docs/agents/amp": {
-      "file": "og/agents-amp.2713d22ba7.jpg",
-      "hash": "2713d22ba7",
+      "file": "og/agents-amp.d74dac70fb.jpg",
+      "hash": "d74dac70fb",
       "title": "Amp",
-      "description": "Run Sourcegraph Amp as a durable terminal session in a Codewire local VM or cloud sandbox, sign in with device code or AMP_API_KEY, and update it cleanly."
+      "description": "Host Sourcegraph Amp self-hosted orbs on Codewire cloud sandboxes, or run the Amp CLI directly in a local VM or cloud sandbox."
     },
     "/docs/agents/claude-code-self-hosted-runner": {
       "file": "og/agents-claude-code-self-hosted-runner.310f2dcaaf.jpg",

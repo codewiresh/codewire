@@ -1,7 +1,7 @@
 ---
 title: Images & presets
 description: The default Codewire workspace image (Ubuntu 24.04 + systemd + toolchains + Docker + agents), warm snapshots, and org-shared presets for cloud sandboxes.
-updated: 2026-12-16
+updated: 2026-12-17
 weight: 3
 aliases: ["/guides/presets", "/environments/workspace-image"]
 ---
@@ -55,5 +55,5 @@ Custom images pin to their digest on creation (`workspace` always tracks the cur
 
 {% details(title="Claude Code image defaults & Amp orb preset recipe") %}
 - **Claude Code defaults:** `CLAUDE_CODE_NO_FLICKER=1` enables fullscreen TUI (`unset CLAUDE_CODE_NO_FLICKER` restores inline). `/workspace` and Git repos up to 3 levels deep are auto-trusted in `~/.claude.json` on start.
-- **Amp self-hosted orbs:** use a `--startup` script to create UID/GID 1100 `user` with `/home/user` symlinked into `/workspace/.amp-orb/home`, `NOPASSWD:ALL` in `/etc/sudoers.d/90-amp-orb`, and `/usr/local/bin/amp -> /opt/codewire/agents/npm/bin/amp`. Pass `ORB_TOKEN` per run, never in the preset or disk.
+- **Amp self-hosted orbs:** use a `--startup` script to create UID/GID 1100 `user` with `/home/user` symlinked into `/workspace/.amp-orb/home`, `NOPASSWD:ALL` in `/etc/sudoers.d/90-amp-orb`, and `/usr/local/bin/amp -> /opt/codewire/agents/npm/bin/amp`. Pass `ORB_TOKEN` per run, never in the preset or disk. See [Self-hosted Amp Orbs on Codewire](@/agents/amp.md#self-hosted-amp-orbs-on-codewire) for the full preset and dispatch walkthrough.
 {% end %}
