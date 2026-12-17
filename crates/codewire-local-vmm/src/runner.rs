@@ -111,7 +111,11 @@ pub use confidential::{ConfidentialRunningVm, ConfidentialSnpLaunchRequest};
 #[cfg(target_os = "linux")]
 mod hosted;
 #[cfg(target_os = "linux")]
+mod live_migration;
+#[cfg(target_os = "linux")]
 pub use hosted::{HostedSendError, SuspendControl};
+#[cfg(target_os = "linux")]
+pub use live_migration::ReceivingVm;
 #[cfg(target_os = "linux")]
 mod oci_pull;
 #[cfg(target_os = "linux")]

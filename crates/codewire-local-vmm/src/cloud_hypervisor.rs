@@ -746,6 +746,41 @@ impl CommandSpec {
         }
     }
 
+    /// Bare `cloud-hypervisor --api-socket path=API --seccomp true` launcher
+    /// for a live-migration receiver (`PUT /api/v1/vm.receive-migration`,
+    /// #8023): the incoming VM state arrives over a local Unix socket bridged
+    /// by `pod-runtime`'s in-process mTLS tunnel.
+    pub(crate) fn receive_migration(
+        program: PathBuf,
+        api_socket: &Path,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        if !is_normal_absolute_path(api_socket) {
+            return Err(CloudHypervisorConfigError::NonAbsolutePath(
+                api_socket.to_owned(),
+            ));
+        }
+        validate_parameter_path(api_socket).map_err(CloudHypervisorConfigError::UnsafePath)?;
+        if api_socket.as_os_str().as_bytes().len() >= LINUX_SUN_PATH_BYTES {
+            return Err(CloudHypervisorConfigError::SocketPathTooLong(
+                api_socket.to_owned(),
+            ));
+        }
+        let api = display(api_socket)?;
+        Ok(Self {
+            program,
+            arguments: vec![
+                OsString::from("--api-socket"),
+                OsString::from(format!("path={api}")),
+                OsString::from("--seccomp"),
+                OsString::from("true"),
+            ],
+            expected_disk_count: 0,
+            expected_fs_count: 0,
+            landlock_rule: None,
+            confidential_sev_snp: false,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(program: PathBuf) -> Self {
         Self {

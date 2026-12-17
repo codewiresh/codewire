@@ -70,6 +70,18 @@ pub struct PodSettings {
     /// When set, the VM boots in unified single-disk mode directly over this
     /// block device without a `state.raw` wrapper file.
     pub workspace_block_device: Option<PathBuf>,
+    /// `CODEWIRE_VM_MIGRATION_GENERATION`: monotonic `operation_generation`
+    /// pinning the ephemeral one-shot mTLS live-migration session when
+    /// `CODEWIRE_VM_STATE=receive-migration` (#8023).
+    pub migration_generation: Option<u64>,
+    /// `CODEWIRE_VM_MIGRATION_PORT`: Pod TCP port for the ephemeral one-shot
+    /// mTLS live-migration listener (defaults to
+    /// [`codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT`]).
+    pub migration_listen_port: u16,
+    /// `CODEWIRE_VM_MIGRATION_PEER_CERT_SHA256`: optional lowercase 64-hex
+    /// SHA-256 fingerprint pinning the source peer leaf certificate during
+    /// `CODEWIRE_VM_STATE=receive-migration` (#8023).
+    pub migration_peer_cert_sha256: Option<String>,
 }
 
 /// How the guest's workload reaches the network (#5602).
@@ -105,6 +117,10 @@ pub enum VmState {
     New,
     /// Must be present; a missing disk fails the boot.
     Existing,
+    /// Target Pod receiving a Cloud Hypervisor live migration over an
+    /// ephemeral one-shot mTLS tunnel (#8023). Requires a raw Block PVC and a
+    /// pinned `CODEWIRE_VM_MIGRATION_GENERATION`.
+    ReceiveMigration,
 }
 
 impl PodSettings {
@@ -206,6 +222,9 @@ impl PodSettings {
         let vm_state = match read("CODEWIRE_VM_STATE")?.as_str() {
             "new" => VmState::New,
             "existing" => VmState::Existing,
+            codewire_daemon_proto::POD_RUNTIME_VM_STATE_RECEIVE_MIGRATION => {
+                VmState::ReceiveMigration
+            }
             _ => return Err(PodRuntimeError::Setting("CODEWIRE_VM_STATE")),
         };
         let restore_generation =
@@ -256,6 +275,65 @@ impl PodSettings {
                 Some(PathBuf::from(raw))
             }
         };
+        let migration_generation = match variable(
+            codewire_daemon_proto::POD_RUNTIME_MIGRATION_GENERATION_ENV,
+        )
+        .as_deref()
+        {
+            None | Some("") => None,
+            Some(raw) => Some(
+                raw.parse::<u64>()
+                    .ok()
+                    .filter(|generation| *generation >= 1)
+                    .ok_or(PodRuntimeError::Setting(
+                        codewire_daemon_proto::POD_RUNTIME_MIGRATION_GENERATION_ENV,
+                    ))?,
+            ),
+        };
+        let migration_listen_port =
+            match variable(codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT_ENV).as_deref() {
+                None | Some("") => codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+                Some(raw) => raw.parse::<u16>().ok().filter(|port| *port > 0).ok_or(
+                    PodRuntimeError::Setting(codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT_ENV),
+                )?,
+            };
+        let migration_peer_cert_sha256 =
+            match variable(codewire_daemon_proto::POD_RUNTIME_MIGRATION_PEER_CERT_SHA256_ENV)
+                .as_deref()
+            {
+                None | Some("") => None,
+                Some(raw) if is_valid_sha256_hex(raw) => Some(raw.to_owned()),
+                Some(_) => {
+                    return Err(PodRuntimeError::Setting(
+                        codewire_daemon_proto::POD_RUNTIME_MIGRATION_PEER_CERT_SHA256_ENV,
+                    ));
+                }
+            };
+        if vm_state == VmState::ReceiveMigration {
+            if workspace_block_device.is_none() {
+                return Err(PodRuntimeError::Setting(
+                    codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+                ));
+            }
+            if migration_generation.is_none() {
+                return Err(PodRuntimeError::Setting(
+                    codewire_daemon_proto::POD_RUNTIME_MIGRATION_GENERATION_ENV,
+                ));
+            }
+            if restore_generation.is_some() {
+                return Err(PodRuntimeError::Setting(
+                    codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV,
+                ));
+            }
+        } else if migration_generation.is_some() {
+            return Err(PodRuntimeError::Setting(
+                codewire_daemon_proto::POD_RUNTIME_MIGRATION_GENERATION_ENV,
+            ));
+        } else if migration_peer_cert_sha256.is_some() {
+            return Err(PodRuntimeError::Setting(
+                codewire_daemon_proto::POD_RUNTIME_MIGRATION_PEER_CERT_SHA256_ENV,
+            ));
+        }
         let settings = Self {
             vcpus,
             memory_mib,
@@ -291,6 +369,9 @@ impl PodSettings {
             },
             oci_pull_only,
             workspace_block_device,
+            migration_generation,
+            migration_listen_port,
+            migration_peer_cert_sha256,
         };
         Ok(settings)
     }
@@ -309,6 +390,13 @@ impl PodSettings {
             .saturating_add(self.docker_disk_bytes.unwrap_or(0))
             .saturating_add(self.root_disk_bytes)
     }
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_normal_absolute_path_str(raw: &str) -> bool {

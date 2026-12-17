@@ -566,6 +566,9 @@ fn boot_request_provisions_unified_single_disk_for_new_pvc_and_preserves_legacy_
         runtime_image_digest: None,
         oci_pull_only: false,
         workspace_block_device: None,
+        migration_generation: None,
+        migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+        migration_peer_cert_sha256: None,
     };
     assert_eq!(settings.unified_disk_bytes(), 1536 * mib);
 

@@ -174,11 +174,33 @@ pub const POD_RUNTIME_ROOT_DISK_MIB_ENV: &str = "CODEWIRE_VM_ROOT_DISK_MIB";
 /// is missing: its data is disposable.
 pub const POD_RUNTIME_DOCKER_DISK_MIB_ENV: &str = "CODEWIRE_VM_DOCKER_DISK_MIB";
 /// Whether the Sandbox's volume has held its workspace: `new` until its
-/// daemon's first bind is answered, then `existing`, after which the runtime
-/// never creates the state disk and a missing one fails the boot.
+/// daemon's first bind is answered, `existing` once bound (after which the
+/// runtime never creates the state disk and a missing one fails the boot), or
+/// `receive-migration` for a target Pod receiving a Cloud Hypervisor live
+/// migration over an ephemeral one-shot mTLS tunnel (#8023).
 pub const POD_RUNTIME_VM_STATE_ENV: &str = "CODEWIRE_VM_STATE";
 pub const POD_RUNTIME_VM_STATE_NEW: &str = "new";
 pub const POD_RUNTIME_VM_STATE_EXISTING: &str = "existing";
+pub const POD_RUNTIME_VM_STATE_RECEIVE_MIGRATION: &str = "receive-migration";
+/// Monotonic operation generation pinning an ephemeral one-shot Cloud
+/// Hypervisor live-migration mTLS session (`CODEWIRE_VM_STATE=receive-migration`,
+/// #8023). Must be `>= 1`.
+pub const POD_RUNTIME_MIGRATION_GENERATION_ENV: &str = "CODEWIRE_VM_MIGRATION_GENERATION";
+/// Optional TCP port override for the ephemeral one-shot mTLS live-migration
+/// listener inside a `receive-migration` Pod (defaults to
+/// [`POD_RUNTIME_MIGRATION_PORT`]).
+pub const POD_RUNTIME_MIGRATION_PORT_ENV: &str = "CODEWIRE_VM_MIGRATION_PORT";
+/// Optional lowercase 64-hex SHA-256 fingerprint of the expected peer leaf
+/// certificate for an ephemeral one-shot live-migration mTLS session (#8023).
+pub const POD_RUNTIME_MIGRATION_PEER_CERT_SHA256_ENV: &str =
+    "CODEWIRE_VM_MIGRATION_PEER_CERT_SHA256";
+/// Default Pod TCP port for the ephemeral one-shot mTLS live-migration tunnel
+/// between `standard` runtime Pods (#8023). Never exposes plaintext Cloud
+/// Hypervisor migration traffic.
+pub const POD_RUNTIME_MIGRATION_PORT: u16 = 7786;
+/// Default mount directory for ephemeral per-operation live-migration mTLS
+/// credentials (`ca.crt`, `tls.crt`, `tls.key`) inside `pod-runtime` (#8023).
+pub const POD_RUNTIME_MIGRATION_TLS_MOUNT_PATH: &str = "/var/run/secrets/codewire/migration-tls";
 /// How the guest's workload reaches the network (#5602): `guest-carried`, its
 /// own network session with only the platform peers and its daemon's
 /// self-check, or `broker`, hosted broker mode inside the VM. Fixed in the

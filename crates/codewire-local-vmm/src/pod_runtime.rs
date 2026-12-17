@@ -46,6 +46,7 @@ mod egress_signal;
 mod guest_log;
 mod hibernate;
 mod hosted;
+pub mod live_migration;
 mod oci_pull;
 pub mod ram_blob;
 mod settings;
@@ -159,6 +160,8 @@ pub enum PodRuntimeError {
     #[error(transparent)]
     Confidential(#[from] confidential::ConfidentialRuntimeError),
     #[error(transparent)]
+    LiveMigration(#[from] live_migration::LiveMigrationError),
+    #[error(transparent)]
     Io(#[from] io::Error),
 }
 
@@ -173,6 +176,9 @@ pub struct PodPaths {
     /// The sealed cw runtime the guest's hosted daemon runs from.
     pub cw_runtime_lock: PathBuf,
     pub hosted: hosted::HostedPaths,
+    /// Ephemeral per-operation mTLS credentials (`ca.crt`, `tls.crt`, `tls.key`)
+    /// for `CODEWIRE_VM_STATE=receive-migration` (#8023).
+    pub migration_tls_dir: PathBuf,
 }
 
 impl Default for PodPaths {
@@ -185,6 +191,7 @@ impl Default for PodPaths {
             run_directory: RUN_DIRECTORY.into(),
             cw_runtime_lock: Path::new(ARTIFACT_LOCK).with_file_name("cw-runtime.lock.json"),
             hosted: hosted::HostedPaths::default(),
+            migration_tls_dir: codewire_daemon_proto::POD_RUNTIME_MIGRATION_TLS_MOUNT_PATH.into(),
         }
     }
 }
@@ -250,6 +257,8 @@ pub async fn run_confidential_with_tailnet(
             host_api_proxy_enabled: std::env::var_os("CODEWIRE_SANDBOX_API_PROXY").is_some(),
             restore_generation: settings.restore_generation,
             hibernate_or_suspend_enabled: false,
+            live_migration_enabled: settings.vm_state == VmState::ReceiveMigration
+                || settings.migration_generation.is_some(),
             image_source: settings.image_source.clone(),
         },
     )?;
@@ -572,6 +581,27 @@ pub async fn run_with_tailnet(
     let image_ms = phase.elapsed().as_millis();
 
     let storage_generation = storage_generation_for_image(&image)?;
+
+    if settings.vm_state == VmState::ReceiveMigration {
+        return live_migration::receive_and_wait(
+            &runner,
+            &engine_root,
+            settings,
+            &image,
+            catalog,
+            paths,
+            BootTimings {
+                started,
+                runner_ms,
+                image_ms,
+                cw_runtime_ms,
+                request_ms: 0,
+            },
+            host_tailnet.as_ref(),
+            stop.as_mut(),
+        )
+        .await;
+    }
 
     if let Some(result) = try_restore_pending(
         RestoreAttempt {
@@ -924,18 +954,19 @@ fn boot_request(
     let storage_generation = storage_generation_for_image(image)?;
     let (disk_layout, state_disk_bytes, root_disk_bytes, root_created, docker_disk_bytes) =
         if let Some(block_device) = &settings.workspace_block_device {
-            let device_bytes = ensure_block_state_disk(
-                engine_root,
-                POD_VM_ID,
-                block_device,
-                settings.vm_state == VmState::Existing,
-            )
-            .map_err(|err| match err {
-                crate::workspace::WorkspaceError::State(crate::state::StateError::InvalidExt4(
-                    _,
-                )) if settings.vm_state == VmState::Existing => PodRuntimeError::StateDiskMissing,
-                other => PodRuntimeError::Workspace(other),
-            })?;
+            let must_exist = matches!(
+                settings.vm_state,
+                VmState::Existing | VmState::ReceiveMigration
+            );
+            let device_bytes =
+                ensure_block_state_disk(engine_root, POD_VM_ID, block_device, must_exist).map_err(
+                    |err| match err {
+                        crate::workspace::WorkspaceError::State(
+                            crate::state::StateError::InvalidExt4(_),
+                        ) if must_exist => PodRuntimeError::StateDiskMissing,
+                        other => PodRuntimeError::Workspace(other),
+                    },
+                )?;
             let aligned_bytes = (device_bytes / (1024 * 1024)) * (1024 * 1024);
             let created = settings.vm_state == VmState::New
                 && ensure_unified_root_generation(engine_root, POD_VM_ID, &storage_generation)?;

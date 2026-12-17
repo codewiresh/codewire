@@ -31,6 +31,9 @@ fn sample_settings(runtime_digest: Option<&str>) -> PodSettings {
         runtime_image_digest: runtime_digest.map(str::to_owned),
         oci_pull_only: false,
         workspace_block_device: None,
+        migration_generation: None,
+        migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+        migration_peer_cert_sha256: None,
     }
 }
 

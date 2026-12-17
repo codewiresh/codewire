@@ -46,6 +46,17 @@ struct DiskAdditionProbe<'a> {
     image_type: &'static str,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SendMigrationRequest {
+    destination_url: String,
+    local: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ReceiveMigrationRequest {
+    receiver_url: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeniedStatus(u16);
 
@@ -196,6 +207,55 @@ impl ChApiClient {
         Ok(())
     }
 
+    /// Streams this running VM's memory and device state to a local Unix socket
+    /// (`PUT /api/v1/vm.send-migration`, `destination_url = "unix:<path>"`).
+    ///
+    /// Cloud Hypervisor speaks raw migration bytes without native TLS, so only
+    /// a local Unix socket bridged by an in-process mTLS tunnel is admitted
+    /// here—never a TCP address.
+    pub async fn send_migration(
+        &self,
+        unix_socket: &Path,
+        timeout: Duration,
+    ) -> Result<(), ChApiError> {
+        let destination_url = format_local_unix_migration_url(unix_socket)?;
+        let body = serde_json::to_vec(&SendMigrationRequest {
+            destination_url,
+            local: false,
+        })
+        .map_err(|_| ChApiError::EncodeRequest)?;
+        let response = self
+            .request_within(Method::Put, Endpoint::VmSendMigration, &body, timeout)
+            .await?;
+        if !(200..300).contains(&response.status) {
+            return Err(ChApiError::HttpStatus(response.status));
+        }
+        Ok(())
+    }
+
+    /// Instructs a target Cloud Hypervisor VMM to bind `unix_socket` and
+    /// receive an incoming live migration stream
+    /// (`PUT /api/v1/vm.receive-migration`, `receiver_url = "unix:<path>"`).
+    ///
+    /// Only a local Unix socket bridged by an in-process mTLS tunnel is
+    /// admitted—never a plaintext TCP listener on a Pod IP.
+    pub async fn receive_migration(
+        &self,
+        unix_socket: &Path,
+        timeout: Duration,
+    ) -> Result<(), ChApiError> {
+        let receiver_url = format_local_unix_migration_url(unix_socket)?;
+        let body = serde_json::to_vec(&ReceiveMigrationRequest { receiver_url })
+            .map_err(|_| ChApiError::EncodeRequest)?;
+        let response = self
+            .request_within(Method::Put, Endpoint::VmReceiveMigration, &body, timeout)
+            .await?;
+        if !(200..300).contains(&response.status) {
+            return Err(ChApiError::HttpStatus(response.status));
+        }
+        Ok(())
+    }
+
     /// Exercise Cloud Hypervisor's native Landlock boundary without exposing
     /// a general-purpose hotplug method. A successful response is always an
     /// error: the requested path is deliberately outside the admitted VM tree.
@@ -291,6 +351,36 @@ impl ChApiClient {
     }
 }
 
+fn format_local_unix_migration_url(socket: &Path) -> Result<String, ChApiError> {
+    use std::path::Component;
+    if !socket.is_absolute() {
+        return Err(ChApiError::EncodeRequest);
+    }
+    let mut has_normal = false;
+    for component in socket.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(ChApiError::EncodeRequest);
+            }
+        }
+    }
+    if !has_normal {
+        return Err(ChApiError::EncodeRequest);
+    }
+    let text = socket.to_str().ok_or(ChApiError::EncodeRequest)?;
+    // Linux `sockaddr_un.sun_path` is 108 bytes including NUL terminator.
+    if text.len() >= 108
+        || text
+            .bytes()
+            .any(|b| b == b',' || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ChApiError::EncodeRequest);
+    }
+    Ok(format!("unix:{text}"))
+}
+
 fn is_permission_denial(body: &[u8]) -> bool {
     serde_json::from_slice::<Vec<String>>(body)
         .ok()
@@ -327,6 +417,8 @@ enum Endpoint {
     VmPause,
     VmResume,
     VmSnapshot,
+    VmSendMigration,
+    VmReceiveMigration,
 }
 
 impl Endpoint {
@@ -340,6 +432,8 @@ impl Endpoint {
             Self::VmPause => "/api/v1/vm.pause",
             Self::VmResume => "/api/v1/vm.resume",
             Self::VmSnapshot => "/api/v1/vm.snapshot",
+            Self::VmSendMigration => "/api/v1/vm.send-migration",
+            Self::VmReceiveMigration => "/api/v1/vm.receive-migration",
         }
     }
 }
@@ -528,6 +622,93 @@ mod tests {
                 .await,
             Err(ChApiError::EncodeRequest)
         ));
+    }
+
+    #[tokio::test]
+    async fn live_migration_calls_use_local_unix_sockets_and_exact_endpoints() {
+        let (_temp, socket, captured) =
+            fake_api(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+        ChApiClient::new(socket)
+            .unwrap()
+            .send_migration(
+                Path::new("/state/runtime/vms/1/checkpoints/migrate-send.sock"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let request = String::from_utf8(captured.lock().await.clone()).unwrap();
+        assert!(
+            request.starts_with("PUT /api/v1/vm.send-migration HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.ends_with(
+                r#"{"destination_url":"unix:/state/runtime/vms/1/checkpoints/migrate-send.sock","local":false}"#
+            ),
+            "{request}"
+        );
+
+        let (_temp, socket, captured) =
+            fake_api(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+        ChApiClient::new(socket)
+            .unwrap()
+            .receive_migration(
+                Path::new("/state/runtime/vms/1/checkpoints/migrate-recv.sock"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let request = String::from_utf8(captured.lock().await.clone()).unwrap();
+        assert!(
+            request.starts_with("PUT /api/v1/vm.receive-migration HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.ends_with(
+                r#"{"receiver_url":"unix:/state/runtime/vms/1/checkpoints/migrate-recv.sock"}"#
+            ),
+            "{request}"
+        );
+
+        let (_temp, socket, _) =
+            fake_api(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n[]").await;
+        assert!(matches!(
+            ChApiClient::new(socket)
+                .unwrap()
+                .send_migration(Path::new("/tmp/mig.sock"), Duration::from_secs(1))
+                .await,
+            Err(ChApiError::HttpStatus(500))
+        ));
+
+        let (_temp, socket, _) =
+            fake_api(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+        let client = ChApiClient::new(socket).unwrap();
+        for invalid in [
+            Path::new("relative.sock"),
+            Path::new("/tmp/../escape.sock"),
+            Path::new("/tmp/with,comma.sock"),
+            Path::new("/tmp/with space.sock"),
+            Path::new("/"),
+        ] {
+            assert!(
+                matches!(
+                    client.send_migration(invalid, Duration::from_secs(1)).await,
+                    Err(ChApiError::EncodeRequest)
+                ),
+                "send_migration should reject {}",
+                invalid.display()
+            );
+            assert!(
+                matches!(
+                    client
+                        .receive_migration(invalid, Duration::from_secs(1))
+                        .await,
+                    Err(ChApiError::EncodeRequest)
+                ),
+                "receive_migration should reject {}",
+                invalid.display()
+            );
+        }
     }
 
     #[tokio::test]

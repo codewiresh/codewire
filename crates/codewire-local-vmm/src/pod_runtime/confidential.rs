@@ -79,6 +79,7 @@ pub struct UntrustedHostCapabilities {
     pub host_api_proxy_enabled: bool,
     pub restore_generation: Option<u64>,
     pub hibernate_or_suspend_enabled: bool,
+    pub live_migration_enabled: bool,
     pub image_source: PodImageSource,
 }
 
@@ -193,6 +194,11 @@ impl PodConfidentialSettings {
         if capabilities.hibernate_or_suspend_enabled {
             return Err(ConfidentialRuntimeError::PolicyViolation(
                 "VM hibernate and suspend are forbidden in confidential SEV-SNP mode",
+            ));
+        }
+        if capabilities.live_migration_enabled {
+            return Err(ConfidentialRuntimeError::PolicyViolation(
+                "VM live migration is forbidden in confidential SEV-SNP mode",
             ));
         }
         if matches!(capabilities.image_source, PodImageSource::OciPull) {
@@ -408,6 +414,7 @@ mod tests {
             host_api_proxy_enabled: false,
             restore_generation: None,
             hibernate_or_suspend_enabled: false,
+            live_migration_enabled: false,
             image_source: PodImageSource::ImageDisk {
                 image_disk_id: "img-1".to_owned(),
                 build_id: "build-1".to_owned(),
