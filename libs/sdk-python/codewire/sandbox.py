@@ -34,23 +34,30 @@ from codewire.errors import (
     CommandExitError,
     TimeoutError as CodewireTimeoutError,
 )
+from codewire.sessions import (
+    EnvironmentSession,
+    SandboxSession,
+    SandboxSessions,
+    SessionAttachEvent,
+    SessionAttachment,
+    SessionHandle,
+    SessionOutputChunk,
+    SessionOutputGap,
+    SessionOutputPage,
+    SessionProgramStatus,
+    _TERMINAL_SESSION_STATES,
+    _build_launch_request,
+    _output_page_from_proto,
+    _session_from_proto,
+    _validate_non_negative_int,
+    _validate_positive_uint64,
+)
 from codewire.v1.environment_session_connect import EnvironmentSessionServiceClientSync
 from codewire.v1.environment_session_pb2 import (
-    ENVIRONMENT_SESSION_OUTPUT_STREAM_PTY,
-    ENVIRONMENT_SESSION_OUTPUT_STREAM_STDERR,
-    ENVIRONMENT_SESSION_OUTPUT_STREAM_STDOUT,
-    ENVIRONMENT_SESSION_STATE_EXITED,
-    ENVIRONMENT_SESSION_STATE_FAILED,
-    ENVIRONMENT_SESSION_STATE_INTERRUPTED,
-    ENVIRONMENT_SESSION_STATE_RUNNING,
-    ENVIRONMENT_SESSION_STATE_STARTING,
-    ENVIRONMENT_SESSION_STATE_STOPPED,
-    ENVIRONMENT_SESSION_STATE_STOPPING,
-    EnvironmentSession,
     GetSessionRequest,
-    LaunchSessionRequest,
     ListSessionsRequest,
     ReadSessionOutputRequest,
+    RestartSessionRequest,
     SendSessionInputRequest,
     StopSessionRequest,
 )
@@ -77,23 +84,6 @@ _DEFAULT_POLL_INTERVAL = 0.2
 # Give server-enforced Exec/Run timeouts a 5s transport buffer so the server's
 # structured DEADLINE_EXCEEDED arrives before the client cancels the HTTP call.
 _SERVER_TIMEOUT_BUFFER_MS = 5_000
-
-_SESSION_STATE_NAMES = {
-    ENVIRONMENT_SESSION_STATE_STARTING: "starting",
-    ENVIRONMENT_SESSION_STATE_RUNNING: "running",
-    ENVIRONMENT_SESSION_STATE_STOPPING: "stopping",
-    ENVIRONMENT_SESSION_STATE_STOPPED: "stopped",
-    ENVIRONMENT_SESSION_STATE_EXITED: "exited",
-    ENVIRONMENT_SESSION_STATE_FAILED: "failed",
-    ENVIRONMENT_SESSION_STATE_INTERRUPTED: "interrupted",
-}
-_TERMINAL_SESSION_STATES = frozenset({"exited", "stopped", "failed", "interrupted"})
-
-_OUTPUT_STREAM_NAMES = {
-    ENVIRONMENT_SESSION_OUTPUT_STREAM_STDOUT: "stdout",
-    ENVIRONMENT_SESSION_OUTPUT_STREAM_STDERR: "stderr",
-    ENVIRONMENT_SESSION_OUTPUT_STREAM_PTY: "pty",
-}
 
 _SNAPSHOT_STATE_NAMES = {
     SNAPSHOT_STATE_CAPTURING: "capturing",
@@ -267,43 +257,6 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
-class SandboxSession:
-    """Snapshot of one durable session inside a Sandbox."""
-
-    session_id: str
-    state: str
-    command: list[str]
-    working_dir: str
-    pty: bool
-    exit_code: int | None
-    output_start_offset: int
-    output_end_offset: int
-    status_message: str
-    name: str
-    created_at: str | None = None
-    started_at: str | None = None
-    finished_at: str | None = None
-
-
-@dataclass(frozen=True)
-class SessionOutputChunk:
-    offset: int
-    next_offset: int
-    stream: str
-    data: bytes
-    text: str
-
-
-@dataclass(frozen=True)
-class SessionOutputPage:
-    chunks: list[SessionOutputChunk]
-    next_offset: int
-    eof: bool
-    retained_start_offset: int
-    history_gap: bool
-
-
-@dataclass(frozen=True)
 class SandboxSnapshotLiveCheckpoint:
     """Verified Cloud Hypervisor live VM checkpoint metadata on a snapshot."""
 
@@ -330,24 +283,6 @@ class SandboxSnapshot:
     last_used_at: str | None = None
     has_live_checkpoint: bool = False
     live_checkpoint: SandboxSnapshotLiveCheckpoint | None = None
-
-
-def _session_from_proto(session: EnvironmentSession) -> SandboxSession:
-    return SandboxSession(
-        session_id=session.session_id,
-        state=_SESSION_STATE_NAMES.get(session.state, "unspecified"),
-        command=list(session.command),
-        working_dir=session.working_dir,
-        pty=session.pty,
-        exit_code=session.exit_code if session.HasField("exit_code") else None,
-        output_start_offset=session.output_start_offset,
-        output_end_offset=session.output_end_offset,
-        status_message=session.status_message,
-        name=session.name,
-        created_at=_format_timestamp(session.created_at) if session.HasField("created_at") else None,
-        started_at=_format_timestamp(session.started_at) if session.HasField("started_at") else None,
-        finished_at=_format_timestamp(session.finished_at) if session.HasField("finished_at") else None,
-    )
 
 
 def _snapshot_from_proto(snapshot: Snapshot) -> SandboxSnapshot:
@@ -393,11 +328,22 @@ class CommandHandle:
         self._context = context
         self._environment_id = environment_id
         self._sessions = context.transport.client(EnvironmentSessionServiceClientSync)
+        self._session = session
         self.session_id = session.session_id
         self.command = list(session.command)
         self._on_stdout = on_stdout
         self._on_stderr = on_stderr
         self._cursor = 0
+
+    @property
+    def session(self) -> SandboxSession:
+        """Latest cached ``SandboxSession`` metadata for this handle."""
+        return self._session
+
+    @property
+    def name(self) -> str:
+        """Session label, or empty string when unnamed."""
+        return self._session.name
 
     def status(self) -> SandboxSession:
         """Fetch the latest durable session status."""
@@ -411,7 +357,8 @@ class CommandHandle:
         )
         if not response.HasField("session"):
             raise RuntimeError("session response omitted session")
-        return _session_from_proto(response.session)
+        self._session = _session_from_proto(response.session)
+        return self._session
 
     def send_stdin(self, data: str | bytes) -> None:
         """Write bytes or UTF-8 text to the session's stdin."""
@@ -432,48 +379,84 @@ class CommandHandle:
         self,
         *,
         offset: int = 0,
-        limit: int = 0,
+        limit: int | None = None,
+        max_bytes: int | None = None,
         allow_history_gap: bool = False,
     ) -> SessionOutputPage:
         """Read retained output chunks starting from ``offset``."""
+        valid_offset = _validate_non_negative_int(offset, "offset")
+        if max_bytes is not None and limit is not None:
+            raise ValueError("codewire: set either max_bytes or limit, not both")
+        effective_limit = (
+            _validate_non_negative_int(max_bytes, "max_bytes")
+            if max_bytes is not None
+            else (
+                _validate_non_negative_int(limit, "limit")
+                if limit is not None
+                else 0
+            )
+        )
         response = self._context.unary(
             self._sessions.read_session_output,
             ReadSessionOutputRequest(
                 org_id=self._context.resolve_org_id(),
                 environment_id=self._environment_id,
                 session_id=self.session_id,
-                offset=offset,
-                limit=limit,
+                offset=valid_offset,
+                limit=effective_limit,
                 allow_history_gap=allow_history_gap,
             ),
         )
-        chunks = [
-            SessionOutputChunk(
-                offset=chunk.offset,
-                next_offset=chunk.next_offset,
-                stream=_OUTPUT_STREAM_NAMES.get(chunk.stream, "unspecified"),
-                data=bytes(chunk.data),
-                text=bytes(chunk.data).decode("utf-8", errors="replace"),
-            )
-            for chunk in response.chunks
-        ]
-        return SessionOutputPage(
-            chunks=chunks,
-            next_offset=response.next_offset,
-            eof=response.eof,
-            retained_start_offset=response.retained_start_offset,
-            history_gap=response.history_gap,
-        )
+        return _output_page_from_proto(response)
 
     def kill(self) -> None:
         """Stop the running session."""
-        self._context.unary(
+        response = self._context.unary(
             self._sessions.stop_session,
             StopSessionRequest(
                 org_id=self._context.resolve_org_id(),
                 environment_id=self._environment_id,
                 session_id=self.session_id,
             ),
+        )
+        if response.HasField("session"):
+            self._session = _session_from_proto(response.session)
+
+    def restart(self, *, expected_launch_generation: int | None = None) -> SandboxSession:
+        """Restart the durable session via ``RestartSession``."""
+        request = RestartSessionRequest(
+            org_id=self._context.resolve_org_id(),
+            environment_id=self._environment_id,
+            session_id=self.session_id,
+        )
+        if expected_launch_generation is not None:
+            request.expected_launch_generation = _validate_positive_uint64(
+                expected_launch_generation, "expected_launch_generation"
+            )
+        response = self._context.unary(self._sessions.restart_session, request)
+        if not response.HasField("session"):
+            raise RuntimeError("restart session response omitted session")
+        self._session = _session_from_proto(response.session)
+        return self._session
+
+    def attach(
+        self,
+        *,
+        output_offset: int = 0,
+        input_stream: str = "",
+        input_offset: int = 0,
+        timeout: float | None = None,
+    ) -> SessionAttachment:
+        """Open a bidirectional ``AttachSession`` stream to this session."""
+        return SessionAttachment(
+            self._context,
+            self._sessions,
+            self._environment_id,
+            self.session_id,
+            output_offset=output_offset,
+            input_stream=input_stream,
+            input_offset=input_offset,
+            timeout=timeout,
         )
 
     def wait(
@@ -573,6 +556,9 @@ class SandboxCommands:
         stdin: str | bytes | None = None,
         user: str | None = None,
         check: bool = False,
+        name: str | None = None,
+        parent_session_id: str | None = None,
+        end_after_detached_seconds: int | None = None,
     ) -> CommandHandle: ...
 
     @overload
@@ -589,6 +575,9 @@ class SandboxCommands:
         stdin: str | bytes | None = None,
         user: str | None = None,
         check: bool = False,
+        name: str | None = None,
+        parent_session_id: str | None = None,
+        end_after_detached_seconds: int | None = None,
     ) -> CommandResult: ...
 
     def run(
@@ -604,6 +593,9 @@ class SandboxCommands:
         stdin: str | bytes | None = None,
         user: str | None = None,
         check: bool = False,
+        name: str | None = None,
+        parent_session_id: str | None = None,
+        end_after_detached_seconds: int | None = None,
     ) -> CommandResult | CommandHandle:
         argv = _normalize_command(cmd)
         if timeout is not None:
@@ -620,6 +612,17 @@ class SandboxCommands:
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
                 stdin=stdin,
+                name=name,
+                parent_session_id=parent_session_id,
+                end_after_detached_seconds=end_after_detached_seconds,
+            )
+        if (
+            name is not None
+            or parent_session_id is not None
+            or end_after_detached_seconds is not None
+        ):
+            raise ValueError(
+                "codewire: name, parent_session_id, and end_after_detached_seconds are only supported for background sessions"
             )
         if stdin is not None:
             return self._run_with_stdin(
@@ -852,16 +855,21 @@ class SandboxCommands:
         on_stdout: Callable[[str], Any] | None,
         on_stderr: Callable[[str], Any] | None,
         stdin: str | bytes | None,
+        name: str | None = None,
+        parent_session_id: str | None = None,
+        end_after_detached_seconds: int | None = None,
     ) -> CommandHandle:
-        request = LaunchSessionRequest(
+        request = _build_launch_request(
             org_id=self._context.resolve_org_id(),
             environment_id=self._environment_id,
-            command=argv,
-            working_dir=cwd or "",
+            argv=argv,
+            working_dir=cwd,
+            env=env,
             pty=False,
+            name=name,
+            parent_session_id=parent_session_id,
+            end_after_detached_seconds=end_after_detached_seconds,
         )
-        if env is not None:
-            request.env.update(env)
         response = self._context.unary(self._sessions.launch_session, request)
         if not response.HasField("session"):
             raise RuntimeError("launch session response omitted session")
@@ -897,24 +905,27 @@ class SandboxTerminal:
         env: Mapping[str, str] | None = None,
         term: str = "xterm-256color",
         name: str | None = None,
+        parent_session_id: str | None = None,
+        end_after_detached_seconds: int | None = None,
     ) -> TerminalSession:
         """Open a durable PTY session in this Sandbox."""
         valid_cols = _validate_positive_int(cols, "cols")
         valid_rows = _validate_positive_int(rows, "rows")
         argv = _normalize_command(command) if command is not None else []
-        request = LaunchSessionRequest(
+        request = _build_launch_request(
             org_id=self._context.resolve_org_id(),
             environment_id=self._environment_id,
-            command=argv,
-            working_dir=cwd or "",
+            argv=argv,
+            working_dir=cwd,
+            env=env,
             pty=True,
             term=term,
             columns=valid_cols,
             rows=valid_rows,
-            name=name or "",
+            name=name,
+            parent_session_id=parent_session_id,
+            end_after_detached_seconds=end_after_detached_seconds,
         )
-        if env is not None:
-            request.env.update(env)
         response = self._context.unary(self._sessions.launch_session, request)
         if not response.HasField("session"):
             raise RuntimeError("launch session response omitted session")
@@ -1089,6 +1100,7 @@ class Sandbox:
         self.files = SandboxFiles(environment, self.commands)
         self.ports = SandboxPorts(environment)
         self.terminal = SandboxTerminal(context, environment.id)
+        self.sessions = SandboxSessions(context, environment.id)
         self.browser = Browser(context, environment.id)
         self._code_interpreter = _SandboxCodeInterpreter(self.commands, environment.id)
 
@@ -1363,7 +1375,13 @@ class Sandbox:
         """Release generated SDK clients created for this Sandbox."""
         if not self._owns_transport:
             return
-        for client in (self._snapshots, self.commands._exec, self.commands._sessions, self.terminal._sessions):
+        for client in (
+            self._snapshots,
+            self.commands._exec,
+            self.commands._sessions,
+            self.terminal._sessions,
+            self.sessions._sessions,
+        ):
             close = getattr(client, "close", None)
             if callable(close):
                 close()

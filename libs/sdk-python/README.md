@@ -32,6 +32,30 @@ with Sandbox.create() as sandbox:
     sandbox.close_code_contexts()
 ```
 
+## Managed sessions (`sandbox.sessions`)
+
+`Sandbox` exposes `sandbox.sessions` for durable background commands and PTYs with retained output, restart, and live streaming attachment:
+
+```python
+from codewire import Sandbox
+
+with Sandbox.create() as sandbox:
+    handle = sandbox.sessions.launch(
+        ["python3", "-u", "worker.py"],
+        cwd="/workspace",
+        name="worker",
+        end_after_detached_seconds=3600,
+    )
+    handle.send_input("ping\n")
+    page = handle.read_output(offset=0, max_bytes=4096)
+    print(page.text, page.output_end_offset)
+
+    # Restart or stop and wait for completion
+    handle.restart(expected_launch_generation=handle.session.launch_generation)
+    final = handle.wait(timeout=60)
+    print(final.state, final.exit_code)
+```
+
 ## Settings
 
 Each setting comes from the client's arguments, then the process environment, then `.env.local` and `.env` in the working directory, then its default:
