@@ -551,6 +551,16 @@ async fn multi_replica_standby_forwards_mesh_peer_rpcs_to_leader_and_settles_rep
     )
     .await;
 
+    verify_standby_byom_host_stays_local(
+        &pool,
+        &fx,
+        &state_leader,
+        &state_standby,
+        standby_addr,
+        &http,
+    )
+    .await;
+
     poller.abort();
     leader_srv.abort();
     standby_srv.abort();
@@ -568,6 +578,11 @@ async fn multi_replica_standby_forwards_mesh_peer_rpcs_to_leader_and_settles_rep
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM hosts WHERE org_id = $1")
+        .bind(&fx.org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM organizations WHERE id = $1")
         .bind(&fx.org_id)
         .execute(&pool)
@@ -578,4 +593,106 @@ async fn multi_replica_standby_forwards_mesh_peer_rpcs_to_leader_and_settles_rep
         .execute(&pool)
         .await
         .unwrap();
+}
+
+/// Proves that when a BYOM host (`runtime_backend = 'host'`) is attached to a
+/// standby replica's `HostTunnels` (and not the leader's), `ExecMeshPeerCommand`
+/// arriving at that standby stays local and opens the standby's host tunnel
+/// instead of forwarding away to the leader.
+async fn verify_standby_byom_host_stays_local(
+    pool: &PgPool,
+    fx: &MultiReplicaFixture,
+    state_leader: &ApiState,
+    state_standby: &ApiState,
+    standby_addr: SocketAddr,
+    http: &reqwest::Client,
+) {
+    let byom_host_id = Uuid::new_v4().hyphenated().to_string();
+    let byom_env_id = Uuid::new_v4().hyphenated().to_string();
+    let byom_local_id = Uuid::new_v4();
+
+    sqlx::query(
+        "INSERT INTO hosts (id, org_id, owner_user_id, name, platform, capability_version, public_key, provide, max_vms, last_seen_at) \
+         VALUES ($1, $2, $3, 'byom-standby-mr', 'linux-x86_64-kvm', 4, decode(repeat('22', 32), 'hex'), true, 2, NOW())",
+    )
+    .bind(&byom_host_id)
+    .bind(&fx.org_id)
+    .bind(&fx.owner_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO environments \
+         (id, org_id, created_by, type, name, state, desired_state, runtime_backend, host_id, \
+          cpu_millicores, memory_mb, disk_gb, isolation_tier, project_spec) \
+         VALUES ($1, $2, $3, 'sandbox', 'byom-mr', 'running', 'started', 'host', $4, 1000, 1024, 10, 'standard', '{}'::jsonb)",
+    )
+    .bind(&byom_env_id)
+    .bind(&fx.org_id)
+    .bind(&fx.owner_id)
+    .bind(&byom_host_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO host_environments (host_id, environment_id, local_environment_id, generation, state) \
+         VALUES ($1, $2, $3, 1, 'running')",
+    )
+    .bind(&byom_host_id)
+    .bind(&byom_env_id)
+    .bind(byom_local_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO environment_mesh_attachments \
+         (environment_id, org_id, network_id, node_name, attached_by_user_id, status, status_pod_uid, status_changed_at) \
+         VALUES ($1, $2, $3, 'byom-mr', $4, 'attached', $5, NOW())",
+    )
+    .bind(&byom_env_id)
+    .bind(&fx.org_id)
+    .bind(&fx.network_id)
+    .bind(&fx.owner_id)
+    .bind(byom_local_id.hyphenated().to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let mut reg = state_standby.host_tunnels.register(&byom_host_id, 1);
+    assert!(state_standby.host_tunnels.has_host(&byom_host_id));
+    assert!(!state_leader.host_tunnels.has_host(&byom_host_id));
+
+    let http_call = http.clone();
+    let token = fx.cloud_token.clone();
+    let org_id = fx.org_id.clone();
+    let rpc_task = tokio::spawn(async move {
+        let _ = call_mesh_unary::<_, proto::ExecMeshPeerCommandResponse>(
+            &http_call,
+            standby_addr,
+            &token,
+            None,
+            "ExecMeshPeerCommand",
+            &proto::ExecMeshPeerCommandRequest {
+                org_id,
+                target_peer: "byom-mr".into(),
+                command: vec!["true".into()],
+                timeout_seconds: 5,
+                ..Default::default()
+            },
+        )
+        .await;
+    });
+
+    let open_req = tokio::time::timeout(std::time::Duration::from_secs(5), reg.requests.recv())
+        .await
+        .expect("standby must open its local HostTunnels instead of forwarding to leader")
+        .expect("host tunnel request");
+    assert_eq!(
+        open_req.local_environment_id,
+        byom_local_id.hyphenated().to_string()
+    );
+
+    drop(reg);
+    assert!(!state_standby.host_tunnels.has_host(&byom_host_id));
+    let _ = rpc_task.await;
 }

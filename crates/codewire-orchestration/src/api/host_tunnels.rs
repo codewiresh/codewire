@@ -164,6 +164,15 @@ impl HostTunnels {
         }
     }
 
+    /// True when `host_id` currently has a live `AttachHost` session on this
+    /// replica.
+    pub fn has_host(&self, host_id: &str) -> bool {
+        self.lock()
+            .sessions
+            .get(host_id)
+            .is_some_and(|session| !session.ended.is_cancelled())
+    }
+
     /// Opens a daemon gRPC tunnel to `target`'s environment.
     pub async fn open(&self, target: &TunnelTarget) -> Result<OpenedTunnel, TunnelError> {
         self.open_kind(target, HostTunnelKind::HOST_TUNNEL_KIND_DAEMON_GRPC)

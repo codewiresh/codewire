@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE};
 use buffa::Message;
 use codewire_proto::codewire::v1 as proto;
-use codewire_server_core::connect::{auth_caller, auth_user};
+use codewire_server_core::connect::{AuthenticatedCaller, auth_caller, auth_user};
 use connectrpc::{ConnectError, ErrorCode, RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
 
@@ -259,6 +259,84 @@ struct MeshPeerServiceImpl {
     leader_forwarder: Option<MeshPeerLeaderForwarder>,
 }
 
+impl MeshPeerServiceImpl {
+    /// True when `target_peer` resolves to a live BYOM host-placed environment
+    /// whose host's `AttachHost` tunnel session is registered on this replica.
+    /// Skipping leader forwarding keeps the RPC on the replica that can open
+    /// `HostTunnels` to the target VM instead of forwarding away to a leader
+    /// without that host's session.
+    async fn target_host_attached_locally(
+        &self,
+        caller: &AuthenticatedCaller<'_>,
+        org_hint: &str,
+        target_peer: &str,
+    ) -> bool {
+        let target = target_peer.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let org_id = match caller {
+            AuthenticatedCaller::Sandbox(sb) => sb.org_id.as_str(),
+            AuthenticatedCaller::User(_) => org_hint.trim(),
+        };
+        if org_id.is_empty() {
+            return false;
+        }
+        let host_id: Option<String> = sqlx::query_scalar(
+            r#"SELECT e.host_id
+                 FROM environment_mesh_attachments ma
+                 JOIN environments e ON e.id = ma.environment_id
+                WHERE ma.org_id = $1
+                  AND e.org_id = $1
+                  AND e.runtime_backend = 'host'
+                  AND e.destroyed_at IS NULL
+                  AND e.host_id IS NOT NULL
+                  AND (e.id = $2 OR ma.node_name = $2)
+                LIMIT 1"#,
+        )
+        .bind(org_id)
+        .bind(target)
+        .fetch_optional(&self.state.pool)
+        .await
+        .ok()
+        .flatten();
+        host_id.is_some_and(|id| self.state.host_tunnels.has_host(&id))
+    }
+
+    async fn message_target_host_attached_locally(
+        &self,
+        caller: &AuthenticatedCaller<'_>,
+        message_id: &str,
+    ) -> bool {
+        let msg_id = message_id.trim();
+        if msg_id.is_empty() {
+            return false;
+        }
+        let org_id = match caller {
+            AuthenticatedCaller::Sandbox(sb) => Some(sb.org_id.as_str()),
+            AuthenticatedCaller::User(_) => None,
+        };
+        let host_id: Option<String> = sqlx::query_scalar(
+            r#"SELECT e.host_id
+                 FROM mesh_agent_messages m
+                 JOIN environments e ON e.id = m.target_environment_id
+                WHERE m.id = $1
+                  AND ($2::text IS NULL OR m.org_id = $2)
+                  AND e.runtime_backend = 'host'
+                  AND e.destroyed_at IS NULL
+                  AND e.host_id IS NOT NULL
+                LIMIT 1"#,
+        )
+        .bind(msg_id)
+        .bind(org_id)
+        .fetch_optional(&self.state.pool)
+        .await
+        .ok()
+        .flatten();
+        host_id.is_some_and(|id| self.state.host_tunnels.has_host(&id))
+    }
+}
+
 pub fn router(state: ApiState) -> connectrpc::Router {
     let forwarder = MeshPeerLeaderForwarder::from_env(state.pool.clone());
     router_with_leader_forwarder(state, forwarder)
@@ -303,7 +381,12 @@ impl proto::MeshPeerService for MeshPeerServiceImpl {
     ) -> ServiceResult<proto::SendMeshMessageResponse> {
         let caller = auth_caller(&ctx)?;
         let req = request.to_owned_message();
-        if let Some(forwarder) = &self.leader_forwarder
+        let handle_locally = req.from_local_peer_id.trim().is_empty()
+            && self
+                .target_host_attached_locally(&caller, &req.org_id, &req.target_peer)
+                .await;
+        if !handle_locally
+            && let Some(forwarder) = &self.leader_forwarder
             && let Some(forwarded) = forwarder
                 .try_forward(&ctx, "SendMeshMessage", &req, MESSAGE_FORWARD_TIMEOUT)
                 .await
@@ -323,7 +406,12 @@ impl proto::MeshPeerService for MeshPeerServiceImpl {
     ) -> ServiceResult<proto::GetMeshMessageResponse> {
         let caller = auth_caller(&ctx)?;
         let req = request.to_owned_message();
-        if let Some(forwarder) = &self.leader_forwarder
+        let handle_locally = req.from_local_peer_id.trim().is_empty()
+            && self
+                .message_target_host_attached_locally(&caller, &req.message_id)
+                .await;
+        if !handle_locally
+            && let Some(forwarder) = &self.leader_forwarder
             && let Some(forwarded) = forwarder
                 .try_forward(&ctx, "GetMeshMessage", &req, SHORT_FORWARD_TIMEOUT)
                 .await
@@ -418,7 +506,12 @@ impl proto::MeshPeerService for MeshPeerServiceImpl {
     ) -> ServiceResult<proto::ExecMeshPeerCommandResponse> {
         let caller = auth_caller(&ctx)?;
         let req = request.to_owned_message();
-        if let Some(forwarder) = &self.leader_forwarder
+        let handle_locally = req.from_local_peer_id.trim().is_empty()
+            && self
+                .target_host_attached_locally(&caller, &req.org_id, &req.target_peer)
+                .await;
+        if !handle_locally
+            && let Some(forwarder) = &self.leader_forwarder
             && let Some(forwarded) = forwarder
                 .try_forward(&ctx, "ExecMeshPeerCommand", &req, EXEC_FORWARD_TIMEOUT)
                 .await
@@ -438,7 +531,12 @@ impl proto::MeshPeerService for MeshPeerServiceImpl {
     ) -> ServiceResult<proto::LaunchMeshPeerSessionResponse> {
         let caller = auth_caller(&ctx)?;
         let req = request.to_owned_message();
-        if let Some(forwarder) = &self.leader_forwarder
+        let handle_locally = req.from_local_peer_id.trim().is_empty()
+            && self
+                .target_host_attached_locally(&caller, &req.org_id, &req.target_peer)
+                .await;
+        if !handle_locally
+            && let Some(forwarder) = &self.leader_forwarder
             && let Some(forwarded) = forwarder
                 .try_forward(&ctx, "LaunchMeshPeerSession", &req, MESSAGE_FORWARD_TIMEOUT)
                 .await
