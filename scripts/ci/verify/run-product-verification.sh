@@ -1702,6 +1702,7 @@ run_dev_smoke_script_tests() {
   scripts/runtime/tests/test-run-sdk-rust-e2e.sh
   python3 -B scripts/runtime/tests/test-native-mesh-listener.py
   python3 -B scripts/runtime/tests/test-reliability-canary.py
+  python3 -B scripts/runtime/tests/test-computesdk-rollout-soak.py
 STEPS
 }
 

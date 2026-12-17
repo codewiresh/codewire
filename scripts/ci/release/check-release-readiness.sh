@@ -55,6 +55,14 @@ Options:
                        Allow recent non-ok Production/Dev canary checks when shipping the fix
   --allow-recent-dev-canary-failure
                        Allow recent non-ok Dev canary checks while enforcing Production health
+  --dev-soak-summary PATH
+                       Require a passing ComputeSDK-parity Dev rollout-soak summary JSON
+  --run-dev-soak       Run live ComputeSDK-parity Dev soak + concurrent burst gate via with-dev-smoke-auth.sh
+  --dev-soak-duration SEC
+                       Soak duration in seconds when --run-dev-soak is passed (default: 30)
+  --dev-soak-burst N   Concurrent burst width when --run-dev-soak is passed (default: 3)
+  --dev-soak-p99-budget SEC
+                       p99 create latency budget in seconds when --run-dev-soak is passed (default: 10.0)
 EOF
 }
 
@@ -77,6 +85,11 @@ prom_url="${CHECK_RELEASE_PROMETHEUS_URL:-}"
 skip_canary_health=false
 allow_recent_canary_failure=false
 allow_recent_dev_canary_failure=false
+dev_soak_summary=''
+run_dev_soak=false
+dev_soak_duration='30'
+dev_soak_burst='3'
+dev_soak_p99_budget='10.0'
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -123,6 +136,30 @@ while [[ $# -gt 0 ]]; do
     --allow-recent-dev-canary-failure)
       allow_recent_dev_canary_failure=true
       shift
+      ;;
+    --dev-soak-summary)
+      [[ $# -ge 2 ]] || fail '--dev-soak-summary requires a file path'
+      dev_soak_summary="$2"
+      shift 2
+      ;;
+    --run-dev-soak)
+      run_dev_soak=true
+      shift
+      ;;
+    --dev-soak-duration)
+      [[ $# -ge 2 ]] || fail '--dev-soak-duration requires a numeric value'
+      dev_soak_duration="$2"
+      shift 2
+      ;;
+    --dev-soak-burst)
+      [[ $# -ge 2 ]] || fail '--dev-soak-burst requires an integer'
+      dev_soak_burst="$2"
+      shift 2
+      ;;
+    --dev-soak-p99-budget)
+      [[ $# -ge 2 ]] || fail '--dev-soak-p99-budget requires a numeric value'
+      dev_soak_p99_budget="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -380,6 +417,13 @@ if [[ "$skip_dev_receipt" = false ]]; then
   if [[ "$continuity_results" != 1 ]] || ! grep -Eq "${continuity_re}held\$" "$dev_acceptance_log"; then
     fail "promote-dev run $dev_run_id for $commit did not log pod-continuity held (dev-pod-continuity-not-observed)"
   fi
+  soak_re='^[0-9T:.-]+Z \[dev-acceptance\] rollout-soak '
+  soak_results="$(grep -Ec "$soak_re" "$dev_acceptance_log")" || true
+  if [[ "$soak_results" -gt 0 ]]; then
+    if grep -Eq "${soak_re}fail( |\$)" "$dev_acceptance_log" || ! grep -Eq "${soak_re}pass( |\$)" "$dev_acceptance_log"; then
+      fail "promote-dev run $dev_run_id for $commit logged a failed rollout-soak gate (dev-rollout-soak-failed)"
+    fi
+  fi
   ok "Dev promote-dev run $dev_run_id accepted exact commit ${commit:0:12} (pod-continuity held)"
 fi
 
@@ -464,6 +508,77 @@ if [[ "$skip_canary_health" = false ]]; then
       || fail "$canary_out"
     ok "${canary_out#canary-health: OK: }"
   fi
+fi
+
+# 7. ComputeSDK-parity Dev rollout-soak + concurrent burst gate (#8068).
+soak_tmp=''
+if [[ "$run_dev_soak" = true ]]; then
+  soak_auth_wrapper="${CHECK_RELEASE_DEV_SOAK_AUTH_WRAPPER:-$ROOT/scripts/runtime/dev/with-dev-smoke-auth.sh}"
+  soak_tool="${CHECK_RELEASE_DEV_SOAK_TOOL:-$ROOT/scripts/runtime/dev/computesdk-rollout-soak.py}"
+  if [[ -z "$dev_soak_summary" ]]; then
+    soak_tmp="$(mktemp -d)"
+    dev_soak_summary="$soak_tmp/dev-rollout-soak-summary.json"
+  fi
+  if ! "$soak_auth_wrapper" -- python3 -B "$soak_tool" \
+    --duration-seconds "$dev_soak_duration" \
+    --burst-concurrency "$dev_soak_burst" \
+    --burst-rounds 1 \
+    --p99-create-budget-seconds "$dev_soak_p99_budget" \
+    --summary-json "$dev_soak_summary"; then
+    [[ -z "$soak_tmp" ]] || rm -rf -- "$soak_tmp"
+    fail "live ComputeSDK-parity Dev rollout-soak failed (dev-rollout-soak-failed)"
+  fi
+fi
+
+if [[ -n "$dev_soak_summary" ]]; then
+  if [[ ! -f "$dev_soak_summary" ]]; then
+    [[ -z "$soak_tmp" ]] || rm -rf -- "$soak_tmp"
+    fail "Dev rollout-soak summary not found at $dev_soak_summary (dev-rollout-soak-invalid)"
+  fi
+  if ! soak_msg="$(python3 - "$dev_soak_summary" <<'PY'
+import json, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"invalid Dev rollout-soak summary JSON: {exc} (dev-rollout-soak-invalid)")
+gate = data.get("gate") if isinstance(data, dict) else None
+if not isinstance(gate, dict):
+    sys.exit("Dev rollout-soak summary missing gate object (dev-rollout-soak-invalid)")
+
+total_runs = gate.get("total_runs")
+failed_runs = gate.get("failed_runs")
+cleanup_failures = gate.get("cleanup_failures")
+pending_cleanups = gate.get("pending_cleanups")
+p99_ms = gate.get("p99_create_ms")
+budget_ms = gate.get("p99_create_budget_ms")
+ok_flag = gate.get("ok")
+reasons = gate.get("reasons") or []
+
+if not all(isinstance(v, int) for v in (total_runs, failed_runs, cleanup_failures, pending_cleanups, p99_ms, budget_ms)) or not isinstance(ok_flag, bool):
+    sys.exit("Dev rollout-soak summary has malformed gate fields (dev-rollout-soak-invalid)")
+
+if (
+    not ok_flag
+    or total_runs < 1
+    or failed_runs > 0
+    or cleanup_failures > 0
+    or pending_cleanups > 0
+    or p99_ms > budget_ms
+):
+    detail = ", ".join(str(r) for r in reasons) if reasons else f"failed={failed_runs}, cleanup_failures={cleanup_failures}, pending={pending_cleanups}, p99={p99_ms}ms/{budget_ms}ms"
+    sys.exit(f"Dev rollout-soak gate did not pass: {detail} (dev-rollout-soak-failed)")
+
+print(f"ComputeSDK-parity Dev rollout-soak passed ({total_runs} runs, 0 failures, p99 create {p99_ms}ms <= {budget_ms}ms)")
+PY
+  )"; then
+    [[ -z "$soak_tmp" ]] || rm -rf -- "$soak_tmp"
+    fail "$soak_msg"
+  fi
+  [[ -z "$soak_tmp" ]] || rm -rf -- "$soak_tmp"
+  ok "$soak_msg"
 fi
 
 printf 'release-readiness: PASS for %s\n' "$commit"

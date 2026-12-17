@@ -297,6 +297,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 alerts.append({"state": "firing", "labels": {"alertname": "CodewireWarmPoolColdFallbackHigh", "cluster": "prod-eu-1"}})
             elif mode == "alert_edge_divergence":
                 alerts.append({"state": "firing", "labels": {"alertname": "CodewireEdgeOriginDivergence", "target": "prod"}})
+            elif mode == "alert_dev_create_slow":
+                alerts.append({"state": "firing", "labels": {"alertname": "CodewireReliabilityCanaryDevCreateSlow", "target": "dev"}})
             elif mode == "recent_failure":
                 alerts.append({"state": "firing", "labels": {"alertname": "CodewireReliabilityCanarySingleFailure", "outcome": "create_timeout"}})
             send_json({"status": "success", "data": {"alerts": alerts}})
@@ -350,6 +352,7 @@ for pair in \
   'alert_warm_empty:canary-alert-firing' \
   'alert_cold_fallback:canary-alert-firing' \
   'alert_edge_divergence:canary-alert-firing' \
+  'alert_dev_create_slow:canary-alert-firing' \
   'stale:canary-stale' \
   'missing_tick:canary-stale' \
   'dev_stale:canary-dev-stale' \
@@ -381,4 +384,57 @@ if out="$(run_canary_mode alert_down --allow-recent-canary-failure 2>&1)"; then
   fail_test "expected --allow-recent-canary-failure to still block CodewireReliabilityCanaryDown: $out"
 fi
 
-echo 'test-check-release-readiness: OK (36 cases)'
+# 37-43. ComputeSDK-parity Dev rollout-soak summary gate (#8068).
+soak_pass="$tmp/soak-pass.json"
+cat >"$soak_pass" <<'JSON'
+{
+  "gate": {
+    "ok": true,
+    "total_runs": 6,
+    "passed_runs": 6,
+    "failed_runs": 0,
+    "failure_counts": {"step_timeout": 0, "TypeError": 0, "probe_failed": 0, "cleanup_failed": 0},
+    "cleanup_failures": 0,
+    "pending_cleanups": 0,
+    "p50_create_ms": 1400,
+    "p95_create_ms": 2200,
+    "p99_create_ms": 2600,
+    "max_create_ms": 2600,
+    "inline_fallback_count": 0,
+    "p99_create_budget_ms": 10000,
+    "reasons": []
+  },
+  "iterations": []
+}
+JSON
+
+run_canary_mode healthy --dev-soak-summary "$soak_pass" >/dev/null \
+  || fail_test 'expected passing --dev-soak-summary to pass'
+
+for case_spec in \
+  'fail_step_timeout:{"ok":false,"total_runs":5,"failed_runs":1,"cleanup_failures":0,"pending_cleanups":0,"p99_create_ms":2000,"p99_create_budget_ms":10000,"reasons":["failures_nonzero(1:step_timeout=1)"]}:dev-rollout-soak-failed' \
+  'fail_p99:{"ok":false,"total_runs":5,"failed_runs":0,"cleanup_failures":0,"pending_cleanups":0,"p99_create_ms":11200,"p99_create_budget_ms":10000,"reasons":["p99_create_exceeded(11200ms>10000ms)"]}:dev-rollout-soak-failed' \
+  'fail_pending_cleanup:{"ok":true,"total_runs":5,"failed_runs":0,"cleanup_failures":0,"pending_cleanups":1,"p99_create_ms":2000,"p99_create_budget_ms":10000,"reasons":[]}:dev-rollout-soak-failed' \
+  'fail_zero_runs:{"ok":true,"total_runs":0,"failed_runs":0,"cleanup_failures":0,"pending_cleanups":0,"p99_create_ms":0,"p99_create_budget_ms":10000,"reasons":[]}:dev-rollout-soak-failed'; do
+  cname="${case_spec%%:*}"
+  rest="${case_spec#*:}"
+  expected_code="${rest##*:}"
+  gate_json="${rest%:*}"
+  cfile="$tmp/${cname}.json"
+  printf '{"gate":%s,"iterations":[]}\n' "$gate_json" >"$cfile"
+  if out="$(run_canary_mode healthy --dev-soak-summary "$cfile" 2>&1)"; then
+    fail_test "soak summary case $cname was unexpectedly accepted: $out"
+  fi
+  if [[ "$out" != *"$expected_code"* ]]; then
+    fail_test "soak summary case $cname failed without '$expected_code': $out"
+  fi
+done
+
+if out="$(run_canary_mode healthy --dev-soak-summary "$tmp/nonexistent-soak.json" 2>&1)"; then
+  fail_test "missing soak summary was unexpectedly accepted: $out"
+fi
+if [[ "$out" != *'dev-rollout-soak-invalid'* ]]; then
+  fail_test "missing soak summary failed without 'dev-rollout-soak-invalid': $out"
+fi
+
+echo 'test-check-release-readiness: OK (43 cases)'

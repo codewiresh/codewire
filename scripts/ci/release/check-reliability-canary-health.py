@@ -34,6 +34,7 @@ ALWAYS_BLOCKING_ALERTS = frozenset(
         "CodewireReliabilityCanaryCreateSlow",
         "CodewireReliabilityCanaryStale",
         "CodewireReliabilityCanaryDevDown",
+        "CodewireReliabilityCanaryDevCreateSlow",
         "CodewireReliabilityCanaryDevStale",
         "CodewireImageCacheRolloutSlow",
         "CodewireDirectWarmPoolEmpty",
