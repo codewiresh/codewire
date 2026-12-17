@@ -293,6 +293,71 @@ async fn complete_refuses_state_mismatch_and_out_of_allowlist_scope() {
 }
 
 #[tokio::test]
+async fn start_requests_aicode_scope_and_complete_accepts_seven_scope_response() {
+    let seven_scopes = [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/cclog",
+        "https://www.googleapis.com/auth/experimentsandconfigs",
+        "https://www.googleapis.com/auth/aicode",
+        "openid",
+    ]
+    .join(" ");
+    let upstream = MockUpstream::json(
+        StatusCode::OK,
+        serde_json::json!({
+            "access_token": "ya29.synthetic_antigravity_access_token",
+            "refresh_token": "1//0g_synthetic_antigravity_refresh_token",
+            "expires_in": 3599,
+            "scope": seven_scopes,
+            "token_type": "Bearer",
+            "id_token": synthetic_id_token("dev@example.com"),
+        }),
+    );
+    let sign_in = AntigravitySignIn::new(upstream);
+    let started = sign_in.start().unwrap();
+    let parsed = Url::parse(started.authorize_url()).unwrap();
+    let requested_scope = parsed
+        .query_pairs()
+        .find_map(|(k, v)| (k == "scope").then(|| v.into_owned()))
+        .expect("authorize URL must include scope");
+    assert!(
+        requested_scope
+            .split_ascii_whitespace()
+            .any(|scope| scope == "https://www.googleapis.com/auth/aicode"),
+        "authorize URL scope must include https://www.googleapis.com/auth/aicode: {requested_scope}"
+    );
+    let state = parsed
+        .query_pairs()
+        .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+        .unwrap();
+    let import = sign_in
+        .complete(started.handle(), &format!("4/0AY_synthetic_code#{state}"))
+        .await
+        .expect("CompleteAntigravitySignIn must accept Google token response with auth/aicode");
+    assert_eq!(import.account_hint(), Some("dev@example.com"));
+}
+
+#[test]
+fn classify_oauth_error_returns_closed_codes_only() {
+    assert_eq!(
+        classify_oauth_error(br#"{"error":"invalid_grant","error_description":"secret text"}"#),
+        "invalid_grant"
+    );
+    assert_eq!(
+        classify_oauth_error(br#"{"error":"invalid_client"}"#),
+        "invalid_client"
+    );
+    assert_eq!(
+        classify_oauth_error(br#"{"error":"arbitrary_provider_text"}"#),
+        "other"
+    );
+    assert_eq!(classify_oauth_error(br#"{}"#), "missing");
+    assert_eq!(classify_oauth_error(b"not json"), "unparseable");
+}
+
+#[tokio::test]
 async fn revoke_stored_sends_body_only_token_without_client_secret() {
     let upstream = MockUpstream::json(StatusCode::OK, serde_json::json!({}));
     let import = crate::antigravity_oauth::import_antigravity_tokens(

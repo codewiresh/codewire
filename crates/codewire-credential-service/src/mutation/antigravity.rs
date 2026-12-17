@@ -9,7 +9,7 @@
 //! handle, an altered one and one issued more than 15 minutes ago, before
 //! Google is contacted. Complete validates the pasted code (and checks state
 //! when supplied) against the handle, exchanges the code with Google using the
-//! sealed PKCE verifier, verifies the 6-scope allow-list and publishes the
+//! sealed PKCE verifier, verifies the 7-scope allow-list and publishes the
 //! login through the same enrollment fences as every other OAuth connection.
 //! A failed completion asks Google once, best effort, to revoke any token
 //! issued that could not be stored.

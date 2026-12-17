@@ -217,10 +217,28 @@ impl AntigravitySignIn {
         .await
         .map_err(transport_error)?;
         if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED) {
+            tracing::warn!(
+                stage = "token_exchange_denied",
+                status = status.as_u16(),
+                oauth_error = classify_oauth_error(&body),
+                "Antigravity OAuth token exchange refused"
+            );
             return Err(AntigravitySignInError::Denied);
         }
-        check_status(status)?;
-        decode_json(&body).map_err(|_| AntigravitySignInError::InvalidResponse)
+        check_status(status).inspect_err(|_| {
+            tracing::warn!(
+                stage = "token_exchange_status",
+                status = status.as_u16(),
+                "Antigravity OAuth token exchange returned unexpected status"
+            );
+        })?;
+        decode_json(&body).map_err(|_| {
+            tracing::warn!(
+                stage = "token_exchange_decode",
+                "Antigravity OAuth token response could not be decoded"
+            );
+            AntigravitySignInError::InvalidResponse
+        })
     }
 }
 
@@ -480,5 +498,31 @@ fn check_status(status: StatusCode) -> Result<(), AntigravitySignInError> {
         Err(AntigravitySignInError::Unavailable)
     } else {
         Err(AntigravitySignInError::InvalidResponse)
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthErrorCode {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Map a Google `/token` error response strictly to a closed RFC 6749 error
+/// code for operator diagnostics. Never echoes `error_description` or arbitrary
+/// provider text.
+pub(crate) fn classify_oauth_error(body: &[u8]) -> &'static str {
+    let Ok(parsed) = serde_json::from_slice::<OAuthErrorCode>(body) else {
+        return "unparseable";
+    };
+    match parsed.error.as_deref() {
+        Some("invalid_request") => "invalid_request",
+        Some("invalid_client") => "invalid_client",
+        Some("invalid_grant") => "invalid_grant",
+        Some("unauthorized_client") => "unauthorized_client",
+        Some("unsupported_grant_type") => "unsupported_grant_type",
+        Some("invalid_scope") => "invalid_scope",
+        Some("access_denied") => "access_denied",
+        Some(_) => "other",
+        None => "missing",
     }
 }

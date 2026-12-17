@@ -1364,7 +1364,7 @@ injecting the real `cloud-platform` token onto `www.googleapis.com`.
   `query().is_none()` (never `?token=...`) and **never** sending
   `client_secret` to `/revoke` (reporting whether Google confirmed it and
   naming Google Account third-party access settings).
-- **Observed `agy` 1.5.17 OAuth protocol, scope pinning, and `id_token`
+- **Observed `agy` OAuth protocol, scope pinning, and `id_token`
   handling:**
   - Authorize endpoint: `https://accounts.google.com/o/oauth2/auth`
   - Public OAuth client ID:
@@ -1374,18 +1374,22 @@ injecting the real `cloud-platform` token onto `www.googleapis.com`.
   - Parameters: `response_type=code`, `access_type=offline`, `prompt=consent`,
     `code_challenge=<S256>`, `code_challenge_method=S256`, `state=<random>`.
   - Scopes requested (`ANTIGRAVITY_ALLOWED_SCOPES` in
-    `crates/codewire-credential-broker/src/antigravity_oauth.rs`):
+    `crates/codewire-credential-broker/src/antigravity_oauth.rs`, matching
+    `agy 1.6.0`):
     `https://www.googleapis.com/auth/cloud-platform` (required for Cloud Code
     inference, `ANTIGRAVITY_REQUIRED_SCOPES`),
     `https://www.googleapis.com/auth/userinfo.email`,
     `https://www.googleapis.com/auth/userinfo.profile`,
     `https://www.googleapis.com/auth/cclog`,
-    `https://www.googleapis.com/auth/experimentsandconfigs`, and `openid`.
+    `https://www.googleapis.com/auth/experimentsandconfigs`,
+    `https://www.googleapis.com/auth/aicode`, and `openid`.
   - **Granted-scope allow-list:** Enrollment and every refresh enforce this exact
-    six-scope allow-list (matching `claude_oauth::within_sign_in_scopes` in
+    seven-scope allow-list (matching `claude_oauth::within_sign_in_scopes` in
     `crates/codewire-credential-broker/src/runtime/claude_token.rs`), refusing
     any token whose granted scopes include anything outside the allow-listed
-    set or omit `cloud-platform`.
+    set or omit `cloud-platform` (older stored bundles with the original six
+    scopes remain valid subsets and refresh cleanly when Google returns
+    `aicode`).
   - **`id_token` handling:** If `id_token_email` is read from `id_token` at
     enrollment or reconnect, validate `iss` (`https://accounts.google.com` or
     `accounts.google.com`) and `aud` (our exact Antigravity `client_id`) and

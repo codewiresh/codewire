@@ -26,16 +26,18 @@ const MAX_ACCOUNT_HINT_BYTES: usize = 256;
 const MIN_ACCESS_TOKEN_LIFETIME_SECONDS: u64 = 60;
 const MAX_ACCESS_TOKEN_LIFETIME_SECONDS: u64 = 31 * 24 * 60 * 60;
 
-/// Exact scopes requested by Antigravity 1.5.17.
+/// Exact scopes requested by Antigravity CLI (`agy 1.6.0`).
 ///
 /// Both enrollment and every refresh fail closed if Google grants any scope
-/// outside this closed set (#6555).
-pub const ANTIGRAVITY_ALLOWED_SCOPES: [&str; 6] = [
+/// outside this closed set (#6555). Legacy 6-scope grants without `aicode`
+/// remain valid subsets because only `cloud-platform` is required.
+pub const ANTIGRAVITY_ALLOWED_SCOPES: [&str; 7] = [
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
     "https://www.googleapis.com/auth/cclog",
     "https://www.googleapis.com/auth/experimentsandconfigs",
+    "https://www.googleapis.com/auth/aicode",
     "openid",
 ];
 
@@ -252,16 +254,46 @@ pub(crate) fn import_antigravity_tokens_at(
     if now_unix == 0 {
         return Err(AntigravityOAuthMaterialError::Invalid);
     }
-    validate_lifetime(tokens.expires_in)?;
-    validate_token(&tokens.access_token)?;
-    let refresh_token = tokens
-        .refresh_token
-        .ok_or(AntigravityOAuthMaterialError::Invalid)?;
-    validate_token(&refresh_token)?;
-    let scope_text = tokens.scope.ok_or(AntigravityOAuthMaterialError::Invalid)?;
+    validate_lifetime(tokens.expires_in).inspect_err(|_| {
+        tracing::warn!(
+            reason = "invalid_lifetime",
+            "Antigravity OAuth token import rejected"
+        );
+    })?;
+    validate_token(&tokens.access_token).inspect_err(|_| {
+        tracing::warn!(
+            reason = "invalid_access_token",
+            "Antigravity OAuth token import rejected"
+        );
+    })?;
+    let refresh_token = tokens.refresh_token.ok_or_else(|| {
+        tracing::warn!(
+            reason = "missing_refresh_token",
+            "Antigravity OAuth token import rejected"
+        );
+        AntigravityOAuthMaterialError::Invalid
+    })?;
+    validate_token(&refresh_token).inspect_err(|_| {
+        tracing::warn!(
+            reason = "invalid_refresh_token",
+            "Antigravity OAuth token import rejected"
+        );
+    })?;
+    let scope_text = tokens.scope.ok_or_else(|| {
+        tracing::warn!(
+            reason = "missing_scope",
+            "Antigravity OAuth token import rejected"
+        );
+        AntigravityOAuthMaterialError::Invalid
+    })?;
     let scopes = parse_and_validate_scopes(&scope_text)?;
     let account_hint = match tokens.id_token {
-        Some(id_token) => extract_id_token_email(&id_token)?,
+        Some(id_token) => extract_id_token_email(&id_token).inspect_err(|_| {
+            tracing::warn!(
+                reason = "invalid_id_token",
+                "Antigravity OAuth token import rejected"
+            );
+        })?,
         None => None,
     };
     let credential = AntigravityOAuthCredential {
@@ -322,6 +354,11 @@ pub(crate) fn within_antigravity_scopes(scopes: &[String]) -> bool {
 
 fn validate_scope_list(scopes: &[String]) -> Result<(), AntigravityOAuthMaterialError> {
     if scopes.is_empty() || scopes.len() > MAX_SCOPES {
+        tracing::warn!(
+            reason = "scope_count_out_of_bounds",
+            scope_count = scopes.len(),
+            "Antigravity OAuth scope validation rejected"
+        );
         return Err(AntigravityOAuthMaterialError::Invalid);
     }
     for scope in scopes {
@@ -329,11 +366,21 @@ fn validate_scope_list(scopes: &[String]) -> Result<(), AntigravityOAuthMaterial
             || scope.len() > MAX_SCOPE_BYTES
             || !ANTIGRAVITY_ALLOWED_SCOPES.contains(&scope.as_str())
         {
+            tracing::warn!(
+                reason = "scope_not_allowed",
+                scope_count = scopes.len(),
+                "Antigravity OAuth scope validation rejected"
+            );
             return Err(AntigravityOAuthMaterialError::Invalid);
         }
     }
     for required in ANTIGRAVITY_REQUIRED_SCOPES {
         if !scopes.iter().any(|scope| scope == required) {
+            tracing::warn!(
+                reason = "missing_required_scope",
+                scope_count = scopes.len(),
+                "Antigravity OAuth scope validation rejected"
+            );
             return Err(AntigravityOAuthMaterialError::Invalid);
         }
     }
@@ -483,6 +530,54 @@ mod tests {
             ANTIGRAVITY_ALLOWED_SCOPES.join(" ")
         ));
         assert!(parsed.refreshed(bad_refresh, 1_800_003_500).is_err());
+    }
+
+    #[test]
+    fn aicode_scope_is_accepted_on_import_and_refresh_and_legacy_six_scope_remains_valid() {
+        let legacy_six_scopes = [
+            "https://www.googleapis.com/auth/cloud-platform",
+            "https://www.googleapis.com/auth/userinfo.email",
+            "https://www.googleapis.com/auth/userinfo.profile",
+            "https://www.googleapis.com/auth/cclog",
+            "https://www.googleapis.com/auth/experimentsandconfigs",
+            "openid",
+        ]
+        .join(" ");
+        let seven_scopes_with_aicode =
+            format!("{legacy_six_scopes} https://www.googleapis.com/auth/aicode");
+
+        let mut enrolled = base_tokens();
+        enrolled.scope = Some(seven_scopes_with_aicode.clone());
+        let (bundle, _) = import_antigravity_tokens_at(enrolled, 1_800_000_000)
+            .expect("Google token response including auth/aicode must import")
+            .into_parts();
+        let parsed = AntigravityOAuthCredential::parse(bundle.as_bytes()).unwrap();
+        assert!(
+            parsed
+                .scopes()
+                .iter()
+                .any(|scope| scope == "https://www.googleapis.com/auth/aicode")
+        );
+
+        // Existing stored 6-scope credentials stay valid and can refresh into
+        // Google's 7-scope response (which includes auth/aicode).
+        let mut legacy = base_tokens();
+        legacy.scope = Some(legacy_six_scopes);
+        let (legacy_bundle, _) = import_antigravity_tokens_at(legacy, 1_800_000_000)
+            .expect("legacy 6-scope Antigravity bundle must remain valid")
+            .into_parts();
+        let legacy_parsed = AntigravityOAuthCredential::parse(legacy_bundle.as_bytes()).unwrap();
+        let mut refreshed_with_aicode = base_tokens();
+        refreshed_with_aicode.scope = Some(seven_scopes_with_aicode);
+        let refreshed = legacy_parsed
+            .refreshed(refreshed_with_aicode, 1_800_003_500)
+            .expect("refresh returning auth/aicode must succeed");
+        assert!(
+            refreshed
+                .scopes()
+                .iter()
+                .any(|scope| scope == "https://www.googleapis.com/auth/aicode")
+        );
     }
 
     #[test]

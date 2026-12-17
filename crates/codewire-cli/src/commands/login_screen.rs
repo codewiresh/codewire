@@ -635,6 +635,7 @@ mod tests {
             "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.profile",
             "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcclog",
             "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fexperimentsandconfigs",
+            "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Faicode",
             "+openid",
             "&access_type=offline",
             "&prompt=consent",
