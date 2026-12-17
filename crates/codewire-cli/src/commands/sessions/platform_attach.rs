@@ -130,6 +130,7 @@ pub(super) async fn carry_platform_attachment(
     input_stream: &mut InputStream,
     kind: AttachKind,
     screen: &mut SessionScreen,
+    bridge: &mut OscSessionBridge,
     tailnet_back: impl std::future::Future<Output = ()>,
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<AttachExit>> {
@@ -142,6 +143,7 @@ pub(super) async fn carry_platform_attachment(
         kind,
         true,
         screen,
+        Some(bridge),
         tailnet_back,
         lost_output,
     )
@@ -171,6 +173,7 @@ pub(super) async fn follow_platform_attachment(
         AttachKind::Attach,
         raw_output,
         &mut SessionScreen::new(false),
+        None,
         std::future::pending(),
         lost_output,
     )
@@ -189,6 +192,7 @@ pub(super) async fn attach_platform_environment_session(
     kind: AttachKind,
     raw_output: bool,
     screen: &mut SessionScreen,
+    bridge: Option<&mut OscSessionBridge>,
     tailnet_back: impl std::future::Future<Output = ()>,
     lost_output: &mut u64,
 ) -> Result<AttachExit, AttachFailure> {
@@ -211,6 +215,7 @@ pub(super) async fn attach_platform_environment_session(
         kind,
         raw_output,
         screen,
+        bridge,
         sizes,
         stdin,
         &mut stdout,
@@ -236,6 +241,7 @@ struct AttachLoop {
 struct AttachIo<'a, Out, Err> {
     input_stream: &'a mut InputStream,
     screen: &'a mut SessionScreen,
+    bridge: Option<&'a mut OscSessionBridge>,
     stdout: &'a mut Out,
     stderr: &'a mut Err,
     lost_output: &'a mut u64,
@@ -344,6 +350,16 @@ impl AttachLoop {
                 let _ = io.stderr.flush();
             }
             Some(codewire_client::attach_session_response::Event::Status(status)) => {
+                if let Some(bridge) = io.bridge.as_deref_mut()
+                    && let Some(session) = status.session.as_option()
+                {
+                    let program_status = session
+                        .program_status
+                        .as_option()
+                        .cloned()
+                        .and_then(ProgramStatusView::from_platform);
+                    bridge.update_program_status(program_status);
+                }
                 let sent = send_stream_status(input, io.input_stream, &status, io.stderr).await;
                 sizes.answered(
                     status
@@ -442,6 +458,7 @@ async fn drive_platform_attachment(
     kind: AttachKind,
     raw_output: bool,
     screen: &mut SessionScreen,
+    bridge: Option<&mut OscSessionBridge>,
     mut sizes: reattach::PtySizes,
     mut stdin: impl StdinSource,
     stdout: &mut impl Write,
@@ -456,6 +473,7 @@ async fn drive_platform_attachment(
     let mut io = AttachIo {
         input_stream,
         screen,
+        bridge,
         stdout,
         stderr,
         lost_output,

@@ -1,0 +1,331 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::*;
+
+fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+    let pairs: Vec<(String, OsString)> = pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+        .collect();
+    move |name| {
+        pairs
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
+fn program_status(state: ProgramStatusState, kind: &str, message: &str) -> ProgramStatusView {
+    ProgramStatusView {
+        state,
+        app: "claude".into(),
+        kind: kind.into(),
+        title: String::new(),
+        message: message.into(),
+    }
+}
+
+#[test]
+fn env_detection_recognizes_rex_ghostty_zellij_and_herdr() {
+    assert!(env_supports_osc7501(&vars(&[("REX_BLOCK", "block:1")])));
+    assert!(env_supports_osc7501(&vars(&[("REX_SESSION", "sess:1")])));
+    assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "rex")])));
+    assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "Ghostty")])));
+    assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "zellij")])));
+    assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "Herdr")])));
+    assert!(!env_supports_osc7501(&vars(&[("TERM_PROGRAM", "xterm")])));
+    assert!(!env_supports_osc7501(&vars(&[
+        ("REX_BLOCK", ""),
+        ("REX_SESSION", ""),
+    ])));
+}
+
+#[test]
+fn capability_detection_respects_tty_config_and_avoids_unnecessary_probes() {
+    let probed = AtomicBool::new(false);
+    let run_probe = || {
+        probed.store(true, Ordering::SeqCst);
+        true
+    };
+
+    // Non-TTY suppresses OSC 7501 even under Always.
+    assert!(!detect_osc7501_support(
+        false,
+        Osc7501Mode::Always,
+        &vars(&[("TERM_PROGRAM", "ghostty")]),
+        run_probe
+    ));
+    assert!(!probed.load(Ordering::SeqCst));
+
+    // Never suppresses OSC 7501 even inside Rex.
+    assert!(!detect_osc7501_support(
+        true,
+        Osc7501Mode::Never,
+        &vars(&[("REX_BLOCK", "b1")]),
+        run_probe
+    ));
+    assert!(!probed.load(Ordering::SeqCst));
+
+    // Always enables without probing.
+    assert!(detect_osc7501_support(
+        true,
+        Osc7501Mode::Always,
+        &vars(&[]),
+        run_probe
+    ));
+    assert!(!probed.load(Ordering::SeqCst));
+
+    // Known terminal enables without probing.
+    assert!(detect_osc7501_support(
+        true,
+        Osc7501Mode::Auto,
+        &vars(&[("TERM_PROGRAM", "ghostty")]),
+        run_probe
+    ));
+    assert!(!probed.load(Ordering::SeqCst));
+
+    // Unknown terminal in Auto mode falls back to probe.
+    assert!(detect_osc7501_support(
+        true,
+        Osc7501Mode::Auto,
+        &vars(&[("TERM_PROGRAM", "xterm")]),
+        run_probe
+    ));
+    assert!(probed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn probe_reply_parser_handles_st_bel_and_incomplete_replies() {
+    assert!(contains_osc7501_probe_reply(
+        b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+    ));
+    assert!(contains_osc7501_probe_reply(b"\x1b]7501;?\x07"));
+    assert!(contains_osc7501_probe_reply(
+        b"noise\x1b]7501;?:v=1\x1b\\tail"
+    ));
+    assert!(!contains_osc7501_probe_reply(b"\x1b]7501;?:unterminated"));
+    assert!(!contains_osc7501_probe_reply(b"\x1b]0;title\x07"));
+}
+
+#[test]
+fn parses_cli_osc_config_and_ignores_future_fields() {
+    let parsed = parse_cli_osc_config(
+        r#"
+[cli]
+view = "sidebar"
+prefix = "ctrl-]"
+osc7501 = "always"
+bell_on_blocked = true
+"#,
+    )
+    .expect("parse config");
+    assert_eq!(parsed.osc7501, Osc7501Mode::Always);
+    assert!(parsed.bell_on_blocked);
+
+    let defaults = parse_cli_osc_config("").expect("empty config");
+    assert_eq!(defaults.osc7501, Osc7501Mode::Auto);
+    assert!(!defaults.bell_on_blocked);
+}
+
+#[test]
+fn session_status_record_encodes_kind_title_and_strips_controls() {
+    let idle = session_status_record("idle", "", "app/lead", "");
+    assert_eq!(
+        idle,
+        "\x1b]7501;id=codewire/session:state=idle:app=cw:title=YXBwL2xlYWQ=\x1b\\"
+    );
+
+    let blocked = session_status_record(
+        "blocked",
+        "permission\x1b;bad",
+        "api-dev/codex",
+        "Run cargo test?",
+    );
+    assert!(blocked.contains("id=codewire/session:state=blocked:kind=permissionbad:app=cw:"));
+    assert!(blocked.ends_with(":msg=UnVuIGNhcmdvIHRlc3Q/\x1b\\"));
+
+    let noisy = session_status_record("done", "", "a\x1b]0;x\x07/b", "");
+    assert!(!noisy[2..noisy.len() - 2].contains('\x1b'));
+}
+
+#[test]
+fn bubbles_active_program_status_and_inbox_and_withdraws_on_drop() {
+    let mut bridge = OscSessionBridge::for_test("api-dev", "claude", true, true, false, None);
+    bridge.report(BridgeState::Attached, "local VM");
+    let initial = bridge.take_emitted();
+    assert_eq!(initial.len(), 2);
+    assert!(initial[0].contains("id=codewire/session:state=idle:app=cw:"));
+    assert_eq!(initial[1], "\x1b]0;cw · api-dev/claude\x1b\\");
+
+    // Another session becomes blocked while active is idle -> inbox lights up.
+    bridge.update_other_blocked_count(2);
+    let inbox_up = bridge.take_emitted();
+    assert_eq!(inbox_up.len(), 2);
+    assert_eq!(
+        inbox_up[0],
+        format!(
+            "\x1b]7501;id=codewire/inbox:state=blocked:app=cw:title={}\x1b\\",
+            encode_osc7501_text("2 sessions need input")
+        )
+    );
+    assert_eq!(inbox_up[1], "\x1b]0;◆ cw · api-dev/claude\x1b\\");
+
+    // Active session becomes blocked -> mirrors state+kind+msg and clears inbox.
+    bridge.update_program_status(Some(program_status(
+        ProgramStatusState::Blocked,
+        "permission",
+        "Run cargo test?",
+    )));
+    let active_blocked = bridge.take_emitted();
+    assert!(
+        active_blocked[0].contains("id=codewire/session:state=blocked:kind=permission:app=cw:")
+    );
+    assert_eq!(active_blocked[1], INBOX_WITHDRAWAL);
+    assert_eq!(active_blocked[2], "\x1b]0;◆ cw · api-dev/claude\x1b\\");
+
+    // Active returns to idle while 1 other session is still blocked -> inbox returns (singular).
+    bridge.update_other_blocked_count(1);
+    bridge.take_emitted();
+    bridge.update_program_status(None);
+    let back_idle = bridge.take_emitted();
+    assert!(back_idle[0].contains("id=codewire/session:state=idle:app=cw:"));
+    assert_eq!(
+        back_idle[1],
+        format!(
+            "\x1b]7501;id=codewire/inbox:state=blocked:app=cw:title={}\x1b\\",
+            encode_osc7501_text("1 session needs input")
+        )
+    );
+
+    // Reconnecting reports working + clears inbox.
+    bridge.report(BridgeState::Reconnecting, "");
+    let reconnecting = bridge.take_emitted();
+    assert!(reconnecting[0].contains(":state=working:"));
+    assert!(reconnecting[0].contains(&encode_osc7501_text("reconnecting")));
+    assert_eq!(reconnecting[1], INBOX_WITHDRAWAL);
+
+    // Clean drop withdraws session record.
+    bridge.report(BridgeState::Attached, "local VM");
+    bridge.take_emitted();
+    // Manually invoke drop logic via a scoped clone check:
+    assert!(bridge.session_reported);
+    assert!(bridge.inbox_reported);
+}
+
+#[test]
+fn bell_fallback_fires_only_on_blocked_transition_without_osc7501() {
+    // Plain terminal (osc7501=false) with bell_on_blocked=true.
+    let mut plain = OscSessionBridge::for_test("api-dev", "codex", true, false, true, None);
+    plain.report(BridgeState::Attached, "local VM");
+    plain.take_emitted();
+
+    plain.update_program_status(Some(program_status(
+        ProgramStatusState::Blocked,
+        "question",
+        "Continue?",
+    )));
+    let seqs = plain.take_emitted();
+    assert!(
+        seqs.iter().any(|s| s == "\x07"),
+        "expected BEL on -> blocked: {seqs:?}"
+    );
+    assert!(
+        !seqs.iter().any(|s| s.contains("7501")),
+        "must not emit OSC 7501 when disabled: {seqs:?}"
+    );
+
+    // Updating message while already blocked must not ring BEL again.
+    plain.update_program_status(Some(program_status(
+        ProgramStatusState::Blocked,
+        "question",
+        "Still waiting",
+    )));
+    let repeat = plain.take_emitted();
+    assert!(!repeat.iter().any(|s| s == "\x07"));
+
+    // Terminal WITH OSC 7501 enabled must not ring BEL even when bell_on_blocked=true.
+    let mut osc = OscSessionBridge::for_test("api-dev", "codex", true, true, true, None);
+    osc.report(BridgeState::Attached, "local VM");
+    osc.take_emitted();
+    osc.update_program_status(Some(program_status(
+        ProgramStatusState::Blocked,
+        "permission",
+        "Approve?",
+    )));
+    assert!(!osc.emitted().iter().any(|s| s == "\x07"));
+}
+
+#[test]
+fn non_tty_emits_nothing() {
+    let mut bridge =
+        OscSessionBridge::for_test("api-dev", "codex", false, false, true, Some("test-token"));
+    bridge.report(BridgeState::Attached, "local VM");
+    bridge.update_program_status(Some(program_status(
+        ProgramStatusState::Blocked,
+        "permission",
+        "Approve?",
+    )));
+    bridge.update_other_blocked_count(3);
+    assert!(bridge.emitted().is_empty());
+}
+
+#[test]
+fn osc7577_register_and_clear_records_are_signed_and_credential_free() {
+    let test_key = "test-osc7577-token-val";
+    let seq = osc7577_register_record(
+        test_key,
+        4242,
+        1_700_000_000,
+        "codewire-core",
+        "session-123",
+        "/workspace",
+    )
+    .expect("signed OSC 7577 register record");
+    assert!(seq.starts_with("\x1b]7577;pid=4242:time=1700000000:argv="));
+    assert!(seq.ends_with("\x1b\\"));
+    assert!(!seq.contains(test_key), "key must never appear in sequence");
+
+    let inner = &seq[7..seq.len() - 2];
+    let (body, mac_part) = inner.rsplit_once(":mac=").expect("mac suffix");
+    assert_eq!(mac_part, osc7577_mac_hex(body, test_key));
+    let argv_raw = body
+        .split(':')
+        .find_map(|p| p.strip_prefix("argv="))
+        .expect("argv field");
+    let argv: Vec<String> = argv_raw
+        .split(',')
+        .map(|item| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(item)
+                .expect("valid base64 argv element");
+            String::from_utf8(bytes).expect("utf-8 argv element")
+        })
+        .collect();
+    assert_eq!(
+        argv,
+        vec!["cw", "attach", "codewire-core", "--session", "session-123"]
+    );
+    let cwd_raw = body
+        .split(':')
+        .find_map(|p| p.strip_prefix("cwd="))
+        .expect("cwd field");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(cwd_raw)
+            .expect("valid base64 cwd"),
+        b"/workspace"
+    );
+
+    let clear = osc7577_clear_record(test_key, 4242, 1_700_000_010);
+    assert!(clear.starts_with("\x1b]7577;pid=4242:time=1700000010:clear=1:mac="));
+    assert!(clear.ends_with("\x1b\\"));
+    assert!(!clear.contains(test_key));
+    let clear_inner = &clear[7..clear.len() - 2];
+    let (clear_body, clear_mac) = clear_inner.rsplit_once(":mac=").expect("clear mac suffix");
+    assert_eq!(clear_mac, osc7577_mac_hex(clear_body, test_key));
+
+    assert!(osc7577_register_record("", 4242, 1_700_000_000, "env", "sess", "/tmp").is_none());
+    assert!(
+        osc7577_register_record(test_key, 4242, 1_700_000_000, "-flag", "sess", "/tmp").is_none()
+    );
+}

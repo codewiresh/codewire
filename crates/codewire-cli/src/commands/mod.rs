@@ -94,12 +94,14 @@ pub(crate) use labels::{LabelArgs, handle_label};
 pub(crate) mod tailscale;
 pub(crate) use tailscale::{TailscaleArgs, handle_tailscale};
 pub(crate) mod mesh_peer;
+mod osc_bridge;
 pub(crate) mod report_types;
 mod rex;
 mod run_args;
 mod servers;
+pub(crate) use osc_bridge::{BridgeState, OscSessionBridge};
 pub(crate) use report_types::ReportStatus;
-pub(crate) use rex::{RexState, RexStatus, handle_setup_rex_command, refresh_rex_selection};
+pub(crate) use rex::{handle_setup_rex_command, refresh_rex_selection};
 pub(crate) use run_args::EnvironmentRunArgs;
 pub(crate) use servers::*;
 

@@ -239,6 +239,7 @@ fn adjacent_session_wraps_without_mutating_selected_environment() {
             output_end_offset: 0,
             output_start_offset: 0,
             status_message: String::new(),
+            program_status: None,
         },
         EnvironmentSessionView {
             name: String::new(),
@@ -255,6 +256,7 @@ fn adjacent_session_wraps_without_mutating_selected_environment() {
             output_end_offset: 0,
             output_start_offset: 0,
             status_message: String::new(),
+            program_status: None,
         },
     ];
 
@@ -285,6 +287,7 @@ fn session_table_aligns_columns_and_names_the_parent() {
         output_end_offset: 0,
         output_start_offset: 0,
         status_message: String::new(),
+        program_status: None,
     };
     let sessions = [
         session("session-1", "lead", "", "bash"),
@@ -1126,6 +1129,7 @@ fn foreground_run_fails_closed_on_session_exit_status() {
         output_end_offset: 0,
         output_start_offset: 0,
         status_message: String::new(),
+        program_status: None,
     };
     assert_eq!(
         ensure_environment_session_succeeded(&session)
@@ -1172,6 +1176,7 @@ fn an_exact_session_id_wins_over_another_sessions_name() {
         output_end_offset: 0,
         output_start_offset: 0,
         status_message: String::new(),
+        program_status: None,
     };
     let mut real = first.clone();
     real.session_id = "session-real".into();
@@ -1203,6 +1208,7 @@ fn a_deleted_session_id_never_selects_a_replacement_with_that_name() {
         output_end_offset: 0,
         output_start_offset: 0,
         status_message: String::new(),
+        program_status: None,
     };
     let views = [replacement];
     assert!(requested_environment_session(&views, old).is_none());

@@ -266,6 +266,7 @@ fn session_names_come_from_the_agent_or_command_and_stay_unique() {
                 output_end_offset: 0,
                 output_start_offset: 0,
                 status_message: String::new(),
+                program_status: None,
             })
             .collect::<Vec<_>>()
     };

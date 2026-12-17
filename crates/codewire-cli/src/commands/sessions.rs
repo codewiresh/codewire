@@ -14,11 +14,13 @@ mod navigation;
 pub(super) use logs_filter::LogsOutputFilter;
 mod place;
 mod platform_attach;
+pub(crate) mod program_status;
 mod reattach;
 pub(crate) use attach_mode::platform_session_is_terminal;
 use attach_mode::{AttachKind, session_is_terminal};
 use place::{SessionPlace, cleanup_unknown_refusal, duplicate_session_name, session_reference};
 use platform_attach::{carry_platform_attachment, follow_platform_attachment};
+pub(crate) use program_status::{ProgramStatusState, ProgramStatusView};
 pub(crate) mod setup;
 mod short_id;
 mod table;
@@ -63,6 +65,8 @@ pub(crate) struct EnvironmentSessionView {
     pub(crate) output_end_offset: u64,
     pub(crate) output_start_offset: u64,
     pub(crate) status_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) program_status: Option<ProgramStatusView>,
 }
 
 #[derive(Clone, Debug)]
@@ -626,6 +630,10 @@ fn platform_environment_session_view(
         output_end_offset: session.output_end_offset,
         output_start_offset: session.output_start_offset,
         status_message: session.status_message,
+        program_status: session
+            .program_status
+            .into_option()
+            .and_then(ProgramStatusView::from_platform),
     }
 }
 
@@ -662,6 +670,9 @@ pub(super) fn host_environment_session_view(
         output_end_offset: session.output_end_offset,
         output_start_offset: session.output_start_offset,
         status_message: session.status_message,
+        program_status: session
+            .program_status
+            .and_then(ProgramStatusView::from_daemon),
     }
 }
 
@@ -1243,6 +1254,7 @@ async fn attach_host_environment_session(
     raw_output: bool,
     filter: &mut LogsOutputFilter,
     screen: &mut SessionScreen,
+    mut bridge: Option<&mut OscSessionBridge>,
     lost_output: &mut u64,
 ) -> anyhow::Result<AttachExit> {
     use codewire_daemon_proto::daemon::v1::session_attach_message::Payload;
@@ -1296,6 +1308,13 @@ async fn attach_host_environment_session(
                         *filter=LogsOutputFilter::default();
                     }
                     Some(Payload::Status(status)) if (4..=7).contains(&status.state)=>return Ok(AttachExit::Terminal),
+                    Some(Payload::Status(status)) => {
+                        if let Some(bridge) = bridge.as_deref_mut() {
+                            bridge.update_program_status(
+                                status.program_status.and_then(ProgramStatusView::from_daemon),
+                            );
+                        }
+                    }
                     _=>{},
                 }
             }
@@ -1941,13 +1960,13 @@ async fn plain_shell(
         Err(error) => return Err(error),
     };
     let place = SessionPlace::of(&target);
-    let mut rex = RexStatus::new(&place.environment, &session_reference(&session));
+    let mut bridge = OscSessionBridge::new(&place.environment, &session_reference(&session));
     // A terminal's lost history is a repaint, not lost data.
     let ended = attach_session_until_detached(
         globals,
         target,
         session,
-        &mut rex,
+        &mut bridge,
         AttachKind::Shell,
         &mut 0,
     )
@@ -2174,9 +2193,9 @@ pub(crate) fn tailnet_path_line(
     }
 }
 
-/// Carry the terminal into `session` until it is detached or ends. Inside a
-/// Rex pane the attachment is reported to Rex as it goes ([`RexStatus`]);
-/// an ended session stays reported with how it ended.
+/// Carry the terminal into `session` until it is detached or ends. Reports
+/// session status and resume metadata to the host terminal via
+/// [`OscSessionBridge`]; an ended session stays reported with how it ended.
 async fn attach_environment_session(
     globals: &Globals,
     target: EnvironmentSessionTarget,
@@ -2184,20 +2203,20 @@ async fn attach_environment_session(
     kind: AttachKind,
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<EnvironmentSessionView>> {
-    let mut rex = RexStatus::new(
+    let mut bridge = OscSessionBridge::new(
         &SessionPlace::of(&target).environment,
         &session_reference(&session),
     );
     let ended =
-        attach_session_until_detached(globals, target, session, &mut rex, kind, lost_output)
+        attach_session_until_detached(globals, target, session, &mut bridge, kind, lost_output)
             .await?;
     if let Some(session) = &ended {
         let (state, message) = match (session.state.as_str(), session.exit_code) {
-            ("Exited", Some(0)) => (RexState::Done, "exited".to_owned()),
-            (_, Some(code)) => (RexState::Failed, format!("exited with status {code}")),
-            (state, None) => (RexState::Failed, state.to_lowercase()),
+            ("Exited", Some(0)) => (BridgeState::Done, "exited".to_owned()),
+            (_, Some(code)) => (BridgeState::Failed, format!("exited with status {code}")),
+            (state, None) => (BridgeState::Failed, state.to_lowercase()),
         };
-        rex.finish(state, &message);
+        bridge.finish(state, &message);
     }
     Ok(ended)
 }
@@ -2255,7 +2274,7 @@ async fn attach_session_until_detached(
     globals: &Globals,
     mut target: EnvironmentSessionTarget,
     mut session: EnvironmentSessionView,
-    rex: &mut RexStatus,
+    bridge: &mut OscSessionBridge,
     kind: AttachKind,
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<EnvironmentSessionView>> {
@@ -2278,8 +2297,9 @@ async fn attach_session_until_detached(
         // Every attachment, including one to the next session, says which
         // session the pane shows and where it runs.
         let place = SessionPlace::of(&target);
-        rex.retitle(&place.environment, &session_reference(&session));
-        rex.report(RexState::Attached, &place.location);
+        bridge.retitle(&place.environment, &session_reference(&session));
+        bridge.update_program_status(session.program_status.clone());
+        bridge.report(BridgeState::Attached, &place.location);
         let exit = match &target {
             #[cfg(unix)]
             EnvironmentSessionTarget::Host { environment, .. } => {
@@ -2292,6 +2312,7 @@ async fn attach_session_until_detached(
                     true,
                     &mut LogsOutputFilter::default(),
                     &mut screen,
+                    Some(bridge),
                     lost_output,
                 )
                 .await?
@@ -2308,6 +2329,7 @@ async fn attach_session_until_detached(
                     &mut input_stream,
                     kind,
                     &mut screen,
+                    bridge,
                     std::future::pending(),
                     lost_output,
                 )
@@ -2367,6 +2389,7 @@ async fn attach_session_until_detached(
                             &mut input_stream,
                             kind,
                             &mut screen,
+                            bridge,
                             back,
                             lost_output,
                         )
@@ -2445,8 +2468,8 @@ async fn attach_session_until_detached(
                     session = refreshed;
                 }
                 if interrupted || unreachable {
-                    rex.report(
-                        RexState::Reconnecting,
+                    bridge.report(
+                        BridgeState::Reconnecting,
                         &format!("reconnecting to {}", SessionPlace::of(&target).environment),
                     );
                     let delay = if matches!(target, EnvironmentSessionTarget::Platform { .. }) {
@@ -2478,11 +2501,16 @@ async fn attach_session_until_detached(
                 output_offset = 0;
             }
             AttachExit::PreviousSession | AttachExit::NextSession => {
+                let sessions = target.list().await?;
                 session = adjacent_session(
-                    &target.list().await?,
+                    &sessions,
                     &session.session_id,
                     matches!(exit, AttachExit::NextSession),
                 )?;
+                bridge.update_other_blocked_count(program_status::count_blocked_sessions(
+                    &sessions,
+                    Some(&session.session_id),
+                ));
                 output_offset = 0;
             }
             AttachExit::PreviousEnvironment | AttachExit::NextEnvironment => {
@@ -2968,6 +2996,7 @@ async fn follow_session_output(
                     raw_output,
                     &mut filter,
                     &mut SessionScreen::new(false),
+                    None,
                     &mut lost_output,
                 )
                 .await?
@@ -3248,6 +3277,7 @@ mod attach_offset_tests {
             AttachKind::Attach,
             false,
             &mut SessionScreen::new(false),
+            None,
             tailnet_back,
             &mut 0,
         )
@@ -3286,6 +3316,7 @@ mod attach_offset_tests {
             AttachKind::Attach,
             false,
             &mut SessionScreen::new(false),
+            None,
             std::future::pending(),
             &mut lost,
         )
@@ -3384,6 +3415,7 @@ mod run_output_tests {
             output_end_offset: 0,
             output_start_offset: 0,
             status_message: String::new(),
+            program_status: None,
         }
     }
 

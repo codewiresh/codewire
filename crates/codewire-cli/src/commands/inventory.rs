@@ -928,6 +928,8 @@ pub(crate) struct InventoryRow {
     running: bool,
     sessions: serde_json::Value,
     session_count: Option<usize>,
+    #[serde(skip)]
+    blocked_session_count: usize,
     error: Option<String>,
     #[serde(skip)]
     location: Location,
@@ -965,6 +967,9 @@ pub(crate) async fn handle_environment_inventory(
             environment: entry.name().to_owned(),
             running,
             session_count: error.is_none().then_some(sessions.len()),
+            blocked_session_count: super::sessions::program_status::count_blocked_sessions(
+                &sessions, None,
+            ),
             sessions: sessions_json(&sessions)?,
             // A VM in `error` says why; one whose sessions can't be read
             // says that.
@@ -1256,6 +1261,9 @@ fn format_environment_inventory_at(
         .map(|row| {
             let sessions = match (row.running, row.session_count) {
                 (false, _) => dash.to_owned(),
+                (true, Some(count)) if row.blocked_session_count > 0 => {
+                    format!("{count} ({} blocked)", row.blocked_session_count)
+                }
                 (true, Some(count)) => count.to_string(),
                 (true, None) => "unavailable".to_owned(),
             };
@@ -1572,6 +1580,7 @@ mod tests {
             running: entry.state() == "running",
             sessions: serde_json::Value::Array(Vec::new()),
             session_count: count,
+            blocked_session_count: 0,
             error: None,
             location: entry.location,
             network,
@@ -2263,6 +2272,15 @@ mod tests {
         stopped.stop_reason = None;
         let quiet = serde_json::to_value(&stopped).unwrap();
         assert!(quiet.get("stop_reason").is_none(), "{quiet}");
+    }
+
+    #[test]
+    fn ls_surfaces_blocked_session_count_when_nonzero() {
+        let app = entry("app", Location::Local, "running");
+        let mut r = row(&app, Some(2), NetworkRef::NotAttached);
+        r.blocked_session_count = 1;
+        let rendered = format_environment_inventory(&[r], None, &[], PLAIN);
+        assert!(rendered.contains("2 (1 blocked)"), "{rendered}");
     }
 
     #[test]

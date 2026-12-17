@@ -95,6 +95,7 @@ async fn attach_to_ended_session_replays_output_and_waits_for_ctrl_b_r() {
             AttachKind::Attach,
             true,
             &mut screen,
+            None,
             sizes,
             stdin_reader,
             &mut stdout,
@@ -161,6 +162,7 @@ async fn output_only_run_at_a_terminal_writes_no_terminal_mode_reset_sequences()
         AttachKind::Run,
         true,
         &mut screen,
+        None,
         sizes,
         stdin_reader,
         &mut stdout,
@@ -203,6 +205,7 @@ async fn attach_to_ended_session_ignores_regular_keys_and_leaves_on_ctrl_c() {
             AttachKind::Attach,
             true,
             &mut screen,
+            None,
             sizes,
             stdin_reader,
             &mut stdout,
@@ -411,6 +414,7 @@ fn live_pty_session() -> EnvironmentSessionView {
         output_end_offset: 0,
         output_start_offset: 0,
         status_message: String::new(),
+        program_status: None,
     }
 }
 
@@ -453,6 +457,7 @@ async fn foreground_run_recovers_from_failed_precondition_when_session_already_e
         AttachKind::Run,
         true,
         &mut screen,
+        None,
         sizes,
         stdin_r,
         &mut stdout,
@@ -524,6 +529,7 @@ async fn foreground_run_recovers_from_failed_precondition_when_session_already_e
         AttachKind::Run,
         true,
         &mut screen,
+        None,
         sizes2,
         stdin_r2,
         &mut stdout,
@@ -625,6 +631,7 @@ async fn attach_to_running_non_pty_session_detaches_on_ctrl_b_d_without_forwardi
             AttachKind::Attach,
             true,
             &mut screen,
+            None,
             sizes,
             stdin_reader,
             &mut stdout,
@@ -705,6 +712,7 @@ async fn attach_to_running_non_pty_session_supports_navigation_keys() {
                 AttachKind::Attach,
                 true,
                 &mut screen,
+                None,
                 sizes,
                 stdin_reader,
                 &mut stdout,
@@ -753,6 +761,7 @@ async fn attach_to_non_pty_session_leaves_as_terminal_after_session_exits() {
             AttachKind::Attach,
             true,
             &mut screen,
+            None,
             sizes,
             stdin_reader,
             &mut stdout,
@@ -820,6 +829,7 @@ fn non_pty_attach_pty_child_process() {
             AttachKind::Attach,
             true,
             &mut screen,
+            None,
             std::future::pending(),
             &mut lost,
         )
@@ -939,5 +949,85 @@ fn attach_to_non_pty_session_on_pty_detaches_on_ctrl_b_d_without_caret_echo() {
     assert!(
         !text.contains("^B") && !text.contains("unforwarded-keys"),
         "raw input mode must not echo keys or caret form:\n{text:?}"
+    );
+}
+
+/// Live `Event::Status` frames carrying OSC 7501 `program_status` bubble
+/// directly to [`OscSessionBridge`] during an active platform attachment (#8026).
+#[tokio::test]
+async fn live_status_event_bubbles_program_status_to_osc_bridge() {
+    let (output_tx, _input_rx, attachment) = test_attachment();
+    output_tx
+        .send(Ok(AttachSessionResponse {
+            event: Some(attach_session_response::Event::Status(Box::new(
+                codewire_client::AttachSessionStatus {
+                    session: Some(EnvironmentSession {
+                        session_id: "session-11111111-1111-4111-8111-111111111111".into(),
+                        name: "codex".into(),
+                        state: EnvironmentSessionState::Running.into(),
+                        pty: true,
+                        program_status: Some(proto::EnvironmentSessionProgramStatus {
+                            state: proto::EnvironmentSessionProgramStatusState::Blocked.into(),
+                            app: "codex".into(),
+                            kind: "permission".into(),
+                            title: "Run cargo test?".into(),
+                            message: "Approve command".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    drop(output_tx);
+
+    let (_stdin_writer, stdin_reader) = tokio::io::duplex(64);
+    let mut input_stream = InputStream::default();
+    let mut screen = SessionScreen::new(false);
+    let mut bridge = OscSessionBridge::for_test("api-dev", "codex", true, true, false, None);
+    bridge.report(BridgeState::Attached, "local VM");
+    bridge.take_emitted();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut lost = 0;
+    let sizes = reattach::PtySizes::new(WindowSizeWatch::new(false), &screen);
+
+    let exit = drive_platform_attachment(
+        attachment,
+        0,
+        &mut input_stream,
+        TerminalMode::OutputOnly,
+        AttachKind::Attach,
+        true,
+        &mut screen,
+        Some(&mut bridge),
+        sizes,
+        stdin_reader,
+        &mut stdout,
+        &mut stderr,
+        std::future::pending(),
+        &mut lost,
+    )
+    .await
+    .expect("stream ends cleanly");
+    assert_eq!(exit, AttachExit::StreamEnded { output_offset: 0 });
+    let emitted = bridge.emitted();
+    assert!(
+        emitted
+            .iter()
+            .any(|s| s.contains("state=blocked:kind=permission:app=cw:")),
+        "expected blocked OSC 7501 record: {emitted:?}"
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|s| s == "\x1b]0;◆ cw · api-dev/codex\x1b\\"),
+        "expected blocked OSC 0 title: {emitted:?}"
     );
 }

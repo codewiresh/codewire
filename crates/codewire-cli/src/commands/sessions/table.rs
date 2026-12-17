@@ -47,6 +47,9 @@ pub(in crate::commands) fn session_rows(
                 |candidate| candidate.name.clone(),
             ),
     };
+    let with_status = sessions
+        .iter()
+        .any(|session| session.program_status.is_some());
     let with_mode = sessions
         .iter()
         .any(|session| session_mode(session) != "normal");
@@ -54,6 +57,7 @@ pub(in crate::commands) fn session_rows(
         .iter()
         .any(|session| !session.parent_session_id.is_empty());
     let mut header = vec!["SESSION", "STATE"];
+    header.extend(with_status.then_some("STATUS"));
     header.extend(with_mode.then_some("MODE"));
     header.extend(with_parent.then_some("PARENT"));
     std::iter::once((
@@ -62,6 +66,12 @@ pub(in crate::commands) fn session_rows(
     ))
     .chain(sessions.iter().map(|session| {
         let mut cells = vec![session_display(session).to_owned(), session.state.clone()];
+        cells.extend(with_status.then(|| {
+            session
+                .program_status
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ProgramStatusView::table_label)
+        }));
         cells.extend(with_mode.then(|| session_mode(session).to_owned()));
         cells.extend(with_parent.then(|| parent(session)));
         (cells, session_command_label(session))
@@ -132,6 +142,7 @@ mod tests {
             output_end_offset: 0,
             output_start_offset: 0,
             status_message: String::new(),
+            program_status: None,
         }
     }
 
@@ -205,5 +216,27 @@ mod tests {
             "{managed}"
         );
         assert!(managed.contains("managed"), "{managed}");
+    }
+
+    #[test]
+    fn status_column_shows_only_when_program_status_is_present() {
+        let mut sessions = owners_sessions().to_vec();
+        assert!(!format_environment_sessions(&sessions, "", None).contains("STATUS"));
+        sessions[1].program_status = Some(ProgramStatusView {
+            state: ProgramStatusState::Blocked,
+            app: "codex".into(),
+            kind: "permission".into(),
+            title: "Run cargo test?".into(),
+            message: String::new(),
+        });
+        let rendered = format_environment_sessions(&sessions, "", None);
+        assert!(
+            rendered.lines().next().unwrap().contains("STATUS"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("blocked: permission"), "{rendered}");
+        // Session without program_status renders "-" in the STATUS column.
+        let first_row = rendered.lines().nth(1).unwrap();
+        assert!(first_row.contains("Interrupted  -"), "{first_row}");
     }
 }

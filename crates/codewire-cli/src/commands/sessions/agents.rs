@@ -5567,6 +5567,7 @@ mod tests {
             output_end_offset: 0,
             output_start_offset: 0,
             status_message: String::new(),
+            program_status: None,
         }
     }
 
