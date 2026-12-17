@@ -1478,6 +1478,20 @@ pub async fn handle_environment_destroy(
         ));
     }
 
+    if let Err(error) = codewire_orchestration_core::ram_blob::mark_environment_ram_blobs_deleting(
+        &ctx.pool,
+        &env.org_id,
+        env_id,
+    )
+    .await
+    {
+        tracing::warn!(
+            environment_id = env_id,
+            %error,
+            "environment.destroy: failed to mark checkpoint RAM blobs for deletion; orphan GC will reclaim after row removal"
+        );
+    }
+
     if let Err(e) = svc
         .complete_external_cleanup(env_id, env.state == "destroyed", absence_proof)
         .await

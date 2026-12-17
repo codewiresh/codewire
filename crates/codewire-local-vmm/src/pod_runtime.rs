@@ -1144,6 +1144,30 @@ async fn try_restore_pending(
         snapshot_checkpoint::clear_all_restore_artifacts(attempt.engine_root);
         return None;
     };
+    // Raw Block PVCs store hibernate RAM off-disk in encrypted Cloudflare R2
+    // (#8023, Guardrail #4). Download and decrypt the single-object bundle into
+    // /state/runtime before `admit_pending_restore` runs.
+    if attempt.settings.workspace_block_device.is_some() {
+        match ram_blob::RamBlobDownloadGrant::from_env() {
+            Ok(Some(grant)) => {
+                if let Err(error) =
+                    ram_blob::download_hibernate_bundle(attempt.engine_root, &grant).await
+                {
+                    eprintln!(
+                        "standard runtime: encrypted R2 RAM blob restore download failed: {error}"
+                    );
+                    snapshot_checkpoint::clear_all_restore_artifacts(attempt.engine_root);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!(
+                    "standard runtime: invalid R2 RAM blob download grant configuration: {error}"
+                );
+                snapshot_checkpoint::clear_all_restore_artifacts(attempt.engine_root);
+            }
+        }
+    }
     let vmm_sha = attempt.runner.vmm_identity().1;
     let (restore_kind, record) = match snapshot_checkpoint::admit_pending_restore(
         attempt.engine_root,
@@ -1637,8 +1661,54 @@ async fn perform_hibernate(
                 );
                 match hibernate::write_hibernate_record(engine_root, &record) {
                     Ok(()) => {
-                        eprintln!("{}", hibernate::format_hibernated_line(&record));
-                        None
+                        if settings.workspace_block_device.is_some() {
+                            let grant_path =
+                                std::env::var_os(ram_blob::RAM_BLOB_UPLOAD_GRANT_FILE_ENV)
+                                    .map(PathBuf::from)
+                                    .unwrap_or_else(|| {
+                                        paths
+                                            .run_directory
+                                            .join(ram_blob::RAM_BLOB_UPLOAD_GRANT_FILE_NAME)
+                                    });
+                            match ram_blob::RamBlobUploadGrant::consume_from_file(&grant_path) {
+                                Ok(grant) => {
+                                    match ram_blob::upload_hibernate_bundle(engine_root, &grant)
+                                        .await
+                                    {
+                                        Ok(stats) => {
+                                            eprintln!(
+                                                "standard runtime: uploaded encrypted R2 hibernate RAM blob ({} plaintext -> {} ciphertext bytes)",
+                                                stats.plaintext_bytes, stats.ciphertext_bytes
+                                            );
+                                            hibernate::clear_hibernate_artifacts(engine_root);
+                                            eprintln!(
+                                                "{}",
+                                                hibernate::format_hibernated_line(&record)
+                                            );
+                                            None
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "standard runtime: failed to upload encrypted R2 hibernate RAM blob: {error}"
+                                            );
+                                            hibernate::clear_hibernate_artifacts(engine_root);
+                                            Some("ram-blob-upload-failed")
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "standard runtime: Block PVC hibernate refused without host RAM blob upload grant ({}): {error}",
+                                        grant_path.display()
+                                    );
+                                    hibernate::clear_hibernate_artifacts(engine_root);
+                                    Some("missing-ram-blob-upload-grant")
+                                }
+                            }
+                        } else {
+                            eprintln!("{}", hibernate::format_hibernated_line(&record));
+                            None
+                        }
                     }
                     Err(error) => {
                         eprintln!("standard runtime: failed to write hibernate record: {error}");

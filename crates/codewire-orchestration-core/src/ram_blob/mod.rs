@@ -30,7 +30,9 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use codewire_protected_store::openbao_workload_identity::OpenBaoWorkloadIdentity;
+use codewire_protected_store::openbao_workload_identity::{
+    KubernetesOpenBaoWorkloadIdentity, OpenBaoWorkloadIdentity,
+};
 
 use crate::openbao::restricted_http_client;
 
@@ -43,6 +45,17 @@ pub const MAX_PRESIGN_TTL: Duration = Duration::from_secs(15 * 60);
 pub const DEFAULT_PRESIGN_TTL: Duration = Duration::from_secs(10 * 60);
 /// Default OpenBao Transit key name for RAM blob DEK wrapping.
 pub const DEFAULT_RAM_BLOB_TRANSIT_KEY: &str = "sandbox-ram-blob-kek";
+pub const RAM_BLOB_R2_ENDPOINT_ENV: &str = "CODEWIRE_RAM_BLOB_R2_ENDPOINT";
+pub const RAM_BLOB_R2_BUCKET_ENV: &str = "CODEWIRE_RAM_BLOB_R2_BUCKET";
+pub const RAM_BLOB_R2_REGION_ENV: &str = "CODEWIRE_RAM_BLOB_R2_REGION";
+pub const RAM_BLOB_R2_ACCESS_KEY_ID_ENV: &str = "CODEWIRE_RAM_BLOB_R2_ACCESS_KEY_ID";
+pub const RAM_BLOB_R2_SECRET_ACCESS_KEY_ENV: &str = "CODEWIRE_RAM_BLOB_R2_SECRET_ACCESS_KEY";
+pub const RAM_BLOB_BAO_ADDR_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_ADDR";
+pub const RAM_BLOB_BAO_TRANSIT_MOUNT_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_TRANSIT_MOUNT";
+pub const RAM_BLOB_BAO_TRANSIT_KEY_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_TRANSIT_KEY";
+pub const RAM_BLOB_BAO_AUTH_MOUNT_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_AUTH_MOUNT";
+pub const RAM_BLOB_BAO_ROLE_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_ROLE";
+pub const RAM_BLOB_BAO_AUDIENCE_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_AUDIENCE";
 const AAD_DOMAIN_PREFIX: &[u8] = b"cwram-v1\0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -109,6 +122,36 @@ impl RamBlobR2Config {
             ));
         }
         Ok(())
+    }
+
+    pub fn from_lookup<F>(mut lookup: F) -> Result<Option<Self>, RamBlobStoreError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let endpoint = lookup(RAM_BLOB_R2_ENDPOINT_ENV).unwrap_or_default();
+        let bucket = lookup(RAM_BLOB_R2_BUCKET_ENV).unwrap_or_default();
+        let access_key_id = lookup(RAM_BLOB_R2_ACCESS_KEY_ID_ENV).unwrap_or_default();
+        let secret_access_key = lookup(RAM_BLOB_R2_SECRET_ACCESS_KEY_ENV).unwrap_or_default();
+        let any_set = !endpoint.trim().is_empty()
+            || !bucket.trim().is_empty()
+            || !access_key_id.trim().is_empty()
+            || !secret_access_key.trim().is_empty();
+        if !any_set {
+            return Ok(None);
+        }
+        let region = lookup(RAM_BLOB_R2_REGION_ENV)
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "auto".to_owned());
+        let cfg = Self {
+            endpoint: endpoint.trim().to_owned(),
+            bucket: bucket.trim().to_owned(),
+            region,
+            access_key_id: access_key_id.trim().to_owned(),
+            secret_access_key: Zeroizing::new(secret_access_key.trim().to_owned()),
+        };
+        cfg.validate()?;
+        Ok(Some(cfg))
     }
 }
 
@@ -411,6 +454,60 @@ pub struct OpenBaoRamBlobTransitConfig {
     pub key_name: String,
     pub auth_mount: String,
     pub auth_role: String,
+}
+
+impl OpenBaoRamBlobTransitConfig {
+    pub fn from_lookup<F>(mut lookup: F) -> Result<Option<Self>, RamBlobStoreError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let transit_mount = lookup(RAM_BLOB_BAO_TRANSIT_MOUNT_ENV).unwrap_or_default();
+        let auth_mount = lookup(RAM_BLOB_BAO_AUTH_MOUNT_ENV).unwrap_or_default();
+        let auth_role = lookup(RAM_BLOB_BAO_ROLE_ENV).unwrap_or_default();
+        let explicit_addr = lookup(RAM_BLOB_BAO_ADDR_ENV).unwrap_or_default();
+        let any_set = !transit_mount.trim().is_empty()
+            || !auth_mount.trim().is_empty()
+            || !auth_role.trim().is_empty()
+            || !explicit_addr.trim().is_empty();
+        if !any_set {
+            return Ok(None);
+        }
+        let raw_addr = if !explicit_addr.trim().is_empty() {
+            explicit_addr
+        } else {
+            lookup("BAO_ADDR").unwrap_or_default()
+        };
+        let address = Url::parse(raw_addr.trim())
+            .map_err(|_| RamBlobStoreError::InvalidConfig("invalid OpenBao address"))?;
+        let is_loopback = matches!(
+            address.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]")
+        );
+        if address.scheme() != "https" && !(address.scheme() == "http" && is_loopback) {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "OpenBao address must use https",
+            ));
+        }
+        if transit_mount.trim().is_empty()
+            || auth_mount.trim().is_empty()
+            || auth_role.trim().is_empty()
+        {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "incomplete OpenBao Transit RAM blob configuration",
+            ));
+        }
+        let key_name = lookup(RAM_BLOB_BAO_TRANSIT_KEY_ENV)
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| DEFAULT_RAM_BLOB_TRANSIT_KEY.to_owned());
+        Ok(Some(Self {
+            address,
+            transit_mount: transit_mount.trim().to_owned(),
+            key_name,
+            auth_mount: auth_mount.trim().to_owned(),
+            auth_role: auth_role.trim().to_owned(),
+        }))
+    }
 }
 
 struct CachedTransitToken {
@@ -767,4 +864,205 @@ pub async fn sweep_orphan_ram_blobs(
         }
     }
     Ok(summary)
+}
+
+/// One-shot single-object presigned upload grant issued by orchestration for a
+/// raw Block PVC hibernate operation (#8023, Guardrail #4).
+#[derive(Clone)]
+pub struct RamBlobUploadGrant {
+    pub blob_id: Uuid,
+    pub object_key: String,
+    pub presigned_put_url: Url,
+    pub dek_b64: Zeroizing<String>,
+    pub wrapped_dek: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl fmt::Debug for RamBlobUploadGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RamBlobUploadGrant")
+            .field("blob_id", &self.blob_id)
+            .field("object_key", &self.object_key)
+            .field("presigned_put_url", &"<redacted>")
+            .field("dek_b64", &"<redacted>")
+            .field("wrapped_dek", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// One-shot single-object presigned download grant issued by orchestration for
+/// a raw Block PVC restore operation (#8023, Guardrail #4).
+#[derive(Clone)]
+pub struct RamBlobDownloadGrant {
+    pub object_key: String,
+    pub presigned_get_url: Url,
+    pub dek_b64: Zeroizing<String>,
+    pub wrapped_dek: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl fmt::Debug for RamBlobDownloadGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RamBlobDownloadGrant")
+            .field("object_key", &self.object_key)
+            .field("presigned_get_url", &"<redacted>")
+            .field("dek_b64", &"<redacted>")
+            .field("wrapped_dek", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Combined orchestration-side RAM blob store uniting single-object R2
+/// presigning, OpenBao Transit DEK wrapping, and orphan-blob GC (#8023).
+pub struct RamBlobRuntimeStore {
+    presigner: RamBlobPresigner,
+    key_wrapper: Arc<dyn RamBlobKeyWrapper>,
+}
+
+impl fmt::Debug for RamBlobRuntimeStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RamBlobRuntimeStore")
+            .field("presigner", &"<configured>")
+            .finish()
+    }
+}
+
+impl RamBlobRuntimeStore {
+    pub fn new(presigner: RamBlobPresigner, key_wrapper: Arc<dyn RamBlobKeyWrapper>) -> Self {
+        Self {
+            presigner,
+            key_wrapper,
+        }
+    }
+
+    /// Loads `RamBlobRuntimeStore` from environment variables. Returns
+    /// `Ok(None)` when neither R2 nor OpenBao Transit RAM blob settings are
+    /// configured; fails closed if only one side is configured.
+    pub fn from_env(kube: Option<kube::Client>) -> Result<Option<Arc<Self>>, RamBlobStoreError> {
+        let r2 = RamBlobR2Config::from_lookup(|k| std::env::var(k).ok())?;
+        let transit = OpenBaoRamBlobTransitConfig::from_lookup(|k| std::env::var(k).ok())?;
+        match (r2, transit) {
+            (None, None) => Ok(None),
+            (Some(_), None) | (None, Some(_)) => Err(RamBlobStoreError::InvalidConfig(
+                "CODEWIRE_RAM_BLOB_R2_* and CODEWIRE_RAM_BLOB_BAO_* must be configured together",
+            )),
+            (Some(r2_cfg), Some(transit_cfg)) => {
+                let kube = kube.ok_or(RamBlobStoreError::InvalidConfig(
+                    "RAM blob OpenBao Transit auth requires Kubernetes client",
+                ))?;
+                let identity =
+                    KubernetesOpenBaoWorkloadIdentity::from_env(kube, RAM_BLOB_BAO_AUDIENCE_ENV)
+                        .map_err(|err| RamBlobStoreError::Transit(err.to_string()))?;
+                let presigner = RamBlobPresigner::new(r2_cfg)?;
+                let wrapper =
+                    OpenBaoTransitRamBlobKeyWrapper::new(transit_cfg, Arc::new(identity))?;
+                Ok(Some(Arc::new(Self::new(presigner, Arc::new(wrapper)))))
+            }
+        }
+    }
+
+    /// Generates a fresh per-blob 256-bit DEK, wraps it via OpenBao Transit
+    /// bound to `(org_id, env_id, checkpoint_id, operation_generation)`, mints
+    /// a single-object presigned `PUT` URL, and registers the upload in
+    /// `checkpoint_ram_blobs` so aborted uploads are always swept by GC.
+    pub async fn prepare_hibernate_upload(
+        &self,
+        pool: &PgPool,
+        key: &RamBlobObjectKey,
+        ttl: Duration,
+    ) -> Result<RamBlobUploadGrant, RamBlobStoreError> {
+        let mut dek = Zeroizing::new([0u8; 32]);
+        getrandom::fill(dek.as_mut())
+            .map_err(|err| RamBlobStoreError::Transit(format!("CSPRNG failed: {err}")))?;
+        let wrapped_dek = self
+            .key_wrapper
+            .wrap_dek(&dek, &key.transit_context())
+            .await?;
+        let presigned_put_url = self.presigner.presign_put(key, ttl)?;
+        let expires_at = chrono::Utc::now()
+            + chrono::Duration::from_std(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
+        let blob_id = register_ram_blob_upload(pool, key, &wrapped_dek, expires_at).await?;
+        let dek_b64 =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(dek.as_ref()));
+        Ok(RamBlobUploadGrant {
+            blob_id,
+            object_key: key.as_str().to_owned(),
+            presigned_put_url: presigned_put_url.url,
+            dek_b64,
+            wrapped_dek,
+            expires_at,
+        })
+    }
+
+    pub async fn confirm_hibernate_upload(
+        &self,
+        pool: &PgPool,
+        blob_id: Uuid,
+        ciphertext_bytes: i64,
+        plaintext_bytes: i64,
+    ) -> Result<bool, RamBlobStoreError> {
+        mark_ram_blob_ready(pool, blob_id, ciphertext_bytes, plaintext_bytes).await
+    }
+
+    /// Looks up a `'ready'` RAM blob for `key`, unwraps its DEK via OpenBao
+    /// Transit with the exact context binding, and mints a single-object
+    /// presigned `GET` URL for the restoring `pod-runtime` Pod.
+    pub async fn prepare_hibernate_download(
+        &self,
+        pool: &PgPool,
+        key: &RamBlobObjectKey,
+        ttl: Duration,
+    ) -> Result<Option<RamBlobDownloadGrant>, RamBlobStoreError> {
+        let op_gen = i64::try_from(key.operation_generation)
+            .map_err(|_| RamBlobStoreError::InvalidKey("operation_generation exceeds i64"))?;
+        let wrapped_dek: Option<String> = sqlx::query_scalar(
+            "SELECT wrapped_dek FROM checkpoint_ram_blobs \
+             WHERE org_id = $1 AND environment_id = $2 AND checkpoint_id = $3 \
+               AND operation_generation = $4 AND state = 'ready'",
+        )
+        .bind(&key.org_id)
+        .bind(&key.env_id)
+        .bind(key.checkpoint_id)
+        .bind(op_gen)
+        .fetch_optional(pool)
+        .await?;
+        let Some(wrapped_dek) = wrapped_dek else {
+            return Ok(None);
+        };
+        let dek = self
+            .key_wrapper
+            .unwrap_dek(&wrapped_dek, &key.transit_context())
+            .await?;
+        let presigned_get_url = self.presigner.presign_get(key, ttl)?;
+        let expires_at = chrono::Utc::now()
+            + chrono::Duration::from_std(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
+        let dek_b64 =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(dek.as_ref()));
+        Ok(Some(RamBlobDownloadGrant {
+            object_key: key.as_str().to_owned(),
+            presigned_get_url: presigned_get_url.url,
+            dek_b64,
+            wrapped_dek,
+            expires_at,
+        }))
+    }
+
+    pub async fn mark_environment_deleting(
+        &self,
+        pool: &PgPool,
+        org_id: &str,
+        environment_id: &str,
+    ) -> Result<u64, RamBlobStoreError> {
+        mark_environment_ram_blobs_deleting(pool, org_id, environment_id).await
+    }
+
+    pub async fn sweep_orphans(
+        &self,
+        pool: &PgPool,
+        limit: i64,
+    ) -> Result<OrphanSweepSummary, RamBlobStoreError> {
+        sweep_orphan_ram_blobs(pool, &self.presigner, limit).await
+    }
 }

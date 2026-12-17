@@ -279,6 +279,8 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         kube.clone(),
     )?);
 
+    let ram_blob_store =
+        codewire_orchestration_core::ram_blob::RamBlobRuntimeStore::from_env(kube.clone())?;
     let ctx = Arc::new(worker::WorkerContext {
         pool: pool_db.clone(),
         pool_db: pool_db.clone(),
@@ -301,6 +303,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         host_key_notifications: None,
         synthetic_user_ids: Arc::default(),
         storage_replica_sync: worker::migrate::HttpStorageReplicaSyncClient::from_env()?,
+        ram_blob_store,
     });
 
     let drain = Drain::default();

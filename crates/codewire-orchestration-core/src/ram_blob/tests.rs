@@ -294,3 +294,53 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
     .await;
     db.finish(result).await
 }
+
+#[test]
+fn ram_blob_env_configs_allow_unset_refuse_partial_and_accept_valid() {
+    assert!(RamBlobR2Config::from_lookup(|_| None).unwrap().is_none());
+    assert!(
+        OpenBaoRamBlobTransitConfig::from_lookup(|_| None)
+            .unwrap()
+            .is_none()
+    );
+
+    assert!(
+        RamBlobR2Config::from_lookup(|k| match k {
+            RAM_BLOB_R2_BUCKET_ENV => Some("checkpoint-ram-blobs-dev".to_owned()),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    let r2 = RamBlobR2Config::from_lookup(|k| match k {
+        RAM_BLOB_R2_ENDPOINT_ENV => Some("https://acct.r2.cloudflarestorage.com".to_owned()),
+        RAM_BLOB_R2_BUCKET_ENV => Some("checkpoint-ram-blobs-dev".to_owned()),
+        RAM_BLOB_R2_ACCESS_KEY_ID_ENV => Some("akid".to_owned()),
+        RAM_BLOB_R2_SECRET_ACCESS_KEY_ENV => Some("secret".to_owned()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(r2.bucket, "checkpoint-ram-blobs-dev");
+    assert_eq!(r2.region, "auto");
+
+    assert!(
+        OpenBaoRamBlobTransitConfig::from_lookup(|k| match k {
+            RAM_BLOB_BAO_TRANSIT_MOUNT_ENV => Some("codewire-tenant-dev".to_owned()),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    let transit = OpenBaoRamBlobTransitConfig::from_lookup(|k| match k {
+        "BAO_ADDR" => Some("https://openbao.example.invalid".to_owned()),
+        RAM_BLOB_BAO_TRANSIT_MOUNT_ENV => Some("codewire-tenant-test".to_owned()),
+        RAM_BLOB_BAO_AUTH_MOUNT_ENV => Some("test-cluster-k8s".to_owned()),
+        RAM_BLOB_BAO_ROLE_ENV => Some("ram-blob-test-cluster".to_owned()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(transit.key_name, DEFAULT_RAM_BLOB_TRANSIT_KEY);
+    assert_eq!(transit.transit_mount, "codewire-tenant-test");
+}

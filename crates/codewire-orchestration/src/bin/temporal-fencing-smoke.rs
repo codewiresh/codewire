@@ -1561,6 +1561,7 @@ mod enabled {
             host_key_notifications: None,
             synthetic_user_ids: Arc::default(),
             storage_replica_sync: None,
+            ram_blob_store: None,
         });
         codewire_orchestration::temporal::run_temporal_worker(
             context,

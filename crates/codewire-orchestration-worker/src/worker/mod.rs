@@ -157,6 +157,10 @@ pub struct WorkerContext {
     /// Narrowly scoped storage replica-sync client for Phase 1 cross-node
     /// Sandbox migration (#8021). `None` fails closed without mutating anything.
     pub storage_replica_sync: Option<migrate::SharedStorageReplicaSyncClient>,
+    /// Orchestration-side off-disk encrypted R2 RAM blob store and OpenBao
+    /// Transit DEK wrapper for Phase 2 raw Block PVC hibernate/resume (#8023).
+    pub ram_blob_store:
+        Option<std::sync::Arc<codewire_orchestration_core::ram_blob::RamBlobRuntimeStore>>,
 }
 
 impl WorkerContext {

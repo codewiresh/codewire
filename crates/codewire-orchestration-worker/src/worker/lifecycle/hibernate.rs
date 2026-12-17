@@ -316,6 +316,21 @@ async fn discard_hibernated_interception_ca(pool: &PgPool, env_id: &str) {
             "failed to discard parked hibernate interception CA"
         );
     }
+    if let Err(error) = sqlx::query(
+        "UPDATE checkpoint_ram_blobs \
+         SET state = 'deleting', updated_at = now() \
+         WHERE environment_id = $1 AND state <> 'deleting'",
+    )
+    .bind(env_id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(
+            environment_id = env_id,
+            error = %error,
+            "failed to mark unused checkpoint RAM blobs for deletion"
+        );
+    }
 }
 
 /// Decision made before scaling up a stopped `standard` Sandbox.

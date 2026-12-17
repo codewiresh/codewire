@@ -875,7 +875,34 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         host_key_notifications: Some(host_key_notifications.clone()),
         synthetic_user_ids: Arc::clone(&synthetic_user_ids),
         storage_replica_sync: worker::migrate::HttpStorageReplicaSyncClient::from_env()?,
+        ram_blob_store: codewire_orchestration_core::ram_blob::RamBlobRuntimeStore::from_env(
+            kube.clone(),
+        )?,
     });
+    if let Some(store) = ctx.ram_blob_store.clone() {
+        let pool = ctx.pool.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                match store.sweep_orphans(&pool, 50).await {
+                    Ok(summary) if summary.inspected > 0 => {
+                        tracing::info!(
+                            inspected = summary.inspected,
+                            deleted = summary.deleted,
+                            failed = summary.failed,
+                            "ram_blob orphan-blob GC sweep completed"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "ram_blob orphan-blob GC sweep failed");
+                    }
+                }
+            }
+        });
+    }
     // Before its egress service decides any lockdown, this process applies
     // every bound broker Sandbox's policy again as it now renders it, so a
     // release that changed the rendering refuses no running Sandbox (#6070).
