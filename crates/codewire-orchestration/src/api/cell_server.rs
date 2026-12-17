@@ -300,7 +300,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         binding_notifications: None,
         host_key_notifications: None,
         synthetic_user_ids: Arc::default(),
-        storage_replica_sync: None,
+        storage_replica_sync: worker::migrate::HttpStorageReplicaSyncClient::from_env()?,
     });
 
     let drain = Drain::default();

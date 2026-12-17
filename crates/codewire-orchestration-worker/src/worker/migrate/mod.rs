@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod engine;
+pub mod http_storage_sync;
 pub mod live;
 #[cfg(test)]
 mod live_tests;
@@ -38,6 +39,10 @@ pub use engine::{
     MigrationResult, Phase1MigrationParams, TargetNodePreflight, run_phase1_migration,
     validate_preflight,
 };
+pub use http_storage_sync::{
+    HttpStorageReplicaSyncClient, HttpStorageReplicaSyncConfig, STORAGE_REPLICA_SYNC_CA_FILE_ENV,
+    STORAGE_REPLICA_SYNC_TOKEN_FILE_ENV, STORAGE_REPLICA_SYNC_URL_ENV, StorageSyncConfigError,
+};
 pub use live::{
     LiveMigrationBackend, LiveMigrationEnvironmentSnapshot, LiveMigrationParams,
     LiveMigrationWorkflowError, SourceSendOutcome, TargetReceivePodReady, VM_MIGRATE_RECORD_MARKER,
@@ -53,6 +58,7 @@ pub use storage_sync::{
 
 const STOP_REASON_HIBERNATE_MIGRATE: &str = "hibernate_migrate";
 const MIGRATION_RESTORE_STATES: &[&str] = &["starting", "stopped", "running"];
+const REGION_LABEL_NODE_PRIMARY: &str = "node.codewire.sh/runtime-region";
 const REGION_LABEL_PRIMARY: &str = "codewire.sh/runtime-region";
 const REGION_LABEL_TOPOLOGY: &str = "topology.kubernetes.io/region";
 
@@ -90,7 +96,8 @@ struct Phase1MigrationBackend<'a> {
 fn node_region(node: &Node) -> Option<String> {
     let labels = node.metadata.labels.as_ref()?;
     labels
-        .get(REGION_LABEL_PRIMARY)
+        .get(REGION_LABEL_NODE_PRIMARY)
+        .or_else(|| labels.get(REGION_LABEL_PRIMARY))
         .or_else(|| labels.get(REGION_LABEL_TOPOLOGY))
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())

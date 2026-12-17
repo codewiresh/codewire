@@ -22,6 +22,7 @@ use crate::sandbox::warm_pool::WorkspaceShape;
 use crate::worker::create::render_configured_warm_pool;
 
 const KUBERNETES_TIMEOUT: Duration = Duration::from_secs(10);
+const REGION_LABEL_NODE_PRIMARY: &str = "node.codewire.sh/runtime-region";
 const REGION_LABEL_PRIMARY: &str = "codewire.sh/runtime-region";
 const REGION_LABEL_TOPOLOGY: &str = "topology.kubernetes.io/region";
 const KVM_DEVICE_RESOURCE: &str = "devices.squat.ai/kvm";
@@ -112,7 +113,8 @@ impl EvacuationPlanner {
 fn node_region(node: &Node) -> Option<String> {
     let labels = node.metadata.labels.as_ref()?;
     labels
-        .get(REGION_LABEL_PRIMARY)
+        .get(REGION_LABEL_NODE_PRIMARY)
+        .or_else(|| labels.get(REGION_LABEL_PRIMARY))
         .or_else(|| labels.get(REGION_LABEL_TOPOLOGY))
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())

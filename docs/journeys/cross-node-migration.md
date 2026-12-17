@@ -24,7 +24,7 @@ Updated 2026-12-16.
 ## Before any of these
 
 - Requires at least two `Ready`, schedulable bare-metal `standard` runtime nodes
-  in the same `codewire.sh/runtime-region` (for example `runtime-worker-1`
+  in the same `node.codewire.sh/runtime-region` (for example `runtime-worker-1`
   and `runtime-worker-2`), with the Phase 1A scoped LINSTOR replica-sync
   boundary deployed and verified (infra#3452).
 - Never use a real customer Sandbox. On Dev use a disposable `standard` Sandbox;
