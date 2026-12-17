@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import type { Transport } from "@connectrpc/connect";
-import { SharedHttp2Pool, isRefusedStreamError, shouldUseSharedHttp2 } from "./transport.js";
+import {
+  SharedHttp2Pool,
+  isRefusedStreamError,
+  shouldUseGrpcForSessionAttach,
+  shouldUseSharedHttp2,
+} from "./transport.js";
 
 export async function runTransportTests(): Promise<void> {
   // 1. shouldUseSharedHttp2 only enables pooled HTTP/2 on HTTPS Node URLs without custom fetch.
@@ -248,6 +253,12 @@ export async function runTransportTests(): Promise<void> {
     /NGHTTP2_REFUSED_STREAM/,
   );
   assert.equal(callsPerSlot[0] + callsPerSlot[1], 4, "aborted call did not retry");
+
+  // 5. Session attach uses native gRPC on HTTPS origins (Cloudflare/ingress-nginx
+  //    bidirectional streaming) and Connect on cleartext HTTP origins.
+  assert.equal(shouldUseGrpcForSessionAttach("https://codewire.sh"), true);
+  assert.equal(shouldUseGrpcForSessionAttach("HTTPS://codewire-dev.sh"), true);
+  assert.equal(shouldUseGrpcForSessionAttach("http://127.0.0.1:8080"), false);
 
   console.log("transport tests passed");
 }

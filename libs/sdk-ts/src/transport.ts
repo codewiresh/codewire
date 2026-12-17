@@ -7,6 +7,7 @@ import {
 import {
   Http2SessionManager,
   createConnectTransport as createNodeConnectTransport,
+  createGrpcTransport as createNodeGrpcTransport,
 } from "@connectrpc/connect-node";
 import { createConnectTransport as createWebConnectTransport } from "@connectrpc/connect-web";
 import { ApiKeyService } from "@codewire/proto-ts/gen/codewire/v1/api_key_pb";
@@ -364,6 +365,10 @@ export function shouldUseSharedHttp2(options: Pick<ConnectClientOptions, "baseUr
   );
 }
 
+export function shouldUseGrpcForSessionAttach(baseUrl: string): boolean {
+  return /^https:\/\//i.test(baseUrl);
+}
+
 const defaultSharedHttp2Pool = new SharedHttp2Pool();
 
 export function createCodewireClients(
@@ -425,15 +430,23 @@ export function createCodewireClients(
   });
 
   // EnvironmentSessionService.AttachSession is a long-lived bidirectional stream
-  // over HTTP/2. Omit defaultTimeoutMs so interactive attachments are not cut off
-  // after 30s unless the caller passes an explicit timeout or AbortSignal.
-  const sessionsAttachTransport = createNodeConnectTransport({
-    baseUrl: options.baseUrl,
-    httpVersion: "2",
-    sessionManager: bidiSessionManager,
-    interceptors: [bearerInterceptor],
-    useBinaryFormat: true,
-  });
+  // over HTTP/2. Public HTTPS endpoints use native gRPC so Cloudflare and
+  // ingress-nginx preserve bidirectional request-stream progress; cleartext
+  // http:// endpoints retain Connect. Omit defaultTimeoutMs so interactive
+  // attachments are not cut off after 30s unless the caller passes a timeout.
+  const sessionsAttachTransport = shouldUseGrpcForSessionAttach(options.baseUrl)
+    ? createNodeGrpcTransport({
+        baseUrl: options.baseUrl,
+        sessionManager: bidiSessionManager,
+        interceptors: [bearerInterceptor],
+      })
+    : createNodeConnectTransport({
+        baseUrl: options.baseUrl,
+        httpVersion: "2",
+        sessionManager: bidiSessionManager,
+        interceptors: [bearerInterceptor],
+        useBinaryFormat: true,
+      });
 
   const runtimeUnaryTransport = createWebConnectTransport({
     baseUrl: options.baseUrl,
