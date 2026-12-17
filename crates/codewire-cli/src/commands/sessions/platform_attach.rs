@@ -38,7 +38,7 @@ impl From<anyhow::Error> for AttachFailure {
 /// Passes an attachment's status to its input stream (#3993): on the first
 /// one, sends the resend and the held keys and says what happened to the keys
 /// typed during a drop. False when the attachment closed meanwhile.
-async fn send_stream_status(
+pub(super) async fn send_stream_status(
     input: &codewire_client::EnvironmentSessionAttachmentInput,
     input_stream: &mut InputStream,
     status: &codewire_client::AttachSessionStatus,
@@ -77,7 +77,7 @@ async fn send_stream_status(
     true
 }
 
-fn classify_client_error(
+pub(super) fn classify_client_error(
     mode: TerminalMode,
     output_offset: u64,
     error: codewire_client::ClientError,
@@ -94,7 +94,7 @@ fn classify_client_error(
 
 /// Recover from a `LivePtyPrecondition` failure when refreshing the session
 /// confirms it had already ended before the resize or key arrived (#6371).
-async fn recover_ended_precondition(
+pub(super) async fn recover_ended_precondition(
     target: &EnvironmentSessionTarget,
     session: &mut EnvironmentSessionView,
     output_offset: &mut u64,
@@ -498,7 +498,7 @@ impl AttachLoop {
     }
 }
 
-trait StdinSource {
+pub(super) trait StdinSource {
     async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
 }
 

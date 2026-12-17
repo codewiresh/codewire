@@ -98,6 +98,70 @@ impl NavPrefix {
     }
 }
 
+/// Preferred layout mode for `cw` / `cw ui` / `cw attach` (`[cli] view` or `--view`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ViewMode {
+    /// Sidebar when terminal width >= 110 cols and not inside Herdr or Zellij; screen otherwise.
+    #[default]
+    Auto,
+    /// Full-screen raw PTY passthrough with quiet 1-row status footer and overlay switcher.
+    Screen,
+    /// Persistent collapsible VM & sessions left rail beside a composited live PTY viewport.
+    Sidebar,
+}
+
+/// Concrete active layout mode for an interactive attachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveView {
+    Screen,
+    Sidebar,
+}
+
+pub(crate) const DEFAULT_SIDEBAR_WIDTH: u16 = 30;
+pub(crate) const MIN_SIDEBAR_WIDTH: u16 = 22;
+pub(crate) const MAX_SIDEBAR_WIDTH: u16 = 48;
+pub(crate) const AUTO_SIDEBAR_MIN_COLS: u16 = 110;
+
+const fn default_sidebar_width() -> u16 {
+    DEFAULT_SIDEBAR_WIDTH
+}
+
+/// Resolves `--view` / `[cli] view` against terminal width and host multiplexer.
+pub(crate) fn resolve_active_view(
+    requested: Option<ViewMode>,
+    config_view: ViewMode,
+    columns: u16,
+    var: &dyn Fn(&str) -> Option<OsString>,
+) -> ActiveView {
+    match requested.unwrap_or(config_view) {
+        ViewMode::Screen => ActiveView::Screen,
+        ViewMode::Sidebar => ActiveView::Sidebar,
+        ViewMode::Auto => {
+            if columns >= AUTO_SIDEBAR_MIN_COLS && !inside_nested_sidebar_host(var) {
+                ActiveView::Sidebar
+            } else {
+                ActiveView::Screen
+            }
+        }
+    }
+}
+
+/// True when `cw` is running inside a host that already owns an outer sidebar
+/// or pane multiplexer (Herdr or Zellij), so `view = "auto"` stays in `screen`
+/// mode instead of nesting sidebars.
+fn inside_nested_sidebar_host(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    if var("ZELLIJ").is_some_and(|v| !v.is_empty())
+        || var("ZELLIJ_SESSION_NAME").is_some_and(|v| !v.is_empty())
+        || var("HERDR_SESSION").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    var("TERM_PROGRAM")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|program| matches!(program.to_ascii_lowercase().as_str(), "herdr" | "zellij"))
+}
+
 /// Full-screen status footer visibility (`[cli] status_bar` in `~/.config/codewire/config.toml`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -119,8 +183,12 @@ pub(crate) enum Osc7501Mode {
 }
 
 /// CLI terminal and navigation preferences read from `[cli]` in `~/.config/codewire/config.toml`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct CliOscConfig {
+    #[serde(default)]
+    pub(crate) view: ViewMode,
+    #[serde(default = "default_sidebar_width")]
+    pub(crate) sidebar_width: u16,
     #[serde(default)]
     pub(crate) prefix: NavPrefix,
     #[serde(default)]
@@ -129,6 +197,26 @@ pub(crate) struct CliOscConfig {
     pub(crate) osc7501: Osc7501Mode,
     #[serde(default)]
     pub(crate) bell_on_blocked: bool,
+}
+
+impl Default for CliOscConfig {
+    fn default() -> Self {
+        Self {
+            view: ViewMode::Auto,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            prefix: NavPrefix::default(),
+            status_bar: StatusBarMode::Auto,
+            osc7501: Osc7501Mode::Auto,
+            bell_on_blocked: false,
+        }
+    }
+}
+
+impl CliOscConfig {
+    pub(crate) fn clamped_sidebar_width(&self) -> u16 {
+        self.sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+    }
 }
 
 #[derive(Default, serde::Deserialize)]

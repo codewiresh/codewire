@@ -7,10 +7,11 @@ fn decode(input: &[u8]) -> (Option<AttachExit>, Vec<u8>) {
 
 #[test]
 fn ctrl_right_bracket_starts_the_prefix_in_both_forms() {
-    let cases: [(&[u8], Option<AttachExit>, &[u8]); 12] = [
+    let cases: [(&[u8], Option<AttachExit>, &[u8]); 13] = [
         // Without the kitty keyboard protocol (0x1d = Ctrl-]).
         (b"\x1dd", Some(AttachExit::Detached), b""),
         (b"\x1dh", Some(AttachExit::PreviousSession), b""),
+        (b"\x1ds", Some(AttachExit::ToggleSidebar), b""),
         (b"\x1da", Some(AttachExit::AttentionJump), b""),
         (b"\x1dc", Some(AttachExit::NewSession), b""),
         (b"\x1dn", Some(AttachExit::NewEnvironment), b""),

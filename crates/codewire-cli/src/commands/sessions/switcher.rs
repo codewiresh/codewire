@@ -57,6 +57,7 @@ pub(crate) enum SwitcherAction {
         env_index: usize,
         session_id: String,
     },
+    ToggleSidebar,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +209,7 @@ impl WorkspaceSwitcher {
             }
             Key::Char('n') => return Step::Done(SwitcherAction::NewEnvironment),
             Key::Char('x') => self.begin_stop_confirm(),
+            Key::Char('s') => return Step::Done(SwitcherAction::ToggleSidebar),
             Key::Escape | Key::Char('q') | Key::CtrlC | Key::CtrlD => return Step::Canceled,
             Key::Backspace | Key::CtrlU | Key::Char(_) | Key::Other => {}
         }
@@ -496,10 +498,10 @@ impl WorkspaceSwitcher {
                     "  Up/Down move - Enter attach - Backspace delete - Esc done filtering"
                 }
                 (false, Charset::Unicode) => {
-                    "  [Enter] Attach   [c] New session   [n] New VM   [x] Stop   [/] Filter   [Esc] Back"
+                    "  [Enter] Attach   [c] New session   [n] New VM   [s] Sidebar   [x] Stop   [/] Filter   [Esc] Back"
                 }
                 (false, Charset::Ascii) => {
-                    "  [Enter] Attach   [c] New session   [n] New VM   [x] Stop   [/] Filter   [Esc] Back"
+                    "  [Enter] Attach   [c] New session   [n] New VM   [s] Sidebar   [x] Stop   [/] Filter   [Esc] Back"
                 }
             };
             lines.push(Line::new().styled(Role::Dim, help));

@@ -41,6 +41,8 @@ pub(super) enum SwitchOutcome {
     /// Stay on the current target and session (e.g., user pressed `Esc` or no
     /// blocked sessions exist).
     Stay,
+    /// Toggle between full-screen and sidebar layout modes.
+    ToggleSidebar,
     /// Non-TTY fallback already printed the workspace list; exit attach cleanly.
     Exit,
 }
@@ -421,7 +423,10 @@ pub(super) async fn handle_new_environment_flow(
 }
 
 /// Entrypoint for bare `cw` on an interactive TTY and `cw ui`.
-pub(crate) async fn handle_console_command(globals: &Globals) -> anyhow::Result<()> {
+pub(crate) async fn handle_console_command(
+    globals: &Globals,
+    requested_view: Option<crate::commands::osc_bridge::ViewMode>,
+) -> anyhow::Result<()> {
     let caps = Capabilities::from_process(OutputMode::Text);
     if !(caps.interactive && caps.live) {
         crate::cli_command().print_help()?;
@@ -448,6 +453,7 @@ pub(crate) async fn handle_console_command(globals: &Globals) -> anyhow::Result<
                         target,
                         session,
                         AttachKind::Attach,
+                        requested_view,
                         &mut 0,
                     )
                     .await?;
@@ -472,12 +478,20 @@ pub(crate) async fn handle_console_command(globals: &Globals) -> anyhow::Result<
         let env = &environments[env_idx];
         let target = resolve_switcher_target(globals, env).await?;
         let session = env.sessions[sess_idx].clone();
-        let _ = attach_environment_session(globals, target, session, AttachKind::Attach, &mut 0)
-            .await?;
+        let _ = attach_environment_session(
+            globals,
+            target,
+            session,
+            AttachKind::Attach,
+            requested_view,
+            &mut 0,
+        )
+        .await?;
         return Ok(());
     }
 
     let mut current_envs = environments;
+    let mut desired_view = requested_view;
     loop {
         let mut switcher = WorkspaceSwitcher::new(current_envs.clone(), None, None);
         match run_switcher_overlay(&mut switcher, &caps)? {
@@ -492,10 +506,14 @@ pub(crate) async fn handle_console_command(globals: &Globals) -> anyhow::Result<
                             *target,
                             *session,
                             AttachKind::Attach,
+                            desired_view,
                             &mut 0,
                         )
                         .await?;
                         return Ok(());
+                    }
+                    Some(SwitchOutcome::ToggleSidebar) => {
+                        desired_view = Some(crate::commands::osc_bridge::ViewMode::Sidebar);
                     }
                     Some(SwitchOutcome::Exit | SwitchOutcome::Stay) => return Ok(()),
                     None => {
@@ -525,7 +543,7 @@ pub(super) fn pick_initial_console_target(
     Some((env_idx, sess_idx))
 }
 
-async fn execute_switcher_action(
+pub(super) async fn execute_switcher_action(
     globals: &Globals,
     environments: &[SwitcherEnvironment],
     action: SwitcherAction,
@@ -535,7 +553,9 @@ async fn execute_switcher_action(
             env_index,
             session_id,
         } => {
-            let env = &environments[env_index];
+            let Some(env) = environments.get(env_index) else {
+                return Ok(None);
+            };
             let target = resolve_switcher_target(globals, env).await?;
             let session = env
                 .sessions
@@ -555,7 +575,9 @@ async fn execute_switcher_action(
             }))
         }
         SwitcherAction::AttachEnvironment { env_index } => {
-            let env = &environments[env_index];
+            let Some(env) = environments.get(env_index) else {
+                return Ok(None);
+            };
             let target = resolve_switcher_target(globals, env).await?;
             let session = select_or_create_environment_session(&target).await?;
             let other_blocked_count = count_fleet_blocked(
@@ -570,7 +592,9 @@ async fn execute_switcher_action(
             }))
         }
         SwitcherAction::WakeAndAttach { env_index } => {
-            let env = &environments[env_index];
+            let Some(env) = environments.get(env_index) else {
+                return Ok(None);
+            };
             wake_environment(globals, env).await?;
             let target = resolve_switcher_target(globals, env).await?;
             wake_hibernated_session_target(globals, &target).await?;
@@ -587,7 +611,9 @@ async fn execute_switcher_action(
             }))
         }
         SwitcherAction::NewSession { env_index } => {
-            let env = &environments[env_index];
+            let Some(env) = environments.get(env_index) else {
+                return Ok(None);
+            };
             let target = resolve_switcher_target(globals, env).await?;
             let Some(session) = handle_new_session_prompt(&target).await? else {
                 return Ok(None);
@@ -617,7 +643,9 @@ async fn execute_switcher_action(
             env_index,
             session_id,
         } => {
-            let env = &environments[env_index];
+            let Some(env) = environments.get(env_index) else {
+                return Ok(None);
+            };
             let target = resolve_switcher_target(globals, env).await?;
             let stopped = target.stop(&session_id).await?;
             crate::terminal_attach::eprint_terminal_notice(&format!(
@@ -627,6 +655,7 @@ async fn execute_switcher_action(
             ));
             Ok(None)
         }
+        SwitcherAction::ToggleSidebar => Ok(Some(SwitchOutcome::ToggleSidebar)),
     }
 }
 

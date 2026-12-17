@@ -334,3 +334,60 @@ fn osc7577_register_and_clear_records_are_signed_and_credential_free() {
         osc7577_register_record(test_key, 4242, 1_700_000_000, "-flag", "sess", "/tmp").is_none()
     );
 }
+
+#[test]
+fn resolve_active_view_respects_flag_width_and_nested_hosts() {
+    let plain = vars(&[("TERM_PROGRAM", "Ghostty")]);
+    // Auto uses sidebar on wide terminals, screen on narrow ones.
+    assert_eq!(
+        resolve_active_view(None, ViewMode::Auto, 120, &plain),
+        ActiveView::Sidebar
+    );
+    assert_eq!(
+        resolve_active_view(None, ViewMode::Auto, 109, &plain),
+        ActiveView::Screen
+    );
+    // Explicit flag overrides config and width.
+    assert_eq!(
+        resolve_active_view(Some(ViewMode::Screen), ViewMode::Sidebar, 160, &plain),
+        ActiveView::Screen
+    );
+    assert_eq!(
+        resolve_active_view(Some(ViewMode::Sidebar), ViewMode::Screen, 80, &plain),
+        ActiveView::Sidebar
+    );
+    // Inside Herdr or Zellij, auto stays in screen mode to avoid nested sidebars.
+    let herdr = vars(&[("TERM_PROGRAM", "Herdr")]);
+    assert_eq!(
+        resolve_active_view(None, ViewMode::Auto, 160, &herdr),
+        ActiveView::Screen
+    );
+    let zellij = vars(&[("ZELLIJ", "0")]);
+    assert_eq!(
+        resolve_active_view(None, ViewMode::Auto, 160, &zellij),
+        ActiveView::Screen
+    );
+    // Explicit `--view sidebar` still honors user intent even inside Zellij.
+    assert_eq!(
+        resolve_active_view(Some(ViewMode::Sidebar), ViewMode::Auto, 160, &zellij),
+        ActiveView::Sidebar
+    );
+}
+
+#[test]
+fn cli_osc_config_parses_view_and_clamps_sidebar_width() {
+    let parsed: UserConfigFile = toml::from_str(
+        r#"
+        [cli]
+        view = "sidebar"
+        sidebar_width = 80
+        "#,
+    )
+    .expect("valid cli config");
+    assert_eq!(parsed.cli.view, ViewMode::Sidebar);
+    assert_eq!(parsed.cli.clamped_sidebar_width(), MAX_SIDEBAR_WIDTH);
+
+    let narrow: UserConfigFile = toml::from_str("[cli]\nsidebar_width = 10\n").unwrap();
+    assert_eq!(narrow.cli.clamped_sidebar_width(), MIN_SIDEBAR_WIDTH);
+    assert_eq!(CliOscConfig::default().sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+}

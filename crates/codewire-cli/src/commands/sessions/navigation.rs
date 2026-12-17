@@ -90,6 +90,7 @@ impl AttachNavigationDecoder {
                     b'k' => Some(AttachExit::PreviousEnvironment),
                     b'j' => Some(AttachExit::NextEnvironment),
                     b'w' => Some(AttachExit::OpenWorkspaces),
+                    b's' => Some(AttachExit::ToggleSidebar),
                     b'a' => Some(AttachExit::AttentionJump),
                     b'c' => Some(AttachExit::NewSession),
                     b'n' => Some(AttachExit::NewEnvironment),

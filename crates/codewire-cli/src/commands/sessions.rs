@@ -17,8 +17,10 @@ mod place;
 mod platform_attach;
 pub(crate) mod program_status;
 mod reattach;
+mod sidebar;
 mod status_bar;
 mod switcher;
+mod vt;
 pub(crate) use attach_mode::platform_session_is_terminal;
 use attach_mode::{AttachKind, session_is_terminal};
 pub(crate) use console::handle_console_command;
@@ -1749,9 +1751,15 @@ async fn launch_run(
         eprintln!("  {}", place.detach_hint(&session, style));
     }
     let mut lost_output = 0;
-    let ended =
-        attach_environment_session(globals, target, session, AttachKind::Run, &mut lost_output)
-            .await?;
+    let ended = attach_environment_session(
+        globals,
+        target,
+        session,
+        AttachKind::Run,
+        None,
+        &mut lost_output,
+    )
+    .await?;
     finish_foreground_run(&place, style, interactive, lost_output, ended)
 }
 
@@ -1972,6 +1980,7 @@ async fn plain_shell(
         session,
         &mut bridge,
         AttachKind::Shell,
+        None,
         &mut 0,
     )
     .await?;
@@ -2095,7 +2104,7 @@ fn is_login_shell(command: &[String]) -> bool {
         && (script == LOGIN_SHELL || script == EARLIER_LOGIN_SHELL))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AttachExit {
     Detached,
     PreviousSession,
@@ -2103,6 +2112,8 @@ pub(crate) enum AttachExit {
     PreviousEnvironment,
     NextEnvironment,
     OpenWorkspaces,
+    ToggleSidebar,
+    SidebarAction(switcher::SwitcherAction),
     AttentionJump,
     NewSession,
     NewEnvironment,
@@ -2208,15 +2219,23 @@ async fn attach_environment_session(
     target: EnvironmentSessionTarget,
     session: EnvironmentSessionView,
     kind: AttachKind,
+    requested_view: Option<crate::commands::osc_bridge::ViewMode>,
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<EnvironmentSessionView>> {
     let mut bridge = OscSessionBridge::new(
         &SessionPlace::of(&target).environment,
         &session_reference(&session),
     );
-    let ended =
-        attach_session_until_detached(globals, target, session, &mut bridge, kind, lost_output)
-            .await?;
+    let ended = attach_session_until_detached(
+        globals,
+        target,
+        session,
+        &mut bridge,
+        kind,
+        requested_view,
+        lost_output,
+    )
+    .await?;
     if let Some(session) = &ended {
         let (state, message) = match (session.state.as_str(), session.exit_code) {
             ("Exited", Some(0)) => (BridgeState::Done, "exited".to_owned()),
@@ -2276,6 +2295,59 @@ async fn after_failed_attach(
     Err(error)
 }
 
+fn initial_active_view(
+    kind: AttachKind,
+    requested: Option<crate::commands::osc_bridge::ViewMode>,
+) -> crate::commands::osc_bridge::ActiveView {
+    use crate::commands::osc_bridge::{ActiveView, load_cli_preferences, resolve_active_view};
+    if kind != AttachKind::Attach
+        || kind.plain()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+    {
+        return ActiveView::Screen;
+    }
+    let prefs = load_cli_preferences();
+    let (cols, rows) = crate::terminal_attach::terminal_size().unwrap_or((80, 24));
+    let resolved = resolve_active_view(requested, prefs.view, cols, &|name| std::env::var_os(name));
+    if resolved == ActiveView::Sidebar
+        && sidebar::SidebarLayout::compute(cols, rows, prefs.clamped_sidebar_width()).is_none()
+    {
+        return ActiveView::Screen;
+    }
+    resolved
+}
+
+fn toggle_active_view(
+    current: crate::commands::osc_bridge::ActiveView,
+    kind: AttachKind,
+) -> crate::commands::osc_bridge::ActiveView {
+    use crate::commands::osc_bridge::{ActiveView, load_cli_preferences};
+    if kind != AttachKind::Attach || kind.plain() {
+        return ActiveView::Screen;
+    }
+    match current {
+        ActiveView::Sidebar => ActiveView::Screen,
+        ActiveView::Screen => {
+            let prefs = load_cli_preferences();
+            let (cols, rows) = crate::terminal_attach::terminal_size().unwrap_or((0, 0));
+            if sidebar::SidebarLayout::compute(cols, rows, prefs.clamped_sidebar_width()).is_some()
+            {
+                ActiveView::Sidebar
+            } else {
+                crate::terminal_attach::eprint_terminal_notice(&format!(
+                    "[cw] sidebar mode requires at least {}x{} terminal (currently {}x{})",
+                    sidebar::MIN_SIDEBAR_TERMINAL_COLS,
+                    sidebar::MIN_SIDEBAR_TERMINAL_ROWS,
+                    cols,
+                    rows
+                ));
+                ActiveView::Screen
+            }
+        }
+    }
+}
+
 /// `kind` says how the attachment ends ([`AttachKind`]).
 async fn attach_session_until_detached(
     globals: &Globals,
@@ -2283,8 +2355,10 @@ async fn attach_session_until_detached(
     mut session: EnvironmentSessionView,
     bridge: &mut OscSessionBridge,
     kind: AttachKind,
+    requested_view: Option<crate::commands::osc_bridge::ViewMode>,
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<EnvironmentSessionView>> {
+    let mut active_view = initial_active_view(kind, requested_view);
     let mut output_offset = 0;
     let mut reconnect_budget = AttachmentReconnectBudget::default();
     let mut pacing = super::tailnet_shell::ReconnectPacing::default();
@@ -2328,20 +2402,37 @@ async fn attach_session_until_detached(
             EnvironmentSessionTarget::NativeLocal { environment_id, .. } => {
                 let client = native_environment_session_client(environment_id).await?;
                 let attachment = client.attach(&session.session_id, output_offset).await?;
-                let Some(exit) = carry_platform_attachment(
-                    &target,
-                    &mut session,
-                    attachment,
-                    &mut output_offset,
-                    &mut input_stream,
-                    kind,
-                    &mut screen,
-                    bridge,
-                    std::future::pending(),
-                    lost_output,
-                )
-                .await?
-                else {
+                let carried = if active_view == crate::commands::osc_bridge::ActiveView::Sidebar {
+                    Box::pin(sidebar::carry_sidebar_attachment(
+                        globals,
+                        &target,
+                        &mut session,
+                        attachment,
+                        &mut output_offset,
+                        &mut input_stream,
+                        kind,
+                        &mut screen,
+                        bridge,
+                        std::future::pending(),
+                        lost_output,
+                    ))
+                    .await?
+                } else {
+                    Box::pin(carry_platform_attachment(
+                        &target,
+                        &mut session,
+                        attachment,
+                        &mut output_offset,
+                        &mut input_stream,
+                        kind,
+                        &mut screen,
+                        bridge,
+                        std::future::pending(),
+                        lost_output,
+                    ))
+                    .await?
+                };
+                let Some(exit) = carried else {
                     continue;
                 };
                 exit
@@ -2388,20 +2479,38 @@ async fn attach_session_until_detached(
                                 .await,
                             );
                         };
-                        let Some(exit) = carry_platform_attachment(
-                            &target,
-                            &mut session,
-                            attachment,
-                            &mut output_offset,
-                            &mut input_stream,
-                            kind,
-                            &mut screen,
-                            bridge,
-                            back,
-                            lost_output,
-                        )
-                        .await?
-                        else {
+                        let carried =
+                            if active_view == crate::commands::osc_bridge::ActiveView::Sidebar {
+                                Box::pin(sidebar::carry_sidebar_attachment(
+                                    globals,
+                                    &target,
+                                    &mut session,
+                                    attachment,
+                                    &mut output_offset,
+                                    &mut input_stream,
+                                    kind,
+                                    &mut screen,
+                                    bridge,
+                                    back,
+                                    lost_output,
+                                ))
+                                .await?
+                            } else {
+                                Box::pin(carry_platform_attachment(
+                                    &target,
+                                    &mut session,
+                                    attachment,
+                                    &mut output_offset,
+                                    &mut input_stream,
+                                    kind,
+                                    &mut screen,
+                                    bridge,
+                                    back,
+                                    lost_output,
+                                ))
+                                .await?
+                            };
+                        let Some(exit) = carried else {
                             continue;
                         };
                         exit
@@ -2536,7 +2645,7 @@ async fn attach_session_until_detached(
                 output_offset = 0;
             }
             AttachExit::OpenWorkspaces => {
-                match console::handle_open_workspaces(globals, &target, &session).await? {
+                match Box::pin(console::handle_open_workspaces(globals, &target, &session)).await? {
                     console::SwitchOutcome::Switch {
                         target: next_target,
                         session: next_session,
@@ -2547,8 +2656,47 @@ async fn attach_session_until_detached(
                         bridge.update_other_blocked_count(other_blocked_count);
                         output_offset = 0;
                     }
+                    console::SwitchOutcome::ToggleSidebar => {
+                        active_view = toggle_active_view(active_view, kind);
+                        output_offset = 0;
+                    }
                     console::SwitchOutcome::Stay => {}
                     console::SwitchOutcome::Exit => return Ok(None),
+                }
+            }
+            AttachExit::ToggleSidebar => {
+                active_view = toggle_active_view(active_view, kind);
+                output_offset = 0;
+            }
+            AttachExit::SidebarAction(action) => {
+                let environments = console::collect_switcher_environments(globals)
+                    .await
+                    .unwrap_or_default();
+                match Box::pin(console::execute_switcher_action(
+                    globals,
+                    &environments,
+                    action,
+                ))
+                .await?
+                {
+                    Some(console::SwitchOutcome::Switch {
+                        target: next_target,
+                        session: next_session,
+                        other_blocked_count,
+                    }) => {
+                        target = *next_target;
+                        session = *next_session;
+                        bridge.update_other_blocked_count(other_blocked_count);
+                        output_offset = 0;
+                    }
+                    Some(console::SwitchOutcome::ToggleSidebar) => {
+                        active_view = toggle_active_view(active_view, kind);
+                        output_offset = 0;
+                    }
+                    Some(console::SwitchOutcome::Exit) => return Ok(None),
+                    Some(console::SwitchOutcome::Stay) | None => {
+                        output_offset = 0;
+                    }
                 }
             }
             AttachExit::AttentionJump => {
@@ -2572,7 +2720,7 @@ async fn attach_session_until_detached(
             }
             AttachExit::NewEnvironment => {
                 if let Some((next_target, next_session)) =
-                    console::handle_new_environment_flow(globals).await?
+                    Box::pin(console::handle_new_environment_flow(globals)).await?
                 {
                     target = next_target;
                     session = next_session;
@@ -2816,8 +2964,15 @@ pub(crate) async fn handle_attach_command(
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         eprintln!("  {}", place.detach_hint(&session, style));
     }
-    let _ =
-        attach_environment_session(globals, target, session, AttachKind::Attach, &mut 0).await?;
+    let _ = Box::pin(attach_environment_session(
+        globals,
+        target,
+        session,
+        AttachKind::Attach,
+        args.view,
+        &mut 0,
+    ))
+    .await?;
     Ok(())
 }
 

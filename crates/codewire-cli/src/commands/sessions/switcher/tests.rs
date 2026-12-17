@@ -195,6 +195,11 @@ fn stop_session_requires_confirmation_and_new_vm_or_session_shortcuts_work() {
         switcher.handle(Key::Char('n')),
         Step::Done(SwitcherAction::NewEnvironment)
     );
+    // Shortcut `s` toggles sidebar mode.
+    assert_eq!(
+        switcher.handle(Key::Char('s')),
+        Step::Done(SwitcherAction::ToggleSidebar)
+    );
 }
 
 #[test]

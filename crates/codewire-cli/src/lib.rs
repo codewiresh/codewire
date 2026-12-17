@@ -646,11 +646,11 @@ What to do next:
     Ls(ListArgs),
     #[command(
         about = "Attach to a session in an environment",
-        long_about = "Attach to a running or exited session's terminal:\n  cw attach ENV --session SESSION\n  cw attach --session SESSION      (in the selected environment)\n  cw attach ENV                    (its only session, or a choice; scripts name --session)\n\nDetach from a running session with Ctrl-], then d; open the VM & sessions switcher with Ctrl-], then w; jump to a blocked session with Ctrl-], then a; restart an exited session with Ctrl-], then r."
+        long_about = "Attach to a running or exited session's terminal:\n  cw attach ENV --session SESSION\n  cw attach --session SESSION      (in the selected environment)\n  cw attach ENV                    (its only session, or a choice; scripts name --session)\n\nDetach from a running session with Ctrl-], then d; open the VM & sessions switcher with Ctrl-], then w; toggle sidebar mode with Ctrl-], then s; jump to a blocked session with Ctrl-], then a; restart an exited session with Ctrl-], then r."
     )]
     Attach(AttachArgs),
     #[command(about = "Open the interactive VM and sessions console")]
-    Ui,
+    Ui(UiArgs),
     #[command(
         about = "Show session output with --session, or setup logs with --setup",
         long_about = "Show a session's saved output, or how an environment was set up:\n  cw logs ENV --session SESSION [--follow]\n  cw logs --session SESSION        (in the selected environment)\n  cw logs ENV --setup [--follow]   (cloud or local VM; --follow on cloud)\n\n--setup shows provisioning, repository clones, and install/startup steps on cloud, or the bounded install/startup log (last 64 KiB) and exit status on a local VM.\n\nWithout --session or --setup, an interactive call selects the environment's only session or offers a choice; scripts must name one."
@@ -1152,9 +1152,14 @@ where
         Command::Tailscale(args) => Box::pin(handle_tailscale(&globals, *args)).await,
         Command::Attach(args) => {
             let globals = globals.with_org(args.org.clone());
-            handle_attach_command(&globals, args).await
+            Box::pin(handle_attach_command(&globals, args)).await
         }
-        Command::Ui => commands::sessions::handle_console_command(&globals).await,
+        Command::Ui(args) => {
+            Box::pin(commands::sessions::handle_console_command(
+                &globals, args.view,
+            ))
+            .await
+        }
         Command::Exec(args) => {
             let globals = globals.with_org(args.org.clone());
             if Box::pin(commands::mesh_peer::try_handle_sandbox_exec(

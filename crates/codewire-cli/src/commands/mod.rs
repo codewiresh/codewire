@@ -2146,6 +2146,24 @@ pub(crate) struct AttachArgs {
         help = "Session name or ID; without ENV, in the selected environment"
     )]
     pub(crate) session: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        help = "Layout mode: auto (sidebar on wide terminals), screen (full-screen), or sidebar"
+    )]
+    pub(crate) view: Option<osc_bridge::ViewMode>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct UiArgs {
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        help = "Layout mode: auto (sidebar on wide terminals), screen (full-screen), or sidebar"
+    )]
+    pub(crate) view: Option<osc_bridge::ViewMode>,
 }
 
 #[derive(Debug, Args)]

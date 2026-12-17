@@ -11,7 +11,7 @@ use crate::terminal_attach::{SessionScreen, WindowSizeWatch};
 impl AttachExit {
     /// Whether the next attachment resumes this session's output where this
     /// one stopped, so the program's screen stays this terminal's.
-    pub(super) fn resumes_session(self) -> bool {
+    pub(super) fn resumes_session(&self) -> bool {
         matches!(
             self,
             Self::StreamEnded { .. } | Self::StreamInterrupted { .. } | Self::TailnetBack { .. }
