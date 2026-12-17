@@ -190,7 +190,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
     let rows = sqlx::query(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
-                  assistant_channels_enabled, tailscale_enabled, artifacts_enabled,
+                  assistant_channels_enabled, artifacts_enabled,
                   rex_hub_enabled
            FROM organizations
            ORDER BY name ASC"#,
@@ -221,7 +221,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             assistant_channels: r
                 .try_get("assistant_channels_enabled")
                 .map_err(AppError::from)?,
-            tailscale: r.try_get("tailscale_enabled").map_err(AppError::from)?,
+            tailscale: true,
             artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
         });
@@ -1146,56 +1146,21 @@ pub(crate) async fn set_organization_assistant_channels_core(
     Ok(previous)
 }
 
-/// Updates the organization managed Tailscale switch and its audit entry in one transaction (#5741).
-pub(crate) async fn set_organization_tailscale_core(
-    pool: &sqlx::PgPool,
-    actor_user_id: &str,
-    organization_id: &str,
-    tailscale: bool,
-) -> AppResult<bool> {
-    let failure = |action: &'static str| {
-        move |error| {
-            tracing::error!(error = %error, action, "admin: organization tailscale");
-            AppError::InternalMsg("failed to update the organization's Tailscale setting".into())
-        }
-    };
-    let mut transaction = pool.begin().await.map_err(failure("start the update"))?;
-    let previous: Option<bool> =
-        sqlx::query_scalar("SELECT tailscale_enabled FROM organizations WHERE id = $1 FOR UPDATE")
-            .bind(organization_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(failure("read the organization"))?;
-    let previous = previous.ok_or_else(|| AppError::NotFound("organization not found".into()))?;
-    if previous == tailscale {
-        return Ok(previous);
+/// Per-organization managed Tailscale gating is retired (#8130); managed
+/// Tailscale is enabled for all organizations.
+pub(crate) fn set_organization_tailscale_retired(
+    actor: &codewire_server_core::auth::AuthUser,
+) -> AppError {
+    if let Err(error) = actor.require_global_admin() {
+        return error;
     }
-    sqlx::query(
-        "UPDATE organizations SET tailscale_enabled = $2, updated_at = NOW() WHERE id = $1",
-    )
-    .bind(organization_id)
-    .bind(tailscale)
-    .execute(&mut *transaction)
-    .await
-    .map_err(failure("update the organization"))?;
-    sqlx::query(
-        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
-           VALUES (gen_random_uuid()::text, NOW(), 'admin.organization.tailscale_set', $1, $2, 'warn')"#,
-    )
-    .bind(actor_user_id)
-    .bind(serde_json::json!({
-        "organization_id": organization_id,
-        "previous": previous,
-        "tailscale": tailscale,
-    }))
-    .execute(&mut *transaction)
-    .await
-    .map_err(failure("record the audit entry"))?;
-    transaction
-        .commit()
-        .await
-        .map_err(failure("commit the update"))?;
-    Ok(previous)
+    AppError::Coded {
+        status: axum::http::StatusCode::PRECONDITION_FAILED,
+        code: "tailscale_org_toggle_retired",
+        detail: "per-organization managed Tailscale gating has been retired; managed Tailscale is \
+                 enabled for all organizations"
+            .into(),
+    }
 }
 
 /// Updates the organization Artifacts switch and its audit entry in one transaction (#8074).
@@ -1628,12 +1593,11 @@ pub(crate) async fn get_organization_overview_core(
         bool,
         bool,
         bool,
-        bool,
     );
     let organization: Option<OrganizationRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
                   dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
-                  assistant_channels_enabled, tailscale_enabled, artifacts_enabled,
+                  assistant_channels_enabled, artifacts_enabled,
                   rex_hub_enabled
            FROM organizations WHERE id = $1"#,
     )
@@ -1654,7 +1618,6 @@ pub(crate) async fn get_organization_overview_core(
         automations,
         gvisor_environments,
         assistant_channels,
-        tailscale,
         artifacts,
         rex_hub,
     )) = organization
@@ -1755,7 +1718,7 @@ pub(crate) async fn get_organization_overview_core(
         automations,
         gvisor_environments,
         assistant_channels,
-        tailscale,
+        tailscale: true,
         artifacts,
         rex_hub,
         members,

@@ -155,9 +155,6 @@ pub(super) async fn list_page(
             Ok(context) => context,
             Err(response) => return response,
         };
-    if !organization.tailscale {
-        return error_page(WebError::NotFound);
-    }
     let (unavailable, list) = match tailscale_connect::list(&state, cookie, &organization.id).await
     {
         Ok(list) => (false, list),
@@ -202,9 +199,6 @@ pub(super) async fn create(
             Ok(context) => context,
             Err(response) => return response,
         };
-    if !organization.tailscale {
-        return error_page(WebError::NotFound);
-    }
     let provider = if form.provider == "headscale" {
         TailscaleProvider::Headscale
     } else {
@@ -288,9 +282,6 @@ pub(super) async fn delete(
             Ok(context) => context,
             Err(response) => return response,
         };
-    if !organization.tailscale {
-        return error_page(WebError::NotFound);
-    }
     match tailscale_connect::delete(&state, cookie, &organization.id, &form.connection_id).await {
         Ok(()) => mutation_redirect(path, "connection-deleted", "", &headers),
         Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
@@ -356,9 +347,6 @@ pub(super) async fn update_sandbox(
         "disconnect" => UpdateEnvironmentTailscaleAction::Disconnect,
         _ => return mutation_redirect(path, "", "tailscale-change-failed", &headers),
     };
-    if !organization.tailscale && action != UpdateEnvironmentTailscaleAction::Disconnect {
-        return error_page(WebError::NotFound);
-    }
     match tailscale_connect::update_sandbox(
         &state,
         cookie,
@@ -529,8 +517,9 @@ mod tests {
     }
 
     #[test]
-    fn settings_navigation_hides_tailscale_when_org_not_opted_in() {
-        let org = synthetic_org(true);
+    fn settings_navigation_always_shows_tailscale_for_standard_organizations() {
+        let mut org = synthetic_org(true);
+        org.tailscale = false;
         let view = DashboardView {
             has_selected_organization: true,
             selected_organization_name: org.name.clone(),
@@ -556,11 +545,11 @@ mod tests {
         }
         .render()
         .expect("render settings navigation");
-        assert!(!html.contains("href=\"/example-org/tailscale/\""));
+        assert!(html.contains("href=\"/example-org/tailscale/\""));
     }
 
     #[test]
-    fn sandbox_settings_allows_only_disconnect_when_org_flag_is_off_on_connected_sandbox() {
+    fn sandbox_settings_exposes_all_tailscale_controls_for_standard_organizations() {
         let mut org = synthetic_org(true);
         org.tailscale = false;
         let connected = EnvironmentTailscaleView {
@@ -598,11 +587,11 @@ mod tests {
             csrf_token: "synthetic-csrf",
         }
         .render()
-        .expect("render sandbox settings for connected sandbox with org flag off");
+        .expect("render sandbox settings for standard organization");
         assert!(html.contains("data-workspace-detail-open=\"tailscale\""));
         assert!(html.contains("name=\"action\" value=\"disconnect\""));
-        assert!(!html.contains("name=\"action\" value=\"reauthenticate\""));
-        assert!(!html.contains("name=\"action\" value=\"interactive\""));
-        assert!(!html.contains("Manage org connections"));
+        assert!(html.contains("name=\"action\" value=\"reauthenticate\""));
+        assert!(html.contains("name=\"action\" value=\"interactive\""));
+        assert!(html.contains("Manage org connections"));
     }
 }

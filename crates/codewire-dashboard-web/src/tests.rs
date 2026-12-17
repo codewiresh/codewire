@@ -1145,7 +1145,6 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         agent_chat: false,
         automations: false,
         gvisor_environments: false,
-        tailscale: false,
         assistant_channels: false,
         artifacts: false,
         rex_hub: false,

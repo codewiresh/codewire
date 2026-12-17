@@ -552,22 +552,12 @@ impl AdminService for AdminConnectService {
     ) -> ServiceResult<SetOrganizationTailscaleResponse> {
         let actor = auth_user(&ctx)?.clone();
         let request = request.view();
-        let organization_id = required_organization_id(request.organization_id)
+        let _organization_id = required_organization_id(request.organization_id)
             .map_err(|error| rpc_app_error(&error, &ctx))?;
-        let previous = admin::set_organization_tailscale_core(
-            &self.state.pool,
-            &actor.user_id,
-            organization_id,
-            request.tailscale,
-        )
-        .await
-        .map_err(|error| rpc_app_error(&error, &ctx))?;
-        connectrpc::Response::ok(SetOrganizationTailscaleResponse {
-            organization_id: organization_id.to_owned(),
-            tailscale: request.tailscale,
-            previous_tailscale: previous,
-            ..Default::default()
-        })
+        Err(rpc_app_error(
+            &admin::set_organization_tailscale_retired(&actor),
+            &ctx,
+        ))
     }
 
     async fn set_organization_artifacts(

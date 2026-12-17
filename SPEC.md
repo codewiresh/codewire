@@ -2132,23 +2132,16 @@ Observed on Dev against a Headscale tailnet, including the hosted refusal log;
 `cw network connect` while joined, tailscale.com and Production are not yet
 observed (`docs/journeys/own-tailnet.md`).
 
-Target, not yet shipped (#5741): **managed Tailscale client setup via OIDC
-Workload Identity Federation.** Managed Tailscale is gated per organization by
-`organizations.tailscale_enabled` (default `false`), toggled by a global
-administrator on `/admin/organizations/<id>/` via
-`AdminService.SetOrganizationTailscale` (audited as
-`admin.organization.tailscale_set`). While off for an organization, the
-dashboard hides `Organization → Tailscale` (returning 404 on direct visits) and
-the `Tailscale` secondary screen in Create Sandbox (and in Edit Sandbox unless
-the Sandbox already has an active Tailscale attachment), and orchestration
-refuses `ListTailscaleConnections`, `CreateTailscaleConnection`,
-`DeleteTailscaleConnection`, `CreateEnvironment` with `tailscale`, and
-`UpdateEnvironmentTailscale` (connect, interactive, or re-authenticate) with
-`failed_precondition` (`tailscale_not_enabled`). Disabling the opt-in leaves
-existing connected Sandboxes running and still permits disconnecting them. Once
-enabled for an organization, an organization admin may configure named
-Tailscale or Headscale connections under `Organization → Tailscale` without
-storing any long-lived Tailscale OAuth secret or static auth key in Codewire:
+**Managed Tailscale client setup via OIDC Workload Identity Federation**
+(#5741, #8130). Managed Tailscale is enabled for all organizations in Dev and
+Production with no per-organization gating. `Organization.tailscale` always
+returns `true`, and `AdminService.SetOrganizationTailscale` is retired
+(`failed_precondition` / `tailscale_org_toggle_retired`). Every organization
+shows `Organization → Tailscale` in Settings and the `Tailscale` secondary
+screen in Create Sandbox and Edit Sandbox. An organization admin may configure
+named Tailscale or Headscale connections under `Organization → Tailscale`
+without storing any long-lived Tailscale OAuth secret or static auth key in
+Codewire:
 - **Zero-secret OIDC Workload Identity Federation (primary).** Each federated
   connection stores only public metadata: connection name, provider
   (`tailscale` or `headscale`), optional `https://` control server URL (omitted

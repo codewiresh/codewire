@@ -71,13 +71,9 @@ pub(super) async fn fragment(
     let (policy_list, tailscale_list, identity_groups, editor) = tokio::join!(
         network_policies_connect::list(&state, cookie.clone(), &organization.id),
         async {
-            if organization.tailscale {
-                crate::tailscale_connect::list(&state, cookie.clone(), &organization.id)
-                    .await
-                    .ok()
-            } else {
-                None
-            }
+            crate::tailscale_connect::list(&state, cookie.clone(), &organization.id)
+                .await
+                .ok()
         },
         async {
             crate::sandbox_identity_connect::get_groups(
@@ -673,42 +669,15 @@ mod tests {
                 at("id=\"sandbox-ports-content\""),
             ];
             assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
-            assert!(!html.contains("data-workspace-detail-open=\"tailscale\""));
-            assert!(!html.contains("data-workspace-detail=\"tailscale\""));
+            assert!(html.contains("data-workspace-detail-open=\"tailscale\""));
+            assert!(html.contains("data-workspace-detail=\"tailscale\" hidden"));
             assert_eq!(
                 html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
                     .count(),
-                4
+                5
             );
             assert!(html.contains("data-workspace-ports-summary>Loading preview ports…</span>"));
         }
-
-        let mut opted_in = organization;
-        opted_in.tailscale = true;
-        let html = SandboxSettingsTemplate {
-            organization: &opted_in,
-            environment_id: ENV_ID,
-            environment_resources: "2 vCPU · 4 GiB · 20 GiB",
-            editor: None,
-            visibility: "private",
-            can_edit_visibility: true,
-            has_personal_sources: false,
-            network_selection: "hosted-default",
-            network_policies: None,
-            tailscale: None,
-            tailscale_connections: None,
-            identity_groups: None,
-            csrf_token: CSRF,
-        }
-        .render()
-        .expect("opted-in sandbox settings template");
-        assert!(html.contains("data-workspace-detail-open=\"tailscale\""));
-        assert!(html.contains("data-workspace-detail=\"tailscale\" hidden"));
-        assert_eq!(
-            html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
-                .count(),
-            5
-        );
     }
 
     #[tokio::test]

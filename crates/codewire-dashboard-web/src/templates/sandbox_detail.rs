@@ -170,7 +170,7 @@ impl SandboxSettingsTemplate<'_> {
     }
 
     pub(crate) fn show_tailscale(&self) -> bool {
-        self.organization.tailscale || self.tailscale.is_some_and(|ts| ts.is_active())
+        true
     }
 
     pub(crate) fn identity_groups_summary(&self) -> String {

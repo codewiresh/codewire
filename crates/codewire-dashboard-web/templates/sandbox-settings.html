@@ -151,13 +151,11 @@
     {% endif %}
     {% if !ts.error_message.is_empty() && ts.status == "error" %}<p class="cw-field-error" role="alert">{{ ts.error_message }}</p>{% endif %}
     <div class="cw-edit-ts-actions">
-      {% if organization.tailscale %}
       <form method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/tailscale">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <input type="hidden" name="action" value="reauthenticate">
         <button class="cw-button cw-button--outline cw-button--small" type="submit">Re-authenticate</button>
       </form>
-      {% endif %}
       <form method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/tailscale">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <input type="hidden" name="action" value="disconnect">
@@ -167,7 +165,6 @@
   </div>
   {% endif %}
   {% endif %}
-  {% if organization.tailscale %}
   {% if let Some(ts_list) = tailscale_connections %}
   {% if !ts_list.connections.is_empty() %}
   <ul class="cw-ts-option-list" aria-label="Organization Tailscale connections">
@@ -204,7 +201,6 @@
       <a class="cw-text-action" href="/{{ organization.slug }}/tailscale/">Manage org connections</a>
     </div>
   </form>
-  {% endif %}
 </section>
 {% endif %}
 {% if organization.assistant_channels %}

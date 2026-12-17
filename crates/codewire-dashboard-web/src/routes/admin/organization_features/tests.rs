@@ -28,8 +28,6 @@ fn submission(
         gvisor_environments: None,
         assistant_channels_was: None,
         assistant_channels: None,
-        tailscale_was: None,
-        tailscale: None,
         artifacts_was: None,
         artifacts: None,
         rex_hub_was: None,
@@ -71,18 +69,6 @@ fn assistant_channels_has_its_own_switch() {
     form.assistant_channels_was = Some(true);
     form.assistant_channels = None;
     assert_eq!(changes(&form), [(Feature::AssistantChannels, false)]);
-}
-
-#[test]
-fn tailscale_has_its_own_switch() {
-    let mut form = submission((None, false), (None, false), (Some(true), true));
-    form.tailscale_was = Some(false);
-    form.tailscale = Some("on".into());
-    assert_eq!(changes(&form), [(Feature::Tailscale, true)]);
-
-    form.tailscale_was = Some(true);
-    form.tailscale = None;
-    assert_eq!(changes(&form), [(Feature::Tailscale, false)]);
 }
 
 #[test]
@@ -135,6 +121,7 @@ async fn legacy_systemd_form_fields_are_ignored_on_submit() {
     let body = "_csrf=c&organization_id=org_a&organization_slug=a\
         &confidential_was=true&confidential=on\
         &systemd_was=true&systemd=on\
+        &tailscale_was=false&tailscale=on\
         &dedicated_cpu_was=false&dedicated_cpu=on\
         &agent_chat_was=false\
         &automations_was=false";

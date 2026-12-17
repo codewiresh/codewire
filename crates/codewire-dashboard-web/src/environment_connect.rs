@@ -453,7 +453,6 @@ pub(crate) async fn create_options(
     state: &AppState,
     cookie: HeaderValue,
     org_id: &str,
-    tailscale_enabled: bool,
 ) -> Result<EnvironmentCreateOptions, ConnectError> {
     let setup_client = EnvironmentSetupServiceClient::new(
         transport(state, cookie.clone()),
@@ -491,13 +490,9 @@ pub(crate) async fn create_options(
                 .unwrap_or_default()
         },
         async move {
-            if tailscale_enabled {
-                crate::tailscale_connect::list(state, tailscale_cookie, org_id)
-                    .await
-                    .ok()
-            } else {
-                None
-            }
+            crate::tailscale_connect::list(state, tailscale_cookie, org_id)
+                .await
+                .ok()
         },
         async move {
             crate::snapshot_connect::list_snapshots(state, snapshot_cookie, org_id)

@@ -434,7 +434,6 @@ impl EnvironmentSubmission {
             confidential_available: false,
             show_confidential_controls: false,
             gvisor_available: false,
-            tailscale_available: false,
             preview_base_domain: String::new(),
             github_install_url: String::new(),
             app_ports: app_port_rows(&input.app_ports),
@@ -675,12 +674,7 @@ impl EnvironmentSubmission {
                 request.network_access = access.into();
             }
         }
-        request.tailscale = if form.tailscale_available {
-            self.tailscale_selection_proto()
-        } else {
-            None
-        }
-        .into();
+        request.tailscale = self.tailscale_selection_proto().into();
         request.visibility = match self.visibility.trim() {
             "organization" => codewire_proto::codewire::v1::EnvironmentVisibility::Organization,
             _ => codewire_proto::codewire::v1::EnvironmentVisibility::Private,
@@ -992,7 +986,6 @@ async fn render_page(
         form.github_install_url =
             super::credentials::github_app_installation_url(&state.github_app_slug);
         form.gvisor_available = organization.gvisor_environments;
-        form.tailscale_available = organization.tailscale;
         EnvironmentsPageView {
             environments: Vec::new(),
             environments_loading: true,
@@ -1225,19 +1218,12 @@ pub(super) async fn create_options_fragment(
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
-    form.tailscale_available = organization.tailscale;
     if !form.account_locked {
-        let options = match environment_connect::create_options(
-            &state,
-            cookie,
-            &organization.id,
-            organization.tailscale,
-        )
-        .await
-        {
-            Ok(options) => options,
-            Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
-        };
+        let options =
+            match environment_connect::create_options(&state, cookie, &organization.id).await {
+                Ok(options) => options,
+                Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
+            };
         hydrate_options(&mut form, options);
     }
     form.show_confidential_controls =
@@ -1289,22 +1275,15 @@ pub(super) async fn create(
             StatusCode::UNPROCESSABLE_ENTITY,
         );
     }
-    let options = match environment_connect::create_options(
-        &state,
-        cookie.clone(),
-        &organization.id,
-        organization.tailscale,
-    )
-    .await
-    {
-        Ok(options) => options,
-        Err(error) => return connect_page_error(error, &environments_path(&slug), &headers),
-    };
+    let options =
+        match environment_connect::create_options(&state, cookie.clone(), &organization.id).await {
+            Ok(options) => options,
+            Err(error) => return connect_page_error(error, &environments_path(&slug), &headers),
+        };
     submission.apply_selected_preset_defaults(&options);
     let mut form = submission.form_view(submission.csrf.clone());
     hydrate_options(&mut form, options);
     form.gvisor_available = organization.gvisor_environments;
-    form.tailscale_available = organization.tailscale;
     if submission.save_preset {
         let Some(draft) = submission.validate_and_draft_preset(&organization.id, &mut form) else {
             return render_create_action_page(
@@ -1448,7 +1427,6 @@ async fn save_create_preset(
                 state,
                 cookie,
                 &organization.id,
-                organization.tailscale,
             )
             .await
             {
@@ -2287,12 +2265,7 @@ async fn build_page(
         );
     }
     let (options, ()) = tokio::join!(
-        environment_connect::create_options(
-            state,
-            cookie.clone(),
-            &organization.id,
-            organization.tailscale,
-        ),
+        environment_connect::create_options(state, cookie.clone(), &organization.id,),
         environment_connect::mark_credential_attention(state, cookie.clone(), &mut environments),
     );
     hydrate_options(&mut form, options?);
@@ -2343,7 +2316,6 @@ async fn build_page(
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
-    form.tailscale_available = organization.tailscale;
     let port_panel = if valid_identifier(&query.ports) {
         environments
             .iter()
@@ -2522,7 +2494,6 @@ fn render_create_action_page(
     form.github_install_url =
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
-    form.tailscale_available = organization.tailscale;
     let page = EnvironmentsPageView {
         environments: Vec::new(),
         environments_loading: true,
@@ -2661,7 +2632,6 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         confidential_available: false,
         show_confidential_controls: false,
         gvisor_available: false,
-        tailscale_available: false,
         preview_base_domain: String::new(),
         github_install_url: String::new(),
         app_ports: Vec::new(),

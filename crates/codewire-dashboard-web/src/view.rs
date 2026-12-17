@@ -2840,7 +2840,6 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) confidential_available: bool,
     pub(crate) show_confidential_controls: bool,
     pub(crate) gvisor_available: bool,
-    pub(crate) tailscale_available: bool,
     pub(crate) preview_base_domain: String,
     pub(crate) github_install_url: String,
     pub(crate) app_ports: Vec<EnvironmentAppPortFormRow>,

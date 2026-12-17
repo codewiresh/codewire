@@ -472,25 +472,6 @@ async fn require_org_admin(pool: &PgPool, user: &AuthUser, org_id: &str) -> AppR
     ))
 }
 
-async fn require_org_tailscale_enabled<'e, E>(executor: E, org_id: &str) -> AppResult<()>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    let enabled: Option<bool> =
-        sqlx::query_scalar("SELECT tailscale_enabled FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_optional(executor)
-            .await?;
-    match enabled {
-        Some(true) => Ok(()),
-        _ => Err(coded(
-            StatusCode::PRECONDITION_FAILED,
-            "tailscale_not_enabled",
-            "managed Tailscale is not enabled for this organization",
-        )),
-    }
-}
-
 #[derive(sqlx::FromRow)]
 struct ConnectionRow {
     id: String,
@@ -546,7 +527,6 @@ pub async fn create_connection(
     input: CreateTailscaleConnectionInput,
 ) -> AppResult<TailscaleConnectionView> {
     require_org_admin(pool, user, org_id).await?;
-    require_org_tailscale_enabled(pool, org_id).await?;
     let name = validate_name(&input.name)?;
     let control_url = match input.provider {
         TailscaleProvider::Tailscale => {
@@ -699,7 +679,6 @@ pub async fn list_connections(
     org_id: &str,
 ) -> AppResult<Vec<TailscaleConnectionView>> {
     member_role(pool, user, org_id).await?;
-    require_org_tailscale_enabled(pool, org_id).await?;
     let rows: Vec<ConnectionRow> = sqlx::query_as(
         r#"SELECT c.id, c.org_id, c.name, c.provider, c.control_url, c.auth_mode,
                   c.client_id, c.audience, c.tag, c.required_group, c.accept_routes,
@@ -732,7 +711,6 @@ pub async fn delete_connection(
     connection_id: &str,
 ) -> AppResult<()> {
     require_org_admin(pool, user, org_id).await?;
-    require_org_tailscale_enabled(pool, org_id).await?;
     if connection_id.trim().is_empty() {
         return Err(validation("/connection_id", "is required"));
     }
@@ -787,7 +765,6 @@ pub async fn attach_on_create(
     environment_id: &str,
     selection: &CreateEnvironmentTailscaleInput,
 ) -> AppResult<()> {
-    require_org_tailscale_enabled(&mut *tx, org_id).await?;
     match selection {
         CreateEnvironmentTailscaleInput::Connection { connection_id } => {
             let conn = load_connection_in(tx, org_id, connection_id).await?;
@@ -912,10 +889,6 @@ pub async fn update_environment_tailscale(
             "tailscale_unsupported_on_host",
             "managed Tailscale is available only on hosted Sandboxes",
         ));
-    }
-
-    if !matches!(input, UpdateEnvironmentTailscaleInput::Disconnect) {
-        require_org_tailscale_enabled(&mut *tx, org_id).await?;
     }
 
     match input {

@@ -322,54 +322,31 @@ observed: tailscale.com live OIDC WIF sign-in and Production.
     - Clean logout, Sandbox removal, and Mesh deletion left zero nodes in the
       control server.
 
-## `own-tailnet-org-opt-in`: gate managed Tailscale per organization (default off)
+## `own-tailnet-all-orgs-enabled`: managed Tailscale enabled for all organizations (#8130)
 
 - **Driving it:**
-  1. For a newly created or un-enabled organization, open Settings and Create
-     Sandbox in the dashboard, and call `ListTailscaleConnections` /
-     `CreateTailscaleConnection` / `CreateEnvironment` with `tailscale`.
-  2. As a global administrator, open `/admin/organizations/<id>/`, check
-     `Tailscale`, and save.
-  3. Repeat step 1, then disable `Tailscale` again while a Sandbox is already
-     connected and test disconnecting it.
+  1. For a newly created or standard organization (without any global admin
+     opt-in), open Settings, Create Sandbox, and Edit Sandbox in the dashboard.
+  2. Call `ListTailscaleConnections`, `CreateTailscaleConnection`,
+     `CreateEnvironment` with `tailscale`, `UpdateEnvironmentTailscale`, and
+     `cw tailscale connections` / `cw tailscale connect` / `cw tailscale disconnect`.
+  3. Open `/admin/organizations/<id>/` as a global administrator and call
+     `AdminService.SetOrganizationTailscale`.
 - **Proof:**
-  - While `tailscale_enabled` is `false`, `Organization → Tailscale` is hidden
-    from navigation (direct `/{slug}/tailscale/` returns 404), the `Tailscale`
-    secondary screen is hidden in Create Sandbox, and orchestration refuses
-    Tailscale connection CRUD and new Sandbox attachments with
-    `failed_precondition` (`tailscale_not_enabled`).
-  - Enabling `Tailscale` via `AdminService.SetOrganizationTailscale` records an
-    `admin.organization.tailscale_set` audit entry and reveals the dashboard
-    surfaces and RPCs for that organization.
-  - Disabling `Tailscale` leaves existing connected Sandboxes untouched and
-    still allows disconnecting them cleanly, while refusing new attachments.
-- **Observed:** 2026-12-08 on Dev, services from source `77066b9dfb`, using a
-  synthetic Dev org and synthetic global-admin/owner/member accounts (all
-  cleaned up afterwards):
-  - While `tailscale_enabled` was `false`, `Organization → Tailscale` was
-    hidden from Settings nav, direct `/{slug}/tailscale/` returned HTTP 404,
-    the `Tailscale` drill-in was hidden in Create Sandbox, and
-    `ListTailscaleConnections`, `CreateTailscaleConnection`, and
-    `CreateEnvironment` (with `tailscale`) all returned `failed_precondition`
-    (`TAILSCALE_NOT_ENABLED`).
-  - Enabling `Tailscale` via `/admin/organizations/<id>/` and
-    `AdminService.SetOrganizationTailscale` updated `organizations.tailscale_enabled`
-    to `true`, recorded `admin.organization.tailscale_set` in `audit_logs`, and
-    revealed the Settings nav link, `/{slug}/tailscale/` (with vertical
-    `01`/`02`/`03` steps and copyable OIDC Issuer URL and Subject pattern), and
-    Create Sandbox `Tailscale` secondary screen (with vertically centered Back
-    button + title and `locked`-policy warning).
-  - Disabling `Tailscale` while a Sandbox was already connected left the
-    connected Sandbox untouched, refused a new `UpdateEnvironmentTailscale`
-    connect with `failed_precondition` (`TAILSCALE_NOT_ENABLED`), and still
-    allowed `Disconnect` cleanly over SSE.
-  - **Bug found on `77066b9dfb` (fixed in #7398, observed fixed 2026-12-08 on
-    Dev source `254bd9f764`):** `GetOrganizationOverviewResponse` in
-    `crates/codewire-orchestration/src/connect/admin.rs` previously omitted
-    `tailscale: value.tailscale`. Re-walked on `254bd9f764` in headless
-    Chromium against `/admin/organizations/<id>/`: initial checkbox read
-    `false`, enabling + full reload read `true`, disabling + full reload read
-    `false`, and re-enabling + full reload read `true`.
+  - Every organization reports `tailscale = true` and shows
+    `Organization → Tailscale` in Settings navigation (direct `/{slug}/tailscale/`
+    returns HTTP 200), the `Tailscale` secondary screen in Create Sandbox, and
+    the `Tailscale` section in Edit Sandbox.
+  - Orchestration accepts Tailscale connection CRUD and Sandbox
+    connect/interactive/reauthenticate/disconnect for any organization without
+    requiring global admin opt-in.
+  - `/admin/organizations/<id>/` no longer displays a per-organization
+    `Tailscale` feature toggle, and `AdminService.SetOrganizationTailscale`
+    returns `failed_precondition` (`tailscale_org_toggle_retired`).
+- **Observed:** not yet observed on Dev or Production (unit, database, and
+  dashboard SSR tests cover the un-gated behavior; historical per-org opt-in
+  was observed 2026-12-08 on Dev source `77066b9dfb` / `254bd9f764` before
+  #8130 retired per-org gating).
 
 ## `own-tailnet-org-connection`: add an organization Tailscale or Headscale WIF connection
 
