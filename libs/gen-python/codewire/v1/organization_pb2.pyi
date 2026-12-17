@@ -57,7 +57,7 @@ ORGANIZATION_DELETION_STATE_DELETING: OrganizationDeletionState
 ORGANIZATION_DELETION_STATE_DELETE_FAILED: OrganizationDeletionState
 
 class Organization(_message.Message):
-    __slots__ = ("id", "name", "slug", "created_by", "created_at", "updated_at", "deletion_state", "deletion_operation_id", "deletion_failure_code", "agent_chat", "automations", "cloud_activation_pending", "gvisor_environments", "assistant_channels", "tailscale")
+    __slots__ = ("id", "name", "slug", "created_by", "created_at", "updated_at", "deletion_state", "deletion_operation_id", "deletion_failure_code", "agent_chat", "automations", "cloud_activation_pending", "gvisor_environments", "assistant_channels", "tailscale", "artifacts")
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     SLUG_FIELD_NUMBER: _ClassVar[int]
@@ -73,6 +73,7 @@ class Organization(_message.Message):
     GVISOR_ENVIRONMENTS_FIELD_NUMBER: _ClassVar[int]
     ASSISTANT_CHANNELS_FIELD_NUMBER: _ClassVar[int]
     TAILSCALE_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACTS_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     slug: str
@@ -88,7 +89,8 @@ class Organization(_message.Message):
     gvisor_environments: bool
     assistant_channels: bool
     tailscale: bool
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_state: _Optional[_Union[OrganizationDeletionState, str]] = ..., deletion_operation_id: _Optional[str] = ..., deletion_failure_code: _Optional[str] = ..., agent_chat: bool = ..., automations: bool = ..., cloud_activation_pending: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ...) -> None: ...
+    artifacts: bool
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_by: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_state: _Optional[_Union[OrganizationDeletionState, str]] = ..., deletion_operation_id: _Optional[str] = ..., deletion_failure_code: _Optional[str] = ..., agent_chat: bool = ..., automations: bool = ..., cloud_activation_pending: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ..., artifacts: bool = ...) -> None: ...
 
 class OrganizationMembership(_message.Message):
     __slots__ = ("organization", "role", "assignments", "billing_plan", "billing_status", "trial_ends_at", "joined_at", "only_owner")

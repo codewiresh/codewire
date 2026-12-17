@@ -30,6 +30,8 @@ fn submission(
         assistant_channels: None,
         tailscale_was: None,
         tailscale: None,
+        artifacts_was: None,
+        artifacts: None,
     }
 }
 
@@ -79,6 +81,18 @@ fn tailscale_has_its_own_switch() {
     form.tailscale_was = Some(true);
     form.tailscale = None;
     assert_eq!(changes(&form), [(Feature::Tailscale, false)]);
+}
+
+#[test]
+fn artifacts_has_its_own_switch() {
+    let mut form = submission((None, false), (None, false), (Some(true), true));
+    form.artifacts_was = Some(false);
+    form.artifacts = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::Artifacts, true)]);
+
+    form.artifacts_was = Some(true);
+    form.artifacts = None;
+    assert_eq!(changes(&form), [(Feature::Artifacts, false)]);
 }
 
 #[test]

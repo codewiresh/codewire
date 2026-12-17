@@ -1547,6 +1547,12 @@ database_lane_orchestration_admin() {
       'api::admin::tailscale_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "admin organization Artifacts opt-in matrix" admin-organization-artifacts \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::admin::artifacts_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization Automations matrix" organization-automations \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

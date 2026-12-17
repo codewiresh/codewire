@@ -153,6 +153,13 @@ service AdminService {
   rpc SetOrganizationTailscale(SetOrganizationTailscaleRequest)
       returns (SetOrganizationTailscaleResponse);
 
+  // SetOrganizationArtifacts enables or disables Codewire Artifacts for one
+  // organization and writes an audit entry when that value changes (#8074).
+  // Disabling closes access to existing links while preserving published
+  // versions for re-enable.
+  rpc SetOrganizationArtifacts(SetOrganizationArtifactsRequest)
+      returns (SetOrganizationArtifactsResponse);
+
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
   // the deployment's default runtime profile for all organizations. Returns all
@@ -286,6 +293,7 @@ message Organization {
   bool gvisor_environments = 10;
   bool assistant_channels = 11;
   bool tailscale = 12;
+  bool artifacts = 13;
 }
 
 message ListOrganizationsRequest {}
@@ -739,6 +747,17 @@ message SetOrganizationTailscaleResponse {
   string organization_id = 1;
   bool tailscale = 2;
   bool previous_tailscale = 3;
+}
+
+message SetOrganizationArtifactsRequest {
+  string organization_id = 1;
+  bool artifacts = 2;
+}
+
+message SetOrganizationArtifactsResponse {
+  string organization_id = 1;
+  bool artifacts = 2;
+  bool previous_artifacts = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

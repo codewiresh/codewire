@@ -1140,6 +1140,7 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         gvisor_environments: false,
         tailscale: false,
         assistant_channels: false,
+        artifacts: false,
         rate_card: "Discounted".into(),
         rate_cards: crate::admin_connect::RATE_CARDS
             .iter()

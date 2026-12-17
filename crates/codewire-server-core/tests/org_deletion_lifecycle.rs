@@ -2060,6 +2060,10 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
         vec![
             "admin_invoice_credits:cascade",
             "api_keys:no_action",
+            // Organization artifacts and their immutable version rows go with
+            // their organization (0135, #8074).
+            "artifact_versions:cascade",
+            "artifacts:cascade",
             // Organization automations and their run history go with their
             // organization (0073, #6750).
             "automation_runs:cascade",

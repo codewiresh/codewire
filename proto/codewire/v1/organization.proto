@@ -119,6 +119,8 @@ message Organization {
   // Whether this organization has access to managed Tailscale connections and
   // Sandbox attachments (#5741).
   bool tailscale = 15;
+  // Whether this organization has access to Codewire Artifacts (#8074).
+  bool artifacts = 16;
 }
 
 message OrganizationMembership {

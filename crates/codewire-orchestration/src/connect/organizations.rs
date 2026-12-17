@@ -490,6 +490,7 @@ fn proto_membership(membership: OrgWithRole) -> AppResult<OrganizationMembership
         gvisor_environments: membership.gvisor_environments,
         assistant_channels: membership.assistant_channels,
         tailscale: membership.tailscale,
+        artifacts: membership.artifacts,
         ..Default::default()
     };
     let trial_ends_at = membership
@@ -541,6 +542,7 @@ fn proto_organization_with_members(
         gvisor_environments: organization.gvisor_environments,
         assistant_channels: organization.assistant_channels,
         tailscale: organization.tailscale,
+        artifacts: organization.artifacts,
         ..Default::default()
     };
     Ok(GetOrganizationResponse {
@@ -687,6 +689,7 @@ mod tests {
             gvisor_environments: false,
             assistant_channels: false,
             tailscale: false,
+            artifacts: false,
         })
         .unwrap();
         let json = serde_json::to_value(response).unwrap();

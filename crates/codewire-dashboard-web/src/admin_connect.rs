@@ -11,13 +11,13 @@ use codewire_admin_proto::codewire::admin::v1::{
     ListOrganizationSandboxCountsRequest, ListOrganizationsRequest,
     ListSubscriptionMigrationsRequest, PlanSpec, PreviewSubscriptionMigrationRequest,
     RunSubscriptionMigrationRequest, SetDefaultEnvironmentQuotaRequest,
-    SetOrganizationAgentChatRequest, SetOrganizationAssistantChannelsRequest,
-    SetOrganizationAutomationsRequest, SetOrganizationConfidentialEnvironmentsRequest,
-    SetOrganizationDedicatedCpuRequest, SetOrganizationEnvironmentQuotaRequest,
-    SetOrganizationGvisorEnvironmentsRequest, SetOrganizationRateCardRequest,
-    SetOrganizationTailscaleRequest, SetPlanArchivedRequest, SetPriceArchivedRequest,
-    SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest,
-    UpdateSettingRequest,
+    SetOrganizationAgentChatRequest, SetOrganizationArtifactsRequest,
+    SetOrganizationAssistantChannelsRequest, SetOrganizationAutomationsRequest,
+    SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationDedicatedCpuRequest,
+    SetOrganizationEnvironmentQuotaRequest, SetOrganizationGvisorEnvironmentsRequest,
+    SetOrganizationRateCardRequest, SetOrganizationTailscaleRequest, SetPlanArchivedRequest,
+    SetPriceArchivedRequest, SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest,
+    UpdatePriceRequest, UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -316,6 +316,7 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) gvisor_environments: bool,
     pub(crate) assistant_channels: bool,
     pub(crate) tailscale: bool,
+    pub(crate) artifacts: bool,
     /// The card's name, as the page shows it.
     pub(crate) rate_card: String,
     pub(crate) rate_cards: Vec<RateCardOption>,
@@ -909,6 +910,7 @@ pub(crate) async fn organization(
         gvisor_environments: organization.gvisor_environments,
         assistant_channels: organization.assistant_channels,
         tailscale: organization.tailscale,
+        artifacts: organization.artifacts,
         confidential_environments: confidential
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
@@ -1120,6 +1122,22 @@ pub(crate) async fn set_organization_tailscale(
         .set_organization_tailscale(SetOrganizationTailscaleRequest {
             organization_id: organization_id.to_owned(),
             tailscale,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_organization_artifacts(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    artifacts: bool,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_artifacts(SetOrganizationArtifactsRequest {
+            organization_id: organization_id.to_owned(),
+            artifacts,
             ..Default::default()
         })
         .await?;

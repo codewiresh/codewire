@@ -98,6 +98,9 @@ const (
 	// AdminServiceSetOrganizationTailscaleProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationTailscale RPC.
 	AdminServiceSetOrganizationTailscaleProcedure = "/codewire.admin.v1.AdminService/SetOrganizationTailscale"
+	// AdminServiceSetOrganizationArtifactsProcedure is the fully-qualified name of the AdminService's
+	// SetOrganizationArtifacts RPC.
+	AdminServiceSetOrganizationArtifactsProcedure = "/codewire.admin.v1.AdminService/SetOrganizationArtifacts"
 	// AdminServiceListStandardRuntimeOrganizationsProcedure is the fully-qualified name of the
 	// AdminService's ListStandardRuntimeOrganizations RPC.
 	AdminServiceListStandardRuntimeOrganizationsProcedure = "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations"
@@ -223,6 +226,11 @@ type AdminServiceClient interface {
 	// when that value changes (#5741). Existing connected Sandboxes keep running
 	// and can still disconnect if disabled.
 	SetOrganizationTailscale(context.Context, *connect.Request[v1.SetOrganizationTailscaleRequest]) (*connect.Response[v1.SetOrganizationTailscaleResponse], error)
+	// SetOrganizationArtifacts enables or disables Codewire Artifacts for one
+	// organization and writes an audit entry when that value changes (#8074).
+	// Disabling closes access to existing links while preserving published
+	// versions for re-enable.
+	SetOrganizationArtifacts(context.Context, *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -453,6 +461,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationTailscale")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationArtifacts: connect.NewClient[v1.SetOrganizationArtifactsRequest, v1.SetOrganizationArtifactsResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationArtifactsProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationArtifacts")),
+			connect.WithClientOptions(opts...),
+		),
 		listStandardRuntimeOrganizations: connect.NewClient[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse](
 			httpClient,
 			baseURL+AdminServiceListStandardRuntimeOrganizationsProcedure,
@@ -566,6 +580,7 @@ type adminServiceClient struct {
 	setOrganizationGvisorEnvironments *connect.Client[v1.SetOrganizationGvisorEnvironmentsRequest, v1.SetOrganizationGvisorEnvironmentsResponse]
 	setOrganizationAssistantChannels  *connect.Client[v1.SetOrganizationAssistantChannelsRequest, v1.SetOrganizationAssistantChannelsResponse]
 	setOrganizationTailscale          *connect.Client[v1.SetOrganizationTailscaleRequest, v1.SetOrganizationTailscaleResponse]
+	setOrganizationArtifacts          *connect.Client[v1.SetOrganizationArtifactsRequest, v1.SetOrganizationArtifactsResponse]
 	listStandardRuntimeOrganizations  *connect.Client[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse]
 	setOrganizationStandardRuntime    *connect.Client[v1.SetOrganizationStandardRuntimeRequest, v1.SetOrganizationStandardRuntimeResponse]
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
@@ -696,6 +711,11 @@ func (c *adminServiceClient) SetOrganizationAssistantChannels(ctx context.Contex
 // SetOrganizationTailscale calls codewire.admin.v1.AdminService.SetOrganizationTailscale.
 func (c *adminServiceClient) SetOrganizationTailscale(ctx context.Context, req *connect.Request[v1.SetOrganizationTailscaleRequest]) (*connect.Response[v1.SetOrganizationTailscaleResponse], error) {
 	return c.setOrganizationTailscale.CallUnary(ctx, req)
+}
+
+// SetOrganizationArtifacts calls codewire.admin.v1.AdminService.SetOrganizationArtifacts.
+func (c *adminServiceClient) SetOrganizationArtifacts(ctx context.Context, req *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error) {
+	return c.setOrganizationArtifacts.CallUnary(ctx, req)
 }
 
 // ListStandardRuntimeOrganizations calls
@@ -855,6 +875,11 @@ type AdminServiceHandler interface {
 	// when that value changes (#5741). Existing connected Sandboxes keep running
 	// and can still disconnect if disabled.
 	SetOrganizationTailscale(context.Context, *connect.Request[v1.SetOrganizationTailscaleRequest]) (*connect.Response[v1.SetOrganizationTailscaleResponse], error)
+	// SetOrganizationArtifacts enables or disables Codewire Artifacts for one
+	// organization and writes an audit entry when that value changes (#8074).
+	// Disabling closes access to existing links while preserving published
+	// versions for re-enable.
+	SetOrganizationArtifacts(context.Context, *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -1081,6 +1106,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationTailscale")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationArtifactsHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationArtifactsProcedure,
+		svc.SetOrganizationArtifacts,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationArtifacts")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceListStandardRuntimeOrganizationsHandler := connect.NewUnaryHandler(
 		AdminServiceListStandardRuntimeOrganizationsProcedure,
 		svc.ListStandardRuntimeOrganizations,
@@ -1213,6 +1244,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetOrganizationAssistantChannelsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationTailscaleProcedure:
 			adminServiceSetOrganizationTailscaleHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationArtifactsProcedure:
+			adminServiceSetOrganizationArtifactsHandler.ServeHTTP(w, r)
 		case AdminServiceListStandardRuntimeOrganizationsProcedure:
 			adminServiceListStandardRuntimeOrganizationsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationStandardRuntimeProcedure:
@@ -1336,6 +1369,10 @@ func (UnimplementedAdminServiceHandler) SetOrganizationAssistantChannels(context
 
 func (UnimplementedAdminServiceHandler) SetOrganizationTailscale(context.Context, *connect.Request[v1.SetOrganizationTailscaleRequest]) (*connect.Response[v1.SetOrganizationTailscaleResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationTailscale is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationArtifacts(context.Context, *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationArtifacts is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {

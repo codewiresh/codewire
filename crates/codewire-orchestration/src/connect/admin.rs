@@ -40,7 +40,8 @@ use codewire_admin_proto::codewire::admin::v1::{
     PrepareNodeMaintenanceResponse, SandboxCounts as ProtoSandboxCounts,
     SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse,
     SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest,
-    SetOrganizationAgentChatResponse, SetOrganizationAssistantChannelsRequest,
+    SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest,
+    SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest,
     SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest,
     SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest,
     SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest,
@@ -569,6 +570,31 @@ impl AdminService for AdminConnectService {
         })
     }
 
+    async fn set_organization_artifacts(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationArtifactsRequest>,
+    ) -> ServiceResult<SetOrganizationArtifactsResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let previous = admin::set_organization_artifacts_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.artifacts,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationArtifactsResponse {
+            organization_id: organization_id.to_owned(),
+            artifacts: request.artifacts,
+            previous_artifacts: previous,
+            ..Default::default()
+        })
+    }
+
     async fn list_standard_runtime_organizations(
         &self,
         ctx: RequestContext,
@@ -979,6 +1005,7 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         gvisor_environments: value.gvisor_environments,
         assistant_channels: value.assistant_channels,
         tailscale: value.tailscale,
+        artifacts: value.artifacts,
         ..Default::default()
     })
 }
@@ -1103,6 +1130,7 @@ fn proto_organization_overview(
             gvisor_environments: value.gvisor_environments,
             assistant_channels: value.assistant_channels,
             tailscale: value.tailscale,
+            artifacts: value.artifacts,
             ..Default::default()
         })
         .into(),
@@ -1408,6 +1436,7 @@ mod tests {
                 gvisor_environments: false,
                 assistant_channels: false,
                 tailscale: enabled,
+                artifacts: enabled,
                 members: Vec::new(),
                 billing: admin::AdminOrganizationBilling {
                     billing_plan: "none".into(),
@@ -1446,6 +1475,7 @@ mod tests {
                 .as_option()
                 .expect("overview response carries organization");
             assert_eq!(org.tailscale, enabled);
+            assert_eq!(org.artifacts, enabled);
         }
     }
 }

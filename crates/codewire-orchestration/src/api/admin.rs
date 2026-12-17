@@ -25,6 +25,8 @@ use super::environments::{
 #[cfg(test)]
 mod agent_chat_database_tests;
 #[cfg(test)]
+mod artifacts_database_tests;
+#[cfg(test)]
 mod assistant_channels_database_tests;
 #[cfg(test)]
 mod automations_database_tests;
@@ -177,6 +179,7 @@ pub struct AdminOrg {
     pub gvisor_environments: bool,
     pub assistant_channels: bool,
     pub tailscale: bool,
+    pub artifacts: bool,
 }
 
 /// Shared global organization query used by AdminService.
@@ -184,7 +187,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
     let rows = sqlx::query(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
-                  assistant_channels_enabled, tailscale_enabled
+                  assistant_channels_enabled, tailscale_enabled, artifacts_enabled
            FROM organizations
            ORDER BY name ASC"#,
     )
@@ -215,6 +218,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
                 .try_get("assistant_channels_enabled")
                 .map_err(AppError::from)?,
             tailscale: r.try_get("tailscale_enabled").map_err(AppError::from)?,
+            artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
         });
     }
 
@@ -1189,6 +1193,58 @@ pub(crate) async fn set_organization_tailscale_core(
     Ok(previous)
 }
 
+/// Updates the organization Artifacts switch and its audit entry in one transaction (#8074).
+pub(crate) async fn set_organization_artifacts_core(
+    pool: &sqlx::PgPool,
+    actor_user_id: &str,
+    organization_id: &str,
+    artifacts: bool,
+) -> AppResult<bool> {
+    let failure = |action: &'static str| {
+        move |error| {
+            tracing::error!(error = %error, action, "admin: organization artifacts");
+            AppError::InternalMsg("failed to update the organization's Artifacts setting".into())
+        }
+    };
+    let mut transaction = pool.begin().await.map_err(failure("start the update"))?;
+    let previous: Option<bool> =
+        sqlx::query_scalar("SELECT artifacts_enabled FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(organization_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(failure("read the organization"))?;
+    let previous = previous.ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if previous == artifacts {
+        return Ok(previous);
+    }
+    sqlx::query(
+        "UPDATE organizations SET artifacts_enabled = $2, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(organization_id)
+    .bind(artifacts)
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("update the organization"))?;
+    sqlx::query(
+        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+           VALUES (gen_random_uuid()::text, NOW(), 'admin.organization.artifacts_set', $1, $2, 'warn')"#,
+    )
+    .bind(actor_user_id)
+    .bind(serde_json::json!({
+        "organization_id": organization_id,
+        "previous": previous,
+        "artifacts": artifacts,
+    }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("record the audit entry"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit the update"))?;
+    Ok(previous)
+}
+
 /// Shared quota read used by AdminService.
 pub(crate) async fn get_organization_environment_quota_core(
     pool: &sqlx::PgPool,
@@ -1485,6 +1541,7 @@ pub struct AdminOrganizationOverview {
     pub gvisor_environments: bool,
     pub assistant_channels: bool,
     pub tailscale: bool,
+    pub artifacts: bool,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1514,11 +1571,12 @@ pub(crate) async fn get_organization_overview_core(
         bool,
         bool,
         bool,
+        bool,
     );
     let organization: Option<OrganizationRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
                   dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
-                  assistant_channels_enabled, tailscale_enabled
+                  assistant_channels_enabled, tailscale_enabled, artifacts_enabled
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
@@ -1539,6 +1597,7 @@ pub(crate) async fn get_organization_overview_core(
         gvisor_environments,
         assistant_channels,
         tailscale,
+        artifacts,
     )) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
@@ -1638,6 +1697,7 @@ pub(crate) async fn get_organization_overview_core(
         gvisor_environments,
         assistant_channels,
         tailscale,
+        artifacts,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,
