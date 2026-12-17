@@ -119,8 +119,8 @@ refuses pod_is_identity_free "$ENVIRONMENT" \
   '.spec.containers[0].env += [{name: "CODEWIRE_DAEMON_AUTH_TOKEN", value: "synthetic"}]' . "a daemon token"
 refuses pod_is_identity_free "$ENVIRONMENT" '.spec.automountServiceAccountToken = true' . "an API token"
 refuses pod_is_identity_free "$ENVIRONMENT" \
-  '(.spec.containers[] | select(.name == "dind") | .volumeMounts) += [{name: "workspace-binding-identity", mountPath: "/x"}]' \
-  . "the binding token in DinD"
+  '.spec.containers += [{name: "sidecar", image: "x", volumeMounts: [{name: "workspace-binding-identity", mountPath: "/x"}]}]' \
+  . "the binding token in a sidecar container"
 refuses pod_mounts_no_config_map_and_keeps_state_in_memory "$ENVIRONMENT" \
   '.spec.volumes += [{name: "roots", configMap: {name: "codewire-orchestration-internal-roots"}}]' . "a roots ConfigMap"
 refuses pod_mounts_no_config_map_and_keeps_state_in_memory "$ENVIRONMENT" \
@@ -138,7 +138,7 @@ refuses init_data_pins_the_anchors "$ENVIRONMENT" \
   '(.spec.containers[0].env[] | select(.name == "CODEWIRE_MEASURED_BINDING_ROOTS") | .value) = "-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n"' \
   . "roots the init-data does not pin"
 refuses sandbox_carries_the_pods_init_data "$ENVIRONMENT" . \
-  '.spec.podTemplate.metadata.annotations["io.katacontainers.config.hypervisor.cc_init_data"] = "c3RhbGU="' \
+  '.spec.podTemplate.metadata.annotations["codewire.sh/confidential-init-data"] = "stale"' \
   "a Sandbox whose init-data differs from its Pod's"
 
 printf 'confidential binding proof contract: OK\n'

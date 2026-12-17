@@ -24,8 +24,32 @@ use crate::worker_config::SandboxWorkerCfg;
 
 const ENVIRONMENT: &str = "3d6bb495-efac-419f-bf3a-91696e7c7ca4";
 
-/// Dev with the confidential tier enabled, synthetic values.
+/// Dev with the confidential SEV-SNP `pod-runtime` tier enabled, synthetic values.
 fn confidential_cfg() -> SandboxWorkerCfg {
+    use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+    use crate::sandbox::template::{GatewayPeer, HostedEgressTemplate, KbsPeer, StandardRuntime};
+
+    crate::egress::gateway_check::assume_verified();
+    let workspace_image = crate::sandbox::canonical_workspace_runtime_image().to_owned();
+    let runtime = StandardRuntime::from_config(
+        &format!(
+            "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+            "1".repeat(64)
+        ),
+        &[WorkspaceDiskConfig {
+            workspace_image,
+            disk_image: format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                "4".repeat(64)
+            ),
+            verity_root_hash: "5".repeat(64),
+            verity_salt: "6".repeat(32),
+            dm_verity_root_hash: Some("7".repeat(64)),
+            dm_verity_data_blocks: Some(4096),
+        }],
+    )
+    .expect("valid standard runtime");
+    let pem = "-----BEGIN CERTIFICATE-----\nroots\n-----END CERTIFICATE-----\n";
     SandboxWorkerCfg {
         sandbox_namespace: "dev-sandboxes".into(),
         credential_runtime: Some(CredentialRuntimeTemplateConfig::synthetic("dev-sandboxes")),
@@ -39,12 +63,36 @@ fn confidential_cfg() -> SandboxWorkerCfg {
         api_base_url: "https://codewire-dev.sh".into(),
         coordinator_url: "http://codewire-coordinator.dev.svc.cluster.local:8090".into(),
         pod_namespace: "dev".into(),
-        kata_coco_init_data_enabled: true,
-        kata_coco_kbs_url: "https://kbs.example.invalid:8080".into(),
-        kata_coco_image_registry_auth_uri: "kbs:///default/containers/auth".into(),
+        hosted_egress: crate::egress::own_mode::HostedEgress {
+            enabled: true,
+            broker: Some(HostedEgressTemplate {
+                stream_addr: "10.44.0.10:9443".into(),
+                binding_addr: "10.44.0.87:8087".into(),
+                fence_revision: "rev-test-1".into(),
+                gateway: GatewayPeer {
+                    namespace: "envoy-gateway-system".into(),
+                    gateway_name: "codewire".into(),
+                    gateway_namespace: "dev".into(),
+                    port: 10443,
+                },
+                derp_tls_port: 8443,
+                gateway_addr: "10.44.0.20:443".into(),
+                derp_addr: "derp.example.invalid=10.44.0.30:8443".into(),
+                cluster_dns_ip: "10.44.0.10".into(),
+                udp_relay_peers: Vec::new(),
+                oci_mirror_addr: None,
+            }),
+        },
+        standard_runtime: Some(runtime),
+        confidential_cw_runtime_catalog_sha256: Some("8".repeat(64)),
+        kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+        kata_coco_kbs_ca_pem: pem.into(),
+        kata_coco_kbs_peer: Some(
+            KbsPeer::parse("codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs")
+                .expect("valid kbs peer"),
+        ),
         confidential_workspace_storage_class: "linstor-confidential".into(),
-        confidential_binding_roots_pem:
-            "-----BEGIN CERTIFICATE-----\nroots\n-----END CERTIFICATE-----\n".into(),
+        confidential_binding_roots_pem: pem.into(),
         ..Default::default()
     }
 }
@@ -168,7 +216,7 @@ async fn only_a_confidential_runtime_with_a_disk_is_measured() {
     );
     let mut diskless = intent(Isolation::Confidential);
     diskless.shape.disk_gib = 0;
-    assert_eq!(driver.measured_init_data(&diskless).unwrap(), None);
+    assert!(driver.measured_init_data(&diskless).is_err());
 }
 
 /// The authorized init data passes the guard and reaches the API; anything
@@ -232,7 +280,7 @@ async fn a_configuration_change_after_authorizing_is_refused() {
         (
             "key broker",
             SandboxWorkerCfg {
-                kata_coco_kbs_url: "https://kbs-2.example.invalid:8080".into(),
+                kata_coco_kbs_url: "https://10.44.0.46:8080".into(),
                 ..confidential_cfg()
             },
         ),

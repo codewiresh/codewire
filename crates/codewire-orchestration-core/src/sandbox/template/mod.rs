@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 use super::{EXTENSIONS_API_VERSION, LABEL_ENV_ID, LABEL_TYPE};
 
 mod confidential;
-pub use confidential::CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY;
 pub(crate) use confidential::SEV_SNP_DEVICE_RESOURCE;
+pub use confidential::{
+    CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY, CONFIDENTIAL_WORKSPACE_BLOCK_DEVICE_PATH,
+};
 #[cfg(test)]
 mod confidential_tests;
 mod credentials;
@@ -146,27 +148,18 @@ pub(crate) fn confidential_init_data(opts: &TemplateOpts) -> anyhow::Result<Stri
         runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL && opts.disk_gib > 0,
         "init-data authorization requires confidential persistent storage"
     );
-    if let Some((runtime, _egress, catalog_sha)) = opts.confidential_pod() {
-        opts.validate_confidential_storage_manifest()?;
-        crate::confidential_storage::validate_environment_id(&opts.environment_id)?;
-        anyhow::ensure!(
-            opts.measured_workspace_environment().is_some(),
-            "confidential init-data requires a binding URL and measured binding roots"
+    let Some((runtime, _egress, catalog_sha)) = opts.confidential_pod() else {
+        anyhow::bail!(
+            "confidential init-data requires Cloud Hypervisor SEV-SNP pod-runtime configuration"
         );
-        return confidential::build_init_data_toml(opts, runtime, catalog_sha);
-    }
-    anyhow::ensure!(
-        runtime_policy::uses_kata_policy_init_data(opts, &runtime_spec),
-        "confidential runtime does not emit measured Kata init-data"
-    );
+    };
     opts.validate_confidential_storage_manifest()?;
     crate::confidential_storage::validate_environment_id(&opts.environment_id)?;
     anyhow::ensure!(
         opts.measured_workspace_environment().is_some(),
         "confidential init-data requires a binding URL and measured binding roots"
     );
-
-    Ok(encoding::build_codewire_kata_policy_init_data(opts, true))
+    confidential::build_init_data_toml(opts, runtime, catalog_sha)
 }
 
 /// How long one create or start waits for a workspace to become ready. The
@@ -191,8 +184,6 @@ pub const SANDBOX_SERVICE_ACCOUNT: &str = codewire_daemon_proto::SANDBOX_SERVICE
 pub const DIND_SOCKET_PATH: &str = "/var/run/docker/docker.sock";
 pub const KATA_COCO_INIT_DATA_ANNOTATION_KEY: &str =
     "io.katacontainers.config.hypervisor.cc_init_data";
-pub const KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY: &str =
-    "io.katacontainers.config.hypervisor.kernel_params";
 pub const DEFAULT_KATA_COCO_TEST_RESOURCE_PATH: &str =
     "/run/confidential-containers/cdh/kbs/codewire/runtime-test-resource";
 /// The StorageClass commodity workspace volumes use. It has no default; see
@@ -203,8 +194,6 @@ pub const WORKSPACE_STORAGE_CLASS_ENV: &str = "SANDBOX_WORKSPACE_STORAGE_CLASS";
 /// refused without one (see [`confidential_workspace_storage_class`]).
 pub const CONFIDENTIAL_WORKSPACE_STORAGE_CLASS_ENV: &str =
     "SANDBOX_CONFIDENTIAL_WORKSPACE_STORAGE_CLASS";
-pub const KATA_CONFIDENTIAL_VOLUME_ANNOTATION: &str = "io.katacontainers.volume.confidential";
-pub const KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH: &str = "/dev/codewire-workspace";
 const WORKSPACE_EPHEMERAL_STORAGE_GI: i64 = 8;
 const HOME_ROOT: &str = "/home/codewire";
 const WORKSPACE_ANNOTATION_KEY: &str = "codewire.sh/workspace";
@@ -414,8 +403,8 @@ pub struct TemplateOpts {
     /// The runtime image and the published workspace image disk a `standard`
     /// or confidential `pod-runtime` workspace runs (#5602, #76).
     pub standard_runtime: Option<StandardRuntime>,
-    /// Measured 64-hex `CWRUNTM1` catalog SHA-256 enabling confidential
-    /// SEV-SNP `pod-runtime` sandboxes (`For #76`); `None` keeps legacy Kata.
+    /// Measured 64-hex `CWRUNTM1` catalog SHA-256 required for confidential
+    /// SEV-SNP `pod-runtime` sandboxes (`For #76`).
     pub confidential_cw_runtime_catalog_sha256: Option<String>,
 }
 
@@ -728,9 +717,7 @@ impl TemplateOpts {
     /// A confidential SEV-SNP `pod-runtime` workspace validates its measured
     /// catalog hash, published workspace disk, literal KBS peer, and VM size.
     pub fn validate_confidential_pod_runtime(&self) -> anyhow::Result<()> {
-        if self.runtime_profile_spec().profile != RUNTIME_PROFILE_CONFIDENTIAL
-            || self.confidential_cw_runtime_catalog_sha256.is_none()
-        {
+        if self.runtime_profile_spec().profile != RUNTIME_PROFILE_CONFIDENTIAL {
             return Ok(());
         }
         confidential::validate(self)

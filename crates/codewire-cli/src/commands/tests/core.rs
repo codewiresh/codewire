@@ -1975,7 +1975,7 @@ fn format_env_report_text_marks_confidential_dev_proof() {
             "runtime": {
                 "profile": "confidential",
                 "runtime_class": "confidential",
-                "handler": "kata-qemu-snp",
+                "handler": "runc",
                 "confidential": true
             },
             "placement": {
@@ -2035,7 +2035,7 @@ fn format_env_report_text_marks_confidential_dev_proof() {
     assert!(text.contains("Isolation: confidential\n"));
     assert!(
         text.contains(
-            "Runtime: confidential / RuntimeClass confidential / handler kata-qemu-snp\n"
+            "Runtime: confidential / RuntimeClass confidential / handler runc\n"
         )
     );
     assert!(text.contains("Node: node-a\n"));

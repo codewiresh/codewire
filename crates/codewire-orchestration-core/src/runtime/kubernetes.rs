@@ -52,8 +52,8 @@ use crate::sandbox::snapshots::{
 #[cfg(test)]
 use crate::sandbox::snapshots::{clearing_volume_name, kept_snapshot_name, raw_snapshot_name};
 use crate::sandbox::template::{
-    CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY, KATA_COCO_INIT_DATA_ANNOTATION_KEY,
-    RUNTIME_PROFILE_CONFIDENTIAL, TemplateOpts, confidential_init_data,
+    CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY, RUNTIME_PROFILE_CONFIDENTIAL, TemplateOpts,
+    confidential_init_data,
 };
 use crate::sandbox::{ClaimOpts, shadow_warm_pool_name};
 use rendering::KubernetesRenderConfig;
@@ -1103,20 +1103,11 @@ impl RuntimeLifecycle for KubernetesDriver {
         measured: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        let annotation_key = if self
-            .rendering
-            .confidential_cw_runtime_catalog_sha256
-            .is_some()
-        {
-            CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY
-        } else {
-            KATA_COCO_INIT_DATA_ANNOTATION_KEY
-        };
         self.sandbox_client(placement)
             .wait_for_workspace_pod_annotation(
                 &member.name,
                 &member.uid,
-                annotation_key,
+                CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY,
                 measured,
                 timeout,
             )
@@ -3348,7 +3339,7 @@ mod tests {
             let path = request.uri().path().to_owned();
             let pod = json!({"apiVersion": "v1", "kind": "Pod",
                 "metadata": {"name": "sandbox-a", "namespace": "dev-sandboxes", "uid": "pod-uid",
-                    "annotations": {KATA_COCO_INIT_DATA_ANNOTATION_KEY: "measured"}}});
+                    "annotations": {CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY: "measured"}}});
             let (status, body) = if path == "/api/v1/namespaces/dev-sandboxes/pods/sandbox-a" {
                 (StatusCode::OK, pod)
             } else {

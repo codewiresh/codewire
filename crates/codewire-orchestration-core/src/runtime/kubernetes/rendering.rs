@@ -59,8 +59,8 @@ pub struct KubernetesRenderConfig {
     pub hosted_egress: HostedEgress,
     /// What a `standard` workspace runs; `None` where none is configured.
     pub standard_runtime: Option<StandardRuntime>,
-    /// Measured `CWRUNTM1` catalog SHA-256 enabling confidential SEV-SNP
-    /// `pod-runtime` sandboxes (`For #76`); `None` keeps legacy Kata CoCo.
+    /// Measured `CWRUNTM1` catalog SHA-256 required for confidential SEV-SNP
+    /// `pod-runtime` sandboxes (`For #76`).
     pub confidential_cw_runtime_catalog_sha256: Option<String>,
     pub derp_port: i64,
     pub stun_host: String,

@@ -126,6 +126,7 @@ fn before_environment_template_opts(
             || !opts.workspace_binding_url.trim().is_empty(),
         "confidential workspaces need the workspace binding listener to measure"
     );
+    opts.validate_confidential_pod_runtime()?;
     Ok(opts)
 }
 
@@ -188,11 +189,29 @@ fn before_shape_template_opts(
         prewarm_browser: false,
         support_image: cfg.daemon_image.clone(),
         dind_image: cfg.dind_image.clone(),
-        // Hosted egress (#4000): rendered once the setting and the two
-        // Services' cluster addresses are read; off until then.
-        hosted_egress: None,
-        standard_runtime: None,
-        confidential_cw_runtime_catalog_sha256: cfg.confidential_cw_runtime_catalog_sha256.clone(),
+        hosted_egress: if matches!(
+            runtime_spec.profile.as_str(),
+            RUNTIME_PROFILE_COMMODITY
+                | RUNTIME_PROFILE_CONFIDENTIAL
+                | crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+                | crate::sandbox::template::RUNTIME_PROFILE_GVISOR
+        ) {
+            cfg.hosted_egress.create().cloned()
+        } else {
+            None
+        },
+        standard_runtime: cfg.standard_runtime.clone().filter(|_| {
+            runtime_spec.profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+                || (runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL
+                    && cfg.confidential_cw_runtime_catalog_sha256.is_some())
+        }),
+        confidential_cw_runtime_catalog_sha256: if runtime_spec.profile
+            == RUNTIME_PROFILE_CONFIDENTIAL
+        {
+            cfg.confidential_cw_runtime_catalog_sha256.clone()
+        } else {
+            None
+        },
         runtime_profile: runtime_spec.profile.clone(),
         docker_mode: runtime_spec.docker_mode.clone(),
         credential_runtime: cfg.credential_runtime.clone(),
@@ -331,11 +350,55 @@ fn base_cfg() -> SandboxWorkerCfg {
     }
 }
 
-/// The confidential tier enabled beside commodity.
+/// The confidential SEV-SNP `pod-runtime` tier enabled beside commodity.
 fn confidential_cfg() -> SandboxWorkerCfg {
+    use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+    use crate::sandbox::template::{GatewayPeer, HostedEgressTemplate, StandardRuntime};
+
+    codewire_orchestration_core::egress::gateway_check::assume_verified();
+    let runtime = StandardRuntime::from_config(
+        &format!(
+            "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+            "1".repeat(64)
+        ),
+        &[WorkspaceDiskConfig {
+            workspace_image: canonical_workspace_runtime_image().into(),
+            disk_image: format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                "6".repeat(64)
+            ),
+            verity_root_hash: "7".repeat(64),
+            verity_salt: "8".repeat(32),
+            dm_verity_root_hash: Some("9".repeat(64)),
+            dm_verity_data_blocks: Some(4096),
+        }],
+    )
+    .expect("valid standard runtime");
     SandboxWorkerCfg {
+        hosted_egress: codewire_orchestration_core::egress::own_mode::HostedEgress {
+            enabled: true,
+            broker: Some(HostedEgressTemplate {
+                stream_addr: "10.44.0.10:9443".into(),
+                binding_addr: "10.44.0.87:8087".into(),
+                fence_revision: "rev-test-1".into(),
+                gateway: GatewayPeer {
+                    namespace: "envoy-gateway-system".into(),
+                    gateway_name: "codewire".into(),
+                    gateway_namespace: "dev".into(),
+                    port: 10443,
+                },
+                derp_tls_port: 8443,
+                gateway_addr: "10.44.0.20:443".into(),
+                derp_addr: "derp.example.invalid=10.44.0.30:8443".into(),
+                cluster_dns_ip: "10.44.0.10".into(),
+                udp_relay_peers: Vec::new(),
+                oci_mirror_addr: None,
+            }),
+        },
+        standard_runtime: Some(runtime),
+        confidential_cw_runtime_catalog_sha256: Some("a".repeat(64)),
         kata_coco_init_data_enabled: true,
-        kata_coco_kbs_url: "https://kbs.example.invalid:8080".into(),
+        kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
         kata_coco_kbs_ca_pem: "-----BEGIN CERTIFICATE-----\nkbs\n-----END CERTIFICATE-----\n"
             .into(),
         kata_coco_kbs_peer: Some(

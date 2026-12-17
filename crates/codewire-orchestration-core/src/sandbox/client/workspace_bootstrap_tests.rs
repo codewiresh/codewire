@@ -323,18 +323,71 @@ fn expected_sandbox() -> WorkspaceSandboxIdentity {
     }
 }
 
-/// A confidential workspace as orchestration renders it (B2c).
+/// A confidential SEV-SNP `pod-runtime` workspace as orchestration renders it.
 fn measured_opts() -> TemplateOpts {
+    use super::super::runtime_config::WorkspaceDiskConfig;
+    use super::super::template::{GatewayPeer, HostedEgressTemplate, KbsPeer, StandardRuntime};
+
+    crate::egress::gateway_check::assume_verified();
+    let workspace_image = format!(
+        "registry.example.invalid/codewire/workspace@sha256:{}",
+        "2".repeat(64)
+    );
+    let runtime = StandardRuntime::from_config(
+        &format!(
+            "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+            "1".repeat(64)
+        ),
+        &[WorkspaceDiskConfig {
+            workspace_image: workspace_image.clone(),
+            disk_image: format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                "3".repeat(64)
+            ),
+            verity_root_hash: "4".repeat(64),
+            verity_salt: "5".repeat(32),
+            dm_verity_root_hash: Some("6".repeat(64)),
+            dm_verity_data_blocks: Some(4096),
+        }],
+    )
+    .expect("valid standard runtime");
+    let pem = "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n";
     TemplateOpts {
+        image: workspace_image,
         runtime_profile: super::super::template::RUNTIME_PROFILE_CONFIDENTIAL.into(),
         workspace_binding_url: "https://codewire-orchestration-workspace-binding.dev.svc.cluster.local:8087"
                 .into(),
-        measured_binding_roots:
-            "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n".into(),
+        measured_binding_roots: pem.into(),
         confidential_storage_manifest_uri: "kbs:///default/codewire-storage-manifests/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        cpu_millicores: 2_000,
+        memory_mib: 4_096,
         disk_gib: 20,
-        kata_coco_init_data_enabled: true,
-        kata_coco_kbs_url: "https://kbs.example.test".into(),
+        workspace_storage_class: "linstor-confidential".into(),
+        kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+        kata_coco_kbs_ca_pem: pem.into(),
+        kata_coco_kbs_peer: Some(
+            KbsPeer::parse("codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs")
+                .expect("valid kbs peer"),
+        ),
+        hosted_egress: Some(HostedEgressTemplate {
+            stream_addr: "10.44.0.10:9443".into(),
+            binding_addr: "10.44.0.87:8087".into(),
+            fence_revision: "rev-test-1".into(),
+            gateway: GatewayPeer {
+                namespace: "envoy-gateway-system".into(),
+                gateway_name: "codewire".into(),
+                gateway_namespace: "dev".into(),
+                port: 10443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.44.0.20:443".into(),
+            derp_addr: "derp.example.invalid=10.44.0.30:8443".into(),
+            cluster_dns_ip: "10.44.0.10".into(),
+            udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
+        }),
+        standard_runtime: Some(runtime),
+        confidential_cw_runtime_catalog_sha256: Some("7".repeat(64)),
         ..opts()
     }
 }
@@ -347,11 +400,24 @@ fn patch_count(state: &Fixture) -> usize {
         .count()
 }
 
+fn confidential_fixture() -> Fixture {
+    let mut f = fixture();
+    f.sandbox["spec"]["podTemplate"]["metadata"]["labels"]
+        [crate::egress::admission::EGRESS_MODE_LABEL] =
+        json!(crate::egress::admission::EGRESS_MODE_BROKER);
+    f.sandbox["spec"]["podTemplate"]["metadata"]["annotations"]
+        [super::super::template::HOSTED_EGRESS_FENCE_REVISION_ANNOTATION] = json!("rev-test-1");
+    f.sandbox["spec"]["podTemplate"]["spec"]["runtimeClassName"] = json!("confidential");
+    f.sandbox["spec"]["podTemplate"]["spec"]["containers"][1]["resources"]["limits"]["codewire.sh/sev-snp"] =
+        json!("1");
+    f
+}
+
 #[tokio::test]
 async fn confidential_start_publishes_its_whole_measured_runtime_before_resume() {
     let opts = measured_opts();
     let measured = MeasuredPodTemplate::render(NS, &opts).unwrap();
-    let (client, state) = client(fixture());
+    let (client, state) = client(confidential_fixture());
     client
         .reconcile_workspace_bootstrap(&opts, &claim_name(ENV), CLAIM_UID, &expected_sandbox())
         .await
@@ -377,7 +443,7 @@ async fn confidential_start_publishes_its_whole_measured_runtime_before_resume()
             }
             assert_eq!(annotations["preserve"], json!("annotation"));
             assert_eq!(
-                annotations[KATA_COCO_INIT_DATA_ANNOTATION_KEY],
+                annotations[CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY],
                 json!(measured.init_data())
             );
         }
@@ -422,7 +488,7 @@ async fn confidential_start_republishes_a_stale_template_egress() {
     let opts = measured_opts();
     let measured = MeasuredPodTemplate::render(NS, &opts).unwrap();
     let rendered_egress = measured.network_policy.clone().expect("rendered egress");
-    let (client, state) = client(fixture());
+    let (client, state) = client(confidential_fixture());
     client
         .reconcile_workspace_bootstrap(&opts, &claim_name(ENV), CLAIM_UID, &expected_sandbox())
         .await
@@ -470,38 +536,27 @@ async fn confidential_start_refuses_a_rendering_without_measured_anchors() {
 }
 
 #[test]
-fn a_measured_annotation_the_rendering_drops_is_removed() {
-    let measured = MeasuredPodTemplate::render(
-        NS,
-        &TemplateOpts {
-            kata_coco_kbs_url: String::new(),
-            ..measured_opts()
-        },
-    )
-    .unwrap();
-    // Without a KBS URL there are no kernel parameters to measure.
-    assert!(measured.annotations.iter().any(|(key, value)| {
-        *key == KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY && value.is_none()
-    }));
+fn a_stale_measured_init_data_annotation_is_republished() {
+    let measured = MeasuredPodTemplate::render(NS, &measured_opts()).unwrap();
     let mut sandbox = fixture().sandbox;
     sandbox["spec"]["podTemplate"]["metadata"]["annotations"]
-        [KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY] = json!("agent.log_vport=1025");
+        [CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY] = json!("stale-init-data");
     let object: DynamicObject = serde_json::from_value(sandbox.clone()).unwrap();
     let Some(Patch::Json(patch)) = measured.json_patch(&object, false).unwrap() else {
         panic!("a stale measurement must be republished");
     };
     let patch = serde_json::to_value(patch).unwrap();
     assert!(apply_patch_fixture(&mut sandbox, &patch));
-    assert!(
+    assert_eq!(
         sandbox["spec"]["podTemplate"]["metadata"]["annotations"]
-            .get(KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY)
-            .is_none()
+            [CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY],
+        json!(measured.init_data())
     );
     let merge = measured.merge_patch();
     assert_eq!(
         merge["spec"]["podTemplate"]["metadata"]["annotations"]
-            [KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY],
-        Value::Null
+            [CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY],
+        json!(measured.init_data())
     );
 }
 
@@ -1687,7 +1742,7 @@ async fn the_copied_daemon_is_re_pinned_off_confidential_runtimes() {
 /// the resume changes only the mode.
 #[tokio::test]
 async fn a_confidential_or_unknown_runtime_keeps_its_daemon() {
-    for runtime_class in ["confidential", "kata-qemu-snp"] {
+    for runtime_class in ["confidential", "unknown-runtime"] {
         for copy in [false, true] {
             for generic in [false, true] {
                 let mut before = if copy {

@@ -28,14 +28,13 @@ use serde_json::Value;
 
 use super::template::{
     CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY, CpuSharingRatio, DOCKER_DATA_INIT_CONTAINER,
-    DOCKER_DATA_INIT_ENV, KATA_COCO_INIT_DATA_ANNOTATION_KEY, KATA_CONFIDENTIAL_VOLUME_ANNOTATION,
-    KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY, LEGACY_DIND_BOOTSTRAP_SCRIPT,
-    LEGACY_WORKSPACE_MOUNT_VOLUME, MOUNT_WORKSPACE_CONTAINER, RUNTIME_CLASS_RUNC, TemplateOpts,
-    WORKSPACE_MOUNT_VOLUME, WorkspaceVolume, commodity_dind_bootstrap_script,
-    dind_bootstrap_script, direct_udp_service_name, docker_data_init_container,
-    docker_data_size_gib, eager_mkfs_dind_bootstrap_script, growth_in_dind_bootstrap_script,
-    is_commodity_runtime_class, pre_growth_dind_bootstrap_script, render_direct_udp_service,
-    render_sandbox_shadow_pool, render_sandbox_template, render_workspace_daemon_network_policy,
+    DOCKER_DATA_INIT_ENV, LEGACY_DIND_BOOTSTRAP_SCRIPT, LEGACY_WORKSPACE_MOUNT_VOLUME,
+    MOUNT_WORKSPACE_CONTAINER, RUNTIME_CLASS_RUNC, TemplateOpts, WORKSPACE_MOUNT_VOLUME,
+    WorkspaceVolume, commodity_dind_bootstrap_script, dind_bootstrap_script,
+    direct_udp_service_name, docker_data_init_container, docker_data_size_gib,
+    eager_mkfs_dind_bootstrap_script, growth_in_dind_bootstrap_script, is_commodity_runtime_class,
+    pre_growth_dind_bootstrap_script, render_direct_udp_service, render_sandbox_shadow_pool,
+    render_sandbox_template, render_workspace_daemon_network_policy,
     render_workspace_daemon_service, warm_member_daemon_bridge_name,
     workspace_daemon_network_policy_name, workspace_daemon_service_name,
 };
@@ -5257,15 +5256,9 @@ fn failed_live_resize_outcome(
     }
 }
 
-/// The Pod-template annotations a confidential workspace's measured runtime
-/// owns: its init-data (`pod-runtime` or legacy Kata), its kernel parameters
-/// and its confidential volume.
-const MEASURED_POD_ANNOTATIONS: [&str; 4] = [
-    CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY,
-    KATA_COCO_INIT_DATA_ANNOTATION_KEY,
-    KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY,
-    KATA_CONFIDENTIAL_VOLUME_ANNOTATION,
-];
+/// The Pod-template annotations a confidential SEV-SNP `pod-runtime`
+/// workspace's measured runtime owns.
+const MEASURED_POD_ANNOTATIONS: [&str; 1] = [CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY];
 
 /// A confidential workspace's rendered Pod template as its measured
 /// init-data authorizes it (Program #2238 B2c): the whole Pod spec and the
@@ -5308,15 +5301,10 @@ impl MeasuredPodTemplate {
                 (key, value)
             })
             .collect::<Vec<_>>();
-        let expected_init_data_key = if opts.confidential_pod().is_some() {
-            CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY
-        } else {
-            KATA_COCO_INIT_DATA_ANNOTATION_KEY
-        };
         anyhow::ensure!(
-            annotations
-                .iter()
-                .any(|(key, value)| *key == expected_init_data_key && value.is_some()),
+            annotations.iter().any(
+                |(key, value)| *key == CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY && value.is_some()
+            ),
             "confidential rendering has no measured init-data"
         );
         let network_policy = rendered.pointer("/spec/networkPolicy").cloned();
@@ -5331,11 +5319,7 @@ impl MeasuredPodTemplate {
     pub(crate) fn init_data(&self) -> &str {
         self.annotations
             .iter()
-            .find(|(key, value)| {
-                (*key == CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY
-                    || *key == KATA_COCO_INIT_DATA_ANNOTATION_KEY)
-                    && value.is_some()
-            })
+            .find(|(key, value)| *key == CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY && value.is_some())
             .and_then(|(_, value)| value.as_deref())
             .expect("a measured Pod template has init-data")
     }
@@ -7082,16 +7066,73 @@ mod tests {
     }
 
     fn confidential_runtime_opts() -> TemplateOpts {
+        use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+        use crate::sandbox::template::{
+            GatewayPeer, HostedEgressTemplate, KbsPeer, StandardRuntime,
+        };
+
+        crate::egress::gateway_check::assume_verified();
+        let workspace_image = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "2".repeat(64)
+        );
+        let runtime = StandardRuntime::from_config(
+            &format!(
+                "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+                "1".repeat(64)
+            ),
+            &[WorkspaceDiskConfig {
+                workspace_image: workspace_image.clone(),
+                disk_image: format!(
+                    "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                    "3".repeat(64)
+                ),
+                verity_root_hash: "4".repeat(64),
+                verity_salt: "5".repeat(32),
+                dm_verity_root_hash: Some("6".repeat(64)),
+                dm_verity_data_blocks: Some(4096),
+            }],
+        )
+        .expect("valid standard runtime");
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n";
         TemplateOpts {
-            name: "workspace-env-test".into(),
-            environment_id: "env-test".into(),
+            name: "workspace-be31063a-8ec8-46d5-aa17-75cda1729370".into(),
+            image: workspace_image,
+            environment_id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL.into(),
             workspace_binding_url:
                 "https://codewire-orchestration-workspace-binding.dev.svc.cluster.local:8087".into(),
-            measured_binding_roots:
-                "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n".into(),
-            kata_coco_init_data_enabled: true,
-            kata_coco_kbs_url: "https://kbs.example.test".into(),
+            measured_binding_roots: pem.into(),
+            confidential_storage_manifest_uri: "kbs:///default/codewire-storage-manifests/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            cpu_millicores: 2_000,
+            memory_mib: 4_096,
+            disk_gib: 20,
+            workspace_storage_class: "linstor-confidential".into(),
+            kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+            kata_coco_kbs_ca_pem: pem.into(),
+            kata_coco_kbs_peer: Some(
+                KbsPeer::parse("codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs")
+                    .expect("valid kbs peer"),
+            ),
+            hosted_egress: Some(HostedEgressTemplate {
+                stream_addr: "10.44.0.10:9443".into(),
+                binding_addr: "10.44.0.87:8087".into(),
+                fence_revision: "rev-test-1".into(),
+                gateway: GatewayPeer {
+                    namespace: "envoy-gateway-system".into(),
+                    gateway_name: "codewire".into(),
+                    gateway_namespace: "dev".into(),
+                    port: 10443,
+                },
+                derp_tls_port: 8443,
+                gateway_addr: "10.44.0.20:443".into(),
+                derp_addr: "derp.example.invalid=10.44.0.30:8443".into(),
+                cluster_dns_ip: "10.44.0.10".into(),
+                udp_relay_peers: Vec::new(),
+                oci_mirror_addr: None,
+            }),
+            standard_runtime: Some(runtime),
+            confidential_cw_runtime_catalog_sha256: Some("7".repeat(64)),
             ..Default::default()
         }
     }
@@ -7115,19 +7156,8 @@ mod tests {
         // Only the measured keys, so unrelated annotations are kept.
         assert_eq!(annotations.len(), MEASURED_POD_ANNOTATIONS.len());
         assert_eq!(
-            annotations[KATA_COCO_INIT_DATA_ANNOTATION_KEY],
+            annotations[CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY],
             json!(measured.init_data())
-        );
-        assert!(
-            annotations[KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY]
-                .as_str()
-                .unwrap()
-                .contains("agent.log_vport=1025")
-        );
-        // Without storage there is no confidential volume to declare.
-        assert_eq!(
-            annotations[KATA_CONFIDENTIAL_VOLUME_ANNOTATION],
-            Value::Null
         );
         // Commodity, or a confidential rendering without measured anchors,
         // has no measured runtime.
@@ -7165,8 +7195,8 @@ mod tests {
                 json!({
                     "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
                     "kind": "SandboxClaim",
-                    "metadata": {"name": "sandbox-env-test", "namespace": "dev-sandboxes"},
-                    "spec": {"warmPoolRef": {"name": "shadow-pool-workspace-env-test"}},
+                    "metadata": {"name": "sandbox-be31063a-8ec8-46d5-aa17-75cda1729370", "namespace": "dev-sandboxes"},
+                    "spec": {"warmPoolRef": {"name": "shadow-pool-workspace-be31063a-8ec8-46d5-aa17-75cda1729370"}},
                     "status": {"sandbox": {"name": "workspace-old"}}
                 }),
             ),
@@ -7175,8 +7205,8 @@ mod tests {
                 json!({
                     "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
                     "kind": "SandboxWarmPool",
-                    "metadata": {"name": "shadow-pool-workspace-env-test", "namespace": "dev-sandboxes"},
-                    "spec": {"sandboxTemplateRef": {"name": "workspace-env-test"}}
+                    "metadata": {"name": "shadow-pool-workspace-be31063a-8ec8-46d5-aa17-75cda1729370", "namespace": "dev-sandboxes"},
+                    "spec": {"sandboxTemplateRef": {"name": "workspace-be31063a-8ec8-46d5-aa17-75cda1729370"}}
                 }),
             ),
             (
@@ -7194,7 +7224,7 @@ mod tests {
                     "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
                     "kind": "SandboxTemplate",
                     "metadata": {
-                        "name": "workspace-env-test",
+                        "name": "workspace-be31063a-8ec8-46d5-aa17-75cda1729370",
                         "namespace": "dev-sandboxes",
                         "resourceVersion": "1"
                     },
@@ -7206,7 +7236,7 @@ mod tests {
                 json!({
                     "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
                     "kind": "SandboxTemplate",
-                    "metadata": {"name": "workspace-env-test", "namespace": "dev-sandboxes"},
+                    "metadata": {"name": "workspace-be31063a-8ec8-46d5-aa17-75cda1729370", "namespace": "dev-sandboxes"},
                     "spec": {}
                 }),
             ),
@@ -7229,7 +7259,7 @@ mod tests {
                         "namespace": "dev-sandboxes",
                         "uid": "uid-old",
                         "annotations": {
-                            KATA_COCO_INIT_DATA_ANNOTATION_KEY: expected_init_data,
+                            CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY: expected_init_data,
                         }
                     }
                 }),
@@ -7282,7 +7312,11 @@ mod tests {
         ]);
 
         let init_data = client
-            .reconcile_per_environment_runtime("env-test", "workspace-old", &opts)
+            .reconcile_per_environment_runtime(
+                "be31063a-8ec8-46d5-aa17-75cda1729370",
+                "workspace-old",
+                &opts,
+            )
             .await
             .unwrap();
         assert_eq!(init_data, expected_init_data);
@@ -7290,7 +7324,7 @@ mod tests {
             .wait_for_workspace_pod_annotation(
                 "workspace-old",
                 "uid-old",
-                KATA_COCO_INIT_DATA_ANNOTATION_KEY,
+                CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY,
                 &init_data,
                 Duration::from_secs(1),
             )
@@ -7332,7 +7366,7 @@ mod tests {
                 json!({
                     "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
                     "kind": "SandboxClaim",
-                    "metadata": {"name": "sandbox-env-test", "namespace": "dev-sandboxes"},
+                    "metadata": {"name": "sandbox-be31063a-8ec8-46d5-aa17-75cda1729370", "namespace": "dev-sandboxes"},
                     "spec": {"warmPoolRef": {"name": "shared-pool"}},
                     "status": {"sandbox": {"name": "workspace-old"}}
                 }),
@@ -7349,7 +7383,11 @@ mod tests {
         ]);
 
         let error = client
-            .reconcile_per_environment_runtime("env-test", "workspace-old", &opts)
+            .reconcile_per_environment_runtime(
+                "be31063a-8ec8-46d5-aa17-75cda1729370",
+                "workspace-old",
+                &opts,
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not owned by this environment"));
@@ -7374,7 +7412,7 @@ mod tests {
                     "namespace": "dev-sandboxes",
                     "uid": "uid-new",
                     "annotations": {
-                        KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY: "agent.log_vport=1025"
+                        CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY: "measured"
                     }
                 }
             }),
@@ -7384,8 +7422,8 @@ mod tests {
             .wait_for_workspace_pod_annotation(
                 "workspace-old",
                 "uid-old",
-                KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY,
-                "agent.log_vport=1025",
+                CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY,
+                "measured",
                 Duration::from_secs(1),
             )
             .await

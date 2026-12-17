@@ -51,7 +51,7 @@ EXISTING_ENV_ID=""
 KEEP=0
 SKIP_STOP_START=0
 
-INIT_DATA_ANNOTATION="io.katacontainers.config.hypervisor.cc_init_data"
+INIT_DATA_ANNOTATION="codewire.sh/confidential-init-data"
 MEASURED_ROOTS_ENV="CODEWIRE_MEASURED_BINDING_ROOTS"
 MEASURED_ENVIRONMENT_ENV="CODEWIRE_MEASURED_ENVIRONMENT_ID"
 BINDING_URL_ENV="CODEWIRE_WORKSPACE_BINDING_URL"
@@ -332,22 +332,23 @@ pod_carries_measured_anchors() {
 }
 
 decoded_init_data() { # FILE -> init-data TOML on stdout
-  jq -er --arg key "$INIT_DATA_ANNOTATION" '.metadata.annotations[$key]' "$1" |
-    base64 -d | gzip -dc
+  jq -er --arg key "$INIT_DATA_ANNOTATION" '.metadata.annotations[$key]' "$1"
 }
 
 init_data_pins_the_anchors() {
-  local init="$TMPDIR_PROOF/init-data.toml" name value
+  local init="$TMPDIR_PROOF/init-data.toml" url roots
   decoded_init_data "$TMPDIR_PROOF/pod.json" >"$init" || return 1
+  grep -Fq 'version = "0.1.0"' "$init" || return 1
   grep -Fq "\"codewire_workspace_storage_key_id\" = \"$ENV_ID\"" "$init" || return 1
   if grep -Fq "CODEWIRE_DAEMON_AUTH_TOKEN" "$init"; then return 1; fi
-  for name in "$BINDING_URL_ENV" "$MEASURED_ROOTS_ENV" "$MEASURED_ENVIRONMENT_ENV"; do
-    value="$(jq -c --arg name "$name" \
-      '.spec.containers[] | select(.name == "workspace") | .env[] | select(.name == $name) | .value' \
-      "$TMPDIR_PROOF/pod.json")"
-    grep -Fq "\"name\": \"$name\"" "$init" || return 1
-    grep -Fq "\"value\": $value" "$init" || return 1
-  done
+  url="$(jq -c --arg name "$BINDING_URL_ENV" \
+    '.spec.containers[] | select(.name == "workspace") | .env[] | select(.name == $name) | .value' \
+    "$TMPDIR_PROOF/pod.json")"
+  roots="$(jq -c --arg name "$MEASURED_ROOTS_ENV" \
+    '.spec.containers[] | select(.name == "workspace") | .env[] | select(.name == $name) | .value | sub("[[:space:]]+$"; "")' \
+    "$TMPDIR_PROOF/pod.json")"
+  grep -Fq "\"codewire_workspace_binding_url\" = $url" "$init" || return 1
+  grep -Fq "\"codewire_measured_binding_roots\" = $roots" "$init" || return 1
 }
 
 sandbox_carries_the_pods_init_data() {
@@ -531,7 +532,7 @@ prove_stop_start() {
 
 main() {
   parse_args "$@"
-  for command in jq kubectl ssh scp ssh-keygen base64 gzip; do require_cmd "$command"; done
+  for command in jq kubectl ssh scp ssh-keygen; do require_cmd "$command"; done
   mkdir -p "$PROOF_TMP_PARENT"
   TMPDIR_PROOF="$(mktemp -d "$PROOF_TMP_PARENT/confidential-binding.XXXXXX")"
   trap cleanup EXIT

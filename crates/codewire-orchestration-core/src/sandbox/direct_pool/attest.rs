@@ -530,7 +530,7 @@ pub(crate) fn direct_confidential_isolated(
     if volume_devices.len() != 1
         || volume_devices[0].get("name").and_then(Value::as_str) != Some("workspace")
         || volume_devices[0].get("devicePath").and_then(Value::as_str)
-            != Some(crate::sandbox::template::KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH)
+            != Some(crate::sandbox::template::CONFIDENTIAL_WORKSPACE_BLOCK_DEVICE_PATH)
     {
         return Err("volume_device_mismatch");
     }

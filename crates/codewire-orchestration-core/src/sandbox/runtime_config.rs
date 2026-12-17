@@ -251,7 +251,7 @@ impl SandboxRuntimeConfig {
     }
 
     /// Measured `CWRUNTM1` catalog SHA-256 for confidential SEV-SNP
-    /// `pod-runtime` sandboxes, or `None` when the legacy Kata path is active.
+    /// `pod-runtime` sandboxes.
     pub fn confidential_cw_runtime_catalog_sha256(&self) -> Option<&str> {
         self.confidential
             .as_ref()

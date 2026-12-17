@@ -9,19 +9,16 @@ use super::network::template_network_policy;
 use super::runtime_policy::{
     DOCKER_MODE_GUEST_DIND, DOCKER_MODE_LOCAL_DIND_DIRECT, RUNTIME_PROFILE_COMMODITY,
     RUNTIME_PROFILE_CONFIDENTIAL, RuntimeProfileSpec, dind_image, dind_memory_limit_gib,
-    docker_data_size_gib, kata_coco_kernel_params_annotation, uses_kata_policy_init_data,
-    workspace_storage_class,
+    docker_data_size_gib, uses_kata_policy_init_data, workspace_storage_class,
 };
 use super::workspace_flush::{BLOCK_WORKSPACE_GRACE_SECONDS, workspace_flush_container};
 use codewire_daemon_proto::{WORKSPACE_BINDING_URL_ENV, WORKSPACE_POD_UID_ENV};
 
 use super::{
     CONFIDENTIAL_WORKSPACE_READY_TIMEOUT, DIND_SOCKET_PATH, EXTENSIONS_API_VERSION, HOME_ROOT,
-    KATA_COCO_INIT_DATA_ANNOTATION_KEY, KATA_CONFIDENTIAL_VOLUME_ANNOTATION,
-    KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH, KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY,
-    SANDBOX_SERVICE_ACCOUNT, TemplateOpts, WORKSPACE_ANNOTATION_KEY, WORKSPACE_DAEMON_LISTEN_ADDR,
-    WORKSPACE_DAEMON_PORT, WORKSPACE_DISK_GIB_ANNOTATION_KEY, WORKSPACE_EPHEMERAL_STORAGE_GI,
-    WORKSPACE_READY_TIMEOUT,
+    KATA_COCO_INIT_DATA_ANNOTATION_KEY, SANDBOX_SERVICE_ACCOUNT, TemplateOpts,
+    WORKSPACE_ANNOTATION_KEY, WORKSPACE_DAEMON_LISTEN_ADDR, WORKSPACE_DAEMON_PORT,
+    WORKSPACE_DISK_GIB_ANNOTATION_KEY, WORKSPACE_EPHEMERAL_STORAGE_GI, WORKSPACE_READY_TIMEOUT,
 };
 
 /// Copies the daemon from the support image into `codewire-bin` where the
@@ -318,49 +315,11 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value
                 init_data.into(),
             );
         }
-    } else {
-        if uses_kata_policy_init_data(opts, &runtime_spec) {
-            annotations.insert(
-                KATA_COCO_INIT_DATA_ANNOTATION_KEY.into(),
-                kata_policy_init_data_annotation(opts, true).into(),
-            );
-        }
-        if let Some(kernel_params) = kata_coco_kernel_params_annotation(opts, &runtime_spec) {
-            annotations.insert(
-                KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY.into(),
-                kernel_params.into(),
-            );
-        }
-        if runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL
-            && opts.disk_gib > 0
-            && crate::confidential_storage::validate_manifest_uri(
-                &opts.confidential_storage_manifest_uri,
-            )
-        {
-            let mut mounts = Map::new();
-            mounts.insert("workspace".into(), json!(["/home/codewire", "/workspace"]));
-            if matches!(
-                runtime_spec.docker_mode.as_str(),
-                DOCKER_MODE_LOCAL_DIND_DIRECT | DOCKER_MODE_GUEST_DIND
-            ) {
-                mounts.insert("dind".into(), json!(["/workspace"]));
-            }
-            annotations.insert(
-                KATA_CONFIDENTIAL_VOLUME_ANNOTATION.into(),
-                serde_json::json!({
-                    "workspace": {
-                        "devicePath": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
-                        "manifestUri": opts.confidential_storage_manifest_uri,
-                        "access": "readWrite",
-                        "fsGroup": 1000,
-                        "fsGroupChangePolicy": "OnRootMismatch",
-                        "mounts": mounts,
-                    }
-                })
-                .to_string()
-                .into(),
-            );
-        }
+    } else if uses_kata_policy_init_data(opts, &runtime_spec) {
+        annotations.insert(
+            KATA_COCO_INIT_DATA_ANNOTATION_KEY.into(),
+            kata_policy_init_data_annotation().into(),
+        );
     }
 
     if let Some(egress) = &opts.hosted_egress {
@@ -427,7 +386,7 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value
             "storageClassName": storage_class,
             "resources": { "requests": { "storage": format!("{claim_gib}Gi") } },
         });
-        // Confidential's device is opened by CoCo's storage handler; a
+        // Confidential's raw Block device is passed into the SEV-SNP VM; a
         // commodity one by the guest's `mount-workspace` (#3718).
         if confidential || block_workspace(opts, &runtime_spec) {
             claim_spec["volumeMode"] = "Block".into();
@@ -486,14 +445,6 @@ fn with_systemd_volumes(
 
 fn build_pod_spec(opts: &TemplateOpts, ws: &mut Value, support_image: &str) -> Value {
     let runtime_spec = opts.runtime_profile_spec();
-    let confidential_block = runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL
-        && opts.disk_gib > 0
-        && crate::confidential_storage::validate_manifest_uri(
-            &opts.confidential_storage_manifest_uri,
-        );
-    if confidential_block {
-        configure_confidential_workspace_device(ws);
-    }
     let block = block_workspace(opts, &runtime_spec);
     if block {
         configure_block_workspace_mounts(ws, true);
@@ -580,9 +531,6 @@ fn build_pod_spec(opts: &TemplateOpts, ws: &mut Value, support_image: &str) -> V
 
         containers.push(ws.clone());
         let mut dind = dind_container(opts, &runtime_spec, false);
-        if confidential_block {
-            configure_confidential_workspace_device(&mut dind);
-        }
         if block {
             configure_block_workspace_mounts(&mut dind, true);
             dind_mount_workspace_root(&mut dind);
@@ -600,9 +548,6 @@ fn build_pod_spec(opts: &TemplateOpts, ws: &mut Value, support_image: &str) -> V
 
         containers.push(ws.clone());
         let mut dind = dind_container(opts, &runtime_spec, true);
-        if confidential_block {
-            configure_confidential_workspace_device(&mut dind);
-        }
         if block {
             configure_block_workspace_mounts(&mut dind, true);
             dind_mount_workspace_root(&mut dind);
@@ -1009,17 +954,6 @@ fn dind_mount_workspace_root(dind: &mut Value) {
             "mountPath": DIND_WORKSPACE_ROOT,
             "mountPropagation": "HostToContainer",
         }));
-}
-
-fn configure_confidential_workspace_device(container: &mut Value) {
-    container["volumeMounts"]
-        .as_array_mut()
-        .expect("container volumeMounts array")
-        .retain(|mount| mount["name"].as_str() != Some("workspace"));
-    container["volumeDevices"] = json!([{
-        "name": "workspace",
-        "devicePath": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
-    }]);
 }
 
 /// A workspace is Ready once its daemon process is up, signalled by the

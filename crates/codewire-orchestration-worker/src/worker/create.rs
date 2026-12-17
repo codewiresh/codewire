@@ -3295,6 +3295,30 @@ mod tests {
         assert_eq!(render(&no_coordinator, &env), "");
         // A confidential workspace binds too (B2c), measuring orchestration's
         // own roots; without them it renders nothing at all.
+        let confidential_image = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "2".repeat(64)
+        );
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n";
+        codewire_orchestration_core::egress::gateway_check::assume_verified();
+        let confidential_runtime = crate::sandbox::template::StandardRuntime::from_config(
+            &format!(
+                "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+                "1".repeat(64)
+            ),
+            &[crate::sandbox::runtime_config::WorkspaceDiskConfig {
+                workspace_image: confidential_image.clone(),
+                disk_image: format!(
+                    "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                    "3".repeat(64)
+                ),
+                verity_root_hash: "4".repeat(64),
+                verity_salt: "5".repeat(32),
+                dm_verity_root_hash: Some("6".repeat(64)),
+                dm_verity_data_blocks: Some(4096),
+            }],
+        )
+        .expect("valid standard runtime");
         let confidential = EnvironmentRow {
             isolation_tier: "confidential".into(),
             dedicated_cpu: false,
@@ -3302,19 +3326,43 @@ mod tests {
             ..identity_mode_env()
         };
         let measured_cfg = SandboxWorkerCfg {
-            confidential_binding_roots_pem:
-                "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n".into(),
+            confidential_binding_roots_pem: pem.into(),
+            hosted_egress: codewire_orchestration_core::egress::own_mode::HostedEgress {
+                enabled: true,
+                broker: Some(crate::sandbox::template::HostedEgressTemplate {
+                    stream_addr: "10.44.0.10:9443".into(),
+                    binding_addr: "10.44.0.87:8087".into(),
+                    fence_revision: "rev-test-1".into(),
+                    gateway: crate::sandbox::template::GatewayPeer {
+                        namespace: "envoy-gateway-system".into(),
+                        gateway_name: "codewire".into(),
+                        gateway_namespace: "dev".into(),
+                        port: 10443,
+                    },
+                    derp_tls_port: 8443,
+                    gateway_addr: "10.44.0.20:443".into(),
+                    derp_addr: "derp.example.invalid=10.44.0.30:8443".into(),
+                    cluster_dns_ip: "10.44.0.10".into(),
+                    udp_relay_peers: Vec::new(),
+                    oci_mirror_addr: None,
+                }),
+            },
+            standard_runtime: Some(confidential_runtime),
+            confidential_cw_runtime_catalog_sha256: Some("7".repeat(64)),
+            kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+            kata_coco_kbs_ca_pem: pem.into(),
+            kata_coco_kbs_peer: Some(
+                crate::sandbox::template::KbsPeer::parse(
+                    "codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs",
+                )
+                .expect("valid kbs peer"),
+            ),
             ..cfg.clone()
         };
-        assert_eq!(render(&measured_cfg, &confidential), render(&cfg, &env),);
-        let measured = environment_template_opts(
-            &measured_cfg,
-            "ghcr.io/codewiresh/workspace:1",
-            "base",
-            &confidential,
-            7,
-        )
-        .unwrap();
+        let measured =
+            environment_template_opts(&measured_cfg, &confidential_image, "base", &confidential, 7)
+                .unwrap();
+        assert_eq!(measured.workspace_binding_url, render(&cfg, &env));
         assert_eq!(
             measured.measured_binding_roots,
             measured_cfg.confidential_binding_roots_pem
@@ -4194,23 +4242,77 @@ mod tests {
 
     #[test]
     fn confidential_tier_coexists_with_commodity_process_default() {
+        use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+        use crate::sandbox::template::{
+            CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY, GatewayPeer, HostedEgressTemplate, KbsPeer,
+            StandardRuntime,
+        };
+
+        codewire_orchestration_core::egress::gateway_check::assume_verified();
+        let workspace_image = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "9".repeat(64)
+        );
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n";
+        let runtime = StandardRuntime::from_config(
+            &format!(
+                "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+                "1".repeat(64)
+            ),
+            &[WorkspaceDiskConfig {
+                workspace_image: workspace_image.clone(),
+                disk_image: format!(
+                    "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                    "2".repeat(64)
+                ),
+                verity_root_hash: "3".repeat(64),
+                verity_salt: "4".repeat(32),
+                dm_verity_root_hash: Some("5".repeat(64)),
+                dm_verity_data_blocks: Some(4096),
+            }],
+        )
+        .expect("valid standard runtime");
         let cfg = SandboxWorkerCfg {
             pod_namespace: "dev".into(),
             api_base_url: "https://codewire-dev.sh".into(),
-            confidential_binding_roots_pem:
-                "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n".into(),
+            confidential_binding_roots_pem: pem.into(),
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_COMMODITY.into(),
             docker_mode: crate::sandbox::template::DOCKER_MODE_PROFILE_DEFAULT.into(),
             workspace_storage_class: "linstor-local".into(),
             confidential_workspace_storage_class: "linstor-confidential".into(),
+            hosted_egress: codewire_orchestration_core::egress::own_mode::HostedEgress {
+                enabled: true,
+                broker: Some(HostedEgressTemplate {
+                    stream_addr: "10.44.0.10:9443".into(),
+                    binding_addr: "10.44.0.87:8087".into(),
+                    fence_revision: "rev-test-1".into(),
+                    gateway: GatewayPeer {
+                        namespace: "envoy-gateway-system".into(),
+                        gateway_name: "codewire".into(),
+                        gateway_namespace: "dev".into(),
+                        port: 10443,
+                    },
+                    derp_tls_port: 8443,
+                    gateway_addr: "10.44.0.20:443".into(),
+                    derp_addr: "derp.example.invalid=10.44.0.30:8443".into(),
+                    cluster_dns_ip: "10.44.0.10".into(),
+                    udp_relay_peers: Vec::new(),
+                    oci_mirror_addr: None,
+                }),
+            },
+            standard_runtime: Some(runtime),
+            confidential_cw_runtime_catalog_sha256: Some("6".repeat(64)),
             kata_agent_policy_enabled: true,
-            kata_coco_init_data_enabled: true,
-            kata_coco_kbs_url: "https://kbs.codewire-dev.sh".into(),
-            kata_coco_test_resource_uri: "kbs:///default/codewire/runtime-test-resource".into(),
+            kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+            kata_coco_kbs_ca_pem: pem.into(),
+            kata_coco_kbs_peer: Some(
+                KbsPeer::parse("codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs")
+                    .expect("valid kbs peer"),
+            ),
             ..Default::default()
         };
         let standard = EnvironmentRow {
-            id: "env-coexist".into(),
+            id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
             org_id: "org-1".into(),
             preset_id: None,
             env_type: "sandbox".into(),
@@ -4263,21 +4365,17 @@ mod tests {
         );
         assert!(
             standard_rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-                .get(crate::sandbox::template::KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY)
+                .get(CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY)
                 .is_none(),
-            "commodity environments must not inherit CoCo KBS kernel parameters"
+            "commodity environments must not inherit confidential SEV-SNP init-data"
         );
 
         let mut confidential = standard.clone();
         confidential.isolation_tier = "confidential".into();
-        let confidential_opts = environment_template_opts(
-            &cfg,
-            "ghcr.io/codewiresh/workspace:golden",
-            "workspace",
-            &confidential,
-            7,
-        )
-        .unwrap();
+        let mut confidential_opts =
+            environment_template_opts(&cfg, &workspace_image, "workspace", &confidential, 7)
+                .unwrap();
+        confidential_opts.confidential_storage_manifest_uri = "kbs:///default/codewire-storage-manifests/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
         assert_eq!(
             confidential_opts.runtime_profile,
             crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL
@@ -4285,10 +4383,6 @@ mod tests {
         assert_eq!(
             confidential_opts.runtime_profile_spec().runtime_class_name,
             crate::sandbox::template::RUNTIME_CLASS_CONFIDENTIAL
-        );
-        assert_eq!(
-            confidential_opts.docker_mode,
-            crate::sandbox::template::DOCKER_MODE_GUEST_DIND
         );
         let confidential_rendered = crate::sandbox::template::render_sandbox_template(
             "codewire-runtime",
@@ -4301,9 +4395,15 @@ mod tests {
         );
         assert!(
             confidential_rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-                .get(crate::sandbox::template::KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY)
+                .get(CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY)
                 .is_some(),
-            "confidential environments must receive CoCo KBS kernel parameters"
+            "confidential environments must receive SEV-SNP pod-runtime init-data"
+        );
+        assert!(
+            confidential_rendered["spec"]["podTemplate"]["metadata"]["annotations"]
+                .get("io.katacontainers.config.hypervisor.kernel_params")
+                .is_none(),
+            "confidential environments must not receive legacy Kata kernel_params"
         );
 
         // Without a confidential class the confidential template is refused,

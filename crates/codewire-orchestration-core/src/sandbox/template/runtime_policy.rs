@@ -32,8 +32,6 @@ pub const DOCKER_MODE_PROFILE_DEFAULT: &str = "profile-default";
 pub const DOCKER_MODE_NONE: &str = "none";
 pub const DOCKER_MODE_LOCAL_DIND_DIRECT: &str = "local-dind-direct";
 pub const DOCKER_MODE_GUEST_DIND: &str = "guest-dind";
-pub const KATA_COCO_IMAGE_RESOURCE_TIMEOUT_SECS: u32 = 300;
-const KATA_AGENT_LOG_VPORT: u16 = 1025;
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct RuntimeProfileSpec {
@@ -157,51 +155,7 @@ pub(super) fn uses_kata_policy_init_data(
     opts: &TemplateOpts,
     runtime_spec: &RuntimeProfileSpec,
 ) -> bool {
-    let profile = runtime_spec.profile.as_str();
-    (opts.kata_agent_policy_enabled
-        && matches!(
-            profile,
-            RUNTIME_PROFILE_COMMODITY | RUNTIME_PROFILE_CONFIDENTIAL
-        ))
-        || (opts.kata_coco_init_data_enabled && matches!(profile, RUNTIME_PROFILE_CONFIDENTIAL))
-}
-
-pub(super) fn kata_coco_kernel_params_annotation(
-    opts: &TemplateOpts,
-    runtime_spec: &RuntimeProfileSpec,
-) -> Option<String> {
-    if runtime_spec.profile != RUNTIME_PROFILE_CONFIDENTIAL || !opts.kata_coco_init_data_enabled {
-        return None;
-    }
-    let kbs_url = kernel_param_value(&opts.kata_coco_kbs_url)?;
-    let mut params = Vec::new();
-    let auth_uri = opts.kata_coco_image_registry_auth_uri.trim();
-    if !auth_uri.is_empty() {
-        let auth_uri = kernel_param_value(auth_uri)?;
-        params.push(format!("agent.image_registry_auth={auth_uri}"));
-    }
-    params.push(format!(
-        "agent.image_resource_timeout_secs={KATA_COCO_IMAGE_RESOURCE_TIMEOUT_SECS}"
-    ));
-    // The Pod shares the guest network namespace. Starting api-server-rest
-    // would therefore expose its unauthenticated resource and attestation
-    // routes to workload containers. The Agent needs AA and CDH only.
-    params.push("agent.guest_components_procs=confidential-data-hub".to_string());
-    params.push(format!("agent.aa_kbc_params=cc_kbc::{kbs_url}"));
-    // runtime-rs already forwards the guest agent's bounded INFO+ log stream
-    // from this vsock port. Without the guest listener, CDH failures collapse
-    // to a generic ttRPC status before they reach the node's CRI log.
-    params.push(format!("agent.log_vport={KATA_AGENT_LOG_VPORT}"));
-    Some(params.join(" "))
-}
-
-fn kernel_param_value(raw: &str) -> Option<&str> {
-    let value = raw.trim();
-    if value.is_empty() || value.chars().any(char::is_whitespace) {
-        None
-    } else {
-        Some(value)
-    }
+    opts.kata_agent_policy_enabled && runtime_spec.profile == RUNTIME_PROFILE_COMMODITY
 }
 
 /// The StorageClass of this workspace's claim. The create path chooses it

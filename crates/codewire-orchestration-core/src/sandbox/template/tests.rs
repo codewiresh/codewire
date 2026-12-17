@@ -6,7 +6,6 @@ mod tests {
     use base64::Engine;
     use flate2::read::GzDecoder;
     use serde_json::Value;
-    use sha2::{Digest, Sha256};
     const CONTENT_ADDRESSED_MANIFEST_URI: &str = "kbs:///default/codewire-storage-manifests/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[cfg(unix)]
@@ -110,163 +109,6 @@ mod tests {
         let mut decoded = String::new();
         decoder.read_to_string(&mut decoded).unwrap();
         decoded
-    }
-
-    fn kata_policy_allows(policy: &str, input: &Value) -> bool {
-        let mut engine = regorus::Engine::new();
-        engine.set_strict_builtin_errors(false);
-        engine
-            .add_policy("codewire.rego".to_string(), policy.to_string())
-            .expect("Kata regorus must parse the rendered policy");
-        engine
-            .set_input_json(&input.to_string())
-            .expect("policy input must be valid JSON");
-        let result = engine
-            .eval_query(
-                "data.agent_policy.CreateContainerRequest".to_string(),
-                false,
-            )
-            .expect("Kata regorus must evaluate the rendered policy");
-        assert_eq!(
-            result.result.len(),
-            1,
-            "unexpected policy result: {result:?}"
-        );
-        assert_eq!(
-            result.result[0].expressions.len(),
-            1,
-            "unexpected policy expression result: {result:?}"
-        );
-        result.result[0].expressions[0].value == regorus::Value::Bool(true)
-    }
-
-    fn confidential_create_input(container: &str, image: &str, destinations: &[&str]) -> Value {
-        let digest = Sha256::digest(CONTENT_ADDRESSED_MANIFEST_URI.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let mount_point =
-            format!("/run/kata-containers/shared/containers/passthrough/confidential-{digest}");
-        serde_json::json!({
-            "OCI": {
-                "Annotations": {
-                    "io.kubernetes.cri.container-name": container,
-                    "io.kubernetes.cri.image-name": image,
-                },
-                "Linux": { "Devices": [] },
-                "Mounts": destinations.iter().map(|destination| serde_json::json!({
-                    "destination": destination,
-                    "source": mount_point,
-                    "type_": "bind",
-                    "options": ["rbind", "rprivate", "rw"],
-                })).collect::<Vec<_>>(),
-            },
-            "devices": [],
-            "storages": [{
-                "driver": "blk",
-                "driver_options": [],
-                "fstype": "confidential-storage",
-                "fs_group": {
-                    "group_id": 1000,
-                    "group_change_policy": 1,
-                },
-                "mount_point": mount_point,
-                "options": [],
-                "shared": false,
-                "source": "00/00",
-                "confidential_storage": {
-                    "manifest_uri": CONTENT_ADDRESSED_MANIFEST_URI,
-                    "requested_access": 2,
-                },
-            }],
-        })
-    }
-
-    /// The OCI process the runtime presents for a rendered container: its
-    /// command, and its literal env entries among the ones the kubelet and
-    /// image add. Downward-API entries carry a per-Pod value.
-    fn runtime_process(pod_spec: &Value, container: &str) -> Value {
-        let container = pod_spec["containers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|candidate| candidate["name"] == container)
-            .unwrap();
-        let mut env = vec![
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
-            "HOSTNAME=workspace-0".to_owned(),
-            "KUBERNETES_SERVICE_HOST=10.43.0.1".to_owned(),
-        ];
-        for entry in container["env"].as_array().into_iter().flatten() {
-            let name = entry["name"].as_str().unwrap();
-            match entry["value"].as_str() {
-                Some(value) => env.push(format!("{name}={value}")),
-                None => env.push(format!("{name}=7e7b20f6-0bd2-4f11-8b16-9c239851eb52")),
-            }
-        }
-        json!({ "Args": container["command"].clone(), "Env": env })
-    }
-
-    fn kata_cri_sandbox_create_input() -> Value {
-        serde_json::json!({
-            "OCI": {
-                "Annotations": {
-                    "io.katacontainers.pkg.oci.container_type": "pod_sandbox",
-                    "io.kubernetes.cri.container-type": "sandbox",
-                    "io.kubernetes.cri.podsandbox.image-name": "registry.k8s.io/pause:3.10",
-                },
-                "Linux": { "Devices": [] },
-                "Mounts": [{
-                    "destination": "/proc",
-                    "source": "proc",
-                    "type_": "proc",
-                    "options": ["nosuid", "noexec", "nodev"],
-                }],
-            },
-            "devices": [],
-            "storages": [{
-                "driver": "image_guest_pull",
-                "driver_options": [],
-                "fstype": "overlay",
-                "fs_group": null,
-                "mount_point": "/run/kata-containers/sandbox/rootfs",
-                "options": [],
-                "shared": false,
-                "source": "pause",
-            }],
-        })
-    }
-
-    fn confidential_policy_conformance_fixture() -> Value {
-        serde_json::from_str(include_str!(
-            "../../../../codewire-orchestration/tests/fixtures/confidential-storage-policy-v1.json"
-        ))
-        .expect("shared confidential-storage policy fixture must be valid JSON")
-    }
-
-    fn apply_conformance_patches(request: &mut Value, patches: &Value) {
-        for patch in patches.as_array().expect("patches must be an array") {
-            let path = patch["path"].as_str().expect("patch path must be a string");
-            if let Some(copy_from) = patch.get("copy_from").and_then(Value::as_str) {
-                let value = request
-                    .pointer(copy_from)
-                    .unwrap_or_else(|| panic!("copy source {copy_from:?} must exist"))
-                    .clone();
-                let parent_path = path
-                    .strip_suffix("/-")
-                    .unwrap_or_else(|| panic!("copy destination {path:?} must append to an array"));
-                request
-                    .pointer_mut(parent_path)
-                    .and_then(Value::as_array_mut)
-                    .unwrap_or_else(|| panic!("copy destination parent {parent_path:?} must exist"))
-                    .push(value);
-            } else {
-                *request
-                    .pointer_mut(path)
-                    .unwrap_or_else(|| panic!("replacement path {path:?} must exist")) =
-                    patch["value"].clone();
-            }
-        }
     }
 
     /// A commodity Pod spec's init containers are `mount-workspace`, which
@@ -739,75 +581,6 @@ mod tests {
                 .contains(MANAGED_CREDENTIAL_CLIENTS_ENV)
         );
         assert!(!unselected.to_string().contains("credential-codex"));
-    }
-
-    #[test]
-    fn credential_mounts_preserve_the_measured_confidential_storage_boundary() {
-        let mut opts = measured(credential_opts());
-        opts.kata_coco_init_data_enabled = true;
-        opts.confidential_storage_manifest_uri = CONTENT_ADDRESSED_MANIFEST_URI.into();
-        let authorized = confidential_init_data(&opts).unwrap();
-        let rendered = render_sandbox_template("dev-sandboxes", &opts);
-        assert_eq!(
-            authorized,
-            decode_gzip_base64(
-                rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-                    [KATA_COCO_INIT_DATA_ANNOTATION_KEY]
-                    .as_str()
-                    .unwrap()
-            )
-        );
-        let parsed: toml::Value = toml::from_str(&authorized).unwrap();
-        let policy = parsed["data"]["policy.rego"].as_str().unwrap();
-        let mut workspace =
-            confidential_create_input("workspace", &opts.image, &["/home/codewire", "/workspace"]);
-        workspace["OCI"]["Process"] =
-            runtime_process(&rendered["spec"]["podTemplate"]["spec"], "workspace");
-        workspace["OCI"]["Mounts"].as_array_mut().unwrap().push(json!({"destination":"/run/codewire-credentials/workspace","source":"/synthetic/public-bootstrap","type_":"bind","options":["rbind","ro"]}));
-        assert!(kata_policy_allows(policy, &workspace));
-        let mut substituted = workspace.clone();
-        substituted["storages"][0]["confidential_storage"]["manifest_uri"] = "kbs:///default/codewire-storage-manifests/sha256-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
-        assert!(!kata_policy_allows(policy, &substituted));
-        let mut init = workspace.clone();
-        init["OCI"]["Annotations"]["io.kubernetes.cri.container-name"] =
-            "codewire-daemon-init".into();
-        assert!(
-            !kata_policy_allows(policy, &init),
-            "bootstrap init must not acquire protected workspace storage"
-        );
-        init["storages"] = json!([]);
-        init["OCI"]["Mounts"] = json!([
-            {"destination":"/codewire/bin","source":"/synthetic/daemon-copy","type_":"bind","options":["rbind","rw"]},
-            {"destination":"/codewire/run","source":"/synthetic/daemon-run","type_":"bind","options":["rbind","rw"]},
-        ]);
-        assert!(kata_policy_allows(policy, &init));
-        // The daemon in the workspace container writes Codex's `~/.codex` on
-        // the protected disk. No init container can reach that home, not
-        // even through a plaintext bind at the protected path.
-        for destination in ["/home/codewire", "/workspace"] {
-            let mut home_writer = init.clone();
-            home_writer["OCI"]["Mounts"].as_array_mut().unwrap().push(json!(
-                {"destination":destination,"source":"/synthetic/plaintext-home","type_":"bind","options":["rbind","rw"]}
-            ));
-            assert!(
-                !kata_policy_allows(policy, &home_writer),
-                "init container reached {destination}"
-            );
-        }
-        let rendered_spec = &rendered["spec"]["podTemplate"]["spec"];
-        assert_no_legacy_codex(&rendered);
-        for init in rendered_spec["initContainers"].as_array().unwrap() {
-            for mount in init["volumeMounts"].as_array().unwrap() {
-                assert_ne!(mount["name"], "workspace");
-            }
-            assert!(init.get("volumeDevices").is_none());
-        }
-        opts.credential_runtime = None;
-        assert_eq!(
-            authorized,
-            confidential_init_data(&opts).unwrap(),
-            "public projections do not rewrite the protected-volume policy"
-        );
     }
 
     #[test]
@@ -2183,440 +1956,6 @@ mod tests {
     }
 
     #[test]
-    fn confidential_template_policy_init_data_carries_kbs_config() {
-        let rendered = render_sandbox_template(
-            "codewire-runtime",
-            &TemplateOpts {
-                name: "tmpl-confidential".into(),
-                image: "ghcr.io/codewiresh/workspace:golden".into(),
-                runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
-                workspace_binding_url: MEASURED_BINDING_URL.into(),
-                measured_binding_roots: MEASURED_BINDING_ROOTS.into(),
-                environment_id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
-                confidential_storage_manifest_uri: CONTENT_ADDRESSED_MANIFEST_URI.into(),
-                disk_gib: 20,
-                kata_coco_init_data_enabled: true,
-                kata_coco_kbs_url: "https://kbs.codewire-dev.sh".into(),
-                kata_coco_kbs_ca_pem:
-                    "-----BEGIN CERTIFICATE-----\nCODEWIRE-DEV-CA\n-----END CERTIFICATE-----\n"
-                        .into(),
-                kata_coco_test_resource_uri: "kbs:///default/codewire/runtime-test-resource".into(),
-                ..Default::default()
-            },
-        );
-
-        let pod_template = &rendered["spec"]["podTemplate"];
-        let annotations = pod_template["metadata"]["annotations"].as_object().unwrap();
-        let decoded = decode_gzip_base64(
-            annotations
-                .get(KATA_COCO_INIT_DATA_ANNOTATION_KEY)
-                .unwrap()
-                .as_str()
-                .unwrap(),
-        );
-        for want in [
-            "\"aa.toml\" = '''".to_string(),
-            "[token_configs.kbs]".to_string(),
-            "\"cdh.toml\" = '''".to_string(),
-            "default SetPolicyRequest := false".to_string(),
-            "default CreateContainerRequest := false".to_string(),
-            "url = \"https://kbs.codewire-dev.sh\"".to_string(),
-            CONTENT_ADDRESSED_MANIFEST_URI.to_string(),
-            "\"group_change_policy\": 1".to_string(),
-        ] {
-            assert!(decoded.contains(&want), "missing {want:?} in {decoded}");
-        }
-        assert!(
-            !decoded.contains("[[credentials]]"),
-            "init-data should leave runtime resource retrieval to Agent-only CDH instead of credential prefetch:\n{decoded}"
-        );
-        let init_data: toml::Value = toml::from_str(&decoded).unwrap();
-        let data = init_data["data"].as_table().unwrap();
-        assert_eq!(
-            data["codewire_workspace_storage_key_id"].as_str(),
-            Some("be31063a-8ec8-46d5-aa17-75cda1729370"),
-            "Trustee key release must remain bound to the measured environment ID"
-        );
-        assert_eq!(
-            data["codewire_workspace_storage_manifest_tag"].as_str(),
-            Some("sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
-            "Trustee manifest release must remain bound to the measured content tag"
-        );
-        assert!(
-            !data.contains_key("confidential_storage"),
-            "the retired parallel storage registry must remain absent"
-        );
-        let policy = data["policy.rego"].as_str().unwrap();
-        let mut workspace = confidential_create_input(
-            "workspace",
-            "ghcr.io/codewiresh/workspace:golden",
-            &["/home/codewire", "/workspace"],
-        );
-        workspace["OCI"]["Process"] = runtime_process(&pod_template["spec"], "workspace");
-        assert!(kata_policy_allows(policy, &workspace));
-
-        // The measured anchors the daemon trusts (B2c): each appears exactly
-        // once, with its measured value, or the workspace never starts.
-        let env_of = |request: &Value| -> Vec<String> {
-            request["OCI"]["Process"]["Env"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|entry| entry.as_str().unwrap().to_owned())
-                .collect()
-        };
-        let with_env = |env: Vec<String>| {
-            let mut request = workspace.clone();
-            request["OCI"]["Process"]["Env"] = json!(env);
-            request
-        };
-        for (name, substitute) in [
-            (
-                codewire_daemon_proto::WORKSPACE_MEASURED_BINDING_ROOTS_ENV,
-                "-----BEGIN CERTIFICATE-----\nATTACKER\n-----END CERTIFICATE-----\n",
-            ),
-            (
-                codewire_daemon_proto::WORKSPACE_MEASURED_ENVIRONMENT_ID_ENV,
-                "b3a9c6f2-1d4e-4f5a-8b7c-6d5e4f3a2b1c",
-            ),
-            (
-                codewire_daemon_proto::WORKSPACE_BINDING_URL_ENV,
-                "https://attacker.example:8087",
-            ),
-        ] {
-            let prefix = format!("{name}=");
-            let original = env_of(&workspace);
-            assert_eq!(
-                original
-                    .iter()
-                    .filter(|entry| entry.starts_with(&prefix))
-                    .count(),
-                1,
-                "{name} is rendered exactly once"
-            );
-            let substituted = original
-                .iter()
-                .map(|entry| {
-                    if entry.starts_with(&prefix) {
-                        format!("{prefix}{substitute}")
-                    } else {
-                        entry.clone()
-                    }
-                })
-                .collect();
-            assert!(
-                !kata_policy_allows(policy, &with_env(substituted)),
-                "{name} substituted"
-            );
-            let missing = original
-                .iter()
-                .filter(|entry| !entry.starts_with(&prefix))
-                .cloned()
-                .collect();
-            assert!(!kata_policy_allows(policy, &with_env(missing)), "{name} missing");
-            let mut shadowed = original.clone();
-            shadowed.push(format!("{prefix}{substitute}"));
-            assert!(
-                !kata_policy_allows(policy, &with_env(shadowed)),
-                "{name} shadowed by a second entry"
-            );
-            let mut repeated = original.clone();
-            repeated.push(
-                original
-                    .iter()
-                    .find(|entry| entry.starts_with(&prefix))
-                    .unwrap()
-                    .clone(),
-            );
-            assert!(
-                !kata_policy_allows(policy, &with_env(repeated)),
-                "{name} repeated"
-            );
-        }
-        let mut no_process = workspace.clone();
-        no_process["OCI"].as_object_mut().unwrap().remove("Process");
-        assert!(!kata_policy_allows(policy, &no_process));
-        // The measured init-data carries the anchors themselves and never a
-        // daemon token.
-        for want in [
-            MEASURED_BINDING_URL,
-            "MIIBsynthetic",
-            "be31063a-8ec8-46d5-aa17-75cda1729370",
-        ] {
-            assert!(policy.contains(want), "policy lacks {want}");
-        }
-        assert!(!decoded.contains("CODEWIRE_DAEMON_AUTH_TOKEN"));
-        assert!(!decoded.contains("test-daemon-token"));
-        let dind_image = pod_template["spec"]["containers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|container| container["name"].as_str() == Some("dind"))
-            .and_then(|container| container["image"].as_str())
-            .unwrap();
-        assert!(kata_policy_allows(
-            policy,
-            &confidential_create_input("dind", dind_image, &["/workspace"])
-        ));
-        let cri_sandbox = kata_cri_sandbox_create_input();
-        assert!(
-            kata_policy_allows(policy, &cri_sandbox),
-            "Kata's CRI sandbox request has no container-name and must be authorized before init containers"
-        );
-        let mut sandbox_with_confidential_storage = cri_sandbox.clone();
-        sandbox_with_confidential_storage["storages"] = workspace["storages"].clone();
-        assert!(
-            !kata_policy_allows(policy, &sandbox_with_confidential_storage),
-            "the CRI sandbox must not activate confidential storage"
-        );
-        let mut sandbox_with_protected_mount = cri_sandbox.clone();
-        sandbox_with_protected_mount["OCI"]["Mounts"] = workspace["OCI"]["Mounts"].clone();
-        assert!(
-            !kata_policy_allows(policy, &sandbox_with_protected_mount),
-            "the CRI sandbox must not receive a protected workspace mount"
-        );
-        let mut unnamed_non_sandbox = cri_sandbox.clone();
-        unnamed_non_sandbox["OCI"]["Annotations"]["io.kubernetes.cri.container-type"] =
-            "container".into();
-        assert!(
-            !kata_policy_allows(policy, &unnamed_non_sandbox),
-            "only the canonical CRI sandbox shape may omit container-name"
-        );
-        let mut auxiliary = workspace.clone();
-        auxiliary["OCI"]["Annotations"]["io.kubernetes.cri.container-name"] =
-            "codewire-daemon-init".into();
-        auxiliary["OCI"]["Mounts"] = serde_json::json!([]);
-        auxiliary["storages"] = serde_json::json!([]);
-        assert!(
-            kata_policy_allows(policy, &auxiliary),
-            "containers outside the measured volume declaration remain usable"
-        );
-
-        let mut manifest_substitution = workspace.clone();
-        manifest_substitution["storages"][0]["confidential_storage"]["manifest_uri"] =
-            "kbs:///default/codewire-storage-manifests/sha256-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
-        assert!(!kata_policy_allows(policy, &manifest_substitution));
-        let mut access_downgrade = workspace.clone();
-        access_downgrade["storages"][0]["confidential_storage"]["requested_access"] = 1.into();
-        assert!(!kata_policy_allows(policy, &access_downgrade));
-        let mut image_substitution = workspace.clone();
-        image_substitution["OCI"]["Annotations"]["io.kubernetes.cri.image-name"] =
-            "ghcr.io/codewiresh/workspace:substituted".into();
-        assert!(!kata_policy_allows(policy, &image_substitution));
-        let mut missing_storage = workspace.clone();
-        missing_storage["storages"] = serde_json::json!([]);
-        assert!(!kata_policy_allows(policy, &missing_storage));
-        let mut missing_contract = missing_storage.clone();
-        missing_contract["OCI"]["Mounts"] = serde_json::json!([]);
-        assert!(
-            !kata_policy_allows(policy, &missing_contract),
-            "a protected container must not start without its measured storage contract"
-        );
-        let mut mount_option_substitution = workspace.clone();
-        mount_option_substitution["OCI"]["Mounts"][0]["options"] =
-            serde_json::json!(["rbind", "rw"]);
-        assert!(!kata_policy_allows(policy, &mount_option_substitution));
-        let mut fs_group_substitution = workspace.clone();
-        fs_group_substitution["storages"][0]["fs_group"]["group_id"] = 0.into();
-        assert!(!kata_policy_allows(policy, &fs_group_substitution));
-        let mut mount_point_substitution = workspace.clone();
-        mount_point_substitution["storages"][0]["mount_point"] =
-            "/run/kata-containers/shared/containers/passthrough/confidential-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
-        mount_point_substitution["OCI"]["Mounts"][0]["source"] =
-            mount_point_substitution["storages"][0]["mount_point"].clone();
-        mount_point_substitution["OCI"]["Mounts"][1]["source"] =
-            mount_point_substitution["storages"][0]["mount_point"].clone();
-        assert!(!kata_policy_allows(policy, &mount_point_substitution));
-        let mut extra_storage = workspace.clone();
-        extra_storage["storages"]
-            .as_array_mut()
-            .unwrap()
-            .push(workspace["storages"][0].clone());
-        assert!(!kata_policy_allows(policy, &extra_storage));
-        let mut raw_agent_device = workspace.clone();
-        raw_agent_device["devices"] = serde_json::json!([{
-            "container_path": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
-        }]);
-        assert!(!kata_policy_allows(policy, &raw_agent_device));
-        let mut raw_oci_device = workspace.clone();
-        raw_oci_device["OCI"]["Linux"]["Devices"] = serde_json::json!([{
-            "Path": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
-        }]);
-        assert!(!kata_policy_allows(policy, &raw_oci_device));
-
-        let declaration: serde_json::Value = serde_json::from_str(
-            annotations[KATA_CONFIDENTIAL_VOLUME_ANNOTATION]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            declaration,
-            serde_json::json!({
-                "workspace": {
-                    "devicePath": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
-                    "manifestUri": CONTENT_ADDRESSED_MANIFEST_URI,
-                    "access": "readWrite",
-                    "fsGroup": 1000,
-                    "fsGroupChangePolicy": "OnRootMismatch",
-                    "mounts": {
-                        "workspace": ["/home/codewire", "/workspace"],
-                        "dind": ["/workspace"],
-                    },
-                }
-            })
-        );
-        for (container_name, destinations) in [
-            ("workspace", vec!["/home/codewire", "/workspace"]),
-            ("dind", vec!["/workspace"]),
-        ] {
-            let container = pod_template["spec"]["containers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|container| container["name"].as_str() == Some(container_name))
-                .unwrap();
-            assert_eq!(
-                container["volumeDevices"],
-                serde_json::json!([{
-                    "name": "workspace",
-                    "devicePath": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
-                }])
-            );
-            assert!(
-                container["volumeMounts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|mount| mount["name"].as_str() != Some("workspace"))
-            );
-            assert_eq!(
-                declaration["workspace"]["mounts"][container_name],
-                serde_json::json!(destinations)
-            );
-        }
-        let aa: toml::Value = toml::from_str(data["aa.toml"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            aa["token_configs"]["kbs"]["cert"].as_str(),
-            Some("-----BEGIN CERTIFICATE-----\nCODEWIRE-DEV-CA\n-----END CERTIFICATE-----")
-        );
-        let cdh: toml::Value = toml::from_str(data["cdh.toml"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            cdh["kbc"]["kbs_cert"].as_str(),
-            Some("-----BEGIN CERTIFICATE-----\nCODEWIRE-DEV-CA\n-----END CERTIFICATE-----")
-        );
-        assert_eq!(
-            cdh["protected_resource_uri_prefixes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|value| value.as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["kbs:///default/codewire-workspace-luks/"]
-        );
-        assert!(
-            cdh.get("image").is_none(),
-            "a partial image table would suppress agent.image_registry_auth"
-        );
-        assert_eq!(
-            pod_template["metadata"]["labels"]["codewire.sh/isolation-tier"].as_str(),
-            Some("confidential")
-        );
-        let containers = pod_template["spec"]["containers"].as_array().unwrap();
-        let dind = containers
-            .iter()
-            .find(|container| container["name"].as_str() == Some("dind"))
-            .unwrap();
-        let command = dind["command"].as_array().unwrap();
-        assert_eq!(command[0].as_str(), Some("sh"));
-        assert_eq!(command[1].as_str(), Some("-ec"));
-        let bootstrap = command[2].as_str().unwrap();
-        assert!(bootstrap.contains("CODEWIRE_DOCKER_MOUNT_MODE"));
-        assert!(bootstrap.contains("--data-root \"$data_root\""));
-        assert!(bootstrap.contains("--storage-driver vfs"));
-        assert!(dind["env"].as_array().unwrap().iter().any(|env| {
-            env["name"].as_str() == Some("CODEWIRE_DOCKER_DATA_ROOT")
-                && env["value"].as_str() == Some("/workspace/.codewire/docker-root")
-        }));
-        assert!(dind["env"].as_array().unwrap().iter().any(|env| {
-            env["name"].as_str() == Some("CODEWIRE_DOCKER_MOUNT_MODE")
-                && env["value"].as_str() == Some("none")
-        }));
-    }
-
-    #[test]
-    fn confidential_policy_matches_shared_kata_contract_corpus() {
-        let fixture = confidential_policy_conformance_fixture();
-        assert_eq!(fixture["schema_version"], 1);
-        let manifest_uri = fixture["declaration"]["workspace"]["manifestUri"]
-            .as_str()
-            .unwrap();
-        let image =
-            fixture["workload_request"]["OCI"]["Annotations"]["io.kubernetes.cri.image-name"]
-                .as_str()
-                .unwrap();
-        let rendered = render_sandbox_template(
-            "codewire-runtime",
-            &TemplateOpts {
-                name: "tmpl-confidential-policy-conformance".into(),
-                image: image.into(),
-                runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
-                workspace_binding_url: MEASURED_BINDING_URL.into(),
-                measured_binding_roots: MEASURED_BINDING_ROOTS.into(),
-                docker_mode: DOCKER_MODE_NONE.into(),
-                environment_id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
-                confidential_storage_manifest_uri: manifest_uri.into(),
-                disk_gib: 20,
-                kata_coco_init_data_enabled: true,
-                ..Default::default()
-            },
-        );
-        let annotations = rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-            .as_object()
-            .unwrap();
-        let declaration: Value = serde_json::from_str(
-            annotations[KATA_CONFIDENTIAL_VOLUME_ANNOTATION]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            declaration, fixture["declaration"],
-            "Codewire's typed renderer must emit the shared Kata declaration"
-        );
-
-        let init_data = decode_gzip_base64(
-            annotations[KATA_COCO_INIT_DATA_ANNOTATION_KEY]
-                .as_str()
-                .unwrap(),
-        );
-        let init_data: toml::Value = toml::from_str(&init_data).unwrap();
-        let policy = init_data["data"]["policy.rego"].as_str().unwrap();
-
-        // The shared corpus covers storage. The workspace process carries the
-        // measured binding anchors (B2c), which the corpus leaves out: give
-        // each workload request the rendered process, keeping the corpus
-        // byte-identical with the Kata fork's copy.
-        let mut workload_request = fixture["workload_request"].clone();
-        workload_request["OCI"]["Process"] =
-            runtime_process(&rendered["spec"]["podTemplate"]["spec"], "workspace");
-        for case in fixture["cases"].as_array().unwrap() {
-            let mut request = match case["base"].as_str().unwrap() {
-                "workload" => workload_request.clone(),
-                "sandbox" => fixture["sandbox_request"].clone(),
-                base => panic!("unknown conformance base {base:?}"),
-            };
-            apply_conformance_patches(&mut request, &case["patches"]);
-            assert_eq!(
-                kata_policy_allows(policy, &request),
-                case["allowed"].as_bool().unwrap(),
-                "shared confidential-storage policy case {:?}",
-                case["name"].as_str().unwrap()
-            );
-        }
-    }
-
-    #[test]
     fn confidential_template_requires_content_addressed_manifest_before_mutation() {
         let mut opts = TemplateOpts {
             runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
@@ -2631,155 +1970,6 @@ mod tests {
         opts.confidential_storage_manifest_uri =
             "kbs:///default/codewire-storage-manifests/latest".into();
         assert!(opts.validate_confidential_storage_manifest().is_err());
-    }
-
-    #[test]
-    fn owner_authorization_hashes_the_exact_measured_init_data_bytes() {
-        let opts = TemplateOpts {
-            name: "tmpl-confidential-owner-authorization".into(),
-            image: "ghcr.io/codewiresh/workspace-base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
-            workspace_binding_url: MEASURED_BINDING_URL.into(),
-            measured_binding_roots: MEASURED_BINDING_ROOTS.into(),
-            environment_id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
-            confidential_storage_manifest_uri: CONTENT_ADDRESSED_MANIFEST_URI.into(),
-            disk_gib: 20,
-            kata_coco_init_data_enabled: true,
-            ..Default::default()
-        };
-
-        let authorized = confidential_init_data(&opts).unwrap();
-        let rendered = render_sandbox_template("codewire-runtime", &opts);
-        let measured = decode_gzip_base64(
-            rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-                [KATA_COCO_INIT_DATA_ANNOTATION_KEY]
-                .as_str()
-                .unwrap(),
-        );
-
-        assert_eq!(authorized, measured);
-        assert_eq!(
-            format!("{:x}", Sha256::digest(authorized.as_bytes())),
-            format!("{:x}", Sha256::digest(measured.as_bytes()))
-        );
-    }
-
-    #[test]
-    fn measured_key_release_claim_requires_the_exact_protected_contract() {
-        let mut opts = TemplateOpts {
-            runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
-            workspace_binding_url: MEASURED_BINDING_URL.into(),
-            measured_binding_roots: MEASURED_BINDING_ROOTS.into(),
-            environment_id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
-            confidential_storage_manifest_uri: CONTENT_ADDRESSED_MANIFEST_URI.into(),
-            disk_gib: 20,
-            ..Default::default()
-        };
-        let data = |opts: &TemplateOpts| {
-            let init_data = encoding::build_codewire_kata_policy_init_data(opts, true);
-            toml::from_str::<toml::Value>(&init_data).unwrap()["data"]
-                .as_table()
-                .unwrap()
-                .clone()
-        };
-
-        assert_eq!(
-            data(&opts)["codewire_workspace_storage_key_id"].as_str(),
-            Some("be31063a-8ec8-46d5-aa17-75cda1729370")
-        );
-        assert_eq!(
-            data(&opts)["codewire_workspace_storage_manifest_tag"].as_str(),
-            Some("sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-        );
-
-        opts.confidential_storage_manifest_uri =
-            "kbs:///default/codewire-storage-manifests/latest".into();
-        assert!(!data(&opts).contains_key("codewire_workspace_storage_key_id"));
-        assert!(!data(&opts).contains_key("codewire_workspace_storage_manifest_tag"));
-
-        opts.confidential_storage_manifest_uri = CONTENT_ADDRESSED_MANIFEST_URI.into();
-        opts.environment_id = "BE31063A-8EC8-46D5-AA17-75CDA1729370".into();
-        assert!(!data(&opts).contains_key("codewire_workspace_storage_key_id"));
-        assert!(!data(&opts).contains_key("codewire_workspace_storage_manifest_tag"));
-    }
-
-    #[test]
-    fn confidential_template_carries_coco_resource_kernel_params() {
-        let opts = TemplateOpts {
-            name: "tmpl-confidential-auth".into(),
-            image: "ghcr.io/codewiresh/workspace:golden".into(),
-            support_image: "registry.example.invalid/codewire/daemon:test".into(),
-            runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
-            workspace_binding_url: MEASURED_BINDING_URL.into(),
-            measured_binding_roots: MEASURED_BINDING_ROOTS.into(),
-            kata_coco_init_data_enabled: true,
-            kata_coco_kbs_url:
-                "http://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080".into(),
-            kata_coco_image_registry_auth_uri: "kbs:///default/containers/auth".into(),
-            environment_id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
-            confidential_storage_manifest_uri: CONTENT_ADDRESSED_MANIFEST_URI.into(),
-            disk_gib: 20,
-            server_namespace: "dev".into(),
-            ..Default::default()
-        };
-        let want_kernel_params = "agent.image_registry_auth=kbs:///default/containers/auth agent.image_resource_timeout_secs=300 agent.guest_components_procs=confidential-data-hub agent.aa_kbc_params=cc_kbc::http://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080 agent.log_vport=1025";
-
-        let rendered = render_sandbox_template("codewire-runtime", &opts);
-        let annotations = rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-            .as_object()
-            .unwrap();
-        assert_eq!(
-            annotations
-                .get(KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY)
-                .and_then(Value::as_str),
-            Some(want_kernel_params)
-        );
-    }
-
-    #[test]
-    fn confidential_template_carries_resource_kernel_params_without_registry_auth() {
-        let opts = TemplateOpts {
-            name: "tmpl-confidential-resource".into(),
-            image: "ghcr.io/codewiresh/workspace:golden".into(),
-            runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
-            workspace_binding_url: MEASURED_BINDING_URL.into(),
-            measured_binding_roots: MEASURED_BINDING_ROOTS.into(),
-            kata_coco_init_data_enabled: true,
-            kata_coco_kbs_url:
-                "http://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080".into(),
-            ..Default::default()
-        };
-        let want_kernel_params = "agent.image_resource_timeout_secs=300 agent.guest_components_procs=confidential-data-hub agent.aa_kbc_params=cc_kbc::http://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080 agent.log_vport=1025";
-
-        let rendered = render_sandbox_template("codewire-runtime", &opts);
-        let annotations = rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-            .as_object()
-            .unwrap();
-        assert_eq!(
-            annotations
-                .get(KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY)
-                .and_then(Value::as_str),
-            Some(want_kernel_params)
-        );
-    }
-
-    #[test]
-    fn commodity_template_ignores_registry_auth_kernel_params() {
-        let opts = TemplateOpts {
-            name: "tmpl-commodity-auth".into(),
-            image: "ghcr.io/codewiresh/workspace:golden".into(),
-            runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
-            kata_coco_init_data_enabled: true,
-            kata_coco_kbs_url: "https://kbs.codewire-dev.sh".into(),
-            kata_coco_image_registry_auth_uri: "kbs:///default/containers/auth".into(),
-            ..Default::default()
-        };
-
-        let rendered = render_sandbox_template("codewire-runtime", &opts);
-        let annotations = rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-            .as_object()
-            .unwrap();
-        assert!(!annotations.contains_key(KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY));
     }
 
     #[test]
@@ -3637,22 +2827,55 @@ mod tests {
         assert_eq!(render(&first), render(&second));
     }
 
-    /// A confidential workspace as orchestration renders it on Dev (B2c).
+    /// A confidential SEV-SNP `pod-runtime` workspace as orchestration renders it on Dev.
     fn confidential_golden_opts() -> TemplateOpts {
+        use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+
+        let base = measured(identity_free_opts());
+        let workspace_image = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "6".repeat(64)
+        );
+        let runtime = StandardRuntime::from_config(
+            &format!(
+                "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+                "1".repeat(64)
+            ),
+            &[WorkspaceDiskConfig {
+                workspace_image: workspace_image.clone(),
+                disk_image: format!(
+                    "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                    "2".repeat(64)
+                ),
+                verity_root_hash: "3".repeat(64),
+                verity_salt: "4".repeat(32),
+                dm_verity_root_hash: Some("5".repeat(64)),
+                dm_verity_data_blocks: Some(4096),
+            }],
+        )
+        .expect("valid standard runtime");
         TemplateOpts {
             name: "tmpl-golden-confidential".into(),
+            image: workspace_image,
             environment_id: "be31063a-8ec8-46d5-aa17-75cda1729370".into(),
             support_image: "registry.example.invalid/codewire/daemon@sha256:48549d19114407c712d043af3ba2136d97052a2c30c82935190f75a3a61f13ab".into(),
             confidential_storage_manifest_uri: CONTENT_ADDRESSED_MANIFEST_URI.into(),
+            cpu_millicores: 2_000,
+            memory_mib: 4_096,
             disk_gib: 20,
             workspace_storage_class: "linstor-confidential".into(),
-            kata_coco_init_data_enabled: true,
-            kata_coco_kbs_url:
-                "https://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080".into(),
-            kata_coco_image_registry_auth_uri: "kbs:///default/containers/auth".into(),
+            kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+            kata_coco_kbs_ca_pem: MEASURED_BINDING_ROOTS.into(),
+            kata_coco_kbs_peer: Some(
+                KbsPeer::parse("codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs")
+                    .expect("valid kbs peer"),
+            ),
+            hosted_egress: Some(broker_egress()),
+            standard_runtime: Some(runtime),
+            confidential_cw_runtime_catalog_sha256: Some("7".repeat(64)),
             // A local-cluster knob never reaches a confidential daemon.
             coordinator_extra_roots: true,
-            ..measured(identity_free_opts())
+            ..base
         }
     }
 
@@ -3722,18 +2945,16 @@ mod tests {
         let init_data = confidential_init_data(&opts).unwrap();
         assert_eq!(
             init_data,
-            decode_gzip_base64(
-                template["spec"]["podTemplate"]["metadata"]["annotations"]
-                    [KATA_COCO_INIT_DATA_ANNOTATION_KEY]
-                    .as_str()
-                    .unwrap()
-            )
+            template["spec"]["podTemplate"]["metadata"]["annotations"]
+                [CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY]
+                .as_str()
+                .unwrap()
         );
         for want in [
             MEASURED_BINDING_URL,
             "MIIBsynthetic",
-            codewire_daemon_proto::WORKSPACE_MEASURED_BINDING_ROOTS_ENV,
-            codewire_daemon_proto::WORKSPACE_MEASURED_ENVIRONMENT_ID_ENV,
+            "codewire_measured_binding_roots",
+            "codewire_workspace_storage_key_id",
         ] {
             assert!(init_data.contains(want), "init-data lacks {want}");
         }
@@ -3912,30 +3133,6 @@ mod tests {
                 .collect();
             assert_eq!(data_init["env"], Value::Array(dind_data_env));
         }
-    }
-
-    /// Confidential keeps its DinD bootstrap and its daemon copy exactly:
-    /// its DinD keeps a plain directory, so it runs only busybox on the
-    /// Docker 29.9.2 image and no init container reaches the protected disk.
-    #[test]
-    fn confidential_keeps_its_dind_bootstrap_and_only_the_daemon_copy() {
-        let rendered = render_sandbox_template("dev-sandboxes", &confidential_golden_opts());
-        let spec = &rendered["spec"]["podTemplate"]["spec"];
-        let inits = spec["initContainers"].as_array().unwrap();
-        assert_eq!(inits.len(), 1);
-        assert_eq!(inits[0]["name"], "codewire-daemon-init");
-        assert!(!rendered.to_string().contains(DOCKER_DATA_INIT_CONTAINER));
-        let dind = spec["containers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|container| container["name"] == "dind")
-            .unwrap();
-        assert_eq!(dind["command"], json!(["sh", "-ec", growth_in_dind_bootstrap_script()]));
-        assert!(dind["env"].as_array().unwrap().contains(
-            &json!({ "name": "CODEWIRE_DOCKER_MOUNT_MODE", "value": "none" })
-        ));
-        assert_eq!(dind["image"], DEFAULT_DIND_IMAGE);
     }
 
     /// Moving the data image's preparation changes the pool template, so a

@@ -133,6 +133,7 @@ POOL_POD_LABELS = {"codewire.sh/type": "workspace"}
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 DIGEST_PINNED = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 KATA_INIT_DATA = "io.katacontainers.config.hypervisor.cc_init_data"
+CONFIDENTIAL_INIT_DATA = "codewire.sh/confidential-init-data"
 # Environment or tenant state that never belongs in a shared pool object.
 POOL_FORBIDDEN_TEXT = (
     "codewire.sh/org-id",
@@ -534,8 +535,12 @@ def violations(template: dict[str, Any], label: str) -> list[str]:
 def binding_egress_violations(template: dict[str, Any], label: str) -> list[str]:
     egress = ((template.get("spec") or {}).get("networkPolicy") or {}).get("egress") or []
     binding_rules = [rule for rule in egress if any(port.get("port") == 8087 for port in rule.get("ports") or [])]
+    allowed_selectors = (
+        {"app.kubernetes.io/component": "orchestration"},
+        {"app.kubernetes.io/component": "orchestration", "app.kubernetes.io/name": "codewire"},
+    )
     if len(binding_rules) != 1 or binding_rules[0].get("ports") != [{"port": 8087, "protocol": "TCP"}] or not all(
-        (peer.get("podSelector") or {}).get("matchLabels") == {"app.kubernetes.io/component": "orchestration"}
+        (peer.get("podSelector") or {}).get("matchLabels") in allowed_selectors
         and "namespaceSelector" in peer
         for peer in binding_rules[0].get("to") or [{}]
     ):
@@ -611,21 +616,32 @@ def confidential_violations(template: dict[str, Any], label: str) -> list[str]:
     environment_id = anchors.get(MEASURED_ENVIRONMENT_ENV, "")
     if not UUID.fullmatch(environment_id):
         output.append(f"{label}: measured environment is not a UUID")
-    if "test -f /codewire/run/daemon/ready" not in json.dumps(workspace.get("readinessProbe") or {}):
-        output.append(f"{label}: workspace readiness is not the daemon's local marker")
+    if (workspace.get("readinessProbe") or {}).get("exec", {}).get("command") != [
+        "/usr/local/bin/cw",
+        "__pod-runtime-ready",
+    ]:
+        output.append(f"{label}: workspace readiness is not the pod-runtime ready probe")
     claims = (template.get("spec") or {}).get("volumeClaimTemplates") or []
     if [((claim.get("metadata") or {}).get("labels") or {}).get(ENVIRONMENT_LABEL) for claim in claims] != [environment_id]:
         output.append(f"{label}: the storage claim does not name the measured environment")
-    init_data = init_data_text(template)
-    if not init_data:
-        output.append(f"{label}: Kata init-data is missing or undecodable")
+    annotations = (pod_template.get("metadata") or {}).get("annotations") or {}
+    for legacy_key in (
+        KATA_INIT_DATA,
+        "io.katacontainers.config.hypervisor.kernel_params",
+        "io.katacontainers.volume.confidential",
+    ):
+        if legacy_key in annotations:
+            output.append(f"{label}: confidential template carries legacy Kata annotation {legacy_key}")
+    init_data = annotations.get(CONFIDENTIAL_INIT_DATA)
+    if not isinstance(init_data, str) or 'version = "0.1.0"' not in init_data:
+        output.append(f"{label}: confidential SEV-SNP init-data is missing or malformed")
         init_data = ""
     if f'"codewire_workspace_storage_key_id" = "{environment_id}"' not in init_data:
         output.append(f"{label}: init-data does not measure the bound environment as its storage key")
-    # The measured policy pins each anchor as a pretty-printed contract entry.
-    for name, value in anchors.items():
-        if f'"name": {json.dumps(name)}' not in init_data or f'"value": {json.dumps(value)}' not in init_data:
-            output.append(f"{label}: init-data does not pin {name}")
+    if f'"codewire_workspace_binding_url" = {json.dumps(url)}' not in init_data:
+        output.append(f"{label}: init-data does not pin {BINDING_URL_ENV}")
+    if f'"codewire_measured_binding_roots" = {json.dumps(roots.strip())}' not in init_data:
+        output.append(f"{label}: init-data does not pin {MEASURED_ROOTS_ENV}")
     if "CODEWIRE_DAEMON_AUTH_TOKEN" in init_data:
         output.append(f"{label}: init-data names the environment token")
     output.extend(binding_egress_violations(template, label))
@@ -653,8 +669,7 @@ def confidential_self_test(base: dict[str, Any]) -> None:
 
     def replace_init_data(fixture: dict[str, Any], old: str, new: str) -> None:
         annotations = fixture["spec"]["podTemplate"]["metadata"]["annotations"]
-        text = gzip.decompress(base64.b64decode(annotations[KATA_INIT_DATA])).decode("utf-8")
-        annotations[KATA_INIT_DATA] = base64.b64encode(gzip.compress(text.replace(old, new).encode("utf-8"))).decode("ascii")
+        annotations[CONFIDENTIAL_INIT_DATA] = annotations[CONFIDENTIAL_INIT_DATA].replace(old, new)
 
     other = "b3a9c6f2-1d4e-4f5a-8b7c-6d5e4f3a2b1c"
     measured = env(base, MEASURED_ENVIRONMENT_ENV)["value"]
@@ -678,16 +693,19 @@ def confidential_self_test(base: dict[str, Any]) -> None:
         "value", "https://attacker.example:8087"))
     rejected("plaintext binding URL", lambda f: env(f, BINDING_URL_ENV).__setitem__(
         "value", "http://codewire-orchestration-workspace-binding.dev.svc.cluster.local:8087"))
-    rejected("anchor in DinD", lambda f: next(c for c in spec(f)["containers"] if c["name"] == "dind").setdefault("env", []).append(
-        dict(env(f, MEASURED_ROOTS_ENV))))
-    rejected("token in DinD", lambda f: next(c for c in spec(f)["containers"] if c["name"] == "dind")["volumeMounts"].append(
-        {"name": BINDING_VOLUME, "mountPath": BINDING_MOUNT, "readOnly": True}))
+    rejected("anchor in sidecar", lambda f: spec(f)["containers"].append(
+        {"name": "sidecar", "image": workspace(f)["image"], "env": [dict(env(f, MEASURED_ROOTS_ENV))]}))
+    rejected("token in sidecar", lambda f: spec(f)["containers"].append(
+        {"name": "sidecar", "image": workspace(f)["image"], "volumeMounts": [
+            {"name": BINDING_VOLUME, "mountPath": BINDING_MOUNT, "readOnly": True}]}))
     rejected("caller-chosen UID", lambda f: env(f, "CODEWIRE_POD_UID").__setitem__("valueFrom", {"fieldRef": {"fieldPath": "metadata.name"}}))
     rejected("init-data for another environment", lambda f: replace_init_data(f, measured, other))
     rejected("init-data naming the token", lambda f: replace_init_data(
-        f, '"policy.rego"', '"CODEWIRE_DAEMON_AUTH_TOKEN" = "x"\n"policy.rego"'))
-    rejected("undecodable init-data", lambda f: f["spec"]["podTemplate"]["metadata"]["annotations"].__setitem__(
-        KATA_INIT_DATA, "not base64"))
+        f, "[data]\n", '[data]\n"CODEWIRE_DAEMON_AUTH_TOKEN" = "x"\n'))
+    rejected("legacy Kata init-data annotation", lambda f: f["spec"]["podTemplate"]["metadata"]["annotations"].__setitem__(
+        KATA_INIT_DATA, "legacy"))
+    rejected("malformed init-data", lambda f: f["spec"]["podTemplate"]["metadata"]["annotations"].__setitem__(
+        CONFIDENTIAL_INIT_DATA, "not toml"))
     rejected("second binding egress", lambda f: f["spec"]["networkPolicy"]["egress"].append(
         {"to": [{"ipBlock": {"cidr": "10.0.0.0/8"}}], "ports": [{"protocol": "TCP", "port": 8087}]}))
     rejected("template ingress", lambda f: f["spec"]["networkPolicy"].__setitem__(

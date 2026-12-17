@@ -28,9 +28,54 @@ fn config() -> KubernetesRenderConfig {
     }
 }
 
+const CONFIDENTIAL_TEST_IMAGE: &str = "registry.example.invalid/codewire/workspace@sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+/// A deployment with confidential SEV-SNP `pod-runtime` configured.
+fn confidential_config(fence_revision: &str) -> KubernetesRenderConfig {
+    use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+    use crate::sandbox::template::{KbsPeer, StandardRuntime};
+
+    let pem = "-----BEGIN CERTIFICATE-----\nroots\n-----END CERTIFICATE-----\n";
+    let runtime = StandardRuntime::from_config(
+        &format!(
+            "registry.example.invalid/codewire/pod-runtime@sha256:{}",
+            "1".repeat(64)
+        ),
+        &[WorkspaceDiskConfig {
+            workspace_image: CONFIDENTIAL_TEST_IMAGE.into(),
+            disk_image: format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:{}",
+                "3".repeat(64)
+            ),
+            verity_root_hash: "4".repeat(64),
+            verity_salt: "5".repeat(32),
+            dm_verity_root_hash: Some("6".repeat(64)),
+            dm_verity_data_blocks: Some(4096),
+        }],
+    )
+    .expect("valid standard runtime");
+    KubernetesRenderConfig {
+        hosted_egress: HostedEgress::on(broker(fence_revision)),
+        standard_runtime: Some(runtime),
+        confidential_cw_runtime_catalog_sha256: Some("7".repeat(64)),
+        kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+        kata_coco_kbs_ca_pem: pem.into(),
+        kata_coco_kbs_peer: Some(
+            KbsPeer::parse("codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs")
+                .expect("valid kbs peer"),
+        ),
+        confidential_binding_roots_pem: pem.into(),
+        ..config()
+    }
+}
+
 fn intent(isolation: Isolation) -> RenderingIntent {
     RenderingIntent {
-        image: "registry.example.invalid/custom/image:1".into(),
+        image: if isolation == Isolation::Confidential {
+            CONFIDENTIAL_TEST_IMAGE.into()
+        } else {
+            "registry.example.invalid/custom/image:1".into()
+        },
         template_base: "workspace".into(),
         isolation,
         dedicated_cpu: true,
@@ -62,7 +107,7 @@ fn intent(isolation: Isolation) -> RenderingIntent {
 fn the_policy_the_lockdown_check_expects_is_the_one_the_access_stack_applies() {
     for (config, isolation) in [
         (config(), Isolation::Standard),
-        (config(), Isolation::Confidential),
+        (confidential_config("2"), Isolation::Confidential),
         (
             KubernetesRenderConfig {
                 direct_udp_lb_enabled: false,
@@ -92,7 +137,7 @@ const SANDBOX_UID: &str = "51c208bf-0e29-452b-8d74-06d77da367a9";
 fn the_bridge_the_lockdown_check_expects_is_the_one_a_warm_claim_applies() {
     for (config, isolation) in [
         (config(), Isolation::Standard),
-        (config(), Isolation::Confidential),
+        (confidential_config("2"), Isolation::Confidential),
         (
             KubernetesRenderConfig {
                 direct_udp_lb_enabled: false,
@@ -186,10 +231,13 @@ fn the_template_policy_the_lockdown_check_expects_is_every_templates() {
         config.template_network_policy(Isolation::Standard, HASH),
         Some(render_template_network_policy(&pool, HASH))
     );
-    for isolation in [Isolation::Standard, Isolation::Confidential] {
-        let environment = config.environment(&intent(isolation)).unwrap();
+    for (cfg, isolation) in [
+        (&config, Isolation::Standard),
+        (&confidential_config("2"), Isolation::Confidential),
+    ] {
+        let environment = cfg.environment(&intent(isolation)).unwrap();
         assert_eq!(
-            config.template_network_policy(isolation, HASH),
+            cfg.template_network_policy(isolation, HASH),
             Some(render_template_network_policy(&environment, HASH)),
             "{isolation:?}"
         );
@@ -238,10 +286,7 @@ fn fence_of(template: &serde_json::Value) -> Option<&str> {
 fn hosted_egress_on_makes_every_vm_template_broker_mode_with_the_configured_fence() {
     use crate::sandbox::template::render_sandbox_template;
     for revision in ["2", "3"] {
-        let config = KubernetesRenderConfig {
-            hosted_egress: HostedEgress::on(broker(revision)),
-            ..config()
-        };
+        let config = confidential_config(revision);
         let pool = config
             .pool(WorkspaceShape {
                 cpu_millicores: 2000,
@@ -275,13 +320,13 @@ fn hosted_egress_on_makes_every_vm_template_broker_mode_with_the_configured_fenc
     assert_eq!(pool.hosted_egress, None);
     assert_eq!(fence_of(&render_sandbox_template(NAMESPACE, &pool)), None);
     // Off with the broker settings kept (#6070): a create still renders
-    // direct, a pool and an environment alike.
+    // direct for standard; confidential requires hosted egress on.
     let kept = KubernetesRenderConfig {
         hosted_egress: HostedEgress {
             enabled: false,
             broker: Some(broker("2")),
         },
-        ..config()
+        ..confidential_config("2")
     };
     let pool = kept
         .pool(WorkspaceShape {
@@ -291,10 +336,9 @@ fn hosted_egress_on_makes_every_vm_template_broker_mode_with_the_configured_fenc
         })
         .unwrap();
     assert_eq!(pool.hosted_egress, None);
-    for isolation in [Isolation::Standard, Isolation::Confidential] {
-        let environment = kept.environment(&intent(isolation)).unwrap();
-        assert_eq!(environment.hosted_egress, None, "{isolation:?}");
-    }
+    let environment = kept.environment(&intent(Isolation::Standard)).unwrap();
+    assert_eq!(environment.hosted_egress, None);
+    assert!(kept.environment(&intent(Isolation::Confidential)).is_err());
 }
 
 #[test]
@@ -722,9 +766,17 @@ fn an_existing_sandbox_renders_its_own_mode_and_the_check_expects_the_broker_one
                 enabled,
                 broker: Some(broker("2")),
             },
-            ..config()
+            ..confidential_config("2")
         };
         for isolation in [Isolation::Standard, Isolation::Confidential] {
+            if isolation == Isolation::Confidential && !enabled {
+                assert!(
+                    config
+                        .existing(&intent(isolation), Some(&sandbox_mode(true)))
+                        .is_err()
+                );
+                continue;
+            }
             let expected = config
                 .workspace_network_policy(NAMESPACE, ENVIRONMENT, isolation)
                 .unwrap();

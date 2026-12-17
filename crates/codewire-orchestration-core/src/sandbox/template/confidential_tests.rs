@@ -104,12 +104,12 @@ fn confidential_pod_runtime_renders_hardened_sev_snp_shape_and_measured_init_dat
     );
     assert!(
         pod_meta["annotations"]
-            .get(KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY)
+            .get("io.katacontainers.config.hypervisor.kernel_params")
             .is_none()
     );
     assert!(
         pod_meta["annotations"]
-            .get(KATA_CONFIDENTIAL_VOLUME_ANNOTATION)
+            .get("io.katacontainers.volume.confidential")
             .is_none()
     );
 
@@ -290,8 +290,45 @@ fn confidential_pod_runtime_validation_refuses_unsafe_or_incomplete_inputs() {
     pooled.name = "cw-pool-2000m-4096mi-20gi-deadbeef".into();
     assert!(pooled.validate_confidential_pod_runtime().is_err());
 
+    // Missing catalog SHA must fail closed (no legacy Kata fallback).
+    let mut missing_sha = base.clone();
+    missing_sha.confidential_cw_runtime_catalog_sha256 = None;
+    missing_sha.kata_agent_policy_enabled = true;
+    missing_sha.kata_coco_init_data_enabled = true;
+    assert!(missing_sha.validate_confidential_pod_runtime().is_err());
+    assert!(confidential_init_data(&missing_sha).is_err());
+
     // Malformed catalog SHA.
-    let mut bad_sha = base;
+    let mut bad_sha = base.clone();
     bad_sha.confidential_cw_runtime_catalog_sha256 = Some("not-hex".into());
     assert!(bad_sha.validate_confidential_pod_runtime().is_err());
+
+    // Even with legacy Kata flags set, confidential rendering never emits Kata
+    // init-data, kernel_params, or confidential-volume annotations.
+    let mut with_legacy_flags = base;
+    with_legacy_flags.kata_agent_policy_enabled = true;
+    with_legacy_flags.kata_coco_init_data_enabled = true;
+    with_legacy_flags.kata_coco_image_registry_auth_uri = "kbs:///default/containers/auth".into();
+    let rendered = render_sandbox_template("dev-sandboxes", &with_legacy_flags);
+    let annotations = &rendered["spec"]["podTemplate"]["metadata"]["annotations"];
+    assert!(
+        annotations
+            .get(KATA_COCO_INIT_DATA_ANNOTATION_KEY)
+            .is_none()
+    );
+    assert!(
+        annotations
+            .get("io.katacontainers.config.hypervisor.kernel_params")
+            .is_none()
+    );
+    assert!(
+        annotations
+            .get("io.katacontainers.volume.confidential")
+            .is_none()
+    );
+    assert!(
+        annotations
+            .get(CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY)
+            .is_some()
+    );
 }

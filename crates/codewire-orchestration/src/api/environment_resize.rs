@@ -31,7 +31,9 @@ pub use crate::resize_model::{
 use crate::runtime::ResizeState;
 use crate::runtime::{Placement, VolumeRef};
 #[cfg(test)]
-use crate::sandbox::template::{RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_RUNC};
+use crate::sandbox::template::{
+    RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_RUNC,
+};
 
 #[derive(Debug, Clone)]
 pub struct ResizeEnvironmentParams {
@@ -1134,12 +1136,12 @@ mod tests {
             EnvironmentResizeExecutionMode::InPlace
         );
 
-        let kata_snp = ResizeState {
-            runtime_class_name: "kata-qemu-snp".into(),
+        let confidential_runtime = ResizeState {
+            runtime_class_name: RUNTIME_CLASS_CONFIDENTIAL.into(),
             ..compatible.clone()
         };
         assert_eq!(
-            classify_execution_mode("running", previous, desired, Some(&kata_snp))
+            classify_execution_mode("running", previous, desired, Some(&confidential_runtime))
                 .unwrap()
                 .0,
             EnvironmentResizeExecutionMode::Restart
@@ -1175,7 +1177,11 @@ mod tests {
             disk_gb: 200,
             ..previous
         };
-        for runtime_class in [RUNTIME_CLASS_COMMODITY, "kata-clh", "kata-qemu-snp"] {
+        for runtime_class in [
+            RUNTIME_CLASS_COMMODITY,
+            "kata-clh",
+            RUNTIME_CLASS_CONFIDENTIAL,
+        ] {
             let pod = pod_with_runtime_class(runtime_class);
             assert_eq!(
                 classify_execution_mode("running", previous, desired, Some(&pod))

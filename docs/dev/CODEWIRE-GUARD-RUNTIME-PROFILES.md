@@ -15,7 +15,7 @@ itself a runtime or a CRI handler.
 | `runc` | `runc` | containerd runc | diagnostic/bootstrap only | baseline Kubernetes container isolation only |
 | `standard` | `standard` | Codewire's own VM runtime (Cloud Hypervisor inside a non-root container) | default hosted runtime (Dev and Production, #6817) | VM boundary whose VM process is itself confined to a container with no capabilities; claims no secrecy from the host's root |
 | `gvisor` | `gvisor` | gVisor (`runsc` user-space Sentry kernel, `systrap` platform) | target, organization opt-in (#6935) | user-space syscall-interception boundary without a hardware VM or `/dev/kvm`; no Docker; claims no secrecy from the host's root |
-| `confidential` | `confidential` | Kata + QEMU-SNP (`kata-qemu-snp`); migrating to Codewire's own Cloud Hypervisor SEV-SNP `pod-runtime` + Trustee (#76, #2321) | host/SNP proof in progress | hardware TEE boundary; untrusted-host `pod-runtime` + Trustee attestation and secret-release gates |
+| `confidential` | `confidential` | Codewire's own Cloud Hypervisor AMD SEV-SNP `pod-runtime` + Trustee (#76, #2321) | active | hardware TEE boundary; untrusted-host `pod-runtime` + Trustee attestation and secret-release gates |
 
 The legacy `commodity` (Kata + Cloud Hypervisor) profile is retired (#7506).
 
@@ -78,7 +78,7 @@ Docker is a profile capability, not a runtime profile.
 |---|---|---|
 | `runc` | `none` | no Docker socket unless local DinD is explicitly enabled |
 | `commodity` | `guest-dind` | workspace talks directly to guest-local `docker:dind` inside the Kata VM |
-| `confidential` | `guest-dind` | same shape as commodity, inside the SNP-backed Kata VM |
+| `confidential` | `none` | Docker runs inside the SEV-SNP VM (`pod-runtime`); the Pod has no Docker sidecar container |
 | `standard` | `none` | Docker runs inside the VM; the Pod has no Docker container, and any other mode is refused |
 | `gvisor` | `none` | Docker is disallowed; the Pod has no Docker container and no `--net-raw` / packet-socket-write runtime flags, and any other mode is refused |
 
@@ -159,15 +159,14 @@ guest before the workload starts, by one init container, `hosted-egress-tun`.
 
 ## Kata Agent Policy Init Data
 
-`commodity` and `confidential` can render Codewire-owned Kata init-data on the
-SandboxTemplate pod template:
+The retired `commodity` profile renders Codewire-owned Kata init-data on the
+SandboxTemplate pod template when `SANDBOX_KATA_AGENT_POLICY_ENABLED=true`:
 
 ```text
 io.katacontainers.config.hypervisor.cc_init_data=<gzip+base64 init-data TOML>
 ```
 
-For `commodity`, enable the annotation with
-`SANDBOX_KATA_AGENT_POLICY_ENABLED=true`. This carries only `policy.rego`.
+This carries only `policy.rego`.
 The base policy keeps the Codewire lifecycle, logs, exec, guest Docker, and
 tailnet paths working while denying host-driven policy replacement,
 diagnostic-data collection, and tracing requests:
@@ -177,43 +176,9 @@ diagnostic-data collection, and tracing requests:
 - `default StartTracingRequest := false`
 - `default StopTracingRequest := false`
 
-For `confidential`, `SANDBOX_KATA_AGENT_POLICY_ENABLED=true` can carry the same
-policy. `SANDBOX_KATA_COCO_INIT_DATA_ENABLED=true` is the confidential/CoCo
-compatibility switch for the same annotation plus optional Trustee/KBS data.
-When `SANDBOX_KATA_COCO_KBS_URL` is set, the payload also carries CoCo
-guest-components config:
-
-- `aa.toml` with `[token_configs.kbs].url`
-- `cdh.toml` with `[kbc].name = "cc_kbc"`, the same KBS URL, and
-  `protected_resource_uri_prefixes = ["kbs:///default/codewire-workspace-luks/"]`
-
-Codewire does not prefetch test resources with a `[[credentials]]` block in the
-default smoke path. CDH credential prefetch runs during guest component startup,
-before pod networking is reliably available on the kata-qemu-snp path. The
-confidential profile does not start `api-server-rest`: workload containers share
-the guest network namespace, so loopback is not an isolation boundary. Internal
-Agent image pulls and volume activation use CDH over its private Unix socket;
-the runtime smoke proves the workload cannot reach port 8006.
-
-Private registry pulls from inside a confidential guest need a second
-annotation from the CoCo authenticated-registry path:
-
-```text
-io.katacontainers.config.hypervisor.kernel_params=
-  agent.image_registry_auth=kbs:///default/containers/auth
-  agent.image_resource_timeout_secs=300
-  agent.guest_components_procs=confidential-data-hub
-  agent.aa_kbc_params=cc_kbc::<KBS URL>
-```
-
-Codewire renders the 300-second image-resource deadline,
-`agent.guest_components_procs=confidential-data-hub`, and `agent.aa_kbc_params` whenever
-`SANDBOX_KATA_COCO_KBS_URL` is set on the `confidential` profile. The inner
-deadline includes fresh attestation and remains below the outer image-pull and
-kubelet deadlines. Codewire adds `agent.image_registry_auth` only when
-`SANDBOX_KATA_COCO_IMAGE_REGISTRY_AUTH_URI` is set. For Codewire-owned support
-images, prefer public immutable digests and later signing/encryption; use the
-KBS auth URI for private user images or a constrained dev proof.
+`confidential` workspaces never use Kata agent policy or Kata CoCo kernel
+parameters; they run exclusively on Cloud Hypervisor AMD SEV-SNP `pod-runtime`
+with measured `codewire.sh/confidential-init-data` TOML bound into `HOST_DATA`.
 
 The workspace's network policy admits the key broker on the URL's port. By
 default the peer is the namespace in the URL's Service name.
@@ -222,17 +187,6 @@ instead, matched by namespace and labels together. A URL whose host is an
 address names no namespace, and a policy rule on a Service address never
 matches after the address is translated, so such a URL requires the peer, and
 orchestration refuses to start without it.
-
-`SANDBOX_KATA_AGENT_POLICY_ENABLED` defaults to `false` in the base config and
-is enabled in the hosted Dev profile once the active Kata/Cloud Hypervisor node
-accepts the annotation. `SANDBOX_KATA_COCO_INIT_DATA_ENABLED` remains `false` for
-commodity dev because commodity is not claiming CoCo, SNP, TDX, Trustee, or
-cryptographic host-root protection.
-
-For `commodity`, Agent Policy is defense in depth only: a malicious node root
-can still modify the policy, guest image, or agent. `confidential` is the tier
-where the same mechanism becomes part of a cryptographically verified
-secret-release path.
 
 The guest-components plus Trustee/KBS test resource must be
 public/non-sensitive until SNP/TDX attestation is part of the release path;
