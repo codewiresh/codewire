@@ -99,6 +99,8 @@ pub(crate) struct MeshNetworkDetailTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) detail: crate::mesh_connect::MeshNetworkDetail,
+    pub(crate) rex_config: Option<crate::mesh_connect::MeshRexConfigView>,
+    pub(crate) rex_tailscale_connections: Vec<crate::tailscale_connect::TailscaleConnectionRow>,
     pub(crate) notice: String,
     pub(crate) error: String,
     pub(crate) csrf_token: String,

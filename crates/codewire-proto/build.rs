@@ -54,6 +54,7 @@ fn main() {
         "codewire/v1/mesh_network.proto",
         "codewire/v1/mesh_node.proto",
         "codewire/v1/mesh_peer.proto",
+        "codewire/v1/mesh_rex.proto",
         "codewire/v1/organization.proto",
         "codewire/v1/port.proto",
         "codewire/v1/preset.proto",

@@ -1282,6 +1282,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             tailscale_connections_router(&api_state, identity.as_ref(), identity_enabled),
             connect_auth.clone(),
         )
+        .with_unary_connect_routes_auth(
+            codewire_orchestration::connect::mesh_rex::router(api_state.clone()),
+            connect_auth.clone(),
+        )
         .with_health_and_db_probe(pool.clone(), move || {
             let ready = secret_readiness.is_ready();
             async move { ready }

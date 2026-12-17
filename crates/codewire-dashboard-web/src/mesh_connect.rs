@@ -6,9 +6,10 @@
 use axum::http::HeaderValue;
 use buffa::EnumValue;
 use codewire_proto::codewire::v1::{
-    ListMeshNetworkSummariesRequest, ListMeshPeersRequest, MeshNetworkAccess, MeshNetworkSummary,
-    MeshPeer, MeshPeerPlacement, MeshPeerServiceClient, MeshPeerSession,
-    UpdateMeshNetworkPolicyRequest,
+    GetMeshRexConfigRequest, ListMeshNetworkSummariesRequest, ListMeshPeersRequest,
+    MeshNetworkAccess, MeshNetworkSummary, MeshPeer, MeshPeerPlacement, MeshPeerServiceClient,
+    MeshPeerSession, MeshRexConfig, MeshRexServiceClient, UpdateMeshNetworkPolicyRequest,
+    UpdateMeshRexConfigRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -69,6 +70,96 @@ pub(crate) struct MeshNetworkDetail {
     pub(crate) access_label: &'static str,
     pub(crate) access_tone: &'static str,
     pub(crate) peers: Vec<MeshPeerRow>,
+}
+
+/// Per-Mesh virtual Rex server settings, rendered only when the organization
+/// has `rex_hub_enabled = true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MeshRexConfigView {
+    pub(crate) enabled: bool,
+    pub(crate) tailscale_connection_id: String,
+    pub(crate) tailnet_hostname: String,
+    pub(crate) allow_tailnet_members: bool,
+    pub(crate) default_preset_id: String,
+    pub(crate) default_credential_profile_id: String,
+    pub(crate) default_visibility: String,
+}
+
+impl From<MeshRexConfig> for MeshRexConfigView {
+    fn from(c: MeshRexConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            tailscale_connection_id: c.tailscale_connection_id,
+            tailnet_hostname: c.tailnet_hostname,
+            allow_tailnet_members: c.allow_tailnet_members,
+            default_preset_id: c.default_preset_id,
+            default_credential_profile_id: c.default_credential_profile_id,
+            default_visibility: if c.default_visibility.is_empty() {
+                "private".to_owned()
+            } else {
+                c.default_visibility
+            },
+        }
+    }
+}
+
+pub(crate) async fn get_rex_config(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    network_id: &str,
+) -> Result<MeshRexConfigView, ConnectError> {
+    let client = MeshRexServiceClient::new(transport(state, cookie), client_config(state));
+    let response = client
+        .get_mesh_rex_config(GetMeshRexConfigRequest {
+            org_id: org_id.to_owned(),
+            network_id: network_id.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    let cfg = response
+        .into_owned()
+        .config
+        .into_option()
+        .unwrap_or_default();
+    Ok(MeshRexConfigView::from(cfg))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_rex_config(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    network_id: &str,
+    enabled: bool,
+    tailscale_connection_id: String,
+    tailnet_hostname: String,
+    allow_tailnet_members: bool,
+    default_preset_id: String,
+    default_credential_profile_id: String,
+    default_visibility: String,
+) -> Result<MeshRexConfigView, ConnectError> {
+    let client = MeshRexServiceClient::new(transport(state, cookie), client_config(state));
+    let response = client
+        .update_mesh_rex_config(UpdateMeshRexConfigRequest {
+            org_id: org_id.to_owned(),
+            network_id: network_id.to_owned(),
+            enabled,
+            tailscale_connection_id,
+            tailnet_hostname,
+            allow_tailnet_members,
+            default_preset_id,
+            default_credential_profile_id,
+            default_visibility,
+            ..Default::default()
+        })
+        .await?;
+    let cfg = response
+        .into_owned()
+        .config
+        .into_option()
+        .unwrap_or_default();
+    Ok(MeshRexConfigView::from(cfg))
 }
 
 fn transport(state: &AppState, cookie: HeaderValue) -> BrowserTransport {

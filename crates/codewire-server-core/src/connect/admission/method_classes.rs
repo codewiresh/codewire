@@ -374,6 +374,9 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.TailscaleConnectionService/ListTailscaleConnections", EveryKey),
     ("/codewire.v1.TailscaleConnectionService/DeleteTailscaleConnection", Needs(P::ManageSecrets)),
     ("/codewire.v1.TailscaleConnectionService/UpdateEnvironmentTailscale", Needs(P::WriteNetworkPolicies)),
+    ("/codewire.v1.MeshRexService/GetMeshRexConfig", EveryKey),
+    ("/codewire.v1.MeshRexService/ListMeshRexConfigs", EveryKey),
+    ("/codewire.v1.MeshRexService/UpdateMeshRexConfig", Needs(P::WriteNetworkPolicies)),
 
     ("/codewire.console.v1.AccountService/GetGitIdentity", NeverKey),
     ("/codewire.console.v1.AccountService/UpdateGitIdentity", NeverKey),

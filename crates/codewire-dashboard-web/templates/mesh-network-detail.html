@@ -51,6 +51,43 @@
                 <div><button class="cw-button cw-button--accent" type="submit">Update policy</button></div>
               </form>
             </section>
+            {% if let Some(rex) = rex_config %}
+            <section class="cw-card" aria-labelledby="mesh-rex-hub-title" data-mesh-rex-hub>
+              <div class="cw-card-header">
+                <h2 id="mesh-rex-hub-title" class="cw-card-title">Rex Hub</h2>
+                {% if rex.enabled %}<span class="cw-badge" data-tone="success">Enabled</span>{% else %}<span class="cw-badge">Off</span>{% endif %}
+              </div>
+              <form class="cw-card-content cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/rex-hub">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <p class="cw-muted">Expose every VM and durable session in this Mesh as a single virtual Rex server on your tailnet. Connect from Rex on macOS, Linux, or iOS via Add Host with no local daemon.</p>
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="enabled" value="on"{% if rex.enabled %} checked{% endif %}> Enable virtual Rex server for this Mesh</label>
+                <div class="cw-field">
+                  <label class="cw-label" for="mesh-rex-tailscale">Tailscale / Headscale connection</label>
+                  <select class="cw-select" id="mesh-rex-tailscale" name="tailscale_connection_id">
+                    <option value="">None (not exposed on a tailnet)</option>
+                    {% for conn in rex_tailscale_connections %}
+                    <option value="{{ conn.id }}"{% if rex.tailscale_connection_id == conn.id %} selected{% endif %}>{{ conn.name }} ({{ conn.provider }})</option>
+                    {% endfor %}
+                  </select>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="mesh-rex-hostname">Tailnet hostname</label>
+                  <input class="cw-input" id="mesh-rex-hostname" name="tailnet_hostname" type="text" value="{{ rex.tailnet_hostname }}" placeholder="cw-{{ detail.network_id }}" maxlength="63">
+                  <p class="cw-muted">Appears in Rex Add Host as <code>{{ rex.tailnet_hostname }}</code> on the selected tailnet.</p>
+                </div>
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="allow_tailnet_members" value="on"{% if rex.allow_tailnet_members %} checked{% endif %}> Allow tailnet members without a matched Codewire account to view organization-shared VMs</label>
+                <p class="cw-muted">Off by default: callers must match a Codewire member of this Mesh (they see their own private VMs plus org-shared VMs). When on, unmatched tailnet peers admitted by Tailscale ACLs can view org-shared VMs only — never private VMs.</p>
+                <div class="cw-field">
+                  <label class="cw-label" for="mesh-rex-visibility">Default visibility for VMs created from Rex (New Session)</label>
+                  <select class="cw-select" id="mesh-rex-visibility" name="default_visibility">
+                    <option value="private"{% if rex.default_visibility == "private" %} selected{% endif %}>Private — creator and org admins only</option>
+                    <option value="organization"{% if rex.default_visibility == "organization" %} selected{% endif %}>Organization — shared with all members of this Mesh</option>
+                  </select>
+                </div>
+                <div><button class="cw-button cw-button--accent" type="submit">Save Rex Hub settings</button></div>
+              </form>
+            </section>
+            {% endif %}
             {% endif %}
             {% if detail.peers.is_empty() %}
             <section class="cw-card cw-empty" aria-labelledby="mesh-peers-empty-title">

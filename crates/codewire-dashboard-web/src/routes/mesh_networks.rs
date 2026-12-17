@@ -49,6 +49,26 @@ pub(super) struct UpdatePolicySubmission {
     peer_access: String,
 }
 
+#[derive(Deserialize)]
+pub(super) struct UpdateRexHubSubmission {
+    #[serde(rename = "_csrf", default)]
+    csrf: String,
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    tailscale_connection_id: String,
+    #[serde(default)]
+    tailnet_hostname: String,
+    #[serde(default)]
+    allow_tailnet_members: Option<String>,
+    #[serde(default)]
+    default_preset_id: String,
+    #[serde(default)]
+    default_credential_profile_id: String,
+    #[serde(default)]
+    default_visibility: String,
+}
+
 fn list_path(slug: &str) -> String {
     format!("/{slug}/networks/")
 }
@@ -71,17 +91,22 @@ fn valid_network_id(network_id: &str) -> bool {
 fn notice_message(code: &str) -> &'static str {
     match code {
         "policy-updated" => "Mesh network access policy updated.",
+        "rex-hub-updated" => "Rex Hub settings updated.",
         _ => "",
     }
 }
 
 fn error_message(code: &str) -> &'static str {
     match code {
-        "not-authorized" => "Only an organization owner or admin can update Mesh network policy.",
+        "not-authorized" => "Only an organization owner or admin can update Mesh network settings.",
         "invalid-network" => {
             "Enter a valid Mesh network name (lowercase letters, digits, and hyphens)."
         }
         "invalid-access" => "Choose ports, managed, or commands access.",
+        "rex-hub-disabled" => "Rex Hub is not enabled for this organization.",
+        "rex-hub-update-failed" => {
+            "Could not update Rex Hub settings. Check the hostname and try again."
+        }
         "update-failed" => "Could not update the Mesh network policy. Try again.",
         _ => "",
     }
@@ -147,30 +172,51 @@ pub(super) async fn detail_page(
     if !valid_network_id(&network_id) {
         return mutation_redirect(list_path(&slug), "", "invalid-network", &headers);
     }
-    let (detail, load_error): (MeshNetworkDetail, String) =
-        match mesh_connect::network_detail(&state, cookie, &organization.id, &network_id, &slug)
+    let (detail, load_error): (MeshNetworkDetail, String) = match mesh_connect::network_detail(
+        &state,
+        cookie.clone(),
+        &organization.id,
+        &network_id,
+        &slug,
+    )
+    .await
+    {
+        Ok(detail) => (detail, String::new()),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::Unauthenticated | ErrorCode::NotFound | ErrorCode::PermissionDenied
+            ) =>
+        {
+            return connect_page_error(error, &continuation, &headers);
+        }
+        Err(_) => (
+            MeshNetworkDetail {
+                network_id: network_id.clone(),
+                access_value: "managed",
+                access_label: "Managed agents",
+                access_tone: "success",
+                peers: Vec::new(),
+            },
+            "Peers could not be loaded. Reload the page to try again.".to_owned(),
+        ),
+    };
+    let (rex_config, rex_tailscale_connections) = if organization.can_admin {
+        match mesh_connect::get_rex_config(&state, cookie.clone(), &organization.id, &network_id)
             .await
         {
-            Ok(detail) => (detail, String::new()),
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::Unauthenticated | ErrorCode::NotFound | ErrorCode::PermissionDenied
-                ) =>
-            {
-                return connect_page_error(error, &continuation, &headers);
+            Ok(cfg) => {
+                let conns = crate::tailscale_connect::list(&state, cookie, &organization.id)
+                    .await
+                    .map(|list| list.connections)
+                    .unwrap_or_default();
+                (Some(cfg), conns)
             }
-            Err(_) => (
-                MeshNetworkDetail {
-                    network_id: network_id.clone(),
-                    access_value: "managed",
-                    access_label: "Managed agents",
-                    access_tone: "success",
-                    peers: Vec::new(),
-                },
-                "Peers could not be loaded. Reload the page to try again.".to_owned(),
-            ),
-        };
+            Err(_) => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
     let token = page_csrf_token(&headers);
     let error = if !load_error.is_empty() {
         load_error
@@ -181,6 +227,8 @@ pub(super) async fn detail_page(
         view: &dashboard,
         organization: &organization,
         detail,
+        rex_config,
+        rex_tailscale_connections,
         notice: notice_message(&flash.notice).to_owned(),
         error,
         csrf_token: token.clone(),
@@ -278,6 +326,54 @@ pub(super) async fn update_policy(
     }
 }
 
+pub(super) async fn update_rex_hub(
+    State(state): State<AppState>,
+    Path((slug, network_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(submission): Form<UpdateRexHubSubmission>,
+) -> Response {
+    let continuation = detail_path(&slug, &network_id);
+    let (_dashboard, organization, cookie) = match action_context(
+        &state,
+        &headers,
+        &slug,
+        &submission.csrf,
+        continuation.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    if !organization.can_admin {
+        return mutation_redirect(continuation, "", "not-authorized", &headers);
+    }
+    if !valid_network_id(&network_id) {
+        return mutation_redirect(list_path(&slug), "", "invalid-network", &headers);
+    }
+    match mesh_connect::update_rex_config(
+        &state,
+        cookie,
+        &organization.id,
+        &network_id,
+        submission.enabled.is_some(),
+        submission.tailscale_connection_id,
+        submission.tailnet_hostname,
+        submission.allow_tailnet_members.is_some(),
+        submission.default_preset_id,
+        submission.default_credential_profile_id,
+        submission.default_visibility,
+    )
+    .await
+    {
+        Ok(_) => mutation_redirect(continuation, "rex-hub-updated", "", &headers),
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            mutation_redirect(continuation, "", "rex-hub-disabled", &headers)
+        }
+        Err(_) => mutation_redirect(continuation, "", "rex-hub-update-failed", &headers),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use askama::Template as _;
@@ -358,6 +454,8 @@ mod tests {
                     sandbox_url: Some("/acme/env-1/".into()),
                 }],
             },
+            rex_config: None,
+            rex_tailscale_connections: Vec::new(),
             notice: String::new(),
             error: String::new(),
             csrf_token: "tok".into(),
@@ -369,5 +467,52 @@ mod tests {
         assert!(html.contains("Cloud Sandbox"));
         assert!(html.contains("claude-lead"));
         assert!(html.contains("/acme/networks/team-net/_actions/policy"));
+        assert!(!html.contains("data-mesh-rex-hub"));
+    }
+
+    #[test]
+    fn detail_template_renders_rex_hub_card_when_org_enabled() {
+        let html = MeshNetworkDetailTemplate {
+            view: &DashboardView::default(),
+            organization: &organization(true),
+            detail: MeshNetworkDetail {
+                network_id: "team-net".into(),
+                access_value: "managed",
+                access_label: "Managed agents",
+                access_tone: "success",
+                peers: Vec::new(),
+            },
+            rex_config: Some(mesh_connect::MeshRexConfigView {
+                enabled: true,
+                tailscale_connection_id: "ts-1".into(),
+                tailnet_hostname: "cw-team-net".into(),
+                allow_tailnet_members: false,
+                default_preset_id: String::new(),
+                default_credential_profile_id: String::new(),
+                default_visibility: "private".into(),
+            }),
+            rex_tailscale_connections: vec![crate::tailscale_connect::TailscaleConnectionRow {
+                id: "ts-1".into(),
+                name: "company-tailnet".into(),
+                provider: "Tailscale".into(),
+                control_url: String::new(),
+                auth_mode: "OIDC".into(),
+                client_id: String::new(),
+                audience: String::new(),
+                tag: "tag:cw-vm".into(),
+                required_group: String::new(),
+                accept_routes: false,
+                environments_using: 0,
+            }],
+            notice: String::new(),
+            error: String::new(),
+            csrf_token: "tok".into(),
+        }
+        .render()
+        .expect("render mesh network detail with rex hub");
+        assert!(html.contains("data-mesh-rex-hub"));
+        assert!(html.contains("/acme/networks/team-net/_actions/rex-hub"));
+        assert!(html.contains("company-tailnet"));
+        assert!(html.contains("cw-team-net"));
     }
 }

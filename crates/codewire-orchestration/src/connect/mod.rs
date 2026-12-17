@@ -37,6 +37,7 @@ pub mod live;
 pub mod mesh_authorization;
 pub mod mesh_peer;
 pub mod mesh_revocation;
+pub mod mesh_rex;
 pub mod network_policies;
 pub mod organizations;
 pub mod ports;

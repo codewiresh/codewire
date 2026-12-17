@@ -894,6 +894,10 @@ fn organization_resource_routes() -> Router<AppState> {
             "/{slug}/networks/{network_id}/_actions/policy",
             post(mesh_networks::update_policy).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/{slug}/networks/{network_id}/_actions/rex-hub",
+            post(mesh_networks::update_rex_hub).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/{slug}/snapshots", get(slash_redirect))
         .route("/{slug}/snapshots/", get(snapshots::page))
         .route(

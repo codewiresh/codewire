@@ -49,6 +49,7 @@ pub mod live;
 pub use crate::log_notifications;
 pub mod logs;
 pub mod mesh_peer;
+pub mod mesh_rex;
 pub mod network_policies;
 #[cfg(test)]
 mod org_deleting_database_tests;

@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// MeshRexService manages per-Mesh automatic virtual Rex server settings.
+// Gated per organization behind `organizations.rex_hub_enabled`.
+service MeshRexService {
+  // GetMeshRexConfig returns the Rex Hub configuration for one Mesh network.
+  rpc GetMeshRexConfig(GetMeshRexConfigRequest) returns (GetMeshRexConfigResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // ListMeshRexConfigs lists all configured Mesh Rex Hub entries for an
+  // organization.
+  rpc ListMeshRexConfigs(ListMeshRexConfigsRequest) returns (ListMeshRexConfigsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // UpdateMeshRexConfig creates or updates the Rex Hub configuration for one
+  // Mesh network. Organization owners and admins only.
+  rpc UpdateMeshRexConfig(UpdateMeshRexConfigRequest) returns (UpdateMeshRexConfigResponse);
+}
+
+message MeshRexConfig {
+  string org_id = 1;
+  string network_id = 2;
+  bool enabled = 3;
+  // Optional org Tailscale/Headscale connection ID to expose this Mesh's
+  // virtual Rex server on (`cw-<mesh>.<tailnet>.ts.net`).
+  string tailscale_connection_id = 4;
+  // Tailnet device hostname advertised when exposed (defaults to `cw-<network_id>`).
+  string tailnet_hostname = 5;
+  // When false (default), Tailscale callers must match a Codewire member of
+  // this Mesh. When true, Tailscale-ACL-admitted peers without a matched
+  // Codewire account may view ORGANIZATION-visible VMs only (never PRIVATE).
+  bool allow_tailnet_members = 6;
+  // Optional default preset ID used when creating a new VM from Rex ("New Session").
+  string default_preset_id = 7;
+  // Optional default credential profile ID for VMs created from Rex.
+  string default_credential_profile_id = 8;
+  // Default visibility for VMs created from Rex: "private" or "organization".
+  string default_visibility = 9;
+  string updated_by_user_id = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message GetMeshRexConfigRequest {
+  string org_id = 1;
+  string network_id = 2;
+}
+
+message GetMeshRexConfigResponse {
+  MeshRexConfig config = 1;
+}
+
+message ListMeshRexConfigsRequest {
+  string org_id = 1;
+}
+
+message ListMeshRexConfigsResponse {
+  repeated MeshRexConfig configs = 1;
+}
+
+message UpdateMeshRexConfigRequest {
+  string org_id = 1;
+  string network_id = 2;
+  bool enabled = 3;
+  string tailscale_connection_id = 4;
+  string tailnet_hostname = 5;
+  bool allow_tailnet_members = 6;
+  string default_preset_id = 7;
+  string default_credential_profile_id = 8;
+  string default_visibility = 9;
+}
+
+message UpdateMeshRexConfigResponse {
+  MeshRexConfig config = 1;
+}
