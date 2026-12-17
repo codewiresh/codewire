@@ -174,6 +174,39 @@ where
     (value, knocks)
 }
 
+/// Fires one detached, best-effort TCP connect to `pod_ip:7777` right after
+/// TX1 atomically leases an exclusive `standard` direct warm-Pod slot,
+/// overlapping Cloud Hypervisor VM unpause and guest `BindWorkspace` reconnect
+/// with the K8s Pod identity label patch and TX2 binding commit (#8009).
+///
+/// Security: TX1 already exclusively leased the slot to `env.id`, and
+/// `BindWorkspace` still requires both the stamped Pod identity labels and the
+/// committed TX2 binding before issuing any workspace credentials.
+pub(crate) fn pre_wake_leased_standard_pod(env: &EnvironmentRow, states: &[&str], pod_ip: &str) {
+    let Some(target) = claim_wake_target_for_bind(
+        WriteOutcome::Unchanged,
+        &env.state,
+        states,
+        &env.runtime_profile,
+        pod_ip,
+    ) else {
+        return;
+    };
+    #[cfg(test)]
+    if TEST_WAKE_OBSERVER
+        .try_with(|recorded| {
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((env.id.clone(), target));
+        })
+        .is_ok()
+    {
+        return;
+    }
+    spawn_claim_wake_knock(env.id.clone(), target);
+}
+
 /// Fires one detached, best-effort TCP connect to `pod_ip:7777` when `env` is
 /// a `standard` Sandbox whose binding write should wake a paused warm-pool
 /// member.
@@ -607,5 +640,54 @@ mod tests {
             "wake knock must retry ECONNREFUSED and succeed once target accepts"
         );
         assert!(delayed_server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pre_wake_leased_standard_pod_knocks_only_for_creating_standard_pods() {
+        use crate::worker::env_data::PlainInlineEnvironmentInput;
+
+        let make_row = |id: &str, state: &str, runtime_profile: &str| {
+            EnvironmentRow::from_plain_inline_create(PlainInlineEnvironmentInput {
+                id: id.to_owned(),
+                org_id: "org-test".to_owned(),
+                created_by: "user-test".to_owned(),
+                preset_id: None,
+                env_type: "sandbox".to_owned(),
+                state: state.to_owned(),
+                desired_state: "started".to_owned(),
+                cpu_millicores: 2000,
+                memory_mb: 4096,
+                disk_gb: 20,
+                isolation_tier: "standard".to_owned(),
+                dedicated_cpu: false,
+                systemd_workspace: false,
+                runtime_profile: runtime_profile.to_owned(),
+                systemd_environments_enabled: false,
+                ttl_seconds: None,
+                project_spec: codewire_project::ProjectSpec::default(),
+            })
+            .expect("plain inline row")
+        };
+
+        let standard_creating = make_row("env-prewake-std", "creating", "standard");
+        let commodity_creating = make_row("env-prewake-com", "creating", "commodity");
+        let standard_running = make_row("env-prewake-run", "running", "standard");
+
+        let (_, recorded) = capture_wake_knocks(async {
+            pre_wake_leased_standard_pod(&standard_creating, &["creating"], "10.42.1.5");
+            pre_wake_leased_standard_pod(&commodity_creating, &["creating"], "10.42.1.6");
+            pre_wake_leased_standard_pod(&standard_running, &["creating"], "10.42.1.7");
+            pre_wake_leased_standard_pod(&standard_creating, &["creating"], "not-an-ip");
+        })
+        .await;
+
+        assert_eq!(
+            recorded,
+            vec![(
+                "env-prewake-std".to_owned(),
+                SocketAddr::from((Ipv4Addr::new(10, 42, 1, 5), 7777)),
+            )],
+            "pre_wake_leased_standard_pod must knock only creating standard pods with a valid IP"
+        );
     }
 }

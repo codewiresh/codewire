@@ -60,6 +60,7 @@ pub(super) async fn suspend_direct_members(
     old_uid: &str,
 ) -> anyhow::Result<()> {
     runtime.invalidate_environment_attestation(Some(&placement.namespace), environment_id);
+    crate::daemon_rpc::invalidate_daemon_channels_for_environment(environment_id);
     if !pod_name.trim().is_empty() {
         runtime.invalidate_pod_name_attestation(&placement.namespace, pod_name);
     }
@@ -217,6 +218,7 @@ async fn recover_direct_setup_phase(
     let placement = Placement::new(ns);
 
     runtime.invalidate_environment_attestation(Some(ns), env_id);
+    crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
     runtime.invalidate_pod_name_attestation(ns, slot_name);
     runtime.invalidate_pod_attestation(old_uid);
     release_workspace_binding(runtime, ops.authority, SETUP_MUTATION_STATES).await?;

@@ -1789,7 +1789,9 @@ pub(crate) use checks::{
 };
 #[cfg(test)]
 use wake::{EARLY_BIND_FAST_POLL, EARLY_BIND_FAST_WINDOW, EARLY_BIND_POLL, early_bind_poll};
-pub(crate) use wake::{wake_bound_standard_pod, wake_bound_standard_pod_until_ready};
+pub(crate) use wake::{
+    pre_wake_leased_standard_pod, wake_bound_standard_pod, wake_bound_standard_pod_until_ready,
+};
 
 #[cfg(test)]
 mod checks_reference;

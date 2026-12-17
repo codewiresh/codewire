@@ -611,6 +611,7 @@ async fn stop_previous_pod_only(
 ) -> anyhow::Result<()> {
     if crate::sandbox::direct_pool::is_direct_claim_name(&previous.claim_name) {
         runtime.invalidate_environment_attestation(Some(&previous.namespace), &env.id);
+        crate::daemon_rpc::invalidate_daemon_channels_for_environment(&env.id);
         if !previous.pod_name.trim().is_empty() {
             runtime.invalidate_pod_name_attestation(&previous.namespace, &previous.pod_name);
         }

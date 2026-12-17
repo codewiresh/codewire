@@ -674,3 +674,113 @@ async fn require_ready_daemon_maps_unsupported_and_upgrade_required_to_daemon_up
     drop(upgrade_client);
     upgrade_harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_channel_pool_reuses_same_key_and_isolates_environment_ids_and_budgets() {
+    let pool = DaemonChannelPool::default();
+    let now = Instant::now();
+    let endpoint = "http://10.42.0.10:7777";
+    let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+
+    pool.insert_at(
+        "env-a",
+        endpoint,
+        DaemonRequestBudget::Control,
+        channel,
+        now,
+    );
+
+    assert!(
+        pool.get_at("env-a", endpoint, DaemonRequestBudget::Control, now)
+            .is_some(),
+        "same (environment_id, endpoint, budget) must hit the pool"
+    );
+    assert!(
+        pool.get_at("env-b", endpoint, DaemonRequestBudget::Control, now)
+            .is_none(),
+        "different environment_id sharing a recycled Pod IP must never reuse a pooled channel"
+    );
+    assert!(
+        pool.get_at("env-a", endpoint, DaemonRequestBudget::Launch, now)
+            .is_none(),
+        "different request budget must not reuse a pooled channel with the wrong timeout"
+    );
+    assert!(
+        pool.get_at(
+            "env-a",
+            "http://10.42.0.11:7777",
+            DaemonRequestBudget::Control,
+            now
+        )
+        .is_none(),
+        "different endpoint must miss"
+    );
+
+    pool.invalidate_environment("env-a");
+    assert!(
+        pool.get_at("env-a", endpoint, DaemonRequestBudget::Control, now)
+            .is_none(),
+        "invalidate_environment must evict the environment's pooled channels"
+    );
+}
+
+#[tokio::test]
+async fn daemon_channel_pool_expires_idle_entries_and_bounds_capacity() {
+    let pool = DaemonChannelPool::default();
+    let start = Instant::now();
+    let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+
+    pool.insert_at(
+        "env-ttl",
+        "http://10.42.0.20:7777",
+        DaemonRequestBudget::Control,
+        channel.clone(),
+        start,
+    );
+    assert!(
+        pool.get_at(
+            "env-ttl",
+            "http://10.42.0.20:7777",
+            DaemonRequestBudget::Control,
+            start + DAEMON_CHANNEL_IDLE_TTL - Duration::from_secs(1),
+        )
+        .is_some(),
+        "entry within idle TTL must remain cached"
+    );
+    assert!(
+        pool.get_at(
+            "env-ttl",
+            "http://10.42.0.20:7777",
+            DaemonRequestBudget::Control,
+            start + DAEMON_CHANNEL_IDLE_TTL * 2,
+        )
+        .is_none(),
+        "entry past idle TTL must expire and be evicted"
+    );
+
+    for idx in 0..=MAX_DAEMON_CHANNELS {
+        pool.insert_at(
+            &format!("env-{idx}"),
+            "http://10.42.0.30:7777",
+            DaemonRequestBudget::Control,
+            channel.clone(),
+            start + Duration::from_millis(idx as u64),
+        );
+    }
+    let len = pool
+        .entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    assert_eq!(len, MAX_DAEMON_CHANNELS, "pool size must stay bounded");
+    assert!(
+        pool.get_at(
+            "env-0",
+            "http://10.42.0.30:7777",
+            DaemonRequestBudget::Control,
+            start + Duration::from_millis(MAX_DAEMON_CHANNELS as u64),
+        )
+        .is_none(),
+        "oldest entry must be evicted when pool reaches MAX_DAEMON_CHANNELS"
+    );
+}

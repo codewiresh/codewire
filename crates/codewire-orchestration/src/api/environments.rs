@@ -1304,6 +1304,7 @@ pub(crate) async fn delete_environment_core(
                 if let Some(runtime) = state.runtime.as_deref() {
                     runtime.invalidate_environment_attestation(None, &env.id);
                 }
+                crate::daemon_rpc::invalidate_daemon_channels_for_environment(&env.id);
 
                 let mut trigger_ids = vec![env.id.clone()];
                 // Parent-bound auto-cleanup (#7192): cascade deletion to any
@@ -1321,6 +1322,7 @@ pub(crate) async fn delete_environment_core(
                         if let Some(runtime) = state.runtime.as_deref() {
                             runtime.invalidate_environment_attestation(None, &child_id);
                         }
+                        crate::daemon_rpc::invalidate_daemon_channels_for_environment(&child_id);
                         trigger_ids.push(child_id);
                     }
                 }
@@ -1410,6 +1412,7 @@ pub(crate) async fn stop_environment_core(
             if let Some(runtime) = state.runtime.as_deref() {
                 runtime.invalidate_environment_attestation(None, &env.id);
             }
+            crate::daemon_rpc::invalidate_daemon_channels_for_environment(&env.id);
             if trigger_environment(state, &env.id, "stop").await.is_err() {
                 dispatch_ambiguous.store(true, Ordering::Release);
                 return Err(coded(
@@ -1435,6 +1438,7 @@ pub(crate) async fn stop_environment_core(
                     if let Some(runtime) = state.runtime.as_deref() {
                         runtime.invalidate_environment_attestation(None, &child_id);
                     }
+                    crate::daemon_rpc::invalidate_daemon_channels_for_environment(&child_id);
                     if let Err(error) = trigger_environment(state, &child_id, "stop").await {
                         tracing::warn!(
                             parent_id = %env.id,

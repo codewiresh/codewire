@@ -27,7 +27,8 @@ use super::super::start_timing::{
 use super::super::warm_pool::notify_direct_pool_refill;
 use super::super::workspace_binding::{
     BindingRecord, CapturedBootstrap, WriteOutcome, fast_bind::record_bind_log_in_tx,
-    pod_scope_capture, wake_bound_standard_pod_until_ready, write_binding_with_plain_interception,
+    pod_scope_capture, pre_wake_leased_standard_pod, wake_bound_standard_pod_until_ready,
+    write_binding_with_plain_interception,
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, SandboxWorkerCfg,
@@ -395,6 +396,13 @@ async fn execute_leased_direct_warm_create(
     let slot_org_id = leased.org_id.clone();
     let op_generation = authority.operation_generation();
     let already_stamped = leased.already_stamped;
+    // TX1 already exclusively leased this warm-Pod slot to `env_id`; fire one
+    // non-blocking wake knock in parallel with the K8s Pod label patch so the
+    // Cloud Hypervisor VM unpauses and reconnects `BindWorkspace` while
+    // `PATCH Pod` + TX2 run instead of sitting paused until after TX2 (#8009).
+    if !already_stamped {
+        pre_wake_leased_standard_pod(env, CREATE_MUTATION_STATES, &slot_pod_ip);
+    }
     let (patched_pod_broker, pre_bind_access) = await_external_mutation(async {
         let patch_fut = async {
             if already_stamped {

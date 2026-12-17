@@ -5,9 +5,9 @@
 //! re-export these primitives.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use codewire_daemon_proto::daemon::v1;
 use codewire_daemon_proto::{
@@ -50,7 +50,7 @@ pub const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 // and TCP connection establishment retain their five-second bounds.
 pub const DAEMON_LAUNCH_TIMEOUT: Duration = Duration::from_secs(40);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DaemonRequestBudget {
     Control,
     Launch,
@@ -201,7 +201,11 @@ pub async fn environment_daemon_status_for_pod_with_token(
         .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id));
     let channel =
         connect_daemon_endpoint(environment_id, endpoint, DaemonRequestBudget::Control).await?;
-    query_daemon(channel, token, "").await
+    let result = query_daemon(channel, token, "").await;
+    if result.is_err() {
+        invalidate_daemon_channels_for_environment(environment_id);
+    }
+    result
 }
 
 pub async fn environment_daemon_status_for_worker_at_pod_ip(
@@ -605,11 +609,137 @@ async fn resolve_daemon_credential(
         })
 }
 
+const MAX_DAEMON_CHANNELS: usize = 1024;
+const DAEMON_CHANNEL_IDLE_TTL: Duration = Duration::from_secs(60);
+const DAEMON_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DaemonChannelKey {
+    environment_id: String,
+    endpoint: String,
+    budget: DaemonRequestBudget,
+}
+
+#[derive(Clone)]
+struct CachedDaemonChannel {
+    channel: Channel,
+    last_used_at: Instant,
+}
+
+/// Process-local, bounded, short-TTL HTTP/2 transport pool for environment
+/// daemons (#8009).
+///
+/// Security invariants:
+/// - Keyed strictly by `(environment_id, endpoint, budget)` so a recycled Pod
+///   IP can never serve another environment's channel.
+/// - Caches only the tonic HTTP/2 transport `Channel`; never caches bearer
+///   credentials or authorization decisions (every RPC still derives and
+///   attaches its own per-Pod credential).
+/// - Explicitly invalidated on environment delete, stop, or transport failure.
+#[derive(Default)]
+struct DaemonChannelPool {
+    entries: Mutex<HashMap<DaemonChannelKey, CachedDaemonChannel>>,
+}
+
+impl DaemonChannelPool {
+    fn get_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        now: Instant,
+    ) -> Option<Channel> {
+        let key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = entries.get(&key).is_some_and(|entry| {
+            now.saturating_duration_since(entry.last_used_at) >= DAEMON_CHANNEL_IDLE_TTL
+        });
+        if expired {
+            entries.remove(&key);
+            return None;
+        }
+        let entry = entries.get_mut(&key)?;
+        entry.last_used_at = now;
+        Some(entry.channel.clone())
+    }
+
+    fn insert_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        channel: Channel,
+        now: Instant,
+    ) {
+        let key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_used_at) < DAEMON_CHANNEL_IDLE_TTL
+        });
+        if !entries.contains_key(&key)
+            && entries.len() >= MAX_DAEMON_CHANNELS
+            && let Some(oldest_key) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_at)
+                .map(|(k, _)| k.clone())
+        {
+            entries.remove(&oldest_key);
+        }
+        entries.insert(
+            key,
+            CachedDaemonChannel {
+                channel,
+                last_used_at: now,
+            },
+        );
+    }
+
+    fn invalidate_environment(&self, environment_id: &str) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|key, _| key.environment_id != environment_id);
+    }
+}
+
+fn daemon_channel_pool() -> &'static DaemonChannelPool {
+    static POOL: OnceLock<DaemonChannelPool> = OnceLock::new();
+    POOL.get_or_init(DaemonChannelPool::default)
+}
+
+/// Evicts all pooled HTTP/2 daemon channels associated with `environment_id`.
+/// Called on environment delete, stop, or daemon transport error so terminated
+/// or recycled Pods never reuse a stale connection.
+pub fn invalidate_daemon_channels_for_environment(environment_id: &str) {
+    daemon_channel_pool().invalidate_environment(environment_id);
+}
+
 async fn connect_daemon_endpoint(
     environment_id: &str,
     endpoint: String,
     budget: DaemonRequestBudget,
 ) -> AppResult<Channel> {
+    if let Some(cached) =
+        daemon_channel_pool().get_at(environment_id, &endpoint, budget, Instant::now())
+    {
+        return Ok(cached);
+    }
     let channel = Endpoint::from_shared(endpoint.clone())
         .map_err(|error| {
             tracing::error!(environment_id, %endpoint, %error, "build daemon endpoint failed");
@@ -618,6 +748,9 @@ async fn connect_daemon_endpoint(
         .connect_timeout(DAEMON_CONNECT_TIMEOUT)
         .tcp_nodelay(true)
         .http2_adaptive_window(true)
+        .http2_keep_alive_interval(DAEMON_HTTP2_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
         .initial_stream_window_size(Some(4 * 1024 * 1024))
         .initial_connection_window_size(Some(8 * 1024 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
@@ -632,6 +765,13 @@ async fn connect_daemon_endpoint(
         tracing::warn!(environment_id, %endpoint, %error, "connect environment daemon failed");
         AppError::Upstream("environment daemon is unavailable".into())
     })?;
+    daemon_channel_pool().insert_at(
+        environment_id,
+        &endpoint,
+        budget,
+        channel.clone(),
+        Instant::now(),
+    );
     Ok(channel)
 }
 
