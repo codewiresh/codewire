@@ -665,6 +665,54 @@ test.describe.serial("server-rendered environments", () => {
     expect(stillNotCreated.count).toBe(0);
   });
 
+  test("exposes idle stop, suspend, and hibernate inputs with validation errors and persistence", async ({ page, isMobile }) => {
+    test.skip(!!isMobile, "desktop idle lifecycle create contract");
+    const name = `idle-lifecycle-${runId}`;
+    await openConfiguredImageForm(page);
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await openSandboxSection(page, "Resources");
+
+    const idleStop = page.getByLabel("Idle stop");
+    const idleSuspend = page.getByLabel("Idle suspend");
+    const idleHibernate = page.getByLabel("Idle hibernate");
+    await expect(idleStop).toBeVisible();
+    await expect(idleSuspend).toBeVisible();
+    await expect(idleHibernate).toBeVisible();
+
+    // Out-of-range idle stop and idle_hibernate <= idle_suspend return 422 with inline field errors.
+    await idleStop.fill("2m");
+    await idleSuspend.fill("30m");
+    await idleHibernate.fill("15m");
+    await returnToSandboxOverview(page);
+    const rejected = page.waitForResponse((candidate) => (
+      candidate.url().endsWith(`/${slug}/_actions/sandboxes/create`)
+      && candidate.request().method() === "POST"
+    ));
+    await page.getByRole("button", { name: "Create Sandbox" }).click();
+    expect((await rejected).status()).toBe(422);
+    await expect(page.getByLabel("Idle stop")).toHaveAttribute("aria-invalid", "true");
+    await expect(page.getByLabel("Idle stop")).toHaveAccessibleDescription(/5m to 7d/);
+    await expect(page.getByLabel("Idle hibernate")).toHaveAttribute("aria-invalid", "true");
+    await expect(page.getByLabel("Idle hibernate")).toHaveAccessibleDescription(/longer than idle suspend/);
+
+    // Valid values submit cleanly and persist idle_*_seconds.
+    await page.getByLabel("Idle stop").fill("45m");
+    await page.getByLabel("Idle suspend").fill("15m");
+    await page.getByLabel("Idle hibernate").fill("6h");
+    await returnToSandboxOverview(page);
+    await page.getByRole("button", { name: "Create Sandbox" }).click();
+    await expect(page).toHaveURL(new RegExp(`^${ssrUrl}/${slug}/[0-9a-f-]{36}/\\?message=environment-created$`));
+    const [created] = await sql`
+      SELECT id, idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds
+      FROM environments
+      WHERE org_id = ${journey.orgId} AND name = ${name}
+    `;
+    expect(created?.id).toBeTruthy();
+    expect(created.idle_stop_seconds).toBe(2700);
+    expect(created.idle_suspend_seconds).toBe(900);
+    expect(created.idle_hibernate_seconds).toBe(21600);
+  });
+
   test("removing all preview rows suppresses inherited preset routes through real Kind", { tag: "@kind-heavy" }, async ({ page, isMobile }) => {
     test.skip(!!isMobile, "desktop backend preview-selection contract");
     test.setTimeout(600_000);

@@ -400,6 +400,9 @@ fn refusal(error: &CreateError) -> FieldRefusal {
             CreateField::Memory => FormField::Memory,
             CreateField::Disk => FormField::Disk,
             CreateField::Ttl => FormField::DeleteAfter,
+            CreateField::IdleStop | CreateField::IdleSuspend | CreateField::IdleHibernate => {
+                FormField::Form
+            }
             CreateField::Repositories => FormField::Repositories,
             CreateField::Form => FormField::Form,
             CreateField::PortNumber(row) => FormField::PortNumber { index: index(row) },

@@ -832,6 +832,9 @@ pub(crate) fn init_has_direct_yaml_inputs(args: &InitArgs) -> bool {
         || args.image.as_deref().and_then(trimmed_str).is_some()
         || args.install.as_deref().and_then(trimmed_str).is_some()
         || args.startup.as_deref().and_then(trimmed_str).is_some()
+        || args.idle_stop.is_some()
+        || args.idle_suspend.is_some()
+        || args.idle_hibernate.is_some()
         || !args.env.is_empty()
 }
 
@@ -865,9 +868,9 @@ pub(crate) fn env_create_request_from_init_args(
         no_local_file: false,
         spec: None,
         ttl: args.ttl.clone(),
-        idle_stop: None,
-        idle_suspend: None,
-        idle_hibernate: None,
+        idle_stop: args.idle_stop.clone(),
+        idle_suspend: args.idle_suspend.clone(),
+        idle_hibernate: args.idle_hibernate.clone(),
         cpu: args.cpu.clone(),
         memory: args.memory.map(|value| value.to_string()),
         disk: args.disk.map(|value| value.to_string()),

@@ -282,3 +282,107 @@ fn environment_names_reject_empty_paths_control_characters_and_oversize() {
         assert!(environment_name(name).is_ok());
     }
 }
+
+#[test]
+fn init_idle_flags_populate_request_and_codewire_yaml() {
+    let Command::Init(args) = Cli::try_parse_from([
+        "cw",
+        "init",
+        "--image",
+        "workspace",
+        "--idle-stop",
+        "30m",
+        "--idle-suspend",
+        "15m",
+        "--idle-hibernate",
+        "6h",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("init");
+    };
+    assert!(init_has_direct_yaml_inputs(&args));
+    let request = env_create_request_from_init_args(&args).unwrap();
+    assert_eq!(request.idle_stop_seconds, Some(1_800));
+    assert_eq!(request.idle_suspend_seconds, Some(900));
+    assert_eq!(request.idle_hibernate_seconds, Some(21_600));
+
+    let yaml = environment::codewire_yaml_from_request(&request).unwrap();
+    assert!(yaml.contains("idle_stop: 30m"), "{yaml}");
+    assert!(yaml.contains("idle_suspend: 15m"), "{yaml}");
+    assert!(yaml.contains("idle_hibernate: 6h"), "{yaml}");
+
+    // Ordering check: idle_hibernate <= idle_suspend is refused.
+    let Command::Init(bad_args) = Cli::try_parse_from([
+        "cw",
+        "init",
+        "--image",
+        "workspace",
+        "--idle-suspend",
+        "1h",
+        "--idle-hibernate",
+        "30m",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("init");
+    };
+    let err = env_create_request_from_init_args(&bad_args)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("idle_hibernate"), "{err}");
+    assert!(err.contains("idle_suspend"), "{err}");
+}
+
+#[test]
+fn guided_idle_validators_and_review_summary_handle_skip_and_configured_values() {
+    // Empty skips cleanly without friction.
+    assert!(validate_guided_idle_stop("").is_ok());
+    assert!(validate_guided_idle_suspend("  ").is_ok());
+    assert!(validate_guided_idle_hibernate("", 900).is_ok());
+
+    // Valid values pass; invalid durations and inverted hibernate fail.
+    assert!(validate_guided_idle_stop("30m").is_ok());
+    assert!(validate_guided_idle_stop("on").is_ok());
+    assert!(validate_guided_idle_stop("off").is_ok());
+    assert!(validate_guided_idle_stop("2m").is_err());
+    assert!(validate_guided_idle_suspend("15m").is_ok());
+    assert!(validate_guided_idle_suspend("bad").is_err());
+    assert!(validate_guided_idle_hibernate("6h", 900).is_ok());
+    assert!(validate_guided_idle_hibernate("15m", 900).is_err());
+    assert!(validate_guided_idle_hibernate("10m", 900).is_err());
+
+    assert_eq!(
+        guided_idle_default(None, Some(900), codewire_project::format_idle_suspend),
+        Some("15m".into())
+    );
+    assert_eq!(
+        guided_idle_default(Some("1h"), Some(900), codewire_project::format_idle_suspend),
+        Some("1h".into())
+    );
+    assert_eq!(
+        guided_idle_default(None, None, codewire_project::format_idle_suspend),
+        None
+    );
+
+    let mut request = CreateEnvironmentRequest {
+        name: Some("demo".into()),
+        idle_stop_seconds: Some(1_800),
+        idle_suspend_seconds: Some(900),
+        idle_hibernate_seconds: Some(21_600),
+        ..Default::default()
+    };
+    request.project_spec.image = CANONICAL_WORKSPACE_IMAGE.to_owned();
+    let card = format_cloud_create_review(
+        &request,
+        &super::environment::lifecycle::SourceNames::default(),
+        "acme",
+        None,
+    );
+    assert!(
+        card.contains("  Idle          stop 30m · suspend 15m · hibernate 6h"),
+        "{card}"
+    );
+}

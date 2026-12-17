@@ -80,6 +80,10 @@ pub(crate) fn env_create_request_from_source(
         ),
         None => file_idle_hibernate,
     };
+    codewire_project::validate_idle_hibernate_after_suspend(
+        idle_suspend_seconds.unwrap_or(0),
+        idle_hibernate_seconds.unwrap_or(0),
+    )?;
     let tailscale = resolve_create_tailscale(args, file_tailscale)?;
     if let Some(preset) = &args.preset_slug {
         project_spec.preset = preset.trim().to_owned();

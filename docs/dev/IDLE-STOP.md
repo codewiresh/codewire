@@ -20,7 +20,8 @@ maybe 6 hours default?"); turned on without a duration, it is 6 hours.
   `true` is 6 hours; `off`, `false` or `0` turns it off. The key goes to its
   own request field and column and is never stored in the project spec, so a
   rollback still reads every stored spec.
-- **`cw create --idle-stop 30m|on|off`** overrides `codewire.yaml`.
+- **`cw create --idle-stop 30m|on|off`** overrides `codewire.yaml`, `cw create --guided` exposes **Idle lifecycle** in the settings menu, and **`cw init --idle-stop 30m|on|off`** writes `idle_stop` to `codewire.yaml`.
+- **Dashboard:** the Create Sandbox form exposes **Idle stop**, **Idle suspend**, and **Idle hibernate** under **Resources and lifetime** (empty leaves each off).
 - **`cw update NAME --idle-stop 30m|on|off`** changes it on a Sandbox that
   exists, running or stopped, without restarting it. A running Sandbox's
   idle clock keeps its time; the new timeout applies from the next check.

@@ -21,6 +21,9 @@ pub fn create_request(
         preset_id: draft.preset_id,
         name: draft.name,
         ttl_seconds: draft.ttl_seconds,
+        idle_stop_seconds: draft.idle_stop_seconds,
+        idle_suspend_seconds: draft.idle_suspend_seconds,
+        idle_hibernate_seconds: draft.idle_hibernate_seconds,
         isolation_tier: match draft.isolation {
             Isolation::Standard => proto::IsolationTier::Standard,
             Isolation::Confidential => proto::IsolationTier::Confidential,

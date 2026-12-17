@@ -568,6 +568,24 @@ pub(crate) struct InitArgs {
     )]
     ttl: Option<String>,
     #[arg(
+        long = "idle-stop",
+        value_name = "DURATION",
+        help = "Stop the cloud sandbox, keeping its disk, after this long with no activity: 5m to 7d, on (6h) or off (default off)"
+    )]
+    idle_stop: Option<String>,
+    #[arg(
+        long = "idle-suspend",
+        value_name = "DURATION",
+        help = "Pause a standard cloud sandbox, keeping its processes, after this long with no activity: 5m to 7d, on (15m) or off; any use wakes it (default off)"
+    )]
+    idle_suspend: Option<String>,
+    #[arg(
+        long = "idle-hibernate",
+        value_name = "DURATION",
+        help = "Hibernate a standard cloud sandbox to its encrypted volume after this long with no activity: 5m to 7d, on (6h) or off (default off)"
+    )]
+    idle_hibernate: Option<String>,
+    #[arg(
         long,
         value_name = "CPU",
         help = "CPU cores (for example 2, 0.5, or 500m)"

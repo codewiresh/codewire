@@ -57,6 +57,18 @@
     const seconds = match && Number(match[1]) * ({ s: 1, m: 60, h: 3600, d: 86400, "": 60 }[match[2]]);
     return seconds >= 60 && seconds <= 31_536_000;
   };
+  const draftIdle = (value) => {
+    if (typeof value !== "string" || value.length > 16) return false;
+    const trimmed = value.trim().toLowerCase();
+    if (["", "off", "false", "0", "on", "true"].includes(trimmed)) return true;
+    const match = trimmed.match(/^(?:(\d{1,9})d)?(?:(\d{1,9})h)?(?:(\d{1,9})m)?(?:(\d{1,9})s)?$/);
+    if (!match || !match[0]) return false;
+    const seconds = (Number(match[1] || 0) * 86400)
+      + (Number(match[2] || 0) * 3600)
+      + (Number(match[3] || 0) * 60)
+      + Number(match[4] || 0);
+    return seconds >= 300 && seconds <= 604_800;
+  };
   const safeStoredRepositoryUrl = (raw) => {
     if (!raw || /[?#\u0000-\u001f\u007f]/.test(raw)) return "";
     const authority = raw.match(/^([a-z][a-z0-9+.-]*):\/\/([^/]*)/i);
@@ -67,10 +79,13 @@
     return raw;
   };
   const authoredText = (value, limit) => typeof value === "string" && value.length <= limit;
-  const validAuthored = (value) => exactKeys(value, ["name", "image", "install_command", "startup_script", "repositories", "port_rows", "ttl"])
+  const validAuthored = (value) => {
+    const idleKeys = ["idle_stop", "idle_suspend", "idle_hibernate"].filter((key) => Object.hasOwn(value, key));
+    return exactKeys(value, ["name", "image", "install_command", "startup_script", "repositories", "port_rows", "ttl", ...idleKeys])
     && authoredText(value.name, 128) && authoredText(value.image, 2048)
     && authoredText(value.install_command, 16384) && authoredText(value.startup_script, 16384)
     && authoredText(value.ttl, 64)
+    && idleKeys.every((key) => authoredText(value[key], 32))
     && Array.isArray(value.repositories) && value.repositories.length <= 108
     && value.repositories.every((row) => exactKeys(row, ["url", "branch", "mount"])
       && authoredText(row.url, 4096) && safeStoredRepositoryUrl(row.url) === row.url
@@ -79,18 +94,20 @@
     && value.port_rows.every((row) => exactKeys(row, ["port", "label", "access"])
       && authoredText(row.port, 16) && authoredText(row.label, 22)
       && ["creator", "org_members", "public"].includes(row.access));
+  };
   const validDraft = (draft) => {
     const hasAuthored = exactKeys(draft, ["version", "actor", "organization", "draft", "saved_at", "selections", "authored"]);
     if (!(hasAuthored || exactKeys(draft, ["version", "actor", "organization", "draft", "saved_at", "selections"])) || draft.version !== 1 || !actorId(draft.actor) || !organizationId(draft.organization) || !canonicalId(draft.draft) || !Number.isSafeInteger(draft.saved_at) || draft.saved_at < 0 || draft.saved_at > Date.now()) return false;
     const value = draft.selections;
     const hasProjectEnvironment = Object.hasOwn(value, "secret_project_environment");
+    const idleSelectionKeys = ["idle_stop", "idle_suspend", "idle_hibernate"].filter((key) => Object.hasOwn(value, key));
     const selectionKeys = [
-      "preset_id", "cpu", "memory", "disk", "ttl", "isolation_tier", "ports", "secret_project",
+      "preset_id", "cpu", "memory", "disk", "ttl", ...idleSelectionKeys, "isolation_tier", "ports", "secret_project",
       ...(hasProjectEnvironment ? ["secret_project_environment"] : []),
       "credential_profile", "include_org_secrets", "include_user_secrets",
     ];
     if (!exactKeys(value, selectionKeys)) return false;
-    if (!(value.preset_id === "" || canonicalId(value.preset_id)) || !draftNumber(value.cpu, 100, 128000) || !draftNumber(value.memory, 128, 1048576) || !draftNumber(value.disk, 1, 16384) || !draftTtl(value.ttl) || !["standard", "gvisor", "confidential"].includes(value.isolation_tier)) return false;
+    if (!(value.preset_id === "" || canonicalId(value.preset_id)) || !draftNumber(value.cpu, 100, 128000) || !draftNumber(value.memory, 128, 1048576) || !draftNumber(value.disk, 1, 16384) || !draftTtl(value.ttl) || !idleSelectionKeys.every((key) => draftIdle(value[key])) || !["standard", "gvisor", "confidential"].includes(value.isolation_tier)) return false;
     if (!Array.isArray(value.ports) || value.ports.length > 16 || value.ports.some((port) => !exactKeys(port, ["port", "access"]) || !draftNumber(port.port, 1, 65535) || !["creator", "org_members", "public"].includes(port.access))) return false;
     const projectEnvironment = hasProjectEnvironment ? value.secret_project_environment : "";
     if (!(value.secret_project === "" || canonicalId(value.secret_project)) || !(projectEnvironment === "" || (value.secret_project !== "" && canonicalId(projectEnvironment))) || typeof value.credential_profile !== "string" || typeof value.include_org_secrets !== "boolean" || typeof value.include_user_secrets !== "boolean") return false;
@@ -164,6 +181,17 @@
   };
   const currentDraft = (form) => {
     const ttl = draftFormValue(form, "ttl").toLowerCase();
+    const idleFields = ["idle_stop", "idle_suspend", "idle_hibernate"]
+      .filter((name) => Boolean(form.elements.namedItem(name)));
+    const idleSelections = Object.fromEntries(
+      idleFields.map((name) => {
+        const value = draftFormValue(form, name);
+        return [name, draftIdle(value) ? value : ""];
+      }),
+    );
+    const idleAuthored = Object.fromEntries(
+      idleFields.map((name) => [name, form.elements.namedItem(name)?.value || ""]),
+    );
     const secretProject = draftFormValue(form, "secret_project");
     const secretProjectEnvironment = secretProject ? draftFormValue(form, "secret_project_environment") : "";
     const portRows = Array.from(form.querySelectorAll("[data-app-port-row]"), (row) => ({
@@ -177,7 +205,9 @@
     selections: {
       preset_id: draftFormValue(form, "preset_id"), cpu: draftFormValue(form, "cpu"),
       memory: draftFormValue(form, "memory"), disk: draftFormValue(form, "disk"),
-      ttl: draftTtl(ttl) && !defaultTtl(ttl) ? ttl : "", isolation_tier: draftFormValue(form, "isolation_tier"),
+      ttl: draftTtl(ttl) && !defaultTtl(ttl) ? ttl : "",
+      ...idleSelections,
+      isolation_tier: draftFormValue(form, "isolation_tier"),
       ports: portRows.filter((row) => draftNumber(row.port.trim(), 1, 65535))
         .map((row) => ({ port: row.port.trim(), access: row.access })),
       secret_project: secretProject, secret_project_environment: secretProjectEnvironment,
@@ -197,6 +227,7 @@
       })),
       port_rows: portRows,
       ttl: form.elements.namedItem("ttl")?.value || "",
+      ...idleAuthored,
     },
   });
   };
@@ -269,9 +300,12 @@
   };
   const restoreAuthored = (form, authored) => {
     if (!authored) return;
-    const fields = ["name", "image", "install_command", "startup_script", "ttl"];
+    const optionalFields = new Set(["idle_stop", "idle_suspend", "idle_hibernate"]);
+    const fields = ["name", "image", "install_command", "startup_script", "ttl", "idle_stop", "idle_suspend", "idle_hibernate"];
     for (const name of fields) {
+      if (!Object.hasOwn(authored, name)) continue;
       const field = form.elements.namedItem(name);
+      if (!field && optionalFields.has(name)) continue;
       if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) throw new Error("invalid authored field");
       // A lifetime left to the default keeps the restored preset's default.
       if (name === "ttl" && defaultTtl(authored.ttl)) continue;

@@ -2369,6 +2369,9 @@ pub(crate) fn codewire_yaml_from_request(
         codewire_project::LocalProjectIntent::default(),
         true,
     )
+    .with_idle_stop(request.idle_stop_seconds)
+    .with_idle_suspend(request.idle_suspend_seconds)
+    .with_idle_hibernate(request.idle_hibernate_seconds)
     .to_yaml()?)
 }
 

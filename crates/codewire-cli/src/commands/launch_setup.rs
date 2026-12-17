@@ -50,6 +50,7 @@ pub(crate) async fn edit_cloud_create(
                 ),
                 Choice::new("Credential profile", "Explicit profile reference"),
                 Choice::new("Application secrets", "Explicit project reference"),
+                Choice::new("Idle lifecycle", "Idle stop, suspend, and hibernate"),
             ],
         )? {
             0 => return Ok(()),
@@ -112,9 +113,112 @@ pub(crate) async fn edit_cloud_create(
                 args.profile = choose_profile(globals, true).await?;
                 args.no_profile = args.profile.is_none();
             }
-            _ => args.secrets = Some(choose_secret_project(globals, true).await?),
+            5 => args.secrets = Some(choose_secret_project(globals, true).await?),
+            _ => edit_cloud_idle_lifecycle(args, resolved)?,
         }
     }
+}
+
+fn edit_cloud_idle_lifecycle(
+    args: &mut EnvCreateArgs,
+    resolved: &CreateEnvironmentRequest,
+) -> anyhow::Result<()> {
+    let default_stop = guided_idle_default(
+        args.idle_stop.as_deref(),
+        resolved.idle_stop_seconds,
+        codewire_project::format_idle_stop,
+    );
+    let stop_input = guided::text(
+        "Idle stop (5m-7d, on, off; empty to skip)",
+        default_stop.as_deref(),
+        validate_guided_idle_stop,
+    )?;
+    if !stop_input.trim().is_empty() {
+        args.idle_stop = Some(stop_input);
+    }
+
+    let is_standard =
+        resolved.isolation_tier.trim().is_empty() || resolved.isolation_tier.trim() == "standard";
+    if is_standard {
+        let default_suspend = guided_idle_default(
+            args.idle_suspend.as_deref(),
+            resolved.idle_suspend_seconds,
+            codewire_project::format_idle_suspend,
+        );
+        let suspend_input = guided::text(
+            "Idle suspend (5m-7d, on, off; empty to skip)",
+            default_suspend.as_deref(),
+            validate_guided_idle_suspend,
+        )?;
+        let effective_suspend_seconds = if !suspend_input.trim().is_empty() {
+            let seconds = codewire_project::parse_idle_suspend(&suspend_input)?;
+            args.idle_suspend = Some(suspend_input);
+            seconds
+        } else {
+            args.idle_suspend
+                .as_deref()
+                .and_then(|value| codewire_project::parse_idle_suspend(value).ok())
+                .or(resolved.idle_suspend_seconds)
+                .unwrap_or(0)
+        };
+
+        let default_hibernate = guided_idle_default(
+            args.idle_hibernate.as_deref(),
+            resolved.idle_hibernate_seconds,
+            codewire_project::format_idle_hibernate,
+        );
+        let hibernate_input = guided::text(
+            "Idle hibernate (5m-7d, on, off; empty to skip)",
+            default_hibernate.as_deref(),
+            |value| validate_guided_idle_hibernate(value, effective_suspend_seconds),
+        )?;
+        if !hibernate_input.trim().is_empty() {
+            args.idle_hibernate = Some(hibernate_input);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn guided_idle_default(
+    explicit: Option<&str>,
+    resolved_seconds: Option<i32>,
+    formatter: fn(i32) -> String,
+) -> Option<String> {
+    if let Some(value) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(value.to_owned());
+    }
+    resolved_seconds.map(formatter)
+}
+
+pub(crate) fn validate_guided_idle_stop(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    codewire_project::parse_idle_stop(value)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn validate_guided_idle_suspend(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    codewire_project::parse_idle_suspend(value)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn validate_guided_idle_hibernate(
+    value: &str,
+    idle_suspend_seconds: i32,
+) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    let hibernate_seconds =
+        codewire_project::parse_idle_hibernate(value).map_err(|error| error.to_string())?;
+    codewire_project::validate_idle_hibernate_after_suspend(idle_suspend_seconds, hibernate_seconds)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn choose_profile(
@@ -424,6 +528,7 @@ pub(crate) async fn prepare_init(globals: &Globals, args: &mut InitArgs) -> anyh
                 Choice::new("Startup command", "Runs when starting an environment"),
                 Choice::new("Credential profile", "Explicit profile reference"),
                 Choice::new("Application secrets", "Explicit project reference"),
+                Choice::new("Idle lifecycle", "Idle stop, suspend, and hibernate"),
             ],
         )? {
             0 => break,
@@ -626,12 +731,38 @@ pub(crate) fn configuration_summary_with_details(
         .as_deref()
         .map(|name| format!("  Name          {}\n", progress::terminal_text(name)))
         .unwrap_or_default();
+    let idle = format_review_idle(request)
+        .map(|idle| format!("\n  Idle          {}", progress::terminal_text(&idle)))
+        .unwrap_or_default();
     format!(
-        "{title}\n{name}  Image         {}\n  Resources     {resources}\n  Credentials   {}\n  App secrets   {}",
+        "{title}\n{name}  Image         {}\n  Resources     {resources}\n  Credentials   {}\n  App secrets   {}{idle}",
         progress::terminal_text(&image),
         progress::terminal_text(&credentials),
         progress::terminal_text(&secrets),
     )
+}
+
+pub(crate) fn format_review_idle(request: &CreateEnvironmentRequest) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(seconds) = request.idle_stop_seconds {
+        parts.push(format!(
+            "stop {}",
+            codewire_project::format_idle_stop(seconds)
+        ));
+    }
+    if let Some(seconds) = request.idle_suspend_seconds {
+        parts.push(format!(
+            "suspend {}",
+            codewire_project::format_idle_suspend(seconds)
+        ));
+    }
+    if let Some(seconds) = request.idle_hibernate_seconds {
+        parts.push(format!(
+            "hibernate {}",
+            codewire_project::format_idle_hibernate(seconds)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub(crate) fn format_review_image(image: &str) -> String {

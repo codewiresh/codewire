@@ -12,13 +12,18 @@ test("Create resource help stays readable without editing or closing the form", 
 
   const rows = await page.locator(".cw-create-resources > .cw-field").evaluateAll((fields) =>
     fields.map((field) => Math.round(field.getBoundingClientRect().top)));
-  expect(rows).toHaveLength(4);
+  expect(rows).toHaveLength(7);
   if ((page.viewportSize()?.width || 0) > 672) {
-    expect(new Set(rows).size).toBe(1);
+    expect(new Set(rows.slice(0, 4)).size).toBe(1);
+    expect(new Set(rows.slice(4)).size).toBe(1);
+    expect(rows[4]).toBeGreaterThan(rows[0]);
   } else {
     expect(rows[0]).toBe(rows[1]);
     expect(rows[2]).toBe(rows[3]);
+    expect(rows[4]).toBe(rows[5]);
     expect(rows[2]).toBeGreaterThan(rows[0]);
+    expect(rows[4]).toBeGreaterThan(rows[2]);
+    expect(rows[6]).toBeGreaterThan(rows[4]);
   }
 
   const cpu = page.getByRole("button", { name: "About CPU" });

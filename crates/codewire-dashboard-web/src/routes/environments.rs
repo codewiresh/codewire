@@ -351,6 +351,9 @@ impl EnvironmentSubmission {
                 memory: take(&mut values, "memory"),
                 disk: take(&mut values, "disk"),
                 ttl: take(&mut values, "ttl"),
+                idle_stop: take(&mut values, "idle_stop"),
+                idle_suspend: take(&mut values, "idle_suspend"),
+                idle_hibernate: take(&mut values, "idle_hibernate"),
                 isolation_tier: take(&mut values, "isolation_tier"),
                 repositories: repositories.into_values().collect(),
                 app_ports: app_ports.into_values().collect(),
@@ -423,6 +426,9 @@ impl EnvironmentSubmission {
             } else {
                 input.ttl.trim().to_owned()
             },
+            idle_stop: input.idle_stop.trim().to_owned(),
+            idle_suspend: input.idle_suspend.trim().to_owned(),
+            idle_hibernate: input.idle_hibernate.trim().to_owned(),
             dedicated_cpu: self.dedicated_cpu,
             isolation_tier: input.isolation_tier.trim().to_owned(),
             confidential_available: false,
@@ -445,6 +451,9 @@ impl EnvironmentSubmission {
             memory_error: String::new(),
             disk_error: String::new(),
             ttl_error: String::new(),
+            idle_stop_error: String::new(),
+            idle_suspend_error: String::new(),
+            idle_hibernate_error: String::new(),
             form_error: String::new(),
             credit_refusal: None,
             account_locked: false,
@@ -737,6 +746,9 @@ fn place_create_error(form: &mut EnvironmentCreateFormView, error: CreateError) 
         CreateField::Memory => &mut form.memory_error,
         CreateField::Disk => &mut form.disk_error,
         CreateField::Ttl => &mut form.ttl_error,
+        CreateField::IdleStop => &mut form.idle_stop_error,
+        CreateField::IdleSuspend => &mut form.idle_suspend_error,
+        CreateField::IdleHibernate => &mut form.idle_hibernate_error,
         CreateField::Form => &mut form.form_error,
         CreateField::PortNumber(row) => &mut form.app_ports[row].port_error,
         CreateField::PortLabel(row) => &mut form.app_ports[row].label_error,
@@ -2641,6 +2653,9 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         memory: codewire_project::compute_defaults::CLOUD_DEFAULT_MEMORY_MIB.to_string(),
         disk: codewire_project::compute_defaults::CLOUD_DEFAULT_DISK_GIB.to_string(),
         ttl: String::new(),
+        idle_stop: String::new(),
+        idle_suspend: String::new(),
+        idle_hibernate: String::new(),
         dedicated_cpu: false,
         isolation_tier: "standard".to_owned(),
         confidential_available: false,
@@ -2663,6 +2678,9 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         memory_error: String::new(),
         disk_error: String::new(),
         ttl_error: String::new(),
+        idle_stop_error: String::new(),
+        idle_suspend_error: String::new(),
+        idle_hibernate_error: String::new(),
         form_error: String::new(),
         credit_refusal: None,
         account_locked: false,
@@ -2734,6 +2752,9 @@ fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError
             "project_spec.resources.memory_mib" => form.memory_error = description,
             "project_spec.resources.disk_gib" => form.disk_error = description,
             "ttl_seconds" => form.ttl_error = description,
+            "idle_stop_seconds" => form.idle_stop_error = description,
+            "idle_suspend_seconds" => form.idle_suspend_error = description,
+            "idle_hibernate_seconds" => form.idle_hibernate_error = description,
             _ => {}
         }
     }
@@ -7508,6 +7529,117 @@ mod tests {
         assert!(list_html.contains(
             r#"data-tone="warning" title="Egress unavailable (enforcement unconfirmed)">Egress unavailable (enforcement unconfirmed)</small>"#
         ));
+    }
+
+    #[test]
+    fn create_form_renders_validates_and_wires_idle_lifecycle_fields() {
+        let organization = test_organization();
+        let form = default_create_form("csrf-token".into(), true);
+        let html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &form,
+        }
+        .render()
+        .unwrap();
+        for (id, name, label, help_id) in [
+            (
+                "environment-idle-stop",
+                "idle_stop",
+                "Idle stop",
+                "environment-idle-stop-help",
+            ),
+            (
+                "environment-idle-suspend",
+                "idle_suspend",
+                "Idle suspend",
+                "environment-idle-suspend-help",
+            ),
+            (
+                "environment-idle-hibernate",
+                "idle_hibernate",
+                "Idle hibernate",
+                "environment-idle-hibernate-help",
+            ),
+        ] {
+            assert!(
+                html.contains(&format!(r#"for="{id}">{label}</label>"#)),
+                "missing label for {name}"
+            );
+            assert!(
+                html.contains(&format!(r#"id="{id}" name="{name}""#)),
+                "missing input for {name}"
+            );
+            assert!(
+                html.contains(&format!(r#"aria-describedby="{help_id}""#)),
+                "missing aria-describedby for {name}"
+            );
+        }
+
+        // Valid submission populates CreateEnvironmentRequest idle_*_seconds.
+        let valid = EnvironmentSubmission::parse(
+            b"image=ghcr.io%2Fcodewiresh%2Fworkspace%40sha256%3A0000000000000000000000000000000000000000000000000000000000000000&isolation_tier=standard&idle_stop=45m&idle_suspend=15m&idle_hibernate=6h",
+        )
+        .unwrap();
+        let mut valid_form = valid.form_view("csrf".into());
+        assert!(
+            valid_form
+                .resources_summary()
+                .contains("idle stop 45m · idle suspend 15m · idle hibernate 6h"),
+            "{}",
+            valid_form.resources_summary()
+        );
+        let request = valid
+            .validate_and_draft("org-1", &mut valid_form)
+            .expect("valid idle submission builds request");
+        assert_eq!(request.idle_stop_seconds, Some(2_700));
+        assert_eq!(request.idle_suspend_seconds, Some(900));
+        assert_eq!(request.idle_hibernate_seconds, Some(21_600));
+
+        // Invalid range + hibernate <= suspend + non-standard runtime errors render inline.
+        let bad_ordering = EnvironmentSubmission::parse(
+            b"image=ghcr.io%2Fcodewiresh%2Fworkspace%40sha256%3A0000000000000000000000000000000000000000000000000000000000000000&isolation_tier=standard&idle_stop=2m&idle_suspend=30m&idle_hibernate=15m",
+        )
+        .unwrap();
+        let mut bad_form = bad_ordering.form_view("csrf".into());
+        assert!(
+            bad_ordering
+                .validate_and_draft("org-1", &mut bad_form)
+                .is_none()
+        );
+        assert!(!bad_form.idle_stop_error.is_empty());
+        assert!(bad_form.idle_suspend_error.is_empty());
+        assert!(
+            bad_form
+                .idle_hibernate_error
+                .contains("longer than idle suspend"),
+            "{}",
+            bad_form.idle_hibernate_error
+        );
+        let bad_html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &bad_form,
+        }
+        .render()
+        .unwrap();
+        assert!(bad_html.contains(
+            r#"id="environment-idle-stop" name="idle_stop" value="2m" placeholder="Off" inputmode="text" autocapitalize="none" spellcheck="false" aria-describedby="environment-idle-stop-help environment-idle-stop-error" aria-invalid="true""#
+        ));
+        assert!(bad_html.contains(r#"id="environment-idle-hibernate-error" role="alert""#));
+
+        // Non-standard isolation refuses idle_suspend and idle_hibernate.
+        let non_standard = EnvironmentSubmission::parse(
+            b"image=ghcr.io%2Fcodewiresh%2Fworkspace%40sha256%3A0000000000000000000000000000000000000000000000000000000000000000&isolation_tier=gvisor&idle_suspend=15m&idle_hibernate=6h",
+        )
+        .unwrap();
+        let mut gvisor_form = non_standard.form_view("csrf".into());
+        gvisor_form.gvisor_available = true;
+        assert!(
+            non_standard
+                .validate_and_draft("org-1", &mut gvisor_form)
+                .is_none()
+        );
+        assert!(gvisor_form.idle_suspend_error.contains("Standard"));
+        assert!(gvisor_form.idle_hibernate_error.contains("Standard"));
     }
 }
 

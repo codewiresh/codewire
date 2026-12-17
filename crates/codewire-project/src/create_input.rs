@@ -36,6 +36,12 @@ pub struct CreateInput {
     pub disk: String,
     /// Delete after: a number with `s`, `m`, `h` or `d`; minutes without one.
     pub ttl: String,
+    /// Idle stop: `5m`..`7d`, `on` (6h), `off`, or empty (= off/unset).
+    pub idle_stop: String,
+    /// Idle suspend (standard runtime): `5m`..`7d`, `on` (15m), `off`, or empty (= off/unset).
+    pub idle_suspend: String,
+    /// Idle hibernate (standard runtime): `5m`..`7d`, `on` (6h), `off`, or empty (= off/unset).
+    pub idle_hibernate: String,
     pub isolation_tier: String,
     pub repositories: Vec<RepositoryInput>,
     pub app_ports: Vec<PortInput>,
@@ -81,6 +87,9 @@ pub struct CreateDraft {
     pub preset_id: Option<String>,
     pub name: Option<String>,
     pub ttl_seconds: Option<i32>,
+    pub idle_stop_seconds: Option<i32>,
+    pub idle_suspend_seconds: Option<i32>,
+    pub idle_hibernate_seconds: Option<i32>,
     pub isolation: Isolation,
     pub omit_application_previews: bool,
     pub project_spec: ProjectSpec,
@@ -109,6 +118,9 @@ pub enum CreateField {
     Memory,
     Disk,
     Ttl,
+    IdleStop,
+    IdleSuspend,
+    IdleHibernate,
     /// The form as a whole: isolation, the project.
     Form,
     /// A preview row, by its index in [`CreateInput::app_ports`].
@@ -125,6 +137,10 @@ pub enum CreateReason {
     NameTooLong,
     OutOfRange { minimum: i32, maximum: i32 },
     Lifetime,
+    IdleDuration,
+    IdleDurationRange,
+    IdleStandardRuntimeRequired,
+    IdleHibernateAfterSuspend,
     ConfidentialUnavailable,
     GvisorUnavailable,
     IsolationTier,
@@ -159,6 +175,33 @@ impl fmt::Display for CreateError {
             CreateReason::NameTooLong => "Name must be 128 characters or fewer.",
             CreateReason::Lifetime => {
                 "Enter a duration from 60 seconds to 365 days, such as 8h or 7d, or leave it empty."
+            }
+            CreateReason::IdleDuration => match self.field {
+                CreateField::IdleStop => {
+                    "Enter on (6h), off, or a duration from 5m to 7d, such as 30m or 6h, or leave it empty."
+                }
+                CreateField::IdleSuspend => {
+                    "Enter on (15m), off, or a duration from 5m to 7d, such as 15m or 1h, or leave it empty."
+                }
+                CreateField::IdleHibernate => {
+                    "Enter on (6h), off, or a duration from 5m to 7d, such as 6h or 1d, or leave it empty."
+                }
+                _ => "Enter on, off, or a duration from 5m to 7d, or leave it empty.",
+            },
+            CreateReason::IdleDurationRange => {
+                "Enter off, or a duration from 5m to 7d, or leave it empty."
+            }
+            CreateReason::IdleStandardRuntimeRequired => match self.field {
+                CreateField::IdleSuspend => {
+                    "Idle suspend is only supported on the Standard isolation tier."
+                }
+                CreateField::IdleHibernate => {
+                    "Idle hibernate is only supported on the Standard isolation tier."
+                }
+                _ => "This idle setting is only supported on the Standard isolation tier.",
+            },
+            CreateReason::IdleHibernateAfterSuspend => {
+                "Idle hibernate must be longer than idle suspend."
             }
             CreateReason::ConfidentialUnavailable => {
                 "Confidential Sandboxes are not available for this organization."
@@ -316,6 +359,21 @@ impl CreateInput {
             refuse(CreateField::Ttl, reason);
             None
         });
+        let idle_stop = parse_optional_idle(&self.idle_stop, crate::parse_idle_stop)
+            .unwrap_or_else(|reason| {
+                refuse(CreateField::IdleStop, reason);
+                None
+            });
+        let idle_suspend = parse_optional_idle(&self.idle_suspend, crate::parse_idle_suspend)
+            .unwrap_or_else(|reason| {
+                refuse(CreateField::IdleSuspend, reason);
+                None
+            });
+        let idle_hibernate = parse_optional_idle(&self.idle_hibernate, crate::parse_idle_hibernate)
+            .unwrap_or_else(|reason| {
+                refuse(CreateField::IdleHibernate, reason);
+                None
+            });
         let isolation = match self.isolation_tier.trim() {
             "" | "standard" => Some(Isolation::Standard),
             "confidential" if confidential_available => Some(Isolation::Confidential),
@@ -333,6 +391,30 @@ impl CreateInput {
                 None
             }
         };
+        if let Some(tier) = isolation
+            && tier != Isolation::Standard
+        {
+            if idle_suspend.is_some_and(|seconds| seconds > 0) {
+                refuse(
+                    CreateField::IdleSuspend,
+                    CreateReason::IdleStandardRuntimeRequired,
+                );
+            }
+            if idle_hibernate.is_some_and(|seconds| seconds > 0) {
+                refuse(
+                    CreateField::IdleHibernate,
+                    CreateReason::IdleStandardRuntimeRequired,
+                );
+            }
+        }
+        if let (Some(suspend), Some(hibernate)) = (idle_suspend, idle_hibernate)
+            && crate::validate_idle_hibernate_after_suspend(suspend, hibernate).is_err()
+        {
+            refuse(
+                CreateField::IdleHibernate,
+                CreateReason::IdleHibernateAfterSuspend,
+            );
+        }
 
         let mut ports = Vec::new();
         let mut seen_ports = HashSet::new();
@@ -414,6 +496,9 @@ impl CreateInput {
             preset_id: non_empty(self.preset_id.trim()),
             name: non_empty(self.name.trim()),
             ttl_seconds: ttl,
+            idle_stop_seconds: idle_stop,
+            idle_suspend_seconds: idle_suspend,
+            idle_hibernate_seconds: idle_hibernate,
             isolation,
             omit_application_previews,
             project_spec,
@@ -464,6 +549,22 @@ pub fn parse_ttl(value: &str) -> Result<Option<i32>, CreateReason> {
         .and_then(|seconds| i32::try_from(seconds).ok())
         .map(Some)
         .ok_or(CreateReason::Lifetime)
+}
+
+fn parse_optional_idle(
+    value: &str,
+    parser: fn(&str) -> Result<i32, crate::ProjectError>,
+) -> Result<Option<i32>, CreateReason> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parser(trimmed).map(Some).map_err(|error| match error {
+        crate::ProjectError::InvalidField { detail, .. } if detail.contains("from 5m to 7d") => {
+            CreateReason::IdleDurationRange
+        }
+        _ => CreateReason::IdleDuration,
+    })
 }
 
 fn parse_bounded_i32(value: &str, minimum: i32, maximum: i32) -> Result<Option<i32>, CreateReason> {

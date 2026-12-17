@@ -97,6 +97,12 @@ pub(crate) struct Selections {
     memory: String,
     disk: String,
     ttl: String,
+    #[serde(default)]
+    idle_stop: String,
+    #[serde(default)]
+    idle_suspend: String,
+    #[serde(default)]
+    idle_hibernate: String,
     isolation_tier: String,
     #[serde(default)]
     visibility: String,
@@ -189,6 +195,9 @@ impl SelectionDraft {
         form.ttl.clone_from(&selections.ttl);
         // A draft saved without its own lifetime follows the restored preset.
         form.follow_preset_ttl();
+        form.idle_stop.clone_from(&selections.idle_stop);
+        form.idle_suspend.clone_from(&selections.idle_suspend);
+        form.idle_hibernate.clone_from(&selections.idle_hibernate);
         form.isolation_tier.clone_from(&selections.isolation_tier);
         form.visibility = if selections.visibility == "organization" {
             "organization".to_owned()
@@ -236,6 +245,9 @@ impl Selections {
             || !number(&self.memory, 128, 1_048_576)
             || !number(&self.disk, 1, 16_384)
             || !valid_ttl(&self.ttl)
+            || !valid_idle(&self.idle_stop, codewire_project::parse_idle_stop)
+            || !valid_idle(&self.idle_suspend, codewire_project::parse_idle_suspend)
+            || !valid_idle(&self.idle_hibernate, codewire_project::parse_idle_hibernate)
             || !matches!(
                 self.isolation_tier.as_str(),
                 "standard" | "confidential" | "gvisor"
@@ -292,6 +304,16 @@ impl Selections {
         }
         SourceSubmission::parse(fields.finish().as_bytes())
     }
+}
+
+fn valid_idle(
+    value: &str,
+    parser: fn(&str) -> Result<i32, codewire_project::ProjectError>,
+) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    value.len() <= 16 && parser(value).is_ok()
 }
 
 /// Empty asks for the default lifetime; "0" and "infinity" are older drafts'
@@ -588,5 +610,27 @@ mod tests {
         noncanonical["selections"]["secret_project"] = serde_json::json!(project);
         noncanonical["selections"]["secret_project_environment"] = serde_json::json!("production");
         assert!(parse(&noncanonical, NOW).is_err());
+    }
+
+    #[test]
+    fn idle_lifecycle_selections_round_trip_and_reject_invalid_values() {
+        let mut valid = metadata();
+        valid["selections"]["idle_stop"] = serde_json::json!("30m");
+        valid["selections"]["idle_suspend"] = serde_json::json!("on");
+        valid["selections"]["idle_hibernate"] = serde_json::json!("6h");
+        let draft = parse(&valid, NOW).ok().unwrap();
+        assert_eq!(draft.selections.idle_stop, "30m");
+        assert_eq!(draft.selections.idle_suspend, "on");
+        assert_eq!(draft.selections.idle_hibernate, "6h");
+
+        for (field, bad) in [
+            ("idle_stop", "2m"),
+            ("idle_suspend", "8d"),
+            ("idle_hibernate", "invalid"),
+        ] {
+            let mut invalid = metadata();
+            invalid["selections"][field] = serde_json::json!(bad);
+            assert!(parse(&invalid, NOW).is_err(), "{field}={bad}");
+        }
     }
 }

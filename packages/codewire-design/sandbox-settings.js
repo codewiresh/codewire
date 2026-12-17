@@ -73,6 +73,18 @@
     }
     const ttl = root.querySelector('[name="ttl"]')?.value?.trim();
     if (ttl && !diskLabel) parts.push(`delete after ${ttl}`);
+    if (!diskLabel) {
+      for (const [name, label] of [
+        ["idle_stop", "idle stop"],
+        ["idle_suspend", "idle suspend"],
+        ["idle_hibernate", "idle hibernate"],
+      ]) {
+        const value = root.querySelector(`[name="${name}"]`)?.value?.trim();
+        if (value && !["off", "false", "0"].includes(value.toLowerCase())) {
+          parts.push(`${label} ${value}`);
+        }
+      }
+    }
     return parts.length ? parts.join(" · ") : "Default";
   };
   const sourcesSummary = (root) => {

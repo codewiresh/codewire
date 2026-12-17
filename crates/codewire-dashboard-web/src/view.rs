@@ -2826,6 +2826,9 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) memory: String,
     pub(crate) disk: String,
     pub(crate) ttl: String,
+    pub(crate) idle_stop: String,
+    pub(crate) idle_suspend: String,
+    pub(crate) idle_hibernate: String,
     pub(crate) dedicated_cpu: bool,
     pub(crate) isolation_tier: String,
     pub(crate) confidential_available: bool,
@@ -2848,6 +2851,9 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) memory_error: String,
     pub(crate) disk_error: String,
     pub(crate) ttl_error: String,
+    pub(crate) idle_stop_error: String,
+    pub(crate) idle_suspend_error: String,
+    pub(crate) idle_hibernate_error: String,
     pub(crate) form_error: String,
     /// Billing refuses cloud Sandboxes for this organization: the drawer says
     /// why and offers billing in place of Create. Read with the choices.
@@ -3051,6 +3057,17 @@ impl EnvironmentCreateFormView {
         if !ttl.is_empty() {
             parts.push(format!("delete after {ttl}"));
         }
+        for (label, value) in [
+            ("idle stop", self.idle_stop.trim()),
+            ("idle suspend", self.idle_suspend.trim()),
+            ("idle hibernate", self.idle_hibernate.trim()),
+        ] {
+            if !value.is_empty()
+                && !matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "0")
+            {
+                parts.push(format!("{label} {value}"));
+            }
+        }
         if parts.is_empty() {
             "Default".to_owned()
         } else {
@@ -3156,6 +3173,9 @@ impl EnvironmentCreateFormView {
             || !self.memory_error.is_empty()
             || !self.disk_error.is_empty()
             || !self.ttl_error.is_empty()
+            || !self.idle_stop_error.is_empty()
+            || !self.idle_suspend_error.is_empty()
+            || !self.idle_hibernate_error.is_empty()
             || !self.form_error.is_empty()
             || self.app_ports.iter().any(|row| {
                 !row.port_error.is_empty()

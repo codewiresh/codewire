@@ -75,10 +75,8 @@ mark on a running Sandbox ([`IDLE-STOP.md`](IDLE-STOP.md), "The suspend"):
   as `idle_stop` and `idle_suspend` (`45m`, `6h`, `1h30m`, `7d`; `on` or
   `true` is 6 hours; `off`, `false` or `0` turns it off). Stored in its own
   request field and column, never in the project spec.
-- **`cw create --idle-hibernate 6h|on|off`** overrides `codewire.yaml`, and
-  **`cw update NAME --idle-hibernate 6h|on|off`** changes an existing Sandbox
-  (`running`, `suspended`, `stopped` or `hibernated`) without waking or
-  restarting it.
+- **`cw create --idle-hibernate 6h|on|off`** overrides `codewire.yaml`, `cw create --guided` exposes **Idle lifecycle** in the settings menu, **`cw init --idle-suspend ... --idle-hibernate ...`** writes them to `codewire.yaml`, and **`cw update NAME --idle-hibernate 6h|on|off`** changes an existing Sandbox (`running`, `suspended`, `stopped` or `hibernated`) without waking or restarting it.
+- **Dashboard:** the Create Sandbox form exposes **Idle stop**, **Idle suspend**, and **Idle hibernate** under **Resources and lifetime** (empty leaves each off; **Idle suspend** and **Idle hibernate** require **Standard** isolation and `idle_hibernate > idle_suspend` when both are enabled).
 - **API:** `CreateEnvironmentRequest.idle_hibernate_seconds`,
   `SetEnvironmentIdleHibernate`, and `HibernateEnvironment`, with the same
   operator access and range validation (`5m` to `7d`, or `0` for off) as
