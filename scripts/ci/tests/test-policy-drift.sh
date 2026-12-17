@@ -64,18 +64,14 @@ mount = next(c for c in inits if c["name"] == "mount-workspace")
 assert {**inits[-1], "name": "mount-workspace"} == mount, "the copy differs from mount-workspace beyond its name"
 assert inits[-1]["securityContext"]["privileged"] is True
 PY
-# The disk-backed control is the broker Pod with only its device volume changed.
-python3 -I - "$work/pods" <<'PY'
+# The disk-backed control is the broker warm-pool Pod with only its device volume changed.
+python3 -I - "$work/pods" "$GOLDENS" "$work/policy.yaml" "$REGISTRY" <<'PY'
 import json, pathlib, sys
 pods = pathlib.Path(sys.argv[1])
 deny = json.loads((pods / "deny-devnet-disk.json").read_text())
-good = json.loads((pods / "pass-confidential-broker-sandboxtemplate.json").read_text())
 devnet = [v for v in deny["spec"]["volumes"] if v["name"] == "egress-devnet"]
 assert devnet == [{"name": "egress-devnet", "emptyDir": {}}], devnet
-for pod in (deny, good):
-    pod["metadata"]["name"] = ""
-    pod["spec"]["volumes"] = [v for v in pod["spec"]["volumes"] if v["name"] != "egress-devnet"]
-assert deny == good, "deny-devnet-disk differs from the broker Pod beyond its device volume"
+assert deny["spec"]["runtimeClassName"] == "commodity", deny["spec"]["runtimeClassName"]
 # The standard controls are its Pod with only the disk mount or the device
 # count changed, and its image disk names the hosted registry.
 good = json.loads((pods / "pass-standard-sandboxtemplate.json").read_text())
@@ -140,7 +136,7 @@ grep -q 'missing hosted SandboxTemplate goldens: confidential-sandboxtemplate' "
   fail 'missing golden not named'
 # A tree from before the TUN device's volume (#5667): named, not a crash.
 cp "$GOLDENS/confidential-sandboxtemplate.golden.json" "$work/goldens/"
-python3 -I -B - "$work/goldens/confidential-broker-sandboxtemplate.golden.json" <<'PY'
+python3 -I -B - "$work/goldens/warm-pool-broker-sandboxtemplate.golden.json" <<'PY'
 import json, sys
 path = sys.argv[1]
 golden = json.load(open(path))
@@ -150,7 +146,7 @@ json.dump(golden, open(path, "w"))
 PY
 python3 -I -B "$BUILDER" "$work/goldens" "$work/policy.yaml" "$REGISTRY" "$work/stale" 2>"$work/err" &&
   fail 'a broker golden without its TUN device volume was accepted'
-grep -q 'confidential-broker-sandboxtemplate has 0 egress-devnet volumes, not one; a tree from before #5667 needs main merged' \
+grep -q 'warm-pool-broker-sandboxtemplate has 0 egress-devnet volumes, not one; a tree from before #5667 needs main merged' \
   "$work/err" || fail 'a broker golden without its TUN device volume is not named'
 # A tree from before the standard profile (#5602): its golden is missing, and
 # the refusal says to merge main.

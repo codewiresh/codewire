@@ -196,17 +196,18 @@ def cases(goldens: pathlib.Path, policy_text: str, registry: str) -> dict[str, d
 
     mutated("deny-privileged-init-numeric-name", numeric_init)
     # #4000: the TUN device's volume disk-backed, a device node on the node's
-    # own filesystem. The broker Pod is otherwise exactly its golden.
+    # own filesystem. Built from the broker warm-pool golden (confidential
+    # Cloud Hypervisor SEV-SNP pod-runtime Pods never carry egress-devnet).
     def disk_backed(case: dict) -> None:
         devnet = [volume for volume in case["spec"].get("volumes", []) if volume.get("name") == DEVNET]
         if len(devnet) != 1:
             # The base's script runs over a pull request's own goldens; a tree
             # from before #5667 has none, and the cluster refuses its broker Pod.
-            raise Refused(f"confidential-broker-sandboxtemplate has {len(devnet)} {DEVNET} volumes, not one; "
+            raise Refused(f"warm-pool-broker-sandboxtemplate has {len(devnet)} {DEVNET} volumes, not one; "
                           "a tree from before #5667 needs main merged")
         devnet[0]["emptyDir"] = {}
 
-    mutated("deny-devnet-disk", disk_backed, "confidential-broker-sandboxtemplate")
+    mutated("deny-devnet-disk", disk_backed, "warm-pool-broker-sandboxtemplate")
 
     # #5602: the standard Pod's image disk mounted writable, and a second
     # KVM device. The Pod is otherwise exactly its golden.
