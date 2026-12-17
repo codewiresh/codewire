@@ -37,6 +37,7 @@ members = [
     "crates/codewire-platform-credentials",
     "crates/codewire-local-vmm",
     "crates/codewire-mcp",
+    "crates/codewire-metal-worker",
     "crates/codewire-project",
     "crates/codewire-project-proto",
     "crates/codewire-protected-store",
@@ -107,6 +108,7 @@ codewire-audit-text = { path = "crates/codewire-audit-text" }
 codewire-egress-policy = { path = "crates/codewire-egress-policy" }
 codewire-ext4-scrub = { path = "crates/codewire-ext4-scrub" }
 codewire-kvm-device-plugin = { path = "crates/codewire-kvm-device-plugin" }
+codewire-metal-worker = { path = "crates/codewire-metal-worker" }
 codewire-email = { path = "crates/codewire-email" }
 codewire-netstack = { path = "crates/codewire-netstack" }
 codewire-network-session = { path = "crates/codewire-network-session" }

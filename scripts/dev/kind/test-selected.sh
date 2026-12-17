@@ -141,6 +141,10 @@ map_token() {
     # codewire.sh/kvm yet (#5602).
     rust_pkg_codewire_kvm_device_plugin)
       unobserved "$token" 'no retained suite requests codewire.sh/kvm yet' ;;
+    # Runs only on dedicated, tainted bare-metal Talos metal-v2 nodes (#8109);
+    # never co-scheduled in Kind.
+    rust_pkg_codewire_metal_worker)
+      unobserved "$token" 'dedicated bare-metal Talos metal-v2 nodes only; not deployed in Kind' ;;
     # Kind runs the relay (tests/e2e/kind/tailnet.yaml), but no retained suite
     # drives a tailnet through it yet: walk the host tailnet journey.
     transport_pkg_codewire_derp)

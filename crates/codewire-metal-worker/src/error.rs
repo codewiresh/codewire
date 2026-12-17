@@ -1,0 +1,81 @@
+//! Typed error enum for `codewire-metal-worker`.
+
+use std::io;
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
+    #[error("unauthorized request")]
+    Unauthorized,
+
+    #[error("VM {0} not found")]
+    NotFound(String),
+
+    #[error("VM {0} already exists")]
+    AlreadyExists(String),
+
+    #[error("insufficient node capacity: {0}")]
+    CapacityExhausted(String),
+
+    #[error("invalid VM state transition from {from} for {action}")]
+    InvalidStateTransition {
+        from: &'static str,
+        action: &'static str,
+    },
+
+    #[error("UID/GID pool exhausted")]
+    UidPoolExhausted,
+
+    #[error("cgroup operation failed: {0}")]
+    Cgroup(String),
+
+    #[error("network namespace operation failed: {0}")]
+    Netns(String),
+
+    #[error("credential scoping failed: {0}")]
+    Credentials(String),
+
+    #[error("VMM confinement or launch failed: {0}")]
+    Vmm(String),
+
+    #[error("filesystem I/O failed: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl WorkerError {
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::AlreadyExists(_) | Self::InvalidStateTransition { .. } => StatusCode::CONFLICT,
+            Self::CapacityExhausted(_) | Self::UidPoolExhausted => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Cgroup(_)
+            | Self::Netns(_)
+            | Self::Credentials(_)
+            | Self::Vmm(_)
+            | Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+impl IntoResponse for WorkerError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let body = axum::Json(ErrorBody {
+            error: self.to_string(),
+        });
+        (status, body).into_response()
+    }
+}

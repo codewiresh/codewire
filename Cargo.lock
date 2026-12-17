@@ -2470,6 +2470,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "codewire-metal-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "clap",
+ "codewire-confinement",
+ "codewire-workspace-hack",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "codewire-netstack"
 version = "0.1.0"
 dependencies = [

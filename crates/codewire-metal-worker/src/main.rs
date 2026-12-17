@@ -1,0 +1,226 @@
+//! `cw-metal-worker` daemon entrypoint (#8109).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use clap::Parser;
+use codewire_metal_worker::cgroup::LinuxCgroupV2Manager;
+use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+use codewire_metal_worker::netns::LinuxNetnsManager;
+use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::uid_pool::DEFAULT_UID_BASE;
+use codewire_metal_worker::vmm::CloudHypervisorBackend;
+
+#[derive(Parser)]
+#[command(name = "cw-metal-worker")]
+#[command(about = "Bare-metal Talos worker daemon for confined Cloud Hypervisor VMMs")]
+struct Cli {
+    #[arg(long)]
+    node_name: Option<String>,
+
+    #[arg(long)]
+    listen_addr: Option<SocketAddr>,
+
+    #[arg(long)]
+    state_root: Option<PathBuf>,
+
+    #[arg(long)]
+    cgroup_root: Option<PathBuf>,
+
+    #[arg(long)]
+    netns_dir: Option<PathBuf>,
+
+    #[arg(long)]
+    cloud_hypervisor_binary: Option<PathBuf>,
+
+    #[arg(long)]
+    kernel_path: Option<PathBuf>,
+
+    #[arg(long)]
+    snapshot_root: Option<PathBuf>,
+
+    #[arg(long)]
+    total_vcpus: Option<u32>,
+
+    #[arg(long)]
+    total_memory_mib: Option<u32>,
+
+    #[arg(long)]
+    max_vms: Option<u32>,
+
+    #[arg(long)]
+    uid_base: Option<u32>,
+
+    /// Shared bearer token authenticating `MetalDriver` control-plane calls.
+    #[arg(long)]
+    auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("node_name", &self.node_name)
+            .field("listen_addr", &self.listen_addr)
+            .field("state_root", &self.state_root)
+            .field("cgroup_root", &self.cgroup_root)
+            .field("netns_dir", &self.netns_dir)
+            .field("cloud_hypervisor_binary", &self.cloud_hypervisor_binary)
+            .field("kernel_path", &self.kernel_path)
+            .field("snapshot_root", &self.snapshot_root)
+            .field("total_vcpus", &self.total_vcpus)
+            .field("total_memory_mib", &self.total_memory_mib)
+            .field("max_vms", &self.max_vms)
+            .field("uid_base", &self.uid_base)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+fn env_or<T, F>(cli_value: Option<T>, env_key: &str, default: T, parse: F) -> anyhow::Result<T>
+where
+    F: FnOnce(&str) -> anyhow::Result<T>,
+{
+    if let Some(value) = cli_value {
+        return Ok(value);
+    }
+    match std::env::var(env_key) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            parse(raw.trim()).with_context(|| format!("parse {env_key}"))
+        }
+        _ => Ok(default),
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .json()
+        .init();
+
+    let cli = Cli::parse();
+    let node_name = env_or(
+        cli.node_name,
+        "CW_METAL_NODE_NAME",
+        "metal-v2-node".to_owned(),
+        |s| Ok(s.to_owned()),
+    )?;
+    let listen_addr: SocketAddr = env_or(
+        cli.listen_addr,
+        "CW_METAL_LISTEN_ADDR",
+        "0.0.0.0:9443".parse()?,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let state_root = env_or(
+        cli.state_root,
+        "CW_METAL_STATE_ROOT",
+        PathBuf::from("/var/lib/cw-metal-worker"),
+        |s| Ok(PathBuf::from(s)),
+    )?;
+    let cgroup_root = env_or(
+        cli.cgroup_root,
+        "CW_METAL_CGROUP_ROOT",
+        PathBuf::from("/sys/fs/cgroup/cw-metal-worker.slice"),
+        |s| Ok(PathBuf::from(s)),
+    )?;
+    let netns_dir = env_or(
+        cli.netns_dir,
+        "CW_METAL_NETNS_DIR",
+        PathBuf::from("/run/netns"),
+        |s| Ok(PathBuf::from(s)),
+    )?;
+    let cloud_hypervisor_binary = env_or(
+        cli.cloud_hypervisor_binary,
+        "CW_METAL_CH_BINARY",
+        PathBuf::from("/opt/codewire/runtime/artifacts/cloud-hypervisor"),
+        |s| Ok(PathBuf::from(s)),
+    )?;
+    let kernel_path = env_or(
+        cli.kernel_path,
+        "CW_METAL_KERNEL_PATH",
+        PathBuf::from("/opt/codewire/runtime/artifacts/vmlinux"),
+        |s| Ok(PathBuf::from(s)),
+    )?;
+    let snapshot_root = env_or(
+        cli.snapshot_root,
+        "CW_METAL_SNAPSHOT_ROOT",
+        PathBuf::from("/var/lib/cw-metal-worker/snapshots"),
+        |s| Ok(PathBuf::from(s)),
+    )?;
+    let total_vcpus = env_or(cli.total_vcpus, "CW_METAL_TOTAL_VCPUS", 128, |s| {
+        s.parse().map_err(Into::into)
+    })?;
+    let total_memory_mib = env_or(
+        cli.total_memory_mib,
+        "CW_METAL_TOTAL_MEMORY_MIB",
+        262_144,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let max_vms = env_or(cli.max_vms, "CW_METAL_MAX_VMS", 1_500, |s| {
+        s.parse().map_err(Into::into)
+    })?;
+    let uid_base = env_or(cli.uid_base, "CW_METAL_UID_BASE", DEFAULT_UID_BASE, |s| {
+        s.parse().map_err(Into::into)
+    })?;
+    let auth_token = env_or(cli.auth_token, "CW_METAL_AUTH_TOKEN", String::new(), |s| {
+        Ok(s.to_owned())
+    })?;
+    anyhow::ensure!(
+        !auth_token.trim().is_empty(),
+        "CW_METAL_AUTH_TOKEN or --auth-token must be non-empty"
+    );
+
+    let config = WorkerConfig {
+        node_name,
+        state_root,
+        kernel_path,
+        snapshot_root,
+        total_vcpus,
+        total_memory_mib,
+        max_vms,
+        uid_base,
+    };
+
+    let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
+    let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
+    let vmm = Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary));
+    let manager = Arc::new(
+        MetalVmManager::new(config, cgroups, netns, vmm)
+            .context("initialize cw-metal-worker VM manager")?,
+    );
+    let capacity = manager.capacity();
+    tracing::info!(
+        node = %capacity.node_name,
+        max_vms = capacity.max_vms,
+        pagemap_verified = capacity.pagemap_verified,
+        shared_memory_disabled = capacity.shared_memory_disabled,
+        listen_addr = %listen_addr,
+        "cw-metal-worker ready"
+    );
+
+    let router = build_router(ServerState {
+        manager,
+        auth_token: Arc::new(auth_token),
+    });
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .with_context(|| format!("bind {listen_addr}"))?;
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("serve cw-metal-worker control API")
+}
+
+async fn shutdown_signal() {
+    // Ctrl-C listener returns Err only if signal handler registration fails.
+    let _ = tokio::signal::ctrl_c().await;
+}

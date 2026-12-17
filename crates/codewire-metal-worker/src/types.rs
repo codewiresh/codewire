@@ -1,0 +1,224 @@
+//! Wire protocol and domain types for `cw-metal-worker` and `MetalDriver` (#8109).
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Lifecycle phase of a VM supervised by `cw-metal-worker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmPhase {
+    Creating,
+    Running,
+    Paused,
+    Stopped,
+    Terminated,
+}
+
+impl VmPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Creating => "creating",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::Terminated => "terminated",
+        }
+    }
+}
+
+/// Resource limits enforced via Cloud Hypervisor flags and per-VM cgroup v2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmResources {
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+}
+
+impl VmResources {
+    pub fn validate(self) -> Result<(), String> {
+        if self.vcpus == 0 || self.vcpus > 256 {
+            return Err(format!("vcpus {} must be in 1..=256", self.vcpus));
+        }
+        if self.memory_mib < 128 || self.memory_mib > 524_288 {
+            return Err(format!(
+                "memory_mib {} must be in 128..=524288",
+                self.memory_mib
+            ));
+        }
+        if self.disk_gib == 0 || self.disk_gib > 16_384 {
+            return Err(format!("disk_gib {} must be in 1..=16384", self.disk_gib));
+        }
+        Ok(())
+    }
+}
+
+/// How the VMM boots: cold boot or `MAP_PRIVATE` CoW fork from a golden
+/// snapshot (`shared=off` unconditionally).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LaunchMode {
+    ColdBoot,
+    GoldenSnapshotFork { snapshot_id: String },
+}
+
+/// Request sent by `MetalDriver` to create or CoW-fork a VM on a metal worker.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreateVmRequest {
+    /// Deterministic or caller-supplied VM identifier (e.g. `sandbox-<env_id>`).
+    pub vm_id: String,
+    pub environment_id: String,
+    pub organization_id: String,
+    pub claim_uid: String,
+    pub operation_generation: i64,
+    pub resources: VmResources,
+    pub launch_mode: LaunchMode,
+    /// Per-VM scoped daemon authentication token (never shared across VMs).
+    pub daemon_token: String,
+    /// Per-VM scoped `cw-egress` authentication token (never shared across VMs).
+    pub egress_token: String,
+    /// Optional workspace image digest pinned for trust evidence.
+    #[serde(default)]
+    pub image_digest: Option<String>,
+}
+
+impl std::fmt::Debug for CreateVmRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateVmRequest")
+            .field("vm_id", &self.vm_id)
+            .field("environment_id", &self.environment_id)
+            .field("organization_id", &self.organization_id)
+            .field("claim_uid", &self.claim_uid)
+            .field("operation_generation", &self.operation_generation)
+            .field("resources", &self.resources)
+            .field("launch_mode", &self.launch_mode)
+            .field("daemon_token", &"[REDACTED]")
+            .field("egress_token", &"[REDACTED]")
+            .field("image_digest", &self.image_digest)
+            .finish()
+    }
+}
+
+/// Authoritative record of a VM supervised on this metal worker node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmRecord {
+    pub vm_id: String,
+    pub environment_id: String,
+    pub organization_id: String,
+    pub claim_uid: String,
+    pub operation_generation: i64,
+    pub node_name: String,
+    pub phase: VmPhase,
+    pub resources: VmResources,
+    /// Unique unprivileged UID assigned exclusively to this VM's VMM process.
+    pub uid: u32,
+    /// Unique unprivileged GID assigned exclusively to this VM's VMM process.
+    pub gid: u32,
+    pub cgroup_path: String,
+    pub netns_name: String,
+    pub guest_ip: String,
+    pub daemon_addr: String,
+    pub ssh_addr: String,
+    /// Unconditionally `true`: `cw-metal-worker` standardizes on `shared=off`.
+    pub shared_memory_disabled: bool,
+    /// Whether `/proc/self/pagemap` readability under non-root + Landlock was
+    /// verified on this node so sparse `shared=off` migration is guaranteed.
+    pub pagemap_verified: bool,
+    pub image_digest: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub stopped_at: Option<DateTime<Utc>>,
+}
+
+/// Node capacity and security posture reported by `GET /v1/capacity`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCapacity {
+    pub node_name: String,
+    pub total_vcpus: u32,
+    pub used_vcpus: u32,
+    pub total_memory_mib: u32,
+    pub used_memory_mib: u32,
+    pub max_vms: u32,
+    pub active_vms: u32,
+    pub pagemap_verified: bool,
+    pub shared_memory_disabled: bool,
+    pub custom_kernel_modules: bool,
+}
+
+/// Request to attest a VM's scoped daemon token (`POST /v1/attest`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AttestRequest {
+    pub vm_id: String,
+    pub daemon_token: String,
+}
+
+impl std::fmt::Debug for AttestRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttestRequest")
+            .field("vm_id", &self.vm_id)
+            .field("daemon_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response from `POST /v1/attest` when the scoped token matches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestResponse {
+    pub record: VmRecord,
+}
+
+/// Validate a VM identifier so it is safe in cgroup, netns, and state paths.
+pub fn validate_vm_id(vm_id: &str) -> Result<(), String> {
+    if vm_id.is_empty() || vm_id.len() > 64 {
+        return Err("vm_id must be 1..=64 ASCII characters".into());
+    }
+    if !vm_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "vm_id {vm_id:?} contains disallowed path characters"
+        ));
+    }
+    if vm_id.starts_with('-') || vm_id.starts_with('_') {
+        return Err(format!(
+            "vm_id {vm_id:?} must start with an alphanumeric character"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_tokens_in_create_and_attest_requests() {
+        let create = CreateVmRequest {
+            vm_id: "sandbox-1".into(),
+            environment_id: "env-1".into(),
+            organization_id: "org-1".into(),
+            claim_uid: "claim-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "super-secret-daemon-token".into(),
+            egress_token: "super-secret-egress-token".into(),
+            image_digest: None,
+        };
+        let create_dbg = format!("{create:?}");
+        assert!(!create_dbg.contains("super-secret-daemon-token"));
+        assert!(!create_dbg.contains("super-secret-egress-token"));
+        assert!(create_dbg.contains("[REDACTED]"));
+
+        let attest = AttestRequest {
+            vm_id: "sandbox-1".into(),
+            daemon_token: "super-secret-attest-token".into(),
+        };
+        let attest_dbg = format!("{attest:?}");
+        assert!(!attest_dbg.contains("super-secret-attest-token"));
+        assert!(attest_dbg.contains("[REDACTED]"));
+    }
+}

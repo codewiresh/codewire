@@ -95,6 +95,7 @@ def check_license_map(_args: argparse.Namespace) -> int:
         "crates/codewire-local-vmm/Cargo.toml": "AGPL-3.0-only",
         "crates/codewire-mcp/Cargo.toml": "AGPL-3.0-only",
         "crates/codewire-mesh/Cargo.toml": "AGPL-3.0-only",
+        "crates/codewire-metal-worker/Cargo.toml": "AGPL-3.0-only",
         "crates/codewire-netstack/Cargo.toml": "BSD-3-Clause",
         "crates/codewire-network-session/Cargo.toml": "AGPL-3.0-only",
         "crates/codewire-oidc/Cargo.toml": "MIT OR Apache-2.0",
