@@ -79,6 +79,7 @@ fn the_picker_shows_every_type_as_approved() {
             ),
             ("OpenAI API key", "paste a key from platform.openai.com"),
             ("Gemini API key", "paste a key from aistudio.google.com"),
+            ("Amp API key", "paste a key from ampcode.com"),
             ("Antigravity", "sign in with Google for Antigravity"),
             ("SSH key", "generate one, or import an OpenSSH key file"),
             (
@@ -92,8 +93,8 @@ fn the_picker_shows_every_type_as_approved() {
         ]
     );
     let words = picker.iter().map(|row| row.word).collect::<Vec<_>>();
-    assert_eq!(TYPE_HELP, format!("{} or bound", words[..9].join(", ")));
-    assert_eq!(words[9], "bound");
+    assert_eq!(TYPE_HELP, format!("{} or bound", words[..10].join(", ")));
+    assert_eq!(words[10], "bound");
     // Help output hides native `claude` while explicit `connect claude` still parses.
     for verb in ["add", "connect"] {
         let mut command = <Cli as clap::CommandFactory>::command();

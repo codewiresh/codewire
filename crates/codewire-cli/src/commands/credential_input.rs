@@ -786,7 +786,7 @@ pub(super) fn add_kind(provider: &str) -> Option<AddKind> {
 /// every word some command takes, the hidden alias, and words none takes.
 /// The picker tests check each placement's acceptance over these (#5446).
 #[cfg(test)]
-pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 15] = [
+pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 16] = [
     "codex",
     "openai",
     "github",
@@ -799,13 +799,14 @@ pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 15] = [
     "claude-subscription",
     "mistral",
     "gemini",
+    "amp",
     "antigravity",
     "google",
     "unknown",
 ];
 
 /// How a credentials command names one credential.
-pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google, registry or bound), name:NAME or id:UUID";
+pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google, amp, registry or bound), name:NAME or id:UUID";
 
 /// Asks for the value of a credential of `kind` for `provider`, in plain
 /// words: what to paste and where to get it (#4715). The input is hidden.
@@ -832,6 +833,9 @@ pub(super) fn paste_prompt(provider: &str, kind: CredentialAuthKind) -> String {
         }
         ("google", CredentialAuthKind::ApiKey) => {
             "Paste your Gemini API key (from aistudio.google.com/apikey)".to_owned()
+        }
+        ("amp", CredentialAuthKind::ApiKey) => {
+            "Paste your Amp API key (from ampcode.com/settings)".to_owned()
         }
         ("github", CredentialAuthKind::AccessToken) => {
             "Paste your GitHub access token (from github.com/settings/tokens)".to_owned()

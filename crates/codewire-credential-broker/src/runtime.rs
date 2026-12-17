@@ -27,6 +27,7 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::amp::{AmpApiKeyAdapter, AmpStreamingResponse};
 use crate::anthropic::{
     AnthropicApiKeyAdapter, AnthropicClaudeSignInAdapter, AnthropicStreamingResponse,
     AnthropicSubscriptionTokenAdapter,
@@ -870,6 +871,7 @@ pub struct OpenAiBroker<P, U> {
     anthropic_subscription_adapter: AnthropicSubscriptionTokenAdapter,
     anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter,
     gemini_adapter: GeminiApiKeyAdapter,
+    amp_adapter: AmpApiKeyAdapter,
     gmail_adapter: Box<crate::gmail::GmailOAuthAdapter>,
     slack_adapter: Box<crate::slack::SlackOAuthAdapter>,
     messaging_adapter: Box<crate::messaging::MessagingApiKeyAdapter>,
@@ -1093,6 +1095,7 @@ where
             anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter::new()
                 .map_err(map_adapter_error)?,
             gemini_adapter: GeminiApiKeyAdapter::new().map_err(map_adapter_error)?,
+            amp_adapter: AmpApiKeyAdapter::new().map_err(map_adapter_error)?,
             gmail_adapter: Box::new(
                 crate::gmail::GmailOAuthAdapter::new().map_err(map_adapter_error)?,
             ),
@@ -1900,6 +1903,7 @@ enum ProviderStreamingResponse {
     OpenAi(OpenAiStreamingResponse),
     Anthropic(AnthropicStreamingResponse),
     Gemini(GeminiStreamingResponse),
+    Amp(AmpStreamingResponse),
     Antigravity(AntigravityStreamingResponse),
 }
 impl ProviderStreamingResponse {
@@ -1908,6 +1912,7 @@ impl ProviderStreamingResponse {
             Self::OpenAi(redactor) => redactor.push(chunk),
             Self::Anthropic(redactor) => redactor.push(chunk),
             Self::Gemini(redactor) => redactor.push(chunk),
+            Self::Amp(redactor) => redactor.push(chunk),
             Self::Antigravity(redactor) => redactor.push(chunk),
         }
     }
@@ -1916,6 +1921,7 @@ impl ProviderStreamingResponse {
             Self::OpenAi(redactor) => redactor.finish(),
             Self::Anthropic(redactor) => redactor.finish(),
             Self::Gemini(redactor) => redactor.finish(),
+            Self::Amp(redactor) => redactor.finish(),
             Self::Antigravity(redactor) => redactor.finish(),
         }
     }

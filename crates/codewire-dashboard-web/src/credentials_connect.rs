@@ -757,7 +757,7 @@ pub(crate) async fn rotate_api_key(
     // A Claude subscription token shares the Anthropic slot but is replaced
     // with a new token, never rotated as an API key.
     if current.revocation_generation != expected_generation
-        || !matches!(form, "openai" | "anthropic" | "gemini" | "bound")
+        || !matches!(form, "openai" | "anthropic" | "gemini" | "amp" | "bound")
     {
         return Err(ConnectError::aborted("credential metadata changed"));
     }
@@ -1158,6 +1158,7 @@ fn build_settings_data_at(
             "github" => {}
             "anthropic" => choices.anthropic.push(choice),
             "gemini" => choices.gemini.push(choice),
+            "amp" => choices.amp.push(choice),
             "antigravity" => choices.antigravity.push(choice),
             "gmail" => choices.gmail.push(choice),
             "slack" => choices.slack.push(choice),
@@ -1222,15 +1223,18 @@ fn build_settings_data_at(
             oauth_provider: match form {
                 "codex" => "codex",
                 "github" => "github",
-                "openai" | "anthropic" | "gemini" | "antigravity" | "claude-token" | "claude"
-                | "ssh" | "registry" | "bound" | "gmail" | "slack" | "linq" | "blooio"
-                | "sendblue" | "notion" => "",
+                "openai" | "anthropic" | "gemini" | "amp" | "antigravity" | "claude-token"
+                | "claude" | "ssh" | "registry" | "bound" | "gmail" | "slack" | "linq"
+                | "blooio" | "sendblue" | "notion" => "",
                 _ => unreachable!("credential_form returns a closed form"),
             },
             account_hint,
             status,
             status_tone,
-            api_key: matches!(form, "openai" | "anthropic" | "gemini" | "linq" | "blooio"),
+            api_key: matches!(
+                form,
+                "openai" | "anthropic" | "gemini" | "amp" | "linq" | "blooio"
+            ),
             bound_token: form == "bound",
             bound_edit,
             oauth: matches!(form, "codex" | "github"),
@@ -1592,6 +1596,7 @@ fn attention_notice(form: &str) -> &'static str {
         "openai" => "OpenAI API key needs replacing",
         "anthropic" => "Anthropic API key needs replacing",
         "gemini" => "Gemini API key needs replacing",
+        "amp" => "Amp API key needs replacing",
         "antigravity" => "Antigravity sign-in needs Reconnect",
         "gmail" => "Gmail sign-in needs Reconnect",
         "slack" => "Slack sign-in needs Reconnect",
@@ -1617,7 +1622,9 @@ fn attention_notice(form: &str) -> &'static str {
 fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
     let action = match form {
         "codex" | "github" => "reconnect",
-        "openai" | "anthropic" | "gemini" | "linq" | "blooio" | "sendblue" | "bound" => "rotate",
+        "openai" | "anthropic" | "gemini" | "amp" | "linq" | "blooio" | "sendblue" | "bound" => {
+            "rotate"
+        }
         "claude-token" => "replace",
         "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" | "registry" => "",
         _ => unreachable!("closed form"),
@@ -1652,6 +1659,7 @@ fn slot_label(slot: &str) -> Option<&'static str> {
         "github" => Some("GitHub"),
         "anthropic" => Some("Anthropic"),
         "gemini" => Some("Gemini"),
+        "amp" => Some("Amp"),
         "antigravity" => Some("Antigravity"),
         "gmail" => Some("Gmail"),
         "slack" => Some("Slack"),

@@ -124,6 +124,7 @@ fn each_row_names_the_family_the_broker_selects() {
         | HttpProvider::BlooioApiKey
         | HttpProvider::SendblueApiKey
         | HttpProvider::NotionOAuth
+        | HttpProvider::AmpApiKey
         | HttpProvider::GitHubOAuth => true,
         HttpProvider::GitHubAppAuthorization
         | HttpProvider::CodexDeviceEnrollment
@@ -152,6 +153,7 @@ fn each_row_names_the_family_the_broker_selects() {
         HttpProvider::BlooioApiKey,
         HttpProvider::SendblueApiKey,
         HttpProvider::NotionOAuth,
+        HttpProvider::AmpApiKey,
         HttpProvider::GitHubOAuth,
         HttpProvider::GitHubAppAuthorization,
         HttpProvider::CodexDeviceEnrollment,
@@ -205,6 +207,7 @@ fn projected_placeholder_slots_are_the_rows_with_a_placeholder() {
             "messaging",
             "notion",
             "openai",
+            "amp",
         ]
     );
     // An OpenAI API key can also fill the `codex` slot, but `codex` never
@@ -256,6 +259,7 @@ fn each_type_runs_one_subcommands_flow() {
             "anthropic",
             "openai",
             "gemini",
+            "amp",
             "ssh",
             "registry",
             "bound",

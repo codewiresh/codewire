@@ -39,8 +39,12 @@ pub(super) fn from_seed(seed: &Seed) -> Option<Interception> {
         Some(gemini) => interception.with_gemini(gemini),
         None => interception,
     };
-    Some(match find(PlaceholderSlot::OpenAiApiKey) {
+    let interception = match find(PlaceholderSlot::OpenAiApiKey) {
         Some(openai) => interception.with_openai(openai),
+        None => interception,
+    };
+    Some(match find(PlaceholderSlot::AmpApiKey) {
+        Some(amp) => interception.with_amp(amp),
         None => interception,
     })
 }

@@ -21,7 +21,7 @@ fn seed_round_trip_is_exact_and_stable() {
     assert_eq!(&encoded[..8], MAGIC);
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded)),
-        "fdd61a208e7fe50426907f50bd2e33d5f740f1629f6ff0b1de6f11c6d1329ad4"
+        "d4c05cb4de82c32cdccf2b242c70799fd3a8ed4f0ea82c836dfe0849e7ca20e7"
     );
     assert_eq!(Seed::decode(&encoded).unwrap(), seed);
     assert_eq!(seed.encode(), encoded);
@@ -248,7 +248,7 @@ fn current_seed_binds_one_boot_setup_with_source_compatible_constructor() {
     let encoded = seed.encode();
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded)),
-        "9bdba1f8b480b822fe486d845f644d08553d87affad78d9778c0e2b7db9d3e20"
+        "a9f1524e855d440994a70894d553d50e3caf482263a2c8bcc5168ed3a4c4b206"
     );
     assert_eq!(get_u16(&encoded, VERSION_OFFSET), FORMAT_VERSION);
     assert_eq!(get_u16(&encoded, HEADER_LEN_OFFSET), HEADER_LEN as u16);
@@ -821,9 +821,9 @@ fn a_region_with_an_unknown_slot_code_is_refused() {
         .unwrap()
         .encode();
     let entry = 1 + codewire_access::CREDENTIAL_PLACEHOLDER_LENGTH;
-    // The third entry is GitHub's, code 3; make it an unknown code (codes 4 and 5 are GeminiApiKey and OpenAiApiKey).
+    // The third entry is GitHub's, code 3; make it an unknown code (codes 4, 5, and 6 are GeminiApiKey, OpenAiApiKey, and AmpApiKey).
     assert_eq!(encoded[PLACEHOLDERS_OFFSET + 1 + 2 * entry], 3);
-    for code in [0, 6, u8::MAX] {
+    for code in [0, 7, u8::MAX] {
         encoded[PLACEHOLDERS_OFFSET + 1 + 2 * entry] = code;
         refresh_checksum(&mut encoded);
         assert_eq!(
@@ -878,7 +878,7 @@ fn a_malformed_placeholder_region_is_refused() {
         ),
         // Code 6 names no slot: decode refuses it rather than skip it.
         ("an unknown kind", &|bytes: &mut [u8; SEED_LEN]| {
-            bytes[PLACEHOLDERS_OFFSET + 1] = 6
+            bytes[PLACEHOLDERS_OFFSET + 1] = 7
         }),
         ("a duplicate kind", &|bytes: &mut [u8; SEED_LEN]| {
             bytes[PLACEHOLDERS_OFFSET + 1 + entry] = bytes[PLACEHOLDERS_OFFSET + 1]

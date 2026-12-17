@@ -461,7 +461,7 @@ fn github_enrollment_refusal(error: connectrpc::ConnectError) -> ClientError {
 }
 
 /// A new name that `PROVIDER/NAME` would read as another credential.
-const GITHUB_NAME_RESERVES_PROVIDER: &str = "a credential's name can't start with anthropic/, openai/, github/, ssh/, google/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/, which reads as a provider; choose another name; no platform credential was changed";
+const GITHUB_NAME_RESERVES_PROVIDER: &str = "a credential's name can't start with anthropic/, openai/, github/, ssh/, google/, amp/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/, which reads as a provider; choose another name; no platform credential was changed";
 
 fn codewire_reason(error: &ClientError) -> Option<&str> {
     error

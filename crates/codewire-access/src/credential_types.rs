@@ -6,11 +6,11 @@
 //! tests, and tests check each against these rows.
 
 use crate::{
-    ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, BLOOIO_API_HOST, CHATGPT_HOST,
-    CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, CredentialAuthKind, GEMINI_API_HOST, GITHUB_HOSTS,
-    GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST,
-    HttpProvider, LINQ_API_HOST, NOTION_API_HOST, OPENAI_API_HOST, SENDBLUE_API_HOST,
-    SLACK_API_HOST,
+    AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, BLOOIO_API_HOST,
+    CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, CredentialAuthKind, GEMINI_API_HOST,
+    GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST,
+    GOOGLE_SHEETS_API_HOST, HttpProvider, LINQ_API_HOST, NOTION_API_HOST, OPENAI_API_HOST,
+    SENDBLUE_API_HOST, SLACK_API_HOST,
 };
 
 /// What choosing a type runs.
@@ -87,7 +87,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 17] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 18] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -191,6 +191,21 @@ pub const CREDENTIAL_TYPES: [CredentialType; 17] = [
         agent: AgentHolds::Placeholder("GEMINI_API_KEY"),
         hosts: &[GEMINI_API_HOST],
         detail: "paste a key from aistudio.google.com",
+        how: "API key from stdin",
+    },
+    CredentialType {
+        word: "amp",
+        label: "Amp API key",
+        short: "Amp",
+        provider: "amp",
+        form: CredentialAuthKind::ApiKey,
+        slots: &["amp"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Paste,
+        http: Some(HttpProvider::AmpApiKey),
+        agent: AgentHolds::Placeholder("AMP_API_KEY"),
+        hosts: &[AMP_API_HOST],
+        detail: "paste a key from ampcode.com",
         how: "API key from stdin",
     },
     CredentialType {

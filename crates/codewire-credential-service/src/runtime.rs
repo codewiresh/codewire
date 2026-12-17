@@ -420,6 +420,7 @@ async fn run_connected(
         HttpProvider::AnthropicSubscriptionToken,
         HttpProvider::AnthropicClaudeSignIn,
         HttpProvider::GeminiApiKey,
+        HttpProvider::AmpApiKey,
         HttpProvider::AntigravityOAuth,
         HttpProvider::GitHubOAuth,
     ]))

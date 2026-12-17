@@ -333,6 +333,7 @@ pub(crate) fn boot_placeholders(
                 3 => PlaceholderSlot::GitHub,
                 4 => PlaceholderSlot::GeminiApiKey,
                 5 => PlaceholderSlot::OpenAiApiKey,
+                6 => PlaceholderSlot::AmpApiKey,
                 _ => return Err(RunnerError::InvalidRequest),
             };
             let placeholder = CredentialPlaceholder::parse(&entry.placeholder)
@@ -384,6 +385,10 @@ pub(crate) fn boot_interception_with_bound_credentials(
         .entries()
         .iter()
         .any(|(slot, _)| *slot == PlaceholderSlot::OpenAiApiKey);
+    let amp = placeholders
+        .entries()
+        .iter()
+        .any(|(slot, _)| *slot == PlaceholderSlot::AmpApiKey);
     let clients = if github {
         clients
     } else {
@@ -393,6 +398,11 @@ pub(crate) fn boot_interception_with_bound_credentials(
         clients
     } else {
         clients.without_gemini()
+    };
+    let clients = if amp || (intercept && placeholders.is_empty()) {
+        clients
+    } else {
+        clients.without_amp()
     };
     let clients = if intercept {
         clients
@@ -418,6 +428,13 @@ pub(crate) fn boot_interception_with_bound_credentials(
         codewire_access::INTERCEPT_PORT,
     );
     if openai && !binds_openai {
+        return Err(RunnerError::InvalidRequest);
+    }
+    let binds_amp = intercepts.binds(
+        codewire_access::AMP_API_HOST,
+        codewire_access::INTERCEPT_PORT,
+    );
+    if amp && !binds_amp {
         return Err(RunnerError::InvalidRequest);
     }
     Ok((
@@ -573,9 +590,11 @@ mod tests {
         assert_eq!(gemini.entries()[0].0, PlaceholderSlot::GeminiApiKey);
         let openai = boot_placeholders(true, vec![entry(5, &placeholder())]).unwrap();
         assert_eq!(openai.entries()[0].0, PlaceholderSlot::OpenAiApiKey);
+        let amp = boot_placeholders(true, vec![entry(6, &placeholder())]).unwrap();
+        assert_eq!(amp.entries()[0].0, PlaceholderSlot::AmpApiKey);
         for (intercept, entries) in [
             (false, vec![entry(1, &placeholder())]),
-            (true, vec![entry(6, &placeholder())]),
+            (true, vec![entry(7, &placeholder())]),
             (false, vec![entry(3, &placeholder())]),
             (false, vec![entry(4, &placeholder())]),
             (false, vec![entry(5, &placeholder())]),

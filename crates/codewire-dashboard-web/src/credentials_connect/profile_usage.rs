@@ -126,6 +126,7 @@ pub(super) fn build_profile_rows_and_usage(
             openai: selected.remove("openai").unwrap_or_default(),
             anthropic: selected.remove("anthropic").unwrap_or_default(),
             gemini: selected.remove("gemini").unwrap_or_default(),
+            amp: selected.remove("amp").unwrap_or_default(),
             antigravity: selected.remove("antigravity").unwrap_or_default(),
             gmail: selected.remove("gmail").unwrap_or_default(),
             slack: selected.remove("slack").unwrap_or_default(),

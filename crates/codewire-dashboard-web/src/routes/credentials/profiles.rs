@@ -57,6 +57,7 @@ pub(in crate::routes) async fn create_profile_action(
         form.openai,
         form.anthropic,
         form.gemini,
+        form.amp,
         form.antigravity,
         form.gmail,
         form.slack,
@@ -99,11 +100,16 @@ pub(in crate::routes) async fn update_profile_action(
     let retained_openai = form.openai.clone();
     let retained_anthropic = form.anthropic.clone();
     let retained_gemini = form.gemini.clone();
+    let retained_amp = form.amp.clone();
     let retained_antigravity = form.antigravity.clone();
     let retained_ssh = form.ssh.clone();
     let retained_registries = form.registries.clone();
     let retained_bound_tokens = form.bound_tokens.clone();
     let (explicit_gemini, preserve_gemini) = match form.gemini {
+        Some(value) => (value, false),
+        None => (String::new(), true),
+    };
+    let (explicit_amp, preserve_amp) = match form.amp {
         Some(value) => (value, false),
         None => (String::new(), true),
     };
@@ -135,6 +141,7 @@ pub(in crate::routes) async fn update_profile_action(
         form.openai,
         form.anthropic,
         explicit_gemini,
+        explicit_amp,
         explicit_antigravity,
         explicit_gmail,
         explicit_slack,
@@ -147,6 +154,7 @@ pub(in crate::routes) async fn update_profile_action(
         Err(()) => return page_error_redirect("profile-invalid", &dialog, &query, &headers),
     };
     if preserve_gemini
+        || preserve_amp
         || preserve_antigravity
         || preserve_gmail
         || preserve_slack
@@ -168,6 +176,9 @@ pub(in crate::routes) async fn update_profile_action(
         if preserve_gemini
             && append_preserved_slot(&existing, "gemini", &mut profile_entries).is_err()
         {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
+        if preserve_amp && append_preserved_slot(&existing, "amp", &mut profile_entries).is_err() {
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
         }
         if preserve_antigravity
@@ -220,6 +231,7 @@ pub(in crate::routes) async fn update_profile_action(
                 openai: retained_openai,
                 anthropic: retained_anthropic,
                 gemini: retained_gemini,
+                amp: retained_amp,
                 antigravity: retained_antigravity,
                 ssh: retained_ssh,
                 registries: retained_registries,
@@ -313,6 +325,7 @@ pub(super) fn entries(
     openai: String,
     anthropic: String,
     gemini: String,
+    amp: String,
     antigravity: String,
     gmail: String,
     slack: String,
@@ -327,6 +340,7 @@ pub(super) fn entries(
         ("openai", openai),
         ("anthropic", anthropic),
         ("gemini", gemini),
+        ("amp", amp),
         ("antigravity", antigravity),
         ("gmail", gmail),
         ("slack", slack),
@@ -390,6 +404,7 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
     let mut openai = String::new();
     let mut anthropic = String::new();
     let mut gemini = String::new();
+    let mut amp = String::new();
     let mut antigravity = String::new();
     let mut gmail = String::new();
     let mut slack = String::new();
@@ -407,6 +422,7 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
             "openai" => openai = value,
             "anthropic" => anthropic = value,
             "gemini" => gemini = value,
+            "amp" => amp = value,
             "antigravity" => antigravity = value,
             "gmail" => gmail = value,
             "slack" => slack = value,
@@ -425,6 +441,7 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
         openai,
         anthropic,
         gemini,
+        amp,
         antigravity,
         gmail,
         slack,
@@ -444,6 +461,7 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
     let mut openai = String::new();
     let mut anthropic = String::new();
     let mut gemini = None;
+    let mut amp = None;
     let mut antigravity = None;
     let mut gmail = None;
     let mut slack = None;
@@ -467,6 +485,7 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
             "openai" => openai = value,
             "anthropic" => anthropic = value,
             "gemini" => gemini = Some(value),
+            "amp" => amp = Some(value),
             "antigravity" => antigravity = Some(value),
             "gmail" => gmail = Some(value),
             "slack" => slack = Some(value),
@@ -499,6 +518,7 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
         openai,
         anthropic,
         gemini,
+        amp,
         antigravity,
         gmail,
         slack,

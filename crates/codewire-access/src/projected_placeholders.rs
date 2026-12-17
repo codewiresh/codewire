@@ -18,7 +18,7 @@ use std::fmt;
 use crate::{AccessError, CapabilitySlot, CredentialPlaceholder};
 
 /// The slots whose placeholders a Sandbox projects, in wire order.
-pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 8] = [
+pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 9] = [
     "anthropic",
     "github",
     "gemini",
@@ -27,6 +27,7 @@ pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 8] = [
     "messaging",
     "notion",
     "openai",
+    "amp",
 ];
 
 /// One intercepted epoch's projected placeholders, at most one per slot of
@@ -41,6 +42,7 @@ pub struct ProjectedPlaceholders {
     messaging: Option<CredentialPlaceholder>,
     notion: Option<CredentialPlaceholder>,
     openai: Option<CredentialPlaceholder>,
+    amp: Option<CredentialPlaceholder>,
 }
 
 impl ProjectedPlaceholders {
@@ -71,6 +73,8 @@ impl ProjectedPlaceholders {
                 &mut set.notion
             } else if slot == CapabilitySlot::openai().as_str() {
                 &mut set.openai
+            } else if slot == CapabilitySlot::amp().as_str() {
+                &mut set.amp
             } else {
                 return Err(invalid);
             };
@@ -186,6 +190,17 @@ impl ProjectedPlaceholders {
         self.openai.as_ref()
     }
 
+    /// The `amp` slot's placeholder, projected as `AMP_API_KEY` behind the
+    /// front door.
+    pub fn with_amp(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.amp = Some(placeholder);
+        self
+    }
+
+    pub fn amp(&self) -> Option<&CredentialPlaceholder> {
+        self.amp.as_ref()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.anthropic.is_none()
             && self.github.is_none()
@@ -195,6 +210,7 @@ impl ProjectedPlaceholders {
             && self.messaging.is_none()
             && self.notion.is_none()
             && self.openai.is_none()
+            && self.amp.is_none()
     }
 
     /// Each `(slot, placeholder)`, in wire order.
@@ -208,6 +224,7 @@ impl ProjectedPlaceholders {
             messaging,
             notion,
             openai,
+            amp,
         ] = PROJECTED_PLACEHOLDER_SLOTS;
         self.anthropic
             .iter()
@@ -247,6 +264,7 @@ impl ProjectedPlaceholders {
                     .iter()
                     .map(move |placeholder| (openai, placeholder)),
             )
+            .chain(self.amp.iter().map(move |placeholder| (amp, placeholder)))
     }
 
     /// The admission header's one value; [`Self::from_header`] reads it back.

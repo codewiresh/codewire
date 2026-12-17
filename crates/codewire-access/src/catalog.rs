@@ -196,6 +196,14 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
             ]),
         },
         ProviderDefinition {
+            id: ProviderId::parse("amp").expect("built-in Amp provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::ApiKey]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::amp(),
+                policy(&[CredentialAuthKind::ApiKey], &[("api", "amp-api")]),
+            )]),
+        },
+        ProviderDefinition {
             id: ProviderId::parse("gmail").expect("built-in Gmail provider ID"),
             authentication_kinds: BTreeSet::from([CredentialAuthKind::OAuth]),
             capabilities: BTreeMap::from([(
@@ -352,6 +360,13 @@ mod tests {
                 Some(HttpProvider::GitHubOAuth),
             ),
             ("github", "github", CredentialAuthKind::ApiKey, None),
+            (
+                "amp",
+                "amp",
+                CredentialAuthKind::ApiKey,
+                Some(HttpProvider::AmpApiKey),
+            ),
+            ("amp", "amp", CredentialAuthKind::OAuth, None),
             ("codex", "github", CredentialAuthKind::OAuth, None),
             ("other", "openai", CredentialAuthKind::ApiKey, None),
         ] {

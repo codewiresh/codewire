@@ -66,6 +66,7 @@ SHAPES = [
     ("github", rb"gh[pousr]_", rb"[A-Za-z0-9]", rb"{36,251}", False),
     ("github-pat", rb"github_pat_", rb"[A-Za-z0-9_]", rb"{82}", False),
     ("google-api-key", rb"AIza", rb"[A-Za-z0-9_\-]", rb"{35}", True),
+    ("amp", rb"sgamp_", rb"[A-Za-z0-9_\-]", rb"{20,}", False),
     ("google-oauth", rb"ya29\.", rb"[A-Za-z0-9_\-]", rb"{20,}", False),
     ("google-refresh-token", rb"1//0", rb"[A-Za-z0-9_\-]", rb"{20,}", False),
     ("gitlab", rb"glpat-", rb"[A-Za-z0-9_\-]", rb"{20,}", False),
@@ -93,6 +94,7 @@ BOUND_SHAPES = frozenset(
         "github",
         "github-pat",
         "google-api-key",
+        "amp",
         "google-oauth",
         "google-refresh-token",
         "refresh-token-field",
@@ -158,7 +160,7 @@ PREFIX = re.compile(
 # one is: bytes.find runs at memory speed, a regex tried at every byte does
 # not.
 LITERALS = (
-    b"sk-", b"sk_live_", b"rk_live_", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_", b"AIza", b"ya29.", b"1//0",
+    b"sk-", b"sk_live_", b"rk_live_", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_", b"AIza", b"sgamp_", b"ya29.", b"1//0",
     b"glpat-", b"xox", b"AKIA", b"ASIA", b"hf_", b"cwp1_", b"eyJ", b'"refresh_token"', b"refresh_token",
     b"REFRESH_TOKEN",
 )

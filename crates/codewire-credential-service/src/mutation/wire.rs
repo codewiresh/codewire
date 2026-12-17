@@ -960,7 +960,7 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         }
         Error::NameReservesProvider => (
             ConnectCode::InvalidArgument,
-            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
+            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, amp/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
         ),
         Error::BoundHostReserved => (
             ConnectCode::InvalidArgument,

@@ -679,6 +679,7 @@ pub(super) async fn add_api_key_action(
         "openai" => "add-openai-api-key",
         "anthropic" => "add-anthropic-api-key",
         "google" => "add-gemini-api-key",
+        "amp" => "add-amp-api-key",
         _ => "add-credential",
     };
     let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
@@ -688,8 +689,10 @@ pub(super) async fn add_api_key_action(
     let name = form.name.trim();
     let value = form.value.into_bytes();
     let expiry = parse_expiration_utc(&form.expiration_utc);
-    if !matches!(form.provider.as_str(), "openai" | "anthropic" | "google")
-        || !valid_credential_name(name)
+    if !matches!(
+        form.provider.as_str(),
+        "openai" | "anthropic" | "google" | "amp"
+    ) || !valid_credential_name(name)
         || value.is_empty()
         || value.len() > 1024
         || expiry.is_err()
@@ -1664,6 +1667,7 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
             | "add-openai-api-key"
             | "add-anthropic-api-key"
             | "add-gemini-api-key"
+            | "add-amp-api-key"
             | "add-claude-subscription-token"
             | "add-registry"
             | "add-bound"
@@ -1783,6 +1787,7 @@ mod tests {
                 openai: String::new(),
                 anthropic: String::new(),
                 gemini: String::new(),
+                amp: String::new(),
                 antigravity: String::new(),
                 gmail: String::new(),
                 slack: String::new(),
@@ -2101,6 +2106,7 @@ mod tests {
                 openai: String::new(),
                 anthropic: String::new(),
                 gemini: String::new(),
+                amp: String::new(),
                 antigravity: String::new(),
                 gmail: String::new(),
                 slack: String::new(),
@@ -2121,6 +2127,7 @@ mod tests {
                 openai: String::new(),
                 anthropic: String::new(),
                 gemini: String::new(),
+                amp: String::new(),
                 antigravity: String::new(),
                 gmail: String::new(),
                 slack: String::new(),
@@ -2820,6 +2827,7 @@ mod tests {
             ("add-openai-api-key", "openai-api-key-name"),
             ("add-anthropic-api-key", "anthropic-api-key-name"),
             ("add-gemini-api-key", "gemini-api-key-name"),
+            ("add-amp-api-key", "amp-api-key-name"),
             ("add-antigravity-sign-in", "add-antigravity-sign-in-name"),
             (
                 "add-claude-subscription-token",
@@ -2852,7 +2860,7 @@ mod tests {
                 .map(|tag| tag.split('>').next().unwrap())
                 .filter(|tag| tag.contains("data-dialog-private"))
                 .collect::<Vec<_>>();
-            assert_eq!(secrets.len(), 8);
+            assert_eq!(secrets.len(), 9);
             for tag in secrets {
                 assert!(!tag.contains(" value="), "{dialog}: {tag}");
             }

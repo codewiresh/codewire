@@ -1,7 +1,7 @@
 ---
 title: Secrets and credentials
 description: cw secrets for application secrets and cw credentials for provider credentials and profiles.
-updated: 2026-12-16
+updated: 2026-12-17
 weight: 5
 aliases: ["/cli/secrets-and-credentials"]
 ---
@@ -118,7 +118,7 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 | `github` | Device-code sign-in to the Codewire GitHub App; prints the installation link |
 | `claude` | Claude (sign-in): your Claude subscription; browser sign-in, paste the code shown |
 | `claude-token` | Claude (token): your Claude subscription; the token from `claude setup-token`, from a hidden prompt or stdin; one-year expiry recorded |
-| `anthropic`, `openai`, `gemini` | API key from stdin |
+| `anthropic`, `openai`, `gemini`, `amp` | API key from stdin |
 | `antigravity` | Antigravity: Google browser sign-in; paste the callback URL or code shown |
 | `ssh` | an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file |
 | `registry` | Docker Hub, GHCR, or private registry host, username, and password or token from stdin |
@@ -189,7 +189,7 @@ profile selection. Cancelling before saving leaves the profile unchanged.
 A profile names one credential per slot. The `codex` slot takes a Codex sign-in
 or an OpenAI API key, `openai` an OpenAI API key, `anthropic` (alias `claude`)
 an Anthropic API key, a Claude (token), or a Claude (sign-in), `gemini` a
-Gemini API key, `antigravity` an Antigravity sign-in, and `ssh` an SSH key.
+Gemini API key, `amp` an Amp API key, `antigravity` an Antigravity sign-in, and `ssh` an SSH key.
 There is no `github` slot: every profile includes your one GitHub connection.
 Each change makes a new revision; environments keep the revision they selected.
 

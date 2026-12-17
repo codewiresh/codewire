@@ -406,6 +406,8 @@ pub enum HttpProvider {
     /// Notion OAuth 2.0 sign-in for assistant channels (#6875): front-door-only
     /// swap on `api.notion.com/v1/...`.
     NotionOAuth,
+    /// Sourcegraph Amp API key: front-door-only swap on `ampcode.com`.
+    AmpApiKey,
     GitHubOAuth,
     /// Isolated GitHub App user-to-server authorization only. This is never
     /// selected by a Sandbox profile or exposed as a managed client route.
@@ -487,6 +489,7 @@ impl HttpProvider {
                 &["CODEWIRE_MESSAGING_TOKEN"]
             }
             Self::NotionOAuth => &["CODEWIRE_NOTION_TOKEN"],
+            Self::AmpApiKey => &["AMP_API_KEY"],
             Self::GitHubOAuth => &[
                 "GH_HOST",
                 "GH_TOKEN",
@@ -525,6 +528,7 @@ impl HttpProvider {
             Self::BlooioApiKey => "blooio-api-key",
             Self::SendblueApiKey => "sendblue-api-key",
             Self::NotionOAuth => "notion-oauth",
+            Self::AmpApiKey => "amp-api-key",
             Self::GitHubOAuth => "github-oauth",
             Self::GitHubAppAuthorization => "github-app-authorization",
             Self::CodexDeviceEnrollment => "codex-device-enrollment",
@@ -560,6 +564,7 @@ impl HttpProvider {
             "blooio-api-key" => Some(Self::BlooioApiKey),
             "sendblue-api-key" => Some(Self::SendblueApiKey),
             "notion-oauth" => Some(Self::NotionOAuth),
+            "amp-api-key" => Some(Self::AmpApiKey),
             "github-oauth" => Some(Self::GitHubOAuth),
             _ => None,
         }
@@ -590,6 +595,7 @@ impl HttpProvider {
             ("messaging", "blooio", CredentialAuthKind::ApiKey) => Some(Self::BlooioApiKey),
             ("messaging", "sendblue", CredentialAuthKind::ApiKey) => Some(Self::SendblueApiKey),
             ("notion", "notion", CredentialAuthKind::OAuth) => Some(Self::NotionOAuth),
+            ("amp", "amp", CredentialAuthKind::ApiKey) => Some(Self::AmpApiKey),
             ("github", "github", CredentialAuthKind::OAuth) => Some(Self::GitHubOAuth),
             _ => None,
         }

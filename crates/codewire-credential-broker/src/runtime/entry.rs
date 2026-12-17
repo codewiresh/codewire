@@ -181,6 +181,7 @@ where
             ("codex", Some(RouteHost::ChatGpt)) => self.execute_codex_swap(request, session).await,
             ("codex", Some(RouteHost::CodexToken)) => self.execute_codex_token(request).await,
             ("gemini", Some(RouteHost::GeminiApi)) => self.execute_gemini_swap(request).await,
+            ("amp", Some(RouteHost::AmpApi)) => self.execute_amp_swap(request).await,
             (
                 "gmail",
                 Some(
@@ -250,7 +251,9 @@ pub(super) fn intercepted(
                 && request.route != crate::messaging::BLOOIO_ROUTE
                 && request.route != crate::messaging::SENDBLUE_ROUTE
                 && request.capability_slot != "notion"
-                && request.route != crate::notion::ROUTE =>
+                && request.route != crate::notion::ROUTE
+                && request.capability_slot != "amp"
+                && request.route != crate::amp::ROUTE =>
         {
             Ok((None, None))
         }

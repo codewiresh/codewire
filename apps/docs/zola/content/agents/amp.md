@@ -1,7 +1,7 @@
 ---
 title: Amp
 description: Run Sourcegraph Amp as a durable terminal session in a Codewire local VM or cloud sandbox, sign in with device code or AMP_API_KEY, and update it cleanly.
-updated: 2026-12-16
+updated: 2026-12-17
 weight: 4
 ---
 
@@ -79,9 +79,19 @@ Use `--dangerously-allow-all` and `amp.dangerouslyAllowAll` only inside an isola
 
 ## 4. Sign in or supply `AMP_API_KEY`
 
-**Codewire has no built-in Amp credential profile slot today.** `cw credentials` brokers Codex, Claude, Antigravity, OpenAI, Anthropic, Gemini, GitHub, and SSH, not Amp. Authenticate Amp in one of three ways:
+### Option A: Built-in `amp` credential (recommended)
 
-### Option A: Device-code sign-in inside the environment
+Store your `AMP_API_KEY` in Codewire's [credential proxy](@/secrets/credential-proxy.md) so the real key never enters the VM—Codewire projects a `cwp1_` placeholder in `AMP_API_KEY` and swaps it at the TLS front door on `ampcode.com`:
+
+```sh
+printf '%s' "$AMP_API_KEY" | cw credentials --cloud add amp --name work
+cw credentials --cloud --profile work set amp work
+cw create --name amp-demo --profile work
+```
+
+Use `--local` instead of `--cloud` to store the key in your workstation's keyring for local VMs.
+
+### Option B: Device-code sign-in inside the environment
 
 Start `amp` (or `amp login`) with no `AMP_API_KEY` set. Amp prints a device-code link:
 
@@ -98,7 +108,7 @@ Waiting for confirmation in the browser...
 
 Open the URL on any device and confirm the code. Amp stores its login in the environment's persistent home, so it survives `cw stop` and `cw start` and is removed when you delete the environment.
 
-### Option B: Pass `AMP_API_KEY` for one run (`cw run --env`)
+### Option C: Pass `AMP_API_KEY` for one run (`cw run --env`)
 
 Forward `AMP_API_KEY` from your local shell into a single session without storing it in the environment's config or disk:
 
@@ -106,7 +116,7 @@ Forward `AMP_API_KEY` from your local shell into a single session without storin
 cw run --in amp-demo --no-tty --env AMP_API_KEY -- sh -lc 'amp -x "Summarize this repository." </dev/null'
 ```
 
-### Option C: Store `AMP_API_KEY` as an application secret
+### Option D: Store `AMP_API_KEY` as an application secret
 
 For repeat runs across sessions or sandboxes, store `AMP_API_KEY` in a personal or project [application secret](@/secrets/application-secrets.md) and select it on the environment:
 

@@ -11,12 +11,13 @@ use super::GITHUB_ALWAYS_INCLUDED;
 use crate::commands::{CredentialProfileSetArgs, trimmed_required};
 
 /// Canonical profile slots, in `set`'s picker order.
-pub(in crate::commands) const PROFILE_SLOTS: [&str; 9] = [
+pub(in crate::commands) const PROFILE_SLOTS: [&str; 10] = [
     "codex",
     "openai",
     "github",
     "anthropic",
     "gemini",
+    "amp",
     "antigravity",
     "ssh",
     "registry",
@@ -31,14 +32,15 @@ pub(in crate::commands) const SLOT_HELP: &str =
     "Which of the profile's providers (claude is an alias for anthropic)";
 
 /// Error message naming every supported profile slot.
-pub(in crate::commands) const UNSUPPORTED_PROFILE_SLOT: &str = "unsupported provider; use codex, openai, github, anthropic (or claude), gemini, antigravity, ssh, registry or bound";
+pub(in crate::commands) const UNSUPPORTED_PROFILE_SLOT: &str = "unsupported provider; use codex, openai, github, anthropic (or claude), gemini, amp, antigravity, ssh, registry or bound";
 
 /// The providers whose credentials a profile may hold.
-pub(super) const PROFILE_PROVIDERS: [&str; 7] = [
+pub(super) const PROFILE_PROVIDERS: [&str; 8] = [
     "openai",
     "anthropic",
     "github",
     "google",
+    "amp",
     "ssh",
     "registry",
     "bound",

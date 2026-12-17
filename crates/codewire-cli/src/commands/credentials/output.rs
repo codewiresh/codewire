@@ -1550,6 +1550,7 @@ mod tests {
         assert_eq!(label("openai", Kind::Oauth), "Codex");
         assert_eq!(label("github", Kind::GithubApp), "GitHub");
         assert_eq!(label("google", Kind::ApiKey), "Gemini API key");
+        assert_eq!(label("amp", Kind::ApiKey), "Amp API key");
         assert_eq!(label("google", Kind::Oauth), "Antigravity");
         assert_eq!(label("ssh", Kind::SshKey), "SSH key");
         assert_eq!(label("registry", Kind::AccessToken), "Container registry");
@@ -1564,7 +1565,7 @@ mod tests {
         }
         assert_eq!(
             refusal::add_unsupported("mistral"),
-            "mistral has no key to add; `add` takes an API key (anthropic, openai or gemini), a container registry with `add registry`, a host-bound token with `add bound`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub, Claude (token) (`connect claude-token`) or Antigravity"
+            "mistral has no key to add; `add` takes an API key (anthropic, openai, gemini or amp), a container registry with `add registry`, a host-bound token with `add bound`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub, Claude (token) (`connect claude-token`) or Antigravity"
         );
     }
 

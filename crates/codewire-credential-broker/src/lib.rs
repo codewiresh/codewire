@@ -11,6 +11,7 @@
 // Predates this workspace lint; #4125 tracks removing the allow.
 #![allow(clippy::unwrap_used)]
 
+pub mod amp;
 pub mod anthropic;
 pub mod antigravity;
 mod antigravity_oauth;

@@ -39,6 +39,7 @@ use super::{
     validate_http_lease_coordinates,
 };
 use crate::BrokerCredentialLease as _;
+use crate::amp::ValidatedAmpRequest;
 use crate::anthropic::ValidatedAnthropicRequest;
 use crate::gemini::ValidatedGeminiRequest;
 use crate::network::RouteHost;
@@ -506,6 +507,127 @@ where
             body,
             None,
             crate::gemini::MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    /// A front-door Amp API request under the swap rule.
+    ///
+    /// Only `Authorization: Bearer <cwp1_...>` (or standard swap carrier)
+    /// matching this environment's `amp` slot placeholder triggers a swap.
+    /// Any `cwp1_` tag in a query parameter or disallowed header fails closed
+    /// (`400`) before any lease or untouched-forward check; conflicting
+    /// credential headers are refused as `400 credential_conflict`.
+    pub(super) async fn execute_amp_swap(
+        &self,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => None,
+            Presented::Placeholder(placeholder) => Some(placeholder),
+        };
+        let validated = self
+            .amp_adapter
+            .validate_request(
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        let Some(presented) = presented else {
+            return self.forward_amp(validated).await;
+        };
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return self.forward_amp(validated).await;
+        }
+        let operation = BrokerOperationId::parse(crate::amp::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return self.forward_amp(validated).await;
+        }
+        self.serve_amp(lease, validated).await
+    }
+
+    async fn serve_amp(
+        &self,
+        lease: P::Lease,
+        validated: ValidatedAmpRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let prepared = self
+            .amp_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        let (method, target, headers, body, policy) = prepared.into_parts();
+        let response = timing::timed(
+            Phase::Provider,
+            self.upstream.execute(BrokerUpstreamRequest {
+                method,
+                target,
+                headers,
+                body,
+                body_stream: None,
+                pinned: None,
+            }),
+        )
+        .await
+        .map_err(map_upstream_error)?;
+        let (status, headers, body) = response.into_parts();
+        if status.is_informational() {
+            return Err(BrokerRequestError::UpstreamFailed);
+        }
+        let (headers, redactor) = policy.begin(&headers).map_err(map_adapter_error)?;
+        Ok(BrokerHttpResponse::new(
+            status,
+            headers,
+            Box::pin(BrokerRedactedBody {
+                upstream: body,
+                redactor: Some(ProviderStreamingResponse::Amp(redactor)),
+                finished: false,
+            }),
+        ))
+    }
+
+    async fn forward_amp(
+        &self,
+        validated: ValidatedAmpRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let (method, target, headers, body) =
+            validated.into_forwarded().map_err(map_adapter_error)?;
+        self.forward(
+            method,
+            target,
+            &headers,
+            body,
+            None,
+            crate::amp::MAX_RESPONSE_BYTES,
         )
         .await
     }

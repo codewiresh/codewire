@@ -372,6 +372,13 @@ pub(crate) fn apply_epoch_interception(
     }) {
         interception = interception.with_openai(openai.clone());
     }
+    if let Some(amp) = placeholders.amp().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Amp))
+            .then(|| base.amp())
+            .flatten()
+    }) {
+        interception = interception.with_amp(amp.clone());
+    }
     Some(interception)
 }
 

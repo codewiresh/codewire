@@ -112,6 +112,8 @@ pub const SENDBLUE_API_HOST: &str = "api.sendblue.com";
 pub const MESSAGING_HOSTS: [&str; 3] = [LINQ_API_HOST, BLOOIO_API_HOST, SENDBLUE_API_HOST];
 /// Notion REST API host (`api.notion.com`), front-door-only (#6875).
 pub const NOTION_API_HOST: &str = "api.notion.com";
+/// Sourcegraph Amp API host (`ampcode.com`), front-door-only.
+pub const AMP_API_HOST: &str = "ampcode.com";
 /// Whether GitHub's hosts are served at all. On: a placeholder sent outside
 /// GitHub's route is refused on that route (#5087, #5149), and both
 /// placements deliver the `github` slot's placeholder and trust (#4001). A
@@ -225,6 +227,9 @@ pub fn front_door_hosts(clients: ManagedCredentialClients) -> Vec<FrontDoorHost>
     if clients.contains(ManagedCredentialClient::Notion) {
         hosts.push(exact(NOTION_API_HOST));
     }
+    if clients.contains(ManagedCredentialClient::Amp) {
+        hosts.push(exact(AMP_API_HOST));
+    }
     hosts
 }
 
@@ -279,6 +284,13 @@ pub fn binds_notion(clients: ManagedCredentialClients) -> bool {
         .any(|host| host.host == NOTION_API_HOST)
 }
 
+/// Whether the front door serves Amp's API host for `clients`.
+pub fn binds_amp(clients: ManagedCredentialClients) -> bool {
+    front_door_hosts(clients)
+        .iter()
+        .any(|host| host.host == AMP_API_HOST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +322,7 @@ mod tests {
             "slack",
             "messaging",
             "notion",
+            "amp",
         ];
         let mut selections = Vec::new();
         for bits in 0..(1_u16 << slots.len()) {
@@ -372,6 +385,9 @@ mod tests {
             front_door_hosts(clients(&["gemini"])),
             [exact(GEMINI_API_HOST)]
         );
+        assert_eq!(front_door_hosts(clients(&["amp"])), [exact(AMP_API_HOST)]);
+        assert!(binds_amp(clients(&["amp"])));
+        assert!(!binds_amp(clients(&["openai"])));
         assert_eq!(
             front_door_hosts(clients(&["antigravity"])),
             ANTIGRAVITY_HOSTS.map(exact)

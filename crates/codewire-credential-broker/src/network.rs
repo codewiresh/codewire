@@ -7,14 +7,15 @@ use av_credential_proxy::tunnel_ip_allowed;
 use codewire_access::HttpProvider;
 #[cfg(feature = "platform")]
 use codewire_access::{
-    ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
-    ANTIGRAVITY_USERINFO_HOST, AvailableGrants, BLOOIO_API_HOST, CapabilitySlot, FRONT_DOOR_HOSTS,
-    GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST,
-    GOOGLE_SHEETS_API_HOST, LINQ_API_HOST, NOTION_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST,
+    AMP_API_HOST, ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST,
+    ANTIGRAVITY_PROD_HOST, ANTIGRAVITY_USERINFO_HOST, AvailableGrants, BLOOIO_API_HOST,
+    CapabilitySlot, FRONT_DOOR_HOSTS, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST,
+    GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST,
+    NOTION_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST,
 };
 #[cfg(not(feature = "platform"))]
 use codewire_access::{
-    ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
+    AMP_API_HOST, ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
     ANTIGRAVITY_USERINFO_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST,
     GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST,
     NOTION_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST,
@@ -323,6 +324,7 @@ fn slot_hosts(slot: &str) -> &'static [&'static str] {
         "anthropic" => &[ANTHROPIC_HOST, CLAUDE_TOKEN_HOST],
         "github" => &[GITHUB_API_HOST, GITHUB_GIT_HOST],
         "gemini" => &[GEMINI_API_HOST],
+        "amp" => &[AMP_API_HOST],
         "antigravity" => &[
             ANTIGRAVITY_DAILY_HOST,
             ANTIGRAVITY_PROD_HOST,
@@ -720,6 +722,7 @@ fn provider_host(target: &url::Url) -> &'static str {
         Some(GITHUB_API_HOST) => GITHUB_API_HOST,
         Some(GITHUB_GIT_HOST) => GITHUB_GIT_HOST,
         Some(GEMINI_API_HOST) => GEMINI_API_HOST,
+        Some(AMP_API_HOST) => AMP_API_HOST,
         Some(ANTIGRAVITY_DAILY_HOST) => ANTIGRAVITY_DAILY_HOST,
         Some(ANTIGRAVITY_PROD_HOST) => ANTIGRAVITY_PROD_HOST,
         Some(ANTIGRAVITY_OAUTH_HOST) => ANTIGRAVITY_OAUTH_HOST,
@@ -759,6 +762,7 @@ pub(crate) enum RouteHost {
     BlooioApi,
     SendblueApi,
     NotionApi,
+    AmpApi,
 }
 
 impl RouteHost {
@@ -785,6 +789,7 @@ impl RouteHost {
             Self::BlooioApi => BLOOIO_API_HOST,
             Self::SendblueApi => SENDBLUE_API_HOST,
             Self::NotionApi => NOTION_API_HOST,
+            Self::AmpApi => AMP_API_HOST,
         }
     }
 
@@ -818,6 +823,7 @@ impl RouteHost {
             ("messaging", "blooio-api") => &[Self::BlooioApi],
             ("messaging", "sendblue-api") => &[Self::SendblueApi],
             ("notion", "notion-api") => &[Self::NotionApi],
+            ("amp", "amp-api") => &[Self::AmpApi],
             _ => &[],
         }
     }
@@ -866,6 +872,7 @@ impl RouteHost {
                         .then_some(CLAUDE_TOKEN_HOST),
                     )
                     .chain((host == GEMINI_API_HOST).then_some(host))
+                    .chain((host == AMP_API_HOST).then_some(host))
                     .chain(ANTIGRAVITY_HOSTS.contains(&host).then_some(host))
             })
             .collect()
@@ -924,6 +931,7 @@ fn selected_hosts(
             // The code exchange and the one OAuth profile read.
             HttpProvider::ClaudeSignInEnrollment => &[ANTHROPIC_HOST, CLAUDE_TOKEN_HOST][..],
             HttpProvider::GeminiApiKey => &[GEMINI_API_HOST][..],
+            HttpProvider::AmpApiKey => &[AMP_API_HOST][..],
             HttpProvider::AntigravityOAuth => &[
                 ANTIGRAVITY_DAILY_HOST,
                 ANTIGRAVITY_PROD_HOST,
@@ -1016,6 +1024,9 @@ fn validate_target(
         }
         Some(GEMINI_API_HOST) => {
             selected.contains(&HttpProvider::GeminiApiKey) && transparent_method(method)
+        }
+        Some(AMP_API_HOST) => {
+            selected.contains(&HttpProvider::AmpApiKey) && transparent_method(method)
         }
         Some(ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST) => {
             selected.contains(&HttpProvider::AntigravityOAuth) && transparent_method(method)
@@ -1708,7 +1719,7 @@ mod tests {
     /// what a credential reaches, so it fails here first (#6286).
     #[test]
     fn each_forms_hosts_are_pinned_and_match_its_registry_row() {
-        let golden: [(HttpProvider, &[&str]); 25] = [
+        let golden: [(HttpProvider, &[&str]); 26] = [
             (HttpProvider::OpenAiApiKey, &["api.openai.com"]),
             (
                 HttpProvider::CodexOAuth,
@@ -1727,6 +1738,7 @@ mod tests {
                 HttpProvider::GeminiApiKey,
                 &["generativelanguage.googleapis.com"],
             ),
+            (HttpProvider::AmpApiKey, &["ampcode.com"]),
             (
                 HttpProvider::AntigravityOAuth,
                 &[

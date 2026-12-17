@@ -114,6 +114,7 @@ class Scanner(unittest.TestCase):
             "github": github("o"),
             "github-pat": "github" + "_pat_" + random(82, ALNUM + "_"),
             "google-api-key": "AI" + "za" + random(35),
+            "amp": "sg" + "amp_" + random(32),
             "google-oauth": "ya" + "29." + random(60),
             "google-refresh-token": "1/" + "/0" + random(40),
             "gitlab": "gl" + "pat-" + random(20),
@@ -387,6 +388,7 @@ class Scanner(unittest.TestCase):
         for bound in (
             ("github", "raw", f"{disk}:/lower/usr/bin/gh", 10, 40),
             ("google-api-key", "raw", f"{disk}:/lower/usr/bin/gh", 10, 39),
+            ("amp", "raw", f"{disk}:/lower/usr/bin/gh", 10, 38),
             ("google-oauth", "raw", f"{disk}:/lower/usr/bin/gh", 10, 65),
             ("google-refresh-token", "raw", f"{disk}:/lower/usr/bin/gh", 10, 44),
             ("jwt-google", "raw", f"{disk}:/lower/usr/bin/gh", 10, 80),

@@ -460,6 +460,7 @@ pub(crate) struct CredentialChoicesView {
     pub(crate) openai: Vec<CredentialChoiceView>,
     pub(crate) anthropic: Vec<CredentialChoiceView>,
     pub(crate) gemini: Vec<CredentialChoiceView>,
+    pub(crate) amp: Vec<CredentialChoiceView>,
     pub(crate) antigravity: Vec<CredentialChoiceView>,
     pub(crate) gmail: Vec<CredentialChoiceView>,
     pub(crate) slack: Vec<CredentialChoiceView>,
@@ -528,6 +529,7 @@ pub(crate) struct CredentialProfileRowView {
     pub(crate) openai: String,
     pub(crate) anthropic: String,
     pub(crate) gemini: String,
+    pub(crate) amp: String,
     pub(crate) antigravity: String,
     pub(crate) gmail: String,
     pub(crate) slack: String,
@@ -1123,6 +1125,8 @@ pub(crate) struct CredentialProfileCreateSubmission {
     #[serde(default)]
     pub(crate) gemini: String,
     #[serde(default)]
+    pub(crate) amp: String,
+    #[serde(default)]
     pub(crate) antigravity: String,
     #[serde(default)]
     pub(crate) gmail: String,
@@ -1154,6 +1158,8 @@ pub(crate) struct CredentialProfileUpdateSubmission {
     pub(crate) anthropic: String,
     #[serde(default)]
     pub(crate) gemini: Option<String>,
+    #[serde(default)]
+    pub(crate) amp: Option<String>,
     #[serde(default)]
     pub(crate) antigravity: Option<String>,
     #[serde(default)]

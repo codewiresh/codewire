@@ -203,6 +203,7 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
         Vec::new(),
     )
     .unwrap();
@@ -220,13 +221,33 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
         Vec::new(),
     )
     .unwrap();
     assert_eq!(gemini_entries.len(), 1);
     assert_eq!(gemini_entries[0].capability_slot, "gemini");
     assert_eq!(gemini_entries[0].credential_id, id);
+    let amp_entries = entries(
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        id.into(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(amp_entries.len(), 1);
+    assert_eq!(amp_entries[0].capability_slot, "amp");
+    assert_eq!(amp_entries[0].credential_id, id);
     let antigravity_entries = entries(
+        String::new(),
         String::new(),
         String::new(),
         String::new(),
@@ -254,6 +275,7 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
         vec![id.into()],
     )
     .unwrap();
@@ -263,6 +285,7 @@ fn entries_are_closed_and_use_exact_credential_ids() {
     assert!(
         entries(
             "not-an-id".into(),
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
@@ -293,6 +316,7 @@ async fn registry_checkboxes_attach_preserve_and_detach_bound_entries() {
         &[
             ("codex", CODEX_ID),
             ("gemini", ""),
+            ("amp", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -312,6 +336,7 @@ async fn registry_checkboxes_attach_preserve_and_detach_bound_entries() {
         &[
             ("codex", CODEX_ID),
             ("gemini", ""),
+            ("amp", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -328,6 +353,7 @@ async fn registry_checkboxes_attach_preserve_and_detach_bound_entries() {
         &[
             ("codex", CODEX_ID),
             ("gemini", ""),
+            ("amp", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -406,6 +432,7 @@ async fn omitting_gemini_field_preserves_existing_binding_while_empty_string_cle
             ("openai", ""),
             ("anthropic", ""),
             ("gemini", ""),
+            ("amp", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -482,6 +509,7 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
             openai: String::new(),
             anthropic: String::new(),
             gemini: String::new(),
+            amp: String::new(),
             antigravity: String::new(),
             gmail: String::new(),
             slack: String::new(),
@@ -500,6 +528,7 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
         openai: String::new(),
         anthropic: SIGN_IN.into(),
         gemini: Some(String::new()),
+        amp: None,
         antigravity: None,
         ssh: String::new(),
         registries: None,
@@ -647,6 +676,7 @@ async fn bound_token_checkboxes_coexist_with_registries_and_detach_cleanly() {
         &[
             ("codex", CODEX_ID),
             ("gemini", ""),
+            ("amp", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -669,6 +699,7 @@ async fn bound_token_checkboxes_coexist_with_registries_and_detach_cleanly() {
         &[
             ("codex", CODEX_ID),
             ("gemini", ""),
+            ("amp", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -688,6 +719,7 @@ async fn bound_token_checkboxes_coexist_with_registries_and_detach_cleanly() {
         &[
             ("codex", CODEX_ID),
             ("gemini", ""),
+            ("amp", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),

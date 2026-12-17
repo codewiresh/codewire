@@ -1,4 +1,5 @@
 *.chatgpt.com
+ampcode.com
 api.anthropic.com
 api.blooio.com
 api.github.com
