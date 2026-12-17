@@ -310,6 +310,12 @@
       "title": "Documentation for agents",
       "description": "Every page as Markdown, an index in llms.txt and the whole documentation in llms-full.txt, for agents and other tools that read text."
     },
+    "/docs/reference/mcp": {
+      "file": "og/reference-mcp.6a567fbc2f.jpg",
+      "hash": "6a567fbc2f",
+      "title": "Hosted MCP server",
+      "description": "Connect AI agents to Codewire's hosted Streamable HTTP Model Context Protocol server at /mcp using OAuth 2.1 or API keys."
+    },
     "/docs/reference/openssf": {
       "file": "og/reference-openssf.05a739d43a.jpg",
       "hash": "05a739d43a",

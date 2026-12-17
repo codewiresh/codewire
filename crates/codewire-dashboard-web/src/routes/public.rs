@@ -12,8 +12,8 @@ use crate::{
     },
     state::AppState,
     templates::{
-        AuthStatusTemplate, DashboardUpdatesTemplate, HomeTemplate, PricingTemplate,
-        PrivacyTemplate, TermsTemplate, UpdatesTemplate,
+        AboutTemplate, AuthStatusTemplate, ContactTemplate, DashboardUpdatesTemplate, HomeTemplate,
+        PricingTemplate, PrivacyTemplate, TermsTemplate, UpdatesTemplate,
     },
     view::AuthQuery,
 };
@@ -34,16 +34,61 @@ struct VerifyEmailResponse {
 /// The homepage is localized per visitor (`codewire_locale` cookie,
 /// `Accept-Language`, `CF-IPCountry`), so it stays `no-store, private` rather
 /// than letting a shared CDN cache serve one visitor's language to another.
+/// Supports `Accept: text/markdown` content negotiation with `Vary: Accept`.
 pub(super) async fn home(
     State(state): State<AppState>,
     headers: HeaderMap,
     i18n: crate::i18n::I18n,
 ) -> Response {
-    render_public_home_page(HomeTemplate {
+    if crate::agentic::prefers_markdown(&headers) {
+        return crate::agentic::markdown_response(
+            StatusCode::OK,
+            crate::agentic::home_markdown(&state.public_origin),
+        );
+    }
+    crate::agentic::ensure_vary_accept(render_public_home_page(HomeTemplate {
         public_origin: state.public_origin.clone(),
         i18n,
         csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
-    })
+    }))
+}
+
+/// About Codewire: public trust-anchor page, the same signed in or out.
+pub(super) async fn about(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: crate::i18n::I18n,
+) -> Response {
+    if crate::agentic::prefers_markdown(&headers) {
+        return crate::agentic::markdown_response(
+            StatusCode::OK,
+            crate::agentic::about_markdown(&state.public_origin),
+        );
+    }
+    crate::agentic::ensure_vary_accept(render_public_page(AboutTemplate {
+        public_origin: state.public_origin.clone(),
+        i18n,
+        csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
+    }))
+}
+
+/// Contact Codewire: public trust-anchor page, the same signed in or out.
+pub(super) async fn contact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: crate::i18n::I18n,
+) -> Response {
+    if crate::agentic::prefers_markdown(&headers) {
+        return crate::agentic::markdown_response(
+            StatusCode::OK,
+            crate::agentic::contact_markdown(&state.public_origin),
+        );
+    }
+    crate::agentic::ensure_vary_accept(render_public_page(ContactTemplate {
+        public_origin: state.public_origin.clone(),
+        i18n,
+        csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
+    }))
 }
 
 pub(super) async fn pricing(
@@ -212,8 +257,8 @@ mod tests {
     use codewire_server_core::auth::SESSION_COOKIE_NAME;
 
     use super::{
-        HomeTemplate, PricingTemplate, PrivacyTemplate, TermsTemplate, UpdatesTemplate,
-        verified_view,
+        AboutTemplate, ContactTemplate, HomeTemplate, PricingTemplate, PrivacyTemplate,
+        TermsTemplate, UpdatesTemplate, verified_view,
     };
 
     fn config() -> crate::Config {
@@ -359,6 +404,26 @@ mod tests {
                 "terms.html",
                 "/terms",
                 TermsTemplate {
+                    public_origin: origin(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
+                }
+                .render(),
+            ),
+            (
+                "about.html",
+                "/about",
+                AboutTemplate {
+                    public_origin: origin(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
+                }
+                .render(),
+            ),
+            (
+                "contact.html",
+                "/contact",
+                ContactTemplate {
                     public_origin: origin(),
                     i18n: Default::default(),
                     csrf_token: Default::default(),

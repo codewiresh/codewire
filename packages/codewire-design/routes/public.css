@@ -692,7 +692,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
 .cw-proxy-number { color: var(--grey); font: 400 var(--fs-micro)/var(--lh-body) var(--f-mono); }
 .cw-proxy-event[data-state="current"] :is(.cw-proxy-number, .cw-proxy-message p) { color: var(--ink); }   /* on the band, grey would be too faint */
 .cw-proxy-message { min-width: 0; }
-.cw-proxy-message h4 { margin: 0; font: 500 var(--fs-body)/var(--lh-label) var(--f-sans); }
+.cw-proxy-message :is(h3, h4) { margin: 0; font: 500 var(--fs-body)/var(--lh-label) var(--f-sans); }
 .cw-proxy-message p { margin: var(--space-xs) 0 0; color: var(--grey); font: 400 var(--fs-small)/var(--lh-body) var(--f-sans); }
 .cw-proxy-message code { margin-top: var(--space-xs); color: var(--grey); font: 400 var(--fs-label)/var(--lh-body) var(--f-mono); overflow-wrap: anywhere; }
 /* a step's wire, drawn by the script between the participants' lanes; the lanes are ruled beside the wires only */
@@ -2188,7 +2188,7 @@ body[data-route="home"] .cw-proxy-events { display: block; grid-template-rows: n
 body[data-route="home"] [data-proxy-live] .cw-proxy-events::before { border-radius: var(--bento-radius-xs); }
 body[data-route="home"] .cw-proxy-event { padding: var(--bento-6) 0 var(--space-s); }
 body[data-route="home"] .cw-proxy-number { font: 500 var(--bento-fs-11)/var(--bento-lh-14) var(--f-mono); }
-body[data-route="home"] .cw-proxy-message h4 { font: 500 var(--bento-fs-135)/var(--bento-lh-13) var(--f-sans); }
+body[data-route="home"] .cw-proxy-message :is(h3, h4) { font: 500 var(--bento-fs-135)/var(--bento-lh-13) var(--f-sans); }
 body[data-route="home"] .cw-proxy-message code { margin-top: var(--bento-2); font: 400 var(--bento-fs-115)/var(--bento-lh-14) var(--f-mono); }
 body[data-route="home"] .figure-note { margin: var(--bento-14) 0 0; font: 400 var(--bento-fs-12)/var(--bento-lh-145) var(--f-sans); color: var(--grey); }
 body[data-route="home"] .figure-note--flush { margin-top: 0; }

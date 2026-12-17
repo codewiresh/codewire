@@ -13,6 +13,7 @@ mod admin_account_deletion;
 mod admin_connect;
 mod admin_organization_deletion;
 mod admin_sandbox_counts;
+mod agentic;
 mod analytics;
 mod api_key_permissions;
 mod assets;
@@ -101,6 +102,8 @@ pub fn app(config: Config) -> Router {
         )
         .merge(assets::router())
         .merge(docs::router())
+        .merge(agentic::router())
+        .fallback(agentic::not_found)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             analytics::tag_pages,

@@ -64,8 +64,8 @@ mod user_tokens;
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, OriginalUri, Path},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, OriginalUri, Path, State},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -103,6 +103,8 @@ fn public_routes() -> Router<AppState> {
         .route("/healthz", get(healthz))
         .route("/", get(public::home))
         .route("/pricing", get(public::pricing))
+        .route("/about", get(public::about))
+        .route("/contact", get(public::contact))
         .route("/privacy", get(public::privacy))
         .route("/terms", get(public::terms))
         .route("/updates", get(public::updates))
@@ -1237,23 +1239,34 @@ async fn slash_redirect(OriginalUri(uri): OriginalUri) -> Response {
 }
 
 async fn sandbox_detail_slash_redirect(
+    State(state): State<AppState>,
     Path((slug, environment_id)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Response {
     if !codewire_server_core::organization_slug::valid_organization_slug(&slug)
         || !terminal::canonical_environment_id(&environment_id)
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return crate::agentic::not_found_response(&state.public_origin, uri.path(), &headers);
     }
     slash_redirect(OriginalUri(uri)).await
 }
 
 async fn organization_slash_redirect(
+    State(state): State<AppState>,
     Path(slug): Path<String>,
     OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Response {
-    if !codewire_server_core::organization_slug::valid_organization_slug(&slug) {
-        return StatusCode::NOT_FOUND.into_response();
+    if !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+        || (crate::agentic::prefers_markdown(&headers)
+            && crate::security::cookie_value(
+                &headers,
+                codewire_server_core::auth::SESSION_COOKIE_NAME,
+            )
+            .is_none())
+    {
+        return crate::agentic::not_found_response(&state.public_origin, uri.path(), &headers);
     }
     slash_redirect(OriginalUri(uri)).await
 }
@@ -1290,16 +1303,21 @@ mod tests {
 
     #[tokio::test]
     async fn organization_redirect_rejects_non_slug_browser_paths() {
+        let state = AppState::new(crate::test_support::unreachable_config());
         let response = organization_slash_redirect(
+            State(state.clone()),
             Path("favicon.ico".to_owned()),
             OriginalUri(Uri::from_static("/favicon.ico")),
+            HeaderMap::new(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let response = organization_slash_redirect(
+            State(state),
             Path("route-safe".to_owned()),
             OriginalUri(Uri::from_static("/route-safe?panel=create")),
+            HeaderMap::new(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
@@ -1311,10 +1329,13 @@ mod tests {
 
     #[tokio::test]
     async fn detail_redirect_requires_canonical_slug_and_uuid() {
+        let state = AppState::new(crate::test_support::unreachable_config());
         let uuid = "5d1db799-4300-4ab3-b957-efb980760542";
         let response = sandbox_detail_slash_redirect(
+            State(state.clone()),
             Path(("route-safe".to_owned(), uuid.to_owned())),
             OriginalUri(format!("/route-safe/{uuid}?panel=ports").parse().unwrap()),
+            HeaderMap::new(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
@@ -1334,8 +1355,10 @@ mod tests {
             ("route-safe", "environment-id"),
         ] {
             let response = sandbox_detail_slash_redirect(
+                State(state.clone()),
                 Path((slug.to_owned(), id.to_owned())),
                 OriginalUri(format!("/{slug}/{id}").parse().unwrap()),
+                HeaderMap::new(),
             )
             .await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND);

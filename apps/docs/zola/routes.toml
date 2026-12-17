@@ -308,6 +308,12 @@ source = "content/reference/for-agents.md"
 output = "reference/for-agents/index.html"
 
 [[routes]]
+canonical = "/docs/reference/mcp"
+redirect_from = "/docs/reference/mcp/"
+source = "content/reference/mcp.md"
+output = "reference/mcp/index.html"
+
+[[routes]]
 canonical = "/docs/reference/openssf"
 redirect_from = "/docs/reference/openssf/"
 source = "content/reference/openssf.md"

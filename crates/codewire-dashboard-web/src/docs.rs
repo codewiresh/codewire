@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use axum::{
     Router,
     extract::{OriginalUri, Path as AxumPath, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -63,6 +63,7 @@ async fn docs_trailing_slash() -> Response {
 async fn docs_path(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
     AxumPath(path): AxumPath<String>,
 ) -> Response {
     if uri.path().ends_with('/') {
@@ -74,14 +75,27 @@ async fn docs_path(
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return crate::agentic::not_found_response(&state.public_origin, uri.path(), &headers);
     }
     let requested = if relative.extension().is_some() {
         relative.to_path_buf()
     } else {
         relative.join("index.html")
     };
-    serve_docs_file(&state, &requested).await
+    serve_docs_file_or_not_found(&state, &requested, uri.path(), &headers).await
+}
+
+async fn serve_docs_file_or_not_found(
+    state: &AppState,
+    relative: impl AsRef<Path>,
+    request_path: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let response = serve_docs_file(state, relative).await;
+    if response.status() == StatusCode::NOT_FOUND {
+        return crate::agentic::not_found_response(&state.public_origin, request_path, headers);
+    }
+    response
 }
 
 async fn serve_docs_file(state: &AppState, relative: impl AsRef<Path>) -> Response {

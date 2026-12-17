@@ -264,8 +264,21 @@ report_matches "runtime templates must not use inline DOM event handlers" \
   '[[:space:]]on[a-z]+[[:space:]]*=' \
   "${runtime_template_paths[@]}"
 
+readonly json_ld_script_line='^crates/codewire-dashboard-web/templates/[^:]+:[0-9]+:[[:space:]]*<script type="application/ld\+json">[[:space:]]*$'
+if ! grep -Eq "$json_ld_script_line" <<< \
+    'crates/codewire-dashboard-web/templates/home.html:27:<script type="application/ld+json">' \
+  || grep -Eq "$json_ld_script_line" <<< \
+    'crates/codewire-dashboard-web/templates/home.html:27:<script type="application/ld+json"><script>alert(1)</script>' \
+  || grep -Eq "$json_ld_script_line" <<< \
+    'crates/codewire-dashboard-web/templates/home.html:27:<script type="application/ld+json" onload="alert(1)">'; then
+  echo "supply-chain audit: json-ld script exemption self-test failed" >&2
+  fail=1
+fi
+
 while IFS= read -r line; do
-  if [[ "$line" != *"src="* ]]; then
+  # Non-executable JSON-LD data blocks (`<script type="application/ld+json">`
+  # alone on a line) are structured metadata, not inline JavaScript.
+  if [[ "$line" != *"src="* ]] && ! grep -Eq "$json_ld_script_line" <<<"$line"; then
     echo "supply-chain audit: runtime templates must not use inline script blocks: $line" >&2
     fail=1
   fi

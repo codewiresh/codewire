@@ -1,7 +1,7 @@
 ---
 title: Documentation for agents
 description: Every page as Markdown, an index in llms.txt and the whole documentation in llms-full.txt, for agents and other tools that read text.
-updated: 2026-12-05
+updated: 2026-12-17
 weight: 9
 ---
 
@@ -13,6 +13,10 @@ read it without parsing a web page.
 | [/docs/llms-full.txt](/docs/llms-full.txt) | Every page, in sidebar order, in one Markdown file |
 | [/docs/llms.txt](/docs/llms.txt) | An index: every page's title, Markdown URL and one-line description, grouped by section |
 | A page's URL plus `.md` | That page as Markdown, for example [/docs/access/ports.md](/docs/access/ports.md); this overview is [/docs/index.md](/docs/index.md) |
+| `/openapi.json` | Self-describing OpenAPI 3.1 specification for Codewire's public APIs |
+| `/.well-known/api-catalog` | RFC 9727 API catalog linkset |
+| `/sitemap.xml` | XML sitemap with `lastmod` dates for all public and documentation pages |
+| `/mcp` | Hosted Streamable HTTP [MCP server](@/reference/mcp.md) (`/.well-known/oauth-protected-resource/mcp`) |
 
 `/llms.txt` and `/llms-full.txt` at the root of `codewire.sh` serve the same
 two files. Markdown is sent as `text/markdown` and the two text files as

@@ -266,6 +266,16 @@ def main() -> None:
         "",
         f"Every page below is Markdown. The whole documentation is one file at {CANONICAL_ORIGIN}/docs/llms-full.txt.",
         "",
+        "## Machine-readable endpoints & developer resources",
+        "",
+        f"- [OpenAPI 3.1 Specification]({CANONICAL_ORIGIN}/openapi.json): Self-describing API schema for Codewire control-plane RPCs and hosted MCP.",
+        f"- [API Catalog (RFC 9727)]({CANONICAL_ORIGIN}/.well-known/api-catalog): Linkset pointing to OpenAPI description, documentation, and status endpoints.",
+        f"- [Hosted MCP Server]({CANONICAL_ORIGIN}/mcp): Streamable HTTP JSON-RPC 2.0 MCP endpoint (RFC 9728 metadata at {CANONICAL_ORIGIN}/.well-known/oauth-protected-resource/mcp).",
+        f"- [XML Sitemap]({CANONICAL_ORIGIN}/sitemap.xml): Indexable site and documentation URLs with lastmod dates.",
+        f"- [About Codewire]({CANONICAL_ORIGIN}/about): Architecture, open-source licensing, and operator details.",
+        f"- [Contact Codewire]({CANONICAL_ORIGIN}/contact): Support, demos, security disclosures, and legal entity details.",
+        "- [GitHub Organization](https://github.com/codewiresh): Public open-source repositories including codewiresh/codewire.",
+        "",
     ]
     full = []
     for section_index, members in groups:

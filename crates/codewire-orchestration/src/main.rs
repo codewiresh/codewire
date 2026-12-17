@@ -1383,7 +1383,8 @@ async fn serve_orchestration() -> anyhow::Result<()> {
                     .port()
             ),
         }))
-        .into_router();
+        .into_router()
+        .fallback(codewire_orchestration::api::api_not_found);
     let app = codewire_orchestration::api::preview::mount_outside(app, api_state);
 
     let internal_tls = match (listeners.internal, internal_tls) {

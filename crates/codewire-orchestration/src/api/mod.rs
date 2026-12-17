@@ -233,3 +233,81 @@ pub fn router(state: ApiState, _auth: AuthState) -> Router {
         .with_state(state);
     never_shared_cached(routes)
 }
+
+/// Fallback handler for unmatched orchestration routes so API clients receive
+/// structured JSON errors instead of empty or HTML 404 responses.
+pub async fn api_not_found(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse as _;
+
+    let safe_path: String = uri
+        .path()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(200)
+        .collect();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "code": "not_found",
+        "message": format!("No API endpoint was found at {safe_path}."),
+        "hint": "Codewire control-plane APIs use Connect-RPC (see https://codewire.sh/openapi.json) and hosted MCP uses POST https://codewire.sh/mcp."
+    }))
+    .expect("static JSON error serializes");
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, private"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod api_not_found_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn unmatched_api_paths_return_structured_json_error() {
+        let app = never_shared_cached(Router::new().fallback(api_not_found));
+        let resp = app
+            .oneshot(Request::get("/api/v1/unknown").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store, private");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "not_found");
+        assert!(
+            json["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("/api/v1/unknown"))
+        );
+        assert!(
+            json["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("/openapi.json"))
+        );
+    }
+}

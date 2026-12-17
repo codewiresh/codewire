@@ -8,6 +8,8 @@
 <link rel="apple-touch-icon" sizes="180x180" href="../../assets/apple-touch-icon.png">
 <title>Codewire: Sandboxes for agents and humans.</title>
 <meta name="description" content="Persistent, isolated Linux machines for agents and their humans, on your own computer or in the cloud, with the same CLI and SDK.">
+<link rel="canonical" href="https://codewire.sh/">
+<link rel="alternate" type="text/markdown" href="https://codewire.sh/llms.txt">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Codewire">
 <meta property="og:title" content="Codewire: Sandboxes for agents and humans.">
@@ -24,6 +26,59 @@
 <link rel="stylesheet" href="../../routes/public.css">
 <script src="../../public.js" defer></script>
 <script src="../../demo-modal.js" defer></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "Organization",
+  "name": "Codewire",
+  "legalName": "Product Engineering BV",
+  "url": "https://codewire.sh",
+  "logo": "https://codewire.sh/assets/codewire/apple-touch-icon-v1.png",
+  "email": "hello@codewire.sh",
+  "sameAs": [
+    "https://github.com/codewiresh",
+    "https://github.com/codewiresh/codewire"
+  ],
+  "address": {
+    "@type": "PostalAddress",
+    "streetAddress": "John M. Keynesplein 4",
+    "postalCode": "1066 EP",
+    "addressLocality": "Amsterdam",
+    "addressCountry": "NL"
+  },
+  "contactPoint": {
+    "@type": "ContactPoint",
+    "contactType": "customer support",
+    "email": "hello@codewire.sh",
+    "url": "https://codewire.sh/contact"
+  }
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Codewire",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Linux, macOS, Windows",
+  "url": "https://codewire.sh",
+  "description": "Fast, secure sandboxes for AI agents. Run any coding agent in an isolated microVM locally or in the cloud.",
+  "softwareHelp": "https://codewire.sh/docs",
+  "downloadUrl": "https://codewire.sh/install.sh",
+  "license": "https://github.com/codewiresh/codewire/blob/main/LICENSE",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD",
+    "url": "https://codewire.sh/pricing"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "Codewire",
+    "url": "https://codewire.sh"
+  }
+}
+</script>
 </head>
 <body data-route="home">
 <a class="skip" href="#main-content">Skip to content</a>
@@ -550,10 +605,10 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
             <li><span class="cw-proxy-icon"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="6" y="5" width="20" height="22" rx="2"/><path d="M6 12h20M6 20h20M21 9h1M21 16h1M21 24h1"/></svg></span><strong>Internet</strong><small>Destination</small></li>
           </ul>
           <ol class="cw-proxy-events">
-            <li class="cw-proxy-event" data-kind="ask"><span class="cw-proxy-number" aria-hidden="true">01</span><div class="cw-proxy-message"><h4>The agent asks for a connection</h4><code class="cw-proxy-swap"><span data-when="a0 a1">registry.npmjs.org:443</span><span data-when="b0 b1">pastebin.com:443</span></code></div></li>
-            <li class="cw-proxy-event" data-kind="check"><span class="cw-proxy-number" aria-hidden="true">02</span><div class="cw-proxy-message"><h4>The proxy checks host and port against your rules</h4><code class="cw-proxy-swap"><span data-when="a0 b0">Policy npm-only rev 1</span><span data-when="a1">Allow <b class="cw-proxy-ok">registry.npmjs.org:443</b></span><span data-when="b1" class="cw-proxy-no">Refused: pastebin.com:443 (name not allowed)</span></code></div></li>
-            <li class="cw-proxy-event" data-kind="open"><span class="cw-proxy-number" aria-hidden="true">03</span><div class="cw-proxy-message"><h4>The proxy opens a separate connection</h4><code class="cw-proxy-swap"><span data-when="a0 a1">registry.npmjs.org:443</span><span data-when="b0">pastebin.com:443</span><span data-when="b1">Not opened</span></code></div></li>
-            <li class="cw-proxy-event" data-kind="relay"><span class="cw-proxy-number" aria-hidden="true">04</span><div class="cw-proxy-message"><h4>The proxy relays the response to the agent</h4></div></li>
+            <li class="cw-proxy-event" data-kind="ask"><span class="cw-proxy-number" aria-hidden="true">01</span><div class="cw-proxy-message"><h3>The agent asks for a connection</h3><code class="cw-proxy-swap"><span data-when="a0 a1">registry.npmjs.org:443</span><span data-when="b0 b1">pastebin.com:443</span></code></div></li>
+            <li class="cw-proxy-event" data-kind="check"><span class="cw-proxy-number" aria-hidden="true">02</span><div class="cw-proxy-message"><h3>The proxy checks host and port against your rules</h3><code class="cw-proxy-swap"><span data-when="a0 b0">Policy npm-only rev 1</span><span data-when="a1">Allow <b class="cw-proxy-ok">registry.npmjs.org:443</b></span><span data-when="b1" class="cw-proxy-no">Refused: pastebin.com:443 (name not allowed)</span></code></div></li>
+            <li class="cw-proxy-event" data-kind="open"><span class="cw-proxy-number" aria-hidden="true">03</span><div class="cw-proxy-message"><h3>The proxy opens a separate connection</h3><code class="cw-proxy-swap"><span data-when="a0 a1">registry.npmjs.org:443</span><span data-when="b0">pastebin.com:443</span><span data-when="b1">Not opened</span></code></div></li>
+            <li class="cw-proxy-event" data-kind="relay"><span class="cw-proxy-number" aria-hidden="true">04</span><div class="cw-proxy-message"><h3>The proxy relays the response to the agent</h3></div></li>
           </ol>
           <figcaption class="figure-note">Only an allowed destination gets a connection. Responses return through the proxy.</figcaption>
         </figure>
@@ -748,6 +803,17 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
               <li><a href="/docs">Docs</a></li>
               <li><a href="/pricing">Pricing</a></li>
               <li><a href="/updates">Updates</a></li>
+              <li><a href="/about">About</a></li>
+              <li><a href="/contact">Contact</a></li>
+            </ul>
+          </nav>
+          <nav aria-label="Developer resources">
+            <ul>
+              <li><a href="/docs/reference/cli">CLI</a></li>
+              <li><a href="/docs/reference/sdks">SDKs</a></li>
+              <li><a href="/docs/reference/mcp">MCP</a></li>
+              <li><a href="/openapi.json">OpenAPI</a></li>
+              <li><a href="https://github.com/codewiresh" target="_blank" rel="noopener noreferrer">GitHub</a></li>
             </ul>
           </nav>
           <nav aria-label="Legal">
