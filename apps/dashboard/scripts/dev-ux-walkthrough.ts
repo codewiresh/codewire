@@ -863,15 +863,23 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
     const label = await textStyle(page.locator('label[for="environment-name"]'));
     for (const heading of ["#create-resources-title", "#create-repositories-title"]) expect(await textStyle(page.locator(heading))).toBe(label);
     // CPU, Memory and Disk sit on one 3-column row inside the Resources
-    // drill-in, with Delete after spanning the full row below, each with its
-    // own help beside its label.
+    // drill-in, with Delete after spanning the full row below and Idle stop,
+    // Idle suspend, and Idle hibernate on the third 3-column row, each with
+    // its own help beside its label.
     await openSandboxSection(page, "Resources");
     await fits(page, card);
     const resources = page.locator(".cw-create-resources");
     const tops = await resources.locator(":scope > .cw-field").evaluateAll((fields) =>
       fields.map((field) => Math.round(field.getBoundingClientRect().top)));
-    expect(tops).toHaveLength(4);
-    expect([tops[0] === tops[1], tops[1] === tops[2], tops[3] > tops[0]]).toEqual([true, true, true]);
+    expect(tops).toHaveLength(7);
+    expect([
+      tops[0] === tops[1],
+      tops[1] === tops[2],
+      tops[3] > tops[0],
+      tops[4] > tops[3],
+      tops[4] === tops[5],
+      tops[5] === tops[6],
+    ]).toEqual([true, true, true, true, true, true]);
     for (const [name, help, text] of [
       ["About CPU", "cpu", "1000 millicores equals 1 vCPU."], ["About memory", "memory", "1024 MiB equals 1 GiB."],
       ["About disk", "disk", "Workspace disk size is measured in GiB."],
