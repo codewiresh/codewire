@@ -63,6 +63,7 @@ pub mod preview;
 mod preview_trace_tests;
 pub mod proxy;
 pub mod regions;
+pub mod rex_gateway;
 #[cfg(test)]
 mod runtime_lease_test_support;
 pub mod secret_projects;

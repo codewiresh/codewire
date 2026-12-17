@@ -1415,6 +1415,9 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         // CONNECT_TESTING_SURFACE=1 (dev-stack/CI/kind only).
         .with_connect_testing_surface(auth.clone())
         .with_routes(codewire_orchestration::api::router(api_state.clone(), auth))
+        .with_routes(codewire_orchestration::api::rex_gateway::router(
+            api_state.clone(),
+        ))
         .with_routes(codewire_mcp::router(codewire_mcp::McpConfig {
             public_origin: std::env::var("PUBLIC_OIDC_ISSUER_URL")
                 .ok()
