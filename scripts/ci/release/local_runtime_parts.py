@@ -72,6 +72,7 @@ PARTS = {
     "cloud-hypervisor-x86_64": {
         "files": (
             "scripts/ci/release/build-runtime-cloud-hypervisor.sh",
+            "scripts/ci/release/cloud-hypervisor-patches/0001-vmm-support-sparse-migration-and-snapshots-for-MAP_PRIVATE.patch",
             "scripts/ci/release/runtime-container.sh",
         ),
         "pins": (

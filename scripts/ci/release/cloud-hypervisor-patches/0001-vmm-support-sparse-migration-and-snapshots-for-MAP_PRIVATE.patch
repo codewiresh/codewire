@@ -1,0 +1,353 @@
+# Vendored Cloud Hypervisor v55.0 patch: sparse live migration and snapshots
+# for MAP_PRIVATE guest memory (upstream PR:
+# https://github.com/cloud-hypervisor/cloud-hypervisor/pull/9726).
+#
+# - Adds PageMap::populated_ranges() (PRESENT | SWAPPED via /proc/self/pagemap
+#   pread64) so MemoryRangePolicy::Sparse skips untouched pages in MAP_PRIVATE
+#   regions (anonymous, CoW-restored via pagemap union cow_source SEEK_DATA,
+#   and file-backed) instead of transferring 100% of nominal guest RAM.
+# - Writes anonymous MAP_PRIVATE snapshots sparsely in Transportable::send.
+# - Adds a read-only /proc/self/pagemap rule in VmConfig::apply_landlock so
+#   PageMap::open() succeeds under --landlock without widening landlock_rules.
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 181f36696..f3b610e4b 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -382,6 +382,7 @@ pub struct MemoryManager {
+     user_provided_zones: bool,
+     snapshot_memory_ranges: MemoryRangeTable,
+     cow_source: Option<CowSource>,
++    pagemap: Option<PageMap>,
+     memory_zones: MemoryZones,
+     log_dirty: bool, // Enable dirty logging for created RAM regions
+     arch_mem_regions: Vec<ArchMemRegion>,
+@@ -2494,6 +2495,7 @@ pub fn new(
+             user_provided_zones,
+             snapshot_memory_ranges: MemoryRangeTable::default(),
+             cow_source: None,
++            pagemap: PageMap::open().ok(),
+             memory_zones,
+             guest_ram_mappings: Vec::new(),
+             uffd_handler: None,
+@@ -3200,9 +3202,12 @@ pub fn memory_range_table(
+                         }
+                     }
+                     MemoryRangePolicy::Sparse => {
+-                        if let Some(file_offset) = shared_file_offset
+-                            && let Some(ranges) = Self::sparse_extents(file_offset, gpa, len)
+-                        {
++                        let ranges = if let Some(file_offset) = shared_file_offset {
++                            Self::sparse_extents(file_offset, gpa, len)
++                        } else {
++                            self.sparse_private_ranges(region, gpa, len)
++                        };
++                        if let Some(ranges) = ranges {
+                             for range in ranges {
+                                 table.push(range);
+                             }
+@@ -3220,6 +3225,68 @@ pub fn memory_range_table(
+         Ok(table)
+     }
+ 
++    /// Return the populated ranges of a `MAP_PRIVATE` region (anonymous,
++    /// file-backed, or CoW-restored), or `None` to fall back to the full
++    /// region.
++    fn sparse_private_ranges(
++        &self,
++        region: &GuestRegion,
++        gpa: u64,
++        len: u64,
++    ) -> Option<Vec<MemoryRange>> {
++        let pagemap = self
++            .cow_source
++            .as_ref()
++            .map(|c| &c.pagemap)
++            .or(self.pagemap.as_ref())?;
++        let populated = pagemap.populated_ranges(region.as_ptr() as u64, len).ok()?;
++        let mut ranges: Vec<MemoryRange> = populated
++            .into_iter()
++            .map(|r| MemoryRange {
++                gpa: gpa + r.start,
++                length: r.end - r.start,
++            })
++            .collect();
++
++        // Include non-hole backing-file extents so unfaulted file-backed or
++        // CoW-restored pages are never skipped.
++        if let Some(file_offset) = region.file_offset() {
++            ranges.extend(Self::sparse_extents(file_offset, gpa, len)?);
++            return Some(merge_ranges(ranges));
++        }
++        if let Some(cow) = &self.cow_source {
++            let region_end = gpa.checked_add(len)?;
++            let mut file_cursor: u64 = 0;
++            for saved in cow.ranges.ranges() {
++                let saved_end = saved.gpa.checked_add(saved.length)?;
++                let ov_start = gpa.max(saved.gpa);
++                let ov_end = region_end.min(saved_end);
++                if ov_start < ov_end {
++                    let file_off = file_cursor + (ov_start - saved.gpa);
++                    let file_end = file_off + (ov_end - ov_start);
++                    let mut cursor = file_off;
++                    loop {
++                        match next_data_extent(cow.file.as_fd(), cursor, file_end) {
++                            Ok(Some((data_off, ext_len))) => {
++                                ranges.push(MemoryRange {
++                                    gpa: ov_start + (data_off - file_off),
++                                    length: ext_len,
++                                });
++                                cursor = data_off + ext_len;
++                            }
++                            Ok(None) => break,
++                            Err(_) => return None,
++                        }
++                    }
++                }
++                file_cursor += saved.length;
++            }
++            return Some(merge_ranges(ranges));
++        }
++
++        Some(ranges)
++    }
++
+     /// Return the populated extents of a memory range, or `None` if the
+     /// caller should fall back onto sending the entire region.
+     fn sparse_extents(file_offset: &FileOffset, gpa: u64, len: u64) -> Option<Vec<MemoryRange>> {
+@@ -3841,26 +3908,43 @@ fn send(
+ 
+         for range in self.snapshot_memory_ranges.ranges() {
+             let mut wrote_sparse = false;
+-            if sparse_layout
+-                && let Some(region) = guest_memory.find_region(GuestAddress(range.gpa))
+-                && (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
+-                && let Some(file_offset) = region.file_offset()
++            if sparse_layout && let Some(region) = guest_memory.find_region(GuestAddress(range.gpa))
+             {
+-                let region_base = region.start_addr().raw_value();
+-                let in_fd_off = file_offset.start()
+-                    + range
+-                        .gpa
+-                        .checked_sub(region_base)
+-                        .expect("range outside its region");
+-                wrote_sparse = write_region_sparse(
+-                    file_offset.file(),
+-                    in_fd_off,
+-                    &memory_file,
+-                    file_cursor,
+-                    range.length,
+-                )
+-                .context("Error writing sparse memory snapshot region")
+-                .map_err(MigratableError::MigrateSend)?;
++                if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
++                    && let Some(file_offset) = region.file_offset()
++                {
++                    let region_base = region.start_addr().raw_value();
++                    let in_fd_off = file_offset.start()
++                        + range
++                            .gpa
++                            .checked_sub(region_base)
++                            .expect("range outside its region");
++                    wrote_sparse = write_region_sparse(
++                        file_offset.file(),
++                        in_fd_off,
++                        &memory_file,
++                        file_cursor,
++                        range.length,
++                    )
++                    .context("Error writing sparse memory snapshot region")
++                    .map_err(MigratableError::MigrateSend)?;
++                } else if region.file_offset().is_none()
++                    && self.cow_source.is_none()
++                    && let Some(pagemap) = &self.pagemap
++                    && let Ok(host_addr) = guest_memory.get_host_address(GuestAddress(range.gpa))
++                    && let Ok(populated) = pagemap.populated_ranges(host_addr as u64, range.length)
++                {
++                    for sub in populated {
++                        write_guest_range(
++                            &guest_memory,
++                            &mut memory_file,
++                            file_cursor + sub.start,
++                            range.gpa + sub.start,
++                            sub.end - sub.start,
++                        )?;
++                    }
++                    wrote_sparse = true;
++                }
+             }
+ 
+             if !wrote_sparse {
+@@ -3956,6 +4040,27 @@ fn dirty_log(&mut self) -> result::Result<MemoryRangeTable, MigratableError> {
+     }
+ }
+ 
++// Sorts and coalesces overlapping or adjacent GPA ranges.
++fn merge_ranges(mut ranges: Vec<MemoryRange>) -> Vec<MemoryRange> {
++    ranges.sort_by_key(|r| r.gpa);
++    let mut merged: Vec<MemoryRange> = Vec::with_capacity(ranges.len());
++    for range in ranges {
++        if range.length == 0 {
++            continue;
++        }
++        if let Some(last) = merged.last_mut() {
++            let last_end = last.gpa + last.length;
++            if range.gpa <= last_end {
++                let new_end = last_end.max(range.gpa + range.length);
++                last.length = new_end - last.gpa;
++                continue;
++            }
++        }
++        merged.push(range);
++    }
++    merged
++}
++
+ // Streams guest memory `[gpa, gpa + length)` into `file` at `file_offset`.
+ fn write_guest_range(
+     guest_memory: &GuestMemory,
+@@ -4472,4 +4577,43 @@ fn cow_restore_honors_region_reserve_and_thp() {
+             assert_eq!(gm.read_obj::<u8>(GuestAddress(0)).unwrap(), 0xcd);
+         }
+     }
++
++    #[test]
++    fn merge_ranges_coalesces_unsorted_overlapping_and_adjacent() {
++        let merged = merge_ranges(vec![
++            MemoryRange {
++                gpa: 0x5000,
++                length: 0x2000,
++            },
++            MemoryRange {
++                gpa: 0x1000,
++                length: 0x2000,
++            },
++            MemoryRange {
++                gpa: 0x2000,
++                length: 0x3000,
++            },
++            MemoryRange {
++                gpa: 0x9000,
++                length: 0,
++            },
++            MemoryRange {
++                gpa: 0xa000,
++                length: 0x1000,
++            },
++        ]);
++        assert_eq!(
++            merged,
++            vec![
++                MemoryRange {
++                    gpa: 0x1000,
++                    length: 0x6000,
++                },
++                MemoryRange {
++                    gpa: 0xa000,
++                    length: 0x1000,
++                },
++            ]
++        );
++    }
+ }
+diff --git a/vmm/src/pagemap.rs b/vmm/src/pagemap.rs
+index b87e9fcd6..bfe9efa85 100644
+--- a/vmm/src/pagemap.rs
++++ b/vmm/src/pagemap.rs
+@@ -35,7 +35,28 @@ pub(crate) fn open() -> io::Result<Self> {
+     /// Returns the private copies in `[addr, addr + len)` as byte ranges
+     /// relative to `addr`.
+     pub(crate) fn private_ranges(&self, addr: u64, len: u64) -> io::Result<Vec<Range<u64>>> {
++        self.ranges_matching(addr, len, is_private)
++    }
++
++    /// Returns the populated (present or swapped) pages in `[addr, addr + len)`
++    /// as byte ranges relative to `addr`.
++    pub(crate) fn populated_ranges(&self, addr: u64, len: u64) -> io::Result<Vec<Range<u64>>> {
++        self.ranges_matching(addr, len, is_populated)
++    }
++
++    fn ranges_matching(
++        &self,
++        addr: u64,
++        len: u64,
++        predicate: impl Fn(u64) -> bool,
++    ) -> io::Result<Vec<Range<u64>>> {
+         let page_size = get_page_size();
++        if !addr.is_multiple_of(page_size) || !len.is_multiple_of(page_size) {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "pagemap range must be page-aligned",
++            ));
++        }
+         let first_page = addr / page_size;
+         let pages = len / page_size;
+         let mut ranges: Vec<Range<u64>> = Vec::new();
+@@ -47,7 +68,7 @@ pub(crate) fn private_ranges(&self, addr: u64, len: u64) -> io::Result<Vec<Range
+             self.file
+                 .read_exact_at(entries, (first_page + page) * ENTRY_SIZE)?;
+             for (i, entry) in entries.as_chunks::<8>().0.iter().enumerate() {
+-                if !is_private(u64::from_ne_bytes(*entry)) {
++                if !predicate(u64::from_ne_bytes(*entry)) {
+                     continue;
+                 }
+                 let index = page + i as u64;
+@@ -71,6 +92,11 @@ fn is_private(entry: u64) -> bool {
+     entry & (PRESENT | SWAPPED) != 0 && entry & FILE_PAGE == 0
+ }
+ 
++// Any page backed by RAM or swap is populated and may hold non-zero data.
++fn is_populated(entry: u64) -> bool {
++    entry & (PRESENT | SWAPPED) != 0
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::io::Write;
+@@ -117,4 +143,28 @@ fn private_ranges_reports_written_pages_only() {
+             vec![page..7 * page, 20 * page..21 * page]
+         );
+     }
++
++    #[test]
++    fn populated_ranges_reports_touched_anonymous_pages_only() {
++        let page = get_page_size() as usize;
++        let region = MmapRegion::<()>::build(
++            None,
++            64 * page,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++        )
++        .unwrap();
++        let memory = region.as_volatile_slice();
++        for index in [2, 3, 7, 40] {
++            memory.write_obj(0xab_u8, index * page).unwrap();
++        }
++        let page = page as u64;
++        assert_eq!(
++            PageMap::open()
++                .unwrap()
++                .populated_ranges(region.as_ptr() as u64, 64 * page)
++                .unwrap(),
++            vec![2 * page..8 * page, 40 * page..41 * page]
++        );
++    }
+ }
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+index af35cf976..fbec3b5b8 100644
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -1354,6 +1354,14 @@ pub(crate) fn apply_landlock(&self) -> LandlockResult<()> {
+             }
+         }
+ 
++        // Allow read-only access to the VMM's own pagemap so MemoryManager can
++        // detect populated pages in MAP_PRIVATE regions for sparse migration
++        // and snapshots.
++        let pagemap_path = Path::new("/proc/self/pagemap");
++        if pagemap_path.exists() {
++            landlock.add_rule_with_access(pagemap_path, "r")?;
++        }
++
+         let disks = &self.disks;
+         if let Some(disks) = disks {
+             for disk in disks.iter() {

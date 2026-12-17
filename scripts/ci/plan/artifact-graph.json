@@ -435,6 +435,7 @@
         "scripts/ci/setup/fetch-openbao-harbor-credentials.sh",
         "scripts/ci/release/build-local-runtime.sh",
         "scripts/ci/release/build-runtime-cloud-hypervisor.sh",
+        "scripts/ci/release/cloud-hypervisor-patches/**",
         "scripts/ci/release/build-runtime-cw.sh",
         "scripts/ci/release/build-runtime-guest-root.sh",
         "scripts/ci/release/build-runtime-igvm.sh",

@@ -82,6 +82,8 @@ zigbuild="$(pin cw_runtime_builder cargo_zigbuild)"
 rust_std_archive="$(basename "$(pin guest_root_builder rust_std x86_64-unknown-linux-musl url)" .tar.xz)"
 features="$(python3 -c 'import json, sys; print(",".join(json.load(open(sys.argv[1]))["linux_runtime"]["cloud_hypervisor"]["features"]))' "$pins")"
 expected_version="$(pin linux_runtime cloud_hypervisor version)"
+patch_dir="$repo/scripts/ci/release/cloud-hypervisor-patches"
+[ -d "$patch_dir" ] && [ ! -L "$patch_dir" ] || die "Cloud Hypervisor patch directory missing: $patch_dir"
 uid="$(id -u)" gid="$(id -g)"
 
 scratch="$(mktemp -d "$parent/.ch-build.XXXXXX")"
@@ -113,6 +115,12 @@ else
   tools_bin="$SCRATCH/tools/bin"
 fi
 tar -xJf "$SRC_TAR" -C "$SCRATCH/src" --strip-components=1
+shopt -s nullglob
+patches=("$PATCH_DIR"/*.patch)
+shopt -u nullglob
+for patch_file in "${patches[@]}"; do
+  patch -p1 --batch --forward -d "$SCRATCH/src" < "$patch_file"
+done
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
 chown -R "$BUILD_UID:$BUILD_GID" "$SCRATCH"
@@ -141,7 +149,7 @@ install -m 0755 \"\$bin\" \"\$SCRATCH/cloud-hypervisor\"
 
 # shellcheck source=scripts/ci/release/runtime-container.sh
 . "$repo/scripts/ci/release/runtime-container.sh"
-ro_inputs=("$source_tarball" "$rust_std" "$zig")
+ro_inputs=("$source_tarball" "$rust_std" "$zig" "$patch_dir")
 network_args=()
 if [ -n "$zigbuild_tools" ]; then
   ro_inputs+=("$zigbuild_tools")
@@ -160,6 +168,7 @@ docker run --rm --init "${network_args[@]}" ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SL
   -e SRC_TAR="$source_tarball" -e RUST_STD="$rust_std" -e RUST_STD_ARCHIVE="$rust_std_archive" \
   -e ZIG_TAR="$zig" -e ZIGBUILD="$zigbuild" -e ZIGBUILD_TOOLS="$zigbuild_tools" \
   -e FEATURES="$features" -e EXPECTED_VERSION="$expected_version" \
+  -e PATCH_DIR="$patch_dir" \
   -e JOBS="$jobs" -e SCRATCH="$scratch" \
   "$image" bash -c "$inner" || die "Cloud Hypervisor build failed"
 

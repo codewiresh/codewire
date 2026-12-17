@@ -1923,6 +1923,35 @@ class SourcesTest(unittest.TestCase):
         with self.assertRaisesRegex(sources.SourcesError, "differs from its pinned"):
             sources.fetch_side("linux", self.base / "linux", kernel, pins, fetch)
 
+    def test_cloud_hypervisor_vendored_sparse_patch_is_tracked_and_landlock_safe(self):
+        patch_dir = ROOT / "scripts/ci/release/cloud-hypervisor-patches"
+        patch_files = sorted(patch_dir.glob("*.patch"))
+        self.assertGreater(len(patch_files), 0)
+        part_files = set(parts.PARTS["cloud-hypervisor-x86_64"]["files"])
+        for patch_file in patch_files:
+            rel = str(patch_file.relative_to(ROOT))
+            self.assertIn(rel, part_files)
+        builder = (ROOT / "scripts/ci/release/build-runtime-cloud-hypervisor.sh").read_text()
+        self.assertIn("cloud-hypervisor-patches", builder)
+        self.assertIn('patch -p1 --batch --forward -d "$SCRATCH/src"', builder)
+        sparse_patch = (
+            patch_dir / "0001-vmm-support-sparse-migration-and-snapshots-for-MAP_PRIVATE.patch"
+        ).read_text()
+        self.assertIn("populated_ranges", sparse_patch)
+        self.assertIn("/proc/self/pagemap", sparse_patch)
+        self.assertIn('landlock.add_rule_with_access(pagemap_path, "r")', sparse_patch)
+
+    def test_sparse_migration_smoke_verifier_enforces_pagemap_and_byte_budget(self):
+        smoke_path = ROOT / "scripts/ci/verify/smoke-ch-sparse-migration.py"
+        smoke_text = smoke_path.read_text()
+        self.assertIn('"/proc/self/pagemap"', smoke_text)
+        self.assertIn('"landlock_enable": True', smoke_text)
+        self.assertIn('"shared": False', smoke_text)
+        self.assertIn("sparse migration degraded", smoke_text)
+        if os.name == "posix" and os.path.exists("/proc/self/pagemap"):
+            with open("/proc/self/pagemap", "rb") as f:
+                self.assertEqual(len(f.read(8)), 8)
+
 
 if __name__ == "__main__":
     result = unittest.main(argv=[sys.argv[0], "-v"], exit=False).result

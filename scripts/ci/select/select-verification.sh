@@ -2919,7 +2919,8 @@ if [ "$event_selected" = false ]; then
       scripts/ci/release/build-runtime-guest-root.sh|scripts/ci/release/runtime-container.sh|\
       scripts/ci/release/build-runtime-cw.sh|\
       scripts/ci/release/build-runtime-cloud-hypervisor.sh|scripts/ci/release/build-runtime-igvm.sh|\
-      scripts/ci/release/igvm-stage0/*|\
+      scripts/ci/release/cloud-hypervisor-patches/*|scripts/ci/release/igvm-stage0/*|\
+      scripts/ci/verify/smoke-ch-sparse-migration.py|\
       scripts/ci/tests/test-local-runtime-parts.py|\
       scripts/ci/release/kernel_builder_mirror.py|scripts/ci/tests/test-kernel-builder-mirror.py|\
       scripts/ci/release/collect-kernel-builder-packages.sh|\
