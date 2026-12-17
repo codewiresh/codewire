@@ -40,13 +40,18 @@ try {
   console.log(jsExec.text); // "42"
   await sandbox.closeCodeContexts();
 
-  // Run a durable background command and control it via CommandHandle
-  const bg = await sandbox.commands.run("python3 -m http.server 8000", {
-    background: true,
+  // Run a durable managed session with cursor-based output, restart, and live attach
+  const session = await sandbox.sessions.launch({
+    command: ["python3", "-m", "http.server", "8000"],
+    name: "web-server",
+    endAfterDetachedSeconds: 3600,
   });
+  const output = await session.readOutput({ offset: 0n, maxBytes: 4096 });
+  console.log("logs:", output.chunks.map((c) => c.text).join(""));
+  await session.restart();
   const url = await sandbox.ports.url(8000);
   console.log("preview:", url);
-  await bg.kill();
+  await session.stop();
 
   // Read, write, stat, and batch-write files
   await sandbox.files.writeMany([

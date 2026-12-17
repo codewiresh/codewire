@@ -1,10 +1,5 @@
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { timestampDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import {
-  EnvironmentSessionOutputStream,
-  EnvironmentSessionState,
-  type EnvironmentSession,
-} from "@codewire/proto-ts/gen/codewire/v1/environment_session_pb";
 import { RunRequestSchema } from "@codewire/proto-ts/gen/codewire/v1/exec_pb";
 import { SnapshotState, type Snapshot } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
 import { Environment } from "./environment.js";
@@ -22,6 +17,34 @@ import {
   type CodeExecution,
   type RunCodeOptions,
 } from "./code-interpreter.js";
+import {
+  SandboxSessions,
+  SessionAttachment,
+  SessionHandle,
+  fromProtoSession,
+  isTerminalSessionState,
+  normalizeSessionCommand,
+  readSessionOutputPage,
+  restartSessionRpc,
+  toSessionBytes,
+  validateNonNegativeUint32,
+  type SandboxSession,
+  type SandboxSessionState,
+  type SessionAttachEvent,
+  type SessionAttachInputOptions,
+  type SessionAttachOptions,
+  type SessionLaunchOptions,
+  type SessionOutputChunk,
+  type SessionOutputGap,
+  type SessionOutputPage,
+  type SessionOutputStreamName,
+  type SessionProgramStatus,
+  type SessionProgramStatusState,
+  type SessionReadOutputOptions,
+  type SessionRestartOptions,
+  type SessionRunOptions,
+  type SessionWaitOptions,
+} from "./sessions.js";
 import { reportOnce, resolveSettings } from "./settings.js";
 import { createCodewireClients, type CodewireClients } from "./transport.js";
 import {
@@ -156,6 +179,12 @@ export interface CommandRunOptions {
   user?: string;
   /** Throw `CommandExitError` when the command exits with a non-zero exit code. */
   check?: boolean;
+  /** Optional unique session label (1..64 ASCII bytes). Only supported with `background: true`. */
+  name?: string;
+  /** Optional parent session UUID in the same environment. Only supported with `background: true`. */
+  parentSessionId?: string;
+  /** End the session after this many seconds with no attached clients (0 = never). Only supported with `background: true`. */
+  endAfterDetachedSeconds?: number;
 }
 
 /** Options for waiting on a background command or terminal session. */
@@ -168,50 +197,30 @@ export interface CommandWaitOptions {
   check?: boolean;
 }
 
-export type SandboxSessionState =
-  | "unspecified"
-  | "starting"
-  | "running"
-  | "stopping"
-  | "stopped"
-  | "exited"
-  | "failed"
-  | "interrupted";
-
-/** Snapshot of one durable session inside a Sandbox. */
-export interface SandboxSession {
-  readonly sessionId: string;
-  readonly state: SandboxSessionState;
-  readonly command: string[];
-  readonly workingDir: string;
-  readonly pty: boolean;
-  readonly exitCode?: number;
-  readonly outputStartOffset: bigint;
-  readonly outputEndOffset: bigint;
-  readonly statusMessage: string;
-  readonly name: string;
-  readonly createdAt?: string;
-  readonly startedAt?: string;
-  readonly finishedAt?: string;
-}
-
-export type SessionOutputStreamName = "unspecified" | "stdout" | "stderr" | "pty";
-
-export interface SessionOutputChunk {
-  readonly offset: bigint;
-  readonly nextOffset: bigint;
-  readonly stream: SessionOutputStreamName;
-  readonly data: Uint8Array;
-  readonly text: string;
-}
-
-export interface SessionOutputPage {
-  readonly chunks: SessionOutputChunk[];
-  readonly nextOffset: bigint;
-  readonly eof: boolean;
-  readonly retainedStartOffset: bigint;
-  readonly historyGap: boolean;
-}
+export {
+  SandboxSessions,
+  SessionAttachment,
+  SessionHandle,
+  SessionHandle as ManagedSession,
+};
+export type {
+  SandboxSessionState,
+  SandboxSession,
+  SessionProgramStatusState,
+  SessionProgramStatus,
+  SessionOutputStreamName,
+  SessionOutputChunk,
+  SessionOutputPage,
+  SessionOutputGap,
+  SessionLaunchOptions,
+  SessionRunOptions,
+  SessionRestartOptions,
+  SessionReadOutputOptions,
+  SessionWaitOptions,
+  SessionAttachEvent,
+  SessionAttachOptions,
+  SessionAttachInputOptions,
+};
 
 export type SandboxSnapshotState =
   | "unspecified"
@@ -254,6 +263,8 @@ export interface TerminalOpenOptions {
   env?: Record<string, string>;
   term?: string;
   name?: string;
+  parentSessionId?: string;
+  endAfterDetachedSeconds?: number;
 }
 
 /** Options for `sandbox.files.read`. */
@@ -277,30 +288,8 @@ function formatTimestamp(ts: Timestamp | undefined): string | undefined {
   return ts ? timestampDate(ts).toISOString() : undefined;
 }
 
-function toBytes(value: string | Uint8Array): Uint8Array {
-  return typeof value === "string" ? textEncoder.encode(value) : value;
-}
-
-function normalizeCommand(cmd: string | readonly string[]): string[] {
-  if (typeof cmd === "string") {
-    if (cmd.trim() === "") {
-      throw new Error("codewire: command must be a non-empty string");
-    }
-    return ["/bin/sh", "-c", cmd];
-  }
-  if (!Array.isArray(cmd) || cmd.length === 0) {
-    throw new Error("codewire: command must be a non-empty string or string array");
-  }
-  if (typeof cmd[0] !== "string" || cmd[0].length === 0) {
-    throw new Error("codewire: command executable must be a non-empty string");
-  }
-  for (const part of cmd) {
-    if (typeof part !== "string") {
-      throw new Error("codewire: command arguments must be strings");
-    }
-  }
-  return [...cmd];
-}
+const toBytes = toSessionBytes;
+const normalizeCommand = normalizeSessionCommand;
 
 function validatePositiveInt(value: number, field: string): number {
   if (!Number.isInteger(value) || value <= 0) {
@@ -405,67 +394,6 @@ function resolveProjectSecrets(
   throw new Error("codewire: secrets must be a string selector or ProjectSecretBindings object");
 }
 
-function fromProtoSessionState(state: EnvironmentSessionState): SandboxSessionState {
-  switch (state) {
-    case EnvironmentSessionState.STARTING:
-      return "starting";
-    case EnvironmentSessionState.RUNNING:
-      return "running";
-    case EnvironmentSessionState.STOPPING:
-      return "stopping";
-    case EnvironmentSessionState.STOPPED:
-      return "stopped";
-    case EnvironmentSessionState.EXITED:
-      return "exited";
-    case EnvironmentSessionState.FAILED:
-      return "failed";
-    case EnvironmentSessionState.INTERRUPTED:
-      return "interrupted";
-    default:
-      return "unspecified";
-  }
-}
-
-function isTerminalSessionState(state: SandboxSessionState): boolean {
-  return (
-    state === "exited" ||
-    state === "stopped" ||
-    state === "failed" ||
-    state === "interrupted"
-  );
-}
-
-function fromProtoOutputStream(stream: EnvironmentSessionOutputStream): SessionOutputStreamName {
-  switch (stream) {
-    case EnvironmentSessionOutputStream.STDOUT:
-      return "stdout";
-    case EnvironmentSessionOutputStream.STDERR:
-      return "stderr";
-    case EnvironmentSessionOutputStream.PTY:
-      return "pty";
-    default:
-      return "unspecified";
-  }
-}
-
-function fromProtoSession(session: EnvironmentSession): SandboxSession {
-  return {
-    sessionId: session.sessionId,
-    state: fromProtoSessionState(session.state),
-    command: [...session.command],
-    workingDir: session.workingDir,
-    pty: session.pty,
-    exitCode: session.exitCode,
-    outputStartOffset: session.outputStartOffset,
-    outputEndOffset: session.outputEndOffset,
-    statusMessage: session.statusMessage,
-    name: session.name,
-    createdAt: formatTimestamp(session.createdAt),
-    startedAt: formatTimestamp(session.startedAt),
-    finishedAt: formatTimestamp(session.finishedAt),
-  };
-}
-
 function fromProtoSnapshotState(state: SnapshotState): SandboxSnapshotState {
   switch (state) {
     case SnapshotState.CAPTURING:
@@ -522,6 +450,7 @@ function checkCommandResult(
 export class CommandHandle {
   readonly sessionId: string;
   readonly command: readonly string[];
+  private _session: SandboxSession;
   private cursor = 0n;
 
   constructor(
@@ -534,6 +463,12 @@ export class CommandHandle {
   ) {
     this.sessionId = session.sessionId;
     this.command = session.command;
+    this._session = session;
+  }
+
+  /** Latest cached `SandboxSession` metadata snapshot. */
+  get session(): SandboxSession {
+    return this._session;
   }
 
   /** Fetch the latest durable session status. */
@@ -545,7 +480,9 @@ export class CommandHandle {
         sessionId: this.sessionId,
       });
       if (!response.session) throw new Error("session response omitted session");
-      return fromProtoSession(response.session);
+      const updated = fromProtoSession(response.session);
+      this._session = updated;
+      return updated;
     } catch (error) {
       throw mapConnectError(error);
     }
@@ -570,46 +507,55 @@ export class CommandHandle {
   }
 
   /** Read retained output chunks starting from `offset` (default `0`). */
-  async readOutput(opts?: {
-    offset?: bigint | number;
-    limit?: bigint | number;
-    allowHistoryGap?: boolean;
-  }): Promise<SessionOutputPage> {
-    try {
-      const response = await this.clients.sessions.readSessionOutput({
-        orgId: this.orgId,
-        environmentId: this.environmentId,
-        sessionId: this.sessionId,
-        offset: opts?.offset !== undefined ? BigInt(opts.offset) : 0n,
-        limit: opts?.limit !== undefined ? BigInt(opts.limit) : 0n,
-        allowHistoryGap: opts?.allowHistoryGap ?? false,
-      });
-      return {
-        chunks: response.chunks.map((chunk) => ({
-          offset: chunk.offset,
-          nextOffset: chunk.nextOffset,
-          stream: fromProtoOutputStream(chunk.stream),
-          data: chunk.data,
-          text: textDecoder.decode(chunk.data),
-        })),
-        nextOffset: response.nextOffset,
-        eof: response.eof,
-        retainedStartOffset: response.retainedStartOffset,
-        historyGap: response.historyGap,
-      };
-    } catch (error) {
-      throw mapConnectError(error);
-    }
+  async readOutput(opts?: SessionReadOutputOptions): Promise<SessionOutputPage> {
+    return readSessionOutputPage(
+      this.clients,
+      this.orgId,
+      this.environmentId,
+      this.sessionId,
+      opts,
+    );
+  }
+
+  /** Restart the durable session via `RestartSession` and return its updated metadata. */
+  async restart(opts?: SessionRestartOptions): Promise<SandboxSession> {
+    const updated = await restartSessionRpc(
+      this.clients,
+      this.orgId,
+      this.environmentId,
+      this.sessionId,
+      opts,
+    );
+    this._session = updated;
+    this.cursor = updated.outputEndOffset;
+    return updated;
+  }
+
+  /** Open a live bidirectional attachment stream to this session. */
+  async attach(opts?: SessionAttachOptions): Promise<SessionAttachment> {
+    return new SessionAttachment(
+      this.clients,
+      this.orgId,
+      this.environmentId,
+      this.sessionId,
+      opts,
+      (snapshot) => {
+        this._session = snapshot;
+      },
+    );
   }
 
   /** Stop the running session. */
   async kill(): Promise<void> {
     try {
-      await this.clients.sessions.stopSession({
+      const response = await this.clients.sessions.stopSession({
         orgId: this.orgId,
         environmentId: this.environmentId,
         sessionId: this.sessionId,
       });
+      if (response.session) {
+        this._session = fromProtoSession(response.session);
+      }
     } catch (error) {
       throw mapConnectError(error);
     }
@@ -710,6 +656,15 @@ export class SandboxCommands {
         throw new Error("codewire: user is not supported for background sessions");
       }
       return this.launchBackground(argv, opts);
+    }
+    if (
+      opts.name !== undefined ||
+      opts.parentSessionId !== undefined ||
+      opts.endAfterDetachedSeconds !== undefined
+    ) {
+      throw new Error(
+        "codewire: name, parentSessionId, and endAfterDetachedSeconds are only supported for background sessions",
+      );
     }
     if (opts.stdin !== undefined) {
       return this.runWithStdin(cmd, argv, opts);
@@ -892,6 +847,8 @@ export class SandboxCommands {
     argv: string[],
     opts: CommandRunOptions,
   ): Promise<CommandHandle> {
+    const endAfterDetachedSeconds =
+      validateNonNegativeUint32(opts.endAfterDetachedSeconds, "endAfterDetachedSeconds") ?? 0;
     try {
       const response = await this.clients.sessions.launchSession({
         orgId: this.orgId,
@@ -900,6 +857,9 @@ export class SandboxCommands {
         workingDir: opts.cwd ?? "",
         env: opts.env ? { ...opts.env } : {},
         pty: false,
+        name: opts.name ?? "",
+        parentSessionId: opts.parentSessionId,
+        endAfterDetachedSeconds,
       });
       if (!response.session) throw new Error("launch session response omitted session");
       const handle = new CommandHandle(
@@ -956,6 +916,8 @@ export class SandboxTerminal {
     const cols = opts.cols !== undefined ? validatePositiveInt(opts.cols, "cols") : 80;
     const rows = opts.rows !== undefined ? validatePositiveInt(opts.rows, "rows") : 24;
     const command = opts.command !== undefined ? normalizeCommand(opts.command) : [];
+    const endAfterDetachedSeconds =
+      validateNonNegativeUint32(opts.endAfterDetachedSeconds, "endAfterDetachedSeconds") ?? 0;
 
     try {
       const response = await this.clients.sessions.launchSession({
@@ -969,6 +931,8 @@ export class SandboxTerminal {
         columns: cols,
         rows,
         name: opts.name ?? "",
+        parentSessionId: opts.parentSessionId,
+        endAfterDetachedSeconds,
       });
       if (!response.session) throw new Error("launch session response omitted session");
       return new TerminalSession(
@@ -1141,6 +1105,7 @@ function validatePort(port: number): number {
 /** Native high-level Sandbox handle over Codewire's Connect API. */
 export class Sandbox {
   readonly commands: SandboxCommands;
+  readonly sessions: SandboxSessions;
   readonly files: SandboxFiles;
   readonly ports: SandboxPorts;
   readonly terminal: SandboxTerminal;
@@ -1156,6 +1121,7 @@ export class Sandbox {
   ) {
     this._environment = environment;
     this.commands = new SandboxCommands(clients, _orgId, environment.id);
+    this.sessions = new SandboxSessions(clients, _orgId, environment.id);
     this.files = new SandboxFiles(environment, this.commands);
     this.ports = new SandboxPorts(environment);
     this.terminal = new SandboxTerminal(clients, _orgId, environment.id);

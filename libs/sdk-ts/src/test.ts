@@ -45,6 +45,7 @@ import { runProfileBindingTests } from "./profile-binding.test.js";
 import { runSettingsTests } from "./settings.test.js";
 import { runTransportTests } from "./transport.test.js";
 import { runSandboxTests } from "./sandbox.test.js";
+import { runSessionsTests } from "./sessions.test.js";
 import { runCodeInterpreterTests } from "./code-interpreter.test.js";
 import {
   assertAPIKeyConverterCoverage,
@@ -2123,6 +2124,7 @@ async function runTests() {
   await runSettingsTests();
   await runTransportTests();
   await runSandboxTests();
+  await runSessionsTests();
   await runCodeInterpreterTests();
 }
 

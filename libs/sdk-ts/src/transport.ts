@@ -70,6 +70,7 @@ export interface CodewireClients {
   browser: EnvironmentBrowserClient;
   browserSessions: BrowserSessionClient;
   sessions: SessionClient;
+  sessionsAttach: SessionClient;
   exec: ExecClient;
   execRun: ExecClient;
   files: FileClient;
@@ -423,6 +424,17 @@ export function createCodewireClients(
     useBinaryFormat: true,
   });
 
+  // EnvironmentSessionService.AttachSession is a long-lived bidirectional stream
+  // over HTTP/2. Omit defaultTimeoutMs so interactive attachments are not cut off
+  // after 30s unless the caller passes an explicit timeout or AbortSignal.
+  const sessionsAttachTransport = createNodeConnectTransport({
+    baseUrl: options.baseUrl,
+    httpVersion: "2",
+    sessionManager: bidiSessionManager,
+    interceptors: [bearerInterceptor],
+    useBinaryFormat: true,
+  });
+
   const runtimeUnaryTransport = createWebConnectTransport({
     baseUrl: options.baseUrl,
     defaultTimeoutMs: options.timeout ?? 30_000,
@@ -464,6 +476,7 @@ export function createCodewireClients(
     browser: createClient(EnvironmentBrowserService, fetchTransport),
     browserSessions: createClient(BrowserSessionService, fetchTransport),
     sessions: createClient(EnvironmentSessionService, fetchTransport),
+    sessionsAttach: createClient(EnvironmentSessionService, sessionsAttachTransport),
     exec: createClient(ExecService, fetchTransport),
     execRun: createClient(ExecService, bidiTransport),
     files: createClient(FileService, fileTransport),
