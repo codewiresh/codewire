@@ -199,11 +199,33 @@ pub async fn environment_daemon_status_for_pod_with_token(
 ) -> AppResult<EnvironmentDaemonStatus> {
     let endpoint = pod_daemon_endpoint(pod_ip)
         .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id));
-    let channel =
-        connect_daemon_endpoint(environment_id, endpoint, DaemonRequestBudget::Control).await?;
+    let channel = connect_daemon_endpoint(
+        environment_id,
+        endpoint.clone(),
+        DaemonRequestBudget::Control,
+    )
+    .await?;
     let result = query_daemon(channel, token, "").await;
-    if result.is_err() {
-        invalidate_daemon_channels_for_environment(environment_id);
+    match &result {
+        Ok(status) if status.state == v1::DaemonState::Ready => {
+            daemon_channel_pool().record_capabilities_at(
+                environment_id,
+                &endpoint,
+                DaemonRequestBudget::Control,
+                v1::GetCapabilitiesResponse {
+                    protocol_version: status.protocol_version,
+                    minimum_protocol_version: status.minimum_protocol_version,
+                    daemon_version: status.daemon_version.clone(),
+                    capabilities: status.capabilities.clone(),
+                    state: status.state as i32,
+                    message: status.message.clone(),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+        }
+        Err(_) => invalidate_daemon_channels_for_environment(environment_id),
+        Ok(_) => {}
     }
     result
 }
@@ -624,6 +646,7 @@ struct DaemonChannelKey {
 #[derive(Clone)]
 struct CachedDaemonChannel {
     channel: Channel,
+    verified_capabilities: Option<v1::GetCapabilitiesResponse>,
     last_used_at: Instant,
 }
 
@@ -704,9 +727,64 @@ impl DaemonChannelPool {
             key,
             CachedDaemonChannel {
                 channel,
+                verified_capabilities: None,
                 last_used_at: now,
             },
         );
+    }
+
+    fn record_capabilities_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        capabilities: v1::GetCapabilitiesResponse,
+        now: Instant,
+    ) {
+        if v1::DaemonState::try_from(capabilities.state).ok() != Some(v1::DaemonState::Ready) {
+            return;
+        }
+        let key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.verified_capabilities = Some(capabilities);
+            entry.last_used_at = now;
+        }
+    }
+
+    fn capabilities_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        now: Instant,
+    ) -> Option<v1::GetCapabilitiesResponse> {
+        let key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = entries.get(&key).is_some_and(|entry| {
+            now.saturating_duration_since(entry.last_used_at) >= DAEMON_CHANNEL_IDLE_TTL
+        });
+        if expired {
+            entries.remove(&key);
+            return None;
+        }
+        entries
+            .get(&key)
+            .and_then(|entry| entry.verified_capabilities.clone())
     }
 
     fn invalidate_environment(&self, environment_id: &str) {
@@ -728,6 +806,16 @@ fn daemon_channel_pool() -> &'static DaemonChannelPool {
 /// or recycled Pods never reuse a stale connection.
 pub fn invalidate_daemon_channels_for_environment(environment_id: &str) {
     daemon_channel_pool().invalidate_environment(environment_id);
+}
+
+/// Returns recently verified `Ready` daemon capabilities cached on the pooled
+/// channel for `(environment_id, endpoint, budget)`, if any (#8009).
+pub fn cached_daemon_capabilities(
+    environment_id: &str,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+) -> Option<v1::GetCapabilitiesResponse> {
+    daemon_channel_pool().capabilities_at(environment_id, endpoint, budget, Instant::now())
 }
 
 async fn connect_daemon_endpoint(

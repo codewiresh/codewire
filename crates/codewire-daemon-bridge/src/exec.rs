@@ -148,11 +148,7 @@ where
             0,
         );
         let mut session = daemon
-            .start_run(start)
-            .await
-            .map_err(|error| self.backend.daemon_error(error, request_id))?;
-        session
-            .send_input(DaemonRunInput::CloseStdin)
+            .start_run_closed_stdin(start)
             .await
             .map_err(|error| self.backend.daemon_error(error, request_id))?;
 

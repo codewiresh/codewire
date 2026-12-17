@@ -784,3 +784,78 @@ async fn daemon_channel_pool_expires_idle_entries_and_bounds_capacity() {
         "oldest entry must be evicted when pool reaches MAX_DAEMON_CHANNELS"
     );
 }
+
+#[tokio::test]
+async fn daemon_channel_pool_caches_ready_capabilities_and_evicts_on_ttl_or_invalidation() {
+    let pool = DaemonChannelPool::default();
+    let now = Instant::now();
+    let endpoint = "http://10.42.0.40:7777";
+    let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+
+    pool.insert_at(
+        "env-cap",
+        endpoint,
+        DaemonRequestBudget::Control,
+        channel,
+        now,
+    );
+
+    // Non-Ready capabilities must never be cached.
+    pool.record_capabilities_at(
+        "env-cap",
+        endpoint,
+        DaemonRequestBudget::Control,
+        v1::GetCapabilitiesResponse {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            minimum_protocol_version: DAEMON_PROTOCOL_VERSION,
+            daemon_version: "test".into(),
+            capabilities: vec!["exec".into()],
+            state: v1::DaemonState::Starting as i32,
+            message: "starting".into(),
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(
+        pool.capabilities_at("env-cap", endpoint, DaemonRequestBudget::Control, now)
+            .is_none(),
+        "non-Ready capabilities must not be cached"
+    );
+
+    // Ready capabilities are cached strictly by (environment_id, endpoint, budget).
+    pool.record_capabilities_at(
+        "env-cap",
+        endpoint,
+        DaemonRequestBudget::Control,
+        v1::GetCapabilitiesResponse {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            minimum_protocol_version: DAEMON_PROTOCOL_VERSION,
+            daemon_version: "test".into(),
+            capabilities: vec!["exec".into()],
+            state: v1::DaemonState::Ready as i32,
+            message: String::new(),
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(
+        pool.capabilities_at("env-cap", endpoint, DaemonRequestBudget::Control, now)
+            .is_some(),
+        "Ready capabilities must hit for the same key"
+    );
+    assert!(
+        pool.capabilities_at("env-other", endpoint, DaemonRequestBudget::Control, now)
+            .is_none(),
+        "different environment_id must never read another environment's cached capabilities"
+    );
+    assert!(
+        pool.capabilities_at(
+            "env-cap",
+            endpoint,
+            DaemonRequestBudget::Control,
+            now + DAEMON_CHANNEL_IDLE_TTL,
+        )
+        .is_none(),
+        "cached capabilities must expire at idle TTL"
+    );
+}

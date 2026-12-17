@@ -748,16 +748,18 @@ impl WorkspaceBindingState {
         let wait = self
             .max_wait
             .min(Duration::from_secs(u64::from(wait_seconds)));
-        let (binding, waited) = self
+        let (binding, waited_for) = self
             .wait_for_binding(&caller, wait)
             .await?
             .ok_or(BindError::NotFound)?;
 
-        // §4.6: when the binding was already present without waiting and the
-        // direct warm Pod's freshly attested metadata already proves this exact
-        // binding, reuse it; otherwise re-read the live Pod (and Sandbox).
+        // §4.6: when the direct warm Pod's freshly attested metadata (fetched
+        // within the last 2s by `authenticate`) already proves this exact
+        // binding (including the stamped `environment_id` label), reuse it
+        // without a redundant second kube-apiserver GET Pod; otherwise re-read
+        // the live Pod (and Sandbox).
         let placement = Placement::new(&binding.namespace);
-        let reuse_direct_member = !waited
+        let reuse_direct_member = waited_for < Duration::from_secs(2)
             && authorize::is_direct_pod(&caller.member)
             && authorize::direct_bound_pod(&caller.member, &caller.identity, &binding);
         let (member, prefetched) = if reuse_direct_member {
@@ -870,7 +872,59 @@ impl WorkspaceBindingState {
             self.interception_recorded(caller.identity.pod_uid());
             Ok::<_, BindError>(interception)
         };
-        let ((), access, interception) = tokio::try_join!(mark_fut, access_fut, bind_records_fut)?;
+        // For plain non-intercepted binds (`!proposed`), `bind_records_fut`
+        // cannot refuse via `front_door_serves_reported`, so overlap the
+        // carried host-key write and build-cache attachment lookup with
+        // `mark_fut`, `access_fut`, and `bind_records_fut` (#8009). Still
+        // notify `HostKeyNotifications` only after `drop(caller)` releases
+        // `pod_slot`.
+        let overlap_host_key = !proposed;
+        let (host_key_parallel, host_key_after) = if overlap_host_key {
+            (host_key, None)
+        } else {
+            (None, host_key)
+        };
+        let host_key_fut = async {
+            match host_key_parallel {
+                Some(key) => self.record_bind_host_key(&member, &binding, &key).await,
+                None => Ok(false),
+            }
+        };
+        let build_cache_fut = async {
+            let attachment = match &self.identity {
+                Some(identity) => match identity
+                    .build_cache_attachment(&binding.environment_id)
+                    .await
+                {
+                    Some((cache_origin, org_id)) => {
+                        let read_only = if binding.has_network_policy_assignment {
+                            self.store
+                                .is_locked_network_policy(&binding.environment_id)
+                                .await
+                                .unwrap_or(true)
+                        } else {
+                            false
+                        };
+                        Some(BuildCacheAttachment {
+                            cache_origin,
+                            org_id,
+                            read_only,
+                            ..Default::default()
+                        })
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            Ok::<_, BindError>(attachment)
+        };
+        let ((), access, interception, parallel_host_key_recorded, build_cache) = tokio::try_join!(
+            mark_fut,
+            access_fut,
+            bind_records_fut,
+            host_key_fut,
+            build_cache_fut,
+        )?;
         if daemon_restarted && was_already_bound {
             match self
                 .store
@@ -897,34 +951,9 @@ impl WorkspaceBindingState {
                 }
             }
         }
-        let host_key_recorded = match host_key {
+        let host_key_recorded = match host_key_after {
             Some(key) => self.record_bind_host_key(&member, &binding, &key).await?,
-            None => false,
-        };
-        let build_cache = match &self.identity {
-            Some(identity) => match identity
-                .build_cache_attachment(&binding.environment_id)
-                .await
-            {
-                Some((cache_origin, org_id)) => {
-                    let read_only = if binding.has_network_policy_assignment {
-                        self.store
-                            .is_locked_network_policy(&binding.environment_id)
-                            .await
-                            .unwrap_or(true)
-                    } else {
-                        false
-                    };
-                    Some(BuildCacheAttachment {
-                        cache_origin,
-                        org_id,
-                        read_only,
-                        ..Default::default()
-                    })
-                }
-                None => None,
-            },
-            None => None,
+            None => parallel_host_key_recorded,
         };
         let mut response = respond(
             &self.session_secret,
@@ -1504,15 +1533,15 @@ impl WorkspaceBindingState {
         &self,
         caller: &Caller,
         wait: Duration,
-    ) -> Result<Option<(LiveBinding, bool)>, BindError> {
+    ) -> Result<Option<(LiveBinding, Duration)>, BindError> {
         let identity = &caller.identity;
         // Subscribe before the first query so a binding committed in between
         // leaves a stored wakeup.
         let subscription = self.notifications.subscribe(identity.pod_uid());
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
+        let deadline = started + wait;
         let is_direct_warm = authorize::is_direct_warm_pod(&caller.member);
         let mut parked_guard: Option<ParkedSlotGuard> = None;
-        let mut waited = false;
         loop {
             if let Some(binding) = self
                 .store
@@ -1527,7 +1556,7 @@ impl WorkspaceBindingState {
                 if let Some(mut guard) = parked_guard {
                     guard.mark_leased();
                 }
-                return Ok(Some((binding, waited)));
+                return Ok(Some((binding, started.elapsed())));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -1536,7 +1565,6 @@ impl WorkspaceBindingState {
                 }
                 return Ok(None);
             }
-            waited = true;
             if is_direct_warm {
                 const DIRECT_SLOT_PARKED_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
                 let guard = parked_guard.get_or_insert_with(|| ParkedSlotGuard {

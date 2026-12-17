@@ -17,9 +17,23 @@ pub(crate) async fn connect_environment_daemon_bridge_client(
     state: &ApiState,
     target: &super::super::proxy::SandboxTarget,
 ) -> AppResult<DaemonClient> {
+    let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
+        &target.namespace,
+        &target.environment_id,
+        Some(&target.pod_ip),
+    );
     let (channel, token) = daemon_channel_for_target(state, target).await?;
-    DaemonClient::from_channel(channel, token)
-        .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
+    let client = DaemonClient::from_channel(channel, token)
+        .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))?;
+    if let Some(capabilities) = crate::daemon_rpc::cached_daemon_capabilities(
+        &target.environment_id,
+        &endpoint,
+        DaemonRequestBudget::Control,
+    ) {
+        Ok(client.with_preverified_capabilities(capabilities))
+    } else {
+        Ok(client)
+    }
 }
 
 /// Connects a `DaemonClient` to any running environment, whether hosted in a

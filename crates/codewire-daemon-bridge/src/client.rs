@@ -56,6 +56,7 @@ pub struct DaemonClient {
     inner: v1::daemon_service_client::DaemonServiceClient<Channel>,
     auth_token: MetadataValue<tonic::metadata::Ascii>,
     platform: v1::platform_managed_service_client::PlatformManagedServiceClient<Channel>,
+    preverified_capabilities: Option<v1::GetCapabilitiesResponse>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,7 +132,19 @@ impl DaemonClient {
             .max_decoding_message_size(codewire_daemon_proto::platform_managed::FRAME_BYTES)
             .max_encoding_message_size(codewire_daemon_proto::platform_managed::REQUEST_BYTES),
             auth_token,
+            preverified_capabilities: None,
         })
+    }
+
+    /// Attaches recently verified `Ready` capabilities for this exact daemon
+    /// channel so [`Self::require_ready`] can skip a redundant `GetCapabilities`
+    /// round trip when all required capabilities are already proven (#8009).
+    pub fn with_preverified_capabilities(
+        mut self,
+        capabilities: v1::GetCapabilitiesResponse,
+    ) -> Self {
+        self.preverified_capabilities = Some(capabilities);
+        self
     }
 
     pub async fn connect(
@@ -156,6 +169,16 @@ impl DaemonClient {
         &self,
         required_capabilities: &[&str],
     ) -> Result<v1::GetCapabilitiesResponse, DaemonClientError> {
+        if let Some(cached) = self.preverified_capabilities.as_ref()
+            && v1::DaemonState::try_from(cached.state).ok() == Some(v1::DaemonState::Ready)
+            && cached.minimum_protocol_version <= DAEMON_PROTOCOL_VERSION
+            && cached.protocol_version >= DAEMON_PROTOCOL_VERSION
+            && required_capabilities
+                .iter()
+                .all(|cap| cached.capabilities.iter().any(|value| value == cap))
+        {
+            return Ok(cached.clone());
+        }
         let response = self.get_capabilities(required_capabilities).await?;
         let state =
             v1::DaemonState::try_from(response.state).unwrap_or(v1::DaemonState::Unspecified);
@@ -263,6 +286,24 @@ impl DaemonClient {
         &self,
         start: DaemonRunStart,
     ) -> Result<DaemonRunSession, DaemonClientError> {
+        self.start_run_inner(start, false).await
+    }
+
+    /// Starts a non-PTY command with `CloseStdin` pipelined in the initial
+    /// HTTP/2 flight alongside `Start`, saving a round trip for unary `Exec`
+    /// calls that never stream stdin (#8009).
+    pub async fn start_run_closed_stdin(
+        &self,
+        start: DaemonRunStart,
+    ) -> Result<DaemonRunSession, DaemonClientError> {
+        self.start_run_inner(start, true).await
+    }
+
+    async fn start_run_inner(
+        &self,
+        start: DaemonRunStart,
+        close_stdin: bool,
+    ) -> Result<DaemonRunSession, DaemonClientError> {
         let required = if start.allocate_tty {
             DAEMON_CAPABILITY_PTY
         } else {
@@ -311,6 +352,14 @@ impl DaemonClient {
                 })
                 .await
                 .map_err(|_| DaemonClientError::RequestClosed)?;
+            if close_stdin {
+                input
+                    .send(v1::ExecMessage {
+                        payload: Some(v1::exec_message::Payload::CloseStdin(())),
+                    })
+                    .await
+                    .map_err(|_| DaemonClientError::RequestClosed)?;
+            }
             let output = client
                 .exec_session(self.authorized(ReceiverStream::new(rx)))
                 .await?
@@ -829,6 +878,53 @@ mod tests {
 
         drop(client);
         harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn preverified_capabilities_short_circuit_require_ready_only_when_ready_and_matching() {
+        let unreachable = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let ready_caps = v1::GetCapabilitiesResponse {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            minimum_protocol_version: DAEMON_PROTOCOL_VERSION,
+            daemon_version: "test".into(),
+            capabilities: vec![DAEMON_CAPABILITY_EXEC.into()],
+            state: v1::DaemonState::Ready as i32,
+            message: String::new(),
+            ..Default::default()
+        };
+        let client = DaemonClient::from_channel(unreachable.clone(), "test-daemon-token")
+            .expect("client")
+            .with_preverified_capabilities(ready_caps.clone());
+
+        let got = client
+            .require_ready(&[DAEMON_CAPABILITY_EXEC])
+            .await
+            .expect("preverified Ready + matching capability must not hit network");
+        assert_eq!(got.state, v1::DaemonState::Ready as i32);
+
+        // Missing capability must not short-circuit (falls through to unreachable endpoint).
+        assert!(
+            client
+                .require_ready(&[DAEMON_CAPABILITY_PTY])
+                .await
+                .is_err(),
+            "missing capability must fall through to live daemon check"
+        );
+
+        // Non-Ready cached state must not short-circuit.
+        let starting_client = DaemonClient::from_channel(unreachable, "test-daemon-token")
+            .expect("client")
+            .with_preverified_capabilities(v1::GetCapabilitiesResponse {
+                state: v1::DaemonState::Starting as i32,
+                ..ready_caps
+            });
+        assert!(
+            starting_client
+                .require_ready(&[DAEMON_CAPABILITY_EXEC])
+                .await
+                .is_err(),
+            "non-Ready cached capabilities must fall through to live daemon check"
+        );
     }
 }
 
