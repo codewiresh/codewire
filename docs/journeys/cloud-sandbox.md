@@ -34,7 +34,7 @@ Updated 2026-12-08.
 | `sandbox-list-ttl-and-last-event` | cw-web | not yet observed | not yet observed |
 | `sandbox-row-menu` | cw-web | partly observed 2026-11-24 (open, held, dialog items and Escape at 1440, on every delivery) | not yet observed |
 | `sandbox-setup-retry` | cw-hosted-runtime | observed 2026-11-23 (the dashboard on every delivery; the CLI on 2026-11-21, all but the 2-minute note) | not yet observed |
-| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`), 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275), and 2026-12-16 (`a48a59a39c`, #6105; `ec2b92df23`, #6096): migration `0127` 8-cause schema live on Dev, R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement; restart-cause recording added under #5997/#6104, pending post-delivery re-walk), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, R9 GitHub disconnect continuity (observed in `credentials.md` under #6093/#6865), R30/D12 in-place daemon kill under custom-image supervisor (`daemon_restarted`, #6096), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, `platform_release`/`platform_restart`/`connection_changed` live triggers (guarded by #6092/#6093/#6103), and inbox rendering not yet walked | not yet observed |
+| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`), 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275), 2026-12-14 (`f77e46c2dc`, #5997, #7711), and 2026-12-16 (`a48a59a39c`, #6105; `ec2b92df23`, #6096): migration `0127` 8-cause schema live on Dev, R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure post-`#7711` (`runtime_replaced` + owner email delivery), synthetic `Pod.status.reason=NodeLost` (`node_lost` cause retention & CLI wording), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, R9 GitHub disconnect continuity (observed in `credentials.md` under #6093/#6865), R30/D12 in-place daemon kill under custom-image supervisor (`daemon_restarted`, #6096), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; physical worker node-loss drill, `configuration_changed`, `platform_release`/`platform_restart`/`connection_changed` live triggers (guarded by #6092/#6093/#6103), and owner inbox rendering inspection not yet walked | not yet observed |
 | `sandbox-attach-repaint` | cw-direct-udp | partly observed 2026-11-18 (#5120) | not yet observed |
 | `sandbox-cp-upload` | cw-workspace-mount | observed 2026-11-14 (#4460) | not yet observed |
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
@@ -1490,6 +1490,42 @@ never saw (#5950). Builds on #3772's restart notice
       `connection_changed` live triggers (prevented on healthy runs by `#6092`,
       `#6093`, and `#6103`; per-cause rendering verified by unit tests in
       `#7972`) and `daemon_restarted` live detection (tracked in `#6096`).
+  - Dev, 2026-12-14, post-`#7711` delivery walk (`#5997`, `#6104`, R16 +
+    synthetic `node_lost`): Dev ran source
+    `f77e46c2dc71b343008c92bdf51f0cc149359fa9` (`codewire/deploy` `703c1f727c`,
+    `services` `sha256:721c5c08839c`), with `cw v0.4.80` under the synthetic Dev
+    smoke identity (all scratch Sandboxes removed cleanly by exact name
+    afterwards):
+    - **R16 (post-`#7711` readiness-timeout recovery):** created
+      `w5997-r16-1214a` (`ae71df4d-4223-4b82-8969-9ab3918fef48`,
+      `cw-dpool-2000m-8192mi-120gi-48fa54b3-f8d406d3`, initial `podUid`
+      `102fe9f3-3896-4a4e-81fb-7f94aeb72fa4`), wrote `/workspace/r16-persist.txt`
+      (`R16_PERSIST_1214A`), and after 60 s uptime removed
+      `/codewire/run/daemon/ready` (`phase=Running`, `Ready=False`,
+      `ContainersNotReady` at `12:19:01Z`). After the 60 s direct warm-Pod
+      unready timeout (`12:20:07Z`), orchestration replaced the Pod (`podUid`
+      `740dbeb5-0225-492d-9f5c-158d1c9cc81a`) and recovered `state=running` at
+      `2026-12-14T12:20:16Z` with `/workspace/r16-persist.txt` intact. JSON
+      carried `"restarted_at": "2026-12-14T12:20:16Z"` and `"restart_cause":
+      "runtime_replaced"`, `cw --cloud ls` and `cw --cloud info` printed the
+      `runtime_replaced` notice, and `codewire-idp` logged `sent unplanned
+      restart email to organization owners` at `2026-12-14T12:20:48Z`
+      (`notice_count=1`, `owners_sent=1`, `owners_total=1`), closing the
+      pre-`#7711` null-cause gap.
+    - **Synthetic `node_lost` (`#6104`):** created `w5997-nodelost-1214b`
+      (`265d21d1-0e6a-44c8-bcd1-a3f2571602f5`, initial `podUid`
+      `4f6d5338-2a94-43f2-a6ba-0ecf490df262`), triggered `Ready=False`
+      (`ContainersNotReady`), and patched `Pod.status.reason=NodeLost` at
+      `12:23:49Z` without disrupting a physical Dev node. Within 1 s
+      (`12:23:50Z`), orchestration classified it via `mark_running_failed` into
+      `state=error` (`recoverable=true`), retained `restart_pending_cause =
+      node_lost` across a failed first manual recovery attempt, and recorded
+      `"restarted_at": "2026-12-14T12:24:15Z"` and `"restart_cause":
+      "node_lost"` on recovery, with `cw --cloud ls` and `cw --cloud info`
+      rendering the `node_lost` wording. Physical worker node loss remains
+      unwalked pending a planned Dev delivery gap.
+    - **Remaining before closing `#5997`:** owner-only visual and plain-text
+      inbox inspection of a delivered unplanned-restart email.
   - Dev, 2026-12-08, remaining forceable checklist items (`#5997`, R15, R16,
     R7/R8): Dev ran source `c45393c1f16ffec6d80817328bf6bf2cb2558620`
     (`dashboard` `sha256:d45bcf79fccd`, `services` `sha256:de24f52a8315`) then

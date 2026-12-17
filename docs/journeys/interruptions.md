@@ -10,13 +10,13 @@ their own journeys. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-16. Observations stay in the journeys each row points to.
+Updated 2026-12-17. Observations stay in the journeys each row points to.
 Of the IDs this file owns, only `interrupt-release-keeps-pod` is partly
 observed on Dev; none of the others is observed yet.
 
 | Path | Survey rows | What the user sees today | Journey | Gap |
 | --- | --- | --- | --- | --- |
-| A Pod deleted, failed or replaced from outside | R1, R2, R4, R15, R16, R17 | the unplanned-restart notice and owner email outbox, for R1 and R2 (observed on Dev 2026-12-07, `51eab92721`; inbox layout not yet inspected) | `sandbox-unplanned-restart` ([cloud-sandbox.md](cloud-sandbox.md)) | #5997 (remaining Dev walk: R15/R16/R7–R9 & inbox check), #6104 (R4, R15 record no cause), #6105 (the cause's wording), #5384 (R16) |
+| A Pod deleted, failed or replaced from outside | R1, R2, R4, R15, R16, R17 | the unplanned-restart notice and owner email outbox, for R1, R2, R15, and post-`#7711` R16 (observed on Dev 2026-12-07 to 2026-12-16; owner inbox layout not yet inspected) | `sandbox-unplanned-restart` ([cloud-sandbox.md](cloud-sandbox.md)) | #5997 (owner inbox check remaining), #5384 (R16) |
 | A node lost, or rebooted without a drain | R3, R21 | `node_lost` restart notice stating the workspace's disk and running processes were lost (#6104, #6106; not yet walked on a real node loss) | `reboot-restart-notice` ([node-reboot.md](node-reboot.md)) | #4670 (paused: single-copy hosted disk; real node-loss walk pending) |
 | A node drained or under pressure | R18, R19 | the notice, after the fact only | `reboot-restart-notice` ([node-reboot.md](node-reboot.md)) | #6097 (no notice beforehand) |
 | A release or a credential change restarts the Sandbox | R5–R9 | a notice blaming "credentials or settings" | `interrupt-release-keeps-pod`, below | #6095, #6093, #6105 |
