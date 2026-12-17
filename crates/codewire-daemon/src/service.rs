@@ -81,6 +81,11 @@ pub struct DaemonRuntimeState {
     platform: crate::platform_refusal::PlatformRefusal,
     /// A local VM daemon's agent logins, until they settle (#6123).
     logins: Option<crate::login_readiness::LoginReadiness>,
+    /// Confidential environments disable interactive session and file-access
+    /// RPCs on the network control-plane listener (`:7777`); user sessions
+    /// traverse the in-guest WireGuard tailnet via the in-process local
+    /// transport.
+    confidential_control_plane_scoped: bool,
 }
 
 impl DaemonRuntimeState {
@@ -95,7 +100,16 @@ impl DaemonRuntimeState {
             diagnostics,
             platform: Default::default(),
             logins: None,
+            confidential_control_plane_scoped: false,
         }
+    }
+
+    /// Refuses `ExecSession`, `PtySession`, `AttachSession`, and file-access
+    /// RPCs arriving on the network control-plane listener (`:7777`) while
+    /// keeping the in-process local transport (in-guest tailnet) unaffected.
+    pub fn with_confidential_control_plane_scoped(mut self, scoped: bool) -> Self {
+        self.confidential_control_plane_scoped = scoped;
+        self
     }
 
     /// Also report `platform`'s refusal while it lasts.
@@ -259,6 +273,26 @@ impl DaemonServiceImpl {
             self.workload_sockets.clone(),
             layout,
         )
+    }
+
+    fn require_non_confidential_control_plane<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<(), Status> {
+        if !self.runtime_state.confidential_control_plane_scoped {
+            return Ok(());
+        }
+        if matches!(
+            request
+                .extensions()
+                .get::<crate::local_transport::ConnectionOrigin>(),
+            Some(crate::local_transport::ConnectionOrigin::Local)
+        ) {
+            return Ok(());
+        }
+        Err(Status::permission_denied(
+            "RPC is disabled on the control-plane listener for confidential environments; use the in-guest tailnet",
+        ))
     }
 
     /// The session `session_id` names, if it is the desktop's: the generic
@@ -585,6 +619,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<v1::LaunchSessionRequest>,
     ) -> Result<Response<v1::LaunchSessionResponse>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         if request.get_ref().name == codewire_daemon_proto::DESKTOP_SESSION_NAME {
             return Err(Status::invalid_argument(format!(
                 "the session name {} is the desktop's; start the desktop instead",
@@ -615,6 +650,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<v1::ListSessionsRequest>,
     ) -> Result<Response<v1::ListSessionsResponse>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         let sessions = self
             .session_engine
             .list()
@@ -628,6 +664,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<v1::GetSessionRequest>,
     ) -> Result<Response<v1::GetSessionResponse>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         let session = self
             .session_engine
             .get(&request.into_inner().session_id)
@@ -643,6 +680,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<v1::StopSessionRequest>,
     ) -> Result<Response<v1::StopSessionResponse>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         let session_id = request.into_inner().session_id;
         let session = if self.is_desktop_session(&session_id).await {
             // Stopping the desktop's session is stopping the desktop, so its
@@ -666,6 +704,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<v1::RestartSessionRequest>,
     ) -> Result<Response<v1::RestartSessionResponse>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         if self.is_desktop_session(&request.session_id).await {
             return Err(Status::failed_precondition(
@@ -696,6 +735,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<v1::SendSessionInputRequest>,
     ) -> Result<Response<v1::SendSessionInputResponse>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         self.session_engine
             .send_input(&request.session_id, request.data)
@@ -709,6 +749,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<v1::ReadSessionOutputRequest>,
     ) -> Result<Response<v1::ReadSessionOutputResponse>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         let output = self
             .session_engine
             .read_output(request.into_inner())
@@ -722,6 +763,7 @@ impl DaemonService for DaemonServiceImpl {
         request: Request<Streaming<v1::SessionAttachMessage>>,
     ) -> Result<Response<Self::AttachSessionStream>, Status> {
         self.authorize(&request)?;
+        self.require_non_confidential_control_plane(&request)?;
         let mut stream = request.into_inner();
         let attach = match stream
             .message()
@@ -762,6 +804,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<Self::ExecSessionStream>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let mut stream = request.into_inner();
         let start = match stream
             .message()
@@ -788,6 +831,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::StartDesktopResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         Ok(Response::new(v1::StartDesktopResponse {
             desktop: Some(self.desktop.start().await?),
         }))
@@ -799,6 +843,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::GetDesktopResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         Ok(Response::new(v1::GetDesktopResponse {
             desktop: Some(self.desktop.get().await?),
         }))
@@ -810,6 +855,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::StopDesktopResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         Ok(Response::new(v1::StopDesktopResponse {
             desktop: Some(self.desktop.stop().await?),
         }))
@@ -821,6 +867,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::StartBrowserResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         Ok(Response::new(v1::StartBrowserResponse {
             browser: Some(self.browser.start(request.into_inner()).await?),
         }))
@@ -832,6 +879,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::GetBrowserResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         Ok(Response::new(v1::GetBrowserResponse {
             browser: Some(self.browser.get().await?),
         }))
@@ -843,6 +891,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::StopBrowserResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         Ok(Response::new(v1::StopBrowserResponse {
             browser: Some(self.browser.stop().await?),
         }))
@@ -854,6 +903,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<Self::ForwardTcpStream>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let mut inbound = request.into_inner();
         let open = match inbound
             .message()
@@ -875,6 +925,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<Self::ForwardUnixStream>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let mut inbound = request.into_inner();
         let open = match inbound
             .message()
@@ -912,6 +963,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<Self::PtySessionStream>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let mut stream = request.into_inner();
         let start = match stream
             .message()
@@ -938,6 +990,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::ListResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let path = request.into_inner().path;
         let entries = files::as_workload_user(&self.config, || files::list(&self.config, &path))
             .map_err(status_from_file_error)?;
@@ -950,6 +1003,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::StatResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         let entry = files::as_workload_user(&self.config, || {
             files::stat(&self.config, &request.path, request.follow)
@@ -964,6 +1018,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::OperationStatus>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         files::as_workload_user(&self.config, || {
             files::open_file(
@@ -983,6 +1038,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::ReadResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         let data = files::as_workload_user(&self.config, || {
             files::read(&self.config, &request.path, request.offset, request.length)
@@ -997,6 +1053,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::WriteResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         let bytes_written = files::as_workload_user(&self.config, || {
             files::write(&self.config, &request.path, request.offset, &request.data)
@@ -1011,6 +1068,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::OperationStatus>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         files::as_workload_user(&self.config, || {
             files::mkdir(&self.config, &request.path, request.perm)
@@ -1025,6 +1083,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::OperationStatus>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         let _ = request.dir;
         files::as_workload_user(&self.config, || {
@@ -1040,6 +1099,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::OperationStatus>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         files::as_workload_user(&self.config, || {
             files::rename(&self.config, &request.old_path, &request.new_path)
@@ -1054,6 +1114,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::OperationStatus>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
         validate_timestamp(request.access_time.as_ref())?;
         validate_timestamp(request.mod_time.as_ref())?;
@@ -1068,6 +1129,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::ReadlinkResponse>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
         let path = request.into_inner().path;
         let target = files::as_workload_user(&self.config, || files::readlink(&self.config, &path))
             .map_err(status_from_file_error)?;
@@ -3610,5 +3672,512 @@ mod tests {
             sleep(Duration::from_millis(20)).await;
         }
         panic!("remote process {pid} survived transport loss");
+    }
+
+    async fn spawn_daemon_with_confidential_scope(
+        confidential_control_plane_scoped: bool,
+    ) -> (tempfile::TempDir, SocketAddr, oneshot::Sender<()>) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace_root = temp.path().join("workspace");
+        let home_root = temp.path().join("home");
+        std::fs::create_dir_all(&workspace_root).expect("workspace");
+        std::fs::create_dir_all(&home_root).expect("home");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let config = Config {
+            interception: None,
+            listen_addr: addr.to_string(),
+            workspace_root,
+            home_root,
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: DaemonAuthToken::new(TEST_AUTH_TOKEN).expect("valid daemon test token"),
+            process_execution: crate::execution::ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+            cache_env: Vec::new(),
+        };
+        let (_connector, local) = crate::local_transport::local_transport();
+        let incoming = crate::local_transport::with_local_connections(
+            crate::local_transport::nodelay_tcp_incoming(listener),
+            local,
+        );
+        let runtime_state = DaemonRuntimeState::ready()
+            .with_confidential_control_plane_scoped(confidential_control_plane_scoped);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = crate::server::serve_grpc_with_incoming_and_runtime_state(
+                config,
+                runtime_state,
+                incoming,
+                async {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await;
+        });
+        (temp, addr, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn confidential_control_plane_refuses_exec_pty_attach_and_file_rpcs() {
+        let (_temp, addr, shutdown) = spawn_daemon_with_confidential_scope(true).await;
+        let mut client = authenticated_client(addr).await;
+
+        // Health and capabilities remain available on the control-plane listener.
+        let health = client
+            .get_health(v1::GetHealthRequest {})
+            .await
+            .expect("GetHealth must stay allowed on confidential :7777")
+            .into_inner();
+        assert_eq!(health.state, v1::DaemonState::Ready as i32);
+        client
+            .get_capabilities(v1::GetCapabilitiesRequest::default())
+            .await
+            .expect("GetCapabilities must stay allowed on confidential :7777");
+
+        // ExecSession, PtySession, and AttachSession are refused with PermissionDenied.
+        let (exec_tx, exec_rx) = mpsc::channel(4);
+        exec_tx
+            .send(v1::ExecMessage {
+                payload: Some(v1::exec_message::Payload::Start(v1::ExecStartRequest {
+                    command: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let exec_err = client
+            .exec_session(ReceiverStream::new(exec_rx))
+            .await
+            .expect_err("ExecSession must be refused on confidential :7777");
+        assert_eq!(exec_err.code(), tonic::Code::PermissionDenied);
+
+        let (pty_tx, pty_rx) = mpsc::channel(4);
+        pty_tx
+            .send(v1::PtyMessage {
+                payload: Some(v1::pty_message::Payload::Start(v1::PtyStartRequest {
+                    command: vec!["/bin/sh".into()],
+                    width: 80,
+                    height: 24,
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let pty_err = client
+            .pty_session(ReceiverStream::new(pty_rx))
+            .await
+            .expect_err("PtySession must be refused on confidential :7777");
+        assert_eq!(pty_err.code(), tonic::Code::PermissionDenied);
+
+        let (attach_tx, attach_rx) = mpsc::channel(4);
+        attach_tx
+            .send(v1::SessionAttachMessage {
+                payload: Some(v1::session_attach_message::Payload::Attach(
+                    v1::AttachSessionRequest {
+                        session_id: "nonexistent".into(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let attach_err = client
+            .attach_session(ReceiverStream::new(attach_rx))
+            .await
+            .expect_err("AttachSession must be refused on confidential :7777");
+        assert_eq!(attach_err.code(), tonic::Code::PermissionDenied);
+
+        // Every file-access RPC is refused with PermissionDenied.
+        assert_eq!(
+            client
+                .list(v1::ListRequest { path: ".".into() })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .stat(v1::StatRequest {
+                    path: ".".into(),
+                    follow: false,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .open_file(v1::OpenFileRequest {
+                    path: "secret.txt".into(),
+                    options: None,
+                    perm: 0o644,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .read(v1::ReadRequest {
+                    path: "secret.txt".into(),
+                    offset: 0,
+                    length: 64,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .write(v1::WriteRequest {
+                    path: "secret.txt".into(),
+                    offset: 0,
+                    data: b"nope".to_vec(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .mkdir(v1::MkdirRequest {
+                    path: "dir".into(),
+                    perm: 0o755,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .remove(v1::RemoveRequest {
+                    path: "secret.txt".into(),
+                    recursive: false,
+                    dir: false,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .rename(v1::RenameRequest {
+                    old_path: "a".into(),
+                    new_path: "b".into(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .set_stat(v1::SetStatRequest {
+                    path: ".".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .readlink(v1::ReadlinkRequest {
+                    path: "link".into()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Durable session management & I/O RPCs are refused with PermissionDenied.
+        assert_eq!(
+            client
+                .launch_session(v1::LaunchSessionRequest {
+                    command: vec!["sh".into(), "-c".into(), "echo hi".into()],
+                    name: "s1".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .list_sessions(v1::ListSessionsRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .get_session(v1::GetSessionRequest {
+                    session_id: "s1".into(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .stop_session(v1::StopSessionRequest {
+                    session_id: "s1".into(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .restart_session(v1::RestartSessionRequest {
+                    session_id: "s1".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .send_session_input(v1::SendSessionInputRequest {
+                    session_id: "s1".into(),
+                    data: b"hi\n".to_vec(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .read_session_output(v1::ReadSessionOutputRequest {
+                    session_id: "s1".into(),
+                    offset: 0,
+                    limit: 64,
+                    allow_history_gap: true,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // TCP and Unix socket forwarding RPCs are refused with PermissionDenied.
+        let (tcp_tx, tcp_rx) = mpsc::channel(4);
+        tcp_tx
+            .send(v1::ForwardTcpMessage {
+                payload: Some(v1::forward_tcp_message::Payload::Open(v1::ForwardTcpOpen {
+                    address: "127.0.0.1".into(),
+                    port: 8080,
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .forward_tcp(ReceiverStream::new(tcp_rx))
+                .await
+                .expect_err("ForwardTcp must be refused on confidential :7777")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let (unix_tx, unix_rx) = mpsc::channel(4);
+        unix_tx
+            .send(v1::ForwardTcpMessage {
+                payload: Some(v1::forward_tcp_message::Payload::UnixOpen(
+                    v1::ForwardUnixOpen {
+                        path: "/tmp/test.sock".into(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .forward_unix(ReceiverStream::new(unix_rx))
+                .await
+                .expect_err("ForwardUnix must be refused on confidential :7777")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Desktop and browser control RPCs are refused with PermissionDenied.
+        assert_eq!(
+            client
+                .start_desktop(v1::StartDesktopRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .get_desktop(v1::GetDesktopRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .stop_desktop(v1::StopDesktopRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .start_browser(v1::StartBrowserRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .get_browser(v1::GetBrowserRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .stop_browser(v1::StopBrowserRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn standard_control_plane_keeps_exec_and_file_rpcs_enabled() {
+        let (_temp, addr, shutdown) = spawn_daemon_with_confidential_scope(false).await;
+        let mut client = authenticated_client(addr).await;
+
+        // File RPCs continue working on standard/gVisor control-plane listeners.
+        client
+            .list(v1::ListRequest { path: ".".into() })
+            .await
+            .expect("List must stay allowed on standard :7777");
+
+        // ExecSession continues working on standard/gVisor control-plane listeners.
+        let request = iter([
+            v1::ExecMessage {
+                payload: Some(v1::exec_message::Payload::Start(v1::ExecStartRequest {
+                    command: vec!["sh".into(), "-c".into(), "echo ok".into()],
+                    ..Default::default()
+                })),
+            },
+            v1::ExecMessage {
+                payload: Some(v1::exec_message::Payload::CloseStdin(())),
+            },
+        ]);
+        let mut stream = client
+            .exec_session(request)
+            .await
+            .expect("ExecSession must stay allowed on standard :7777")
+            .into_inner();
+        let mut saw_exit_zero = false;
+        while let Some(msg) = stream.message().await.unwrap() {
+            if let Some(v1::exec_message::Payload::Exit(exit)) = msg.payload {
+                assert_eq!(exit.code, 0);
+                saw_exit_zero = true;
+            }
+        }
+        assert!(saw_exit_zero);
+
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn confidential_local_transport_allows_file_rpcs_while_network_or_untagged_refuses() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace_root = temp.path().join("workspace");
+        let home_root = temp.path().join("home");
+        std::fs::create_dir_all(&workspace_root).expect("workspace");
+        std::fs::create_dir_all(&home_root).expect("home");
+        let config = Config {
+            interception: None,
+            listen_addr: "127.0.0.1:0".into(),
+            workspace_root,
+            home_root,
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: DaemonAuthToken::new(TEST_AUTH_TOKEN).expect("valid daemon test token"),
+            process_execution: crate::execution::ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+            cache_env: Vec::new(),
+        };
+        let service = DaemonServiceImpl::with_runtime_state(
+            config,
+            DaemonRuntimeState::ready().with_confidential_control_plane_scoped(true),
+        );
+
+        let authorized_req = |msg: v1::ListRequest| {
+            let mut req = Request::new(msg);
+            req.metadata_mut()
+                .insert(DAEMON_AUTH_TOKEN_HEADER, TEST_AUTH_TOKEN.parse().unwrap());
+            req
+        };
+
+        // In-process local transport (used by in-guest tailnet SSH/SFTP) is permitted.
+        let mut local_req = authorized_req(v1::ListRequest { path: ".".into() });
+        local_req
+            .extensions_mut()
+            .insert(crate::local_transport::ConnectionOrigin::Local);
+        service
+            .list(local_req)
+            .await
+            .expect("in-process local transport must stay allowed on confidential daemons");
+
+        // Network origin is refused.
+        let mut net_req = authorized_req(v1::ListRequest { path: ".".into() });
+        net_req
+            .extensions_mut()
+            .insert(crate::local_transport::ConnectionOrigin::Network);
+        assert_eq!(
+            service.list(net_req).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Missing ConnectionOrigin fails closed.
+        let untagged_req = authorized_req(v1::ListRequest { path: ".".into() });
+        assert_eq!(
+            service.list(untagged_req).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+
+        service.session_engine.shutdown().await.unwrap();
     }
 }

@@ -1268,7 +1268,7 @@ async fn run_hosted_daemon() -> anyhow::Result<()> {
         .try_init();
     match codewire_daemon::HostedDaemonMode::from_env()? {
         codewire_daemon::HostedDaemonMode::EnvironmentToken(config) => {
-            serve_hosted_daemon(*config, false, None, None, None, None, None, None).await
+            serve_hosted_daemon(*config, false, false, None, None, None, None, None, None).await
         }
         codewire_daemon::HostedDaemonMode::Binding(config) => run_bound_hosted_daemon(config).await,
     }
@@ -1290,6 +1290,7 @@ type HostedDefaultsOutcome = codewire_daemon::workspace_defaults::DefaultsOutcom
 async fn serve_hosted_daemon(
     #[allow(unused_mut)] mut config: codewire_daemon::Config,
     bound: bool,
+    confidential: bool,
     local: Option<codewire_daemon::local_transport::LocalDaemonIncoming>,
     app_ports: Option<codewire_daemon::app_ports::AppPortsSender>,
     pod_uid: Option<String>,
@@ -1384,7 +1385,8 @@ async fn serve_hosted_daemon(
                 codewire_daemon::codex_home::CodexHome::default(),
                 app_ports,
                 codewire_daemon::service::DaemonRuntimeState::ready_with_defaults(defaults)
-                    .with_platform_refusal(platform.unwrap_or_default()),
+                    .with_platform_refusal(platform.unwrap_or_default())
+                    .with_confidential_control_plane_scoped(confidential),
                 prewarmed_browser,
                 incoming,
                 hosted_daemon_shutdown_signal(),
@@ -1402,7 +1404,14 @@ async fn serve_hosted_daemon(
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let _ = (app_ports, pod_uid, defaults, platform, prewarmed_browser);
+    let _ = (
+        confidential,
+        app_ports,
+        pod_uid,
+        defaults,
+        platform,
+        prewarmed_browser,
+    );
     #[cfg(not(target_os = "linux"))]
     codewire_daemon::serve_grpc_with_incoming(config, incoming, hosted_daemon_shutdown_signal())
         .await

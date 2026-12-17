@@ -107,12 +107,24 @@ where
     network.merge(local)
 }
 
-impl<T> Connected for DaemonIo<T> {
-    // No daemon RPC reads connection metadata; per-RPC authorization is the
-    // daemon credential.
-    type ConnectInfo = ();
+/// Whether a gRPC connection arrived over the network control-plane listener
+/// (`:7777`) or over the in-process local transport used by the in-guest
+/// WireGuard tailnet SSH/SFTP/SCP server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionOrigin {
+    Network,
+    Local,
+}
 
-    fn connect_info(&self) -> Self::ConnectInfo {}
+impl<T> Connected for DaemonIo<T> {
+    type ConnectInfo = ConnectionOrigin;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        match self {
+            Self::Network(_) => ConnectionOrigin::Network,
+            Self::Local(_) => ConnectionOrigin::Local,
+        }
+    }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for DaemonIo<T> {
@@ -168,9 +180,20 @@ mod tests {
         let mut incoming = Box::pin(with_local_connections(network, local));
         let mut client = connector.connect().await.unwrap();
         let mut server = match incoming.next().await.unwrap().unwrap() {
-            DaemonIo::Local(io) => io,
+            io @ DaemonIo::Local(_) => {
+                assert_eq!(io.connect_info(), ConnectionOrigin::Local);
+                match io {
+                    DaemonIo::Local(inner) => inner,
+                    DaemonIo::Network(_) => unreachable!(),
+                }
+            }
             DaemonIo::Network(_) => panic!("expected an in-process connection"),
         };
+        let (net_a, _net_b) = tokio::io::duplex(64);
+        assert_eq!(
+            DaemonIo::Network(net_a).connect_info(),
+            ConnectionOrigin::Network
+        );
         client.write_all(b"ping").await.unwrap();
         let mut buf = [0_u8; 4];
         server.read_exact(&mut buf).await.unwrap();

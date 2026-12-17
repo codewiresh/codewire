@@ -29,6 +29,11 @@ pub(super) const PUBLISHED_PORTS: [(u16, u32); 2] = [
     (7_777, HOSTED_DAEMON_INGRESS_VSOCK_PORT),
     (2_222, HOSTED_SSH_INGRESS_VSOCK_PORT),
 ];
+
+/// Confidential AMD SEV-SNP Pods never publish Pod-IP `:2222` (`none`-auth
+/// SSH): user SSH runs exclusively over the in-guest WireGuard tailnet.
+pub(super) const CONFIDENTIAL_PUBLISHED_PORTS: [(u16, u32); 1] =
+    [(7_777, HOSTED_DAEMON_INGRESS_VSOCK_PORT)];
 /// The daemon's listen address, which the Pod sets for a Kata guest.
 const SHIM_ADDRESS_NAME: &str = "CODEWIRE_WORKSPACE_SHIM_ADDR";
 
@@ -513,14 +518,15 @@ pub(super) async fn open_published_ports<V: PausableVm>(
     Ok(tasks)
 }
 
-/// Publishes Pod ports (`7777` and `2222`) directly to hybrid vsock for a
-/// confidential AMD SEV-SNP VM without suspend, wake, or snapshot hooks
-/// (`For #76`).
+/// Publishes only the daemon control-plane port (`7777`) directly to hybrid
+/// vsock for a confidential AMD SEV-SNP VM without suspend, wake, or snapshot
+/// hooks. Pod-IP `:2222` is intentionally omitted so operators cannot reach
+/// `none`-auth SSH; user SSH traverses the in-guest WireGuard tailnet.
 pub(super) async fn open_direct_published_ports(
     vsock_socket: &Path,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
     let mut tasks = Vec::new();
-    for (published, ingress) in PUBLISHED_PORTS {
+    for (published, ingress) in CONFIDENTIAL_PUBLISHED_PORTS {
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, published)).await?;
         let socket = vsock_socket.to_owned();
         tasks.push(tokio::spawn(async move {
@@ -736,6 +742,22 @@ mod tests {
             [7_777, codewire_daemon_proto::WORKSPACE_SSH_PORT]
         );
         assert_ne!(PUBLISHED_PORTS[0].1, PUBLISHED_PORTS[1].1);
+    }
+
+    #[test]
+    fn confidential_pods_publish_only_daemon_port_and_omit_ssh() {
+        assert_eq!(
+            CONFIDENTIAL_PUBLISHED_PORTS,
+            [(7_777, HOSTED_DAEMON_INGRESS_VSOCK_PORT)]
+        );
+        assert!(
+            !CONFIDENTIAL_PUBLISHED_PORTS
+                .iter()
+                .any(|(published, ingress)| {
+                    *published == codewire_daemon_proto::WORKSPACE_SSH_PORT
+                        || *ingress == HOSTED_SSH_INGRESS_VSOCK_PORT
+                })
+        );
     }
 
     #[test]

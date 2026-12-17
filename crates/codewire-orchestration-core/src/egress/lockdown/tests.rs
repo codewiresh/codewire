@@ -1403,3 +1403,40 @@ spec:
         "live-migration-network-policy.yaml drifted from render_live_migration_network_policy()"
     );
 }
+
+#[test]
+fn confidential_lockdown_accepts_7777_only_and_refuses_ssh_or_preview_ingress() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_CONFIDENTIAL, render_workspace_daemon_network_policy,
+    };
+
+    let mut conf_opts = broker_template_opts(RUNTIME_PROFILE_CONFIDENTIAL);
+    conf_opts.environment_id = ENVIRONMENT.into();
+    let rendered = NetworkPolicyFacts {
+        spec: render_workspace_daemon_network_policy("dev-sandboxes", &conf_opts)["spec"].clone(),
+    };
+    let expected = LockdownExpected {
+        own: Some(&rendered),
+        template: None,
+        warm_bridge: None,
+        direct_pool: None,
+        direct_claimed: None,
+        live_migration: None,
+    };
+    let guest = bound();
+    assert_eq!(
+        lockdown_applied_with_policies(&guest, ENVIRONMENT, &expected, &[own(rendered.clone())]),
+        Ok(())
+    );
+
+    // A live policy that still opens TCP 2222 or 1-65535 must be refused.
+    let mut widened = rendered.clone();
+    widened.spec["ingress"][0]["ports"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "protocol": "TCP", "port": 2222 }));
+    assert_eq!(
+        lockdown_applied_with_policies(&guest, ENVIRONMENT, &expected, &[own(widened)]),
+        differs(&policy_name(ENVIRONMENT))
+    );
+}

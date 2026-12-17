@@ -1230,7 +1230,30 @@ async fn run_environment_create(
                         )
                         .await;
                 }
-                ctx.require_runtime()?.check_rendering(&intent)?;
+                if let Err(e) = ctx.require_runtime()?.check_rendering(&intent) {
+                    tracing::warn!(
+                        environment_id = %env_id,
+                        error = %format!("{e:#}"),
+                        "create_claim: check_rendering failed"
+                    );
+                    emit_create_log(
+                        authority,
+                        "create_claim",
+                        "failed",
+                        &format!("{e:#}"),
+                        duration_meta(started),
+                    )
+                    .await?;
+                    record_error(
+                        ctx,
+                        &svc,
+                        authority,
+                        env_id,
+                        &format!("rendering check: {e:#}"),
+                    )
+                    .await?;
+                    return Err(e);
+                }
                 if let Err(e) = ctx.require_runtime()?.check_runtime_profile(&intent) {
                     emit_create_log(
                         authority,
@@ -1638,14 +1661,29 @@ async fn run_environment_create(
                     },
                     authority.run_while_authoritative_for_states(
                         CREATE_MUTATION_STATES,
-                        readiness_wait(front_door_hosts::prove_access_fast(
-                            ctx,
-                            &placement,
-                            env_id,
-                            ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
-                            &RecordedHostKeys(&ctx.pool),
-                            Some(bound_pod_rx),
-                        )),
+                        readiness_wait(async {
+                            if env.isolation_tier == "confidential" {
+                                front_door_hosts::prove_confidential_access_fast(
+                                    ctx,
+                                    &placement,
+                                    env_id,
+                                    ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
+                                    &RecordedHostKeys(&ctx.pool),
+                                    Some(bound_pod_rx),
+                                )
+                                .await
+                            } else {
+                                front_door_hosts::prove_access_fast(
+                                    ctx,
+                                    &placement,
+                                    env_id,
+                                    ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
+                                    &RecordedHostKeys(&ctx.pool),
+                                    Some(bound_pod_rx),
+                                )
+                                .await
+                            }
+                        }),
                     ),
                 )
                 .await

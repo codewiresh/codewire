@@ -332,3 +332,37 @@ fn confidential_pod_runtime_validation_refuses_unsafe_or_incomplete_inputs() {
             .is_some()
     );
 }
+
+#[test]
+fn confidential_daemon_network_policy_omits_ssh_and_preview_port_range() {
+    let mut conf = confidential_pod_opts();
+    conf.server_namespace = "dev".into();
+    let conf_policy = render_workspace_daemon_network_policy("dev-sandboxes", &conf);
+    let conf_ports = conf_policy["spec"]["ingress"][0]["ports"]
+        .as_array()
+        .expect("confidential ingress ports");
+    assert_eq!(
+        conf_ports,
+        &vec![json!({ "protocol": "TCP", "port": WORKSPACE_DAEMON_PORT })]
+    );
+
+    // Standard environments remain unchanged (7777, 2222, and 1-65535).
+    let mut std_opts = confidential_pod_opts();
+    std_opts.runtime_profile = RUNTIME_PROFILE_STANDARD.into();
+    std_opts.server_namespace = "dev".into();
+    let std_policy = render_workspace_daemon_network_policy("dev-sandboxes", &std_opts);
+    let std_ports = std_policy["spec"]["ingress"][0]["ports"]
+        .as_array()
+        .expect("standard ingress ports");
+    assert_eq!(std_ports.len(), 3);
+    assert!(
+        std_ports
+            .iter()
+            .any(|p| p["port"] == i64::from(codewire_daemon_proto::WORKSPACE_SSH_PORT))
+    );
+    assert!(
+        std_ports
+            .iter()
+            .any(|p| p["port"] == 1 && p["endPort"] == 65535)
+    );
+}

@@ -262,16 +262,29 @@ async fn ensure_access_stack_for_env(
     )
     .await?;
     authority
-        .run_while_authoritative_for_states(
-            START_MUTATION_STATES,
-            front_door_hosts::wait_access_ready(
-                ctx,
-                &placement,
-                env_id,
-                super::create::ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
-                &RecordedHostKeys(&ctx.pool),
-            ),
-        )
+        .run_while_authoritative_for_states(START_MUTATION_STATES, async {
+            if env.isolation_tier == "confidential" {
+                front_door_hosts::prove_confidential_access_fast(
+                    ctx,
+                    &placement,
+                    env_id,
+                    super::create::ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
+                    &RecordedHostKeys(&ctx.pool),
+                    None,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                front_door_hosts::wait_access_ready(
+                    ctx,
+                    &placement,
+                    env_id,
+                    super::create::ready_timeout_for_environment(&ctx.sandbox_cfg, &env),
+                    &RecordedHostKeys(&ctx.pool),
+                )
+                .await
+            }
+        })
         .await
 }
 
@@ -1163,12 +1176,18 @@ pub async fn handle_environment_start(
     // flips the env to `error`). The env is already `running`; a transient
     // gateway hiccup here is a warning, not a lifecycle failure.
     let sidecar_started = std::time::Instant::now();
-    let sidecar_result = await_reconcile_or_cancel(
-        &activity_ctx,
-        authority
-            .run_while_authoritative_for_states(&["running"], wait_for_sidecar(ctx, &ns, env_id)),
-    )
-    .await;
+    let sidecar_result = if env.isolation_tier == "confidential" {
+        Ok(())
+    } else {
+        await_reconcile_or_cancel(
+            &activity_ctx,
+            authority.run_while_authoritative_for_states(
+                &["running"],
+                wait_for_sidecar(ctx, &ns, env_id),
+            ),
+        )
+        .await
+    };
     let sidecar_elapsed = sidecar_started.elapsed();
     match sidecar_result {
         Ok(()) => {

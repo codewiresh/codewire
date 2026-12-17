@@ -709,8 +709,11 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
             .map(|grant| grant.app_ports().clone())
             .unwrap_or_default(),
     );
+    #[allow(unused_mut, unused_assignments)]
+    let mut confidential = false;
     #[cfg(target_os = "linux")]
     let _cache_proxy = {
+        confidential = measured || hosted_access::is_confidential_vm_env();
         // Idle stop's activity (#3384): inbound traffic through the access
         // server, and the Sandbox's CPU each minute. A daemon that starts, or
         // restarts mid-build, counts as use, so its restart never ends the
@@ -838,6 +841,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
     serve_hosted_daemon(
         daemon_config,
         true,
+        confidential,
         Some(local),
         Some(app_ports),
         Some(pod_uid),

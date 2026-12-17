@@ -323,14 +323,19 @@ pub(super) fn identity_free_workspace_ingress_rules(opts: &TemplateOpts) -> Vec<
 }
 
 /// Who may reach a workspace (design §5): orchestration in the server
-/// namespace on the daemon, preview and SSH ports, and the world, never a
-/// cluster or Pod address (N1), on the tailnet UDP port.
+/// namespace on the daemon, preview and SSH ports (or only the daemon control
+/// port `7777` for confidential environments, which disable Pod-IP `:2222` and
+/// route user sessions over the in-guest WireGuard tailnet), and the world,
+/// never a cluster or Pod address (N1), on the tailnet UDP port.
 fn workspace_daemon_ingress_rules(opts: &TemplateOpts) -> Vec<Value> {
     let mut ingress = Vec::new();
     if !opts.server_namespace.is_empty() {
-        ingress.push(json!({
-            "from": [orchestration_peer(opts)],
-            "ports": [
+        let ports = if opts.runtime_profile_spec().profile == RUNTIME_PROFILE_CONFIDENTIAL {
+            json!([
+                { "protocol": "TCP", "port": WORKSPACE_DAEMON_PORT },
+            ])
+        } else {
+            json!([
                 { "protocol": "TCP", "port": WORKSPACE_DAEMON_PORT },
                 { "protocol": "TCP", "port": i64::from(codewire_daemon_proto::WORKSPACE_SSH_PORT) },
                 {
@@ -338,7 +343,11 @@ fn workspace_daemon_ingress_rules(opts: &TemplateOpts) -> Vec<Value> {
                     "port": APP_PREVIEW_MIN_PORT,
                     "endPort": APP_PREVIEW_MAX_PORT,
                 },
-            ],
+            ])
+        };
+        ingress.push(json!({
+            "from": [orchestration_peer(opts)],
+            "ports": ports,
         }));
     }
     if tailnet_udp_listener_enabled(opts) {

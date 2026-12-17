@@ -167,15 +167,6 @@
           {
             "port": 7777,
             "protocol": "TCP"
-          },
-          {
-            "port": 2222,
-            "protocol": "TCP"
-          },
-          {
-            "endPort": 65535,
-            "port": 1,
-            "protocol": "TCP"
           }
         ]
       }

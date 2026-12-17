@@ -33,13 +33,27 @@ const INGRESS: [(u32, u16); 2] = [
     ),
 ];
 
-/// Starts both listeners on their own thread when a standard Pod's VMM
-/// booted the kernel, in either egress mode, and waits until they listen; a
-/// local VM's boot opens neither.
+/// Confidential guests expose only the control-plane daemon port over vsock;
+/// SSH vsock ingress (`7782` -> `:2222`) is never bound.
+const CONFIDENTIAL_INGRESS: [(u32, u16); 1] =
+    [(HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_DAEMON_GUEST_PORT)];
+
+fn ingress_ports(command_line: &str) -> &'static [(u32, u16)] {
+    if super::confidential::is_confidential_cmdline(command_line) {
+        &CONFIDENTIAL_INGRESS
+    } else {
+        &INGRESS
+    }
+}
+
+/// Starts the hosted vsock ingress listeners on their own thread when a hosted
+/// Pod's VMM booted the kernel, in either egress mode, and waits until they
+/// listen; a local VM's boot opens none. Confidential guests omit SSH ingress.
 pub(super) fn start(command_line: &str) -> Result<()> {
     if !hosted_guest(command_line) {
         return Ok(());
     }
+    let ports = ingress_ports(command_line);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("codewire-hosted-ingress".to_owned())
@@ -56,8 +70,8 @@ pub(super) fn start(command_line: &str) -> Result<()> {
                 }
             };
             runtime.block_on(async move {
-                let mut listeners = Vec::with_capacity(INGRESS.len());
-                for (vsock_port, target) in INGRESS {
+                let mut listeners = Vec::with_capacity(ports.len());
+                for &(vsock_port, target) in ports {
                     match VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, vsock_port)) {
                         Ok(listener) => listeners.push((listener, target)),
                         Err(error) => {
@@ -417,5 +431,28 @@ mod tests {
             assert!(INGRESS.iter().any(|(ingress, _)| *ingress == port));
         }
         assert_eq!(INGRESS[1].1, codewire_daemon_proto::WORKSPACE_SSH_PORT);
+    }
+
+    #[test]
+    fn confidential_boot_omits_ssh_vsock_ingress() {
+        let standard = ingress_ports("console=ttyS0 codewire.hosted=1");
+        assert_eq!(standard.len(), 2);
+        assert!(
+            standard
+                .iter()
+                .any(|(vsock, _)| *vsock == HOSTED_SSH_INGRESS_VSOCK_PORT)
+        );
+
+        let confidential = ingress_ports("console=ttyS0 codewire.hosted=1 codewire.confidential=1");
+        assert_eq!(
+            confidential,
+            &[(HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_DAEMON_GUEST_PORT)]
+        );
+        assert!(
+            !confidential
+                .iter()
+                .any(|(vsock, port)| *vsock == HOSTED_SSH_INGRESS_VSOCK_PORT
+                    || *port == codewire_daemon_proto::WORKSPACE_SSH_PORT)
+        );
     }
 }

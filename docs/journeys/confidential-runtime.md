@@ -106,6 +106,12 @@ Updated 2026-12-13. Observed on Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@
      (`CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED=true`), confirm the
      confidential sandbox receives `interception = true` and its `EnvironmentCa`.
      (not yet observed)
+  4. Confirm Pod-IP `:2222` (`none`-auth SSH) is disabled in both `pod-runtime`
+     and the guest daemon, `cw-daemon-net-<env>` admits only TCP `:7777` from
+     orchestration (no TCP `2222` or `1-65535`), and control-plane `:7777`
+     refuses `ExecSession`, `PtySession`, `AttachSession`, and file-access RPCs
+     with `PermissionDenied` while user sessions traverse the in-guest
+     WireGuard tailnet. (not yet observed)
 - **Proof:** Pod manifest inspection (`runtimeClassName: confidential`,
   `handler: runc`, no `kata-agent` or `dind` sidecar), guest WireGuard active
   inside the VM, and egress refusal log entry for the unlisted host.

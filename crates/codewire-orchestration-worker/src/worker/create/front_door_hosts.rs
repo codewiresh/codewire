@@ -110,6 +110,75 @@ pub(in crate::worker) async fn prove_access_fast(
     .await
 }
 
+/// Confidential access-readiness wait for `env_id`: Pod-IP `:2222` is disabled
+/// on confidential Pods (user SSH runs exclusively over the in-guest WireGuard
+/// tailnet), so orchestration proves access readiness by waiting for the bound
+/// confidential Pod to record its SSH host key over `WorkspaceBindingService`
+/// (`:8087`), ending early on any recorded first-bind refusal.
+pub(in crate::worker) async fn prove_confidential_access_fast(
+    ctx: &WorkerContext,
+    placement: &Placement,
+    env_id: &str,
+    timeout: Duration,
+    host_keys: &dyn crate::sandbox::host_keys::HostKeyStore,
+    bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
+) -> anyhow::Result<String> {
+    let refusal_hint = bound_pod_hint.clone();
+    let wait = wait_for_recorded_host_key(
+        env_id,
+        timeout,
+        host_keys,
+        ctx.host_key_notifications.as_ref(),
+        bound_pod_hint,
+    );
+    race_refusal(ctx, placement, env_id, refusal_hint, wait).await
+}
+
+async fn wait_for_recorded_host_key(
+    env_id: &str,
+    timeout: Duration,
+    host_keys: &dyn crate::sandbox::host_keys::HostKeyStore,
+    host_key_notifications: Option<&std::sync::Arc<crate::workspace_binding::HostKeyNotifications>>,
+    mut bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
+) -> anyhow::Result<String> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(500);
+    let mut notifications = host_key_notifications.map(|hub| hub.subscribe(env_id));
+    tokio::time::timeout(timeout, async {
+        loop {
+            match host_keys.current_host_key_with_pod(env_id).await {
+                Ok(Some((_, Some(pod_uid), _))) if !pod_uid.is_empty() => return Ok(pod_uid),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        environment_id = %env_id,
+                        %error,
+                        "confidential host key readiness read failed; retrying"
+                    );
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                _ = async {
+                    match notifications.as_mut() {
+                        Some(sub) => sub.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+                _ = async {
+                    match bound_pod_hint.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.changed().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("confidential workspace SSH host key readiness timed out"))?
+}
+
 /// The runtime's access-readiness wait for `env_id`, ended early with
 /// [`FrontDoorHostsUnserved`] or [`BoundSecretsRefused`] once the environment's
 /// current Pod has a recorded first-bind refusal.

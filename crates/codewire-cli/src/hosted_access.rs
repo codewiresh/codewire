@@ -49,6 +49,23 @@ const RECORD_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const RECORD_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const BOUND_NOTIFY_ATTEMPTS: u32 = 3;
 const BOUND_NOTIFY_RETRY: Duration = Duration::from_millis(200);
+const VM_CONFIDENTIAL_ENV: &str = "CODEWIRE_VM_CONFIDENTIAL";
+
+/// Whether `CODEWIRE_VM_CONFIDENTIAL` is set to a non-empty value in the
+/// current process environment.
+pub(crate) fn is_confidential_vm_env() -> bool {
+    confidential_env_enabled(std::env::var(VM_CONFIDENTIAL_ENV).ok().as_deref())
+}
+
+fn confidential_env_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| !raw.trim().is_empty())
+}
+
+/// Confidential workspaces never bind Pod-IP `:2222` (`none`-auth SSH); user
+/// SSH is served exclusively over the in-guest WireGuard tailnet.
+fn pod_ip_ssh_disabled(measured: bool, confidential_env: Option<&str>) -> bool {
+    measured || confidential_env_enabled(confidential_env)
+}
 
 #[async_trait]
 impl AccessControlPlane for BindingClient {
@@ -195,19 +212,31 @@ pub(crate) async fn serve(
     let runners = DaemonSshRunners::new(daemon, access_ready_rx, bound.exec_shell.clone())
         .with_port_forwarding(Arc::new(WorkloadLoopbackDialer), platform.clone())
         .with_session_attach(sessions, bound.environment_id.to_string());
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from((
-        Ipv4Addr::UNSPECIFIED,
-        WORKSPACE_SSH_PORT,
-    )))
-    .await
-    .with_context(|| format!("listen workspace SSH on {WORKSPACE_SSH_PORT}"))?;
-    let ssh = tokio::spawn(serve_ssh_listener(
-        listener,
-        ssh_config.clone(),
-        runners.clone(),
-        shutdown.clone(),
-    ));
-    tracing::info!(ssh_port = WORKSPACE_SSH_PORT, "workspace SSH listening");
+    let disable_pod_ip_ssh = pod_ip_ssh_disabled(
+        bound.measured,
+        std::env::var(VM_CONFIDENTIAL_ENV).ok().as_deref(),
+    );
+    let ssh = if disable_pod_ip_ssh {
+        tracing::info!(
+            "confidential workspace: Pod-IP SSH listener (:2222) disabled; serving SSH over in-guest tailnet only"
+        );
+        None
+    } else {
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((
+            Ipv4Addr::UNSPECIFIED,
+            WORKSPACE_SSH_PORT,
+        )))
+        .await
+        .with_context(|| format!("listen workspace SSH on {WORKSPACE_SSH_PORT}"))?;
+        let task = tokio::spawn(serve_ssh_listener(
+            listener,
+            ssh_config.clone(),
+            runners.clone(),
+            shutdown.clone(),
+        ));
+        tracing::info!(ssh_port = WORKSPACE_SSH_PORT, "workspace SSH listening");
+        Some(task)
+    };
 
     let mesh_plane: Arc<dyn MeshControlPlane> = plane.clone();
     let tailscale_plane: Arc<BindingClient> = plane.clone();
@@ -329,10 +358,22 @@ pub(crate) async fn serve(
         // refused.
         tracing::error!("workspace SSH host key refused for this Pod; access is not ready");
     }
-    record_host_key_per_generation_of(grants, recorded_generation, plane, public_key, shutdown);
-    ssh.await
-        .context("workspace SSH listener task")?
-        .context("serve workspace SSH")
+    record_host_key_per_generation_of(
+        grants,
+        recorded_generation,
+        plane,
+        public_key,
+        shutdown.clone(),
+    );
+    if let Some(ssh) = ssh {
+        ssh.await
+            .context("workspace SSH listener task")?
+            .context("serve workspace SSH")
+    } else {
+        let mut shutdown = shutdown;
+        let _ = shutdown.wait_for(|stopped| *stopped).await;
+        Ok(())
+    }
 }
 
 /// Records the host key again for each new operation generation of the
@@ -631,6 +672,16 @@ mod tests {
         assert!(!tailnet_host_terminated(Some("")));
         assert!(!tailnet_host_terminated(Some("false")));
         assert!(!tailnet_host_terminated(Some("1")));
+    }
+
+    #[test]
+    fn pod_ip_ssh_is_disabled_for_measured_or_confidential_env() {
+        assert!(!pod_ip_ssh_disabled(false, None));
+        assert!(!pod_ip_ssh_disabled(false, Some("")));
+        assert!(!pod_ip_ssh_disabled(false, Some("   ")));
+        assert!(pod_ip_ssh_disabled(true, None));
+        assert!(pod_ip_ssh_disabled(false, Some("sev-snp")));
+        assert!(pod_ip_ssh_disabled(true, Some("sev-snp")));
     }
 
     #[test]
