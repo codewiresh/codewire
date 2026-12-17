@@ -10,6 +10,7 @@ mod admin_credit;
 mod agent_attachments;
 mod agent_sessions;
 mod agent_sessions_pi;
+mod artifacts;
 mod authentication;
 pub(crate) mod automations;
 mod billing;
@@ -867,6 +868,26 @@ fn organization_resource_routes() -> Router<AppState> {
             "/{slug}/network-policies/{name}/_actions/delete",
             post(network_policies::delete),
         )
+        .route("/a/{artifact_id}", get(artifacts::redirect_latest))
+        .route("/a/{artifact_id}/{version}", get(artifacts::view_version))
+        .route(
+            "/a/{artifact_id}/{version}/content",
+            get(artifacts::inline_content),
+        )
+        .route(
+            "/a/{artifact_id}/{version}/download",
+            get(artifacts::download_version),
+        )
+        .route(
+            "/a/{artifact_id}/{version}/share",
+            post(artifacts::share_action).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/a/{artifact_id}/{version}/send",
+            post(artifacts::send_action).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/{slug}/artifacts", get(slash_redirect))
+        .route("/{slug}/artifacts/", get(artifacts::list_page))
         .route("/{slug}/tailscale", get(slash_redirect))
         .route("/{slug}/tailscale/", get(tailscale::list_page))
         .route(

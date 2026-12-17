@@ -84,6 +84,7 @@ pub(crate) async fn organizations(
                             tailscale: organization.tailscale,
                             cloud_activation_pending: organization.cloud_activation_pending,
                             assistant_channels: organization.assistant_channels,
+                            artifacts: organization.artifacts,
                         })
                     })
                     .collect())

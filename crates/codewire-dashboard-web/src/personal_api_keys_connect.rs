@@ -140,6 +140,7 @@ fn organization_rows(
             tailscale: organization.tailscale,
             cloud_activation_pending: organization.cloud_activation_pending,
             assistant_channels: organization.assistant_channels,
+            artifacts: organization.artifacts,
             slug: organization.slug,
             role,
             can_admin: matches!(role, "Owner" | "Admin")

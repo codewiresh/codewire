@@ -1,0 +1,196 @@
+/* Codewire Artifacts viewer, unavailable page, and organization library (#8074).
+   Uses only design tokens from styles.css. */
+
+.cw-artifact-shell {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+}
+
+.cw-artifact-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-4);
+  padding: var(--space-3) var(--space-6);
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  background: var(--bg-secondary);
+}
+
+.cw-artifact-bar-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
+.cw-artifact-back {
+  color: var(--fg-tertiary);
+  text-decoration: none;
+  font-size: var(--text-small);
+}
+
+.cw-artifact-back:hover {
+  color: var(--fg-primary);
+}
+
+.cw-artifact-title {
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  overflow-wrap: anywhere;
+}
+
+.cw-artifact-byline {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+}
+
+.cw-artifact-version-form {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.cw-artifact-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cw-artifact-flash {
+  max-width: 48rem;
+  width: 100%;
+  margin: var(--space-4) auto 0;
+  padding: 0 var(--space-6);
+}
+
+.cw-artifact-reader {
+  flex: 1;
+  width: 100%;
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: var(--space-8) var(--space-6);
+}
+
+.cw-artifact-document {
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.cw-artifact-document h1,
+.cw-artifact-document h2,
+.cw-artifact-document h3,
+.cw-artifact-document h4 {
+  margin: var(--space-6) 0 var(--space-3);
+  color: var(--fg-heading);
+  line-height: var(--leading-tight);
+}
+
+.cw-artifact-document > h1:first-child,
+.cw-artifact-document > h2:first-child {
+  margin-top: 0;
+}
+
+.cw-artifact-document p,
+.cw-artifact-document ul,
+.cw-artifact-document ol,
+.cw-artifact-document blockquote,
+.cw-artifact-document pre {
+  margin: 0 0 var(--space-4);
+}
+
+.cw-artifact-document pre {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: var(--border-width) solid var(--border-subtle);
+  background: var(--bg-secondary);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  line-height: var(--leading-body);
+}
+
+.cw-artifact-document code {
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+}
+
+.cw-artifact-document blockquote {
+  padding-left: var(--space-4);
+  border-left: var(--border-width) solid var(--border);
+  color: var(--fg-secondary);
+}
+
+.cw-artifact-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: var(--radius-md);
+}
+
+.cw-artifact-download-prompt {
+  padding: var(--space-8) var(--space-6);
+  text-align: center;
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-secondary);
+}
+
+.cw-artifact-unavailable {
+  max-width: 32rem;
+  margin: var(--space-8) auto;
+  padding: var(--space-8) var(--space-6);
+  text-align: center;
+}
+
+.cw-artifact-meta-list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+  font-size: var(--text-small);
+}
+
+.cw-artifact-meta-list dt {
+  color: var(--fg-tertiary);
+}
+
+.cw-artifact-meta-list dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cw-artifact-command {
+  margin: var(--space-3) 0;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: var(--border-width) solid var(--border-subtle);
+  background: var(--bg-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  overflow-x: auto;
+}
+
+@media (max-width: 48rem) {
+  .cw-artifact-bar {
+    padding: var(--space-3) var(--space-4);
+  }
+
+  .cw-artifact-reader {
+    padding: var(--space-6) var(--space-4);
+  }
+}

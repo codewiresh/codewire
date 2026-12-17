@@ -537,6 +537,7 @@ mod tests {
             tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
+            artifacts: false,
             environments_url: "/example-org/environments/".into(),
             presets_url: "/example-org/presets/".into(),
             secrets_url: "/example-org/secrets/".into(),

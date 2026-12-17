@@ -1180,6 +1180,7 @@ mod tests {
             selected_organization_automations: false,
             selected_organization_assistant_channels: false,
             selected_organization_tailscale: false,
+            selected_organization_artifacts: false,
             sandboxes: Vec::new(),
             recent_sandboxes: Vec::new(),
             sandbox_rail_available: false,
@@ -1216,6 +1217,7 @@ mod tests {
             tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
+            artifacts: false,
         }
     }
 

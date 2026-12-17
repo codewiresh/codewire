@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>{{ title }} · Codewire Artifacts</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/artifacts-v1.css">
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="artifact-viewer">
+    <div class="cw-artifact-shell">
+      <header class="cw-artifact-bar">
+        <div class="cw-artifact-bar-meta">
+          <a class="cw-artifact-back" href="/{{ org_slug }}/artifacts/">{{ org_name }} / Artifacts</a>
+          <h1 class="cw-artifact-title">{{ title }}</h1>
+          {% if versions.len() > 1 %}
+          <form class="cw-artifact-version-form" method="get" action="/a/{{ artifact_id }}">
+            <label class="cw-sr-only" for="artifact-version-select">Artifact version</label>
+            <select id="artifact-version-select" class="cw-select" name="v">
+              {% for item in versions %}
+              <option value="{{ item.version_number }}"{% if item.version_number == version_number %} selected{% endif %}>v{{ item.version_number }}</option>
+              {% endfor %}
+            </select>
+            <button class="cw-button cw-button--outline" type="submit">Open</button>
+          </form>
+          {% else %}
+          <span class="cw-badge">v{{ version_number }}</span>
+          {% endif %}
+          <span class="cw-badge">{% if shared_with_org %}{{ org_name }} members{% else %}Only me{% endif %}</span>
+          <span class="cw-artifact-byline">{{ byline }}</span>
+        </div>
+        <div class="cw-artifact-bar-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-open="artifact-details-dialog" aria-haspopup="dialog" aria-controls="artifact-details-dialog">Details</button>
+          {% if can_share %}
+          <button class="cw-button cw-button--outline" type="button" data-dialog-open="artifact-share-dialog" aria-haspopup="dialog" aria-controls="artifact-share-dialog">Share</button>
+          {% endif %}
+          <a class="cw-button cw-button--outline" href="/a/{{ artifact_id }}/{{ version_number }}/download">Download</a>
+          <button class="cw-button" type="button" data-dialog-open="artifact-send-dialog" aria-haspopup="dialog" aria-controls="artifact-send-dialog">Send to Sandbox</button>
+        </div>
+      </header>
+
+      {% if !flash_message.is_empty() %}
+      <div class="cw-artifact-flash" role="status">
+        <p class="cw-alert cw-alert--success">{{ flash_message }}</p>
+      </div>
+      {% endif %}
+      {% if !flash_error.is_empty() %}
+      <div class="cw-artifact-flash" role="alert">
+        <p class="cw-alert cw-alert--error">{{ flash_error }}</p>
+      </div>
+      {% endif %}
+
+      <main class="cw-artifact-reader">
+        {% if render_kind == "markdown" %}
+        <article class="cw-artifact-document">{{ rendered_markdown_html|safe }}</article>
+        {% else if render_kind == "image" %}
+        <figure class="cw-artifact-document">
+          <img class="cw-artifact-image" src="/a/{{ artifact_id }}/{{ version_number }}/content" alt="{{ filename }}">
+        </figure>
+        {% else %}
+        <section class="cw-artifact-download-prompt" aria-labelledby="download-only-title">
+          <h2 id="download-only-title">{{ filename }}</h2>
+          <p class="cw-muted">Download this file ({{ size_display }}) to open it locally, or send it directly to a Sandbox.</p>
+          <p><a class="cw-button" href="/a/{{ artifact_id }}/{{ version_number }}/download">Download {{ filename }}</a></p>
+        </section>
+        {% endif %}
+      </main>
+    </div>
+
+    <dialog id="artifact-details-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-details-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-details-title">Artifact details</h2>
+      </header>
+      <div class="cw-dialog-body">
+        <dl class="cw-artifact-meta-list">
+          <dt>File</dt><dd>{{ filename }}</dd>
+          <dt>Version</dt><dd>v{{ version_number }}</dd>
+          <dt>Size</dt><dd>{{ size_display }}</dd>
+          <dt>Content type</dt><dd>{{ content_type }}</dd>
+          <dt>SHA-256</dt><dd><code>{{ sha256 }}</code></dd>
+          <dt>Publisher</dt><dd>{{ publisher_display }}</dd>
+          {% if !source_environment_name.is_empty() %}
+          <dt>Source Sandbox</dt><dd>{{ source_environment_name }}</dd>
+          {% endif %}
+          {% if !source_session_id.is_empty() %}
+          <dt>Verified session</dt><dd><code>{{ source_session_id }}</code></dd>
+          {% endif %}
+          <dt>Version link</dt><dd><code>/a/{{ artifact_id }}/{{ version_number }}</code></dd>
+        </dl>
+      </div>
+      <footer class="cw-dialog-actions">
+        <button class="cw-button cw-button--outline" type="button" data-dialog-close>Close</button>
+      </footer>
+    </dialog>
+
+    {% if can_share %}
+    <dialog id="artifact-share-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-share-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-share-title">Share artifact</h2>
+      </header>
+      <form class="cw-dialog-body cw-form" method="post" action="/a/{{ artifact_id }}/{{ version_number }}/share">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <label class="cw-field">
+          <span>Who can open this artifact</span>
+          <select class="cw-select" name="visibility">
+            <option value="private"{% if !shared_with_org %} selected{% endif %}>Only me</option>
+            <option value="org_members"{% if shared_with_org %} selected{% endif %}>{{ org_name }} members</option>
+          </select>
+        </label>
+        <p class="cw-muted">Permission is checked live on every view and download. Revoking access takes effect immediately.</p>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+          <button class="cw-button" type="submit">Save sharing</button>
+        </footer>
+      </form>
+    </dialog>
+    {% endif %}
+
+    <dialog id="artifact-send-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-send-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-send-title">Send to Sandbox</h2>
+      </header>
+      <form class="cw-dialog-body cw-form" method="post" action="/a/{{ artifact_id }}/{{ version_number }}/send">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <p class="cw-muted">{{ filename }} · v{{ version_number }}</p>
+        {% if target_sandboxes.is_empty() %}
+        <p class="cw-muted">No running Sandboxes are available in this organization right now. Start a Sandbox and try again.</p>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close>Close</button>
+        </footer>
+        {% else %}
+        <label class="cw-field">
+          <span>Destination Sandbox</span>
+          <select class="cw-select" name="target_environment_id" required>
+            {% for sandbox in target_sandboxes %}
+            <option value="{{ sandbox.id }}">{{ sandbox.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="cw-field">
+          <span>Destination path</span>
+          <input class="cw-input" type="text" name="destination_path" value="/workspace/{{ filename }}" required>
+        </label>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+          <button class="cw-button" type="submit">Send file</button>
+        </footer>
+        {% endif %}
+      </form>
+    </dialog>
+  </body>
+</html>

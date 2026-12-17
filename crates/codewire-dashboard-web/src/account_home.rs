@@ -376,6 +376,7 @@ mod tests {
             tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
+            artifacts: false,
         }
     }
 

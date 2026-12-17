@@ -119,6 +119,7 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                                 automations: true,
                                 cloud_activation_pending: false,
                                 assistant_channels: false,
+                                artifacts: false,
                                 ..Default::default()
                             })
                             .into(),
@@ -133,6 +134,7 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                                 automations: false,
                                 cloud_activation_pending: false,
                                 assistant_channels: false,
+                                artifacts: false,
                                 ..Default::default()
                             })
                             .into(),
@@ -312,6 +314,7 @@ fn navigation_renders_automations_link_only_when_selected_organization_is_enable
             tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
+            artifacts: false,
         };
         let org = OrganizationContext::from_row(&row);
         let mut view = DashboardView::default();

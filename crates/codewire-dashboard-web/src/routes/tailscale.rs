@@ -405,6 +405,7 @@ mod tests {
             automations: false,
             gvisor_environments: false,
             assistant_channels: false,
+            artifacts: false,
             tailscale: true,
             cloud_activation_pending: false,
         })
@@ -419,6 +420,7 @@ mod tests {
             selected_organization_slug: org.slug.clone(),
             selected_organization_url: "/example-org/".into(),
             selected_organization_tailscale: true,
+            selected_organization_artifacts: false,
             ..DashboardView::default()
         };
         let page = TailscalePageView {
@@ -535,6 +537,7 @@ mod tests {
             selected_organization_slug: org.slug.clone(),
             selected_organization_url: "/example-org/".into(),
             selected_organization_tailscale: false,
+            selected_organization_artifacts: false,
             ..DashboardView::default()
         };
         let page = TailscalePageView {

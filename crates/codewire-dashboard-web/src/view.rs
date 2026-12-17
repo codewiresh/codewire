@@ -1431,6 +1431,8 @@ pub(crate) struct DashboardView {
     pub(crate) selected_organization_assistant_channels: bool,
     /// Active organization opted in to managed Tailscale (#5741).
     pub(crate) selected_organization_tailscale: bool,
+    /// Active organization opted in to Codewire Artifacts (#8074).
+    pub(crate) selected_organization_artifacts: bool,
     pub(crate) sandboxes: Vec<EnvironmentRow>,
     pub(crate) recent_sandboxes: Vec<EnvironmentRow>,
     pub(crate) sandbox_rail_available: bool,
@@ -1490,6 +1492,7 @@ impl DashboardView {
         self.selected_organization_automations = organization.automations;
         self.selected_organization_assistant_channels = organization.assistant_channels;
         self.selected_organization_tailscale = organization.tailscale;
+        self.selected_organization_artifacts = organization.artifacts;
         self.sandbox_total = sandboxes.len();
         self.sandbox_running = sandboxes
             .iter()
@@ -1547,6 +1550,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) cloud_activation_pending: bool,
     /// Organization opted in to Assistant channels (#6875).
     pub(crate) assistant_channels: bool,
+    /// Organization opted in to Codewire Artifacts (#8074).
+    pub(crate) artifacts: bool,
 }
 
 impl OrganizationRow {
@@ -1583,6 +1588,7 @@ mod organization_row_tests {
             tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
+            artifacts: false,
         };
         assert_eq!(row("Alpha team").display_name(), "Alpha team");
         assert_eq!(row("  ").display_name(), "alpha-team");
@@ -1602,6 +1608,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) tailscale: bool,
     pub(crate) cloud_activation_pending: bool,
     pub(crate) assistant_channels: bool,
+    pub(crate) artifacts: bool,
     pub(crate) environments_url: String,
     pub(crate) presets_url: String,
     pub(crate) secrets_url: String,
@@ -1625,6 +1632,7 @@ impl OrganizationContext {
             tailscale: row.tailscale,
             cloud_activation_pending: row.cloud_activation_pending,
             assistant_channels: row.assistant_channels,
+            artifacts: row.artifacts,
             environments_url: format!("{local_base}/"),
             presets_url: format!("{local_base}/presets/"),
             secrets_url: format!("{local_base}/secrets/"),

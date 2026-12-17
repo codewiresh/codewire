@@ -16,6 +16,7 @@ mod admin_sandbox_counts;
 mod agentic;
 mod analytics;
 mod api_key_permissions;
+mod artifacts_connect;
 mod assets;
 mod assistant_channels_connect;
 mod audit_connect;

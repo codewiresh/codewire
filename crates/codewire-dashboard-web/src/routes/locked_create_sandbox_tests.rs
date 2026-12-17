@@ -87,6 +87,7 @@ fn organization(cloud_activation_pending: bool) -> OrganizationContext {
         tailscale: false,
         cloud_activation_pending,
         assistant_channels: false,
+        artifacts: false,
     })
 }
 

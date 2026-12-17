@@ -422,6 +422,7 @@ class SidebarFixtureSpec:
     sandboxes: list[SandboxRow] = field(default_factory=list)
     is_admin: bool = False
     selected_organization_automations: bool = False
+    selected_organization_artifacts: bool = False
     updates_enabled: bool = True
     updates_active: bool = False
     user_name: str = "Example user"

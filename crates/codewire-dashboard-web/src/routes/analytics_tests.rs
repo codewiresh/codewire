@@ -72,6 +72,7 @@ fn every_path_parameter_is_a_name_or_an_id() {
             "*package",
             "*path",
             "*rest",
+            "artifact_id",
             "automation_id",
             "bucket",
             "environment_id",
@@ -82,6 +83,7 @@ fn every_path_parameter_is_a_name_or_an_id() {
             "session_id",
             "slug",
             "user_id",
+            "version",
         ]
     );
 }
