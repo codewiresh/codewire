@@ -1176,6 +1176,72 @@ class ChartEquivalence(unittest.TestCase):
         }
         self.assertEqual(mesh_env["CODEWIRE_MESH_DERP_REGIONS_JSON"], regions_json)
 
+    def test_metal_worker_daemonset_is_off_by_default_and_tainted_metal_v2_only(self) -> None:
+        """Guardrail #2 (#8109): cw-metal-worker is off by default and schedules
+        only on dedicated, tainted metal-v2 nodes when enabled."""
+        def render(*extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["helm", "template", "cw-test", str(CHART), "-f", str(SOURCE_VALUES), *extra],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        default = render()
+        self.assertEqual(default.returncode, 0, default.stderr)
+        default_docs = [d for d in yaml.safe_load_all(default.stdout) if d]
+        self.assertEqual(
+            [d for d in default_docs if d.get("metadata", {}).get("name") == "cw-metal-worker"],
+            [],
+        )
+
+        # Must fail closed without image or authSecretName.
+        self.assertNotEqual(render("--set", "metalWorker.enabled=true").returncode, 0)
+        digest_img = (
+            "ghcr.io/example/cw-metal-worker"
+            "@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        self.assertNotEqual(
+            render("--set", "metalWorker.enabled=true", "--set", f"metalWorker.image={digest_img}").returncode,
+            0,
+        )
+
+        enabled = render(
+            "--set", "metalWorker.enabled=true",
+            "--set", f"metalWorker.image={digest_img}",
+            "--set", "metalWorker.authSecretName=cw-metal-worker-auth",
+            "-s", "templates/metal-worker-daemonset.yaml",
+        )
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        by_kind = {d["kind"]: d for d in yaml.safe_load_all(enabled.stdout) if d}
+        self.assertEqual(set(by_kind), {"ServiceAccount", "Service", "DaemonSet"})
+        self.assertIs(by_kind["ServiceAccount"]["automountServiceAccountToken"], False)
+
+        pod_spec = by_kind["DaemonSet"]["spec"]["template"]["spec"]
+        self.assertIs(pod_spec["automountServiceAccountToken"], False)
+        self.assertEqual(pod_spec["nodeSelector"], {"codewire.sh/runtime-pool": "metal-v2"})
+        self.assertEqual(
+            pod_spec["tolerations"],
+            [{
+                "key": "codewire.sh/runtime-pool",
+                "operator": "Equal",
+                "value": "metal-v2",
+                "effect": "NoSchedule",
+            }],
+        )
+        terms = pod_spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        exprs = {(e["key"], e["operator"]) for e in terms[0]["matchExpressions"]}
+        self.assertIn(("codewire.sh/runtime-pool", "In"), exprs)
+        self.assertIn(("node-role.kubernetes.io/control-plane", "DoesNotExist"), exprs)
+        self.assertIn(("node-role.kubernetes.io/master", "DoesNotExist"), exprs)
+        self.assertIn(("node.codewire.sh/confidential-snp", "DoesNotExist"), exprs)
+
+        sc = pod_spec["containers"][0]["securityContext"]
+        self.assertIs(sc["allowPrivilegeEscalation"], False)
+        self.assertIs(sc["readOnlyRootFilesystem"], True)
+        self.assertIn("ALL", sc["capabilities"]["drop"])
+        self.assertNotIn("SYS_MODULE", sc["capabilities"]["add"])
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main(verbosity=2))

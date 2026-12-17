@@ -1,0 +1,195 @@
+{{- /* Parallel bare-metal Talos worker DaemonSet (`cw-metal-worker`, #8109).
+       Guardrail #2: strictly OFF by default; when enabled, schedules ONLY on
+       dedicated, tainted `metal-v2` test nodes and never on standard runtime
+       or control-plane nodes. Zero custom host kernel modules; Secure Boot ON. */ -}}
+{{- with .Values.metalWorker }}
+{{- if .enabled }}
+{{- if not .image }}
+{{- fail "metalWorker.image must be set to a digest-pinned image when metalWorker.enabled is true" }}
+{{- end }}
+{{- if not .authSecretName }}
+{{- fail "metalWorker.authSecretName must be set when metalWorker.enabled is true" }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cw-metal-worker
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cw-metal-worker
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: cw-metal-worker
+  ports:
+    - name: control
+      port: {{ .port }}
+      targetPort: control
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cw-metal-worker
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cw-metal-worker
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cw-metal-worker
+        app.kubernetes.io/part-of: codewire
+        codewire.sh/runtime-pool: metal-v2
+    spec:
+      serviceAccountName: cw-metal-worker
+      automountServiceAccountToken: false
+      # Guardrail #2: strictly schedule ONLY on dedicated, tainted `metal-v2`
+      # Talos test nodes; explicitly exclude control-plane and confidential
+      # nodes, and tolerate ONLY the `metal-v2` taint (never control-plane or
+      # standard runtime taints).
+      nodeSelector:
+        codewire.sh/runtime-pool: metal-v2
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: codewire.sh/runtime-pool
+                    operator: In
+                    values:
+                      - metal-v2
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+                  - key: node-role.kubernetes.io/master
+                    operator: DoesNotExist
+                  - key: node.codewire.sh/confidential-snp
+                    operator: DoesNotExist
+      tolerations:
+        - key: codewire.sh/runtime-pool
+          operator: Equal
+          value: metal-v2
+          effect: NoSchedule
+      containers:
+        - name: cw-metal-worker
+          image: {{ .image | quote }}
+          imagePullPolicy: {{ .imagePullPolicy }}
+          ports:
+            - name: control
+              containerPort: {{ .port }}
+              protocol: TCP
+          env:
+            - name: CW_METAL_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: CW_METAL_LISTEN_ADDR
+              value: {{ printf "0.0.0.0:%v" .port | quote }}
+            - name: CW_METAL_STATE_ROOT
+              value: {{ .stateRoot | quote }}
+            - name: CW_METAL_CGROUP_ROOT
+              value: {{ .cgroupRoot | quote }}
+            - name: CW_METAL_NETNS_DIR
+              value: {{ .netnsDir | quote }}
+            - name: CW_METAL_CH_BINARY
+              value: {{ .cloudHypervisorBinary | quote }}
+            - name: CW_METAL_KERNEL_PATH
+              value: {{ .kernelPath | quote }}
+            - name: CW_METAL_SNAPSHOT_ROOT
+              value: {{ .snapshotRoot | quote }}
+            - name: CW_METAL_TOTAL_VCPUS
+              value: {{ .totalVcpus | quote }}
+            - name: CW_METAL_TOTAL_MEMORY_MIB
+              value: {{ .totalMemoryMib | quote }}
+            - name: CW_METAL_MAX_VMS
+              value: {{ .maxVms | quote }}
+            - name: CW_METAL_UID_BASE
+              value: {{ .uidBase | quote }}
+            - name: CW_METAL_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .authSecretName | quote }}
+                  key: {{ .authSecretKey | quote }}
+          # Supervisor requires SETUID/SETGID/SETPCAP/NET_ADMIN/SYS_ADMIN to
+          # create per-VM cgroup v2 slices, netns, and drop every VMM child to
+          # its own unprivileged UID/GID + Landlock + seccomp; zero kernel
+          # module loading (CAP_SYS_MODULE is explicitly dropped).
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - SETUID
+                - SETGID
+                - SETPCAP
+                - CHOWN
+                - DAC_OVERRIDE
+                - NET_ADMIN
+                - SYS_ADMIN
+          readinessProbe:
+            httpGet:
+              path: /v1/healthz
+              port: control
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /v1/healthz
+              port: control
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+          volumeMounts:
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+            - name: state
+              mountPath: {{ .stateRoot }}
+            - name: netns
+              mountPath: {{ .netnsDir }}
+              mountPropagation: Bidirectional
+      volumes:
+        - name: dev-kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: state
+          hostPath:
+            path: {{ .stateRoot }}
+            type: DirectoryOrCreate
+        - name: netns
+          hostPath:
+            path: {{ .netnsDir }}
+            type: DirectoryOrCreate
+{{- end }}
+{{- end }}

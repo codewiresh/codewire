@@ -1024,3 +1024,32 @@ adminBootstrap:
     limits:
       cpu: 250m
       memory: 256Mi
+
+# Optional parallel bare-metal Talos worker DaemonSet (`cw-metal-worker`, #8109).
+# Strictly OFF by default. When enabled, schedules ONLY on dedicated, tainted
+# `metal-v2` test nodes (`codewire.sh/runtime-pool=metal-v2:NoSchedule`) and
+# never co-schedules on standard K8s Pod runtime or control-plane nodes.
+metalWorker:
+  enabled: false
+  image: ""
+  imagePullPolicy: IfNotPresent
+  port: 9443
+  authSecretName: ""
+  authSecretKey: token
+  stateRoot: /var/lib/cw-metal-worker
+  cgroupRoot: /sys/fs/cgroup/cw-metal-worker.slice
+  netnsDir: /run/netns
+  cloudHypervisorBinary: /opt/codewire/runtime/artifacts/cloud-hypervisor
+  kernelPath: /opt/codewire/runtime/artifacts/vmlinux
+  snapshotRoot: /var/lib/cw-metal-worker/snapshots
+  totalVcpus: 128
+  totalMemoryMib: 262144
+  maxVms: 1500
+  uidBase: 200000
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "4"
+      memory: 4Gi
