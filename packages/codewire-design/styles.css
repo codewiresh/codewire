@@ -341,7 +341,7 @@
   --sidebar-width: 16.25rem;
   --sidebar-rail-width: 3.0625rem;
   /* Wordmark lowercase x-height optical centre against the sidebar toggle icon. */
-  --sidebar-logo-optical-y: -0.161rem;
+  --sidebar-logo-optical-y: -0.223rem;
   /* The sidebar grid's mark column: the organization badge's width. */
   --sidebar-mark: 1.125rem;
   /* Where a nav link's and a section label's text start; a layout such as the

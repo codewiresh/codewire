@@ -84,7 +84,7 @@
 .cw-collapsed-sandbox-badge { position: absolute; top: var(--space-0-5); right: var(--space-0-5); width: var(--sidebar-badge-dot); height: var(--sidebar-badge-dot); border-radius: var(--radius-pill); background: var(--info); box-shadow: 0 0 0 var(--focus-ring-width) var(--bg-sidebar); }
 .cw-collapsed-sandbox-badge[data-tone="danger"] { background: var(--destructive); }
 .cw-collapsed-sandbox-badge[data-tone="success"] { background: var(--success); }
-.cw-console-brand img { display: block; width: 6.5rem; height: 1.5rem; object-fit: contain; object-position: left center; transform: translateY(var(--sidebar-logo-optical-y)); }
+.cw-console-brand img { display: block; width: 9rem; height: 2rem; object-fit: contain; object-position: left center; transform: translateY(var(--sidebar-logo-optical-y)); }
 .cw-console-brand > span:not(.cw-sr-only) { display: none; }
 .cw-mobile-bar .cw-brand img { width: 6.5rem; }
 .cw-console-org-switcher { display: grid; gap: var(--space-2); padding: var(--space-3) var(--cw-sidebar-gutter) var(--space-2); }
