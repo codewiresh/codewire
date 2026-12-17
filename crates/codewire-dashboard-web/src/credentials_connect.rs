@@ -72,7 +72,7 @@ pub(crate) use assistant_channels::{
     verify_sendblue_contact,
 };
 mod bound;
-pub(crate) use bound::add_bound;
+pub(crate) use bound::{add_bound, update_bound};
 mod claude_sign_in;
 pub(crate) use claude_sign_in::{
     ClaudeSignInRefusal, claude_sign_in_refusal, complete_claude_sign_in, pasted_claude_code,
@@ -1176,6 +1176,14 @@ fn build_settings_data_at(
         } else {
             credential.account_hint.unwrap_or_default()
         };
+        let bound_edit = if form == "bound" {
+            credential
+                .bound_binding
+                .as_option()
+                .map(|binding| bound::edit_view(binding, credential.expires_at_unix))
+        } else {
+            None
+        };
         let revoked = credential.status == CredentialStatus::Revoked;
         rows.push(CredentialRowView {
             id: credential.id,
@@ -1194,6 +1202,7 @@ fn build_settings_data_at(
             status_tone,
             api_key: matches!(form, "openai" | "anthropic" | "gemini" | "linq" | "blooio"),
             bound_token: form == "bound",
+            bound_edit,
             oauth: matches!(form, "codex" | "github"),
             subscription_token: form == "claude-token",
             claude_sign_in: form == "claude",

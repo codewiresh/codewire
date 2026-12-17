@@ -26,6 +26,21 @@ pub(super) struct BoundCredentialInput {
     pub(super) expires_at_unix: Option<u64>,
 }
 
+pub(super) struct UpdateBoundCredentialInput {
+    pub(super) credential_id: String,
+    pub(super) expected_revocation_generation: u64,
+    pub(super) name: String,
+    pub(super) hosts: Vec<String>,
+    pub(super) presentation: String,
+    pub(super) headers: Vec<String>,
+    pub(super) scheme: Option<String>,
+    pub(super) username: Option<String>,
+    pub(super) env_var: Option<String>,
+    pub(super) prefix: Option<String>,
+    pub(super) value: Option<Zeroizing<Vec<u8>>>,
+    pub(super) expires_at_unix: Option<Option<u64>>,
+}
+
 impl CredentialMutationOwner {
     pub(super) async fn add_bound_credential(
         &self,
@@ -94,6 +109,116 @@ impl CredentialMutationOwner {
                     material,
                 )
                 .await;
+                let _ = sender.send(result);
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Error::PublicationUnknown),
+            result = receiver => result.map_err(|_| Error::PublicationUnknown)?,
+        }
+    }
+
+    pub(super) async fn update_bound_credential(
+        &self,
+        authority: CredentialMutationAuthority,
+        input: UpdateBoundCredentialInput,
+    ) -> Result<CredentialMetadata, Error> {
+        let UpdateBoundCredentialInput {
+            credential_id,
+            expected_revocation_generation,
+            name,
+            hosts,
+            presentation,
+            headers,
+            scheme,
+            username,
+            env_var,
+            prefix,
+            value,
+            expires_at_unix,
+        } = input;
+
+        let id = CredentialId::parse(&credential_id).map_err(|_| Error::InvalidInput)?;
+        if expected_revocation_generation == 0
+            || i64::try_from(expected_revocation_generation).is_err()
+        {
+            return Err(Error::InvalidInput);
+        }
+        validate_name(&name)?;
+        validate_new_name(&name)?;
+        if let Some(Some(expiry)) = expires_at_unix
+            && expiry <= unix_now()?
+        {
+            return Err(Error::InvalidInput);
+        }
+
+        let (canonical, parsed) = resolve_bound_binding(
+            hosts,
+            presentation,
+            headers,
+            scheme,
+            username,
+            env_var,
+            prefix,
+            &self.shared.reserved_hosts,
+        )?;
+        let replacement_material = match value {
+            Some(bytes) if !bytes.is_empty() => {
+                parsed
+                    .validate_value(&bytes)
+                    .map_err(|_| Error::InvalidInput)?;
+                let material =
+                    ProtectedValue::from_slice(&bytes).map_err(|_| Error::InvalidInput)?;
+                drop(bytes);
+                Some(material)
+            }
+            _ => None,
+        };
+
+        let scope = Scope::new(
+            authority,
+            self.stop.child_token(),
+            self.shared.mutation_timeout,
+        )?;
+        let deadline = scope.deadline;
+        let cancelled = scope.cancel.clone();
+        let _guard = cancelled.clone().drop_guard();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            let permit = self.admit(*accepting)?;
+            let shared = self.shared.clone();
+            self.workers.spawn(async move {
+                let _permit = permit;
+                let result = match replacement_material {
+                    Some(material) => {
+                        publication::update_bound_with_material(
+                            &shared,
+                            &scope,
+                            id,
+                            expected_revocation_generation,
+                            name,
+                            canonical,
+                            expires_at_unix,
+                            material,
+                        )
+                        .await
+                    }
+                    None => {
+                        publication::update_bound_metadata(
+                            &shared,
+                            &scope,
+                            id,
+                            expected_revocation_generation,
+                            name,
+                            canonical,
+                            expires_at_unix,
+                        )
+                        .await
+                    }
+                };
                 let _ = sender.send(result);
             });
         }

@@ -993,10 +993,63 @@ test("host-bound token dialog has zero toggles and switches header/basic fields 
   expect(headerForm.keys).toContain("env_var");
 });
 
-test("host-bound rows offer Rotate token and profiles expose registry and host-bound checkboxes", { tag: "@mobile" }, async ({ page }) => {
+test("host-bound rows offer Edit and Rotate token and profiles expose registry and host-bound checkboxes", { tag: "@mobile" }, async ({ page }) => {
   const apiRow = page.locator(".cw-credential-row").filter({ has: page.locator('summary[aria-label="Actions for Forgejo API"]') });
   await expect(apiRow).toContainText("Proxy-injected token");
   await expect(apiRow).toContainText("$FORGEJO_API · Authorization: token · git.example.com");
+
+  // Edit dialog opens pre-populated with non-secret metadata and optional token rotation.
+  const editMenu = await rowMenu(apiRow);
+  await action(editMenu, "Edit").click();
+  const boundEdit = dialog(page, "Edit Forgejo API");
+  await expect(boundEdit).toBeVisible();
+  await expect(boundEdit.locator("#credential-fixture-bound-api-edit-name")).toHaveValue("Forgejo API");
+  await expect(boundEdit.locator("#credential-fixture-bound-api-edit-presentation")).toHaveValue("header");
+  await expect(boundEdit.locator("#credential-fixture-bound-api-edit-hosts")).toHaveValue("git.example.com");
+  await expect(boundEdit.locator("#credential-fixture-bound-api-edit-headers")).toHaveValue("Authorization");
+  await expect(boundEdit.locator("#credential-fixture-bound-api-edit-scheme")).toHaveValue("token");
+  await expect(boundEdit.locator("#credential-fixture-bound-api-edit-env-var")).toHaveValue("FORGEJO_API");
+  const editToken = boundEdit.locator("#credential-fixture-bound-api-edit-token");
+  await expect(editToken).toHaveValue("");
+  await expect(editToken).not.toHaveAttribute("required", "");
+
+  await boundEdit.locator("#credential-fixture-bound-api-edit-scheme").fill("Bearer");
+  await expect(boundEdit.locator("[data-bound-preview]")).toContainText("Authorization: Bearer");
+  const editFormState = await boundEdit.locator("#credential-fixture-bound-api-edit-form").evaluate((form: HTMLFormElement) => ({
+    valid: form.checkValidity(),
+    action: form.getAttribute("action"),
+    entries: Array.from(new FormData(form).entries()),
+  }));
+  expect(editFormState.valid).toBe(true);
+  expect(editFormState.action).toBe("/settings/credentials/_actions/credentials/bound/edit");
+  expect(editFormState.entries).toContainEqual(["credential_id", "fixture-bound-api"]);
+  expect(editFormState.entries).toContainEqual(["expected_revocation_generation", "1"]);
+  expect(editFormState.entries).toContainEqual(["scheme", "Bearer"]);
+  expect(editFormState.entries).toContainEqual(["token", ""]);
+  await fits(page, boundEdit);
+  await action(boundEdit, "Close").click();
+  await discard(page);
+  await expect(boundEdit).toBeHidden();
+  if (await editMenu.getAttribute("open") !== null) {
+    await editMenu.locator(":scope > summary").click();
+  }
+
+  // Basic-mode bound credential opens Edit with basic fields active and header fields disabled.
+  const gitRow = page.locator(".cw-credential-row").filter({ has: page.locator('summary[aria-label="Actions for Forgejo Git"]') });
+  const gitMenu = await rowMenu(gitRow);
+  await action(gitMenu, "Edit").click();
+  const gitEdit = dialog(page, "Edit Forgejo Git");
+  await expect(gitEdit).toBeVisible();
+  await expect(gitEdit.locator("#credential-fixture-bound-git-edit-presentation")).toHaveValue("basic");
+  await expect(gitEdit.locator("[data-bound-header-fields]")).toBeHidden();
+  await expect(gitEdit.locator("[data-bound-basic-fields]")).toBeVisible();
+  await expect(gitEdit.locator("#credential-fixture-bound-git-edit-username")).toHaveValue("forge-bot");
+  await fits(page, gitEdit);
+  await action(gitEdit, "Close").click();
+  if (await gitMenu.getAttribute("open") !== null) {
+    await gitMenu.locator(":scope > summary").click();
+  }
+
   const menu = await rowMenu(apiRow);
   await action(menu, "Rotate token").click();
   const rotate = dialog(page, "Rotate Forgejo API");

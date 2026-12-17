@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ReadGithubRepositoryProjectYamlRequest, ReadGithubRepositoryProjectYamlResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse, VerifySendblueContactRequest, VerifySendblueContactResponse
+from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ReadGithubRepositoryProjectYamlRequest, ReadGithubRepositoryProjectYamlResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse, UpdateBoundCredentialRequest, UpdateBoundCredentialResponse, VerifySendblueContactRequest, VerifySendblueContactResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -645,6 +645,9 @@ class CredentialMutationService(Protocol):
     async def add_bound_credential(self, request: AddBoundCredentialRequest, ctx: RequestContext[AddBoundCredentialRequest, AddBoundCredentialResponse]) -> AddBoundCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    async def update_bound_credential(self, request: UpdateBoundCredentialRequest, ctx: RequestContext[UpdateBoundCredentialRequest, UpdateBoundCredentialResponse]) -> UpdateBoundCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     async def rename_credential(self, request: RenameCredentialRequest, ctx: RequestContext[RenameCredentialRequest, RenameCredentialResponse]) -> RenameCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -866,6 +869,16 @@ class CredentialMutationServiceASGIApplication(ConnectASGIApplication[Credential
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.add_bound_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/UpdateBoundCredential": Endpoint.unary(
+                    method=MethodInfo(
+                        name="UpdateBoundCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=UpdateBoundCredentialRequest,
+                        output=UpdateBoundCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.update_bound_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/RenameCredential": Endpoint.unary(
                     method=MethodInfo(
@@ -1345,6 +1358,26 @@ class CredentialMutationServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def update_bound_credential(
+        self,
+        request: UpdateBoundCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UpdateBoundCredentialResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UpdateBoundCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=UpdateBoundCredentialRequest,
+                output=UpdateBoundCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def rename_credential(
         self,
         request: RenameCredentialRequest,
@@ -1521,6 +1554,9 @@ class CredentialMutationServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def add_bound_credential(self, request: AddBoundCredentialRequest, ctx: RequestContext[AddBoundCredentialRequest, AddBoundCredentialResponse]) -> AddBoundCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def update_bound_credential(self, request: UpdateBoundCredentialRequest, ctx: RequestContext[UpdateBoundCredentialRequest, UpdateBoundCredentialResponse]) -> UpdateBoundCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def rename_credential(self, request: RenameCredentialRequest, ctx: RequestContext[RenameCredentialRequest, RenameCredentialResponse]) -> RenameCredentialResponse:
@@ -1742,6 +1778,16 @@ class CredentialMutationServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.add_bound_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/UpdateBoundCredential": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="UpdateBoundCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=UpdateBoundCredentialRequest,
+                        output=UpdateBoundCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.update_bound_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/RenameCredential": EndpointSync.unary(
                     method=MethodInfo(
@@ -2197,6 +2243,25 @@ class CredentialMutationServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.CredentialMutationService",
                 input=AddBoundCredentialRequest,
                 output=AddBoundCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def update_bound_credential(
+        self,
+        request: UpdateBoundCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UpdateBoundCredentialResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UpdateBoundCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=UpdateBoundCredentialRequest,
+                output=UpdateBoundCredentialResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

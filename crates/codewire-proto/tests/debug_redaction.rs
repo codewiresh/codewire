@@ -220,6 +220,7 @@ fn cases() -> BTreeMap<&'static str, Check> {
         "codewire.v1.StartSlackSignInResponse" => v1::StartSlackSignInResponse,
         "codewire.v1.StreamExecRequest" => v1::StreamExecRequest,
         "codewire.v1.SubmitFeedbackRequest" => v1::SubmitFeedbackRequest,
+        "codewire.v1.UpdateBoundCredentialRequest" => v1::UpdateBoundCredentialRequest,
     }
 }
 

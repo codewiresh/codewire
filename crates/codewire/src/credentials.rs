@@ -123,6 +123,19 @@ impl CodewireClient {
             .map_err(ClientError::from)
     }
 
+    /// Update metadata and optionally rotate the sealed token for an existing
+    /// host-bound credential while preserving identity and profile bindings.
+    pub async fn update_bound_credential(
+        &self,
+        request: UpdateBoundCredentialRequest,
+    ) -> Result<UpdateBoundCredentialResponse, ClientError> {
+        self.credential_mutations
+            .update_bound_credential_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
     /// Submit a pasted Claude subscription token (`claude setup-token`) for
     /// protected storage, or replace an exact existing one. There is no
     /// read-back method; the reply contains only committed metadata.

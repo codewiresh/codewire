@@ -274,6 +274,66 @@ impl PlatformCredentialStore {
         load_record(&mut **tx, owner, id, false, &self.reader.catalog).await
     }
 
+    /// Update metadata (display name, host-bound binding, and optional expiry)
+    /// for an existing host-bound credential without touching its sealed token
+    /// material. Advances `revocation_generation` so concurrent mutations and
+    /// cached broker epochs observe the updated binding.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_bound_metadata_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &Owner,
+        id: &CredentialId,
+        expected_revocation_generation: u64,
+        new_display_name: String,
+        new_binding: StoredBoundCredentialBinding,
+        expires_at_unix: Option<Option<u64>>,
+    ) -> Result<CredentialRecord, Error> {
+        generation(expected_revocation_generation)?;
+        let current = self.record_for_update_in(tx, owner, id).await?;
+        if current.metadata.revocation_generation != expected_revocation_generation {
+            return Err(Error::StaleVersion);
+        }
+        if current.metadata.provider.as_str() != "bound"
+            || current.metadata.authentication_kind != CredentialAuthKind::AccessToken
+        {
+            return Err(Error::UnsupportedCredential);
+        }
+        new_binding
+            .parse(&codewire_access::ReservedHosts::default())
+            .map_err(|_| Error::InvalidInput)?;
+        let mut next = current.clone();
+        next.version = current.version.revoked()?;
+        next.metadata.revocation_generation = next.version.revocation_generation;
+        next.metadata.display_name = new_display_name;
+        next.metadata.bound_binding = Some(new_binding);
+        if let Some(new_expiry) = expires_at_unix {
+            validate_api_key_replacement_expiry(new_expiry)?;
+            next.metadata.expires_at_unix = new_expiry;
+        }
+        next.validate(&self.reader.catalog)?;
+        let bound_binding_json = next
+            .metadata
+            .bound_binding
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| Error::InvalidInput)?;
+        sqlx::query(
+            "UPDATE platform_credentials SET display_name=$2, bound_binding=$3::jsonb, \
+             expires_at_unix=$4, revocation_generation=$5, updated_at=now() WHERE id=$1",
+        )
+        .bind(id.as_str())
+        .bind(&next.metadata.display_name)
+        .bind(bound_binding_json)
+        .bind(optional_time(next.metadata.expires_at_unix)?)
+        .bind(generation(next.version.revocation_generation)?)
+        .execute(&mut **tx)
+        .await
+        .map_err(database_error)?;
+        load_record(&mut **tx, owner, id, false, &self.reader.catalog).await
+    }
+
     pub async fn create(
         &self,
         owner: &Owner,
@@ -545,6 +605,59 @@ impl PlatformCredentialStore {
         })
     }
 
+    /// Prepare an explicit owner-requested update of a host-bound credential
+    /// that also rotates its sealed token material (#7822). Like API-key
+    /// rotation, this may reactivate a revoked/expired identity; profile
+    /// references are preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_bound_update(
+        &self,
+        owner: &Owner,
+        expected: &CredentialRecord,
+        new_display_name: String,
+        new_binding: StoredBoundCredentialBinding,
+        expires_at_unix: Option<Option<u64>>,
+        value: &ProtectedValue,
+    ) -> Result<PreparedCredentialReplacement, Error> {
+        if expected.metadata.authentication_kind != CredentialAuthKind::AccessToken
+            || expected.metadata.provider.as_str() != "bound"
+        {
+            return Err(Error::UnsupportedCredential);
+        }
+        if expected.metadata.owner != *owner {
+            return Err(Error::InvalidInput);
+        }
+        expected.validate(&self.reader.catalog)?;
+        new_binding
+            .parse(&codewire_access::ReservedHosts::default())
+            .map_err(|_| Error::InvalidInput)?;
+        if let Some(new_expiry) = expires_at_unix {
+            validate_api_key_replacement_expiry(new_expiry)?;
+        }
+        let current = self.record(owner, &expected.metadata.id).await?;
+        compare_version(&current, expected.version)?;
+        if current != *expected {
+            return Err(Error::CorruptRecord);
+        }
+        let mut next = expected.clone();
+        next.version = expected.version.replaced()?;
+        next.metadata.revocation_generation = next.version.revocation_generation;
+        next.metadata.status = CredentialStatus::Active;
+        next.metadata.display_name = new_display_name;
+        next.metadata.bound_binding = Some(new_binding);
+        if let Some(new_expiry) = expires_at_unix {
+            next.metadata.expires_at_unix = new_expiry;
+        }
+        next.validate(&self.reader.catalog)?;
+        let material = self.prepare(&next, value).await?;
+        Ok(PreparedCredentialReplacement {
+            original: expected.clone(),
+            next,
+            material,
+            refresh: false,
+        })
+    }
+
     /// Prepare an explicit owner-supplied replacement of a Claude subscription
     /// token (the Anthropic provider's OAuth kind), which has no refresh. Like
     /// API-key rotation, this may reactivate a revoked, rejected or expired
@@ -683,6 +796,8 @@ impl PlatformCredentialStore {
         }
         if next.metadata.authentication_kind == CredentialAuthKind::ApiKey
             || next.metadata.is_claude_subscription_token()
+            || (next.metadata.provider.as_str() == "bound"
+                && next.metadata.authentication_kind == CredentialAuthKind::AccessToken)
         {
             // A valid future expiry at preparation may elapse while waiting
             // for publication locks. Runtime use still rechecks wall expiry;
@@ -701,18 +816,47 @@ impl PlatformCredentialStore {
             return Err(Error::CorruptRecord);
         }
         delete_material(tx, id).await?;
-        sqlx::query(
-            "UPDATE platform_credentials SET status='active', expires_at_unix=$2, \
-             revocation_generation=$3, material_generation=$4, account_hint=$5, updated_at=now() WHERE id=$1",
-        )
-        .bind(id.as_str())
-        .bind(optional_time(next.metadata.expires_at_unix)?)
-        .bind(generation(next.version.revocation_generation)?)
-        .bind(generation(next.version.material_generation)?)
-        .bind(&next.metadata.account_hint)
-        .execute(&mut **tx)
-        .await
-        .map_err(database_error)?;
+        if next.metadata.display_name != original.metadata.display_name
+            || next.metadata.bound_binding != original.metadata.bound_binding
+        {
+            let bound_binding_json = next
+                .metadata
+                .bound_binding
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| Error::InvalidInput)?;
+            sqlx::query(
+                "UPDATE platform_credentials SET status='active', display_name=$2, \
+                 bound_binding=$3::jsonb, expires_at_unix=$4, \
+                 revocation_generation=$5, material_generation=$6, account_hint=$7, \
+                 updated_at=now() WHERE id=$1",
+            )
+            .bind(id.as_str())
+            .bind(&next.metadata.display_name)
+            .bind(bound_binding_json)
+            .bind(optional_time(next.metadata.expires_at_unix)?)
+            .bind(generation(next.version.revocation_generation)?)
+            .bind(generation(next.version.material_generation)?)
+            .bind(&next.metadata.account_hint)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+        } else {
+            sqlx::query(
+                "UPDATE platform_credentials SET status='active', expires_at_unix=$2, \
+                 revocation_generation=$3, material_generation=$4, account_hint=$5, \
+                 updated_at=now() WHERE id=$1",
+            )
+            .bind(id.as_str())
+            .bind(optional_time(next.metadata.expires_at_unix)?)
+            .bind(generation(next.version.revocation_generation)?)
+            .bind(generation(next.version.material_generation)?)
+            .bind(&next.metadata.account_hint)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+        }
         insert_material(tx, &next, material).await?;
         load_record(&mut **tx, owner, id, false, &self.reader.catalog).await
     }

@@ -485,9 +485,12 @@ pub(crate) struct CredentialRowView {
     pub(crate) ssh_fingerprint: String,
     pub(crate) public_key_id: String,
     pub(crate) api_key: bool,
-    /// A generic host-bound token credential (`header` or `basic`), rotatable
-    /// in place while its bound hosts and presentation remain fixed.
+    /// A generic host-bound token credential (`header` or `basic`), editable
+    /// and rotatable in place while preserving existing profile bindings.
     pub(crate) bound_token: bool,
+    /// Non-secret binding fields for pre-populating the Edit dialog on a
+    /// host-bound credential row. Never holds secret token material.
+    pub(crate) bound_edit: Option<BoundCredentialEditView>,
     pub(crate) oauth: bool,
     /// A Claude subscription token, replaced by pasting a new token.
     pub(crate) subscription_token: bool,
@@ -758,6 +761,20 @@ pub(crate) struct RetainedBoundForm {
     pub(crate) expiration_utc: String,
 }
 
+/// Non-secret binding fields used to pre-populate the Edit dialog for an
+/// existing host-bound token credential. Never holds secret token material.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BoundCredentialEditView {
+    pub(crate) presentation: String,
+    pub(crate) hosts: String,
+    pub(crate) headers: String,
+    pub(crate) scheme: String,
+    pub(crate) env_var: String,
+    pub(crate) prefix: String,
+    pub(crate) username: String,
+    pub(crate) expiration_utc: String,
+}
+
 /// One installation still short of the permissions Codewire needs: its login
 /// and its GitHub settings page, built from validated parts. The page is
 /// empty for an enterprise, which accepts in its own settings.
@@ -891,6 +908,125 @@ impl CredentialSettingsView {
             &self.retained_bound.expiration_utc
         } else {
             ""
+        }
+    }
+
+    fn is_active_bound_edit(&self, credential: &CredentialRowView) -> bool {
+        self.active_dialog == format!("credential-{}-edit", credential.id) && !self.error.is_empty()
+    }
+
+    pub(crate) fn edit_bound_name<'a>(&'a self, credential: &'a CredentialRowView) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_name
+        } else {
+            &credential.name
+        }
+    }
+
+    pub(crate) fn edit_bound_presentation<'a>(
+        &'a self,
+        credential: &'a CredentialRowView,
+    ) -> &'a str {
+        if self.is_active_bound_edit(credential)
+            && matches!(
+                self.retained_bound.presentation.as_str(),
+                "header" | "basic"
+            )
+        {
+            &self.retained_bound.presentation
+        } else if let Some(edit) = credential.bound_edit.as_ref()
+            && matches!(edit.presentation.as_str(), "header" | "basic")
+        {
+            &edit.presentation
+        } else {
+            "header"
+        }
+    }
+
+    pub(crate) fn edit_bound_hosts<'a>(&'a self, credential: &'a CredentialRowView) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_bound.hosts
+        } else {
+            credential
+                .bound_edit
+                .as_ref()
+                .map(|edit| edit.hosts.as_str())
+                .unwrap_or("")
+        }
+    }
+
+    pub(crate) fn edit_bound_headers<'a>(&'a self, credential: &'a CredentialRowView) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_bound.headers
+        } else {
+            credential
+                .bound_edit
+                .as_ref()
+                .map(|edit| edit.headers.as_str())
+                .unwrap_or("")
+        }
+    }
+
+    pub(crate) fn edit_bound_scheme<'a>(&'a self, credential: &'a CredentialRowView) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_bound.scheme
+        } else {
+            credential
+                .bound_edit
+                .as_ref()
+                .map(|edit| edit.scheme.as_str())
+                .unwrap_or("")
+        }
+    }
+
+    pub(crate) fn edit_bound_env_var<'a>(&'a self, credential: &'a CredentialRowView) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_bound.env_var
+        } else {
+            credential
+                .bound_edit
+                .as_ref()
+                .map(|edit| edit.env_var.as_str())
+                .unwrap_or("")
+        }
+    }
+
+    pub(crate) fn edit_bound_prefix<'a>(&'a self, credential: &'a CredentialRowView) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_bound.prefix
+        } else {
+            credential
+                .bound_edit
+                .as_ref()
+                .map(|edit| edit.prefix.as_str())
+                .unwrap_or("")
+        }
+    }
+
+    pub(crate) fn edit_bound_username<'a>(&'a self, credential: &'a CredentialRowView) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_bound.username
+        } else {
+            credential
+                .bound_edit
+                .as_ref()
+                .map(|edit| edit.username.as_str())
+                .unwrap_or("")
+        }
+    }
+
+    pub(crate) fn edit_bound_expiration_utc<'a>(
+        &'a self,
+        credential: &'a CredentialRowView,
+    ) -> &'a str {
+        if self.is_active_bound_edit(credential) {
+            &self.retained_bound.expiration_utc
+        } else {
+            credential
+                .bound_edit
+                .as_ref()
+                .map(|edit| edit.expiration_utc.as_str())
+                .unwrap_or("")
         }
     }
 
@@ -1111,6 +1247,35 @@ pub(crate) struct CredentialBoundSubmission {
     pub(crate) prefix: String,
     #[serde(default)]
     pub(crate) username: String,
+    pub(crate) token: String,
+    #[serde(default)]
+    pub(crate) expiration_utc: String,
+}
+
+// Deliberately not Debug: submitted replacement token material must not enter
+// derived diagnostics or a retained form model.
+#[derive(Deserialize)]
+pub(crate) struct CredentialBoundEditSubmission {
+    #[serde(rename = "_csrf")]
+    pub(crate) csrf: String,
+    pub(crate) credential_id: String,
+    pub(crate) expected_revocation_generation: u64,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) presentation: String,
+    #[serde(default)]
+    pub(crate) hosts: String,
+    #[serde(default)]
+    pub(crate) headers: String,
+    #[serde(default)]
+    pub(crate) scheme: String,
+    #[serde(default)]
+    pub(crate) env_var: String,
+    #[serde(default)]
+    pub(crate) prefix: String,
+    #[serde(default)]
+    pub(crate) username: String,
+    #[serde(default)]
     pub(crate) token: String,
     #[serde(default)]
     pub(crate) expiration_utc: String,

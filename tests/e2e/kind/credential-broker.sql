@@ -33,7 +33,7 @@ GRANT SELECT (environment_id,profile_id,profile_revision,personal_owner_confirme
 GRANT SELECT,INSERT,DELETE ON public.platform_credentials TO codewire_credential_broker;
 -- SSH enrollment inserts its derived public key/fingerprint atomically. It
 -- needs no UPDATE on either column; generic replacement remains prohibited.
-GRANT UPDATE (status,expires_at_unix,revocation_generation,material_generation,updated_at,account_hint,display_name)
+GRANT UPDATE (status,expires_at_unix,revocation_generation,material_generation,updated_at,account_hint,display_name,bound_binding)
     ON public.platform_credentials TO codewire_credential_broker;
 GRANT SELECT,INSERT,DELETE ON public.platform_credential_material TO codewire_credential_broker;
 -- Hosted placeholder keys (#4001): created once, then only read. A key never

@@ -665,6 +665,46 @@ impl CredentialMutationService for Service {
         })
     }
 
+    async fn update_bound_credential(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::UpdateBoundCredentialRequest>,
+    ) -> ServiceResult<proto::UpdateBoundCredentialResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let value = request
+            .token
+            .take()
+            .filter(|bytes| !bytes.is_empty())
+            .map(zeroize::Zeroizing::new);
+        let expires_at_unix = request.update_expires_at.then_some(request.expires_at_unix);
+        let metadata = self
+            .owner
+            .update_bound_credential(
+                authority,
+                super::bound::UpdateBoundCredentialInput {
+                    credential_id: request.credential_id,
+                    expected_revocation_generation: request.expected_revocation_generation,
+                    name: request.name,
+                    hosts: request.hosts,
+                    presentation: request.presentation,
+                    headers: request.headers,
+                    scheme: request.scheme,
+                    username: request.username,
+                    env_var: request.env_var,
+                    prefix: request.prefix,
+                    value,
+                    expires_at_unix,
+                },
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::UpdateBoundCredentialResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
     async fn revoke_credential(
         &self,
         ctx: RequestContext,

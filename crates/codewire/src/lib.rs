@@ -174,8 +174,8 @@ pub use codewire_proto::codewire::v1::{
     RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse,
     RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, SshPublicKey,
     StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest,
-    StartClaudeSignInResponse, enroll_codex_response, enroll_github_response,
-    get_credential_request,
+    StartClaudeSignInResponse, UpdateBoundCredentialRequest, UpdateBoundCredentialResponse,
+    enroll_codex_response, enroll_github_response, get_credential_request,
 };
 pub use codewire_proto::codewire::v1::{
     CreateEnvironmentTailscaleSelection, CreateTailscaleConnectionRequest,

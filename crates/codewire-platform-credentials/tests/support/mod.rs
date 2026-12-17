@@ -269,7 +269,7 @@ impl TestDatabase {
             "SELECT ON public.platform_access_profile_entries",
             "SELECT (environment_id,profile_id,profile_revision,personal_owner_confirmed_by,personal_owner_confirmed_by_user_token) ON public.platform_environment_access_bindings",
             "SELECT,INSERT,DELETE ON public.platform_credentials",
-            "UPDATE (status,expires_at_unix,revocation_generation,material_generation,updated_at,account_hint,display_name) ON public.platform_credentials",
+            "UPDATE (status,expires_at_unix,revocation_generation,material_generation,updated_at,account_hint,display_name,bound_binding) ON public.platform_credentials",
             "SELECT,INSERT,DELETE ON public.platform_credential_material",
             "SELECT,INSERT ON public.platform_placeholder_keys",
             "SELECT,INSERT ON public.platform_local_placeholder_roots",

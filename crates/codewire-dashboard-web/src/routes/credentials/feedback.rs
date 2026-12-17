@@ -12,6 +12,7 @@ pub(crate) fn approved_message(code: &str) -> &'static str {
         "credential-added" => "API key credential added.",
         "registry-added" => "Container registry credential added.",
         "bound-added" => "Proxy-injected token added.",
+        "bound-updated" => "Proxy-injected token updated.",
         "credential-generated" => "SSH key generated.",
         "credential-imported" => "SSH key imported.",
         "credential-renamed" => "Credential renamed.",

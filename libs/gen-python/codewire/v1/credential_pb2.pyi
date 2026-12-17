@@ -590,6 +590,42 @@ class AddBoundCredentialResponse(_message.Message):
     credential: Credential
     def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
 
+class UpdateBoundCredentialRequest(_message.Message):
+    __slots__ = ("credential_id", "expected_revocation_generation", "name", "hosts", "presentation", "headers", "scheme", "prefix", "username", "env_var", "token", "expires_at_unix", "update_expires_at")
+    CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_REVOCATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    HOSTS_FIELD_NUMBER: _ClassVar[int]
+    PRESENTATION_FIELD_NUMBER: _ClassVar[int]
+    HEADERS_FIELD_NUMBER: _ClassVar[int]
+    SCHEME_FIELD_NUMBER: _ClassVar[int]
+    PREFIX_FIELD_NUMBER: _ClassVar[int]
+    USERNAME_FIELD_NUMBER: _ClassVar[int]
+    ENV_VAR_FIELD_NUMBER: _ClassVar[int]
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    UPDATE_EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
+    credential_id: str
+    expected_revocation_generation: int
+    name: str
+    hosts: _containers.RepeatedScalarFieldContainer[str]
+    presentation: str
+    headers: _containers.RepeatedScalarFieldContainer[str]
+    scheme: str
+    prefix: str
+    username: str
+    env_var: str
+    token: bytes
+    expires_at_unix: int
+    update_expires_at: bool
+    def __init__(self, credential_id: _Optional[str] = ..., expected_revocation_generation: _Optional[int] = ..., name: _Optional[str] = ..., hosts: _Optional[_Iterable[str]] = ..., presentation: _Optional[str] = ..., headers: _Optional[_Iterable[str]] = ..., scheme: _Optional[str] = ..., prefix: _Optional[str] = ..., username: _Optional[str] = ..., env_var: _Optional[str] = ..., token: _Optional[bytes] = ..., expires_at_unix: _Optional[int] = ..., update_expires_at: bool = ...) -> None: ...
+
+class UpdateBoundCredentialResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
 class RenameCredentialRequest(_message.Message):
     __slots__ = ("credential_id", "expected_revocation_generation", "expected_name", "name")
     CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]

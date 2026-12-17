@@ -10,13 +10,14 @@ use codewire_access::{
 };
 
 use super::{
-    CredentialQuery, bound_addition_error, mutation_cookie, page_redirect, parse_expiration_utc,
-    reject_bound_addition, valid_credential_name,
+    CredentialQuery, bound_addition_error, exact_id, mutation_cookie, page_error_redirect,
+    page_redirect, parse_expiration_utc, reject_bound_addition, row_action_dialog,
+    valid_credential_name, valid_generation,
 };
 use crate::{
     credentials_connect,
     state::AppState,
-    view::{CredentialBoundSubmission, RetainedBoundForm},
+    view::{CredentialBoundEditSubmission, CredentialBoundSubmission, RetainedBoundForm},
 };
 
 pub(in crate::routes) async fn add_bound_action(
@@ -31,7 +32,8 @@ pub(in crate::routes) async fn add_bound_action(
         Err(response) => return response,
     };
     let name = form.name.trim();
-    let retained = retain_non_secret_fields(&form);
+    let fields = BoundTargetFields::from_add(&form);
+    let retained = retain_non_secret_fields(&fields);
 
     if !valid_credential_name(name) {
         return reject_bound_addition(
@@ -57,7 +59,7 @@ pub(in crate::routes) async fn add_bound_action(
         )
         .await;
     }
-    let parsed = match parse_bound_target(&form) {
+    let parsed = match parse_bound_target(&fields) {
         Ok(parsed) => parsed,
         Err(error_code) => {
             return reject_bound_addition(
@@ -118,6 +120,160 @@ pub(in crate::routes) async fn add_bound_action(
     }
 }
 
+pub(in crate::routes) async fn edit_bound_action(
+    State(state): State<AppState>,
+    CredentialQuery(query): CredentialQuery,
+    headers: HeaderMap,
+    Form(form): Form<CredentialBoundEditSubmission>,
+) -> Response {
+    let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
+    };
+    let id = match exact_id(&form.credential_id) {
+        Ok(id) => id.to_owned(),
+        Err(()) => return page_error_redirect("credential-invalid", "", &query, &headers),
+    };
+    let dialog = row_action_dialog("credential", &id, "edit");
+    if !valid_generation(form.expected_revocation_generation, true) {
+        return page_error_redirect("credential-invalid", &dialog, &query, &headers);
+    }
+    let name = form.name.trim();
+    let fields = BoundTargetFields::from_edit(&form);
+    let retained = retain_non_secret_fields(&fields);
+
+    if !valid_credential_name(name) {
+        return reject_bound_addition(
+            &state,
+            &headers,
+            &query,
+            &dialog,
+            "bound-name-invalid",
+            name,
+            retained,
+        )
+        .await;
+    }
+    if reserves_provider_prefix(name) {
+        return reject_bound_addition(
+            &state,
+            &headers,
+            &query,
+            &dialog,
+            "bound-name-reserved",
+            name,
+            retained,
+        )
+        .await;
+    }
+    let parsed = match parse_bound_target(&fields) {
+        Ok(parsed) => parsed,
+        Err(error_code) => {
+            return reject_bound_addition(
+                &state, &headers, &query, &dialog, error_code, name, retained,
+            )
+            .await;
+        }
+    };
+    let expiry = match parse_expiration_utc(&form.expiration_utc) {
+        Ok(expiry) => expiry,
+        Err(()) => {
+            return reject_bound_addition(
+                &state,
+                &headers,
+                &query,
+                &dialog,
+                "bound-expiry-invalid",
+                name,
+                retained,
+            )
+            .await;
+        }
+    };
+    let name = name.to_owned();
+    let token = if form.token.is_empty() {
+        None
+    } else {
+        let bytes = form.token.into_bytes();
+        if parsed.binding.validate_value(&bytes).is_err() {
+            return reject_bound_addition(
+                &state,
+                &headers,
+                &query,
+                &dialog,
+                "bound-token-invalid",
+                &name,
+                retained,
+            )
+            .await;
+        }
+        Some(bytes)
+    };
+    match credentials_connect::update_bound(
+        &state,
+        cookie,
+        id,
+        form.expected_revocation_generation,
+        name.clone(),
+        parsed.hosts,
+        parsed.presentation,
+        parsed.headers,
+        parsed.scheme,
+        parsed.username,
+        parsed.env_var,
+        parsed.prefix,
+        token,
+        expiry,
+        true,
+    )
+    .await
+    {
+        Ok(()) => page_redirect("bound-updated", false, &query, &headers),
+        Err(error) => {
+            bound_addition_error(&state, &headers, &query, &dialog, &name, retained, &error).await
+        }
+    }
+}
+
+struct BoundTargetFields<'a> {
+    presentation: &'a str,
+    hosts: &'a str,
+    headers: &'a str,
+    scheme: &'a str,
+    env_var: &'a str,
+    prefix: &'a str,
+    username: &'a str,
+    expiration_utc: &'a str,
+}
+
+impl<'a> BoundTargetFields<'a> {
+    fn from_add(form: &'a CredentialBoundSubmission) -> Self {
+        Self {
+            presentation: &form.presentation,
+            hosts: &form.hosts,
+            headers: &form.headers,
+            scheme: &form.scheme,
+            env_var: &form.env_var,
+            prefix: &form.prefix,
+            username: &form.username,
+            expiration_utc: &form.expiration_utc,
+        }
+    }
+
+    fn from_edit(form: &'a CredentialBoundEditSubmission) -> Self {
+        Self {
+            presentation: &form.presentation,
+            hosts: &form.hosts,
+            headers: &form.headers,
+            scheme: &form.scheme,
+            env_var: &form.env_var,
+            prefix: &form.prefix,
+            username: &form.username,
+            expiration_utc: &form.expiration_utc,
+        }
+    }
+}
+
 fn retain_bounded(raw: &str, max_bytes: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.len() <= max_bytes && !trimmed.bytes().any(|byte| byte.is_ascii_control()) {
@@ -141,7 +297,7 @@ fn retain_multiline_bounded(raw: &str, max_bytes: usize) -> String {
     }
 }
 
-fn retain_non_secret_fields(form: &CredentialBoundSubmission) -> RetainedBoundForm {
+fn retain_non_secret_fields(form: &BoundTargetFields<'_>) -> RetainedBoundForm {
     let mode = form.presentation.trim().to_ascii_lowercase();
     let presentation = match mode.as_str() {
         "basic" => "basic".to_owned(),
@@ -150,33 +306,33 @@ fn retain_non_secret_fields(form: &CredentialBoundSubmission) -> RetainedBoundFo
     let is_basic = presentation == "basic";
     RetainedBoundForm {
         presentation,
-        hosts: retain_multiline_bounded(&form.hosts, 512),
+        hosts: retain_multiline_bounded(form.hosts, 512),
         headers: if is_basic {
             String::new()
         } else {
-            retain_bounded(&form.headers, 256)
+            retain_bounded(form.headers, 256)
         },
         scheme: if is_basic {
             String::new()
         } else {
-            retain_bounded(&form.scheme, 64)
+            retain_bounded(form.scheme, 64)
         },
         env_var: if is_basic {
             String::new()
         } else {
-            retain_bounded(&form.env_var, 128)
+            retain_bounded(form.env_var, 128)
         },
         prefix: if is_basic {
             String::new()
         } else {
-            retain_bounded(&form.prefix, 32)
+            retain_bounded(form.prefix, 32)
         },
         username: if is_basic {
-            retain_bounded(&form.username, 256)
+            retain_bounded(form.username, 256)
         } else {
             String::new()
         },
-        expiration_utc: retain_bounded(&form.expiration_utc, 32),
+        expiration_utc: retain_bounded(form.expiration_utc, 32),
     }
 }
 
@@ -228,7 +384,7 @@ fn map_bound_error(error: &BoundCredentialBindingError) -> &'static str {
     }
 }
 
-fn parse_bound_target(form: &CredentialBoundSubmission) -> Result<ParsedBoundTarget, &'static str> {
+fn parse_bound_target(form: &BoundTargetFields<'_>) -> Result<ParsedBoundTarget, &'static str> {
     let reserved = ReservedHosts::default();
     let mode = form.presentation.trim().to_ascii_lowercase();
     if !matches!(mode.as_str(), "" | "header" | "basic") {
@@ -372,10 +528,16 @@ mod tests {
         }
     }
 
+    fn parse_submission(
+        form: &CredentialBoundSubmission,
+    ) -> Result<ParsedBoundTarget, &'static str> {
+        parse_bound_target(&BoundTargetFields::from_add(form))
+    }
+
     #[test]
     fn parse_bound_target_handles_header_defaults_custom_fields_and_basic_mode() {
         // Default header mode: Authorization: Bearer, no env_var/prefix.
-        let parsed = parse_bound_target(&submission("header", "API.Vendor.Example.COM")).unwrap();
+        let parsed = parse_submission(&submission("header", "API.Vendor.Example.COM")).unwrap();
         assert_eq!(parsed.hosts, vec!["api.vendor.example.com"]);
         assert_eq!(parsed.presentation, "header");
         assert_eq!(parsed.headers, vec!["Authorization"]);
@@ -391,7 +553,7 @@ mod tests {
         custom.env_var = "VENDOR_API_TOKEN".into();
         custom.prefix = "vt_".into();
         custom.username = "stale:user".into();
-        let parsed = parse_bound_target(&custom).unwrap();
+        let parsed = parse_submission(&custom).unwrap();
         assert_eq!(
             parsed.hosts,
             vec!["api.vendor.example.com", "eu.vendor.example.com"]
@@ -408,7 +570,7 @@ mod tests {
         basic.scheme = "bad scheme!".into();
         basic.env_var = "PATH".into();
         basic.prefix = "cwp1_".into();
-        let parsed = parse_bound_target(&basic).unwrap();
+        let parsed = parse_submission(&basic).unwrap();
         assert_eq!(parsed.presentation, "basic");
         assert_eq!(parsed.username.as_deref(), Some("x-access-token"));
         assert!(parsed.headers.is_empty());
@@ -418,79 +580,79 @@ mod tests {
 
         // Basic mode with explicit username.
         basic.username = "forge-bot".into();
-        let parsed = parse_bound_target(&basic).unwrap();
+        let parsed = parse_submission(&basic).unwrap();
         assert_eq!(parsed.username.as_deref(), Some("forge-bot"));
     }
 
     #[test]
     fn parse_bound_target_maps_specific_validation_errors() {
         assert_eq!(
-            parse_bound_target(&submission("header", "")).err(),
+            parse_submission(&submission("header", "")).err(),
             Some("bound-hosts-required")
         );
         assert_eq!(
-            parse_bound_target(&submission("header", "*.example.com")).err(),
+            parse_submission(&submission("header", "*.example.com")).err(),
             Some("bound-host-invalid")
         );
         assert_eq!(
-            parse_bound_target(&submission("header", "api.openai.com")).err(),
+            parse_submission(&submission("header", "api.openai.com")).err(),
             Some("bound-host-provider")
         );
         assert_eq!(
-            parse_bound_target(&submission("header", "api.example.com, api.example.com")).err(),
+            parse_submission(&submission("header", "api.example.com, api.example.com")).err(),
             Some("bound-host-duplicate")
         );
         assert_eq!(
-            parse_bound_target(&submission("unknown", "api.example.com")).err(),
+            parse_submission(&submission("unknown", "api.example.com")).err(),
             Some("bound-presentation-invalid")
         );
 
         let mut refused_header = submission("header", "api.example.com");
         refused_header.headers = "Cookie".into();
         assert_eq!(
-            parse_bound_target(&refused_header).err(),
+            parse_submission(&refused_header).err(),
             Some("bound-header-refused")
         );
 
         let mut too_many_headers = submission("header", "api.example.com");
         too_many_headers.headers = "X-One, X-Two, X-Three".into();
         assert_eq!(
-            parse_bound_target(&too_many_headers).err(),
+            parse_submission(&too_many_headers).err(),
             Some("bound-headers-too-many")
         );
 
         let mut bad_scheme = submission("header", "api.example.com");
         bad_scheme.scheme = "has space".into();
         assert_eq!(
-            parse_bound_target(&bad_scheme).err(),
+            parse_submission(&bad_scheme).err(),
             Some("bound-scheme-invalid")
         );
 
         let mut bad_env = submission("header", "api.example.com");
         bad_env.env_var = "lowercase_var".into();
         assert_eq!(
-            parse_bound_target(&bad_env).err(),
+            parse_submission(&bad_env).err(),
             Some("bound-env-var-invalid")
         );
 
         let mut reserved_env = submission("header", "api.example.com");
         reserved_env.env_var = "OPENAI_API_KEY".into();
         assert_eq!(
-            parse_bound_target(&reserved_env).err(),
+            parse_submission(&reserved_env).err(),
             Some("bound-env-var-reserved")
         );
 
         let mut bad_prefix = submission("header", "api.example.com");
         bad_prefix.prefix = "cwp1_".into();
         assert_eq!(
-            parse_bound_target(&bad_prefix).err(),
+            parse_submission(&bad_prefix).err(),
             Some("bound-prefix-invalid")
         );
 
         let mut bad_user = submission("basic", "git.example.com");
         bad_user.username = "bad:user".into();
         assert_eq!(
-            parse_bound_target(&bad_user).err(),
+            parse_submission(&bad_user).err(),
             Some("bound-username-invalid")
         );
     }
@@ -770,6 +932,353 @@ mod tests {
             !reserved_html.contains(SECRET_CANARY),
             "upstream-rejected bound form must never echo token"
         );
+        dash_task.abort();
+        api_task.abort();
+    }
+
+    #[tokio::test]
+    async fn edit_bound_route_updates_metadata_without_token_rotates_token_and_enforces_validation()
+    {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{
+            Json, Router,
+            body::{Body, to_bytes},
+            http::{HeaderMap, StatusCode, header},
+            response::{IntoResponse as _, Response},
+            routing::any,
+        };
+        use buffa::Message as _;
+        use codewire_proto::codewire::v1::{
+            BoundCredentialBinding as ProtoBoundBinding, Credential, CredentialAuthenticationKind,
+            CredentialStatus, ListAccessProfilesResponse, ListCredentialsResponse,
+            UpdateBoundCredentialRequest, UpdateBoundCredentialResponse,
+        };
+
+        const ORIGIN: &str = "https://dashboard.synthetic.invalid";
+        const CRED_ID: &str = "00000000-0000-4000-8000-000000000072";
+        const SECRET_CANARY: &str = "synthetic-rotated-bound-token-canary-8842";
+        type CapturedUpdates = Arc<Mutex<Vec<UpdateBoundCredentialRequest>>>;
+        let updates: CapturedUpdates = Arc::default();
+        let captured = updates.clone();
+
+        let upstream = Router::new().fallback(any(move |request: axum::extract::Request| {
+            let updates = captured.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let body = to_bytes(request.into_body(), 32 * 1024).await.unwrap();
+                let proto = |bytes: Vec<u8>| {
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "application/proto")
+                        .body(Body::from(bytes))
+                        .unwrap()
+                };
+                match path.as_str() {
+                    "/api/auth/get-session" => Json(serde_json::json!({
+                        "user": { "id": "synthetic-user", "email": "synthetic@example.test", "two_factor_enabled": true }
+                    }))
+                    .into_response(),
+                    "/codewire.v1.CredentialMutationService/UpdateBoundCredential" => {
+                        let req = UpdateBoundCredentialRequest::decode_from_slice(&body).unwrap();
+                        updates.lock().unwrap().push(req.clone());
+                        if req.hosts == vec!["reserved.example.com"] {
+                            use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+                            let detail = codewire_proto::google::rpc::ErrorInfo {
+                                reason: "CREDENTIAL_BOUND_HOST_RESERVED".into(),
+                                domain: "codewire.sh".into(),
+                                ..Default::default()
+                            };
+                            let encoded = STANDARD_NO_PAD.encode(detail.encode_to_vec());
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "code": "invalid_argument",
+                                    "message": "that hostname is reserved by Codewire and cannot be bound",
+                                    "details": [{
+                                        "type": "google.rpc.ErrorInfo",
+                                        "value": encoded,
+                                    }]
+                                })),
+                            )
+                                .into_response();
+                        }
+                        proto(
+                            UpdateBoundCredentialResponse {
+                                credential: Some(Credential {
+                                    id: req.credential_id,
+                                    name: req.name,
+                                    provider: "bound".into(),
+                                    authentication_kind: CredentialAuthenticationKind::AccessToken
+                                        .into(),
+                                    status: CredentialStatus::Active.into(),
+                                    revocation_generation: req.expected_revocation_generation + 1,
+                                    bound_binding: Some(ProtoBoundBinding {
+                                        hosts: req.hosts,
+                                        presentation: req.presentation,
+                                        headers: req.headers,
+                                        scheme: req
+                                            .scheme
+                                            .filter(|s| !s.eq_ignore_ascii_case("none")),
+                                        prefix: req.prefix,
+                                        username: req.username,
+                                        env_var: req.env_var,
+                                        ..Default::default()
+                                    })
+                                    .into(),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        )
+                    }
+                    "/codewire.v1.CredentialService/ListCredentials" => proto(
+                        ListCredentialsResponse {
+                            credentials: vec![Credential {
+                                id: CRED_ID.into(),
+                                name: "forgejo-api".into(),
+                                provider: "bound".into(),
+                                authentication_kind: CredentialAuthenticationKind::AccessToken
+                                    .into(),
+                                status: CredentialStatus::Active.into(),
+                                revocation_generation: 2,
+                                bound_binding: Some(ProtoBoundBinding {
+                                    hosts: vec!["git.example.com".into()],
+                                    presentation: "header".into(),
+                                    headers: vec!["Authorization".into()],
+                                    scheme: Some("Bearer".into()),
+                                    prefix: None,
+                                    username: None,
+                                    env_var: Some("FORGEJO_TOKEN".into()),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ),
+                    "/codewire.v1.AccessProfileService/ListAccessProfiles" => {
+                        proto(ListAccessProfilesResponse::default().encode_to_vec())
+                    }
+                    _ => Json(serde_json::json!({})).into_response(),
+                }
+            }
+        }));
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_origin = format!("http://{}", api_listener.local_addr().unwrap());
+        let api_task =
+            tokio::spawn(async move { axum::serve(api_listener, upstream).await.unwrap() });
+        let config = crate::Config {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            runtime_mode: crate::RuntimeMode::CurrentThread,
+            public_origin: ORIGIN.into(),
+            api_origin: api_origin.parse().unwrap(),
+            credential_origin: api_origin.parse().unwrap(),
+            identity_origin_string: api_origin.clone(),
+            browser_api_origin: ORIGIN.into(),
+            billing_origin: api_origin.parse().unwrap(),
+            docs_root: std::path::PathBuf::new(),
+            confidential_storage_enabled: false,
+            turnstile_site_key: String::new(),
+            github_app_slug: String::new(),
+            github_app_client_id: String::new(),
+            support_email: None,
+            updates_site: None,
+            analytics: None,
+        };
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_addr = app_listener.local_addr().unwrap();
+        let app = crate::app(config);
+        let dash_task = tokio::spawn(async move { axum::serve(app_listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+        let csrf = crate::security::new_csrf_token();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}")
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(header::ORIGIN, ORIGIN.parse().unwrap());
+
+        // 0. GET /settings/credentials/ renders the pre-populated Edit dialog for bound credentials.
+        let page = client
+            .get(format!("http://{app_addr}/settings/credentials/"))
+            .headers(headers.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let page_html = page.text().await.unwrap();
+        assert!(page_html.contains(&format!("id=\"credential-{CRED_ID}-edit\"")));
+        assert!(page_html.contains("value=\"Bearer\""));
+        assert!(page_html.contains("value=\"FORGEJO_TOKEN\""));
+        assert!(page_html.contains(">git.example.com</textarea>"));
+
+        // 1. Mismatched CSRF is refused before contacting upstream.
+        let bad_csrf = client
+            .post(format!(
+                "http://{app_addr}/settings/credentials/_actions/credentials/bound/edit"
+            ))
+            .headers(headers.clone())
+            .form(&[
+                ("_csrf", "wrong-csrf"),
+                ("credential_id", CRED_ID),
+                ("expected_revocation_generation", "2"),
+                ("name", "forgejo-api"),
+                ("presentation", "header"),
+                ("hosts", "git.example.com"),
+                ("scheme", "token"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+        assert!(updates.lock().unwrap().is_empty());
+
+        // 2. Metadata-only edit (Bearer -> token, new host, new env_var) omits token.
+        let meta_only = client
+            .post(format!(
+                "http://{app_addr}/settings/credentials/_actions/credentials/bound/edit"
+            ))
+            .headers(headers.clone())
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("credential_id", CRED_ID),
+                ("expected_revocation_generation", "2"),
+                ("name", "forgejo-api-v2"),
+                ("presentation", "header"),
+                ("hosts", "git.example.com\napi.example.com"),
+                ("headers", "Authorization"),
+                ("scheme", "token"),
+                ("env_var", "FORGEJO_API_TOKEN"),
+                ("prefix", "fj_"),
+                ("token", ""),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(meta_only.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            meta_only
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "/settings/credentials/?message=bound-updated"
+        );
+        {
+            let recorded = updates.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].credential_id, CRED_ID);
+            assert_eq!(recorded[0].expected_revocation_generation, 2);
+            assert_eq!(recorded[0].name, "forgejo-api-v2");
+            assert_eq!(
+                recorded[0].hosts,
+                vec!["git.example.com", "api.example.com"]
+            );
+            assert_eq!(recorded[0].scheme.as_deref(), Some("token"));
+            assert_eq!(recorded[0].env_var.as_deref(), Some("FORGEJO_API_TOKEN"));
+            assert_eq!(recorded[0].prefix.as_deref(), Some("fj_"));
+            assert_eq!(recorded[0].token, None);
+        }
+
+        // 3. Edit with replacement token sends the token to upstream.
+        let rotated = client
+            .post(format!(
+                "http://{app_addr}/settings/credentials/_actions/credentials/bound/edit"
+            ))
+            .headers(headers.clone())
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("credential_id", CRED_ID),
+                ("expected_revocation_generation", "3"),
+                ("name", "forgejo-api-v2"),
+                ("presentation", "header"),
+                ("hosts", "git.example.com"),
+                ("headers", "Authorization"),
+                ("scheme", "token"),
+                ("env_var", "FORGEJO_API_TOKEN"),
+                ("token", SECRET_CANARY),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rotated.status(), StatusCode::SEE_OTHER);
+        {
+            let recorded = updates.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[1].token.as_deref(), Some(SECRET_CANARY.as_bytes()));
+        }
+
+        // 4. Local validation rejection (provider host) returns 422 in-place,
+        // retains non-secret fields, and NEVER echoes the submitted token.
+        let provider_rejected = client
+            .post(format!(
+                "http://{app_addr}/settings/credentials/_actions/credentials/bound/edit"
+            ))
+            .headers(headers.clone())
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("credential_id", CRED_ID),
+                ("expected_revocation_generation", "3"),
+                ("name", "bad-edit"),
+                ("presentation", "header"),
+                ("hosts", "api.openai.com"),
+                ("scheme", "token"),
+                ("env_var", "BAD_EDIT_VAR"),
+                ("token", SECRET_CANARY),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(provider_rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let rejected_html = provider_rejected.text().await.unwrap();
+        assert!(rejected_html.contains(&format!("id=\"credential-{CRED_ID}-edit\"")));
+        assert!(rejected_html.contains("data-dialog-auto-open"));
+        assert!(rejected_html.contains("bad-edit"));
+        assert!(rejected_html.contains("BAD_EDIT_VAR"));
+        assert!(
+            !rejected_html.contains(SECRET_CANARY),
+            "rejected edit form must never echo token"
+        );
+
+        // 5. Upstream reserved-host rejection renders specific feedback and never echoes token.
+        let reserved = client
+            .post(format!(
+                "http://{app_addr}/settings/credentials/_actions/credentials/bound/edit"
+            ))
+            .headers(headers)
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("credential_id", CRED_ID),
+                ("expected_revocation_generation", "3"),
+                ("name", "forgejo-api"),
+                ("presentation", "header"),
+                ("hosts", "reserved.example.com"),
+                ("token", SECRET_CANARY),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reserved.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let reserved_html = reserved.text().await.unwrap();
+        assert!(
+            reserved_html.contains("That hostname is reserved by Codewire and cannot be bound.")
+        );
+        assert!(
+            !reserved_html.contains(SECRET_CANARY),
+            "upstream-rejected edit form must never echo token"
+        );
+
         dash_task.abort();
         api_task.abort();
     }

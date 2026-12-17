@@ -1605,7 +1605,7 @@ fn valid_row_action(kind: &str, action: &str) -> bool {
     match kind {
         "credential" => matches!(
             action,
-            "rename" | "reconnect" | "rotate" | "replace" | "revoke" | "delete"
+            "edit" | "rename" | "reconnect" | "rotate" | "replace" | "revoke" | "delete"
         ),
         "profile" => matches!(action, "rename" | "edit" | "delete"),
         _ => false,
@@ -1644,8 +1644,10 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
     ) || requested_row_id(requested, "credential").is_some_and(|id| {
         data.credentials.iter().any(|credential| {
             credential.id == id
-                && (requested == row_action_dialog("credential", id, "rename")
-                    && credential.oauth_provider != "github"
+                && (requested == row_action_dialog("credential", id, "edit")
+                    && credential.bound_token
+                    || requested == row_action_dialog("credential", id, "rename")
+                        && credential.oauth_provider != "github"
                     || requested == row_action_dialog("credential", id, "reconnect")
                         && credential.oauth
                     || requested == row_action_dialog("credential", id, "rotate")
@@ -1716,6 +1718,7 @@ mod tests {
                 public_key_id: "public-key-1".into(),
                 api_key: false,
                 bound_token: false,
+                bound_edit: None,
                 oauth: true,
                 subscription_token: false,
                 claude_sign_in: false,
@@ -2143,6 +2146,7 @@ mod tests {
             public_key_id: "public-key-2".into(),
             api_key: false,
             bound_token: false,
+            bound_edit: None,
             oauth: false,
             subscription_token: true,
             claude_sign_in: false,

@@ -98,6 +98,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.CredentialMutationService/VerifySendblueContact", NeverKey),
     ("/codewire.v1.CredentialMutationService/AddRegistryCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/AddBoundCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/UpdateBoundCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/RenameCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/RotateApiKeyCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/GenerateSshCredential", NeverKey),

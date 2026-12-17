@@ -114,6 +114,7 @@ mod rendered {
             public_key_id: "public-key-1".into(),
             api_key: false,
             bound_token: false,
+            bound_edit: None,
             oauth: false,
             subscription_token: false,
             claude_sign_in: true,

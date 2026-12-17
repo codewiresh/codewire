@@ -131,6 +131,7 @@ class CredentialFixture:
     verify_sendblue_contact = unsupported_mutation
     add_registry_credential = unsupported_mutation
     add_bound_credential = unsupported_mutation
+    update_bound_credential = unsupported_mutation
     rename_credential = unsupported_mutation
     rotate_api_key_credential = unsupported_mutation
     generate_ssh_credential = unsupported_mutation

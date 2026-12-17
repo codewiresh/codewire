@@ -110,6 +110,9 @@ const (
 	// CredentialMutationServiceAddBoundCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's AddBoundCredential RPC.
 	CredentialMutationServiceAddBoundCredentialProcedure = "/codewire.v1.CredentialMutationService/AddBoundCredential"
+	// CredentialMutationServiceUpdateBoundCredentialProcedure is the fully-qualified name of the
+	// CredentialMutationService's UpdateBoundCredential RPC.
+	CredentialMutationServiceUpdateBoundCredentialProcedure = "/codewire.v1.CredentialMutationService/UpdateBoundCredential"
 	// CredentialMutationServiceRenameCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's RenameCredential RPC.
 	CredentialMutationServiceRenameCredentialProcedure = "/codewire.v1.CredentialMutationService/RenameCredential"
@@ -451,6 +454,11 @@ type CredentialMutationServiceClient interface {
 	// and never returned or delivered to a Sandbox; only placeholders reach the
 	// guest.
 	AddBoundCredential(context.Context, *connect.Request[v1.AddBoundCredentialRequest]) (*connect.Response[v1.AddBoundCredentialResponse], error)
+	// Update metadata (name, hosts, presentation, headers, scheme, prefix,
+	// username, env_var, optional expiry) and optionally rotate the sealed token
+	// for an existing host-bound credential while preserving its identity and
+	// access-profile bindings (#7822).
+	UpdateBoundCredential(context.Context, *connect.Request[v1.UpdateBoundCredentialRequest]) (*connect.Response[v1.UpdateBoundCredentialResponse], error)
 	RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error)
 	RotateApiKeyCredential(context.Context, *connect.Request[v1.RotateApiKeyCredentialRequest]) (*connect.Response[v1.RotateApiKeyCredentialResponse], error)
 	GenerateSshCredential(context.Context, *connect.Request[v1.GenerateSshCredentialRequest]) (*connect.Response[v1.GenerateSshCredentialResponse], error)
@@ -584,6 +592,12 @@ func NewCredentialMutationServiceClient(httpClient connect.HTTPClient, baseURL s
 			connect.WithSchema(credentialMutationServiceMethods.ByName("AddBoundCredential")),
 			connect.WithClientOptions(opts...),
 		),
+		updateBoundCredential: connect.NewClient[v1.UpdateBoundCredentialRequest, v1.UpdateBoundCredentialResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceUpdateBoundCredentialProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("UpdateBoundCredential")),
+			connect.WithClientOptions(opts...),
+		),
 		renameCredential: connect.NewClient[v1.RenameCredentialRequest, v1.RenameCredentialResponse](
 			httpClient,
 			baseURL+CredentialMutationServiceRenameCredentialProcedure,
@@ -644,6 +658,7 @@ type credentialMutationServiceClient struct {
 	verifySendblueContact                *connect.Client[v1.VerifySendblueContactRequest, v1.VerifySendblueContactResponse]
 	addRegistryCredential                *connect.Client[v1.AddRegistryCredentialRequest, v1.AddRegistryCredentialResponse]
 	addBoundCredential                   *connect.Client[v1.AddBoundCredentialRequest, v1.AddBoundCredentialResponse]
+	updateBoundCredential                *connect.Client[v1.UpdateBoundCredentialRequest, v1.UpdateBoundCredentialResponse]
 	renameCredential                     *connect.Client[v1.RenameCredentialRequest, v1.RenameCredentialResponse]
 	rotateApiKeyCredential               *connect.Client[v1.RotateApiKeyCredentialRequest, v1.RotateApiKeyCredentialResponse]
 	generateSshCredential                *connect.Client[v1.GenerateSshCredentialRequest, v1.GenerateSshCredentialResponse]
@@ -747,6 +762,11 @@ func (c *credentialMutationServiceClient) AddRegistryCredential(ctx context.Cont
 // AddBoundCredential calls codewire.v1.CredentialMutationService.AddBoundCredential.
 func (c *credentialMutationServiceClient) AddBoundCredential(ctx context.Context, req *connect.Request[v1.AddBoundCredentialRequest]) (*connect.Response[v1.AddBoundCredentialResponse], error) {
 	return c.addBoundCredential.CallUnary(ctx, req)
+}
+
+// UpdateBoundCredential calls codewire.v1.CredentialMutationService.UpdateBoundCredential.
+func (c *credentialMutationServiceClient) UpdateBoundCredential(ctx context.Context, req *connect.Request[v1.UpdateBoundCredentialRequest]) (*connect.Response[v1.UpdateBoundCredentialResponse], error) {
+	return c.updateBoundCredential.CallUnary(ctx, req)
 }
 
 // RenameCredential calls codewire.v1.CredentialMutationService.RenameCredential.
@@ -855,6 +875,11 @@ type CredentialMutationServiceHandler interface {
 	// and never returned or delivered to a Sandbox; only placeholders reach the
 	// guest.
 	AddBoundCredential(context.Context, *connect.Request[v1.AddBoundCredentialRequest]) (*connect.Response[v1.AddBoundCredentialResponse], error)
+	// Update metadata (name, hosts, presentation, headers, scheme, prefix,
+	// username, env_var, optional expiry) and optionally rotate the sealed token
+	// for an existing host-bound credential while preserving its identity and
+	// access-profile bindings (#7822).
+	UpdateBoundCredential(context.Context, *connect.Request[v1.UpdateBoundCredentialRequest]) (*connect.Response[v1.UpdateBoundCredentialResponse], error)
 	RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error)
 	RotateApiKeyCredential(context.Context, *connect.Request[v1.RotateApiKeyCredentialRequest]) (*connect.Response[v1.RotateApiKeyCredentialResponse], error)
 	GenerateSshCredential(context.Context, *connect.Request[v1.GenerateSshCredentialRequest]) (*connect.Response[v1.GenerateSshCredentialResponse], error)
@@ -984,6 +1009,12 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 		connect.WithSchema(credentialMutationServiceMethods.ByName("AddBoundCredential")),
 		connect.WithHandlerOptions(opts...),
 	)
+	credentialMutationServiceUpdateBoundCredentialHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceUpdateBoundCredentialProcedure,
+		svc.UpdateBoundCredential,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("UpdateBoundCredential")),
+		connect.WithHandlerOptions(opts...),
+	)
 	credentialMutationServiceRenameCredentialHandler := connect.NewUnaryHandler(
 		CredentialMutationServiceRenameCredentialProcedure,
 		svc.RenameCredential,
@@ -1060,6 +1091,8 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 			credentialMutationServiceAddRegistryCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddBoundCredentialProcedure:
 			credentialMutationServiceAddBoundCredentialHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceUpdateBoundCredentialProcedure:
+			credentialMutationServiceUpdateBoundCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceRenameCredentialProcedure:
 			credentialMutationServiceRenameCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceRotateApiKeyCredentialProcedure:
@@ -1155,6 +1188,10 @@ func (UnimplementedCredentialMutationServiceHandler) AddRegistryCredential(conte
 
 func (UnimplementedCredentialMutationServiceHandler) AddBoundCredential(context.Context, *connect.Request[v1.AddBoundCredentialRequest]) (*connect.Response[v1.AddBoundCredentialResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.AddBoundCredential is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) UpdateBoundCredential(context.Context, *connect.Request[v1.UpdateBoundCredentialRequest]) (*connect.Response[v1.UpdateBoundCredentialResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.UpdateBoundCredential is not implemented"))
 }
 
 func (UnimplementedCredentialMutationServiceHandler) RenameCredential(context.Context, *connect.Request[v1.RenameCredentialRequest]) (*connect.Response[v1.RenameCredentialResponse], error) {

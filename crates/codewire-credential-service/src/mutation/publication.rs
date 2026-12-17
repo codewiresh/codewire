@@ -39,6 +39,13 @@ enum Mutation {
         expected_name: String,
         name: String,
     },
+    UpdateBoundMetadata {
+        id: CredentialId,
+        revision: u64,
+        name: String,
+        binding: codewire_access::StoredBoundCredentialBinding,
+        expires_at_unix: Option<Option<u64>>,
+    },
     Revoke {
         id: CredentialId,
         revision: u64,
@@ -232,6 +239,67 @@ pub(super) async fn add_bound(
         .map_err(store_error)?;
     drop(material);
     publish(shared, scope, Mutation::Create(Box::new(prepared)))
+        .await
+        .result?
+        .ok_or(Error::PublicationUnknown)
+}
+
+pub(super) async fn update_bound_metadata(
+    shared: &Shared,
+    scope: &Scope,
+    id: CredentialId,
+    revision: u64,
+    name: String,
+    binding: codewire_access::StoredBoundCredentialBinding,
+    expires_at_unix: Option<Option<u64>>,
+) -> Result<CredentialMetadata, Error> {
+    publish(
+        shared,
+        scope,
+        Mutation::UpdateBoundMetadata {
+            id,
+            revision,
+            name,
+            binding,
+            expires_at_unix,
+        },
+    )
+    .await
+    .result?
+    .ok_or(Error::PublicationUnknown)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn update_bound_with_material(
+    shared: &Shared,
+    scope: &Scope,
+    id: CredentialId,
+    revision: u64,
+    name: String,
+    binding: codewire_access::StoredBoundCredentialBinding,
+    expires_at_unix: Option<Option<u64>>,
+    material: ProtectedValue,
+) -> Result<CredentialMetadata, Error> {
+    let expected = scope
+        .wait(shared.store.record(&scope.owner, &id))
+        .await?
+        .map_err(store_error)?;
+    if expected.metadata.revocation_generation != revision {
+        return Err(Error::StaleRevision);
+    }
+    let prepared = scope
+        .wait(shared.store.prepare_bound_update(
+            &scope.owner,
+            &expected,
+            name,
+            binding,
+            expires_at_unix,
+            &material,
+        ))
+        .await?
+        .map_err(store_error)?;
+    drop(material);
+    publish(shared, scope, Mutation::Replace(Box::new(prepared)))
         .await
         .result?
         .ok_or(Error::PublicationUnknown)
@@ -641,6 +709,26 @@ async fn apply(
         } => shared
             .store
             .rename_in(tx, &scope.owner, &id, revision, &expected_name, name)
+            .await
+            .map(|record| Some(record.metadata))
+            .map_err(store_error),
+        Mutation::UpdateBoundMetadata {
+            id,
+            revision,
+            name,
+            binding,
+            expires_at_unix,
+        } => shared
+            .store
+            .update_bound_metadata_in(
+                tx,
+                &scope.owner,
+                &id,
+                revision,
+                name,
+                binding,
+                expires_at_unix,
+            )
             .await
             .map(|record| Some(record.metadata))
             .map_err(store_error),
