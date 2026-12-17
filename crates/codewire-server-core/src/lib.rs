@@ -93,38 +93,54 @@ pub async fn serve(app: Router, addr: SocketAddr) -> anyhow::Result<()> {
     serve_with_listener(app, listener).await
 }
 
+/// Default HTTP/2 per-stream receive window (4 MiB) for all servers built
+/// through [`serve`] / [`serve_with_listener`] / [`serve_with_axum_listener`] /
+/// [`serve_with_listener_h2_keepalive`]. Hyper's default 64 KiB stream window
+/// caps high-BDP client-streaming RPCs (e.g. `FileService/UploadFile`) to
+/// ~0.46 MiB/s over trans-Atlantic RTTs (#8068). Matches the 4 MiB window
+/// already configured on `codewire-daemon` and `codewire-daemon-bridge`.
+pub const DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+
+/// Default HTTP/2 connection-level receive window (16 MiB), allowing multiple
+/// concurrent client-streaming uploads over a shared ingress-to-service HTTP/2
+/// connection without connection-level flow-control stalls (#8068).
+pub const DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
+
+fn default_auto_builder() -> hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>
+{
+    let mut builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .http2()
+        .initial_stream_window_size(DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE)
+        .initial_connection_window_size(DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE);
+    builder
+}
+
 /// [`serve`] on an already-bound listener (tests bind port 0 and read the
 /// local address back).
 ///
 /// The listener is h2c-capable (`docs/dev/CONNECT-SERVER.md`, D2):
-/// `axum::serve` drives hyper-util's auto connection
-/// builder, which sniffs the HTTP/2 prior-knowledge preface on plaintext
-/// connections, so HTTP/1.1 and cleartext HTTP/2 share every service port.
-/// This requires axum's `http2` feature, enabled in the workspace pin; the
-/// in-crate `connect_mount` integration test proves it end to end.
+/// hyper-util's auto connection builder sniffs the HTTP/2 prior-knowledge
+/// preface on plaintext connections, so HTTP/1.1 and cleartext HTTP/2 share
+/// every service port with [`DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE`] and
+/// [`DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE`].
 pub async fn serve_with_listener(
     app: Router,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("axum::serve")?;
-    Ok(())
+    serve_auto_listener(app, listener, default_auto_builder()).await
 }
 
 /// [`serve_with_listener`] on any axum listener, such as one that completes a
-/// TLS handshake before HTTP, with the same graceful shutdown.
+/// TLS handshake before HTTP, with the same graceful shutdown and HTTP/2
+/// receive window sizing.
 pub async fn serve_with_axum_listener<L>(app: Router, listener: L) -> anyhow::Result<()>
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Debug,
 {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("axum::serve")?;
-    Ok(())
+    serve_auto_listener(app, listener, default_auto_builder()).await
 }
 
 /// HTTP/2 keepalive settings for the narrowly opt-in auto-protocol server.
@@ -150,8 +166,7 @@ impl Http2KeepaliveConfig {
     fn auto_builder(
         self,
     ) -> hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor> {
-        let mut builder =
-            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+        let mut builder = default_auto_builder();
         builder
             .http2()
             .timer(hyper_util::rt::TokioTimer::new())
@@ -182,24 +197,28 @@ pub async fn serve_with_listener_h2_keepalive(
     listener: tokio::net::TcpListener,
     keepalive: Http2KeepaliveConfig,
 ) -> anyhow::Result<()> {
+    serve_auto_listener(app, listener, keepalive.auto_builder()).await
+}
+
+async fn serve_auto_listener<L>(
+    app: Router,
+    mut listener: L,
+    builder: hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>,
+) -> anyhow::Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+{
     use hyper_util::rt::TokioIo;
     use hyper_util::server::graceful::GracefulShutdown;
 
-    let builder = keepalive.auto_builder();
     let graceful = GracefulShutdown::new();
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, peer_addr) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(err) => {
-                        tracing::warn!(error = ?err, "server accept failed");
-                        continue;
-                    }
-                };
+            (stream, peer_addr) = listener.accept() => {
                 let app = app.clone();
                 let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                     let app = app.clone();
@@ -214,7 +233,7 @@ pub async fn serve_with_listener_h2_keepalive(
                 let watched = graceful.watcher().watch(connection);
                 tokio::spawn(async move {
                     if let Err(err) = watched.await {
-                        tracing::debug!(error = ?err, %peer_addr, "server connection ended");
+                        tracing::debug!(error = ?err, ?peer_addr, "server connection ended");
                     }
                 });
             }
@@ -265,5 +284,79 @@ mod keepalive_tests {
         assert_eq!(config.timeout, Duration::from_secs(20));
         assert!(builder.is_http1_available());
         assert!(builder.is_http2_available());
+    }
+
+    /// Regression test (#8068): `serve_with_listener` must advertise the
+    /// configured 4 MiB HTTP/2 initial stream window and 16 MiB connection
+    /// window on the wire (never hyper's 64 KiB default) so high-BDP
+    /// client-streaming uploads (`FileService/UploadFile`) are not capped to
+    /// ~0.46 MiB/s.
+    #[tokio::test]
+    async fn serve_with_listener_advertises_large_http2_receive_windows() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_with_listener(Router::new(), listener));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Send HTTP/2 client preface + empty client SETTINGS frame (type=0x04).
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .await
+            .unwrap();
+
+        let mut initial_stream_window: Option<u32> = None;
+        let mut conn_window: u32 = 65_535;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while initial_stream_window.is_none()
+            || conn_window < DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE
+        {
+            let mut hdr = [0u8; 9];
+            tokio::time::timeout_at(deadline, stream.read_exact(&mut hdr))
+                .await
+                .expect("timed out reading HTTP/2 frame header")
+                .unwrap();
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let frame_type = hdr[3];
+            let flags = hdr[4];
+            let stream_id = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                tokio::time::timeout_at(deadline, stream.read_exact(&mut payload))
+                    .await
+                    .expect("timed out reading HTTP/2 frame payload")
+                    .unwrap();
+            }
+            // SETTINGS frame (type=0x04, not ACK)
+            if frame_type == 0x04 && (flags & 0x01) == 0 {
+                for chunk in payload.as_chunks::<6>().0 {
+                    let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                    let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                    if id == 0x04 {
+                        // SETTINGS_INITIAL_WINDOW_SIZE
+                        initial_stream_window = Some(val);
+                    }
+                }
+            }
+            // Connection-level WINDOW_UPDATE (type=0x08, stream_id=0)
+            if frame_type == 0x08 && stream_id == 0 && payload.len() == 4 {
+                let inc =
+                    u32::from_be_bytes([payload[0] & 0x7f, payload[1], payload[2], payload[3]]);
+                conn_window = conn_window.saturating_add(inc);
+            }
+        }
+
+        assert_eq!(
+            initial_stream_window,
+            Some(DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE),
+            "server must advertise 4 MiB SETTINGS_INITIAL_WINDOW_SIZE"
+        );
+        assert_eq!(
+            conn_window, DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE,
+            "server must open a 16 MiB connection receive window"
+        );
+        drop(stream);
+        server.abort();
     }
 }
