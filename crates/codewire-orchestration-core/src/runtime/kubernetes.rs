@@ -17,8 +17,7 @@ mod suspension;
 pub(crate) mod warm_pool_cache;
 pub mod warm_pools;
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -38,7 +37,7 @@ use super::{
     RuntimeAttestation, RuntimeClaims, RuntimeDriver, RuntimeFacts, RuntimeLifecycle,
     RuntimeMember, RuntimeObservation, RuntimeObservations, RuntimePools, RuntimeProbe,
     RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeTeardown, ScaledDownRuntime,
-    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool, WantedPools,
+    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool,
     WorkspaceVolume,
 };
 #[cfg(test)]
@@ -65,8 +64,6 @@ pub struct KubernetesDriver {
     client: kube::Client,
     /// The deployment-wide half of every rendering (#3628 PR 8b).
     rendering: Arc<KubernetesRenderConfig>,
-    /// What earlier pool passes remembered, by placement.
-    pool_memory: Mutex<BTreeMap<String, warm_pools::LoopState>>,
     /// Pre-attested warm-pool member cache and short-TTL cluster metadata cache.
     warm_pool_cache: Arc<warm_pool_cache::WarmPoolCache>,
     /// Short-TTL positive-only cache for verified Pod SA TokenReview identities
@@ -105,7 +102,6 @@ impl KubernetesDriver {
             credential_service_reviewer: reviewer(PodIdentityPurpose::CredentialService),
             coordinator_reviewer: reviewer(PodIdentityPurpose::Coordinator),
             client,
-            pool_memory: Mutex::default(),
             warm_pool_cache: Arc::default(),
             attestation_cache: Arc::default(),
             network_policy_flight: Arc::default(),
@@ -177,38 +173,8 @@ impl RuntimePools for KubernetesDriver {
         confidential_hosts::count(&self.client).await
     }
 
-    async fn keep_pools(
-        &self,
-        placement: &Placement,
-        wanted: &WantedPools,
-    ) -> anyhow::Result<PoolPass> {
-        let namespace = placement.namespace.as_str();
-        // Only the leader's loop keeps pools, so passes never overlap: the
-        // memory is taken out for the pass and put back after it.
-        let mut memory = self
-            .pool_memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(namespace)
-            .unwrap_or_default();
-        let pass = match warm_pools::render(&self.rendering, namespace, wanted) {
-            Ok(rendered) => {
-                warm_pools::reconcile_once(&self.client, namespace, &rendered, &mut memory).await
-            }
-            Err(error) => Err(error),
-        };
-        self.pool_memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(namespace.to_owned(), memory);
-        pass
-    }
-
-    fn forget_pool_memory(&self) {
-        self.pool_memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+    async fn drain_legacy_pools(&self, placement: &Placement) -> anyhow::Result<PoolPass> {
+        warm_pools::drain_legacy_pools(&self.client, placement.namespace.as_str()).await
     }
 }
 
@@ -1402,6 +1368,7 @@ mod claim_readiness_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use axum::Router;

@@ -1,33 +1,25 @@
-//! One pass over the warm pools against a recorded Kubernetes API, and which
-//! shapes a release rotates (Program #2238 C2, #3572).
+//! Integration tests for [`drain_legacy_pools`] against an in-process
+//! Kubernetes API stub.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, Response, StatusCode, header};
+use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use super::*;
+use crate::sandbox::EXTENSIONS_API_VERSION;
+use crate::sandbox::client::sandbox_name_hash;
 use crate::sandbox::template::{
     CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_GVISOR,
 };
-use crate::worker_config::SandboxWorkerCfg;
-use crate::worker_config::WarmPoolConfig;
-
-/// The configuration's wanted pools as a driver configured as Dev renders
-/// them.
-fn rendered(config: &WarmPoolConfig) -> RenderedPools {
-    rendered_with(&dev_cfg(""), config)
-}
-
-/// The wanted pools as a driver with `cfg`'s rendering renders them.
-fn rendered_with(cfg: &SandboxWorkerCfg, config: &WarmPoolConfig) -> RenderedPools {
-    render(&cfg.into(), NAMESPACE, &config.wanted).unwrap()
-}
+use crate::worker_config::{SandboxWorkerCfg, WarmPoolConfig};
 
 const NAMESPACE: &str = "dev-sandboxes";
-const API: &str = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/dev-sandboxes";
 
 fn dev_cfg(shapes: &str) -> SandboxWorkerCfg {
     SandboxWorkerCfg {
@@ -48,427 +40,247 @@ fn dev_cfg(shapes: &str) -> SandboxWorkerCfg {
     }
 }
 
-/// A recorded API: canned lists, a mutable set of pool objects, and every
-/// request in order.
+fn rendered_pool() -> DesiredPool {
+    let cfg = dev_cfg("1000m/4096Mi/10Gi=2");
+    let config = WarmPoolConfig::from_cfg(&cfg, None).unwrap().unwrap();
+    render(&(&cfg).into(), NAMESPACE, &config.wanted)
+        .unwrap()
+        .pools
+        .remove(0)
+}
+
 #[derive(Default)]
 struct Cluster {
-    templates: Vec<Value>,
-    pools: Vec<Value>,
-    daemon_set: Option<Value>,
-    requests: Vec<(Method, String)>,
-    writes: Vec<(Method, String, Value)>,
+    templates: BTreeMap<String, Value>,
+    pools: BTreeMap<String, Value>,
+    sandboxes: BTreeMap<String, Value>,
+    claims: Vec<Value>,
+    requests: Vec<String>,
+    next_delete_status: Option<StatusCode>,
 }
 
-fn list(kind: &str, items: &[Value]) -> Value {
-    json!({ "apiVersion": "v1", "kind": format!("{kind}List"), "metadata": {}, "items": items })
-}
-
-fn not_found() -> Value {
-    json!({ "kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404 })
-}
-
-/// An environment's zero-replica shadow whose status a C0 controller wrote.
-fn reconciled_shadow() -> Value {
+fn list(kind: &str, items: &BTreeMap<String, Value>) -> Value {
     json!({
-        "apiVersion": "extensions.agents.x-k8s.io/v1beta1", "kind": "SandboxWarmPool",
-        "metadata": { "name": "shadow-pool-workspace-env", "namespace": NAMESPACE,
-            "uid": "shadow-uid", "generation": 1,
-            "labels": { "codewire.sh/type": "sandbox-claim-shadow" } },
-        "spec": { "replicas": 0, "sandboxTemplateRef": { "name": "workspace-env" } },
-        "status": { "replicas": 0, "readyReplicas": 0, "observedGeneration": 1 },
+        "apiVersion": "v1",
+        "kind": format!("{kind}List"),
+        "metadata": {},
+        "items": items.values().cloned().collect::<Vec<_>>(),
     })
 }
 
-fn runtime_node() -> Value {
+fn list_vec(kind: &str, items: &[Value]) -> Value {
     json!({
-        "apiVersion": "v1", "kind": "Node",
-        "metadata": { "name": "runtime-1", "labels": { "node.codewire.sh/gvisor": "true" } },
-        "spec": {},
-        "status": {
-            "allocatable": { "cpu": "32", "memory": "128Gi" },
-            "conditions": [{ "type": "Ready", "status": "True" }],
-        },
+        "apiVersion": "v1",
+        "kind": format!("{kind}List"),
+        "metadata": {},
+        "items": items,
     })
 }
 
-fn api(cluster: Arc<Mutex<Cluster>>) -> kube::Client {
-    let service = Router::new().fallback(move |request: Request<Body>| {
-        let cluster = Arc::clone(&cluster);
+fn client_for(cluster: Arc<Mutex<Cluster>>) -> kube::Client {
+    let router = Router::new().fallback(move |request: Request<Body>| {
+        let cluster = cluster.clone();
         async move {
-            let method = request.method().clone();
+            let method = request.method().to_string();
             let path = request.uri().path().to_owned();
-            let query = request.uri().query().unwrap_or_default().to_owned();
-            let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            let mut cluster = cluster.lock().unwrap();
-            cluster
-                .requests
-                .push((method.clone(), format!("{path}?{query}")));
-            let (status, body) = match (method.clone(), path.as_str()) {
-                (Method::GET, path) if path == format!("{API}/sandboxtemplates") => {
-                    (StatusCode::OK, list("SandboxTemplate", &cluster.templates))
+            let mut state = cluster.lock().unwrap();
+            state.requests.push(format!("{method} {path}"));
+
+            let (status, response) = match method.as_str() {
+                "GET" if path.ends_with("/sandboxtemplates") => {
+                    (StatusCode::OK, list("SandboxTemplate", &state.templates))
                 }
-                (Method::GET, path) if path == format!("{API}/sandboxwarmpools") => {
-                    (StatusCode::OK, list("SandboxWarmPool", &cluster.pools))
+                "GET" if path.ends_with("/sandboxwarmpools") => {
+                    (StatusCode::OK, list("SandboxWarmPool", &state.pools))
                 }
-                (
-                    Method::GET,
-                    "/apis/agents.x-k8s.io/v1beta1/namespaces/dev-sandboxes/sandboxes",
-                ) => (StatusCode::OK, list("Sandbox", &[])),
-                (Method::GET, "/api/v1/namespaces/dev-sandboxes/pods") => {
-                    (StatusCode::OK, list("Pod", &[]))
+                "GET" if path.ends_with("/sandboxes") => {
+                    (StatusCode::OK, list("Sandbox", &state.sandboxes))
                 }
-                (
-                    Method::GET,
-                    "/apis/apps/v1/namespaces/dev-sandboxes/daemonsets/cw-image-cache",
-                ) => match cluster.daemon_set.clone() {
-                    Some(daemon_set) => (StatusCode::OK, daemon_set),
-                    None => (StatusCode::NOT_FOUND, not_found()),
-                },
-                (Method::GET, "/apis/node.k8s.io/v1/runtimeclasses/gvisor") => (
-                    StatusCode::OK,
-                    json!({
-                        "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass",
-                        "metadata": { "name": "gvisor" }, "handler": "runsc",
-                        "overhead": { "podFixed": { "cpu": "250m", "memory": "130Mi" } },
-                        "scheduling": { "nodeSelector": { "node.codewire.sh/gvisor": "true" } },
-                    }),
-                ),
-                (Method::GET, "/api/v1/nodes") => (StatusCode::OK, list("Node", &[runtime_node()])),
-                (Method::POST, path) => {
-                    let mut body: Value = serde_json::from_slice(&bytes).unwrap();
-                    body["metadata"]["uid"] = json!(format!("uid-{}", cluster.writes.len()));
-                    body["metadata"]["resourceVersion"] = json!("1");
-                    cluster
-                        .writes
-                        .push((method.clone(), path.to_owned(), body.clone()));
-                    if path.ends_with("/sandboxtemplates") {
-                        cluster.templates.push(body.clone());
-                    } else if path.ends_with("/sandboxwarmpools") {
-                        cluster.pools.push(body.clone());
+                "GET" if path.ends_with("/sandboxclaims") => {
+                    (StatusCode::OK, list_vec("SandboxClaim", &state.claims))
+                }
+                "PUT" if path.contains("/sandboxwarmpools/") => {
+                    let name = path.rsplit('/').next().unwrap().to_owned();
+                    let updated: Value = serde_json::from_slice(&body).unwrap();
+                    state.pools.insert(name, updated.clone());
+                    (StatusCode::OK, updated)
+                }
+                "DELETE" => {
+                    if let Some(code) = state.next_delete_status.take() {
+                        (
+                            code,
+                            json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "code": code.as_u16(),
+                            }),
+                        )
+                    } else {
+                        let name = path.rsplit('/').next().unwrap();
+                        if path.contains("/sandboxes/") {
+                            state.sandboxes.remove(name);
+                        } else if path.contains("/sandboxwarmpools/") {
+                            state.pools.remove(name);
+                        } else if path.contains("/sandboxtemplates/") {
+                            state.templates.remove(name);
+                        }
+                        (
+                            StatusCode::OK,
+                            json!({"apiVersion": "v1", "kind": "Status", "status": "Success"}),
+                        )
                     }
-                    (StatusCode::CREATED, body)
                 }
-                (method, path) => panic!("unexpected request {method} {path}"),
+                other => panic!("unexpected request: {other} {path}"),
             };
-            Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap()
+            (status, axum::Json(response)).into_response()
         }
     });
-    kube::Client::new(service, "default")
+    kube::Client::new(
+        tower::service_fn(move |request| router.clone().oneshot(request)),
+        NAMESPACE,
+    )
 }
 
 #[tokio::test]
-async fn a_pass_creates_the_template_then_the_pool_under_the_node_cap() {
-    let cluster = Arc::new(Mutex::new(Cluster {
-        pools: vec![reconciled_shadow()],
-        ..Cluster::default()
-    }));
-    let client = api(Arc::clone(&cluster));
-    let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), None)
-        .unwrap()
-        .unwrap();
-    let mut state = LoopState::default();
+async fn empty_cluster_short_circuits_without_listing_sandboxes_or_claims() {
+    let cluster = Arc::new(Mutex::new(Cluster::default()));
+    let client = client_for(cluster.clone());
 
-    let result = reconcile_once(&client, NAMESPACE, &rendered(&config), &mut state)
-        .await
-        .unwrap();
-    assert_eq!(result, PoolPass::Wrote);
-    {
-        let cluster = cluster.lock().unwrap();
-        assert_eq!(cluster.writes.len(), 1);
-        let (_, path, body) = &cluster.writes[0];
-        assert!(!path.ends_with("/sandboxwarmpools"));
-        assert_eq!(path, &format!("{API}/sandboxtemplates"));
-        assert_eq!(
-            body["spec"],
-            rendered(&config).pools[0].objects.template["spec"]
-        );
-        let queries: Vec<&str> = cluster
-            .requests
-            .iter()
-            .map(|(_, query)| query.as_str())
-            .collect();
-        for expected in [
-            "sandboxtemplates?&labelSelector=app.kubernetes.io%2Fmanaged-by%3Dcodewire%2Ccodewire.sh%2Ftype%3Dworkspace-pool",
-            "sandboxes?&labelSelector=agents.x-k8s.io%2Fwarm-pool-sandbox",
-            "sandboxes?&labelSelector=agents.x-k8s.io%2Flaunch-type%3Dwarm",
-            "/api/v1/nodes?&labelSelector=node.codewire.sh%2Fgvisor%3Dtrue",
-        ] {
-            assert!(
-                queries.iter().any(|query| query.ends_with(expected)),
-                "missing request {expected}: {queries:?}"
-            );
-        }
-        assert!(
-            !queries.iter().any(|query| query.contains("daemonsets")),
-            "a disabled image cache is warm without a read"
-        );
-        assert!(
-            !queries.iter().any(|query| query.contains("sandboxclaims")),
-            "claims are read only to remove an unconfigured pool"
-        );
-    }
-
-    // The template is live: the pool follows at the configured count, which
-    // fits a quarter of a 32-CPU node.
-    let result = reconcile_once(&client, NAMESPACE, &rendered(&config), &mut state)
-        .await
-        .unwrap();
-    assert_eq!(result, PoolPass::Wrote);
-    let cluster = cluster.lock().unwrap();
-    assert_eq!(cluster.writes.len(), 2);
-    let (_, path, body) = &cluster.writes[1];
-    assert_eq!(path, &format!("{API}/sandboxwarmpools"));
-    assert_eq!(body["spec"]["replicas"], 2);
-    assert_eq!(body["spec"]["updateStrategy"]["type"], "Recreate");
-}
-
-#[tokio::test]
-async fn the_configured_percentage_controls_how_many_members_the_reconciler_creates() {
-    // Each member reserves just over 17 GiB including DinD and VM overhead.
-    // A 128 GiB node admits one under 25%, and all three under 50%.
-    for (percent, expected) in [("", 1), ("50", 3)] {
-        let cluster = Arc::new(Mutex::new(Cluster {
-            pools: vec![reconciled_shadow()],
-            ..Cluster::default()
-        }));
-        let client = api(Arc::clone(&cluster));
-        let mut cfg = dev_cfg("2000m/16384Mi/80Gi=3");
-        cfg.warm_pool_max_node_percent = percent.into();
-        let config = WarmPoolConfig::from_cfg(&cfg, None).unwrap().unwrap();
-        let mut state = LoopState::default();
-        for _ in 0..2 {
-            assert_eq!(
-                reconcile_once(&client, NAMESPACE, &rendered(&config), &mut state)
-                    .await
-                    .unwrap(),
-                PoolPass::Wrote
-            );
-        }
-        let cluster = cluster.lock().unwrap();
-        let (_, path, pool) = &cluster.writes[1];
-        assert_eq!(path, &format!("{API}/sandboxwarmpools"));
-        assert_eq!(pool["spec"]["replicas"], expected, "percentage {percent:?}");
-    }
-}
-
-#[tokio::test]
-async fn an_enabled_image_cache_without_its_daemon_set_writes_nothing() {
-    let cluster = Arc::new(Mutex::new(Cluster {
-        pools: vec![reconciled_shadow()],
-        ..Cluster::default()
-    }));
-    let client = api(Arc::clone(&cluster));
-    let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), Some(NAMESPACE.into()))
-        .unwrap()
-        .unwrap();
-    let mut state = LoopState::default();
-    let result = reconcile_once(&client, NAMESPACE, &rendered(&config), &mut state)
-        .await
-        .unwrap();
+    let result = drain_legacy_pools(&client, NAMESPACE).await.unwrap();
     assert_eq!(result, PoolPass::Unchanged);
-    let cluster = cluster.lock().unwrap();
-    assert!(cluster.writes.is_empty());
-    assert!(
-        cluster
-            .requests
-            .iter()
-            .all(|(method, _)| method == Method::GET),
-        "a cold cache only reads"
-    );
-}
 
-/// Review H1: on the pinned controller, which writes no pool
-/// `status.observedGeneration`, a configured reconciler reads and holds: it
-/// writes no template, pool or member.
-#[tokio::test]
-async fn pools_are_held_until_the_controller_shows_claim_safety() {
-    let mut legacy_shadow = reconciled_shadow();
-    legacy_shadow["status"] = json!({ "replicas": 0, "readyReplicas": 0 });
-    let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), None)
-        .unwrap()
-        .unwrap();
-    let mut empty_pool = rendered(&config).pools[0].objects.pool.clone();
-    empty_pool["spec"]["replicas"] = json!(0);
-    for pools in [vec![legacy_shadow], vec![empty_pool]] {
-        let cluster = Arc::new(Mutex::new(Cluster {
-            pools,
-            ..Cluster::default()
-        }));
-        let client = api(Arc::clone(&cluster));
-        let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), None)
-            .unwrap()
-            .unwrap();
-        let mut state = LoopState::default();
-        let result = reconcile_once(&client, NAMESPACE, &rendered(&config), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(result, PoolPass::Held);
-        let cluster = cluster.lock().unwrap();
-        assert!(cluster.writes.is_empty());
-        assert_eq!(
-            cluster.requests.len(),
-            1,
-            "only the pool list is read: {:?}",
-            cluster.requests
-        );
-    }
-}
-
-/// A cluster with no SandboxWarmPool at all has no pool on which a capable
-/// controller could show itself, so the held reconciler bootstraps one: the
-/// first pool's template, then that pool with zero members. Once a pool
-/// exists it holds again, reading only the pool list, until the controller
-/// observes it.
-#[tokio::test]
-async fn a_held_cluster_without_pools_bootstraps_one_empty_pool() {
-    let cluster = Arc::new(Mutex::new(Cluster::default()));
-    let client = api(Arc::clone(&cluster));
-    let config =
-        WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2,2000m/8192Mi/10Gi=2"), None)
-            .unwrap()
-            .unwrap();
-    let mut state = LoopState::default();
-
-    for pass in 0..3 {
-        let result = reconcile_once(&client, NAMESPACE, &rendered(&config), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(result, PoolPass::Held, "pass {pass}");
-    }
-    let cluster = cluster.lock().unwrap();
-    let writes: Vec<(&str, &Value)> = cluster
-        .writes
-        .iter()
-        .map(|(_, path, body)| (path.as_str(), body))
-        .collect();
-    assert_eq!(writes.len(), 2, "{writes:?}");
-    assert_eq!(writes[0].0, format!("{API}/sandboxtemplates"));
+    let requests = &cluster.lock().unwrap().requests;
     assert_eq!(
-        writes[0].1["spec"],
-        rendered(&config).pools[0].objects.template["spec"]
+        requests.len(),
+        2,
+        "only pools + templates listed: {requests:?}"
     );
-    assert_eq!(writes[1].0, format!("{API}/sandboxwarmpools"));
-    assert_eq!(
-        writes[1].1["metadata"]["name"],
-        rendered(&config).pools[0].objects.name
-    );
-    assert_eq!(writes[1].1["spec"]["replicas"], 0);
-    // The third pass found the empty pool and only read the pool list.
-    let (_, last) = cluster.requests.last().unwrap();
     assert!(
-        last.ends_with("/sandboxwarmpools?"),
-        "{:?}",
-        cluster.requests
-    );
-}
-
-/// An enabled image cache that is not warm keeps the bootstrap from creating
-/// a template, as it keeps every template change.
-#[tokio::test]
-async fn a_cold_image_cache_blocks_the_bootstrap() {
-    let cluster = Arc::new(Mutex::new(Cluster::default()));
-    let client = api(Arc::clone(&cluster));
-    let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), Some(NAMESPACE.into()))
-        .unwrap()
-        .unwrap();
-    let mut state = LoopState::default();
-    let result = reconcile_once(&client, NAMESPACE, &rendered(&config), &mut state)
-        .await
-        .unwrap();
-    assert_eq!(result, PoolPass::Held);
-    let cluster = cluster.lock().unwrap();
-    assert!(cluster.writes.is_empty());
-    assert!(
-        cluster
-            .requests
+        requests
             .iter()
-            .all(|(method, _)| method == Method::GET)
+            .all(|r| r.contains("/sandboxwarmpools") || r.contains("/sandboxtemplates")),
+        "unexpected API calls on empty cluster: {requests:?}"
     );
 }
 
-/// The driver remembers each placement's passes apart, and forgets them all
-/// when told to.
 #[tokio::test]
-async fn the_driver_remembers_passes_by_placement_until_told_to_forget() {
-    use crate::runtime::RuntimePools;
-    use crate::runtime::kubernetes::KubernetesDriver;
+async fn drain_scales_to_zero_deletes_unclaimed_members_then_pool_and_template() {
+    let pool = rendered_pool();
+    let name = pool.objects.name.clone();
+    let hash = sandbox_name_hash(&name);
+
+    let mut live_template = pool.objects.template.clone();
+    live_template["metadata"]["uid"] = json!("tmpl-uid");
+    live_template["metadata"]["resourceVersion"] = json!("10");
+
+    let mut live_pool = pool.objects.pool.clone();
+    live_pool["metadata"]["uid"] = json!("pool-uid");
+    live_pool["metadata"]["resourceVersion"] = json!("20");
+    live_pool["spec"]["replicas"] = json!(1);
+
+    let member = json!({
+        "apiVersion": "agents.x-k8s.io/v1beta1",
+        "kind": "Sandbox",
+        "metadata": {
+            "name": format!("{name}-abcde"),
+            "namespace": NAMESPACE,
+            "uid": "member-uid",
+            "resourceVersion": "30",
+            "labels": { MEMBER_POOL_LABEL: hash },
+            "ownerReferences": [{
+                "apiVersion": EXTENSIONS_API_VERSION,
+                "kind": "SandboxWarmPool",
+                "name": name,
+                "uid": "pool-uid",
+                "controller": true,
+            }],
+        },
+    });
+    let claim = json!({
+        "apiVersion": EXTENSIONS_API_VERSION,
+        "kind": "SandboxClaim",
+        "metadata": { "name": "sandbox-legacy-1", "namespace": NAMESPACE },
+        "spec": { "warmPoolRef": { "name": name } },
+    });
 
     let cluster = Arc::new(Mutex::new(Cluster {
-        pools: vec![reconciled_shadow()],
-        ..Cluster::default()
+        templates: BTreeMap::from([(name.clone(), live_template)]),
+        pools: BTreeMap::from([(name.clone(), live_pool)]),
+        sandboxes: BTreeMap::from([(format!("{name}-abcde"), member)]),
+        claims: vec![claim],
+        ..Default::default()
     }));
-    let driver = KubernetesDriver::new(api(Arc::clone(&cluster)), (&dev_cfg("")).into());
-    let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), None)
-        .unwrap()
-        .unwrap();
-    let placement = crate::runtime::Placement::new(NAMESPACE);
+    let client = client_for(cluster.clone());
+
+    // Pass 1: scales replicas to 0.
     assert_eq!(
-        driver.keep_pools(&placement, &config.wanted).await.unwrap(),
+        drain_legacy_pools(&client, NAMESPACE).await.unwrap(),
         PoolPass::Wrote
     );
-    {
-        let memory = driver.pool_memory.lock().unwrap();
-        assert_eq!(memory.keys().collect::<Vec<_>>(), [NAMESPACE]);
-        assert_eq!(memory[NAMESPACE].capable, Some(true));
-        assert!(memory[NAMESPACE].budget.is_some());
-    }
-    driver.forget_pool_memory();
-    assert!(driver.pool_memory.lock().unwrap().is_empty());
+    assert_eq!(cluster.lock().unwrap().pools[&name]["spec"]["replicas"], 0);
+    assert_eq!(cluster.lock().unwrap().sandboxes.len(), 1);
+
+    // Pass 2: deletes the unclaimed member.
+    assert_eq!(
+        drain_legacy_pools(&client, NAMESPACE).await.unwrap(),
+        PoolPass::Wrote
+    );
+    assert!(cluster.lock().unwrap().sandboxes.is_empty());
+    assert!(cluster.lock().unwrap().pools.contains_key(&name));
+
+    // Pass 3: SandboxClaim still references pool -> nothing removed.
+    assert_eq!(
+        drain_legacy_pools(&client, NAMESPACE).await.unwrap(),
+        PoolPass::Unchanged
+    );
+    assert!(cluster.lock().unwrap().pools.contains_key(&name));
+    assert!(cluster.lock().unwrap().templates.contains_key(&name));
+
+    // Pass 4: claim gone -> deletes pool and template.
+    cluster.lock().unwrap().claims.clear();
+    assert_eq!(
+        drain_legacy_pools(&client, NAMESPACE).await.unwrap(),
+        PoolPass::Wrote
+    );
+    assert!(cluster.lock().unwrap().pools.is_empty());
+    assert!(cluster.lock().unwrap().templates.is_empty());
+
+    // Pass 5: cluster drained -> Unchanged.
+    assert_eq!(
+        drain_legacy_pools(&client, NAMESPACE).await.unwrap(),
+        PoolPass::Unchanged
+    );
 }
 
-/// Every pool metric a pass records keeps its name and labels (#3628).
-#[test]
-fn pool_metric_names_and_labels_are_unchanged() {
-    use prometheus::core::Collector;
+#[tokio::test]
+async fn drain_maps_409_to_conflict_and_404_delete_to_wrote() {
+    let pool = rendered_pool();
+    let name = pool.objects.name.clone();
 
-    let named = |collector: &dyn Collector| {
-        let desc = collector.desc()[0];
-        (desc.fq_name.clone(), desc.variable_labels.clone())
-    };
-    let expected = |name: &str, labels: &[&str]| {
-        (
-            name.to_string(),
-            labels
-                .iter()
-                .map(|label| label.to_string())
-                .collect::<Vec<_>>(),
-        )
-    };
+    let mut live_pool = pool.objects.pool.clone();
+    live_pool["metadata"]["uid"] = json!("pool-uid");
+    live_pool["metadata"]["resourceVersion"] = json!("20");
+    live_pool["spec"]["replicas"] = json!(0);
+
+    let cluster = Arc::new(Mutex::new(Cluster {
+        pools: BTreeMap::from([(name.clone(), live_pool)]),
+        next_delete_status: Some(StatusCode::CONFLICT),
+        ..Default::default()
+    }));
+    let client = client_for(cluster.clone());
+
     assert_eq!(
-        named(members_metric()),
-        expected("codewire_warm_pool_members", &["shape", "state"])
+        drain_legacy_pools(&client, NAMESPACE).await.unwrap(),
+        PoolPass::Conflict
     );
+
+    cluster.lock().unwrap().next_delete_status = Some(StatusCode::NOT_FOUND);
     assert_eq!(
-        named(template_current_metric()),
-        expected("codewire_warm_pool_template_current", &["shape"])
-    );
-    assert_eq!(
-        named(cache_warm_metric()),
-        expected("codewire_warm_pool_image_cache_warm", &[])
-    );
-    assert_eq!(
-        named(controller_ready_metric()),
-        expected("codewire_warm_pool_controller_ready", &[])
-    );
-    assert_eq!(
-        named(refills_metric()),
-        expected("codewire_warm_pool_refills_total", &["shape"])
-    );
-    assert_eq!(
-        named(adoptions_metric()),
-        expected("codewire_warm_pool_adoptions_total", &["shape"])
-    );
-    assert_eq!(
-        named(member_deletions_metric()),
-        expected(
-            "codewire_warm_pool_member_deletions_total",
-            &["shape", "reason"]
-        )
+        drain_legacy_pools(&client, NAMESPACE).await.unwrap(),
+        PoolPass::Wrote
     );
 }

@@ -235,9 +235,6 @@ pub struct WantedPools {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolPass {
     Unchanged,
-    /// What runs the pools shows no claim safety, so nothing was written
-    /// beyond a first empty pool.
-    Held,
     Wrote,
     /// Something changed after it was read; the next pass plans again.
     Conflict,
@@ -246,19 +243,10 @@ pub enum PoolPass {
 /// Warm capacity held ahead of any environment.
 #[async_trait]
 pub trait RuntimePools: Send + Sync {
-    /// One pass toward `wanted`: keep each wanted pool at this replica's
-    /// rendering and within the node cap, replace stale unclaimed members,
-    /// and drain and remove pools nothing wants or claims any more. Run by one
-    /// replica at a time.
-    async fn keep_pools(
-        &self,
-        placement: &Placement,
-        wanted: &WantedPools,
-    ) -> anyhow::Result<PoolPass>;
-
-    /// Forget what earlier passes remembered at every placement, as a replica
-    /// that stops keeping the pools must.
-    fn forget_pool_memory(&self);
+    /// Drain and remove any leftover legacy `SandboxWarmPool` and
+    /// `SandboxTemplate` objects at `placement` once no `SandboxClaim` or
+    /// `Sandbox` still references them. Run by one replica at a time.
+    async fn drain_legacy_pools(&self, placement: &Placement) -> anyhow::Result<PoolPass>;
 
     /// Whether the observed runtime was born of `pool` exactly as wanted: the
     /// claim names the pool, the runtime is the pool's rendering, and the

@@ -8,8 +8,8 @@
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 
-use super::template::{SANDBOX_SERVICE_ACCOUNT, render_sandbox_shadow_pool};
-use super::{EXTENSIONS_API_VERSION, LABEL_TYPE, shadow_warm_pool_name};
+use super::template::SANDBOX_SERVICE_ACCOUNT;
+use super::{EXTENSIONS_API_VERSION, LABEL_TYPE};
 
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGED_BY_CODEWIRE: &str = "codewire";
@@ -426,48 +426,6 @@ pub fn render_direct_clearing_objects(
     })
 }
 
-/// The zero-replica shadow pool a claim needs for `kind` + `snapshot_id`.
-pub fn render_clearing_pool_for(kind: CaptureKind, namespace: &str, snapshot_id: &str) -> Value {
-    let template = clearing_capture_name(kind, snapshot_id);
-    let mut pool = render_sandbox_shadow_pool(
-        namespace,
-        &shadow_warm_pool_name(&template),
-        &template,
-        snapshot_id,
-    );
-    pool["metadata"]["labels"][LABEL_TYPE] = CLEARING_TYPE.into();
-    pool["metadata"]["labels"][LABEL_SNAPSHOT_ID] = snapshot_id.into();
-    pool
-}
-
-/// The zero-replica shadow pool a claim needs. It holds no members, so nothing
-/// can adopt from it. The pool's identity label names the snapshot, which no
-/// environment's selector ever matches.
-pub fn render_clearing_pool(namespace: &str, snapshot_id: &str) -> Value {
-    render_clearing_pool_for(CaptureKind::Snapshot, namespace, snapshot_id)
-}
-
-pub fn render_clearing_claim_for(kind: CaptureKind, namespace: &str, snapshot_id: &str) -> Value {
-    let template = clearing_capture_name(kind, snapshot_id);
-    json!({
-        "apiVersion": EXTENSIONS_API_VERSION,
-        "kind": "SandboxClaim",
-        "metadata": {
-            "name": template,
-            "namespace": namespace,
-            "labels": {
-                LABEL_TYPE: CLEARING_TYPE,
-                LABEL_SNAPSHOT_ID: snapshot_id,
-            },
-        },
-        "spec": { "warmPoolRef": { "name": shadow_warm_pool_name(&template) } },
-    })
-}
-
-pub fn render_clearing_claim(namespace: &str, snapshot_id: &str) -> Value {
-    render_clearing_claim_for(CaptureKind::Snapshot, namespace, snapshot_id)
-}
-
 /// A Kubernetes quantity in bytes, for the binary and plain forms a volume's
 /// size takes.
 pub fn quantity_bytes(quantity: &str) -> Option<i64> {
@@ -490,6 +448,7 @@ pub fn quantity_bytes(quantity: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::shadow_warm_pool_name;
 
     const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
@@ -566,36 +525,14 @@ mod tests {
     #[test]
     fn no_clearing_object_carries_an_environment_or_organization_label_of_the_source() {
         let template = render_clearing_template("dev-sandboxes", &opts());
-        let claim = render_clearing_claim("dev-sandboxes", ID);
         for object in [
             &template["metadata"]["labels"],
             &template["spec"]["podTemplate"]["metadata"]["labels"],
-            &claim["metadata"]["labels"],
         ] {
             assert!(object.get(super::super::LABEL_ENV_ID).is_none());
             assert!(object.get(super::super::LABEL_ORG_ID).is_none());
             assert_eq!(object[LABEL_SNAPSHOT_ID], ID);
         }
-    }
-
-    #[test]
-    fn the_shadow_pool_holds_no_member_and_names_only_its_template() {
-        let pool = render_clearing_pool("dev-sandboxes", ID);
-        assert_eq!(pool["spec"]["replicas"], 0);
-        assert_eq!(
-            pool["spec"]["sandboxTemplateRef"]["name"],
-            clearing_name(ID)
-        );
-        assert_eq!(
-            pool["metadata"]["name"],
-            shadow_warm_pool_name(&clearing_name(ID))
-        );
-        let claim = render_clearing_claim("dev-sandboxes", ID);
-        assert_eq!(
-            claim["spec"]["warmPoolRef"]["name"],
-            pool["metadata"]["name"]
-        );
-        assert!(claim["spec"].get("env").is_none());
     }
 
     #[test]
@@ -768,10 +705,6 @@ mod tests {
         assert_eq!(
             template["spec"]["volumeClaimTemplates"][0]["spec"]["dataSource"]["name"],
             raw_capture_name(CaptureKind::Checkpoint, ID)
-        );
-        assert_eq!(
-            render_clearing_claim_for(CaptureKind::Checkpoint, "dev-sandboxes", ID)["metadata"]["name"],
-            clearing_capture_name(CaptureKind::Checkpoint, ID)
         );
 
         let template = render_clearing_template(

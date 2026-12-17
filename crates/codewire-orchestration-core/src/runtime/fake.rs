@@ -17,7 +17,7 @@ use super::{
     ResizeState, RuntimeAccess, RuntimeClaims, RuntimeExec, RuntimeLifecycle, RuntimeMember,
     RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeStream,
     RuntimeTeardown, ScaledDownRuntime, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef,
-    WantedPool, WantedPools,
+    WantedPool,
 };
 use super::{
     Isolation, MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts, RuntimeAttestation,
@@ -82,8 +82,6 @@ pub struct FakeRuntimeDriver {
     pub confidential_hosts: Mutex<Option<u32>>,
     /// Each pool pass's answer, in order; an error is its message.
     pub pool_passes: Mutex<VecDeque<Result<PoolPass, String>>>,
-    /// How many times pool memory was forgotten.
-    pub pool_memory_forgotten: Mutex<usize>,
     /// Each environment whose broker policy was applied again, in order.
     pub reapplied: Mutex<Vec<String>>,
     /// Environments whose re-apply fails.
@@ -145,11 +143,7 @@ impl RuntimePools for FakeRuntimeDriver {
         *self.confidential_hosts.lock().unwrap()
     }
 
-    async fn keep_pools(
-        &self,
-        placement: &Placement,
-        _wanted: &WantedPools,
-    ) -> anyhow::Result<PoolPass> {
+    async fn drain_legacy_pools(&self, placement: &Placement) -> anyhow::Result<PoolPass> {
         self.placements.lock().unwrap().push(placement.clone());
         self.pool_passes
             .lock()
@@ -157,10 +151,6 @@ impl RuntimePools for FakeRuntimeDriver {
             .pop_front()
             .expect("the test scripts every pool pass")
             .map_err(anyhow::Error::msg)
-    }
-
-    fn forget_pool_memory(&self) {
-        *self.pool_memory_forgotten.lock().unwrap() += 1;
     }
 }
 

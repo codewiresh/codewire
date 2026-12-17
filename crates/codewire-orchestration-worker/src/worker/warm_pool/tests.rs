@@ -2,8 +2,8 @@
 //! #3572).
 
 use super::*;
-use crate::runtime::Placement;
 use crate::runtime::kubernetes::warm_pools::{render, runtime_classes};
+use crate::runtime::{Placement, WantedPools};
 use crate::sandbox::template::{
     CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_CONFIDENTIAL,
     RUNTIME_PROFILE_GVISOR,
@@ -176,16 +176,12 @@ fn an_invalid_configuration_drains_and_none_is_inert() {
     }
 }
 
-/// Only the leader asks the driver for a pass, one per tick at its placement.
-/// Every tick a replica is not the leader, it has the driver forget what
-/// earlier passes remembered, so a later leader starts afresh.
+/// Only the leader asks the driver for a legacy drain pass at its placement.
 #[tokio::test]
-async fn only_the_leader_keeps_pools_and_every_other_tick_forgets() {
+async fn only_the_leader_drains_legacy_pools() {
     use crate::runtime::fake::FakeRuntimeDriver;
 
-    let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), None)
-        .unwrap()
-        .unwrap();
+    let placement = Placement::new(NAMESPACE);
     let runtime = FakeRuntimeDriver::default();
     runtime.pool_passes.lock().unwrap().extend([
         Ok(PoolPass::Wrote),
@@ -193,54 +189,23 @@ async fn only_the_leader_keeps_pools_and_every_other_tick_forgets() {
         Ok(PoolPass::Conflict),
     ]);
     for _ in 0..3 {
-        assert_eq!(tick(&runtime, &config, false).await, None);
+        assert_eq!(drain_legacy_tick(&runtime, &placement, false).await, None);
     }
-    assert_eq!(*runtime.pool_memory_forgotten.lock().unwrap(), 3);
     assert!(runtime.placements.lock().unwrap().is_empty());
 
-    assert_eq!(tick(&runtime, &config, true).await, Some(PassResult::Wrote));
-    assert_eq!(tick(&runtime, &config, true).await, Some(PassResult::Error));
     assert_eq!(
-        tick(&runtime, &config, true).await,
+        drain_legacy_tick(&runtime, &placement, true).await,
+        Some(PassResult::Wrote)
+    );
+    assert_eq!(
+        drain_legacy_tick(&runtime, &placement, true).await,
+        Some(PassResult::Error)
+    );
+    assert_eq!(
+        drain_legacy_tick(&runtime, &placement, true).await,
         Some(PassResult::Conflict)
     );
-    assert_eq!(*runtime.pool_memory_forgotten.lock().unwrap(), 3);
-    // Each pass checks the namespace, then keeps the pools there.
-    assert_eq!(
-        *runtime.placements.lock().unwrap(),
-        vec![Placement::new(NAMESPACE); 6]
-    );
-}
-
-/// A Sandbox namespace the cluster's Sandbox policies don't select (missing
-/// its labels) gets no pool member: the pass ends as an error and writes
-/// nothing.
-#[tokio::test]
-async fn no_pool_member_is_kept_in_a_namespace_the_sandbox_policies_dont_select() {
-    use crate::runtime::fake::FakeRuntimeDriver;
-
-    let config = WarmPoolConfig::from_cfg(&dev_cfg("1000m/4096Mi/10Gi=2"), None)
-        .unwrap()
-        .unwrap();
-    let runtime = FakeRuntimeDriver::default();
-    *runtime.placement_error.lock().unwrap() =
-        Some("sandbox namespace lacks codewire.sh/resource-type=sandbox".into());
-    runtime
-        .pool_passes
-        .lock()
-        .unwrap()
-        .push_back(Ok(PoolPass::Wrote));
-
-    assert_eq!(tick(&runtime, &config, true).await, Some(PassResult::Error));
-    assert!(
-        runtime.placements.lock().unwrap().is_empty(),
-        "a pool was kept"
-    );
-    assert_eq!(
-        runtime.pool_passes.lock().unwrap().len(),
-        1,
-        "keep_pools ran"
-    );
+    assert_eq!(*runtime.placements.lock().unwrap(), vec![placement; 3]);
 }
 
 /// The loop's own metrics keep their names and labels (#3628).

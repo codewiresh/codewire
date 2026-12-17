@@ -1,9 +1,8 @@
 //! Warm-pool reconciler decisions (Program #2238 C2).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Node, Taint, Toleration};
+use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::jiff::Timestamp;
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
@@ -97,657 +96,133 @@ fn member(pool: &DesiredPool, pool_uid: &str, name: &str, template: &Value) -> V
     })
 }
 
-struct Fixture {
-    desired: Vec<DesiredPool>,
-    allowed: Vec<i32>,
-    templates: BTreeMap<String, DynamicObject>,
-    pools: BTreeMap<String, DynamicObject>,
-    members: Vec<DynamicObject>,
-    member_pods: BTreeMap<String, Placement>,
-    nodes: BTreeMap<String, Node>,
-    referenced: Option<BTreeSet<String>>,
-    template_users: Option<BTreeSet<String>>,
-    cache_warm: bool,
-    rotation: Option<(String, Duration)>,
-}
-
-impl Fixture {
-    fn empty() -> Self {
-        let desired = desired();
-        Self {
-            allowed: desired.iter().map(|pool| pool.configured.members).collect(),
-            desired,
-            templates: BTreeMap::new(),
-            pools: BTreeMap::new(),
-            members: Vec::new(),
-            member_pods: BTreeMap::new(),
-            nodes: BTreeMap::from([
-                (
-                    "runtime-1".to_owned(),
-                    node("runtime-1", "32", "128Gi", true, false),
-                ),
-                (
-                    "runtime-2".to_owned(),
-                    node("runtime-2", "32", "128Gi", true, true),
-                ),
-            ]),
-            referenced: None,
-            template_users: None,
-            cache_warm: true,
-            rotation: None,
-        }
-    }
-
-    /// Both pools current, full and ready.
-    fn settled() -> Self {
-        let mut fixture = Self::empty();
-        for (index, pool) in fixture.desired.clone().iter().enumerate() {
-            let name = pool.objects.name.clone();
-            fixture.templates.insert(
-                name.clone(),
-                live(&pool.objects.template, &format!("template-{index}")),
-            );
-            fixture
-                .pools
-                .insert(name, live_pool(pool, &format!("pool-{index}"), 2, 2));
-        }
-        fixture
-    }
-
-    /// Place a member's Pod on `node` with no tolerations.
-    fn place(&mut self, pod: &str, node: &str) {
-        self.member_pods.insert(
-            pod.to_owned(),
-            Placement {
-                node: node.to_owned(),
-                tolerations: Vec::new(),
-            },
-        );
-    }
-
-    fn plan(&self) -> Plan {
-        plan(&Observed {
-            desired: &self.desired,
-            allowed_members: &self.allowed,
-            templates: &self.templates,
-            pools: &self.pools,
-            members: &self.members,
-            member_pods: &self.member_pods,
-            nodes: &self.nodes,
-            referenced_pools: self.referenced.as_ref(),
-            template_users: self.template_users.as_ref(),
-            cache_warm: self.cache_warm,
-            rotation: self
-                .rotation
-                .as_ref()
-                .map(|(name, elapsed)| (name.as_str(), *elapsed)),
-            now: Timestamp::from_second(NOW).unwrap(),
-        })
-    }
-}
-
-fn names(writes: &[Write]) -> Vec<String> {
-    writes
-        .iter()
-        .map(|write| match write {
-            Write::CreateTemplate { name, .. } => format!("create-template {name}"),
-            Write::ReplaceTemplate { name, .. } => format!("replace-template {name}"),
-            Write::CreatePool { name, .. } => format!("create-pool {name}"),
-            Write::ReplacePool { name, .. } => format!("replace-pool {name}"),
-            Write::DeleteMember { name, reason, .. } => {
-                format!("delete-member {name} {}", reason.as_str())
-            }
-            Write::DeletePool { name, .. } => format!("delete-pool {name}"),
-            Write::DeleteTemplate { name, .. } => format!("delete-template {name}"),
-        })
-        .collect()
-}
-
 #[test]
-fn a_fresh_cluster_creates_one_template_per_pass_then_its_pool() {
-    let mut fixture = Fixture::empty();
-    let [small, large] = [fixture.desired[0].clone(), fixture.desired[1].clone()];
-    let first = fixture.plan();
-    assert_eq!(
-        names(&first.writes),
-        [format!("create-template {}", small.objects.name)]
-    );
-    assert_eq!(
-        first.started_rotation.as_deref(),
-        Some(small.objects.name.as_str())
-    );
-    match &first.writes[0] {
-        Write::CreateTemplate { body, .. } => assert_eq!(body, &small.objects.template),
-        other => panic!("unexpected {other:?}"),
-    }
-    assert!(!first.reports[&small.label()].blocked_by_cache);
-    assert!(first.reports[&large.label()].blocked_by_rotation);
+fn legacy_drain_scales_to_zero_deletes_members_and_waits_for_claims_and_template_users() {
+    let pool_spec = &desired()[0];
+    let name = pool_spec.objects.name.clone();
+    let template = live(&pool_spec.objects.template, "tmpl-uid");
+    let pool_nonzero = live_pool(pool_spec, "pool-uid", 2, 2);
+    let m1 = object(member(
+        pool_spec,
+        "pool-uid",
+        "member-1",
+        &pool_spec.objects.template,
+    ));
+    let m2 = object(member(
+        pool_spec,
+        "pool-uid",
+        "member-2",
+        &pool_spec.objects.template,
+    ));
 
-    // The template exists; its pool follows, and the other shape still waits
-    // for this one to refill.
-    fixture.templates.insert(
-        small.objects.name.clone(),
-        live(&small.objects.template, "template-0"),
-    );
-    fixture.rotation = Some((small.objects.name.clone(), Duration::from_secs(30)));
-    let second = fixture.plan();
-    assert_eq!(
-        names(&second.writes),
-        [format!("create-pool {}", small.objects.name)]
-    );
-    match &second.writes[0] {
-        Write::CreatePool { body, .. } => {
-            assert_eq!(body["spec"]["replicas"], 2);
-            assert_eq!(body["spec"]["updateStrategy"]["type"], "Recreate");
-            assert_eq!(
-                body["metadata"]["annotations"][POOL_REVISION_ANNOTATION],
-                small.objects.revision.as_str()
-            );
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    assert!(second.reports[&large.label()].blocked_by_rotation);
-    assert!(!second.rotation_settled);
+    let templates = BTreeMap::from([(name.clone(), template.clone())]);
+    let pools_nonzero = BTreeMap::from([(name.clone(), pool_nonzero)]);
+    let no_claims = BTreeSet::new();
+    let no_users = BTreeSet::new();
 
-    // Refilled: the next shape rotates and the remembered rotation settles.
-    fixture.pools.insert(
-        small.objects.name.clone(),
-        live_pool(&small, "pool-0", 2, 2),
+    // Step 1: non-zero replicas -> scale to zero before deleting members or removing pool/template.
+    let writes = plan_legacy_drain(
+        &templates,
+        &pools_nonzero,
+        &[m1.clone(), m2.clone()],
+        &no_claims,
+        &no_users,
     );
-    let third = fixture.plan();
-    assert_eq!(
-        names(&third.writes),
-        [format!("create-template {}", large.objects.name)]
-    );
-    assert!(third.rotation_settled);
-}
-
-#[test]
-fn a_cold_image_cache_blocks_every_template_change() {
-    let mut fixture = Fixture::empty();
-    fixture.cache_warm = false;
-    let plan = fixture.plan();
-    assert!(plan.writes.is_empty());
-    assert!(plan.started_rotation.is_none());
-    assert!(plan.reports.values().all(|report| report.blocked_by_cache));
-
-    // A stale template is not replaced either, but its pool may shrink.
-    let mut fixture = Fixture::settled();
-    fixture.cache_warm = false;
-    let name = fixture.desired[0].objects.name.clone();
-    fixture
-        .templates
-        .get_mut(&name)
-        .unwrap()
-        .metadata
-        .annotations
-        .as_mut()
-        .unwrap()
-        .insert(POOL_REVISION_ANNOTATION.into(), "0".repeat(64));
-    fixture.allowed[0] = 1;
-    let plan = fixture.plan();
-    assert_eq!(names(&plan.writes), [format!("replace-pool {name}")]);
-    match &plan.writes[0] {
-        Write::ReplacePool { body, .. } => {
-            assert_eq!(body["spec"]["replicas"], 1);
-            assert_eq!(body["metadata"]["resourceVersion"], "52");
-            assert_eq!(
-                body["metadata"]["annotations"][POOL_REVISION_ANNOTATION],
-                fixture.desired[0].objects.revision.as_str(),
-                "the live pool is changed only in its member count"
-            );
+    assert_eq!(writes.len(), 1);
+    match &writes[0] {
+        DrainWrite::ScalePoolZero { name: n, body } => {
+            assert_eq!(n, &name);
+            assert_eq!(body["spec"]["replicas"], 0);
             assert!(body.get("status").is_none());
         }
-        other => panic!("unexpected {other:?}"),
+        other => panic!("expected ScalePoolZero, got {other:?}"),
     }
-    // Growing a stale pool waits for its template.
-    fixture.pools.insert(
-        name.clone(),
-        live_pool(&fixture.desired[0].clone(), "pool-0", 1, 1),
+
+    // Step 2: replicas == 0 with unclaimed members -> delete members with preconditions (bounded per pass).
+    let pool_zero = live_pool(pool_spec, "pool-uid", 0, 0);
+    let pools_zero = BTreeMap::from([(name.clone(), pool_zero)]);
+    let many_members: Vec<DynamicObject> = (0..6)
+        .map(|i| {
+            object(member(
+                pool_spec,
+                "pool-uid",
+                &format!("member-{i}"),
+                &pool_spec.objects.template,
+            ))
+        })
+        .collect();
+    let writes = plan_legacy_drain(
+        &templates,
+        &pools_zero,
+        &many_members,
+        &no_claims,
+        &no_users,
     );
-    fixture.allowed[0] = 2;
-    assert!(fixture.plan().writes.is_empty());
-}
-
-#[test]
-fn templates_rotate_one_shape_at_a_time_with_their_resource_version() {
-    let mut fixture = Fixture::settled();
-    let [small, large] = [fixture.desired[0].clone(), fixture.desired[1].clone()];
-    for pool in [&small, &large] {
-        let template = fixture.templates.get_mut(&pool.objects.name).unwrap();
-        template
-            .metadata
-            .annotations
-            .as_mut()
-            .unwrap()
-            .insert(POOL_REVISION_ANNOTATION.into(), "0".repeat(64));
-        template
-            .metadata
-            .labels
-            .as_mut()
-            .unwrap()
-            .insert(TEMPLATE_REF_HASH_LABEL.into(), "0f0f0f0f".into());
-    }
-    let plan = fixture.plan();
-    assert_eq!(
-        names(&plan.writes),
-        [format!("replace-template {}", small.objects.name)]
+    assert_eq!(writes.len(), MAX_MEMBER_DELETES_PER_PASS);
+    assert!(
+        writes
+            .iter()
+            .all(|w| matches!(w, DrainWrite::DeleteMember { .. }))
     );
-    match &plan.writes[0] {
-        Write::ReplaceTemplate { body, .. } => {
-            assert_eq!(body["metadata"]["resourceVersion"], "41");
-            assert_eq!(body["spec"], small.objects.template["spec"]);
-            assert_eq!(
-                body["metadata"]["labels"][TEMPLATE_REF_HASH_LABEL],
-                "0f0f0f0f"
-            );
-            assert_eq!(
-                body["metadata"]["annotations"][POOL_REVISION_ANNOTATION],
-                small.objects.revision.as_str()
-            );
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    assert!(plan.reports[&large.label()].blocked_by_rotation);
 
-    // Stale members still on the rotated shape block the next one, even
-    // without a remembered rotation (a new leader).
-    let mut fixture = Fixture::settled();
-    let old_template = {
-        let mut template = small.objects.template.clone();
-        template["spec"]["podTemplate"]["spec"]["containers"][0]["image"] = json!(
-            "registry.example.invalid/codewire/workspace@sha256:9999999999999999999999999999999999999999999999999999999999999999"
-        );
-        template
-    };
-    fixture.members.push(object(member(
-        &small,
-        "pool-0",
-        "cw-pool-old-1",
-        &old_template,
-    )));
-    let large_template = fixture.templates.get_mut(&large.objects.name).unwrap();
-    large_template
-        .metadata
-        .annotations
-        .as_mut()
-        .unwrap()
-        .insert(POOL_REVISION_ANNOTATION.into(), "0".repeat(64));
-    let plan = fixture.plan();
-    assert_eq!(names(&plan.writes), ["delete-member cw-pool-old-1 stale"]);
-    assert!(plan.reports[&large.label()].blocked_by_rotation);
-}
+    // Step 3: replicas == 0, no members, but a SandboxClaim still names the pool -> keep pool and template.
+    let referenced = BTreeSet::from([name.clone()]);
+    let writes = plan_legacy_drain(&templates, &pools_zero, &[], &referenced, &no_users);
+    assert!(writes.is_empty(), "claim still names pool: {writes:?}");
 
-#[test]
-fn a_current_pool_follows_the_node_cap_and_is_otherwise_left_alone() {
-    let mut fixture = Fixture::settled();
-    assert!(fixture.plan().writes.is_empty());
-    fixture.allowed = vec![1, 0];
-    let plan = fixture.plan();
+    // Step 4: no claim, but a live Sandbox still references the template hash -> delete pool, keep template.
+    let users = BTreeSet::from([sandbox_name_hash(&name)]);
+    let writes = plan_legacy_drain(&templates, &pools_zero, &[], &no_claims, &users);
     assert_eq!(
-        names(&plan.writes),
-        [
-            format!("replace-pool {}", fixture.desired[0].objects.name),
-            format!("replace-pool {}", fixture.desired[1].objects.name),
+        writes,
+        vec![DrainWrite::DeletePool {
+            name: name.clone(),
+            uid: "pool-uid".to_owned(),
+            resource_version: "52".to_owned(),
+        }]
+    );
+
+    // Step 5: no claim and no template users -> delete pool then template.
+    let writes = plan_legacy_drain(&templates, &pools_zero, &[], &no_claims, &no_users);
+    assert_eq!(
+        writes,
+        vec![
+            DrainWrite::DeletePool {
+                name: name.clone(),
+                uid: "pool-uid".to_owned(),
+                resource_version: "52".to_owned(),
+            },
+            DrainWrite::DeleteTemplate {
+                name: name.clone(),
+                uid: "tmpl-uid".to_owned(),
+                resource_version: "41".to_owned(),
+            },
         ]
     );
-    for (write, replicas) in plan.writes.iter().zip([1, 0]) {
-        match write {
-            Write::ReplacePool { body, .. } => {
-                assert_eq!(body["spec"]["replicas"], replicas);
-                assert_eq!(body["metadata"]["resourceVersion"], "52");
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
 }
 
 #[test]
-fn unclaimed_members_are_deleted_with_preconditions_by_reason() {
-    let mut fixture = Fixture::settled();
-    let small = fixture.desired[0].clone();
-    let template = small.objects.template.clone();
-    let mut stale = template.clone();
-    stale["spec"]["podTemplate"]["spec"]["containers"][0]["resources"]["limits"]["cpu"] =
-        json!("999m");
-    let mut over_age = member(&small, "pool-0", "member-old", &template);
-    over_age["metadata"]["creationTimestamp"] =
-        json!(Timestamp::from_second(NOW - 25 * 3600).unwrap().to_string());
-    let mut adopted = member(&small, "pool-0", "member-adopted", &template);
-    adopted["metadata"]["ownerReferences"] = json!([{
-        "apiVersion": EXTENSIONS_API_VERSION, "kind": "SandboxClaim",
-        "name": "sandbox-env", "uid": "claim-uid", "controller": true,
-    }]);
-    let mut terminating = member(&small, "pool-0", "member-terminating", &stale);
-    terminating["metadata"]["deletionTimestamp"] =
-        json!(Timestamp::from_second(NOW).unwrap().to_string());
-    let mut other_pool = member(&small, "pool-9", "member-other-pool", &stale);
-    other_pool["metadata"]["labels"][MEMBER_POOL_LABEL] = json!("deadbeef");
-    let mut annotated = template.clone();
-    annotated["spec"]["podTemplate"]["metadata"]["annotations"]["cluster-autoscaler.kubernetes.io/safe-to-evict"] =
-        json!("true");
-    fixture.members = [
-        member(&small, "pool-0", "member-fresh", &template),
-        member(&small, "pool-0", "member-evictable", &annotated),
-        member(&small, "pool-0", "member-stale", &stale),
-        over_age,
-        member(&small, "pool-0", "member-cordoned", &template),
-        adopted,
-        terminating,
-        other_pool,
-    ]
-    .into_iter()
-    .map(object)
-    .collect();
-    fixture.place("member-cordoned", "runtime-2");
-    fixture.place("member-fresh", "runtime-1");
-    let plan = fixture.plan();
-    assert_eq!(
-        names(&plan.writes),
-        [
-            "delete-member member-cordoned node_unfit",
-            "delete-member member-stale stale",
-            "delete-member member-old over_age",
-        ]
-    );
-    match &plan.writes[0] {
-        Write::DeleteMember {
-            uid,
-            resource_version,
-            pool,
-            ..
-        } => {
-            assert_eq!(uid, "uid-member-cordoned");
-            assert_eq!(resource_version, "77");
-            assert_eq!(pool, &small.objects.name);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    assert_eq!(plan.reports[&small.label()].members, 5);
-}
+fn legacy_drain_skips_terminating_objects() {
+    let pool_spec = &desired()[0];
+    let name = pool_spec.objects.name.clone();
+    let mut pool = pool_spec.objects.pool.clone();
+    pool["metadata"]["uid"] = json!("pool-uid");
+    pool["metadata"]["resourceVersion"] = json!("52");
+    pool["metadata"]["deletionTimestamp"] = json!("2026-12-17T00:00:00Z");
+    pool["spec"]["replicas"] = json!(2);
+    let mut template = pool_spec.objects.template.clone();
+    template["metadata"]["uid"] = json!("tmpl-uid");
+    template["metadata"]["resourceVersion"] = json!("41");
+    template["metadata"]["deletionTimestamp"] = json!("2026-12-17T00:00:00Z");
 
-#[test]
-fn member_deletions_are_bounded_per_pass() {
-    let mut fixture = Fixture::settled();
-    let small = fixture.desired[0].clone();
-    for index in 0..7 {
-        let name = format!("member-{index}");
-        fixture.members.push(object(member(
-            &small,
-            "pool-0",
-            &name,
-            &small.objects.template,
-        )));
-        fixture.place(&name, "runtime-2");
-    }
-    let plan = fixture.plan();
-    assert_eq!(plan.writes.len(), MAX_MEMBER_DELETES_PER_PASS);
-}
-
-#[test]
-fn unconfigured_pools_drain_and_are_removed_only_when_no_claim_names_them() {
-    let retired = desired()
-        .into_iter()
-        .find(|pool| pool.configured.shape.cpu_millicores == 2000)
-        .unwrap();
-    let mut fixture = Fixture::settled();
-    // Only the small shape stays configured.
-    fixture.desired.truncate(1);
-    fixture.allowed.truncate(1);
-    let name = retired.objects.name.clone();
-    let plan = fixture.plan();
-    assert_eq!(names(&plan.writes), [format!("replace-pool {name}")]);
-    match &plan.writes[0] {
-        Write::ReplacePool { body, .. } => assert_eq!(body["spec"]["replicas"], 0),
-        other => panic!("unexpected {other:?}"),
-    }
-    assert!(plan.unconfigured.contains(&name));
-
-    fixture
-        .pools
-        .insert(name.clone(), live_pool(&retired, "pool-1", 0, 0));
-    fixture.members.push(object(member(
-        &retired,
-        "pool-1",
-        "member-retired",
-        &retired.objects.template,
-    )));
-    assert_eq!(
-        names(&fixture.plan().writes),
-        ["delete-member member-retired unconfigured"]
+    let writes = plan_legacy_drain(
+        &BTreeMap::from([(name.clone(), object(template))]),
+        &BTreeMap::from([(name, object(pool))]),
+        &[],
+        &BTreeSet::new(),
+        &BTreeSet::new(),
     );
-
-    // Drained. Claims that were not read, or that name it, keep it.
-    fixture.members.clear();
-    assert!(fixture.plan().writes.is_empty());
-    fixture.referenced = Some(BTreeSet::from([name.clone()]));
-    assert!(fixture.plan().writes.is_empty());
-    fixture.referenced = Some(BTreeSet::from(["shadow-pool-workspace-env".to_owned()]));
-    // The pool goes; its template stays while template users are unread.
-    assert_eq!(
-        names(&fixture.plan().writes),
-        [format!("delete-pool {name}")]
-    );
-    // Review L4: or while a live Sandbox runs under its NetworkPolicy.
-    fixture.template_users = Some(BTreeSet::from([sandbox_name_hash(&name)]));
-    assert_eq!(
-        names(&fixture.plan().writes),
-        [format!("delete-pool {name}")]
-    );
-    fixture.template_users = Some(BTreeSet::new());
-    let plan = fixture.plan();
-    assert_eq!(
-        names(&plan.writes),
-        [
-            format!("delete-pool {name}"),
-            format!("delete-template {name}")
-        ]
-    );
-    match &plan.writes[0] {
-        Write::DeletePool {
-            uid,
-            resource_version,
-            ..
-        } => assert_eq!((uid.as_str(), resource_version.as_str()), ("pool-1", "52")),
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // An orphan template goes once no pool names it; objects that are not
-    // Codewire's labelled pools are never touched.
-    fixture.pools.remove(&name);
-    assert_eq!(
-        names(&fixture.plan().writes),
-        [format!("delete-template {name}")]
-    );
-    fixture
-        .templates
-        .get_mut(&name)
-        .unwrap()
-        .metadata
-        .labels
-        .as_mut()
-        .unwrap()
-        .remove("codewire.sh/type");
-    assert!(fixture.plan().writes.is_empty());
-}
-
-/// `object` as created at `second`.
-fn created(object: DynamicObject, second: i64) -> DynamicObject {
-    let mut value = serde_json::to_value(object).unwrap();
-    value["metadata"]["creationTimestamp"] =
-        json!(Timestamp::from_second(second).unwrap().to_string());
-    serde_json::from_value(value).unwrap()
-}
-
-/// #3572: a configured shape's pool at another revision keeps serving the
-/// replicas that rendered it until this leader's own pool of the shape has a
-/// ready member. A newer one is the next release's and is left alone, until
-/// it is older than [`SUPERSEDED_GRACE`] (a rolled-back release).
-#[test]
-fn another_revision_of_a_configured_shape_drains_only_behind_a_ready_own_pool() {
-    let mut previous_cfg = dev_cfg("1000m/4096Mi/10Gi=2,2000m/8192Mi/10Gi=2");
-    previous_cfg.daemon_image = "registry.example.invalid/codewire/daemon@sha256:4444444444444444444444444444444444444444444444444444444444444444".into();
-    let previous = rendered(&previous_cfg).pools.remove(0);
-    let mut fixture = Fixture::settled();
-    let own = fixture.desired[0].clone();
-    assert_eq!(previous.configured.shape, own.configured.shape);
-    assert_ne!(previous.objects.name, own.objects.name);
-    let old = previous.objects.name.clone();
-    fixture.templates.insert(
-        old.clone(),
-        live(&previous.objects.template, "template-previous"),
-    );
-    let pool_at = |pool: &DesiredPool, uid: &str, ready: i64, second: i64| {
-        created(live_pool(pool, uid, 2, ready), second)
-    };
-
-    // The old revision's pool is older, but this leader's own pool has no
-    // ready member yet: nothing touches the old one.
-    fixture.pools.insert(
-        old.clone(),
-        pool_at(&previous, "pool-previous", 2, NOW - 3600),
-    );
-    fixture.pools.insert(
-        own.objects.name.clone(),
-        pool_at(&own, "pool-0", 0, NOW - 120),
-    );
-    let plan = fixture.plan();
-    assert!(plan.superseded_kept.contains(&old), "{plan:?}");
-    assert!(!plan.unconfigured.contains(&old));
-    assert!(
-        names(&plan.writes)
-            .iter()
-            .all(|write| !write.contains(&old))
-    );
-
-    // Once it has one, the older revision drains like an unconfigured pool,
-    // and its report never replaces the own pool's.
-    fixture.pools.insert(
-        own.objects.name.clone(),
-        pool_at(&own, "pool-0", 1, NOW - 120),
-    );
-    let plan = fixture.plan();
-    assert_eq!(names(&plan.writes), [format!("replace-pool {old}")]);
-    assert!(plan.unconfigured.contains(&old));
-    assert_eq!(plan.reports[&own.label()].ready, 1);
-
-    // A newer revision is the next release's: kept while this leader serves.
-    fixture.pools.insert(
-        old.clone(),
-        pool_at(&previous, "pool-previous", 2, NOW - 60),
-    );
-    let plan = fixture.plan();
-    assert!(plan.superseded_kept.contains(&old));
-    assert!(
-        names(&plan.writes)
-            .iter()
-            .all(|write| !write.contains(&old))
-    );
-
-    // Past the grace it drains, newer or not.
-    fixture.pools.insert(
-        own.objects.name.clone(),
-        pool_at(&own, "pool-0", 1, NOW - 7200),
-    );
-    let grace = SUPERSEDED_GRACE.as_secs() as i64;
-    fixture.pools.insert(
-        old.clone(),
-        pool_at(&previous, "pool-previous", 2, NOW - grace + 1),
-    );
-    assert!(fixture.plan().superseded_kept.contains(&old));
-    fixture.pools.insert(
-        old.clone(),
-        pool_at(&previous, "pool-previous", 2, NOW - grace),
-    );
-    assert_eq!(
-        names(&fixture.plan().writes),
-        [format!("replace-pool {old}")]
-    );
-}
-
-/// #3824: a shape configured to zero wants no members, so another revision's
-/// pool of it drains with no ready own member to wait for, by the same age
-/// rules. The node cap's zero is not that: an operator still wants members
-/// there, and the old pool keeps serving until the own pool is ready.
-#[test]
-fn a_configured_zero_drains_another_revision_of_its_shape() {
-    let mut previous_cfg = dev_cfg("1000m/4096Mi/10Gi=2,2000m/8192Mi/10Gi=2");
-    previous_cfg.daemon_image = "registry.example.invalid/codewire/daemon@sha256:4444444444444444444444444444444444444444444444444444444444444444".into();
-    let previous = rendered(&previous_cfg).pools.remove(0);
-    let mut fixture = Fixture::settled();
-    fixture.desired[0].configured.members = 0;
-    fixture.allowed[0] = 0;
-    let own = fixture.desired[0].clone();
-    assert_eq!(previous.configured.shape, own.configured.shape);
-    let old = previous.objects.name.clone();
-    fixture.templates.insert(
-        old.clone(),
-        live(&previous.objects.template, "template-previous"),
-    );
-    let grace = SUPERSEDED_GRACE.as_secs() as i64;
-    let old_pool = |second: i64| created(live_pool(&previous, "pool-previous", 2, 2), second);
-    let own_pool = |second: i64| created(live_pool(&own, "pool-0", 0, 0), second);
-    let untouched = |plan: &Plan| {
-        plan.superseded_kept.contains(&old)
-            && names(&plan.writes)
-                .iter()
-                .all(|write| !write.contains(&old))
-    };
-
-    // The older revision drains at once, though the own pool has no ready
-    // member and never will.
-    fixture.pools.insert(old.clone(), old_pool(NOW - 3600));
-    fixture
-        .pools
-        .insert(own.objects.name.clone(), own_pool(NOW - 120));
-    let plan = fixture.plan();
-    assert!(
-        names(&plan.writes).contains(&format!("replace-pool {old}")),
-        "{plan:?}"
-    );
-    assert!(plan.unconfigured.contains(&old));
-
-    // A newer revision is the next release's: kept until the grace.
-    fixture
-        .pools
-        .insert(own.objects.name.clone(), own_pool(NOW - 7200));
-    fixture.pools.insert(old.clone(), old_pool(NOW - grace + 1));
-    assert!(untouched(&fixture.plan()));
-    fixture.pools.insert(old.clone(), old_pool(NOW - grace));
-    assert!(names(&fixture.plan().writes).contains(&format!("replace-pool {old}")));
-
-    // No own pool yet, its template still waiting: only the grace drains.
-    fixture.pools.remove(&own.objects.name);
-    fixture.pools.insert(old.clone(), old_pool(NOW - grace + 1));
-    assert!(untouched(&fixture.plan()));
-    fixture.pools.insert(old.clone(), old_pool(NOW - grace));
-    assert!(names(&fixture.plan().writes).contains(&format!("replace-pool {old}")));
-
-    // The node cap's zero keeps the old pool behind an unready own pool.
-    fixture.desired[0].configured.members = 2;
-    fixture
-        .pools
-        .insert(own.objects.name.clone(), own_pool(NOW - 120));
-    fixture.pools.insert(old.clone(), old_pool(NOW - 3600));
-    assert!(untouched(&fixture.plan()));
-}
-
-#[test]
-fn terminating_pool_objects_are_never_written() {
-    let mut fixture = Fixture::empty();
-    let small = fixture.desired[0].clone();
-    let mut template = small.objects.template.clone();
-    template["metadata"]["deletionTimestamp"] =
-        json!(Timestamp::from_second(NOW).unwrap().to_string());
-    fixture
-        .templates
-        .insert(small.objects.name.clone(), live(&template, "template-0"));
-    let plan = fixture.plan();
-    assert!(
-        !names(&plan.writes)
-            .iter()
-            .any(|write| write.ends_with(&small.objects.name))
-    );
+    assert!(writes.is_empty());
 }
 
 fn node(name: &str, cpu: &str, memory: &str, ready: bool, cordoned: bool) -> Node {
@@ -1003,136 +478,6 @@ fn the_image_cache_gate_needs_every_cacheable_image_held_and_rolled_out() {
     assert!(image_cache_warm(Some(&cache(&images, true)), &with_local));
 }
 
-/// The controller stores members through typed structs: canonical
-/// quantities and dropped empty values. Such a member is current, not stale.
-#[test]
-fn a_member_in_the_controllers_spelling_is_current() {
-    let mut fixture = Fixture::settled();
-    let small = fixture.desired[0].clone();
-    let copy = crate::sandbox::warm_pool::tests::controller_copy(&small.objects.template);
-    assert_ne!(copy["spec"], small.objects.template["spec"]);
-    fixture
-        .members
-        .push(object(member(&small, "pool-0", "member-copied", &copy)));
-    assert!(fixture.plan().writes.is_empty());
-    assert_eq!(fixture.plan().reports[&small.label()].members, 1);
-}
-
-/// Review M3: members on nodes that are not Ready, or tainted against them,
-/// are replaced like cordoned ones; a tolerated taint keeps them.
-#[test]
-fn members_on_unfit_nodes_are_replaced() {
-    let mut fixture = Fixture::settled();
-    let small = fixture.desired[0].clone();
-    let mut tainted = node("runtime-3", "32", "128Gi", true, false);
-    tainted.spec.as_mut().unwrap().taints = Some(vec![Taint {
-        key: "node.codewire.sh/maintenance".into(),
-        effect: "NoExecute".into(),
-        ..Taint::default()
-    }]);
-    fixture.nodes.insert("runtime-3".into(), tainted);
-    fixture.nodes.insert(
-        "runtime-4".into(),
-        node("runtime-4", "32", "128Gi", false, false),
-    );
-    for (pod, node) in [
-        ("member-tainted", "runtime-3"),
-        ("member-not-ready", "runtime-4"),
-        ("member-gone-node", "runtime-9"),
-        ("member-healthy", "runtime-1"),
-        ("member-tolerating", "runtime-3"),
-    ] {
-        fixture.members.push(object(member(
-            &small,
-            "pool-0",
-            pod,
-            &small.objects.template,
-        )));
-        fixture.place(pod, node);
-    }
-    fixture
-        .member_pods
-        .get_mut("member-tolerating")
-        .unwrap()
-        .tolerations = vec![Toleration {
-        key: Some("node.codewire.sh/maintenance".into()),
-        operator: Some("Exists".into()),
-        ..Toleration::default()
-    }];
-    assert_eq!(
-        names(&fixture.plan().writes),
-        [
-            "delete-member member-tainted node_unfit",
-            "delete-member member-not-ready node_unfit",
-            "delete-member member-gone-node node_unfit",
-        ]
-    );
-}
-
-/// Review H1: only a pool whose status observed its current generation shows
-/// a claim-safe controller; the pinned controller writes no such field.
-#[test]
-fn only_an_observed_generation_shows_a_capable_controller() {
-    let small = desired()[0].clone();
-    let with_status = |generation: i64, status: Value| {
-        let mut pool = small.objects.pool.clone();
-        pool["metadata"]["generation"] = json!(generation);
-        pool["status"] = status;
-        object(pool)
-    };
-    assert!(!controller_capable(&[]));
-    assert!(!controller_capable(&[with_status(
-        2,
-        json!({ "replicas": 0, "readyReplicas": 0 })
-    )]));
-    assert!(!controller_capable(&[with_status(
-        3,
-        json!({ "observedGeneration": 2 })
-    )]));
-    assert!(controller_capable(&[
-        with_status(1, json!({})),
-        with_status(3, json!({ "observedGeneration": 3 })),
-    ]));
-}
-
-/// With no SandboxWarmPool anywhere, the held reconciler creates the first
-/// configured pool's template (only behind a warm image cache), then that
-/// pool with zero members, and nothing else.
-#[test]
-fn a_held_cluster_without_pools_bootstraps_one_empty_pool() {
-    let desired = desired();
-    let first = &desired[0];
-    let none = BTreeMap::new();
-    assert!(bootstrap_writes(&desired, &none, false).is_empty());
-    assert!(bootstrap_writes(&[], &none, true).is_empty());
-    assert_eq!(
-        bootstrap_writes(&desired, &none, true),
-        [Write::CreateTemplate {
-            name: first.objects.name.clone(),
-            body: first.objects.template.clone(),
-        }]
-    );
-
-    let templates = BTreeMap::from([(
-        first.objects.name.clone(),
-        live(&first.objects.template, "template-uid"),
-    )]);
-    let writes = bootstrap_writes(&desired, &templates, false);
-    let [Write::CreatePool { name, body }] = writes.as_slice() else {
-        panic!("one empty pool after its template: {writes:?}");
-    };
-    assert_eq!(name, &first.objects.name);
-    assert_eq!(body["spec"]["replicas"], 0);
-    let mut expected = first.objects.pool.clone();
-    expected["spec"]["replicas"] = json!(0);
-    assert_eq!(body, &expected);
-
-    let mut terminating = first.objects.template.clone();
-    terminating["metadata"]["deletionTimestamp"] = json!("2026-10-03T00:00:00Z");
-    let templates = BTreeMap::from([(first.objects.name.clone(), live(&terminating, "t"))]);
-    assert!(bootstrap_writes(&desired, &templates, true).is_empty());
-}
-
 /// Review L6: a lower budget waits three passes; a higher one applies now.
 #[test]
 fn a_lower_budget_applies_only_after_it_holds() {
@@ -1156,98 +501,6 @@ fn a_lower_budget_applies_only_after_it_holds() {
     // A recovery resets the count.
     let state = settle_budget(Some((high, 2)), high);
     assert_eq!(state, (high, 0));
-}
-
-/// Review L5: a template with this replica's revision label but another spec
-/// is not current, and is replaced.
-#[test]
-fn a_template_is_current_only_when_its_spec_is() {
-    let mut fixture = Fixture::settled();
-    let small = fixture.desired[0].clone();
-    let template = fixture.templates.get_mut(&small.objects.name).unwrap();
-    assert!(template_spec_current(template, &small.objects.template));
-    template.data["spec"]["podTemplate"]["spec"]["hostNetwork"] = json!(true);
-    assert!(!template_spec_current(template, &small.objects.template));
-    let plan = fixture.plan();
-    assert_eq!(
-        names(&plan.writes),
-        [format!("replace-template {}", small.objects.name)]
-    );
-    assert!(!plan.reports[&small.label()].template_current);
-}
-
-/// #3572: while two revisions of a shape are live, the other revision's
-/// members count against the node cap, so a rotation never reserves more than
-/// steady state on a busy node. A draining pool counts the members it still
-/// has; pools of unconfigured shapes and unlabelled objects do not count.
-#[test]
-fn another_revisions_members_count_against_the_node_cap() {
-    let mut previous_cfg = dev_cfg("1000m/4096Mi/10Gi=2,2000m/8192Mi/10Gi=2");
-    previous_cfg.daemon_image = "registry.example.invalid/codewire/daemon@sha256:4444444444444444444444444444444444444444444444444444444444444444".into();
-    let previous = rendered(&previous_cfg).pools;
-    let fixture = Fixture::settled();
-    let reservations = [
-        Some(Reservation {
-            cpu_millis: 1_500,
-            memory_bytes: 5 << 30,
-            kvm_devices: 0,
-        }),
-        Some(Reservation {
-            cpu_millis: 2_500,
-            memory_bytes: 9 << 30,
-            kvm_devices: 0,
-        }),
-    ];
-    let mut pools = fixture.pools.clone();
-    // Only this replica's own pools: nothing is held.
-    assert_eq!(
-        superseded_reservation(&fixture.desired, &reservations, &pools),
-        Reservation::default()
-    );
-    // The small shape's older revision, draining: spec 0, two members left.
-    let mut draining = live_pool(&previous[0], "pool-previous", 0, 0);
-    draining.data["status"]["replicas"] = json!(2);
-    pools.insert(previous[0].objects.name.clone(), draining);
-    let held = superseded_reservation(&fixture.desired, &reservations, &pools);
-    assert_eq!(
-        held,
-        Reservation {
-            cpu_millis: 3_000,
-            memory_bytes: 10 << 30,
-            kvm_devices: 0,
-        }
-    );
-    let budget = Budget {
-        cpu_millis: 5_000,
-        memory_bytes: 64 << 30,
-        kvm_devices: 0,
-    };
-    let left = budget_after(budget, held);
-    assert_eq!((left.cpu_millis, left.memory_bytes), (2_000, 54 << 30));
-    // The large shape can then hold fewer members than it is configured for.
-    assert_eq!(
-        clamp_members(&fixture.desired[1..], &reservations[1..], left),
-        [0]
-    );
-    // Never below zero.
-    let none = budget_after(
-        Budget {
-            cpu_millis: 1_000,
-            memory_bytes: 1 << 30,
-            kvm_devices: 0,
-        },
-        held,
-    );
-    assert_eq!((none.cpu_millis, none.memory_bytes), (0, 0));
-    // An unlabelled object of a pool's name is not a pool.
-    let mut unlabelled = fixture.pools.clone();
-    let mut object = live_pool(&previous[1], "pool-other", 2, 2);
-    object.metadata.labels = None;
-    unlabelled.insert(previous[1].objects.name.clone(), object);
-    assert_eq!(
-        superseded_reservation(&fixture.desired, &reservations, &unlabelled),
-        Reservation::default()
-    );
 }
 
 fn scheduled_pod(

@@ -1,23 +1,18 @@
-//! The leader `warm-pool` loop (Program #2238 C2): which warm pools this
-//! replica wants, and when the runtime driver keeps them.
+//! The leader `warm-pool` loop (Program #2238 C2): maintains direct warm-Pod
+//! pools (`direct_pool::reconciler`) and drains any leftover legacy
+//! `SandboxWarmPool` / `SandboxTemplate` objects ([`RuntimePools::drain_legacy_pools`]).
 //!
 //! `SANDBOX_WARM_POOL_SHAPES` names the shapes, each rendered by C1's
 //! identity-free renderer (`render_configured_warm_pool`), and
 //! `SANDBOX_WARM_POOL_MAX_NODE_PERCENT` the share of each schedulable runtime
 //! node they may reserve together: 25% unless a deployment sets its own budget
-//! (owner, 2026-11-08, #2238). Every 30 s the leader asks the driver for one
-//! pass toward them ([`RuntimePools::keep_pools`]); on every tick it is not the
-//! leader, it has the driver forget what earlier passes remembered.
-//!
-//! A starting replica warms its own pool of each shape a release is rotating
-//! before it reports ready ([`warm_own_pools`], #3572), while the outgoing
-//! replicas keep claiming from theirs.
+//! (owner, 2026-11-08, #2238).
 //!
 //! Inert by default: with `SANDBOX_WARM_POOL_SHAPES` empty or unset the loop
 //! logs once and returns before it asks the driver for anything. An invalid
 //! value is logged and wants no pool, so every existing one drains.
 //!
-//! [`RuntimePools::keep_pools`]: crate::runtime::RuntimePools::keep_pools
+//! [`RuntimePools::drain_legacy_pools`]: crate::runtime::RuntimePools::drain_legacy_pools
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -29,7 +24,7 @@ use super::WorkerContext;
 use super::create::SandboxWorkerCfg;
 use super::image_cache::ImageCacheConfig;
 use super::loops::Leadership;
-use crate::runtime::{PoolPass, RuntimeDriver, WantedPools};
+use crate::runtime::{Placement, PoolPass, RuntimeDriver};
 use crate::sandbox::direct_pool::reconciler::{
     DirectPoolReconcilerState, reconcile_once as reconcile_direct_pools_once,
 };
@@ -150,15 +145,6 @@ async fn run_direct_warm_pool_loop(
         max_node_percent = config.wanted.max_host_percent,
         "direct warm pools: enabled; reconciling direct Pod+PVC slots"
     );
-    let legacy_drain_config = WarmPoolConfig {
-        placement: config.placement.clone(),
-        wanted: WantedPools {
-            pools: Vec::new(),
-            max_host_percent: config.wanted.max_host_percent,
-            image_cache_namespace: None,
-            draining: true,
-        },
-    };
     let mut state = DirectPoolReconcilerState::default();
     let mut ticker = tokio::time::interval(DIRECT_RECONCILE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -193,7 +179,6 @@ async fn run_direct_warm_pool_loop(
         let pass = leadership.pass();
         if pass.is_none() {
             state.reset();
-            runtime.forget_pool_memory();
             continue;
         }
         if let Err(error) = runtime.ensure_placement(&config.placement).await {
@@ -222,47 +207,34 @@ async fn run_direct_warm_pool_loop(
         };
         record_result(result);
         if run_legacy_drain {
-            let _ = tick(runtime.as_ref(), &legacy_drain_config, true).await;
+            let _ = drain_legacy_tick(runtime.as_ref(), &config.placement, true).await;
         }
         drop(pass);
     }
 }
 
-/// One tick of the loop: the leader has the driver keep the pools; any other
-/// replica has it forget what earlier passes remembered, so a leader elected
-/// later starts afresh. `None` when no pass ran.
-async fn tick(
+/// One legacy-drain tick: the leader asks the driver to drain any leftover
+/// `SandboxWarmPool` / `SandboxTemplate` objects at `placement`.
+async fn drain_legacy_tick(
     runtime: &dyn RuntimeDriver,
-    config: &WarmPoolConfig,
+    placement: &Placement,
     leader: bool,
 ) -> Option<PassResult> {
     if !leader {
-        runtime.forget_pool_memory();
         return None;
     }
-    // The cluster's Sandbox network and admission policies select the
-    // namespace by its labels; a pool member in a namespace without them would
-    // run outside both, so nothing is written there.
-    if let Err(error) = runtime.ensure_placement(&config.placement).await {
-        tracing::warn!(error = %format!("{error:#}"), "warm pools: the Sandbox namespace is not ready; nothing written");
-        return Some(PassResult::Error);
-    }
-    Some(
-        match runtime.keep_pools(&config.placement, &config.wanted).await {
-            Ok(pass) => PassResult::from(pass),
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "warm pools: reconcile failed; retrying");
-                PassResult::Error
-            }
-        },
-    )
+    Some(match runtime.drain_legacy_pools(placement).await {
+        Ok(pass) => PassResult::from(pass),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "warm pools: legacy drain failed; retrying");
+            PassResult::Error
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassResult {
     Unchanged,
-    /// The controller lacks C0's claim safety: nothing was written.
-    Held,
     Wrote,
     Conflict,
     Error,
@@ -273,7 +245,6 @@ impl PassResult {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Unchanged => "unchanged",
-            Self::Held => "held",
             Self::Wrote => "wrote",
             Self::Conflict => "conflict",
             Self::Error => "error",
@@ -286,7 +257,6 @@ impl From<PoolPass> for PassResult {
     fn from(pass: PoolPass) -> Self {
         match pass {
             PoolPass::Unchanged => Self::Unchanged,
-            PoolPass::Held => Self::Held,
             PoolPass::Wrote => Self::Wrote,
             PoolPass::Conflict => Self::Conflict,
         }
