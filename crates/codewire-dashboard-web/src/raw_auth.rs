@@ -48,6 +48,8 @@ pub(crate) enum IdentityErrorCode {
     InvitationInvalid,
     /// The sign-up failed its Turnstile challenge (#5908).
     HumanVerificationFailed,
+    /// The sign-up email domain is blocked as disposable/throwaway (#8098).
+    DisposableEmail,
 }
 
 #[derive(Deserialize)]
@@ -335,7 +337,8 @@ where
                         | IdentityErrorCode::RateLimitUnavailable
                         | IdentityErrorCode::VerificationEmailUnsent
                         | IdentityErrorCode::InvitationInvalid
-                        | IdentityErrorCode::HumanVerificationFailed),
+                        | IdentityErrorCode::HumanVerificationFailed
+                        | IdentityErrorCode::DisposableEmail),
                     ),
                 ..
             }) => (None, Some(code), None),

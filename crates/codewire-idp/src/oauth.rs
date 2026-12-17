@@ -139,6 +139,8 @@ enum Refusal {
     /// An invite-only server: sign up from the invite link, then connect the
     /// provider in Settings (#4121).
     InviteOnly,
+    /// New sign-up email domain is on the disposable/throwaway blocklist (#8098).
+    DisposableEmail,
     /// Anything else: the provider failed or answered badly.
     Failed,
 }
@@ -156,6 +158,7 @@ impl Refusal {
             | Self::Locked
             | Self::Disabled
             | Self::InviteOnly
+            | Self::DisposableEmail
             | Self::Failed => LinkResult::Failed,
         }
     }
@@ -170,6 +173,9 @@ impl Refusal {
             Self::Locked => "locked",
             Self::Disabled => "disabled",
             Self::InviteOnly => "invite_only",
+            Self::DisposableEmail => {
+                crate::auth_session::signup_email_domain::DISPOSABLE_EMAIL_ERROR_CODE
+            }
             Self::Failed => "failed",
         }
     }
@@ -976,6 +982,16 @@ async fn resolve(
                 [] if state.session.signup_invite_policy.mode() == SignupMode::InviteOnly => {
                     tx.rollback().await.map_err(failed)?;
                     return Err(Refusal::InviteOnly);
+                }
+                [] if !state
+                    .session
+                    .signup_invite_policy
+                    .email_domain_policy()
+                    .is_email_allowed(&identity.email) =>
+                {
+                    tx.rollback().await.map_err(failed)?;
+                    crate::abuse_metrics::sign_up_refused(StatusCode::BAD_REQUEST);
+                    return Err(Refusal::DisposableEmail);
                 }
                 [] => {
                     tx.commit().await.map_err(failed)?;

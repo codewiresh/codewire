@@ -75,9 +75,11 @@ pub(crate) use session_inventory::{
 /// Web session lifetime: 8 hours (`auth.SessionDuration`, 28800s).
 mod email_sign_up;
 mod sign_up_invitation;
+pub mod signup_email_domain;
 pub mod signup_policy;
 
 pub use sign_up_invitation::{INVITATION_REFUSAL, INVITE_ONLY_REFUSAL};
+pub use signup_email_domain::{DisposableEmailPolicy, SignupEmailDomainPolicy};
 use signup_policy::SignInRefusal;
 pub use signup_policy::{SignupInvitePolicy, SignupMode};
 

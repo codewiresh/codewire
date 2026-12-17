@@ -355,6 +355,39 @@ Capacity activation is tracked separately from `users.enabled` via
   organizations, triggers any deferred `pending_plan` subscription on the saved
   default card, emits a live change notification, and emails the user.
 
+## Sign-up email domain policy
+
+New account sign-ups (email/password and OAuth) reject known disposable and
+throwaway email domains using a pinned, checked-in blocklist in `codewire-idp`
+with no external runtime API dependency (#8098).
+
+- **Normalization and matching:** the domain part after the last `@` is trimmed,
+  stripped of trailing DNS root dots (`.`), and ASCII-lowercased. Rules match
+  exact domains and any subdomain (for example, `sub.deadsimpleemail.com`
+  matches `deadsimpleemail.com`).
+- **Protected allowlist:** legitimate AI-agent inbox providers (`agentmail.to`)
+  and privacy-forwarding relays (Apple Hide My Email, Fastmail masked email,
+  Proton Pass / SimpleLogin, Firefox Relay, DuckDuckGo Email Protection,
+  Addy.io) are explicitly allowlisted so they are never accidentally blocked by
+  the built-in disposable list.
+- **Operator overrides and precedence:**
+  1. `IDP_SIGNUP_EMAIL_DOMAIN_ALLOWLIST`: comma-separated domains always allowed
+     (overrides the built-in disposable blocklist).
+  2. `IDP_SIGNUP_EMAIL_DOMAIN_BLOCKLIST`: comma-separated additional domains
+     blocked at sign-up. A domain may not appear in both env lists; startup
+     fails closed on invalid domain syntax or conflicting lists.
+  3. Built-in protected allowlist.
+  4. Built-in disposable blocklist, enforced unless
+     `IDP_SIGNUP_DISPOSABLE_EMAIL_POLICY=allow` (default `block`).
+- **Scope and refusal contract:** only new account creation is gated; existing
+  accounts signing in or linking OAuth providers are unaffected. Rejected
+  `POST /api/auth/sign-up` and `POST /api/auth/oauth/signup/complete` requests
+  return `400` with `code: "disposable_email"` before Turnstile, database
+  lookups, or sign-up rate-limit consumption, and count in
+  `codewire_idp_sign_up_refusals_total{reason="invalid"}`. Rejected OAuth
+  callbacks for unknown emails redirect to `/login?oauth_error=disposable_email`
+  without writing a pending `sign_up` row.
+
 ## Accounts waiting for access
 
 Every email sign-up verifies its address before it signs in, invite code or

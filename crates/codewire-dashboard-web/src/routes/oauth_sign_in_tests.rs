@@ -420,6 +420,10 @@ async fn a_failed_provider_sign_in_shows_a_fixed_message() {
             "Sign in with your email and password, then link the provider from Settings.",
         ),
         ("locked", "Too many sign-in attempts."),
+        (
+            "disposable_email",
+            "Disposable or temporary email addresses can&#39;t be used to sign up.",
+        ),
         ("unavailable", "isn&#39;t available right now"),
         ("failed", "didn&#39;t finish"),
         ("%3Cscript%3Ealert(1)%3C%2Fscript%3E", "didn&#39;t finish"),

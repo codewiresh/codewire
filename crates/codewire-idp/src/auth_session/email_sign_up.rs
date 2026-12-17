@@ -99,6 +99,12 @@ async fn admit_checks(
     if req.email.is_empty() {
         return Err(AppError::BadRequest("Email is required".into()));
     }
+    // Disposable/throwaway email domains → 400 `disposable_email` before
+    // Turnstile, rate limits, or database access (`signup-disposable-email`).
+    state
+        .signup_invite_policy
+        .email_domain_policy()
+        .check_email(&req.email)?;
     // ValidatePassword → 400 with its message.
     if let Err(msg) = validate_password(&req.password) {
         return Err(AppError::BadRequest(msg.into()));

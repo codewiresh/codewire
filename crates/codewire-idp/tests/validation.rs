@@ -147,3 +147,98 @@ async fn two_factor_validate_missing_token_uses_rust_validation_envelope() {
             .contains("token")
     );
 }
+
+#[tokio::test]
+async fn disposable_email_domain_is_refused_before_database_access() {
+    let pool = lazy_pool();
+    let app = codewire_idp::auth_session::router(
+        pool,
+        false,
+        codewire_idp::auth_session::SignupInvitePolicy::open(),
+    );
+
+    for email in [
+        "AAEF50160E34@deadsimpleemail.com",
+        "burner@sub.deadsimpleemail.com",
+        "burner@DEADSIMPLEEMAIL.COM.",
+        "burner@mailinator.com",
+        "burner@guerrillamail.com",
+        "burner@10minutemail.com",
+    ] {
+        let payload = format!(r#"{{"email":"{email}","password":"CorrectHorse9#xy"}}"#);
+        let (status, body) = post_json(app.clone(), "/api/auth/sign-up", &payload).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{email}: {body}");
+        assert_eq!(body["code"], "disposable_email", "{email}: {body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Disposable or temporary email"),
+            "{email}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn allowed_agentmail_and_privacy_relays_pass_domain_check() {
+    let pool = lazy_pool();
+    let app = codewire_idp::auth_session::router(
+        pool,
+        false,
+        codewire_idp::auth_session::SignupInvitePolicy::open(),
+    );
+
+    for email in [
+        "agent@agentmail.to",
+        "random123@privaterelay.appleid.com",
+        "masked.42@fastmail.com",
+        "alias@simplelogin.com",
+        "alias@passmail.net",
+        "alias@aleeas.com",
+        "person@example.com",
+    ] {
+        let payload = format!(r#"{{"email":"{email}","password":"CorrectHorse9#xy"}}"#);
+        let (status, body) = post_json(app.clone(), "/api/auth/sign-up", &payload).await;
+
+        // Mail is disabled in this lazy-pool test router, so reaching 503 proves
+        // the address passed email-domain validation.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{email}: {body}");
+        assert_eq!(
+            body["detail"],
+            "Email verification is temporarily unavailable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn operator_allowlist_and_blocklist_overrides_apply_at_signup() {
+    let pool = lazy_pool();
+    let domain_policy =
+        codewire_idp::auth_session::SignupEmailDomainPolicy::from_values(|key| match key {
+            "IDP_SIGNUP_EMAIL_DOMAIN_ALLOWLIST" => Some("deadsimpleemail.com".into()),
+            "IDP_SIGNUP_EMAIL_DOMAIN_BLOCKLIST" => Some("custom-burner.example".into()),
+            _ => None,
+        })
+        .unwrap();
+    let policy = codewire_idp::auth_session::SignupInvitePolicy::open()
+        .with_email_domain_policy(domain_policy);
+    let app = codewire_idp::auth_session::router(pool, false, policy);
+
+    let (status, body) = post_json(
+        app.clone(),
+        "/api/auth/sign-up",
+        r#"{"email":"user@deadsimpleemail.com","password":"CorrectHorse9#xy"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let (status, body) = post_json(
+        app,
+        "/api/auth/sign-up",
+        r#"{"email":"user@custom-burner.example","password":"CorrectHorse9#xy"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "disposable_email", "{body}");
+}

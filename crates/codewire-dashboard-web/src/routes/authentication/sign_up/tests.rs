@@ -629,6 +629,15 @@ async fn an_unavailable_invited_sign_up_keeps_its_words() {
     assert!(!body.contains(NO_LONGER_VALID), "{body}");
 }
 
+#[tokio::test]
+async fn a_disposable_email_refusal_shows_its_user_facing_message() {
+    let body = refused_sign_up(StatusCode::BAD_REQUEST, "disposable_email", false).await;
+    assert!(
+        body.contains("Disposable or temporary email addresses can&#39;t be used to sign up."),
+        "{body}"
+    );
+}
+
 #[test]
 fn only_a_plausible_token_and_an_address_hint_are_kept() {
     assert_eq!(super::invitation_token(" token-1 "), "token-1");

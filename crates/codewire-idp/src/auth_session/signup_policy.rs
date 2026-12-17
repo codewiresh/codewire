@@ -8,6 +8,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 
+use super::signup_email_domain::SignupEmailDomainPolicy;
+
 const SIGNUP_INVITE_CODE_HASHES_ENV: &str = "IDP_SIGNUP_INVITE_CODE_HASHES";
 const SIGNUP_MODE_ENV: &str = "IDP_SIGNUP";
 const SIGNUP_REASON_ENV: &str = "IDP_SIGNUP_REASON";
@@ -28,6 +30,9 @@ pub struct SignupInvitePolicy {
     /// Whether a sign-up that waits for the admin says why
     /// (`IDP_SIGNUP_REASON=required`); review mode always asks.
     reason_required: bool,
+    /// Disposable-domain blocklist and operator allowlist/blocklist overrides
+    /// checked on new sign-ups (#8098).
+    email_domain_policy: SignupEmailDomainPolicy,
 }
 
 /// How sign-up admits an account (#4121, docs/journeys/onboarding.md).
@@ -111,6 +116,7 @@ impl fmt::Debug for SignupInvitePolicy {
             .field("accepted_hash_count", &self.accepted_hashes.len())
             .field("mode", &self.mode)
             .field("reason_required", &self.reason_required)
+            .field("email_domain_policy", &self.email_domain_policy)
             .finish()
     }
 }
@@ -123,6 +129,7 @@ impl SignupInvitePolicy {
             open_signup: true,
             mode: SignupMode::Review,
             reason_required: false,
+            email_domain_policy: SignupEmailDomainPolicy::default(),
         }
     }
 
@@ -147,6 +154,7 @@ impl SignupInvitePolicy {
             open_signup: false,
             mode: SignupMode::Review,
             reason_required: false,
+            email_domain_policy: SignupEmailDomainPolicy::default(),
         })
     }
 
@@ -158,6 +166,15 @@ impl SignupInvitePolicy {
 
     pub fn mode(&self) -> SignupMode {
         self.mode
+    }
+
+    pub fn with_email_domain_policy(mut self, policy: SignupEmailDomainPolicy) -> Self {
+        self.email_domain_policy = policy;
+        self
+    }
+
+    pub fn email_domain_policy(&self) -> &SignupEmailDomainPolicy {
+        &self.email_domain_policy
     }
 
     /// The policy with `IDP_SIGNUP_REASON`: unset or empty, or `required`.

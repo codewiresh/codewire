@@ -163,6 +163,10 @@ async fn admit_checks(
     identity: &PendingIdentity,
     request: &CompleteSignupRequest,
 ) -> Result<bool, AppError> {
+    session
+        .signup_invite_policy
+        .email_domain_policy()
+        .check_email(&identity.email)?;
     validate_turnstile(session, &identity.email, &request.turnstile_token).await?;
     let enabled = session
         .signup_invite_policy

@@ -324,6 +324,9 @@ fn refusal_message<T>(identity: &IdentityResponse<T>, operation: &'static str) -
         Some(IdentityErrorCode::VerificationEmailUnsent) => {
             "Your request was saved, but verification email delivery is temporarily unavailable. Complete the challenge and submit again shortly.".to_owned()
         }
+        Some(IdentityErrorCode::DisposableEmail) => {
+            "Disposable or temporary email addresses can't be used to sign up. Use a permanent email address or a privacy relay.".to_owned()
+        }
         _ => user_message(identity.status, operation).to_owned(),
     }
 }

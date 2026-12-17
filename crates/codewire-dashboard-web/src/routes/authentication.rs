@@ -332,6 +332,9 @@ fn oauth_error_message(code: &str) -> Option<&'static str> {
         "rate_limited" => {
             "Too many sign-in attempts from this network. Wait a few minutes and try again."
         }
+        "disposable_email" => {
+            "Disposable or temporary email addresses can't be used to sign up. Use a permanent email address or a privacy relay."
+        }
         _ => {
             "Sign-in with that provider didn't finish. Try again, or sign in with your email and password."
         }

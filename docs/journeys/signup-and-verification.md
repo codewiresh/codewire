@@ -22,6 +22,7 @@ Updated 2026-12-07.
 | `signup-undeliverable` | not yet observed (#4548) | not yet observed (#4548) |
 | `signup-provider` | buttons, start, cancel and state refusals observed 2026-11-17 at `5c6631406` (#4062); a real provider sign-in reported working by the owner 2026-11-14, not walked | buttons, start, cancel and state refusals observed 2026-11-17 at v0.4.22 (#4062); a GitHub sign-up through review, a second GitHub sign-in, and Disconnect and Connect Google observed 2026-11-21 at v0.4.26 (#5646) |
 | `signup-gates` | not yet observed | not yet observed |
+| `signup-disposable-email` | not yet observed (#8098) | not yet observed (#8098) |
 | `account-password-reset` | not yet observed | not yet observed |
 | `account-admin-delete` | observed 2026-12-07 on Dev at `ea9855ea7d` (#4541) | not yet observed; a self-service deletion of an account with 2FA completed 2026-11-21 at v0.4.27 (#5767) |
 | `signup-unverified-purge` | observed 2026-11-15 at b183980df, a seeded account and a one-hour lifetime | observed 2026-11-20 at v0.4.25: 3 unverified simulator sign-ups purged after 7 days (#4541) |
@@ -733,3 +734,32 @@ Production.
   - Production, 2026-11-21 (#4816): the owner's €5 purchase. Billing
     logged the skip 0.4 s after the payment, and Stripe's receipt reached
     the owner, later than expected.
+
+## `signup-disposable-email`: disposable email domains blocked at sign-up
+
+Issue: #8098.
+
+- **Entry points:** the sign-up page (`POST /api/auth/sign-up`); OAuth sign-up
+  (`GET /api/auth/oauth/{provider}/callback` and
+  `POST /api/auth/oauth/signup/complete`).
+- **States to exercise:**
+  - a disposable email address (`user@deadsimpleemail.com`, `user@mailinator.com`,
+    or a subdomain `user@sub.deadsimpleemail.com`): refused with `400`
+    `disposable_email` and a clear error message on the sign-up form; no user
+    row is created and no verification email is sent;
+  - an allowed AI-agent inbox (`agentmail.to`) or privacy-forwarding relay
+    (`privaterelay.appleid.com`, `fastmail.com`, `simplelogin.com`,
+    `passmail.net`, `aleeas.com`): accepted through normal sign-up;
+  - an existing account signing in or linking OAuth: unaffected.
+- **Driving it:**
+  1. Submit the sign-up form with `burner@deadsimpleemail.com` and a valid
+     password. The page stays on `/signup` and displays the disposable-email
+     refusal message.
+  2. Submit `POST /api/auth/sign-up` directly with `burner@deadsimpleemail.com`:
+     answers `400` with `"code":"disposable_email"`.
+  3. Confirm a sign-up with a test inbox on `agentmail.to` or a privacy relay
+     is not blocked by the domain filter.
+- **Proof:** step 2 returns `400` `disposable_email`, `users` has no row for the
+  blocked address, and `codewire_idp_sign_up_refusals_total{reason="invalid"}`
+  increments.
+- **Observed:** not yet observed.

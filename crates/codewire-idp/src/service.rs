@@ -15,7 +15,7 @@ use sqlx::PgPool;
 use crate::{
     McpClientStore, PgAuthorizationStore, PgDeviceAuthorizationStore, PgKeyStore,
     PgTokenCustomizer, PgTokenStore, PgUserAuthenticator, SigningKekKeyring,
-    auth_session::{SignupInvitePolicy, SignupMode},
+    auth_session::{SignupEmailDomainPolicy, SignupInvitePolicy, SignupMode},
 };
 
 /// Static configuration for the idp service.
@@ -109,11 +109,13 @@ impl IdpConfig {
         let turnstile_secret_key = pick(&["TURNSTILE_SECRET_KEY"], &mut value).unwrap_or_default();
         let turnstile_bypass_email =
             pick(&["IDP_TURNSTILE_BYPASS_EMAIL"], &mut value).unwrap_or_default();
+        let signup_email_domain_policy = SignupEmailDomainPolicy::from_values(&mut value)?;
         let signup_invite_policy = SignupInvitePolicy::from_sha256_hashes(
             value("IDP_SIGNUP_INVITE_CODE_HASHES").as_deref(),
         )?
         .with_mode(SignupMode::from_env_value(value("IDP_SIGNUP").as_deref())?)
-        .with_reason_setting(value("IDP_SIGNUP_REASON").as_deref())?;
+        .with_reason_setting(value("IDP_SIGNUP_REASON").as_deref())?
+        .with_email_domain_policy(signup_email_domain_policy);
         let revoke_reused_refresh_tokens =
             match pick(&["IDP_REFRESH_REUSE_REVOKES"], &mut value).as_deref() {
                 None | Some("false") => false,
@@ -442,5 +444,33 @@ mod tests {
         }
         let unknown = config(Some("closed")).unwrap_err();
         assert!(unknown.to_string().contains("IDP_SIGNUP"));
+    }
+
+    #[test]
+    fn signup_email_domain_policy_is_owned_by_idp_configuration() {
+        let cfg = IdpConfig::from_values(|key| match key {
+            "PUBLIC_OIDC_ISSUER_URL" => Some("https://idp.example".to_owned()),
+            "IDP_SIGNUP_EMAIL_DOMAIN_ALLOWLIST" => Some("deadsimpleemail.com".to_owned()),
+            "IDP_SIGNUP_EMAIL_DOMAIN_BLOCKLIST" => Some("burner.example".to_owned()),
+            _ => None,
+        })
+        .expect("configured email domain policy resolves");
+
+        let domain_policy = cfg.signup_invite_policy.email_domain_policy();
+        assert!(domain_policy.is_email_allowed("user@deadsimpleemail.com"));
+        assert!(!domain_policy.is_email_allowed("user@burner.example"));
+        assert!(domain_policy.is_email_allowed("agent@agentmail.to"));
+
+        let invalid = IdpConfig::from_values(|key| match key {
+            "PUBLIC_OIDC_ISSUER_URL" => Some("https://idp.example".to_owned()),
+            "IDP_SIGNUP_DISPOSABLE_EMAIL_POLICY" => Some("invalid".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            invalid
+                .to_string()
+                .contains("IDP_SIGNUP_DISPOSABLE_EMAIL_POLICY")
+        );
     }
 }
