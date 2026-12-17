@@ -2649,6 +2649,7 @@ dependencies = [
  "codewire-egress-front-door-bridge",
  "codewire-egress-node",
  "codewire-egress-policy",
+ "codewire-metal-worker",
  "codewire-platform-credentials",
  "codewire-project",
  "codewire-protected-store",

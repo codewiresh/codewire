@@ -14,6 +14,8 @@ pub const RUNTIME_CLASS_CONFIDENTIAL: &str = "confidential";
 pub const RUNTIME_CLASS_STANDARD: &str = "standard";
 /// gVisor (`runsc` user-space Sentry kernel) runtime class (#6935).
 pub const RUNTIME_CLASS_GVISOR: &str = "gvisor";
+/// Dedicated bare-metal Talos worker (`cw-metal-worker`) runtime class (#8109).
+pub const RUNTIME_CLASS_METAL_V2: &str = "metal-v2";
 pub const RUNTIME_PROFILE_NONE: &str = "none";
 pub const RUNTIME_PROFILE_RUNC: &str = "runc";
 pub const RUNTIME_PROFILE_COMMODITY: &str = "commodity";
@@ -22,6 +24,50 @@ pub const RUNTIME_PROFILE_CONFIDENTIAL: &str = "confidential";
 pub const RUNTIME_PROFILE_STANDARD: &str = "standard";
 /// Organization opt-in, discounted gVisor (`runsc`) runtime profile (#6935).
 pub const RUNTIME_PROFILE_GVISOR: &str = "gvisor";
+/// Organization opt-in bare-metal Talos worker runtime profile (`cw-metal-worker`
+/// + `MetalDriver`, #8109). Never enabled by default.
+pub const RUNTIME_PROFILE_METAL_V2: &str = "metal-v2";
+/// Comma-separated list of organization IDs permitted to use `metal-v2` (#8109).
+/// Empty by default (disabled for all organizations unless explicitly opted in).
+pub const METAL_V2_ALLOWED_ORG_IDS_ENV: &str = "METAL_V2_ALLOWED_ORG_IDS";
+
+/// Fail-closed organization allowlist for the `metal-v2` runtime profile (#8109).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetalV2OrgGate {
+    allowed_org_ids: std::collections::BTreeSet<String>,
+}
+
+impl MetalV2OrgGate {
+    /// Parse a comma-separated allowlist. Empty input produces a closed gate;
+    /// wildcard entries (`*`) are rejected so org-gating is always explicit.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut allowed_org_ids = std::collections::BTreeSet::new();
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if entry == "*" {
+                return Err(format!(
+                    "{METAL_V2_ALLOWED_ORG_IDS_ENV} refuses wildcard '*'; list explicit org IDs"
+                ));
+            }
+            allowed_org_ids.insert(entry.to_owned());
+        }
+        Ok(Self { allowed_org_ids })
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(METAL_V2_ALLOWED_ORG_IDS_ENV) {
+            Ok(raw) => Self::parse(&raw),
+            Err(_) => Ok(Self::default()),
+        }
+    }
+
+    pub fn is_allowed(&self, organization_id: &str) -> bool {
+        !organization_id.is_empty() && self.allowed_org_ids.contains(organization_id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allowed_org_ids.is_empty()
+    }
+}
 /// What a `standard` workspace container's limits hold beyond the user's
 /// size: the VM process and the runtime beside the guest. The request stays
 /// the user's size, and billing subtracts this from the CPU limit, so a
@@ -154,6 +200,12 @@ pub fn validate_managed_runtime_profile(
             spec.docker_mode
         )),
         RUNTIME_PROFILE_GVISOR => Ok(()),
+        // `metal-v2` runs Docker inside the Cloud Hypervisor guest VM (#8109).
+        RUNTIME_PROFILE_METAL_V2 if spec.docker_mode != DOCKER_MODE_NONE => Err(format!(
+            "the metal-v2 runtime profile runs Docker inside its VM; Docker mode {:?} is not supported",
+            spec.docker_mode
+        )),
+        RUNTIME_PROFILE_METAL_V2 => Ok(()),
         RUNTIME_PROFILE_RUNC | RUNTIME_PROFILE_NONE => {
             if allow_diagnostic {
                 Ok(())
@@ -208,6 +260,7 @@ fn runtime_class_for_profile(profile: &str) -> String {
         RUNTIME_PROFILE_CONFIDENTIAL => RUNTIME_CLASS_CONFIDENTIAL.to_string(),
         RUNTIME_PROFILE_STANDARD => RUNTIME_CLASS_STANDARD.to_string(),
         RUNTIME_PROFILE_GVISOR => RUNTIME_CLASS_GVISOR.to_string(),
+        RUNTIME_PROFILE_METAL_V2 => RUNTIME_CLASS_METAL_V2.to_string(),
         _ => profile.to_string(),
     }
 }

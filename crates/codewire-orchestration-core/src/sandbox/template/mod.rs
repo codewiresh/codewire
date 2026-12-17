@@ -79,15 +79,17 @@ pub use network::{
 pub(crate) use network::{legacy_world_peers, world_peers};
 pub use runtime_policy::{
     DOCKER_MODE_GUEST_DIND, DOCKER_MODE_LOCAL_DIND_DIRECT, DOCKER_MODE_NONE,
-    DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_COMMODITY_32G,
-    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
+    DOCKER_MODE_PROFILE_DEFAULT, METAL_V2_ALLOWED_ORG_IDS_ENV, MetalV2OrgGate,
+    RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_COMMODITY_32G, RUNTIME_CLASS_CONFIDENTIAL,
+    RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_METAL_V2, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
-    RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec,
-    STANDARD_BLOCK_STORAGE_CLASS_ENV, STANDARD_STORAGE_LAYOUT_ENV, STANDARD_VMM_CPU_MILLICORES,
-    STANDARD_VMM_MEMORY_MIB, StandardStorageLayout, commodity_runtime_class,
-    confidential_workspace_storage_class, configured_standard_storage_layout,
-    is_commodity_runtime_class, required_workspace_storage_class, runtime_profile_spec,
-    standard_block_storage_class, validate_managed_runtime_profile,
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD,
+    RuntimeProfileSpec, STANDARD_BLOCK_STORAGE_CLASS_ENV, STANDARD_STORAGE_LAYOUT_ENV,
+    STANDARD_VMM_CPU_MILLICORES, STANDARD_VMM_MEMORY_MIB, StandardStorageLayout,
+    commodity_runtime_class, confidential_workspace_storage_class,
+    configured_standard_storage_layout, is_commodity_runtime_class,
+    required_workspace_storage_class, runtime_profile_spec, standard_block_storage_class,
+    validate_managed_runtime_profile,
 };
 pub(crate) use runtime_policy::{dind_image, docker_data_size_gib};
 pub use standard::validate_sizing as validate_standard_sizing;

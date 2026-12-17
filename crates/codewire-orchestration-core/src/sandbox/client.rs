@@ -254,6 +254,10 @@ pub struct WorkspaceSandboxIdentity {
 }
 
 impl WorkspaceSandboxIdentity {
+    pub(crate) fn from_verified_driver(name: String, uid: String) -> Self {
+        Self { name, uid }
+    }
+
     /// A suspended Sandbox as tests name it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn synthetic(name: &str, uid: &str) -> Self {

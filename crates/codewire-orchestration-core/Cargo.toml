@@ -22,6 +22,7 @@ codewire-daemon-bridge = { workspace = true }
 codewire-daemon-proto = { workspace = true }
 codewire-egress-node = { workspace = true }
 codewire-egress-policy = { workspace = true }
+codewire-metal-worker = { workspace = true }
 codewire-platform-credentials = { workspace = true }
 codewire-project = { workspace = true }
 codewire-protected-store = { workspace = true, features = ["platform"] }

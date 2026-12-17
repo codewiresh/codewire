@@ -12,6 +12,7 @@ mod backend;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 pub mod kubernetes;
+pub mod metal;
 pub mod observation;
 pub mod rendering;
 

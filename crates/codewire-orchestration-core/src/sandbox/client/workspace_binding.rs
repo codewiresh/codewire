@@ -73,6 +73,10 @@ impl RuntimeIdentityObservation {
         &self.sandbox_uid
     }
 
+    pub(crate) fn from_verified_driver(sandbox_uid: String, pod: WorkspacePodIdentity) -> Self {
+        Self { sandbox_uid, pod }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(sandbox_uid: &str, pod_name: &str, pod_uid: &str) -> Self {
         Self {
