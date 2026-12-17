@@ -32,6 +32,10 @@
 //! before it builds a Kubernetes client. Confidential environments are never
 //! pooled.
 
+use codewire_daemon_proto::{
+    POD_RUNTIME_IMAGE_DIGEST_ENV, POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV,
+    POD_RUNTIME_IMAGE_DISK_ID_ENV, POD_RUNTIME_WORKSPACE_IMAGE_ENV,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -386,28 +390,39 @@ fn normalize_spec_for_rollout_family(template_spec: &Value) -> Value {
                     let stripped = strip_image_digest(img).to_owned();
                     container["image"] = Value::String(stripped);
                 }
-                if container.get("name").and_then(Value::as_str) == Some("workspace")
-                    && let Some(env) = container.get_mut("env").and_then(Value::as_array_mut)
-                {
-                    let is_image_disk = env
-                        .iter()
-                        .any(|entry| entry["name"] == "CODEWIRE_IMAGE_DISK_ID");
-                    env.retain(|entry| {
-                        !matches!(
-                            entry["name"].as_str(),
-                            Some(
-                                "CODEWIRE_IMAGE_DISK_ID"
-                                    | "CODEWIRE_IMAGE_DISK_BUILD_ID"
-                                    | "CODEWIRE_POD_RUNTIME_IMAGE_DIGEST"
+                if container.get("name").and_then(Value::as_str) == Some("workspace") {
+                    // Strip K8s scheduler reservation hints (`requests.cpu` /
+                    // `requests.memory`) that vary only with host sharing ratios
+                    // (`CpuSharingRatio` / `MemorySharingRatio`) while keeping
+                    // `resources.limits` and guest `CODEWIRE_VM_*` sizing exact.
+                    if let Some(requests) = container
+                        .pointer_mut("/resources/requests")
+                        .and_then(Value::as_object_mut)
+                    {
+                        requests.remove("cpu");
+                        requests.remove("memory");
+                    }
+                    if let Some(env) = container.get_mut("env").and_then(Value::as_array_mut) {
+                        let is_image_disk = env
+                            .iter()
+                            .any(|entry| entry["name"] == POD_RUNTIME_IMAGE_DISK_ID_ENV);
+                        env.retain(|entry| {
+                            !matches!(
+                                entry["name"].as_str(),
+                                Some(name)
+                                    if name == POD_RUNTIME_IMAGE_DISK_ID_ENV
+                                        || name == POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV
+                                        || name == POD_RUNTIME_IMAGE_DIGEST_ENV
                             )
-                        )
-                    });
-                    if is_image_disk {
-                        for entry in env.iter_mut() {
-                            if entry["name"] == "CODEWIRE_WORKSPACE_IMAGE"
-                                && let Some(val) = entry.get("value").and_then(Value::as_str)
-                            {
-                                entry["value"] = Value::String(strip_image_digest(val).to_owned());
+                        });
+                        if is_image_disk {
+                            for entry in env.iter_mut() {
+                                if entry["name"] == POD_RUNTIME_WORKSPACE_IMAGE_ENV
+                                    && let Some(val) = entry.get("value").and_then(Value::as_str)
+                                {
+                                    entry["value"] =
+                                        Value::String(strip_image_digest(val).to_owned());
+                                }
                             }
                         }
                     }

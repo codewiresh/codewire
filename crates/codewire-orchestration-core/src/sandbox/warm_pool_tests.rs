@@ -1,8 +1,9 @@
 use super::*;
 use crate::sandbox::shadow_warm_pool_name;
 use crate::sandbox::template::{
-    CpuSharingRatio, CredentialRuntimeTemplateConfig, DOCKER_MODE_GUEST_DIND,
-    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_RUNC,
+    CpuSharingRatio, CredentialRuntimeTemplateConfig, DOCKER_MODE_GUEST_DIND, GatewayPeer,
+    HostedEgressTemplate, MemorySharingRatio, RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_RUNC,
+    RUNTIME_PROFILE_STANDARD, StandardRuntime,
 };
 
 const NAMESPACE: &str = "dev-sandboxes";
@@ -1074,7 +1075,7 @@ fn pool_rollout_family_matches_across_routine_image_digests_only() {
                         { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111" },
                         { "name": "CODEWIRE_IMAGE_DISK_ID", "value": "disk-id-a" },
                         { "name": "CODEWIRE_IMAGE_DISK_BUILD_ID", "value": "build-id-a" },
-                        { "name": "CODEWIRE_POD_RUNTIME_IMAGE_DIGEST", "value": "sha256:aaaa" }
+                        { "name": POD_RUNTIME_IMAGE_DIGEST_ENV, "value": "sha256:aaaa" }
                     ]
                 }],
                 "initContainers": [{
@@ -1107,7 +1108,7 @@ fn pool_rollout_family_matches_across_routine_image_digests_only() {
                         { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "registry.example.invalid/codewire/workspace@sha256:2222222222222222222222222222222222222222222222222222222222222222" },
                         { "name": "CODEWIRE_IMAGE_DISK_ID", "value": "disk-id-b" },
                         { "name": "CODEWIRE_IMAGE_DISK_BUILD_ID", "value": "build-id-b" },
-                        { "name": "CODEWIRE_POD_RUNTIME_IMAGE_DIGEST", "value": "sha256:dddd" }
+                        { "name": POD_RUNTIME_IMAGE_DIGEST_ENV, "value": "sha256:dddd" }
                     ]
                 }],
                 "initContainers": [{
@@ -1184,5 +1185,145 @@ fn pool_rollout_family_matches_across_routine_image_digests_only() {
     assert_ne!(
         pool_rollout_family(&oci_ubuntu, "standard", "v1"),
         pool_rollout_family(&oci_alpine, "standard", "v1")
+    );
+}
+
+/// Regression test (#8068): render real `standard` warm-pool templates (not
+/// hand-written JSON stubs) so any env-var rename or template-spec change in
+/// `standard.rs` cannot silently break `pool_rollout_family` during routine
+/// `pod-runtime` / `workspace-disk` digest bumps or host sharing-ratio tuning.
+#[test]
+fn pool_rollout_family_matches_rendered_standard_template_across_digest_and_sharing_rollout() {
+    crate::egress::gateway_check::assume_verified();
+    let egress = HostedEgressTemplate {
+        stream_addr: "10.44.0.89:8089".into(),
+        binding_addr: "10.44.0.87:8087".into(),
+        fence_revision: "2".into(),
+        gateway: GatewayPeer {
+            namespace: "gateway-proxies".into(),
+            gateway_name: "public".into(),
+            gateway_namespace: "gateway".into(),
+            port: 10443,
+        },
+        derp_tls_port: 8443,
+        gateway_addr: "10.44.0.43:443".into(),
+        derp_addr: "derp.example.invalid=10.44.0.84:8443".into(),
+        cluster_dns_ip: "10.44.0.10".into(),
+        udp_relay_peers: vec!["198.51.100.35:41641".into()],
+        oci_mirror_addr: None,
+    };
+    let runtime_v1 = StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b registry.example.invalid/codewire/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    )
+    .unwrap()
+    .unwrap();
+    let runtime_v2 = StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "registry.example.invalid/codewire/workspace-disk@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc dddddddddddddddddddddddddddddddd registry.example.invalid/codewire/workspace@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    )
+    .unwrap()
+    .unwrap();
+
+    let base_opts = TemplateOpts {
+        image: "registry.example.invalid/codewire/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555".into(),
+        support_image: SUPPORT_IMAGE.into(),
+        dind_image: DIND_IMAGE.into(),
+        runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+        credential_runtime: Some(CredentialRuntimeTemplateConfig::synthetic(NAMESPACE)),
+        workspace_binding_url: BINDING_URL.into(),
+        api_base_url: "https://example.invalid".into(),
+        server_namespace: "dev".into(),
+        cpu_millicores: 2000,
+        memory_mib: 8192,
+        disk_gib: 120,
+        workspace_storage_class: "linstor-local".into(),
+        hosted_egress: Some(egress),
+        standard_runtime: Some(runtime_v1),
+        ..Default::default()
+    };
+
+    // 1. Routine pod-runtime + workspace-disk + daemon digest bump.
+    let digest_bumped_opts = TemplateOpts {
+        image: "registry.example.invalid/codewire/workspace@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+        support_image: "registry.example.invalid/codewire/daemon@sha256:9999999999999999999999999999999999999999999999999999999999999999".into(),
+        standard_runtime: Some(runtime_v2),
+        ..base_opts.clone()
+    };
+
+    // 2. Host cpu_sharing / memory_sharing ratio tuning (keeps limits + guest VM sizing identical).
+    let sharing_tuned_opts = TemplateOpts {
+        cpu_sharing: CpuSharingRatio::parse(Some("2")).unwrap(),
+        memory_sharing: MemorySharingRatio::parse(Some("2")).unwrap(),
+        ..digest_bumped_opts.clone()
+    };
+
+    let base_pool = render(&base_opts);
+    let digest_pool = render(&digest_bumped_opts);
+    let sharing_pool = render(&sharing_tuned_opts);
+
+    // Sanity check: the rendered template actually emits POD_RUNTIME_IMAGE_DIGEST_ENV.
+    let base_env = base_pool.template["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("workspace env");
+    assert!(
+        base_env
+            .iter()
+            .any(|e| e["name"] == POD_RUNTIME_IMAGE_DIGEST_ENV),
+        "rendered standard warm-pool template must emit {POD_RUNTIME_IMAGE_DIGEST_ENV}"
+    );
+
+    assert_ne!(base_pool.revision, digest_pool.revision);
+    assert_ne!(digest_pool.revision, sharing_pool.revision);
+
+    let fam_base = pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1");
+    let fam_digest = pool_rollout_family(
+        &digest_pool.template["spec"],
+        RUNTIME_PROFILE_STANDARD,
+        "v1",
+    );
+    let fam_sharing = pool_rollout_family(
+        &sharing_pool.template["spec"],
+        RUNTIME_PROFILE_STANDARD,
+        "v1",
+    );
+    assert_eq!(fam_base.len(), 64);
+    assert_eq!(
+        fam_base, fam_digest,
+        "pod-runtime / workspace-disk / daemon digest bump must preserve rollout_family"
+    );
+    assert_eq!(
+        fam_base, fam_sharing,
+        "cpu_sharing / memory_sharing ratio tuning must preserve rollout_family"
+    );
+
+    // 3. Shape change, prewarm_browser change, and epoch bump MUST still separate families.
+    let smaller_shape = render(&TemplateOpts {
+        memory_mib: 4096,
+        ..base_opts.clone()
+    });
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(
+            &smaller_shape.template["spec"],
+            RUNTIME_PROFILE_STANDARD,
+            "v1"
+        )
+    );
+    let browser_pool = render(&TemplateOpts {
+        prewarm_browser: true,
+        ..base_opts.clone()
+    });
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(
+            &browser_pool.template["spec"],
+            RUNTIME_PROFILE_STANDARD,
+            "v1"
+        )
+    );
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v2")
     );
 }
