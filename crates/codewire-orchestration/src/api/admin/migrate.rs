@@ -7,7 +7,7 @@ use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use sqlx::FromRow;
 
 use crate::api::ApiState;
-use crate::temporal::MigrateEnvironmentCommand;
+use crate::temporal::{LiveMigrateEnvironmentCommand, MigrateEnvironmentCommand};
 use crate::worker::migrate::MAX_REPLICA_SYNC_TIMEOUT;
 
 /// Response returned after dispatching [`crate::temporal::MigrateEnvironmentWorkflow`].
@@ -24,9 +24,18 @@ struct EnvMigratePreflightRow {
     id: String,
     runtime_profile: String,
     isolation_tier: String,
+    storage_layout: String,
     state: String,
     desired_state: String,
     deletion_requested_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn should_use_live_migration(row: &EnvMigratePreflightRow) -> bool {
+    row.runtime_profile == RUNTIME_PROFILE_STANDARD
+        && row.isolation_tier != "confidential"
+        && row.storage_layout == "block"
+        && row.state == "running"
+        && row.desired_state == "running"
 }
 
 fn validate_request(
@@ -113,7 +122,7 @@ pub async fn migrate_environment_core(
         validate_request(environment_id, target_node, sync_timeout_seconds)?;
 
     let row: Option<EnvMigratePreflightRow> = sqlx::query_as(
-        r#"SELECT id, runtime_profile, isolation_tier, state, desired_state, deletion_requested_at
+        r#"SELECT id, runtime_profile, isolation_tier, storage_layout, state, desired_state, deletion_requested_at
              FROM environments
             WHERE id = $1"#,
     )
@@ -129,26 +138,40 @@ pub async fn migrate_environment_core(
     };
     check_env_migratable(&row)?;
 
-    let workflow_id = state
-        .temporal_trigger
-        .trigger_migrate_environment(MigrateEnvironmentCommand {
-            environment_id: row.id.clone(),
-            target_node: target_node.clone(),
-            actor_user_id: Some(actor_user_id.to_owned()),
-            sync_timeout_secs,
-            trace_context: Default::default(),
-        })
-        .await
-        .map_err(|err| {
-            let msg = format!("{err:#}");
-            if msg.contains("already") || msg.contains("AlreadyExists") {
-                AppError::Conflict(
-                    format!("migration is already running for environment '{}'", row.id).into(),
-                )
-            } else {
-                AppError::Internal(anyhow::anyhow!("start migration workflow: {msg}"))
-            }
-        })?;
+    let start_result = if should_use_live_migration(&row) {
+        state
+            .temporal_trigger
+            .trigger_live_migrate_environment(LiveMigrateEnvironmentCommand {
+                environment_id: row.id.clone(),
+                target_node: target_node.clone(),
+                actor_user_id: Some(actor_user_id.to_owned()),
+                sync_timeout_secs,
+                dual_primary_ttl_secs: None,
+                trace_context: Default::default(),
+            })
+            .await
+    } else {
+        state
+            .temporal_trigger
+            .trigger_migrate_environment(MigrateEnvironmentCommand {
+                environment_id: row.id.clone(),
+                target_node: target_node.clone(),
+                actor_user_id: Some(actor_user_id.to_owned()),
+                sync_timeout_secs,
+                trace_context: Default::default(),
+            })
+            .await
+    };
+    let workflow_id = start_result.map_err(|err| {
+        let msg = format!("{err:#}");
+        if msg.contains("already") || msg.contains("AlreadyExists") {
+            AppError::Conflict(
+                format!("migration is already running for environment '{}'", row.id).into(),
+            )
+        } else {
+            AppError::Internal(anyhow::anyhow!("start migration workflow: {msg}"))
+        }
+    })?;
 
     Ok(MigrateEnvironmentView {
         workflow_id,
@@ -167,10 +190,29 @@ mod tests {
             id: "env-1".to_owned(),
             runtime_profile: profile.to_owned(),
             isolation_tier: tier.to_owned(),
+            storage_layout: "filesystem".to_owned(),
             state: state.to_owned(),
             desired_state: desired.to_owned(),
             deletion_requested_at: None,
         }
+    }
+
+    #[test]
+    fn live_migration_routing_selects_only_running_standard_block_sandboxes() {
+        let mut block_running = row("standard", "default", "running", "running");
+        block_running.storage_layout = "block".to_owned();
+        assert!(should_use_live_migration(&block_running));
+
+        let mut block_suspended = row("standard", "default", "suspended", "stopped");
+        block_suspended.storage_layout = "block".to_owned();
+        assert!(!should_use_live_migration(&block_suspended));
+
+        let fs_running = row("standard", "default", "running", "running");
+        assert!(!should_use_live_migration(&fs_running));
+
+        let mut conf_block = row("standard", "confidential", "running", "running");
+        conf_block.storage_layout = "block".to_owned();
+        assert!(!should_use_live_migration(&conf_block));
     }
 
     #[test]

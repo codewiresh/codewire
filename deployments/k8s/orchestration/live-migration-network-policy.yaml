@@ -1,0 +1,80 @@
+# Static cluster-owned NetworkPolicy for Cloud Hypervisor live migration (#8023).
+# Allows Pod-to-Pod TCP strictly on port 7786 (the ephemeral one-shot mTLS
+# migration tunnel) between admitted claimed `standard` runtime Pods in the
+# same sandbox namespace. Egress is further restricted to peers carrying
+# `codewire.sh/migration-target=true` (admitted by the VAP only on raw Block
+# `standard` receive-migration Pods). Orchestration cannot edit or delete this
+# policy (codewire-orchestration-network-policy VAP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-live-migration
+  namespace: prod
+  labels:
+    app.kubernetes.io/component: orchestration
+spec:
+  podSelector:
+    matchExpressions:
+      - key: codewire.sh/direct-warm-pool
+        operator: Exists
+      - key: codewire.sh/environment-id
+        operator: Exists
+      - key: codewire.sh/type
+        operator: In
+        values:
+          - workspace
+      - key: codewire.sh/runtime-profile
+        operator: NotIn
+        values:
+          - gvisor
+      - key: codewire.sh/isolation-tier
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: codewire.sh/direct-warm-pool
+                operator: Exists
+              - key: codewire.sh/environment-id
+                operator: Exists
+              - key: codewire.sh/type
+                operator: In
+                values:
+                  - workspace
+              - key: codewire.sh/runtime-profile
+                operator: NotIn
+                values:
+                  - gvisor
+              - key: codewire.sh/isolation-tier
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 7786
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: codewire.sh/direct-warm-pool
+                operator: Exists
+              - key: codewire.sh/environment-id
+                operator: Exists
+              - key: codewire.sh/type
+                operator: In
+                values:
+                  - workspace
+              - key: codewire.sh/migration-target
+                operator: In
+                values:
+                  - "true"
+              - key: codewire.sh/runtime-profile
+                operator: NotIn
+                values:
+                  - gvisor
+              - key: codewire.sh/isolation-tier
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 7786

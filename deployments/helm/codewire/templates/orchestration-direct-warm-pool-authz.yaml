@@ -289,6 +289,22 @@ spec:
       expression: >-
         variables.isCreate &&
         request.name.matches('^cw-(snap|ckpt|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$')
+    - name: standardBlockPod
+      expression: >-
+        variables.standardPod &&
+        variables.pod.containers.exists(c, c.name == 'workspace' &&
+        has(c.volumeDevices) && size(c.volumeDevices) == 1 &&
+        c.volumeDevices[0].name == 'workspace' &&
+        c.volumeDevices[0].devicePath == '/dev/codewire-workspace' &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE' &&
+        !has(e.valueFrom) && has(e.value) && e.value == '/dev/codewire-workspace'))
+    - name: migrationTargetPod
+      expression: >-
+        variables.isCreate && variables.isStartMode && variables.standardBlockPod &&
+        has(object.metadata.labels) &&
+        'codewire.sh/migration-target' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/migration-target'] == 'true'
   validations:
     # Exact slot naming, zero ownerReferences, required pool labels, revision
     # annotation, and forbidden labels apply to BOTH CREATE and UPDATE, so
@@ -331,7 +347,8 @@ spec:
         !('codewire.sh/isolation-tier' in object.metadata.labels) &&
         (!has(object.metadata.annotations) || !('codewire.sh/confidential-init-data' in object.metadata.annotations)) &&
         request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$') &&
-        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']) &&
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'] || (variables.migrationTargetPod && k == 'codewire.sh/migration-target')) &&
+        (!('codewire.sh/migration-target' in object.metadata.labels) || variables.migrationTargetPod) &&
         (variables.gvisorPod ? ('codewire.sh/runtime-profile' in object.metadata.labels && object.metadata.labels['codewire.sh/runtime-profile'] == 'gvisor') : !('codewire.sh/runtime-profile' in object.metadata.labels)) &&
         object.metadata.labels['codewire.sh/type'] == 'workspace' &&
         'codewire.sh/direct-warm-pool' in object.metadata.labels &&
@@ -413,7 +430,20 @@ spec:
         has(e.value) && e.value == 'true' ||
         variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_VM_RESTORE_GENERATION' && dyn(e).all(k, k in ['name', 'value']) &&
-        has(e.value) && e.value.matches('^[1-9][0-9]*$'))))
+        has(e.value) && e.value.matches('^[1-9][0-9]*$') ||
+        variables.standardBlockPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value == '/dev/codewire-workspace' ||
+        variables.migrationTargetPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_VM_MIGRATION_GENERATION' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.matches('^[1-9][0-9]*$') &&
+        e.value == object.metadata.labels['codewire.sh/environment-operation-generation'] ||
+        variables.migrationTargetPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_VM_MIGRATION_PORT' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.matches('^[1-9][0-9]{0,4}$') ||
+        variables.migrationTargetPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_VM_MIGRATION_PEER_CERT_SHA256' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.matches('^[0-9a-f]{64}$'))))
       message: a direct warm-pool Pod sets only the identity-free workspace and DinD variables (plus broker, gVisor sidecar, or standard VM literals when applicable), takes no envFrom and reads only its own Pod UID
     # Immutable pool-revision and binding listener URL on workspace container.
     # Standard oci-pull Pods are per-environment (never pooled) and must omit
@@ -484,7 +514,7 @@ spec:
         dyn(v.persistentVolumeClaim).all(k, k in ['claimName', 'readOnly']) &&
         (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly) &&
         has(v.persistentVolumeClaim.claimName) &&
-        (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace' || (variables.isStartMode && !variables.confidentialPod && v.persistentVolumeClaim.claimName.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$'))))))))
+        (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace' || (variables.isStartMode && !variables.confidentialPod && v.persistentVolumeClaim.claimName.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$')) || (variables.migrationTargetPod && v.persistentVolumeClaim.claimName.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$'))))))))
       message: a direct Pod mounts only allowed volumes and its workspace PVC (<pod>-workspace, cw-bpool-<gib>gi-<hex>-workspace in start mode, or workspace-<pod> for clearing)
     # Dedicated tokenless codewire-sandbox ServiceAccount.
     - expression: >-
@@ -535,7 +565,18 @@ spec:
         has(c.env) &&
         c.env.exists_one(e, e.name == 'CODEWIRE_VM_STATE') &&
         c.env.exists(e, e.name == 'CODEWIRE_VM_STATE' && has(e.value) &&
-        (variables.isStartMode ? (e.value in ['new', 'existing']) : (e.value == 'new')))))
+        (variables.migrationTargetPod ? (e.value == 'receive-migration') : (variables.isStartMode ? (e.value in ['new', 'existing']) : (e.value == 'new')))) &&
+        (!variables.standardBlockPod || (
+        !variables.standardOciPull &&
+        variables.volumes.exists(v, v.name == 'runtime-state' && has(v.emptyDir)) &&
+        has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, m.name == 'runtime-state' && m.mountPath == '/state') &&
+        !c.volumeMounts.exists(m, m.name == 'workspace'))) &&
+        (!variables.migrationTargetPod || (
+        has(variables.pod.affinity) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_MIGRATION_GENERATION' && !has(e.valueFrom) && has(e.value) &&
+        e.value.matches('^[1-9][0-9]*$') &&
+        e.value == object.metadata.labels['codewire.sh/environment-operation-generation'])))))
       message: a direct standard Pod runs one workspace container with codewire.sh/kvm=1, valid VM state, and either the deployment's digest-pinned workspace disk at /image or identity-labeled oci-pull mode
     # Confidential SEV-SNP pod-runtime direct Pod shape (#7414): identity-labeled,
     # broker-only, one workspace container with zero initContainers, codewire.sh/sev-snp=1,
@@ -545,7 +586,7 @@ spec:
     - expression: >-
         !variables.isCreate || (
         variables.volumes.all(v, v.name != 'runtime-state' ||
-        variables.confidentialPod && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
+        (variables.confidentialPod || variables.standardBlockPod) && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
         dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
         has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' &&
         has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '64Mi') &&
@@ -651,7 +692,7 @@ spec:
     - expression: >-
         !variables.isCreate || variables.isClearing || (
         variables.pod.containers.all(c, !has(c.volumeDevices) ||
-        (variables.confidentialPod && c.name == 'workspace' && size(c.volumeDevices) == 1 &&
+        ((variables.confidentialPod || variables.standardBlockPod) && c.name == 'workspace' && size(c.volumeDevices) == 1 &&
         c.volumeDevices[0].name == 'workspace' && c.volumeDevices[0].devicePath == '/dev/codewire-workspace')) &&
         (!has(variables.pod.initContainers) ||
         variables.pod.initContainers.all(c, !has(c.volumeDevices) ||
@@ -1019,7 +1060,9 @@ spec:
         has(object.spec.volumeMode) && object.spec.volumeMode == 'Block' &&
         object.spec.accessModes == ['ReadWriteOncePod']
         ) : (
-        object.spec.accessModes == ['ReadWriteOnce'])) &&
+        object.spec.accessModes == ['ReadWriteOnce'] ||
+        (has(object.spec.volumeMode) && object.spec.volumeMode == 'Block' &&
+        object.spec.accessModes == ['ReadWriteMany']))) &&
         has(object.spec.resources) && has(object.spec.resources.requests) &&
         'storage' in object.spec.resources.requests
       message: direct PVCs must be ReadWriteOnce claims (or raw Block ReadWriteOncePod with no dataSource for confidential) with no dataSourceRef, selector, empty storageClassName or pre-bound volumeName, and may only restore from a matching Codewire VolumeSnapshot

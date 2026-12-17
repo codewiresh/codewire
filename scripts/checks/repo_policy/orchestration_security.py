@@ -221,6 +221,7 @@ DIRECT_WARM_POOL_POLICY = "codewire-orchestration-direct-warm-pool"
 DIRECT_WARM_POOL_PVC_POLICY = "codewire-orchestration-direct-warm-pool-pvc"
 DIRECT_WARM_POOL_NETWORK_POLICY = "cw-direct-warm-pool"
 DIRECT_WARM_CLAIMED_NETWORK_POLICY = "cw-direct-warm-claimed"
+LIVE_MIGRATION_NETWORK_POLICY = "cw-live-migration"
 SNAPSHOT_CLEARING_NETWORK_POLICY = "cw-snapshot-clearing"
 OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY = "cw-oci-image-cache-build"
 WARM_POOL_NAME_PATTERN = "^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$"
@@ -2164,6 +2165,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
         pvc_binding = exactly_one(resources, "ValidatingAdmissionPolicyBinding", DIRECT_WARM_POOL_PVC_POLICY, label, output)
         netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_POOL_NETWORK_POLICY, label, output)
         claimed_netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_CLAIMED_NETWORK_POLICY, label, output)
+        live_migration_netpol = exactly_one(resources, "NetworkPolicy", LIVE_MIGRATION_NETWORK_POLICY, label, output)
         clearing_netpol = exactly_one(resources, "NetworkPolicy", SNAPSHOT_CLEARING_NETWORK_POLICY, label, output)
         oci_cache_netpol = exactly_one(resources, "NetworkPolicy", OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY, label, output)
         if pod_policy:
@@ -2182,7 +2184,13 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0",
                 "object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-",
                 "request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')",
-                "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'])",
+                "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'] || (variables.migrationTargetPod && k == 'codewire.sh/migration-target'))",
+                "(!('codewire.sh/migration-target' in object.metadata.labels) || variables.migrationTargetPod)",
+                "variables.isCreate && variables.isStartMode && variables.standardBlockPod && has(object.metadata.labels) && 'codewire.sh/migration-target' in object.metadata.labels && object.metadata.labels['codewire.sh/migration-target'] == 'true'",
+                "variables.migrationTargetPod && v.persistentVolumeClaim.claimName.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$')",
+                "e.name == 'CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE' && !has(e.valueFrom) && has(e.value) && e.value == '/dev/codewire-workspace'",
+                "e.name == 'CODEWIRE_VM_MIGRATION_GENERATION' && !has(e.valueFrom) && has(e.value) && e.value.matches('^[1-9][0-9]*$') && e.value == object.metadata.labels['codewire.sh/environment-operation-generation']",
+                "variables.migrationTargetPod ? (e.value == 'receive-migration')",
                 "(variables.gvisorPod ? ('codewire.sh/runtime-profile' in object.metadata.labels && object.metadata.labels['codewire.sh/runtime-profile'] == 'gvisor') : !('codewire.sh/runtime-profile' in object.metadata.labels))",
                 "!variables.identity.exists(k, k in oldObject.metadata.labels)",
                 "object.spec == oldObject.spec",
@@ -2279,6 +2287,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/isolation-tier'])",
                 "has(object.spec.volumeMode) && object.spec.volumeMode == 'Block' && object.spec.accessModes == ['ReadWriteOncePod']",
                 "object.spec.accessModes == ['ReadWriteOnce']",
+                "has(object.spec.volumeMode) && object.spec.volumeMode == 'Block' && object.spec.accessModes == ['ReadWriteMany']",
             ]:
                 if fragment not in normalized:
                     output.append(f"{label}: {DIRECT_WARM_POOL_PVC_POLICY} missing {fragment}")
@@ -2352,6 +2361,41 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                     f"{label}: {DIRECT_WARM_CLAIMED_NETWORK_POLICY} must live in {target['role_namespace']}, "
                     f"select codewire.sh/direct-warm-pool+codewire.sh/environment-id Exists without broker Pods, "
                     f"isolate Ingress+Egress, and admit {target['subject_namespace']} orchestration on TCP 7777/2222/1-65535"
+                )
+        if live_migration_netpol:
+            expected_live_migration_netpol = compact(
+                "spec: "
+                "egress: - ports: - port: 7786 protocol: TCP "
+                "to: - podSelector: matchExpressions: "
+                "- key: codewire.sh/direct-warm-pool operator: Exists "
+                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/type operator: In values: - workspace "
+                "- key: codewire.sh/migration-target operator: In values: - \"true\" "
+                "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
+                "- key: codewire.sh/isolation-tier operator: DoesNotExist "
+                "ingress: - from: - podSelector: matchExpressions: "
+                "- key: codewire.sh/direct-warm-pool operator: Exists "
+                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/type operator: In values: - workspace "
+                "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
+                "- key: codewire.sh/isolation-tier operator: DoesNotExist "
+                "ports: - port: 7786 protocol: TCP "
+                "podSelector: matchExpressions: "
+                "- key: codewire.sh/direct-warm-pool operator: Exists "
+                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/type operator: In values: - workspace "
+                "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
+                "- key: codewire.sh/isolation-tier operator: DoesNotExist "
+                "policyTypes: - Ingress - Egress"
+            )
+            if (
+                metadata_field(live_migration_netpol, "namespace") != target["role_namespace"]
+                or compact(top_level_block(live_migration_netpol, "spec")) != expected_live_migration_netpol
+            ):
+                output.append(
+                    f"{label}: {LIVE_MIGRATION_NETWORK_POLICY} must live in {target['role_namespace']}, "
+                    f"select claimed non-gvisor non-confidential workspace Pods, and allow only TCP 7786 "
+                    f"(with egress restricted to codewire.sh/migration-target=true)"
                 )
         if clearing_netpol:
             expected_clearing_netpol = compact(

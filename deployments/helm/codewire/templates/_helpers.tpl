@@ -145,6 +145,29 @@ refused too. Arguments: a dict with "labels", optionally "namespace", and
 {{- end }}
 
 {{/*
+A network policy peer that selects Pods by matchExpressions (same-namespace
+when namespace is omitted). Refuses an empty expressions list so a peer can
+never silently admit every Pod. Arguments: a dict with "expressions", "from",
+and optionally "namespace".
+*/}}
+{{- define "codewire.podExpressionsPeer" -}}
+{{- if not .expressions }}
+{{- fail (printf "%s is empty: a peer selecting no matchExpressions admits every Pod" .from) }}
+{{- end }}
+{{- if and (hasKey . "namespace") (not .namespace) }}
+{{- fail (printf "%s is empty: the peer must name its namespace, or it selects the policy's own" .from) }}
+{{- end }}
+- podSelector:
+    matchExpressions:
+      {{- toYaml .expressions | nindent 6 }}
+  {{- with .namespace }}
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ . }}
+  {{- end }}
+{{- end }}
+
+{{/*
 A network policy peer that selects a named namespace by its immutable
 kubernetes.io/metadata.name label (for example kube-system DNS when hosted
 egress is off). Refuses an empty namespace. Arguments: a dict with "namespace"

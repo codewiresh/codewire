@@ -1322,3 +1322,183 @@ fn target_node_affinity_sets_vap_admitted_node_affinity_and_forbids_node_name() 
         Some(crate::sandbox::template::RUNTIME_CLASS_CONFIDENTIAL.to_owned());
     assert!(set_pod_target_node_affinity(&mut conf_pod, "runtime-node-2").is_err());
 }
+
+#[test]
+fn configure_live_migration_target_pod_enforces_block_layout_generation_and_affinity() {
+    let standard_runtime = crate::sandbox::template::StandardRuntime::from_config(
+        "ghcr.io/codewiresh/pod-runtime@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        &[crate::sandbox::runtime_config::WorkspaceDiskConfig {
+            workspace_image: "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+            disk_image: "ghcr.io/codewiresh/workspace-disk@sha256:4444444444444444444444444444444444444444444444444444444444444444".to_owned(),
+            verity_root_hash: "a".repeat(64),
+            verity_salt: "b".repeat(32),
+            dm_verity_root_hash: None,
+            dm_verity_data_blocks: None,
+        }],
+    )
+    .expect("construct standard runtime");
+    let mut block_opts = base_pool_opts(crate::sandbox::template::RUNTIME_PROFILE_GVISOR);
+    block_opts.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_STANDARD.to_owned();
+    block_opts.disk_gib = 8;
+    block_opts.standard_runtime = Some(standard_runtime.clone());
+    block_opts.standard_storage_layout = crate::sandbox::template::StandardStorageLayout::Block;
+    block_opts.workspace_storage_class = "linstor-standard-block".to_owned();
+    let template = crate::sandbox::template::render_sandbox_template("dev-sandboxes", &block_opts);
+    let rev = crate::sandbox::warm_pool::pool_revision(&template["spec"]);
+    let pool_name = "cw-pool-1000m-2048mi-8gi-12345678";
+    let target_slot = "cw-dpool-1000m-2048mi-8gi-12345678-beefcafe";
+    let source_pvc = "cw-dpool-1000m-2048mi-8gi-12345678-deadbeef-workspace";
+
+    let mut objs = render_direct_slot_objects(
+        "dev-sandboxes",
+        pool_name,
+        &rev,
+        target_slot,
+        &template,
+        Some(StartIdentity {
+            environment_id: "11111111-2222-3333-4444-555555555555",
+            organization_id: "org-1",
+            operation_generation: 9,
+        }),
+    )
+    .expect("render standard block start slot");
+
+    let pin = "ab".repeat(32);
+    configure_live_migration_target_pod(
+        &mut objs.pod,
+        &LiveMigrationTargetSpec {
+            target_node: "runtime-node-2",
+            source_pvc_name: source_pvc,
+            operation_generation: 9,
+            migration_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+            source_peer_cert_sha256: Some(&pin),
+        },
+    )
+    .expect("configure valid raw Block live-migration target Pod");
+
+    let labels = objs.pod.metadata.labels.as_ref().unwrap();
+    assert_eq!(
+        labels.get(MIGRATION_TARGET_LABEL).map(String::as_str),
+        Some("true")
+    );
+    let spec = objs.pod.spec.as_ref().unwrap();
+    assert!(spec.node_name.is_none());
+    let ws_vol = spec
+        .volumes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|v| v.name == "workspace")
+        .unwrap();
+    assert_eq!(
+        ws_vol.persistent_volume_claim.as_ref().unwrap().claim_name,
+        source_pvc
+    );
+    let ws = spec
+        .containers
+        .iter()
+        .find(|c| c.name == "workspace")
+        .unwrap();
+    let env = ws.env.as_ref().unwrap();
+    let env_val = |k: &str| {
+        env.iter()
+            .find(|e| e.name == k)
+            .and_then(|e| e.value.as_deref())
+    };
+    assert_eq!(
+        env_val(codewire_daemon_proto::POD_RUNTIME_VM_STATE_ENV),
+        Some(codewire_daemon_proto::POD_RUNTIME_VM_STATE_RECEIVE_MIGRATION)
+    );
+    assert_eq!(
+        env_val(codewire_daemon_proto::POD_RUNTIME_MIGRATION_GENERATION_ENV),
+        Some("9")
+    );
+    assert_eq!(
+        env_val(codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT_ENV),
+        Some("7786")
+    );
+    assert_eq!(
+        env_val(codewire_daemon_proto::POD_RUNTIME_MIGRATION_PEER_CERT_SHA256_ENV),
+        Some(pin.as_str())
+    );
+
+    // Generation mismatch is refused fail-closed.
+    let mut wrong_gen = objs.pod.clone();
+    assert!(
+        configure_live_migration_target_pod(
+            &mut wrong_gen,
+            &LiveMigrationTargetSpec {
+                target_node: "runtime-node-2",
+                source_pvc_name: source_pvc,
+                operation_generation: 10,
+                migration_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+                source_peer_cert_sha256: None,
+            },
+        )
+        .is_err()
+    );
+
+    // Invalid PVC name and invalid cert SHA-256 pin are refused.
+    let mut bad_pvc = objs.pod.clone();
+    assert!(
+        configure_live_migration_target_pod(
+            &mut bad_pvc,
+            &LiveMigrationTargetSpec {
+                target_node: "runtime-node-2",
+                source_pvc_name: "arbitrary-tenant-pvc",
+                operation_generation: 9,
+                migration_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+                source_peer_cert_sha256: None,
+            },
+        )
+        .is_err()
+    );
+    let mut bad_pin = objs.pod.clone();
+    assert!(
+        configure_live_migration_target_pod(
+            &mut bad_pin,
+            &LiveMigrationTargetSpec {
+                target_node: "runtime-node-2",
+                source_pvc_name: source_pvc,
+                operation_generation: 9,
+                migration_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+                source_peer_cert_sha256: Some("not-a-sha256"),
+            },
+        )
+        .is_err()
+    );
+
+    // Filesystem standard Pod MUST be refused fail-closed (Guardrail #2).
+    let mut fs_opts = base_pool_opts(crate::sandbox::template::RUNTIME_PROFILE_GVISOR);
+    fs_opts.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_STANDARD.to_owned();
+    fs_opts.disk_gib = 8;
+    fs_opts.standard_runtime = Some(standard_runtime);
+    let fs_template = crate::sandbox::template::render_sandbox_template("dev-sandboxes", &fs_opts);
+    let fs_rev = crate::sandbox::warm_pool::pool_revision(&fs_template["spec"]);
+    let mut fs_objs = render_direct_slot_objects(
+        "dev-sandboxes",
+        pool_name,
+        &fs_rev,
+        target_slot,
+        &fs_template,
+        Some(StartIdentity {
+            environment_id: "11111111-2222-3333-4444-555555555555",
+            organization_id: "org-1",
+            operation_generation: 9,
+        }),
+    )
+    .expect("render standard filesystem start slot");
+    assert!(
+        configure_live_migration_target_pod(
+            &mut fs_objs.pod,
+            &LiveMigrationTargetSpec {
+                target_node: "runtime-node-2",
+                source_pvc_name: source_pvc,
+                operation_generation: 9,
+                migration_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+                source_peer_cert_sha256: None,
+            },
+        )
+        .is_err()
+    );
+}

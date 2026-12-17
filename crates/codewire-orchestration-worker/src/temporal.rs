@@ -67,7 +67,8 @@ pub use fork::{
     ForkTargetCreate, fork_capture_workflow_id, fork_delete_workflow_id,
 };
 pub use migrate::{
-    MigrateActivities, MigrateEnvironmentCommand, MigrateEnvironmentWorkflow,
+    LiveMigrateEnvironmentCommand, LiveMigrateEnvironmentWorkflow, MigrateActivities,
+    MigrateEnvironmentCommand, MigrateEnvironmentWorkflow, live_migrate_environment_workflow_id,
     migrate_environment_workflow_id,
 };
 pub use snapshot::{

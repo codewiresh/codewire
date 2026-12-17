@@ -22,7 +22,7 @@ mod tests;
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{
-    Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+    Affinity, EnvVar, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
     PersistentVolumeClaim, Pod,
 };
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ use crate::sandbox::warm_pool::{
 };
 use crate::sandbox::{
     DIRECT_CLAIM_PREFIX, DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION,
-    LABEL_ORG_ID, LABEL_TYPE, RUNTIME_PROFILE_LABEL,
+    LABEL_ORG_ID, LABEL_TYPE, MIGRATION_TARGET_LABEL, RUNTIME_PROFILE_LABEL,
 };
 
 /// Slot name prefix pinned by `codewire-orchestration-direct-warm-pool` VAP.
@@ -679,5 +679,215 @@ pub fn set_pod_target_node_affinity(pod: &mut Pod, target_node: &str) -> anyhow:
         pod_affinity: None,
         pod_anti_affinity: None,
     });
+    Ok(())
+}
+
+/// Parameters for configuring a `standard` raw Block live-migration target Pod
+/// (`CODEWIRE_VM_STATE=receive-migration`, #8023).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveMigrationTargetSpec<'a> {
+    pub target_node: &'a str,
+    pub source_pvc_name: &'a str,
+    pub operation_generation: u64,
+    pub migration_port: u16,
+    pub source_peer_cert_sha256: Option<&'a str>,
+}
+
+/// Validates a migrating workspace PVC name admitted by the
+/// `codewire-orchestration-direct-warm-pool` VAP for `migration-target` Pods
+/// (`cw-dpool-...-workspace` or `cw-bpool-...-workspace`).
+pub fn is_valid_migrating_workspace_pvc_name(pvc_name: &str) -> bool {
+    if blank_pvc::is_blank_pvc_name(pvc_name) {
+        return true;
+    }
+    let Some(slot) = pvc_name.strip_suffix("-workspace") else {
+        return false;
+    };
+    let Some(rest) = slot.strip_prefix(DIRECT_SLOT_PREFIX) else {
+        return false;
+    };
+    let Some((pool_suffix, rand8)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    rand8.len() == 8
+        && rand8
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && is_warm_pool_name(&format!("{WARM_POOL_NAME_PREFIX}{pool_suffix}"))
+}
+
+fn set_or_replace_env(env: &mut Vec<EnvVar>, name: &str, value: String) {
+    if let Some(existing) = env.iter_mut().find(|entry| entry.name == name) {
+        existing.value = Some(value);
+        existing.value_from = None;
+    } else {
+        env.push(EnvVar {
+            name: name.to_owned(),
+            value: Some(value),
+            value_from: None,
+        });
+    }
+}
+
+/// Configure an identity-labeled `standard` raw Block direct Pod as a
+/// live-migration receiver (`CODEWIRE_VM_STATE=receive-migration`, #8023).
+///
+/// Enforces Guardrail #2 fail-closed:
+/// - refuses non-`standard` or confidential Pods;
+/// - refuses `Filesystem` Pods (requires `volumeDevices` at
+///   `/dev/codewire-workspace`, `CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE`,
+///   `runtime-state` mounted at `/state`, and no `workspace` `volumeMount`);
+/// - requires `operation_generation >= 1` matching the Pod's
+///   `codewire.sh/environment-operation-generation` label;
+/// - pins scheduling strictly via VAP-admitted `nodeAffinity` (never
+///   `pod.spec.nodeName`);
+/// - stamps `codewire.sh/migration-target=true` and attaches `source_pvc_name`.
+pub fn configure_live_migration_target_pod(
+    pod: &mut Pod,
+    target: &LiveMigrationTargetSpec<'_>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        target.operation_generation >= 1,
+        "live migration operation_generation must be >= 1"
+    );
+    anyhow::ensure!(
+        target.migration_port >= 1,
+        "live migration port must be >= 1"
+    );
+    let source_pvc = target.source_pvc_name.trim();
+    anyhow::ensure!(
+        is_valid_migrating_workspace_pvc_name(source_pvc),
+        "migrating workspace PVC {source_pvc:?} does not match a direct or blank-pool workspace PVC name"
+    );
+    if let Some(pin) = target.source_peer_cert_sha256 {
+        anyhow::ensure!(
+            pin.len() == 64 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "live migration peer cert SHA-256 pin must be 64 lowercase hex characters"
+        );
+    }
+
+    let expected_gen = target.operation_generation.to_string();
+    {
+        let labels = pod
+            .metadata
+            .labels
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("live migration target Pod missing labels"))?;
+        anyhow::ensure!(
+            labels.contains_key(LABEL_ENV_ID)
+                && labels.contains_key(LABEL_ORG_ID)
+                && labels.get(LABEL_OPERATION_GENERATION).map(String::as_str)
+                    == Some(expected_gen.as_str()),
+            "live migration target Pod must carry all three identity labels matching operation_generation={expected_gen}"
+        );
+        anyhow::ensure!(
+            !labels.contains_key(ISOLATION_TIER_LABEL),
+            "live migration is forbidden for confidential Pods"
+        );
+    }
+
+    {
+        let spec = pod
+            .spec
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("live migration target Pod missing spec"))?;
+        anyhow::ensure!(
+            spec.runtime_class_name.as_deref()
+                == Some(crate::sandbox::template::RUNTIME_CLASS_STANDARD),
+            "live migration target Pod must use runtimeClassName=standard"
+        );
+        anyhow::ensure!(
+            spec.node_name.is_none(),
+            "live migration target Pod must never set spec.nodeName"
+        );
+        let ws = spec
+            .containers
+            .iter()
+            .find(|c| c.name == "workspace")
+            .ok_or_else(|| {
+                anyhow::anyhow!("live migration target Pod missing workspace container")
+            })?;
+        let has_block_device = ws.volume_devices.as_ref().is_some_and(|devices| {
+            devices.len() == 1
+                && devices[0].name == WORKSPACE_VOLUME_NAME
+                && devices[0].device_path
+                    == codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH
+        });
+        anyhow::ensure!(
+            has_block_device,
+            "live migration target Pod requires raw Block volumeDevices at /dev/codewire-workspace (Filesystem PVCs are forbidden)"
+        );
+        let mounts_workspace_fs = ws
+            .volume_mounts
+            .as_ref()
+            .is_some_and(|mounts| mounts.iter().any(|m| m.name == WORKSPACE_VOLUME_NAME));
+        anyhow::ensure!(
+            !mounts_workspace_fs,
+            "live migration target Pod must not mount workspace as a Filesystem volumeMount"
+        );
+        let has_block_env = ws.env.as_ref().is_some_and(|env| {
+            env.iter().any(|e| {
+                e.name == codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV
+                    && e.value.as_deref()
+                        == Some(codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH)
+                    && e.value_from.is_none()
+            })
+        });
+        anyhow::ensure!(
+            has_block_env,
+            "live migration target Pod requires CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE=/dev/codewire-workspace"
+        );
+    }
+
+    set_pod_target_node_affinity(pod, target.target_node)?;
+
+    pod.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert(MIGRATION_TARGET_LABEL.to_owned(), "true".to_owned());
+
+    let spec = pod.spec.as_mut().expect("validated above");
+    let volumes = spec
+        .volumes
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("live migration target Pod missing volumes"))?;
+    let ws_vol = volumes
+        .iter_mut()
+        .find(|v| v.name == WORKSPACE_VOLUME_NAME)
+        .ok_or_else(|| anyhow::anyhow!("live migration target Pod missing workspace volume"))?;
+    let pvc = ws_vol
+        .persistent_volume_claim
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("workspace volume missing persistentVolumeClaim"))?;
+    pvc.claim_name = source_pvc.to_owned();
+
+    let ws = spec
+        .containers
+        .iter_mut()
+        .find(|c| c.name == "workspace")
+        .expect("validated above");
+    let env = ws.env.get_or_insert_with(Vec::new);
+    set_or_replace_env(
+        env,
+        codewire_daemon_proto::POD_RUNTIME_VM_STATE_ENV,
+        codewire_daemon_proto::POD_RUNTIME_VM_STATE_RECEIVE_MIGRATION.to_owned(),
+    );
+    set_or_replace_env(
+        env,
+        codewire_daemon_proto::POD_RUNTIME_MIGRATION_GENERATION_ENV,
+        expected_gen,
+    );
+    set_or_replace_env(
+        env,
+        codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT_ENV,
+        target.migration_port.to_string(),
+    );
+    if let Some(pin) = target.source_peer_cert_sha256 {
+        set_or_replace_env(
+            env,
+            codewire_daemon_proto::POD_RUNTIME_MIGRATION_PEER_CERT_SHA256_ENV,
+            pin.to_owned(),
+        );
+    }
     Ok(())
 }

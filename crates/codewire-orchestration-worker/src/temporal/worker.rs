@@ -12,9 +12,9 @@ use super::{
     AccountDeletionActivities, AccountDeletionWorkflow, CheckpointActivities,
     CheckpointCaptureWorkflow, CheckpointDeleteWorkflow, EnvironmentActivities,
     EnvironmentWorkflow, ForkActivities, ForkCaptureWorkflow, ForkDeleteWorkflow,
-    MigrateActivities, MigrateEnvironmentWorkflow, OrganizationDeletionActivities,
-    OrganizationDeletionWorkflow, PortDnsActivities, PortDnsWorkflow, SnapshotActivities,
-    SnapshotCaptureWorkflow, SnapshotDeleteWorkflow,
+    LiveMigrateEnvironmentWorkflow, MigrateActivities, MigrateEnvironmentWorkflow,
+    OrganizationDeletionActivities, OrganizationDeletionWorkflow, PortDnsActivities,
+    PortDnsWorkflow, SnapshotActivities, SnapshotCaptureWorkflow, SnapshotDeleteWorkflow,
 };
 use crate::worker::WorkerContext;
 
@@ -149,6 +149,7 @@ pub async fn run_temporal_worker_for_role(
         .register_workflow::<ForkCaptureWorkflow>()?
         .register_workflow::<ForkDeleteWorkflow>()?
         .register_workflow::<MigrateEnvironmentWorkflow>()?
+        .register_workflow::<LiveMigrateEnvironmentWorkflow>()?
         .register_activities(EnvironmentActivities { wctx: wctx.clone() })
         .register_activities(PortDnsActivities { wctx: wctx.clone() })
         .register_activities(SnapshotActivities { wctx: wctx.clone() })

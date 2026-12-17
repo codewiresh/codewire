@@ -38,8 +38,13 @@ pub const LABEL_TYPE: &str = "codewire.sh/type";
 /// Direct warm-Pod pool label, static NetworkPolicy names, and claim prefix (#7060, #7140).
 pub const DIRECT_WARM_POOL_LABEL: &str = "codewire.sh/direct-warm-pool";
 pub const RUNTIME_PROFILE_LABEL: &str = "codewire.sh/runtime-profile";
+/// Label gating a `standard` raw Block live-migration target Pod in the
+/// `codewire-orchestration-direct-warm-pool` VAP and `cw-live-migration`
+/// NetworkPolicy (#8023).
+pub const MIGRATION_TARGET_LABEL: &str = "codewire.sh/migration-target";
 pub const DIRECT_WARM_POOL_NETWORK_POLICY: &str = "cw-direct-warm-pool";
 pub const DIRECT_WARM_CLAIMED_NETWORK_POLICY: &str = "cw-direct-warm-claimed";
+pub const LIVE_MIGRATION_NETWORK_POLICY: &str = "cw-live-migration";
 pub const DIRECT_CLAIM_PREFIX: &str = "direct-";
 
 const DELETION_PROTECTION_FINALIZER: &str = "codewire.sh/deletion-protection";
