@@ -52,6 +52,7 @@ members = [
     "crates/codewire-server-core",
     "crates/codewire-tailnet",
     "crates/codewire-tls",
+    "crates/codewire-trustee-custody",
     "crates/codewire-types",
     "crates/codewire-udp-relay",
     "crates/codewire-vmm-guest-probe",
@@ -112,6 +113,7 @@ codewire-network-session = { path = "crates/codewire-network-session" }
 codewire-tailnet = { path = "crates/codewire-tailnet" }
 codewire-workspace-access = { path = "crates/codewire-workspace-access" }
 codewire-tls = { path = "crates/codewire-tls" }
+codewire-trustee-custody = { path = "crates/codewire-trustee-custody" }
 codewire-udp-relay = { path = "crates/codewire-udp-relay" }
 codewire-vmm-guest-probe = { path = "crates/codewire-vmm-guest-probe" }
 codewire-project = { path = "crates/codewire-project" }

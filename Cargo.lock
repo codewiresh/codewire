@@ -2630,6 +2630,7 @@ dependencies = [
  "codewire-proto",
  "codewire-server-core",
  "codewire-tls",
+ "codewire-trustee-custody",
  "codewire-workload-secrets",
  "codewire-workspace-hack",
  "connectrpc",
@@ -2967,6 +2968,36 @@ dependencies = [
  "tonic",
  "url",
  "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "codewire-trustee-custody"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "codewire-vmm-guest-probe",
+ "codewire-workspace-hack",
+ "ed25519-dalek 2.2.0",
+ "http-body-util",
+ "libc",
+ "p256",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
  "zeroize",
 ]
 

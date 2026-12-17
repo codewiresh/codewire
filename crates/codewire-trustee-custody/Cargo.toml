@@ -1,0 +1,49 @@
+[package]
+name = "codewire-trustee-custody"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "AGPL-3.0-only"
+description = "In-TEE SEV-SNP Trustee key custody, MSG_KEY_REQ sealing, RA-TLS peer sync, and scoped short-lived orchestration auth."
+
+[lib]
+name = "codewire_trustee_custody"
+path = "src/lib.rs"
+
+[[bin]]
+name = "codewire-trustee-custody"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+codewire-vmm-guest-probe = { workspace = true }
+ed25519-dalek = { workspace = true }
+p256 = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true }
+http-body-util = { workspace = true }
+codewire-workspace-hack.workspace = true
+
+[lints]
+workspace = true

@@ -155,6 +155,9 @@ map_token() {
     rust_pkg_codewire_client_ffi) want "$token" workspace-services ;;
     rust_pkg_codewire_cw_release)
       unobserved "$token" 'cw release store: SUITES=cw-runtime on a named profile' ;;
+    # SEV-SNP Trustee in-TEE custody runs on bare-metal and AWS SEV-SNP VMs; Kind has no SEV-SNP hardware.
+    rust_pkg_codewire_trustee_custody)
+      unobserved "$token" 'AMD SEV-SNP Trustee VM custody; observed on Dev confidential runtime (docs/journeys/confidential-runtime.md)' ;;
     rust_pkg_* | transport_pkg_*) full "$token" 'no retained suite is mapped to this crate yet' ;;
     # Kind relevance alone is decided after every token is mapped. Base
     # manifests select `deploy`, and the Kind cluster renders them too.

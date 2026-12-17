@@ -35,6 +35,8 @@ use crate::openbao::{
 use codewire_protected_store::openbao_workload_identity::{
     KubernetesOpenBaoWorkloadIdentity, OpenBaoWorkloadIdentity,
 };
+use codewire_trustee_custody::auth::{AuthScope, DEFAULT_TOKEN_TTL_SECS, ScopedJwtSigner};
+use codewire_trustee_custody::tmwk::GeneratedDekResult;
 
 pub(crate) const KEY_BYTES: usize = 32;
 #[cfg(test)]
@@ -1290,15 +1292,91 @@ impl RecoveryKeyStore for OpenBaoKvRecoveryKeyStore {
     }
 }
 
+enum TrusteeAuthSource {
+    /// Preferred Phase 3 mode: mints short-lived (5-minute), single-scope
+    /// Ed25519 JWTs per request, retiring the 10-year static admin JWT.
+    ShortLivedScoped(Box<ScopedJwtSigner>),
+    /// Transitional static bearer file used only before SEV-SNP Trustee VM
+    /// cutover.
+    StaticTokenFile(PathBuf),
+}
+
+impl TrusteeAuthSource {
+    fn from_env() -> anyhow::Result<Self> {
+        if let Some(key_file) = env_setting("CONFIDENTIAL_STORAGE_KBS_SIGNING_KEY_FILE")?
+            .filter(|value| !value.trim().is_empty())
+        {
+            let encoded = Zeroizing::new(std::fs::read_to_string(&key_file).map_err(|error| {
+                anyhow::anyhow!("failed to read KBS signing key at {key_file}: {error}")
+            })?);
+            let decoded = Zeroizing::new(
+                STANDARD
+                    .decode(encoded.trim())
+                    .map_err(|_| anyhow::anyhow!("KBS signing key must be base64-encoded"))?,
+            );
+            if decoded.len() != 32 {
+                anyhow::bail!("KBS Ed25519 signing key seed must be 32 bytes");
+            }
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(decoded.as_slice());
+            let issuer = env_setting("CONFIDENTIAL_STORAGE_KBS_JWT_ISSUER")?
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "CodewireOrchestration".to_owned());
+            let subject = env_setting("CONFIDENTIAL_STORAGE_KBS_JWT_SUBJECT")?
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "codewire-orchestration".to_owned());
+            let audience = env_setting("CONFIDENTIAL_STORAGE_KBS_JWT_AUDIENCE")?
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "KBS".to_owned());
+            let signer = ScopedJwtSigner::from_seed(
+                &seed,
+                issuer,
+                subject,
+                audience,
+                DEFAULT_TOKEN_TTL_SECS,
+            )
+            .map_err(|err| anyhow::anyhow!("invalid KBS JWT signer config: {err}"))?;
+            return Ok(Self::ShortLivedScoped(Box::new(signer)));
+        }
+        Ok(Self::StaticTokenFile(PathBuf::from(required_env(
+            "CONFIDENTIAL_STORAGE_KBS_ADMIN_TOKEN_FILE",
+        )?)))
+    }
+
+    fn bearer_token(&self, scope: AuthScope) -> Result<Zeroizing<String>, ProviderError> {
+        match self {
+            Self::ShortLivedScoped(signer) => signer
+                .mint(scope, chrono::Utc::now().timestamp())
+                .map_err(|_| ProviderError::new("KBS scoped JWT signing", None)),
+            Self::StaticTokenFile(path) => {
+                let value = Zeroizing::new(
+                    std::fs::read_to_string(path)
+                        .map_err(|_| ProviderError::new("KBS admin authentication", None))?,
+                );
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(ProviderError::new("KBS admin authentication", None));
+                }
+                Ok(Zeroizing::new(trimmed.to_owned()))
+            }
+        }
+    }
+}
+
 pub struct TrusteeKbsClient {
     base_url: Url,
-    admin_token_file: PathBuf,
+    custody_url: Option<Url>,
+    auth: TrusteeAuthSource,
     http: reqwest::Client,
 }
 
 impl TrusteeKbsClient {
     fn from_env() -> anyhow::Result<Self> {
         let base_url = required_env("CONFIDENTIAL_STORAGE_KBS_URL")?;
+        let custody_url = env_setting("CONFIDENTIAL_STORAGE_TRUSTEE_CUSTODY_URL")?
+            .filter(|v| !v.trim().is_empty())
+            .map(|url| parse_https_origin("CONFIDENTIAL_STORAGE_TRUSTEE_CUSTODY_URL", &url))
+            .transpose()?;
         let ca_path = PathBuf::from(required_env("CONFIDENTIAL_STORAGE_KBS_CA_PATH")?);
         let ca_pem = std::fs::read(&ca_path).map_err(|error| {
             anyhow::anyhow!(
@@ -1308,9 +1386,8 @@ impl TrusteeKbsClient {
         })?;
         Ok(Self {
             base_url: parse_https_origin("CONFIDENTIAL_STORAGE_KBS_URL", &base_url)?,
-            admin_token_file: PathBuf::from(required_env(
-                "CONFIDENTIAL_STORAGE_KBS_ADMIN_TOKEN_FILE",
-            )?),
+            custody_url,
+            auth: TrusteeAuthSource::from_env()?,
             http: restricted_http_client(Duration::from_secs(30), true, Some(&ca_pem))?,
         })
     }
@@ -1319,12 +1396,66 @@ impl TrusteeKbsClient {
     fn for_test(base_url: Url, admin_token_file: PathBuf) -> Self {
         Self {
             base_url,
-            admin_token_file,
+            custody_url: None,
+            auth: TrusteeAuthSource::StaticTokenFile(admin_token_file),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap(),
         }
+    }
+
+    #[cfg(test)]
+    fn for_test_scoped(base_url: Url, custody_url: Url, signer: ScopedJwtSigner) -> Self {
+        Self {
+            base_url,
+            custody_url: Some(custody_url),
+            auth: TrusteeAuthSource::ShortLivedScoped(Box::new(signer)),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        }
+    }
+
+    /// Requests Trustee to generate a fresh 32-byte workspace LUKS DEK strictly
+    /// inside SEV-SNP RAM and return only public metadata (`key_uri`,
+    /// `key_sha256`) plus the `TMWK`-AEAD-wrapped ciphertext envelope.
+    pub async fn generate_key_in_tee(
+        &self,
+        environment_id: &str,
+    ) -> Result<GeneratedDekResult, ProviderError> {
+        validate_environment_id(environment_id)
+            .map_err(|_| ProviderError::new("KBS in-TEE key generation validation", None))?;
+        let mut url = self
+            .custody_url
+            .clone()
+            .unwrap_or_else(|| self.base_url.clone());
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| ProviderError::new("KBS custody URL construction", None))?;
+            path.pop_if_empty().extend(["v1", "keys", "generate"]);
+        }
+        let token = self.auth.bearer_token(AuthScope::DekGenerate)?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token.as_str())
+            .json(&serde_json::json!({
+                "environmentId": environment_id,
+                "keyVersion": KEY_VERSION,
+            }))
+            .send()
+            .await
+            .map_err(|_| ProviderError::new("KBS in-TEE key generation", None))?;
+        if !response.status().is_success() {
+            return Err(ProviderError::new(
+                "KBS in-TEE key generation",
+                Some(response.status()),
+            ));
+        }
+        decode_provider_response(response, "KBS in-TEE key generation").await
     }
 
     fn resource_url(&self, collection: &'static str, tag: &str) -> Result<Url, ProviderError> {
@@ -1382,6 +1513,7 @@ impl TrusteeKbsClient {
         &self,
         reference_id: String,
         value: serde_json::Value,
+        scope: AuthScope,
         stage: &'static str,
     ) -> Result<(), ProviderError> {
         let mut references = serde_json::Map::new();
@@ -1393,7 +1525,7 @@ impl TrusteeKbsClient {
             "type": "sample",
             "payload": STANDARD.encode(provenance),
         });
-        let token = self.token()?;
+        let token = self.auth.bearer_token(scope)?;
         let response = self
             .http
             .post(self.reference_value_url()?)
@@ -1408,18 +1540,6 @@ impl TrusteeKbsClient {
             Err(ProviderError::new(stage, Some(response.status())))
         }
     }
-
-    fn token(&self) -> Result<Zeroizing<String>, ProviderError> {
-        let value = Zeroizing::new(
-            std::fs::read_to_string(&self.admin_token_file)
-                .map_err(|_| ProviderError::new("KBS admin authentication", None))?,
-        );
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return Err(ProviderError::new("KBS admin authentication", None));
-        }
-        Ok(Zeroizing::new(trimmed.to_owned()))
-    }
 }
 
 #[async_trait]
@@ -1432,7 +1552,7 @@ impl KbsAdmin for TrusteeKbsClient {
         if key.len() != KEY_BYTES {
             return Err(ProviderError::new("KBS key validation", None));
         }
-        let token = self.token()?;
+        let token = self.auth.bearer_token(AuthScope::DekGenerate)?;
         let response = self
             .http
             .post(self.key_resource_url(environment_id)?)
@@ -1465,7 +1585,7 @@ impl KbsAdmin for TrusteeKbsClient {
         if expected_uri != manifest_uri {
             return Err(ProviderError::new("KBS manifest validation", None));
         }
-        let token = self.token()?;
+        let token = self.auth.bearer_token(AuthScope::ManifestWrite)?;
         let response = self
             .http
             .post(self.manifest_resource_url(manifest_uri)?)
@@ -1522,6 +1642,7 @@ impl KbsAdmin for TrusteeKbsClient {
                 "storage_manifest_tag": storage_manifest_tag,
                 "init_data_sha256": init_data_sha256,
             }),
+            AuthScope::RvpsAuthorize,
             "KBS init-data authorization provision",
         )
         .await
@@ -1540,13 +1661,14 @@ impl KbsAdmin for TrusteeKbsClient {
                 "state": "revoked",
                 "environment_id": environment_id,
             }),
+            AuthScope::RvpsRevoke,
             "KBS init-data authorization revoke",
         )
         .await
     }
 
     async fn delete_manifest_resource(&self, manifest_uri: &str) -> Result<(), ProviderError> {
-        let token = self.token()?;
+        let token = self.auth.bearer_token(AuthScope::ResourceDelete)?;
         let response = self
             .http
             .delete(self.manifest_resource_url(manifest_uri)?)
@@ -1565,7 +1687,7 @@ impl KbsAdmin for TrusteeKbsClient {
     }
 
     async fn delete_key_resource(&self, environment_id: &str) -> Result<(), ProviderError> {
-        let token = self.token()?;
+        let token = self.auth.bearer_token(AuthScope::ResourceDelete)?;
         let response = self
             .http
             .delete(self.key_resource_url(environment_id)?)
@@ -2664,5 +2786,68 @@ mod tests {
         assert_eq!(requests[5].0, reqwest::Method::DELETE);
         assert_eq!(requests[5].1, requests[0].1);
         assert!(requests[5].4.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trustee_client_generates_in_tee_dek_with_short_lived_scoped_jwt() {
+        use codewire_trustee_custody::auth::ScopedJwtVerifier;
+        use codewire_trustee_custody::peer_sync::{
+            PeerSyncError, SNP_REPORT_LEN, SnpAttestationReport, SnpVcekVerifier,
+            UpgradeTrustPolicy,
+        };
+        use codewire_trustee_custody::server::{CustodyState, external_router};
+        use codewire_trustee_custody::tmwk::Tmwk;
+
+        struct AcceptVcek;
+        impl SnpVcekVerifier for AcceptVcek {
+            fn verify_vcek_signature(
+                &self,
+                _raw_report: &[u8; SNP_REPORT_LEN],
+                _parsed: &SnpAttestationReport,
+            ) -> Result<(), PeerSyncError> {
+                Ok(())
+            }
+        }
+
+        let signer = ScopedJwtSigner::new(
+            [0x33; 32],
+            "CodewireOrchestration",
+            "codewire-orchestration",
+            "KBS",
+            DEFAULT_TOKEN_TTL_SECS,
+        )
+        .unwrap();
+        let verifier = Arc::new(
+            ScopedJwtVerifier::new(signer.verifying_key_bytes(), "CodewireOrchestration", "KBS")
+                .unwrap(),
+        );
+        let tmwk = Tmwk::generate(1);
+        let state = Arc::new(CustodyState::new(
+            "a".repeat(96),
+            Some(tmwk.clone()),
+            verifier,
+            Arc::new(AcceptVcek),
+            UpgradeTrustPolicy {
+                maintainer_pubkeys: BTreeMap::new(),
+                threshold: 0,
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, external_router(state)).await.unwrap();
+        });
+
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        let client = TrusteeKbsClient::for_test_scoped(base.clone(), base, signer);
+        let generated = client.generate_key_in_tee(ENVIRONMENT_ID).await.unwrap();
+        server.abort();
+
+        assert_eq!(generated.key_uri, kbs_uri(ENVIRONMENT_ID));
+        assert_eq!(generated.key_sha256.len(), 64);
+        assert_eq!(generated.wrapped_dek.environment_id, ENVIRONMENT_ID);
+        // Only the TEE holding TMWK can unwrap the ciphertext; verify round-trip.
+        let unwrapped = tmwk.unwrap_dek(&generated.wrapped_dek).unwrap();
+        assert_eq!(hex_sha256(unwrapped.as_slice()), generated.key_sha256);
     }
 }
