@@ -1118,6 +1118,101 @@ async fn interception_is_sent_for_every_broker_mode_sandbox_and_never_direct() {
     assert!(!direct.bind(20).await.unwrap().interception);
 }
 
+// Confidential broker-mode sandboxes default to egress TLS interception OFF
+// (passthrough) so outbound HTTPS is not terminated at egress-node unless
+// explicitly opted in via `CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED`.
+#[tokio::test]
+async fn confidential_broker_mode_interception_defaults_off_and_supports_opt_in() {
+    let broker_pod = |confidential_label: bool| {
+        let mut pod = workspace_pod();
+        let labels = pod.metadata.labels.as_mut().unwrap();
+        labels.insert(
+            crate::egress::admission::EGRESS_MODE_LABEL.into(),
+            crate::egress::admission::EGRESS_MODE_BROKER.into(),
+        );
+        if confidential_label {
+            labels.insert(
+                crate::sandbox::direct_pool::ISOLATION_TIER_LABEL.into(),
+                crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into(),
+            );
+        }
+        pod
+    };
+    let cluster = |pod| FakeCluster::new(valid_review(), vec![Some(pod)], vec![Some(sandbox())]);
+
+    // Default OFF: confidential Pod (by Pod label) gets interception=false,
+    // records false, and does not require front_door_hosts.
+    let store_label_off = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    let state_label_off = fixture_with(cluster(broker_pod(true)), store_label_off.clone(), |s| {
+        s.with_egress(crate::egress::settings::EgressSettings {
+            enabled: true,
+            confidential_interception: false,
+        })
+    });
+    assert!(!state_label_off.bind(20).await.unwrap().interception);
+    assert_eq!(
+        store_label_off
+            .interception
+            .lock()
+            .unwrap()
+            .get(POD_UID)
+            .copied(),
+        Some(false)
+    );
+
+    // Default OFF: confidential isolation_tier on the binding also fails closed
+    // to interception=false even without the Pod label.
+    let mut conf_binding = binding(WorkspaceCredentialScope::Pod);
+    conf_binding.isolation_tier = crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into();
+    let store_tier_off = FakeStore::returning(vec![Ok(Some(conf_binding.clone()))]);
+    let state_tier_off = fixture(cluster(broker_pod(false)), store_tier_off.clone());
+    assert!(!state_tier_off.bind(20).await.unwrap().interception);
+    assert_eq!(
+        store_tier_off
+            .interception
+            .lock()
+            .unwrap()
+            .get(POD_UID)
+            .copied(),
+        Some(false)
+    );
+
+    // Explicit opt-in: confidential broker-mode sandbox intercepts when
+    // `confidential_interception` is enabled.
+    let store_opt_in = FakeStore::returning(vec![Ok(Some(conf_binding.clone()))]);
+    let state_opt_in = fixture_with(cluster(broker_pod(true)), store_opt_in.clone(), |s| {
+        s.with_egress(crate::egress::settings::EgressSettings {
+            enabled: true,
+            confidential_interception: true,
+        })
+    });
+    assert!(state_opt_in.bind(20).await.unwrap().interception);
+    assert_eq!(
+        store_opt_in
+            .interception
+            .lock()
+            .unwrap()
+            .get(POD_UID)
+            .copied(),
+        Some(true)
+    );
+
+    // Rebind of an already-bound confidential Pod preserves its stored decision
+    // even if the deployment toggle changes afterward.
+    let mut stored_off = conf_binding;
+    stored_off.interception = Some(false);
+    let store_rebind = FakeStore::returning(vec![Ok(Some(stored_off))]);
+    store_rebind
+        .interception
+        .lock()
+        .unwrap()
+        .insert(POD_UID.into(), false);
+    let state_rebind = fixture_with(cluster(broker_pod(true)), store_rebind, |s| {
+        s.with_confidential_interception(true)
+    });
+    assert!(!state_rebind.bind(20).await.unwrap().interception);
+}
+
 // With hosted egress on (#4000), a Pod on a VM runtime without broker mode
 // was built from a Sandbox made before the switch: its bind is refused, so it
 // never serves with its egress direct. Broker mode is the whole shape, so the

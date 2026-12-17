@@ -87,8 +87,11 @@ Updated 2026-12-13. Observed on Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@
 
 - **Entry points:** `cw exec`, `cw ssh`, `cw ports`, `cw policy`.
 - **States to exercise:** locked default egress with KBS (`10.44.0.45:8080`)
-  reachable during early boot; allowlisted HTTPS through `cw-egress`; guest
-  `docker run` with `overlay2`; SSH and WireGuard terminating inside the guest.
+  reachable during early boot; allowlisted HTTPS through `cw-egress` with
+  egress TLS interception / credential proxy OFF by default (passthrough, no
+  `EnvironmentCa` installed in guest) and explicit opt-in via
+  `CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED=true`; guest `docker run`
+  with `overlay2`; SSH and WireGuard terminating inside the guest.
 - **Driving it:**
   1. Confirm the host `pod-runtime` does not run `HostTailnetLauncher` or
      `pod_api_proxy`, and exposes no workspace keys or binding secrets in host
@@ -96,6 +99,13 @@ Updated 2026-12-13. Observed on Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@
   2. Run `cw exec` and `cw ssh`, verify `docker run` works on `overlay2`, and
      confirm locked egress refuses an unlisted external host while allowing an
      explicitly allowlisted host.
+  3. With default configuration (`CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED`
+     unset / `false`), confirm outbound HTTPS from the confidential VM passes
+     through `cw-egress` without TLS termination (`EnvironmentCa` absent,
+     `sandbox_workspace_bindings.interception = false`); with explicit opt-in
+     (`CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED=true`), confirm the
+     confidential sandbox receives `interception = true` and its `EnvironmentCa`.
+     (not yet observed)
 - **Proof:** Pod manifest inspection (`runtimeClassName: confidential`,
   `handler: runc`, no `kata-agent` or `dind` sidecar), guest WireGuard active
   inside the VM, and egress refusal log entry for the unlisted host.

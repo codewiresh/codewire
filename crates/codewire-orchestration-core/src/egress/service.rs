@@ -75,12 +75,17 @@ pub struct EgressServiceState {
     pub server_namespace: String,
     pub sandbox_namespace: String,
     pub platform: Vec<PlatformDestination>,
-    /// Whether bound sandboxes intercept (#4001): each gets the bindings for
-    /// its own binding's clients, or none when this is off. An unbound
-    /// warm-pool member never gets them. Only a broker-mode sandbox gets an
-    /// assignment at all (`admission::guest_on_node`), so this is the
+    /// Whether bound non-confidential sandboxes intercept (#4001): each gets
+    /// the bindings for its own binding's clients, or none when this is off.
+    /// An unbound warm-pool member never gets them. Only a broker-mode sandbox
+    /// gets an assignment at all (`admission::guest_on_node`), so this is the
     /// setting AND-ed with broker mode, as the bind response's is.
     pub interception: bool,
+    /// Opt-in switch allowing egress TLS interception (`EnvironmentCa` /
+    /// credential proxy front door) for `confidential` isolation-tier
+    /// sandboxes. Defaults to `false` (passthrough) even when `interception`
+    /// is `true`.
+    pub confidential_interception: bool,
     /// Admissions per caller node and stream peer, counted before the
     /// guest's token is reviewed, so a guest flooding a cw-egress costs
     /// orchestration no review (#4000). cw-egress applies the same limit on
@@ -657,20 +662,59 @@ impl EgressServiceState {
         Ok(Watched::Assignment(self.assignment_of(binding).await?))
     }
 
+    /// Whether `facts` or `binding` belongs to a `confidential` isolation-tier
+    /// sandbox. Checking both fails closed even when only one carries the tier.
+    fn is_confidential(
+        facts: Option<&crate::runtime::MemberFacts>,
+        binding: Option<&LiveBinding>,
+    ) -> bool {
+        facts.is_some_and(|f| {
+            f.labels
+                .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+                .map(String::as_str)
+                == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+        }) || binding.is_some_and(|b| {
+            b.isolation_tier == crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL
+        })
+    }
+
+    /// Whether interception is enabled by deployment settings for this Pod's
+    /// isolation tier: `confidential` sandboxes default to passthrough (`false`)
+    /// unless explicitly opted in via `confidential_interception`.
+    fn interception_setting(
+        &self,
+        facts: Option<&crate::runtime::MemberFacts>,
+        binding: Option<&LiveBinding>,
+    ) -> bool {
+        if !self.interception {
+            return false;
+        }
+        if Self::is_confidential(facts, binding) {
+            return self.confidential_interception;
+        }
+        true
+    }
+
     /// Whether `guest`'s streams intercept: the decision its first bind
     /// stored (C5, #5468, #5496), which every rebind and relay epoch reads
     /// too, so its CA, its assignment's bindings and its epochs never
-    /// disagree. An unbound warm member has no decision yet, and the setting
-    /// is what its trust record is first written with, if its first admission
-    /// comes before its first bind (#6200). A bound Pod with none was
-    /// bound before decisions were stored: while the switch is off it counts
-    /// as not intercepted, which it was, as its relay stores; while it is on
-    /// it is refused, as its relay refuses it an epoch, until it is replaced.
-    fn intercepts(&self, binding: Option<&LiveBinding>) -> Result<bool, ConnectError> {
+    /// disagree. An unbound warm member has no decision yet, and the
+    /// tier-effective setting is what its trust record is first written with,
+    /// if its first admission comes before its first bind (#6200). A bound Pod
+    /// with none was bound before decisions were stored: while interception is
+    /// off for its tier it counts as not intercepted, which it was, as its
+    /// relay stores; while it is on it is refused, as its relay refuses it an
+    /// epoch, until it is replaced.
+    fn intercepts(
+        &self,
+        facts: Option<&crate::runtime::MemberFacts>,
+        binding: Option<&LiveBinding>,
+    ) -> Result<bool, ConnectError> {
+        let setting = self.interception_setting(facts, binding);
         match binding.map(|binding| binding.interception) {
-            None => Ok(self.interception),
+            None => Ok(setting),
             Some(Some(decided)) => Ok(decided),
-            Some(None) if !self.interception => Ok(false),
+            Some(None) if !setting => Ok(false),
             Some(None) => Err(unavailable(
                 "read the Pod's interception decision",
                 "none stored",
@@ -694,7 +738,7 @@ impl EgressServiceState {
         facts: &crate::runtime::MemberFacts,
         binding: Option<&LiveBinding>,
     ) -> Result<Vec<u8>, ConnectError> {
-        let proposed = self.intercepts(binding)?;
+        let proposed = self.intercepts(Some(facts), binding)?;
         let pod_uid = facts.uid.as_deref().ok_or_else(denied)?;
         let trusted = self
             .bindings
@@ -737,13 +781,15 @@ impl EgressServiceState {
     async fn wait_for_interception_decision(
         &self,
         guest: &GuestPod,
+        facts: &crate::runtime::MemberFacts,
         binding: Option<LiveBinding>,
         budget: Duration,
     ) -> Result<Option<LiveBinding>, ConnectError> {
         let Some(current) = binding else {
             return Ok(None);
         };
-        if !self.interception || current.interception.is_some() {
+        if !self.interception_setting(Some(facts), Some(&current)) || current.interception.is_some()
+        {
             return Ok(Some(current));
         }
         let Some(hub) = &self.interception_notifications else {
@@ -848,7 +894,7 @@ impl EgressServiceState {
             }
         }
         let intercepts = binding_intercepts(
-            self.intercepts(Some(&binding))?,
+            self.intercepts(None, Some(&binding))?,
             &binding.managed_credential_clients,
             &bound_hosts,
         )?;
@@ -1216,7 +1262,7 @@ impl EgressService for EgressConnectService {
             }
             let binding = self
                 .state
-                .wait_for_interception_decision(&guest, binding, FIRST_BIND_DECISION_WAIT)
+                .wait_for_interception_decision(&guest, &facts, binding, FIRST_BIND_DECISION_WAIT)
                 .await?;
             // An unbound warm member has no environment policy yet: its lockdown
             // is the shared template's, and it is assigned nothing of an
@@ -1457,7 +1503,7 @@ impl EgressService for EgressConnectService {
                 return Err(denied());
             };
             tracing::Span::current().record("environment_id", binding.environment_id.as_str());
-            if !self.state.intercepts(Some(&binding))? {
+            if !self.state.intercepts(None, Some(&binding))? {
                 return Err(denied());
             }
             let signed = match self

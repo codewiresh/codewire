@@ -155,6 +155,10 @@ pub struct WorkspaceBindingState {
     identity: Option<Arc<IdentityMinting>>,
     /// The deployment's hosted egress switch (#4000).
     hosted_egress: bool,
+    /// Opt-in switch allowing egress TLS interception (`EnvironmentCa` /
+    /// credential proxy front door) for `confidential` isolation-tier
+    /// Sandboxes. Defaults to `false` (passthrough).
+    confidential_interception: bool,
     /// The deployment's own names, which no bound secret is sent to (#4003):
     /// the list the secret store checks a binding against when it is set,
     /// checked again at a Pod's first bind for a name added since.
@@ -223,6 +227,7 @@ impl WorkspaceBindingState {
             requery_interval: BINDING_REQUERY_INTERVAL,
             identity: None,
             hosted_egress: false,
+            confidential_interception: false,
             reserved: codewire_access::ReservedHosts::default(),
             host_key_notifications: None,
             interception_notifications: None,
@@ -308,6 +313,7 @@ impl WorkspaceBindingState {
     /// The deployment's hosted egress settings read at startup.
     pub fn with_egress(self, settings: crate::egress::settings::EgressSettings) -> Self {
         self.with_hosted_egress(settings.enabled)
+            .with_confidential_interception(settings.confidential_interception)
     }
 
     /// With hosted egress on, a Pod on a VM runtime without broker mode is
@@ -315,6 +321,14 @@ impl WorkspaceBindingState {
     /// switch, and would serve with its egress direct.
     pub fn with_hosted_egress(mut self, hosted_egress: bool) -> Self {
         self.hosted_egress = hosted_egress;
+        self
+    }
+
+    /// Explicitly opts `confidential` isolation-tier Sandboxes into egress TLS
+    /// interception (`EnvironmentCa` / credential proxy front door). Defaults
+    /// to `false` (passthrough).
+    pub fn with_confidential_interception(mut self, enabled: bool) -> Self {
+        self.confidential_interception = enabled;
         self
     }
 
@@ -796,7 +810,7 @@ impl WorkspaceBindingState {
         // per-Pod slot before notifying access probes so `prove_access_fast`
         // cannot wake `HostTailnetGuard` while this bind still holds `pod_slot`.
         let runtime = self.runtime()?;
-        let proposed = intercepted(&member);
+        let proposed = intercepted(&member, &binding, self.confidential_interception);
         let was_already_bound = binding.interception.is_some();
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
         let is_direct = authorize::is_direct_pod(&member);
@@ -1614,17 +1628,41 @@ fn still_valid(identity: &VerifiedPodIdentity) -> Result<(), BindError> {
     Ok(())
 }
 
-/// Whether this sandbox's agents are intercepted (#4001, #4002): every
-/// broker-mode sandbox intercepts by default. Interception runs in cw-egress's
-/// front door, so a sandbox whose egress does not go through cw-egress never
-/// gets it. Decided at the Pod's first bind only; the binding stores it for
-/// the Pod's life.
-fn intercepted(member: &MemberFacts) -> bool {
+/// Whether `member` or `binding` belongs to a `confidential` isolation-tier
+/// sandbox. Checking both fails closed even if only one carries the tier.
+fn is_confidential_sandbox(member: &MemberFacts, binding: &LiveBinding) -> bool {
     member
+        .labels
+        .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+        .map(String::as_str)
+        == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+        || binding.isolation_tier == crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL
+}
+
+/// Whether this sandbox's agents are intercepted (#4001, #4002): non-confidential
+/// broker-mode sandboxes intercept by default, while `confidential` sandboxes
+/// default to passthrough (`false`) and intercept only when explicitly opted in
+/// via `CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED`. Interception runs in
+/// cw-egress's front door, so a sandbox whose egress does not go through
+/// cw-egress never gets it. Decided at the Pod's first bind only; the binding
+/// stores it for the Pod's life.
+fn intercepted(
+    member: &MemberFacts,
+    binding: &LiveBinding,
+    confidential_interception: bool,
+) -> bool {
+    let broker_mode = member
         .labels
         .get(crate::egress::admission::EGRESS_MODE_LABEL)
         .map(String::as_str)
-        == Some(crate::egress::admission::EGRESS_MODE_BROKER)
+        == Some(crate::egress::admission::EGRESS_MODE_BROKER);
+    if !broker_mode {
+        return false;
+    }
+    if is_confidential_sandbox(member, binding) {
+        return confidential_interception;
+    }
+    true
 }
 
 fn respond(

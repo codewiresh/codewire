@@ -7,6 +7,12 @@ use crate::sandbox::template::{GatewayPeer, HostedEgressTemplate};
 
 /// Serves `EgressService` when `true`. Off unless a deployment turns it on.
 pub const SWITCH: &str = "CODEWIRE_HOSTED_EGRESS_ENABLED";
+/// Opt-in switch allowing egress TLS interception (`EnvironmentCa` / credential
+/// proxy front door) for `confidential` isolation-tier Sandboxes. Defaults to
+/// `false` so confidential VMs pass outbound HTTPS straight through without
+/// egress-node TLS termination unless explicitly opted in.
+pub const CONFIDENTIAL_INTERCEPTION_SWITCH: &str =
+    "CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED";
 /// Destinations every broker-mode sandbox would reach whatever its policy.
 /// No deployment sets one: a broker-mode daemon reaches the platform's own
 /// services inside the cluster (decided 2026-11-15 on #4000). Nothing
@@ -76,7 +82,7 @@ pub struct Startup {
 /// [`Startup`] from the process environment. A switch or list that is not
 /// UTF-8 is refused rather than read as unset.
 pub fn startup(derp_host: &str) -> anyhow::Result<Startup> {
-    for key in [SWITCH, PLATFORM_ALLOWS] {
+    for key in [SWITCH, PLATFORM_ALLOWS, CONFIDENTIAL_INTERCEPTION_SWITCH] {
         crate::confidential_storage::env_setting(key)?;
     }
     startup_from(|key| std::env::var(key).ok(), derp_host)
@@ -94,6 +100,7 @@ fn startup_from(get: impl Fn(&str) -> Option<String>, derp_host: &str) -> anyhow
         settings: EgressSettings::from_values(
             get(SWITCH).as_deref(),
             get(PLATFORM_ALLOWS).as_deref(),
+            get(CONFIDENTIAL_INTERCEPTION_SWITCH).as_deref(),
         )?,
         template: template_from(&get, derp_host)?,
         gateway: gateway_service_from(&get)?,
@@ -328,14 +335,22 @@ fn udp_relay_peers_from(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EgressSettings {
     pub enabled: bool,
+    /// Whether `confidential` isolation-tier Sandboxes opt into egress TLS
+    /// interception (`EnvironmentCa` / credential proxy front door). Defaults
+    /// to `false` (passthrough) even when `enabled` is `true`.
+    pub confidential_interception: bool,
 }
 
 impl EgressSettings {
-    fn from_values(enabled: Option<&str>, platform: Option<&str>) -> anyhow::Result<Self> {
+    fn from_values(
+        enabled: Option<&str>,
+        platform: Option<&str>,
+        confidential_interception: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let enabled = crate::confidential_storage::parse_bool(SWITCH, enabled, false)?;
         if !enabled {
-            // The list is read only where it is used: a deployment with hosted
-            // egress off never fails on it.
+            // The list and opt-in switches are read only where they are used:
+            // a deployment with hosted egress off never fails on them.
             return Ok(Self::default());
         }
         let named = platform
@@ -347,7 +362,15 @@ impl EgressSettings {
                 "{PLATFORM_ALLOWS} names a destination, but platform allows are not enforced yet; leave it unset"
             );
         }
-        Ok(Self { enabled })
+        let confidential_interception = crate::confidential_storage::parse_bool(
+            CONFIDENTIAL_INTERCEPTION_SWITCH,
+            confidential_interception,
+            false,
+        )?;
+        Ok(Self {
+            enabled,
+            confidential_interception,
+        })
     }
 }
 
@@ -739,17 +762,59 @@ mod tests {
     #[test]
     fn off_by_default_and_on_with_no_platform_allow() {
         assert_eq!(
-            EgressSettings::from_values(None, None).unwrap(),
+            EgressSettings::from_values(None, None, None).unwrap(),
             EgressSettings::default()
         );
         for empty in [None, Some(""), Some(" , ")] {
             assert_eq!(
-                EgressSettings::from_values(Some("true"), empty).unwrap(),
-                EgressSettings { enabled: true },
+                EgressSettings::from_values(Some("true"), empty, None).unwrap(),
+                EgressSettings {
+                    enabled: true,
+                    confidential_interception: false,
+                },
                 "{empty:?}"
             );
         }
-        assert!(EgressSettings::from_values(Some("maybe"), None).is_err());
+        assert!(EgressSettings::from_values(Some("maybe"), None, None).is_err());
+    }
+
+    #[test]
+    fn confidential_interception_defaults_off_and_supports_explicit_opt_in() {
+        assert_eq!(
+            EgressSettings::from_values(Some("true"), None, None).unwrap(),
+            EgressSettings {
+                enabled: true,
+                confidential_interception: false,
+            }
+        );
+        assert_eq!(
+            EgressSettings::from_values(Some("true"), None, Some("false")).unwrap(),
+            EgressSettings {
+                enabled: true,
+                confidential_interception: false,
+            }
+        );
+        assert_eq!(
+            EgressSettings::from_values(Some("true"), None, Some("true")).unwrap(),
+            EgressSettings {
+                enabled: true,
+                confidential_interception: true,
+            }
+        );
+        // Ignored while hosted egress is off.
+        assert_eq!(
+            EgressSettings::from_values(Some("false"), None, Some("true")).unwrap(),
+            EgressSettings::default()
+        );
+        assert_eq!(
+            EgressSettings::from_values(Some("false"), None, Some("maybe")).unwrap(),
+            EgressSettings::default()
+        );
+        // Invalid value fails startup by name while hosted egress is on.
+        let error = EgressSettings::from_values(Some("true"), None, Some("maybe"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(CONFIDENTIAL_INTERCEPTION_SWITCH), "{error}");
     }
 
     #[test]
@@ -760,7 +825,7 @@ mod tests {
             "no-port",
         ] {
             assert!(
-                EgressSettings::from_values(Some("true"), Some(named)).is_err(),
+                EgressSettings::from_values(Some("true"), Some(named), None).is_err(),
                 "{named}"
             );
         }
@@ -769,7 +834,8 @@ mod tests {
     #[test]
     fn the_list_is_not_read_while_hosted_egress_is_off() {
         assert_eq!(
-            EgressSettings::from_values(Some("false"), Some("control.example.com:443")).unwrap(),
+            EgressSettings::from_values(Some("false"), Some("control.example.com:443"), None)
+                .unwrap(),
             EgressSettings::default()
         );
     }

@@ -418,6 +418,7 @@ fn state(
             port: 443,
         }],
         interception: false,
+        confidential_interception: false,
         starts: Default::default(),
         front_doors,
         interception_cas: None,
@@ -931,6 +932,7 @@ rules:
         sandbox_namespace: SANDBOXES.into(),
         platform: configured.clone(),
         interception: false,
+        confidential_interception: false,
         starts: Default::default(),
         front_doors: None,
         interception_cas: None,
@@ -984,6 +986,7 @@ async fn interception_reaches_only_a_bound_sandbox_and_only_when_switched_on() {
             sandbox_namespace: SANDBOXES.into(),
             platform: Vec::new(),
             interception,
+            confidential_interception: false,
             starts: Default::default(),
             front_doors: None,
             interception_cas: None,
@@ -1150,6 +1153,7 @@ fn watch(cluster: &Arc<Cluster>, expires_in: Duration) -> Watch {
             sandbox_namespace: SANDBOXES.into(),
             platform: Vec::new(),
             interception: false,
+            confidential_interception: false,
             starts: Default::default(),
             front_doors: None,
             interception_cas: None,
@@ -2246,15 +2250,17 @@ async fn a_bound_pod_follows_its_stored_decision_and_an_unbound_one_the_switch()
     for setting in [false, true] {
         let mut state = state(&cluster, Arc::new(Unbound), None);
         state.interception = setting;
-        assert_eq!(state.intercepts(None).unwrap(), setting);
+        assert_eq!(state.intercepts(None, None).unwrap(), setting);
         for stored in [false, true] {
             assert_eq!(
-                state.intercepts(Some(&decided(Some(stored)))).unwrap(),
+                state
+                    .intercepts(None, Some(&decided(Some(stored))))
+                    .unwrap(),
                 stored,
                 "switch {setting}, stored {stored}"
             );
         }
-        let none = state.intercepts(Some(&decided(None)));
+        let none = state.intercepts(None, Some(&decided(None)));
         if setting {
             assert_eq!(none.unwrap_err().code, connectrpc::ErrorCode::Unavailable);
         } else {
@@ -2290,7 +2296,7 @@ async fn a_stored_decision_gives_the_ca_and_the_bindings_together() {
                 .await
                 .unwrap();
             let bindings = binding_intercepts(
-                state.intercepts(Some(&binding)).unwrap(),
+                state.intercepts(None, Some(&binding)).unwrap(),
                 &binding.managed_credential_clients,
                 &binding.bound_hosts,
             )
@@ -2714,16 +2720,19 @@ async fn admit_waits_for_concurrent_first_bind_interception_decision_and_fails_c
     svc.interception = true;
     svc.interception_notifications = Some(hub.clone());
     let guest = svc.named_guest(GUEST, GUEST_UID);
+    let facts = guest_facts(&svc).await;
 
     // Timeout with no decision stored: returns the undecided binding so
     // `intercepts` still fails closed with 503 unavailable.
     let initial = svc.live_binding(&guest).await.unwrap();
     let timed_out = svc
-        .wait_for_interception_decision(&guest, initial, Duration::from_millis(30))
+        .wait_for_interception_decision(&guest, &facts, initial, Duration::from_millis(30))
         .await
         .unwrap();
     assert_eq!(
-        svc.intercepts(timed_out.as_ref()).unwrap_err().code,
+        svc.intercepts(Some(&facts), timed_out.as_ref())
+            .unwrap_err()
+            .code,
         connectrpc::ErrorCode::Unavailable
     );
 
@@ -2739,7 +2748,7 @@ async fn admit_waits_for_concurrent_first_bind_interception_decision_and_fails_c
     let initial = svc.live_binding(&guest).await.unwrap();
     let started = tokio::time::Instant::now();
     let resolved = svc
-        .wait_for_interception_decision(&guest, initial, Duration::from_secs(2))
+        .wait_for_interception_decision(&guest, &facts, initial, Duration::from_secs(2))
         .await
         .unwrap();
     writer.await.unwrap();
@@ -2747,7 +2756,7 @@ async fn admit_waits_for_concurrent_first_bind_interception_decision_and_fails_c
         started.elapsed() < Duration::from_millis(500),
         "wait should wake on notification, not poll/timeout"
     );
-    assert!(svc.intercepts(resolved.as_ref()).unwrap());
+    assert!(svc.intercepts(Some(&facts), resolved.as_ref()).unwrap());
 }
 
 /// #7566: an unbound warm-pool Pod's `WatchAssignment` stream wakes
@@ -2871,4 +2880,136 @@ async fn plain_binding_skips_profile_host_and_policy_queries_while_bound_runs_th
     assert_eq!(store.credential_calls.load(Ordering::SeqCst), 1);
     assert!(hosts.contains(&"ghcr.io".to_owned()));
     assert!(hosts.contains(&"api.example.com".to_owned()));
+}
+
+/// Confidential sandboxes default to egress TLS interception OFF (passthrough)
+/// even while hosted interception is enabled globally, and intercept only when
+/// explicitly opted in via `confidential_interception`.
+#[tokio::test]
+async fn confidential_sandbox_egress_interception_defaults_off_and_supports_opt_in() {
+    let cluster = Cluster::healthy();
+    let confidential_facts = |mut facts: crate::runtime::MemberFacts| {
+        facts.labels.insert(
+            crate::sandbox::direct_pool::ISOLATION_TIER_LABEL.into(),
+            crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into(),
+        );
+        facts
+    };
+
+    // 1. Default OFF (interception=true, confidential_interception=false):
+    //    - Unbound confidential Pod gets NO CA and records trust = false.
+    //    - Bound confidential Pod with undecided/false interception gets NO CA
+    //      and empty interception bindings (TLS passthrough).
+    let cas_off = Arc::new(Cas {
+        certificate: Some(b"synthetic-ca-der".to_vec()),
+        asked: Default::default(),
+    });
+    let mut svc_off = state(&cluster, Arc::new(Unbound), None);
+    svc_off.interception = true;
+    svc_off.confidential_interception = false;
+    svc_off.interception_cas =
+        Some(Arc::clone(&cas_off)
+            as Arc<
+                dyn crate::egress::interception_ca::InterceptionCaSource,
+            >);
+    let guest = svc_off.named_guest(GUEST, GUEST_UID);
+    let conf_facts = confidential_facts(guest_facts(&svc_off).await);
+
+    // Unbound confidential Pod must NOT get a CA when default OFF.
+    assert!(!svc_off.intercepts(Some(&conf_facts), None).unwrap());
+    let ca_unbound = svc_off
+        .interception_ca(&guest, &conf_facts, None)
+        .await
+        .unwrap();
+    assert!(
+        ca_unbound.is_empty(),
+        "default-OFF confidential Pod must not receive an interception CA"
+    );
+    assert_eq!(cas_off.asked.load(Ordering::SeqCst), 0);
+
+    // Bound confidential Pod with undecided interception defaults to passthrough.
+    let mut conf_undecided = decided(None);
+    conf_undecided.isolation_tier = crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into();
+    assert!(
+        !svc_off
+            .intercepts(Some(&conf_facts), Some(&conf_undecided))
+            .unwrap()
+    );
+    assert!(!svc_off.intercepts(None, Some(&conf_undecided)).unwrap());
+    let ca_bound_off = svc_off
+        .interception_ca(&guest, &conf_facts, Some(&conf_undecided))
+        .await
+        .unwrap();
+    assert!(ca_bound_off.is_empty());
+    let intercepts_off = binding_intercepts(
+        svc_off.intercepts(None, Some(&conf_undecided)).unwrap(),
+        &conf_undecided.managed_credential_clients,
+        &conf_undecided.bound_hosts,
+    )
+    .unwrap();
+    assert!(
+        intercepts_off.is_empty(),
+        "default-OFF confidential Pod must have zero intercepted hosts"
+    );
+
+    // Non-confidential Pod on the exact same default-OFF service still intercepts.
+    let std_facts = guest_facts(&svc_off).await;
+    assert!(svc_off.intercepts(Some(&std_facts), None).unwrap());
+    let std_ca = svc_off
+        .interception_ca(&guest, &std_facts, None)
+        .await
+        .unwrap();
+    assert!(!std_ca.is_empty());
+
+    // 2. Explicit opt-in (interception=true, confidential_interception=true):
+    //    - Unbound confidential Pod intercepts and receives its CA.
+    //    - Bound confidential Pod with stored `true` receives CA and host bindings.
+    //    - Bound confidential Pod with undecided interception fails closed
+    //      (Unavailable) until first bind records its decision.
+    let cas_on = Arc::new(Cas {
+        certificate: Some(b"synthetic-ca-der".to_vec()),
+        asked: Default::default(),
+    });
+    let mut svc_on = state(&cluster, Arc::new(Unbound), None);
+    svc_on.interception = true;
+    svc_on.confidential_interception = true;
+    svc_on.interception_cas =
+        Some(Arc::clone(&cas_on)
+            as Arc<
+                dyn crate::egress::interception_ca::InterceptionCaSource,
+            >);
+    assert!(svc_on.intercepts(Some(&conf_facts), None).unwrap());
+    let ca_optin = svc_on
+        .interception_ca(&guest, &conf_facts, None)
+        .await
+        .unwrap();
+    assert!(!ca_optin.is_empty());
+    assert_eq!(cas_on.asked.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        svc_on
+            .intercepts(Some(&conf_facts), Some(&conf_undecided))
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::Unavailable
+    );
+
+    let mut conf_decided_on = decided(Some(true));
+    conf_decided_on.isolation_tier =
+        crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into();
+    assert!(svc_on.intercepts(None, Some(&conf_decided_on)).unwrap());
+    let intercepts_on = binding_intercepts(
+        svc_on.intercepts(None, Some(&conf_decided_on)).unwrap(),
+        &conf_decided_on.managed_credential_clients,
+        &conf_decided_on.bound_hosts,
+    )
+    .unwrap();
+    assert!(!intercepts_on.is_empty());
+
+    // 3. Stored first-bind decision always wins even if the opt-in toggle flips later.
+    let mut conf_decided_off = decided(Some(false));
+    conf_decided_off.isolation_tier =
+        crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into();
+    assert!(!svc_on.intercepts(None, Some(&conf_decided_off)).unwrap());
+    assert!(svc_off.intercepts(None, Some(&conf_decided_on)).unwrap());
 }

@@ -119,6 +119,7 @@ pub fn service_state(
             assignment::check_interception_bindings(settings.enabled)?;
             settings.enabled
         },
+        confidential_interception: settings.confidential_interception,
         starts: Default::default(),
         front_doors,
         interception_cas,
@@ -276,7 +277,10 @@ mod tests {
 
     #[tokio::test]
     async fn on_without_a_runtime_namespace_or_credential_broker_fails_startup() {
-        let on = || settings::EgressSettings { enabled: true };
+        let on = || settings::EgressSettings {
+            enabled: true,
+            confidential_interception: false,
+        };
         let with_broker = || ServiceInputs {
             front_doors: None,
             credential_broker: Some("https://credentials.codewire.test".into()),

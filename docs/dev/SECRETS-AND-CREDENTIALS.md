@@ -4723,20 +4723,27 @@ routes, across epochs as well. It does so as follows:
 
 ### Hosted interception (#4001, #4002)
 
-Hosted interception is always on for broker-mode Sandboxes (#4002): a hosted
-Sandbox's agent credentials go through the front door as a local VM's do, and
-the Sandbox holds no real token (owner, 2026-11-19 and 2026-11-21, #4001,
-#4002). The temporary `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` and
+Hosted interception is always on for non-confidential broker-mode Sandboxes
+(#4002): a hosted Sandbox's agent credentials go through the front door as a
+local VM's do, and the Sandbox holds no real token (owner, 2026-11-19 and
+2026-11-21, #4001, #4002). Confidential Sandboxes (`isolation_tier =
+confidential`) default to egress TLS interception OFF (passthrough, no
+`EnvironmentCa`) so confidential VMs do not have outbound HTTPS terminated at
+`cw-egress` unless explicitly opted in with
+`CODEWIRE_CONFIDENTIAL_EGRESS_INTERCEPTION_ENABLED=true`. The temporary
+`CODEWIRE_HOSTED_INTERCEPTION_ENABLED` and
 `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` rollout switches are retired. Each
 broker-mode Pod first gets a trust record, written once by whichever comes
 first, its first egress admission or its first bind: whether its guest trusts
 an interception CA. Every admission of the Pod gives it a CA exactly when its
 record says so, so the guest's trust never changes during its life (#5006).
 Orchestration then decides interception once, at the Pod's first bind (the
-record and the Pod being a broker-mode Sandbox), and stores it on the binding
-(#6200; observed on Dev, 2026-11-24). Every new broker-mode Sandbox stores
-`true`; direct (non-broker) Sandboxes store `false`. The stored column stays so
-pre-cutover Pods keep their decision until they are replaced. The bind, every
+record, the Pod being a broker-mode Sandbox, and for `confidential` Sandboxes
+the explicit opt-in switch), and stores it on the binding (#6200; observed on
+Dev, 2026-11-24). Every new non-confidential broker-mode Sandbox stores `true`;
+direct (non-broker) Sandboxes and non-opted-in `confidential` Sandboxes store
+`false`. The stored column stays so pre-cutover Pods keep their decision until
+they are replaced. The bind, every
 rebind and every credential relay epoch of that Pod read the stored decision,
 and so does orchestration's egress service for the Pod's interception CA, its
 assignment's host bindings and its leaves, so none can disagree (cw-security,
