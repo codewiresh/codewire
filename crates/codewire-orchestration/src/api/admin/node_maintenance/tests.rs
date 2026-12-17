@@ -9,7 +9,10 @@ fn sandbox_view(
         environment_id: id.to_owned(),
         organization_id: "org-1".to_owned(),
         environment_name: id.to_owned(),
-        runtime_profile: if action == MaintenanceAction::Hibernate {
+        runtime_profile: if matches!(
+            action,
+            MaintenanceAction::Hibernate | MaintenanceAction::Migrate
+        ) {
             RUNTIME_PROFILE_STANDARD.to_owned()
         } else {
             "commodity".to_owned()
@@ -21,6 +24,7 @@ fn sandbox_view(
         } else {
             String::new()
         },
+        target_node: (action == MaintenanceAction::Migrate).then(|| "runtime-worker-2".to_owned()),
     }
 }
 
@@ -185,4 +189,145 @@ fn effective_run_state_never_marks_unsupported_run_ready() {
         effective_run_state(MaintenanceRunState::Preparing, &unsupported, 0, 0),
         MaintenanceRunState::Preparing
     );
+}
+
+#[test]
+fn maintenance_action_and_phase_round_trip_migration_variants() {
+    assert_eq!(MaintenanceAction::Migrate.as_str(), "migrate");
+    assert_eq!(
+        MaintenanceAction::parse("migrate"),
+        MaintenanceAction::Migrate
+    );
+    assert_eq!(MaintenanceSandboxPhase::Migrating.as_str(), "migrating");
+    assert_eq!(
+        MaintenanceSandboxPhase::parse("migrating"),
+        MaintenanceSandboxPhase::Migrating
+    );
+    assert_eq!(MaintenanceSandboxPhase::Migrated.as_str(), "migrated");
+    assert_eq!(
+        MaintenanceSandboxPhase::parse("migrated"),
+        MaintenanceSandboxPhase::Migrated
+    );
+}
+
+#[test]
+fn effective_run_state_tracks_migrating_and_mixed_batches() {
+    let in_progress = vec![
+        sandbox_view(
+            "sbx-1",
+            MaintenanceAction::Migrate,
+            MaintenanceSandboxPhase::Migrating,
+        ),
+        sandbox_view(
+            "sbx-2",
+            MaintenanceAction::Migrate,
+            MaintenanceSandboxPhase::Pending,
+        ),
+    ];
+    assert_eq!(
+        effective_run_state(MaintenanceRunState::Preparing, &in_progress, 0, 0),
+        MaintenanceRunState::Preparing
+    );
+
+    let mixed_done = vec![
+        sandbox_view(
+            "sbx-1",
+            MaintenanceAction::Migrate,
+            MaintenanceSandboxPhase::Migrated,
+        ),
+        sandbox_view(
+            "sbx-2",
+            MaintenanceAction::Hibernate,
+            MaintenanceSandboxPhase::Hibernated,
+        ),
+    ];
+    assert_eq!(
+        effective_run_state(MaintenanceRunState::Preparing, &mixed_done, 0, 0),
+        MaintenanceRunState::Ready
+    );
+    assert_eq!(
+        effective_run_state(MaintenanceRunState::Preparing, &mixed_done, 1, 0),
+        MaintenanceRunState::Preparing
+    );
+
+    let failed_migration = vec![sandbox_view(
+        "sbx-1",
+        MaintenanceAction::Migrate,
+        MaintenanceSandboxPhase::Failed,
+    )];
+    assert_eq!(
+        effective_run_state(MaintenanceRunState::Preparing, &failed_migration, 0, 0),
+        MaintenanceRunState::Failed
+    );
+}
+
+#[test]
+fn evacuation_planner_filters_ineligible_peers_balances_and_falls_back() {
+    use super::evacuation::{EvacuationPlanner, PeerNodeCapacity};
+
+    let candidates = vec![
+        PeerNodeCapacity {
+            node_name: "worker-1".to_owned(),
+            region: Some("region-a".to_owned()),
+            ready: true,
+            schedulable: true,
+            free_cpu_millicores: 32_000,
+            free_memory_mib: 65_536,
+            active_sandboxes: 0,
+        },
+        PeerNodeCapacity {
+            node_name: "worker-unready".to_owned(),
+            region: Some("region-a".to_owned()),
+            ready: false,
+            schedulable: true,
+            free_cpu_millicores: 32_000,
+            free_memory_mib: 65_536,
+            active_sandboxes: 0,
+        },
+        PeerNodeCapacity {
+            node_name: "worker-cordoned".to_owned(),
+            region: Some("region-a".to_owned()),
+            ready: true,
+            schedulable: false,
+            free_cpu_millicores: 32_000,
+            free_memory_mib: 65_536,
+            active_sandboxes: 0,
+        },
+        PeerNodeCapacity {
+            node_name: "other-region-1".to_owned(),
+            region: Some("region-b".to_owned()),
+            ready: true,
+            schedulable: true,
+            free_cpu_millicores: 32_000,
+            free_memory_mib: 65_536,
+            active_sandboxes: 0,
+        },
+        PeerNodeCapacity {
+            node_name: "worker-2".to_owned(),
+            region: Some("region-a".to_owned()),
+            ready: true,
+            schedulable: true,
+            free_cpu_millicores: 4_000,
+            free_memory_mib: 16_384,
+            active_sandboxes: 1,
+        },
+        PeerNodeCapacity {
+            node_name: "worker-3".to_owned(),
+            region: Some("region-a".to_owned()),
+            ready: true,
+            schedulable: true,
+            free_cpu_millicores: 2_000,
+            free_memory_mib: 8_192,
+            active_sandboxes: 0,
+        },
+    ];
+
+    let mut planner = EvacuationPlanner::new("worker-1", Some("region-a"), &candidates);
+    // worker-3 has fewest active sandboxes (0) and fits 2000m / 8192Mi.
+    assert_eq!(planner.assign(2_000, 8_192).as_deref(), Some("worker-3"));
+    // worker-3 is now full; worker-2 has room for two 2000m / 8192Mi sandboxes.
+    assert_eq!(planner.assign(2_000, 8_192).as_deref(), Some("worker-2"));
+    assert_eq!(planner.assign(2_000, 8_192).as_deref(), Some("worker-2"));
+    // All eligible same-region peers are exhausted -> None signals hibernate fallback.
+    assert_eq!(planner.assign(2_000, 8_192), None);
 }

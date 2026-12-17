@@ -1,21 +1,24 @@
-//! Node-maintenance hibernation and post-reboot auto-resume for `standard`
-//! Sandboxes (`docs/dev/SANDBOX-SLEEP.md`, "Node maintenance hibernate and
-//! auto-resume").
+//! Node-maintenance evacuation, hibernation, and post-reboot auto-resume for
+//! `standard` Sandboxes (`docs/dev/SANDBOX-SLEEP.md`,
+//! `docs/journeys/cross-node-migration.md`).
 //!
 //! Before rebooting a metal Sandbox node, an operator calls
 //! [`prepare_node_maintenance_core`], which discovers live Sandbox Pods on the
-//! node, records a maintenance batch, queues pre-maintenance owner emails via
-//! `node_maintenance_emails` (delivered by `codewire-idp`), and starts
-//! `hibernate_maintenance` with bounded per-node concurrency
-//! ([`MAX_CONCURRENT_HIBERNATIONS`], advancing one Sandbox at a time as each
-//! finishes so concurrent memory writes do not saturate the node's LINSTOR
-//! storage pool). After the node reboots and uncordons,
-//! [`complete_node_maintenance_core`] auto-starts only the Sandboxes from that
-//! batch that are still hibernated with reason `maintenance`, leaving
-//! pre-existing user- or idle-hibernated Sandboxes untouched, and
-//! [`get_node_maintenance_status_core`] advances pending hibernations, reports
-//! `failed` rather than `ready` when any Sandbox failed to hibernate, and
-//! queues post-maintenance `resumed` / `fallback` emails.
+//! node, inspects healthy same-region peer runtime nodes for CPU/memory
+//! headroom, and records a maintenance batch. Running `standard`
+//! (non-`confidential`) Sandboxes that fit on a peer node are assigned
+//! `action = "migrate"` and evacuated via `MigrateEnvironmentWorkflow`;
+//! Sandboxes with no peer headroom fall back to `action = "hibernate"`
+//! (`hibernate_maintenance`) with pre-maintenance owner emails queued via
+//! `node_maintenance_emails`. Operations advance with bounded per-node
+//! concurrency ([`MAX_CONCURRENT_OPERATIONS`]) so concurrent DRBD syncs or
+//! multi-GiB memory writes do not saturate the node's LINSTOR storage pool.
+//! After the node reboots and uncordons, [`complete_node_maintenance_core`]
+//! auto-starts only the `hibernate` Sandboxes from that batch still hibernated
+//! with reason `maintenance`, leaving evacuated Sandboxes running on their peer
+//! nodes and pre-existing user- or idle-hibernated Sandboxes untouched.
+
+pub(crate) mod evacuation;
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -29,17 +32,21 @@ use kube::api::ListParams;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use self::evacuation::{EvacuationPlanner, PeerClusterSnapshot, inspect_peer_nodes};
 use crate::api::ApiState;
 use crate::api::environments::trigger_environment;
 use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
 use crate::sandbox::warm_pool::MEMBER_POOL_LABEL;
+use crate::temporal::MigrateEnvironmentCommand;
+use crate::worker::migrate::SANDBOX_MIGRATED_AUDIT_ACTION;
 
 const KUBERNETES_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ESTIMATED_MINUTES: i32 = 5;
 const MAX_ESTIMATED_MINUTES: i32 = 1_440;
-/// Hibernate at most one Sandbox per node at a time so simultaneous multi-GiB
-/// memory writes do not saturate the node's LINSTOR/DRBD storage pool.
-const MAX_CONCURRENT_HIBERNATIONS: usize = 1;
+/// Advance at most one Sandbox migration or hibernation per draining node at a
+/// time so simultaneous DRBD syncs or multi-GiB memory writes do not saturate
+/// the node's LINSTOR/DRBD storage pool.
+const MAX_CONCURRENT_OPERATIONS: usize = 1;
 const LABEL_ENVIRONMENT_ID: &str = "codewire.sh/environment-id";
 const LABEL_TYPE: &str = "codewire.sh/type";
 
@@ -79,6 +86,7 @@ impl MaintenanceRunState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceAction {
+    Migrate,
     Hibernate,
     Unsupported,
 }
@@ -86,6 +94,7 @@ pub enum MaintenanceAction {
 impl MaintenanceAction {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Migrate => "migrate",
             Self::Hibernate => "hibernate",
             Self::Unsupported => "unsupported",
         }
@@ -93,6 +102,7 @@ impl MaintenanceAction {
 
     pub fn parse(raw: &str) -> Self {
         match raw {
+            "migrate" => Self::Migrate,
             "hibernate" => Self::Hibernate,
             _ => Self::Unsupported,
         }
@@ -102,6 +112,8 @@ impl MaintenanceAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceSandboxPhase {
     Pending,
+    Migrating,
+    Migrated,
     Hibernating,
     Hibernated,
     Resuming,
@@ -114,6 +126,8 @@ impl MaintenanceSandboxPhase {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Migrating => "migrating",
+            Self::Migrated => "migrated",
             Self::Hibernating => "hibernating",
             Self::Hibernated => "hibernated",
             Self::Resuming => "resuming",
@@ -125,6 +139,8 @@ impl MaintenanceSandboxPhase {
 
     pub fn parse(raw: &str) -> Self {
         match raw {
+            "migrating" => Self::Migrating,
+            "migrated" => Self::Migrated,
             "hibernating" => Self::Hibernating,
             "hibernated" => Self::Hibernated,
             "resuming" => Self::Resuming,
@@ -145,6 +161,7 @@ pub struct NodeMaintenanceSandboxView {
     pub action: MaintenanceAction,
     pub phase: MaintenanceSandboxPhase,
     pub error_message: String,
+    pub target_node: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +183,7 @@ struct RunRow {
     node_name: String,
     state: String,
     estimated_minutes: i32,
+    started_by: String,
     created_at: DateTime<Utc>,
     completed_at: Option<DateTime<Utc>>,
 }
@@ -181,6 +199,7 @@ struct SandboxRow {
     phase: String,
     post_notified_at: Option<DateTime<Utc>>,
     error_message: Option<String>,
+    target_node: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -190,7 +209,16 @@ struct DiscoveredEnvRow {
     name: String,
     state: String,
     runtime_profile: String,
+    isolation_tier: String,
+    cpu_millicores: i32,
+    memory_mb: i32,
     owner_email: String,
+}
+
+#[derive(Debug, FromRow)]
+struct MigrationAuditRow {
+    outcome: Option<String>,
+    fallback_reason: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -340,9 +368,11 @@ async fn queue_maintenance_email(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
-struct ClaimedHibernate {
+struct ClaimedOperation {
     environment_id: String,
     org_id: String,
+    action: String,
+    target_node: Option<String>,
 }
 
 fn effective_run_state(
@@ -355,11 +385,16 @@ fn effective_run_state(
         return db_state;
     }
     let any_in_progress = sandboxes.iter().any(|s| {
-        s.action == MaintenanceAction::Hibernate
+        (s.action == MaintenanceAction::Hibernate
             && matches!(
                 s.phase,
                 MaintenanceSandboxPhase::Pending | MaintenanceSandboxPhase::Hibernating
-            )
+            ))
+            || (s.action == MaintenanceAction::Migrate
+                && matches!(
+                    s.phase,
+                    MaintenanceSandboxPhase::Pending | MaintenanceSandboxPhase::Migrating
+                ))
     });
     let any_unsupported = sandboxes
         .iter()
@@ -385,11 +420,11 @@ fn effective_run_state(
     }
 }
 
-async fn claim_next_pending_hibernate(
+async fn claim_next_pending_operation(
     pool: &PgPool,
     run_id: Uuid,
     max_concurrent: usize,
-) -> Result<Option<ClaimedHibernate>, sqlx::Error> {
+) -> Result<Option<ClaimedOperation>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let run_state: Option<String> =
         sqlx::query_scalar("SELECT state FROM node_maintenance_runs WHERE id = $1 FOR UPDATE")
@@ -404,8 +439,8 @@ async fn claim_next_pending_hibernate(
         r#"SELECT COUNT(*)
              FROM node_maintenance_sandboxes
             WHERE run_id = $1
-              AND action = 'hibernate'
-              AND phase = 'hibernating'"#,
+              AND action IN ('hibernate', 'migrate')
+              AND phase IN ('hibernating', 'migrating')"#,
     )
     .bind(run_id)
     .fetch_one(&mut *tx)
@@ -415,11 +450,11 @@ async fn claim_next_pending_hibernate(
         tx.commit().await?;
         return Ok(None);
     }
-    let next: Option<ClaimedHibernate> = sqlx::query_as(
-        r#"SELECT environment_id, org_id
+    let next: Option<ClaimedOperation> = sqlx::query_as(
+        r#"SELECT environment_id, org_id, action, target_node
              FROM node_maintenance_sandboxes
             WHERE run_id = $1
-              AND action = 'hibernate'
+              AND action IN ('hibernate', 'migrate')
               AND phase = 'pending'
             ORDER BY created_at, environment_id
             LIMIT 1"#,
@@ -431,9 +466,14 @@ async fn claim_next_pending_hibernate(
         tx.commit().await?;
         return Ok(None);
     };
+    let next_phase = if MaintenanceAction::parse(&claimed.action) == MaintenanceAction::Migrate {
+        MaintenanceSandboxPhase::Migrating
+    } else {
+        MaintenanceSandboxPhase::Hibernating
+    };
     let updated = sqlx::query(
         r#"UPDATE node_maintenance_sandboxes
-              SET phase = 'hibernating',
+              SET phase = $3,
                   updated_at = NOW()
             WHERE run_id = $1
               AND environment_id = $2
@@ -441,6 +481,7 @@ async fn claim_next_pending_hibernate(
     )
     .bind(run_id)
     .bind(&claimed.environment_id)
+    .bind(next_phase.as_str())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -451,33 +492,49 @@ async fn claim_next_pending_hibernate(
     }
 }
 
-async fn advance_pending_hibernations_with<F, Fut>(
+async fn advance_pending_operations_with<FStop, FutStop, FMigrate, FutMigrate>(
     pool: &PgPool,
     run_id: Uuid,
     max_concurrent: usize,
-    mut trigger_stop: F,
+    mut trigger_stop: FStop,
+    mut trigger_migrate: FMigrate,
 ) -> AppResult<()>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
+    FStop: FnMut(String) -> FutStop,
+    FutStop: Future<Output = Result<(), String>>,
+    FMigrate: FnMut(String, String) -> FutMigrate,
+    FutMigrate: Future<Output = Result<(), String>>,
 {
     let lifecycle = crate::lifecycle::Service::for_pool(pool.clone());
-    while let Some(claimed) = claim_next_pending_hibernate(pool, run_id, max_concurrent).await? {
-        match lifecycle
-            .request_hibernate(
-                &claimed.environment_id,
-                &claimed.org_id,
-                "hibernate_maintenance",
-            )
-            .await
-        {
-            Ok(true) => match trigger_stop(claimed.environment_id.clone()).await {
-                Ok(()) => {}
-                Err(error) => {
+    while let Some(claimed) = claim_next_pending_operation(pool, run_id, max_concurrent).await? {
+        match MaintenanceAction::parse(&claimed.action) {
+            MaintenanceAction::Migrate => {
+                let Some(target_node) = claimed
+                    .target_node
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    update_sandbox_phase(
+                        pool,
+                        run_id,
+                        &claimed.environment_id,
+                        MaintenanceSandboxPhase::Failed,
+                        false,
+                        Some("missing target peer node for migration"),
+                    )
+                    .await?;
+                    continue;
+                };
+                if let Err(error) =
+                    trigger_migrate(claimed.environment_id.clone(), target_node.clone()).await
+                {
                     tracing::error!(
                         environment_id = claimed.environment_id,
+                        target_node = target_node,
                         error = %error,
-                        "node_maintenance: failed to trigger hibernate stop"
+                        "node_maintenance: failed to trigger cross-node migration"
                     );
                     update_sandbox_phase(
                         pool,
@@ -485,41 +542,92 @@ where
                         &claimed.environment_id,
                         MaintenanceSandboxPhase::Failed,
                         false,
-                        Some("failed to trigger hibernate stop"),
+                        Some("failed to trigger cross-node migration"),
                     )
                     .await?;
                 }
-            },
-            Ok(false) => {
-                update_sandbox_phase(
-                    pool,
-                    run_id,
-                    &claimed.environment_id,
-                    MaintenanceSandboxPhase::Failed,
-                    false,
-                    Some("environment state changed before hibernate could start"),
-                )
-                .await?;
             }
-            Err(error) => {
-                tracing::error!(
-                    environment_id = claimed.environment_id,
-                    error = %error,
-                    "node_maintenance: request_hibernate failed"
-                );
-                update_sandbox_phase(
-                    pool,
-                    run_id,
-                    &claimed.environment_id,
-                    MaintenanceSandboxPhase::Failed,
-                    false,
-                    Some("failed to request hibernate"),
-                )
-                .await?;
+            MaintenanceAction::Hibernate => {
+                match lifecycle
+                    .request_hibernate(
+                        &claimed.environment_id,
+                        &claimed.org_id,
+                        "hibernate_maintenance",
+                    )
+                    .await
+                {
+                    Ok(true) => match trigger_stop(claimed.environment_id.clone()).await {
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::error!(
+                                environment_id = claimed.environment_id,
+                                error = %error,
+                                "node_maintenance: failed to trigger hibernate stop"
+                            );
+                            update_sandbox_phase(
+                                pool,
+                                run_id,
+                                &claimed.environment_id,
+                                MaintenanceSandboxPhase::Failed,
+                                false,
+                                Some("failed to trigger hibernate stop"),
+                            )
+                            .await?;
+                        }
+                    },
+                    Ok(false) => {
+                        update_sandbox_phase(
+                            pool,
+                            run_id,
+                            &claimed.environment_id,
+                            MaintenanceSandboxPhase::Failed,
+                            false,
+                            Some("environment state changed before hibernate could start"),
+                        )
+                        .await?;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            environment_id = claimed.environment_id,
+                            error = %error,
+                            "node_maintenance: request_hibernate failed"
+                        );
+                        update_sandbox_phase(
+                            pool,
+                            run_id,
+                            &claimed.environment_id,
+                            MaintenanceSandboxPhase::Failed,
+                            false,
+                            Some("failed to request hibernate"),
+                        )
+                        .await?;
+                    }
+                }
             }
+            MaintenanceAction::Unsupported => {}
         }
     }
     Ok(())
+}
+
+async fn dispatch_maintenance_migration(
+    state: &ApiState,
+    actor_user_id: &str,
+    environment_id: String,
+    target_node: String,
+) -> Result<(), String> {
+    state
+        .temporal_trigger
+        .trigger_migrate_environment(MigrateEnvironmentCommand {
+            environment_id,
+            target_node,
+            actor_user_id: Some(actor_user_id.to_owned()),
+            sync_timeout_secs: None,
+            trace_context: Default::default(),
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("{error:#}"))
 }
 
 pub(crate) async fn prepare_node_maintenance_core(
@@ -531,32 +639,42 @@ pub(crate) async fn prepare_node_maintenance_core(
     let node_name = validate_node_name(node_name)?;
     let estimated_minutes = normalize_estimated_minutes(estimated_minutes)?;
     let pods = inspect_node_pods(state, &node_name).await?;
+    let peer_snapshot = inspect_peer_nodes(state, &node_name).await;
     prepare_node_maintenance_with(
         &state.pool,
         admin_user_id,
         &node_name,
         estimated_minutes,
         &pods,
+        &peer_snapshot,
         |env_id| async move {
             trigger_environment(state, &env_id, "stop")
                 .await
                 .map_err(|error| error.to_string())
         },
+        |env_id, target_node| async move {
+            dispatch_maintenance_migration(state, admin_user_id, env_id, target_node).await
+        },
     )
     .await
 }
 
-async fn prepare_node_maintenance_with<F, Fut>(
+#[allow(clippy::too_many_arguments)]
+async fn prepare_node_maintenance_with<FStop, FutStop, FMigrate, FutMigrate>(
     pool: &PgPool,
     admin_user_id: &str,
     node_name: &str,
     estimated_minutes: i32,
     pods: &NodePodSnapshot,
-    trigger_stop: F,
+    peer_snapshot: &PeerClusterSnapshot,
+    trigger_stop: FStop,
+    trigger_migrate: FMigrate,
 ) -> AppResult<NodeMaintenanceRunView>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
+    FStop: FnMut(String) -> FutStop,
+    FutStop: Future<Output = Result<(), String>>,
+    FMigrate: FnMut(String, String) -> FutMigrate,
+    FutMigrate: Future<Output = Result<(), String>>,
 {
     let envs: Vec<DiscoveredEnvRow> = if pods.claimed_env_ids.is_empty() {
         Vec::new()
@@ -567,6 +685,9 @@ where
                       COALESCE(NULLIF(btrim(e.name), ''), e.id) AS name,
                       e.state,
                       e.runtime_profile,
+                      e.isolation_tier,
+                      e.cpu_millicores,
+                      e.memory_mb,
                       CASE WHEN u.email_verified THEN COALESCE(u.email, '') ELSE '' END AS owner_email
                  FROM environments e
                  LEFT JOIN users u ON u.id = e.created_by
@@ -580,13 +701,14 @@ where
     };
 
     let run_id = Uuid::new_v4();
-    let has_hibernatable = envs
-        .iter()
-        .any(|e| e.runtime_profile == RUNTIME_PROFILE_STANDARD && e.state == "running");
-    let has_unsupported = envs
-        .iter()
-        .any(|e| !(e.runtime_profile == RUNTIME_PROFILE_STANDARD && e.state == "running"));
-    let initial_state = if !has_hibernatable && !has_unsupported && pods.total_node_pods == 0 {
+    let is_standard_running = |e: &DiscoveredEnvRow| {
+        e.runtime_profile == RUNTIME_PROFILE_STANDARD
+            && e.isolation_tier != "confidential"
+            && e.state == "running"
+    };
+    let has_actionable = envs.iter().any(is_standard_running);
+    let has_unsupported = envs.iter().any(|e| !is_standard_running(e));
+    let initial_state = if !has_actionable && !has_unsupported && pods.total_node_pods == 0 {
         MaintenanceRunState::Ready
     } else {
         MaintenanceRunState::Preparing
@@ -604,17 +726,27 @@ where
     .execute(pool)
     .await?;
 
+    let mut planner = EvacuationPlanner::new(
+        node_name,
+        peer_snapshot.source_region.as_deref(),
+        &peer_snapshot.peers,
+    );
+
     for env in &envs {
-        let is_standard_running =
-            env.runtime_profile == RUNTIME_PROFILE_STANDARD && env.state == "running";
-        let action = if is_standard_running {
-            MaintenanceAction::Hibernate
+        let (action, target_node) = if is_standard_running(env) {
+            if let Some(peer) =
+                planner.assign(i64::from(env.cpu_millicores), i64::from(env.memory_mb))
+            {
+                (MaintenanceAction::Migrate, Some(peer))
+            } else {
+                (MaintenanceAction::Hibernate, None)
+            }
         } else {
-            MaintenanceAction::Unsupported
+            (MaintenanceAction::Unsupported, None)
         };
         let mut pre_notified = false;
 
-        if is_standard_running {
+        if action == MaintenanceAction::Hibernate {
             if let Err(error) = queue_maintenance_email(
                 pool,
                 MaintenanceEmailNotice {
@@ -642,9 +774,9 @@ where
         sqlx::query(
             r#"INSERT INTO node_maintenance_sandboxes
                (run_id, environment_id, org_id, environment_name, owner_email,
-                runtime_profile, action, phase, pre_notified_at, error_message)
+                runtime_profile, action, phase, pre_notified_at, error_message, target_node)
                VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending',
-                       CASE WHEN $8 THEN NOW() ELSE NULL END, NULL)"#,
+                       CASE WHEN $8 THEN NOW() ELSE NULL END, NULL, $9)"#,
         )
         .bind(run_id)
         .bind(&env.id)
@@ -654,13 +786,20 @@ where
         .bind(&env.runtime_profile)
         .bind(action.as_str())
         .bind(pre_notified)
+        .bind(target_node.as_deref())
         .execute(pool)
         .await?;
     }
 
     if initial_state == MaintenanceRunState::Preparing {
-        advance_pending_hibernations_with(pool, run_id, MAX_CONCURRENT_HIBERNATIONS, trigger_stop)
-            .await?;
+        advance_pending_operations_with(
+            pool,
+            run_id,
+            MAX_CONCURRENT_OPERATIONS,
+            trigger_stop,
+            trigger_migrate,
+        )
+        .await?;
     }
 
     load_run_view(pool, run_id, pods.total_node_pods, pods.warm_pool_pods).await
@@ -673,17 +812,27 @@ pub(crate) async fn get_node_maintenance_status_core(
     let run_id = parse_run_id(run_id_raw)?;
     let run = load_run_row(&state.pool, run_id).await?;
     let pods = inspect_node_pods(state, &run.node_name).await?;
-    get_node_maintenance_status_with(&state.pool, run, &pods, |env_id| async move {
-        trigger_environment(state, &env_id, "stop")
-            .await
-            .map_err(|error| error.to_string())
-    })
+    let actor = run.started_by.clone();
+    get_node_maintenance_status_with(
+        &state.pool,
+        run,
+        &pods,
+        |env_id| async move {
+            trigger_environment(state, &env_id, "stop")
+                .await
+                .map_err(|error| error.to_string())
+        },
+        move |env_id, target_node| {
+            let actor = actor.clone();
+            async move { dispatch_maintenance_migration(state, &actor, env_id, target_node).await }
+        },
+    )
     .await
 }
 
 async fn load_run_row(pool: &PgPool, run_id: Uuid) -> AppResult<RunRow> {
     let run: Option<RunRow> = sqlx::query_as(
-        "SELECT id, node_name, state, estimated_minutes, created_at, completed_at \
+        "SELECT id, node_name, state, estimated_minutes, started_by, created_at, completed_at \
          FROM node_maintenance_runs WHERE id = $1",
     )
     .bind(run_id)
@@ -692,18 +841,106 @@ async fn load_run_row(pool: &PgPool, run_id: Uuid) -> AppResult<RunRow> {
     run.ok_or_else(|| AppError::NotFound("node maintenance run not found".into()))
 }
 
+async fn reconcile_migrating_sandbox(
+    pool: &PgPool,
+    run: &RunRow,
+    row: &SandboxRow,
+    env: &EnvProgressRow,
+    pods: &NodePodSnapshot,
+) -> Result<(), sqlx::Error> {
+    let audit: Option<MigrationAuditRow> = sqlx::query_as(
+        r#"SELECT metadata->>'outcome' AS outcome,
+                  metadata->>'fallback_reason' AS fallback_reason
+             FROM audit_logs
+            WHERE action = $1
+              AND metadata->>'environment_id' = $2
+              AND metadata->>'source_node' = $3
+              AND timestamp >= $4
+            ORDER BY timestamp DESC
+            LIMIT 1"#,
+    )
+    .bind(SANDBOX_MIGRATED_AUDIT_ACTION)
+    .bind(&row.environment_id)
+    .bind(&run.node_name)
+    .bind(run.created_at)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(audit) = audit {
+        match audit.outcome.as_deref() {
+            Some("succeeded") => {
+                let still_on_source = pods
+                    .claimed_env_ids
+                    .iter()
+                    .any(|id| id == &row.environment_id);
+                if env.state == "running" && !still_on_source {
+                    update_sandbox_phase(
+                        pool,
+                        run.id,
+                        &row.environment_id,
+                        MaintenanceSandboxPhase::Migrated,
+                        false,
+                        None,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+            Some(outcome @ ("rolled_back" | "aborted")) => {
+                let detail = audit
+                    .fallback_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(
+                        || format!("cross-node migration {outcome}"),
+                        |reason| format!("cross-node migration {outcome}: {reason}"),
+                    );
+                update_sandbox_phase(
+                    pool,
+                    run.id,
+                    &row.environment_id,
+                    MaintenanceSandboxPhase::Failed,
+                    false,
+                    Some(&detail),
+                )
+                .await?;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    if env.state == "error" {
+        update_sandbox_phase(
+            pool,
+            run.id,
+            &row.environment_id,
+            MaintenanceSandboxPhase::Failed,
+            false,
+            Some("sandbox entered error state during cross-node migration"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn reconcile_active_sandboxes(
     pool: &PgPool,
     run: &RunRow,
     sandboxes: &[SandboxRow],
+    pods: &NodePodSnapshot,
 ) -> AppResult<bool> {
     let mut any_resuming = false;
 
     for row in sandboxes {
         let phase = MaintenanceSandboxPhase::parse(&row.phase);
-        if phase != MaintenanceSandboxPhase::Hibernating
-            && phase != MaintenanceSandboxPhase::Resuming
-        {
+        if !matches!(
+            phase,
+            MaintenanceSandboxPhase::Migrating
+                | MaintenanceSandboxPhase::Hibernating
+                | MaintenanceSandboxPhase::Resuming
+        ) {
             continue;
         }
         let env: Option<EnvProgressRow> = sqlx::query_as(
@@ -726,6 +963,9 @@ async fn reconcile_active_sandboxes(
         };
 
         match phase {
+            MaintenanceSandboxPhase::Migrating => {
+                reconcile_migrating_sandbox(pool, run, row, &env, pods).await?;
+            }
             MaintenanceSandboxPhase::Hibernating => {
                 if env.state == "stopped" && env.hibernated_at.is_some() {
                     update_sandbox_phase(
@@ -829,19 +1069,22 @@ async fn reconcile_resumed_sandbox(
     .await
 }
 
-async fn get_node_maintenance_status_with<F, Fut>(
+async fn get_node_maintenance_status_with<FStop, FutStop, FMigrate, FutMigrate>(
     pool: &PgPool,
     run: RunRow,
     pods: &NodePodSnapshot,
-    trigger_stop: F,
+    trigger_stop: FStop,
+    trigger_migrate: FMigrate,
 ) -> AppResult<NodeMaintenanceRunView>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
+    FStop: FnMut(String) -> FutStop,
+    FutStop: Future<Output = Result<(), String>>,
+    FMigrate: FnMut(String, String) -> FutMigrate,
+    FutMigrate: Future<Output = Result<(), String>>,
 {
     let sandboxes: Vec<SandboxRow> = sqlx::query_as(
         r#"SELECT environment_id, org_id, environment_name, owner_email,
-                  runtime_profile, action, phase, post_notified_at, error_message
+                  runtime_profile, action, phase, post_notified_at, error_message, target_node
              FROM node_maintenance_sandboxes
             WHERE run_id = $1
             ORDER BY created_at, environment_id"#,
@@ -850,11 +1093,17 @@ where
     .fetch_all(pool)
     .await?;
 
-    let any_resuming = reconcile_active_sandboxes(pool, &run, &sandboxes).await?;
+    let any_resuming = reconcile_active_sandboxes(pool, &run, &sandboxes, pods).await?;
     let current_state = MaintenanceRunState::parse(&run.state);
     if current_state == MaintenanceRunState::Preparing {
-        advance_pending_hibernations_with(pool, run.id, MAX_CONCURRENT_HIBERNATIONS, trigger_stop)
-            .await?;
+        advance_pending_operations_with(
+            pool,
+            run.id,
+            MAX_CONCURRENT_OPERATIONS,
+            trigger_stop,
+            trigger_migrate,
+        )
+        .await?;
     }
 
     let view = load_run_view(pool, run.id, pods.total_node_pods, pods.warm_pool_pods).await?;
@@ -911,7 +1160,7 @@ where
 
     let sandboxes: Vec<SandboxRow> = sqlx::query_as(
         r#"SELECT environment_id, org_id, environment_name, owner_email,
-                  runtime_profile, action, phase, post_notified_at, error_message
+                  runtime_profile, action, phase, post_notified_at, error_message, target_node
              FROM node_maintenance_sandboxes
             WHERE run_id = $1 AND action = 'hibernate'
             ORDER BY created_at, environment_id"#,
@@ -1068,7 +1317,7 @@ async fn load_run_view(
     remaining_warm_pool_pods: i64,
 ) -> AppResult<NodeMaintenanceRunView> {
     let run: RunRow = sqlx::query_as(
-        "SELECT id, node_name, state, estimated_minutes, created_at, completed_at \
+        "SELECT id, node_name, state, estimated_minutes, started_by, created_at, completed_at \
          FROM node_maintenance_runs WHERE id = $1",
     )
     .bind(run_id)
@@ -1076,7 +1325,7 @@ async fn load_run_view(
     .await?;
     let rows: Vec<SandboxRow> = sqlx::query_as(
         r#"SELECT environment_id, org_id, environment_name, owner_email,
-                  runtime_profile, action, phase, post_notified_at, error_message
+                  runtime_profile, action, phase, post_notified_at, error_message, target_node
              FROM node_maintenance_sandboxes
             WHERE run_id = $1
             ORDER BY created_at, environment_id"#,
@@ -1094,6 +1343,7 @@ async fn load_run_view(
             action: MaintenanceAction::parse(&r.action),
             phase: MaintenanceSandboxPhase::parse(&r.phase),
             error_message: r.error_message.unwrap_or_default(),
+            target_node: r.target_node,
         })
         .collect();
     let state = effective_run_state(

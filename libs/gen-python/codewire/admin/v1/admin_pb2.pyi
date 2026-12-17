@@ -796,7 +796,7 @@ class UnsuspendAccountResponse(_message.Message):
     def __init__(self, account_id: _Optional[str] = ..., unsuspended_organization_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class NodeMaintenanceSandbox(_message.Message):
-    __slots__ = ("environment_id", "organization_id", "environment_name", "runtime_profile", "action", "phase", "error_message")
+    __slots__ = ("environment_id", "organization_id", "environment_name", "runtime_profile", "action", "phase", "error_message", "target_node")
     ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
     ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_NAME_FIELD_NUMBER: _ClassVar[int]
@@ -804,6 +804,7 @@ class NodeMaintenanceSandbox(_message.Message):
     ACTION_FIELD_NUMBER: _ClassVar[int]
     PHASE_FIELD_NUMBER: _ClassVar[int]
     ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    TARGET_NODE_FIELD_NUMBER: _ClassVar[int]
     environment_id: str
     organization_id: str
     environment_name: str
@@ -811,7 +812,8 @@ class NodeMaintenanceSandbox(_message.Message):
     action: str
     phase: str
     error_message: str
-    def __init__(self, environment_id: _Optional[str] = ..., organization_id: _Optional[str] = ..., environment_name: _Optional[str] = ..., runtime_profile: _Optional[str] = ..., action: _Optional[str] = ..., phase: _Optional[str] = ..., error_message: _Optional[str] = ...) -> None: ...
+    target_node: str
+    def __init__(self, environment_id: _Optional[str] = ..., organization_id: _Optional[str] = ..., environment_name: _Optional[str] = ..., runtime_profile: _Optional[str] = ..., action: _Optional[str] = ..., phase: _Optional[str] = ..., error_message: _Optional[str] = ..., target_node: _Optional[str] = ...) -> None: ...
 
 class NodeMaintenanceRun(_message.Message):
     __slots__ = ("run_id", "node_name", "state", "estimated_minutes", "created_at", "completed_at", "sandboxes", "remaining_node_pods", "remaining_warm_pool_pods")

@@ -823,11 +823,16 @@ message NodeMaintenanceSandbox {
   string organization_id = 2;
   string environment_name = 3;
   string runtime_profile = 4;
-  // "hibernate" for standard Sandboxes; "unsupported" for non-standard ones.
+  // "migrate" when evacuating a standard Sandbox to a peer node; "hibernate"
+  // when falling back to same-node hibernate-and-wait; "unsupported" for
+  // non-standard or confidential Sandboxes.
   string action = 5;
-  // "pending", "hibernating", "hibernated", "resuming", "resumed", "fallback", or "failed".
+  // "pending", "migrating", "migrated", "hibernating", "hibernated",
+  // "resuming", "resumed", "fallback", or "failed".
   string phase = 6;
   string error_message = 7;
+  // Target peer runtime node when action is "migrate"; empty otherwise.
+  string target_node = 8;
 }
 
 message NodeMaintenanceRun {

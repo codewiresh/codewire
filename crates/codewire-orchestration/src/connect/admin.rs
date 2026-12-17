@@ -908,6 +908,7 @@ fn proto_node_maintenance_run(
                 action: s.action.as_str().to_owned(),
                 phase: s.phase.as_str().to_owned(),
                 error_message: s.error_message,
+                target_node: s.target_node.unwrap_or_default(),
                 ..Default::default()
             })
             .collect(),

@@ -365,36 +365,47 @@ prepares the node through `AdminService.PrepareNodeMaintenance`:
   never accept the ServiceAccount token, and opaque Codewire user/admin tokens
   never enter `TokenReview`.
 
-1. **Discovery & warm-pool clearance.** Cordoning the node lets warm-pool
-   hygiene delete idle `cw-pool-*` pods pinned to that node. Orchestration
-   lists every live Sandbox Pod on the node, separating `standard` Sandboxes
-   (hibernatable) from non-`standard` Sandboxes (reported as unsupported so
-   the operator can handle them explicitly).
-2. **Pre-maintenance user notification.** For each affected `standard`
-   Sandbox, orchestration records a batch entry (`node_maintenance_runs` /
-   `node_maintenance_sandboxes`) and queues a `starting` notification email
+1. **Discovery, peer evacuation planning & warm-pool clearance.** Cordoning
+   the node lets warm-pool hygiene delete idle `cw-pool-*` pods pinned to that
+   node. Orchestration lists every live Sandbox Pod on the node, separating
+   running `standard` (non-`confidential`) Sandboxes from unsupported Sandboxes
+   (reported as `unsupported` so the operator can handle them explicitly). It
+   inspects healthy, schedulable peer runtime nodes in the same region and
+   assigns each `standard` Sandbox `action = "migrate"` with a target peer node
+   while peer CPU and memory headroom remains, falling back to
+   `action = "hibernate"` (same-node hibernate-and-wait) only when no peer node
+   has headroom for that Sandbox.
+2. **Pre-maintenance user notification.** For each Sandbox assigned
+   `action = "hibernate"`, orchestration queues a `starting` notification email
    via `node_maintenance_emails` (delivered by `codewire-idp`) telling the
    owner the node is restarting (~5 min) and no processes will be lost.
    Dashboard and CLI immediately show `hibernated (maintenance)` once the
-   hibernate completes.
-3. **Hibernate.** Orchestration hibernates running `standard` Sandboxes on the
-   node serially (one Sandbox at a time per node, advancing as each finishes on
-   `GetNodeMaintenanceStatus`) so simultaneous multi-GiB memory writes do not
-   saturate the node's LINSTOR storage pool. Each Sandbox writes its VM memory
-   and device state to its encrypted LINSTOR PVC and exits cleanly. Once every
-   hibernation succeeds and no node-pinned Pods remain,
-   `GetNodeMaintenanceStatus` transitions the run to `ready` and
-   `scripts/upgrade-node` proceeds with the reboot and post-boot
-   storage/network acceptance. If any Sandbox fails to hibernate (e.g. fell back
-   to a plain stop without a restorable hibernate record),
+   hibernate completes. Sandboxes assigned `action = "migrate"` move to a peer
+   node with only a ~3–15 s pause and stay running through the reboot, so they
+   do not receive the reboot-downtime notice.
+3. **Evacuate or hibernate.** Orchestration advances `standard` Sandboxes on
+   the node serially (one Sandbox at a time per node, advancing as each
+   finishes on `GetNodeMaintenanceStatus`) so simultaneous DRBD syncs or
+   multi-GiB memory writes do not saturate the draining node's LINSTOR storage
+   pool. Each `migrate` Sandbox runs `MigrateEnvironmentWorkflow` to its
+   assigned peer node (`migrating` -> `migrated` once its `sandbox.migrated`
+   audit event records `succeeded` and its Pod has left the draining node);
+   each `hibernate` Sandbox writes its VM memory and device state to its
+   encrypted LINSTOR PVC and exits cleanly. Once every Sandbox finishes and no
+   node-pinned Pods remain, `GetNodeMaintenanceStatus` transitions the run to
+   `ready` and `scripts/upgrade-node` proceeds with the reboot and post-boot
+   storage/network acceptance. If any Sandbox fails to migrate or hibernate,
    `GetNodeMaintenanceStatus` reports `failed` rather than `ready` and
    `scripts/upgrade-node` fails closed unless the operator explicitly opts in
    with `UPGRADE_NODE_ACCEPT_HIBERNATE_FAILURES=1`.
 4. **Auto-resume & post-maintenance notification.** After the node uncordons,
-   `AdminService.CompleteNodeMaintenance` auto-starts **only** the Sandboxes
-   recorded in that maintenance run that are still `hibernated` with
-   `hibernate_reason = 'maintenance'` (never waking Sandboxes that were
-   already user- or idle-hibernated). Once each Sandbox reaches `running`,
+   `AdminService.CompleteNodeMaintenance` auto-starts **only** the
+   `action = "hibernate"` Sandboxes recorded in that maintenance run that are
+   still `hibernated` with `hibernate_reason = 'maintenance'` (never waking
+   Sandboxes that were already user- or idle-hibernated, and leaving
+   `action = "migrate"` Sandboxes running on their peer nodes). If all
+   Sandboxes in the run were evacuated, `CompleteNodeMaintenance` marks the run
+   `completed` immediately. Once each resumed Sandbox reaches `running`,
    orchestration queues a `resumed` email (processes intact) or a `fallback`
    email if restore had to cold-boot from disks.
 
