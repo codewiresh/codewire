@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -469,14 +470,21 @@ func (c *SessionsClient) Wait(ctx context.Context, sessionID string, opts *Sessi
 }
 
 // sessionStreamClient clears http.Client.Timeout so a client constructed with
-// WithTimeout does not truncate long-lived AttachSession streams.
+// WithTimeout does not truncate long-lived AttachSession streams, and uses the
+// gRPC protocol over HTTPS so full-duplex bidirectional streaming is not
+// buffered by edge proxies that only pass full-duplex HTTP/2 for gRPC.
 func (c *SessionsClient) sessionStreamClient() codewirev1connect.EnvironmentSessionServiceClient {
-	if c.client.httpClient == nil || c.client.httpClient.Timeout == 0 {
-		return c.client.sessions
+	opts := []connect.ClientOption{connect.WithInterceptors(c.client.auth)}
+	if strings.HasPrefix(strings.ToLower(c.client.baseURL), "https://") {
+		opts = append(opts, connect.WithGRPC())
 	}
-	httpCopy := *c.client.httpClient
-	httpCopy.Timeout = 0
-	return codewirev1connect.NewEnvironmentSessionServiceClient(&httpCopy, c.client.baseURL, connect.WithInterceptors(c.client.auth))
+	httpClient := c.client.httpClient
+	if httpClient != nil && httpClient.Timeout != 0 {
+		httpCopy := *httpClient
+		httpCopy.Timeout = 0
+		httpClient = &httpCopy
+	}
+	return codewirev1connect.NewEnvironmentSessionServiceClient(httpClient, c.client.baseURL, opts...)
 }
 
 // SessionHandle is a handle to a durable session bound to a [Sandbox].

@@ -421,6 +421,9 @@ func TestSessionsAttachBidiStreamingAndClientTimeout(t *testing.T) {
 		}))
 		mux.Handle(codewirev1connect.NewEnvironmentSessionServiceHandler(managedSessionHandler{
 			attach: func(_ context.Context, stream *connect.BidiStream[codewirev1.AttachSessionRequest, codewirev1.AttachSessionResponse]) error {
+				if ct := stream.RequestHeader().Get("Content-Type"); ct != "application/grpc" && ct != "application/grpc+proto" {
+					return connect.NewError(connect.CodeInvalidArgument, errors.New("expected gRPC content-type over HTTPS, got "+ct))
+				}
 				first, err := stream.Receive()
 				if err != nil {
 					return err
