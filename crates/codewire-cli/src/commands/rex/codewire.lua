@@ -22,6 +22,8 @@ local TERMINAL = "com.superlogical.terminal"
 -- The status record `cw attach` reports in its pane. Its title is
 -- ENV/SESSION, which is how an action finds the session a pane shows.
 local RECORD = "codewire/session"
+-- The status record `cw ui --rail` reports in its docked Rex sidebar pane.
+local RAIL_RECORD = "codewire/rail"
 
 -- Becomes `cw run`, asking for what it needs first: an environment when
 -- `choose` is 1 (`cw use`, which offers to create one when there are none),
@@ -221,8 +223,71 @@ function M.setup(opts)
     return { env = env, session = session, placement = placement }
   end
 
+  -- The docked Codewire rail block in the same Rex window, or nil.
+  local function find_rail_block(ctx)
+    local listed = rex.session.list_blocks{}
+    if type(listed) ~= "table" or type(listed.blocks) ~= "table" then return nil end
+    local window_id = ctx.window_id
+    if window_id == nil and ctx.block_id ~= nil then
+      for _, b in ipairs(listed.blocks) do
+        if b.block_id == ctx.block_id then
+          window_id = b.window_id
+          break
+        end
+      end
+    end
+    for _, b in ipairs(listed.blocks) do
+      if b.creator_name == TERMINAL and b.placement == "placed"
+        and (window_id == nil or b.window_id == window_id)
+      then
+        local status = rex.block.call(TERMINAL, "program_status", { block_id = b.block_id })
+        if type(status) == "table" and type(status.records) == "table" then
+          for _, r in ipairs(status.records) do
+            if r.id == RAIL_RECORD then
+              return b.block_id
+            end
+          end
+        end
+      end
+    end
+    return nil
+  end
+
   -- Running and opening ------------------------------------------------------
   -- With no environment selected these choose one first.
+
+  rex.action{
+    name = "codewire_sidebar",
+    title = "Codewire: Toggle Sidebar",
+    description = "Open or close the docked Codewire VM & sessions rail in a Rex split pane. "
+      .. "Selecting a session focuses or opens a native sibling Rex pane with zero nested VT.",
+    category = "Codewire",
+    keywords = "codewire cw sidebar rail herdr vms sessions toggle split",
+    run = function(ctx)
+      local_only(ctx)
+      local existing = find_rail_block(ctx)
+      if existing ~= nil then
+        local _, err = rex.block.close{ block_id = existing }
+        if err ~= nil then error("codewire: couldn't close the sidebar: " .. tostring(err), 0) end
+        return
+      end
+      local layout = pane("Codewire", cw_argv("ui", "--rail"))
+      if ctx.block_id == nil then
+        local _, err = rex.session.new_window{ label = "Codewire", layout = layout, focus = true }
+        if err ~= nil then error("codewire: couldn't open the sidebar: " .. tostring(err), 0) end
+        return
+      end
+      local _, err = rex.session.new_split{
+        anchor_id = ctx.block_id,
+        direction = "horizontal",
+        side = "before",
+        ratio = 0.22,
+        focus = true,
+        layout = layout,
+      }
+      if err ~= nil then error("codewire: couldn't open the sidebar: " .. tostring(err), 0) end
+    end,
+  }
 
   rex.action{
     name = "codewire_exec",

@@ -22,6 +22,7 @@ Updated 2026-12-08. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
 | `sidebar-sessions-osc-7501` | not yet observed | observed 2026-12-07 (`94aa53e8b8`; except real-provider `claude`) | not yet observed |
 | `sidebar-sessions-osc-7577-daemon` | not yet observed | observed 2026-12-07 (`94aa53e8b8`) | not yet observed |
 | `sidebar-sessions-osc-7577-cli` | not yet observed | observed 2026-12-06 (`434fbf03fb`) | not yet observed |
+| `sidebar-sessions-rex-rail` | not yet observed | observed 2026-12-17 (host Rex walk; see below) | not yet observed |
 
 ## `sidebar-sessions-desktop`: Desktop sidebar sessions, pill chrome, tabs and alignment
 
@@ -153,3 +154,29 @@ Updated 2026-12-08. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
       deleted via `cw --cloud rm --yes` and confirmed absent from `cw --cloud ls`;
       all scratch Rex sessions closed.
   - Kind and Production: not yet observed.
+
+## `sidebar-sessions-rex-rail`: Native Rex split-rail (`cw ui --rail` + `Codewire: Toggle Sidebar`)
+
+- **Entry points:** `cw setup rex` followed by `Codewire: Toggle Sidebar` in Rex's command palette, or `cw ui --rail` inside a Rex pane (#8026 Slice 4).
+- **States to exercise:**
+  - `cw ui --rail` outside Rex (no `REX_BLOCK`/`REX_SESSION`): refuses cleanly with a message pointing to `cw ui --view sidebar` and `cw setup rex`;
+  - `Codewire: Toggle Sidebar` in Rex: opens a docked left split (`ratio = 0.22`) running `cw ui --rail`, emits OSC 7501 `id=codewire/rail`, and calling `Codewire: Toggle Sidebar` a second time closes that rail block cleanly;
+  - selecting a session in `cw ui --rail` when no sibling pane holds it: spawns a native sibling Rex pane running `cw attach <env> --session <id> --view screen` (pure raw PTY passthrough, zero nested VT);
+  - selecting a session that already has a live sibling Rex pane (identified via OSC 7501 `id=codewire/session`): focuses that existing block via `rex focus <block_id>` without opening a duplicate pane;
+  - `Ctrl-] a` / `a` attention jump focuses or opens the next `blocked` session; `q` / `Ctrl-] d` closes the rail cleanly and withdraws `codewire/rail`.
+- **Driving it:**
+  1. Run `cw setup rex` with a built `cw` binary and verify `rex config check` accepts the updated `codewire.lua`.
+  2. In a scratch Rex session, invoke `Codewire: Toggle Sidebar` (or `rex split --split=left --ratio=22 -- cw ui --rail`) and verify the rail lists environments/sessions and reports OSC 7501 `codewire/rail`.
+  3. Select a session, verify a sibling Rex pane opens with `cw attach ... --view screen`, select the same session again, and verify Rex focuses the existing sibling pane instead of duplicating it.
+  4. Invoke `Codewire: Toggle Sidebar` again (or press `q`) and verify the rail closes cleanly.
+- **Proof:**
+  - `rex config check` succeeds on the generated config;
+  - sibling panes run native `cw attach --view screen` with zero nested VT;
+  - duplicate panes are avoided by matching OSC 7501 `codewire/session` across sibling blocks;
+  - outside-Rex invocation exits non-zero with a clear, actionable hint.
+- **Gotchas:** never carry credentials in spawned `cw attach` arguments; only canonical environment/session identifiers and optional `--local`/`--cloud` placement flags.
+- **Observed:** observed on host with built `cw` (`feat/8026-cli-herdr-slice-4`) inside Rex on 2026-12-17:
+  - **`rex config check`:** accepted the updated `codewire.lua` plugin (`actions: 10`, including `codewire_sidebar` / `Codewire: Toggle Sidebar`).
+  - **Outside Rex refusal:** `REX_BLOCK="" REX_SESSION="" cw ui --rail` exited `1` with `x \`cw ui --rail\` runs inside a Rex split pane. Outside Rex, use \`cw ui --view sidebar\`; inside Rex, run \`cw setup rex\` to add Codewire: Toggle Sidebar.`.
+  - **Live Rex split pane (`rex split --split=left --ratio=25 -- cw --local ui --rail` in scratch session `cw-rail-walk-8026`):** `rex block call program_status` reported `id: "codewire/rail"`, `state: "idle"`, `app: "cw"`, `title: "Codewire"`; `rex capture` rendered the `CODEWIRE ✓ 0 [n:+VM]` rail cleanly; sending `q` exited cleanly and closed the rail split pane; scratch session `cw-rail-walk-8026` deleted via `rex kill`.
+  - **Unit tests:** `commands::sessions::rex_rail::tests` (5/5) and `commands::rex::tests` (6/6) verified sibling-block matching by OSC 7501 `codewire/session` title, credential-free `--view screen` attach argv, and rail navigation/attention jump. Not yet observed: live multi-VM sibling pane focus/open on Dev, Kind, and Production.

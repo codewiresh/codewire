@@ -1155,10 +1155,14 @@ where
             Box::pin(handle_attach_command(&globals, args)).await
         }
         Command::Ui(args) => {
-            Box::pin(commands::sessions::handle_console_command(
-                &globals, args.view,
-            ))
-            .await
+            if args.rail {
+                Box::pin(commands::sessions::handle_rex_rail_command(&globals)).await
+            } else {
+                Box::pin(commands::sessions::handle_console_command(
+                    &globals, args.view,
+                ))
+                .await
+            }
         }
         Command::Exec(args) => {
             let globals = globals.with_org(args.org.clone());

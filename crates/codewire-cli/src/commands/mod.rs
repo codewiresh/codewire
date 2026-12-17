@@ -2161,9 +2161,15 @@ pub(crate) struct UiArgs {
         long,
         value_enum,
         value_name = "MODE",
+        conflicts_with = "rail",
         help = "Layout mode: auto (sidebar on wide terminals), screen (full-screen), or sidebar"
     )]
     pub(crate) view: Option<osc_bridge::ViewMode>,
+    #[arg(
+        long,
+        help = "Run as a docked VM & sessions rail inside a Rex split pane (opens sibling Rex panes with zero nested VT)"
+    )]
+    pub(crate) rail: bool,
 }
 
 #[derive(Debug, Args)]
