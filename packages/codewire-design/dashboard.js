@@ -1050,6 +1050,10 @@ document.addEventListener("htmx:afterSwap", (event) => {
       if (Date.now() - entry.at > SWR_TTL_MS || entry.at > Date.now() + 5000) return;
       const doc = parseSafeFragment(entry.html);
       if (!doc || !doc.body.querySelector(".cw-rail-list")) return;
+      if (Array.from(doc.body.querySelectorAll(".cw-rail-actions")).some((actions) => !actions.querySelector("[data-rail-more]"))) {
+        removeSwrEntry(swrRailKey(slug, actor), actor);
+        return;
+      }
       rail.replaceChildren(...doc.body.childNodes);
       window.htmx?.process(rail);
     } catch { /* Optional SWR cache. */ }
@@ -4077,6 +4081,21 @@ if (app) {
     }
   };
 
+  const sessionDisplayTitle = (session) => {
+    const title = typeof session.title === "string" ? session.title.trim() : "";
+    if (title) return title;
+    if (session.kind === "desktop") return "Desktop";
+    if (session.kind === "agent") return "Agent";
+    return "Terminal";
+  };
+
+  const sessionDisplayLabel = (session) => {
+    const activity = session.state === "working" && typeof session.activity === "string"
+      ? session.activity.trim()
+      : "";
+    return activity || sessionDisplayTitle(session);
+  };
+
   const updateSessionElement = (li, slug, envId, session) => {
     if (li.dataset.sessionKind !== session.kind) li.dataset.sessionKind = session.kind;
     if (li.dataset.sessionState !== session.state) li.dataset.sessionState = session.state;
@@ -4112,7 +4131,7 @@ if (app) {
       }
 
       const label = link.querySelector(".cw-rail-session-label");
-      const nextLabel = session.state === "working" && session.activity ? session.activity : session.title;
+      const nextLabel = sessionDisplayLabel(session);
       if (label && label.textContent !== nextLabel) label.textContent = nextLabel;
 
       const ind = link.querySelector(".cw-rail-session-ind");
@@ -4123,7 +4142,7 @@ if (app) {
     if (closeBtn instanceof HTMLButtonElement) {
       if (closeBtn.dataset.envId !== envId) closeBtn.dataset.envId = envId;
       if (closeBtn.dataset.sessionKind !== session.kind) closeBtn.dataset.sessionKind = session.kind;
-      const nextAria = `Close ${session.title}`;
+      const nextAria = `Close ${sessionDisplayTitle(session)}`;
       if (closeBtn.getAttribute("aria-label") !== nextAria) closeBtn.setAttribute("aria-label", nextAria);
     }
   };
@@ -4152,7 +4171,7 @@ if (app) {
 
     const label = document.createElement("span");
     label.className = "cw-rail-session-label";
-    label.textContent = session.state === "working" && session.activity ? session.activity : session.title;
+    label.textContent = sessionDisplayLabel(session);
     link.append(label);
 
     const ind = document.createElement("span");
@@ -4168,7 +4187,7 @@ if (app) {
     closeBtn.dataset.envId = envId;
     closeBtn.dataset.sessionId = session.id;
     closeBtn.dataset.sessionKind = session.kind;
-    closeBtn.setAttribute("aria-label", `Close ${session.title}`);
+    closeBtn.setAttribute("aria-label", `Close ${sessionDisplayTitle(session)}`);
     closeBtn.append(makeIcon("close"));
 
     li.append(link, closeBtn);

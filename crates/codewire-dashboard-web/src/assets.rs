@@ -1723,5 +1723,16 @@ mod tests {
                 "{name} must opt into cw-morph for live fragment swaps"
             );
         }
+        for marker in [
+            r#""data-rail-new-session""#,
+            r#""data-rail-more""#,
+            r#""data-rail-toggle""#,
+            "isMorphPreserved(scan) === isMorphPreserved(inc)",
+        ] {
+            assert!(
+                DASHBOARD_SCRIPT.contains(marker),
+                "dashboard-v1.js cw-morph must guard rail action/preserved matching with {marker}"
+            );
+        }
     }
 }

@@ -16,11 +16,23 @@
     "data-session-id",
   ];
 
+  const MARKER_KEY_ATTRS = [
+    "data-rail-new-session",
+    "data-rail-more",
+    "data-rail-toggle",
+    "data-rail-sessions",
+    "data-rail-session-count",
+    "data-rail-rollup-unread",
+  ];
+
   function nodeKey(node) {
     if (!(node instanceof Element)) return null;
     for (const attr of KEY_ATTRS) {
       const val = node.getAttribute(attr);
       if (val) return `${attr}:${val}`;
+    }
+    for (const attr of MARKER_KEY_ATTRS) {
+      if (node.hasAttribute(attr)) return `marker:${attr}`;
     }
     return null;
   }
@@ -165,7 +177,8 @@
               !nodeKey(scan) &&
               scan.nodeType === Node.ELEMENT_NODE &&
               scan.tagName === inc.tagName &&
-              scan.namespaceURI === inc.namespaceURI
+              scan.namespaceURI === inc.namespaceURI &&
+              isMorphPreserved(scan) === isMorphPreserved(inc)
             ) {
               matched = scan;
               break;

@@ -2825,3 +2825,149 @@ test("cw-morph preserves client-rendered sidebar sessions, toggles, counts, and 
     unreadBHidden: false,
   });
 });
+
+test("cw-morph keeps the three-dots more menu intact across creating -> running -> stopped transitions and self-heals corrupted actions (#8078)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  const renderRailItem = (opts: {
+    id: string;
+    name: string;
+    state: "creating" | "running" | "stopped";
+    corrupt?: boolean;
+  }) => {
+    const running = opts.state === "running";
+    const tone = running ? "success" : opts.state === "creating" ? "warning" : "neutral";
+    const actions = opts.corrupt
+      ? `<button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in ${opts.name}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/icons.svg#icon-plus"/></svg></button>
+         <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for ${opts.name}" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/icons.svg#icon-chevron-down"/></svg></button>
+         <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for ${opts.name}" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/icons.svg#icon-chevron-down"/></svg></button>`
+      : `${running ? `<button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in ${opts.name}" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/icons.svg#icon-plus"/></svg></button>` : ""}
+         <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for ${opts.name}" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/icons.svg#icon-more"/></svg></button>
+         <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for ${opts.name}" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/icons.svg#icon-chevron-down"/></svg></button>`;
+    return `<li class="cw-rail-item" data-rail-sandbox-id="${opts.id}" data-rail-sandbox-name="${opts.name}" data-rail-sandbox-state="${opts.state}" data-rail-sandbox-state-label="${opts.state}" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="${opts.state === "stopped"}" data-rail-sandbox-can-stop="${running}" data-rail-sandbox-can-suspend="${running}" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="${running}" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="${running}">
+      <div class="cw-rail-sandbox-head">
+        <a class="cw-rail-row" href="/acme/${opts.id}/">
+          <span class="cw-rail-name">${opts.name}</span>
+          <span class="cw-rail-meta">
+            <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+            <span class="cw-rail-count" data-rail-session-count hidden></span>
+            <span class="cw-rail-dot" data-tone="${tone}" aria-hidden="true"></span>
+          </span>
+        </a>
+        <div class="cw-rail-actions">${actions}</div>
+      </div>
+      <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in ${opts.name}"></ul>
+    </li>`;
+  };
+
+  let phase: "running" | "stopped" = "running";
+
+  await page.route(`${origin}/morph-more-menu-test`, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Morph more menu test</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/components.css">
+  <link rel="stylesheet" href="/routes/dashboard.css">
+  <script src="/assets/codewire/htmx-2.0.10.min.js" defer></script>
+  <script src="/dashboard.js" defer></script>
+  <script src="/morph.js" defer></script>
+</head>
+<body class="cw-body">
+  <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+    <section class="cw-console-sandboxes" data-rail-slug="acme">
+      <div class="cw-console-rail" data-sandbox-rail data-rail-static-sessions="true" hx-get="/morph-more-menu-fragment" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML">
+        <ul class="cw-rail-list">
+          ${renderRailItem({ id: "env-new", name: "fresh-vm", state: "creating" })}
+          ${renderRailItem({ id: "env-corrupt", name: "healed-vm", state: "running", corrupt: true })}
+        </ul>
+      </div>
+    </section>
+  </nav>
+</body>
+</html>`,
+    }),
+  );
+
+  await page.route(`${origin}/morph-more-menu-fragment`, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<ul class="cw-rail-list">
+        ${renderRailItem({ id: "env-new", name: "fresh-vm", state: phase })}
+        ${renderRailItem({ id: "env-corrupt", name: "healed-vm", state: "running" })}
+      </ul>`,
+    }),
+  );
+
+  await page.goto(`${origin}/morph-more-menu-test`, { waitUntil: "networkidle" });
+  await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    const item = document.querySelector('[data-rail-sandbox-id="env-new"]')!;
+    win.__moreBtn = item.querySelector("[data-rail-more]");
+    win.__toggleBtn = item.querySelector("[data-rail-toggle]");
+  });
+
+  // Transition 1: creating (2 buttons) -> running (3 buttons) + self-heal corrupted row.
+  await page.evaluate(() => {
+    document.querySelector("[data-sandbox-rail]")?.dispatchEvent(new CustomEvent("sandbox-rail-refresh"));
+  });
+
+  const newItem = page.locator('[data-rail-sandbox-id="env-new"]');
+  await expect(newItem).toHaveAttribute("data-rail-sandbox-state", "running");
+  await expect(newItem.locator("[data-rail-new-session]")).toHaveCount(1);
+  await expect(newItem.locator("[data-rail-more]")).toHaveCount(1);
+  await expect(newItem.locator("[data-rail-toggle]")).toHaveCount(1);
+
+  const identityAfterRunning = await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    const item = document.querySelector('[data-rail-sandbox-id="env-new"]')!;
+    return {
+      sameMore: item.querySelector("[data-rail-more]") === win.__moreBtn,
+      sameToggle: item.querySelector("[data-rail-toggle]") === win.__toggleBtn,
+    };
+  });
+  expect(identityAfterRunning).toEqual({ sameMore: true, sameToggle: true });
+
+  // Corrupted row (missing data-rail-more, duplicate data-rail-toggle) self-heals on swap.
+  const healedItem = page.locator('[data-rail-sandbox-id="env-corrupt"]');
+  await expect(healedItem.locator("[data-rail-new-session]")).toHaveCount(1);
+  await expect(healedItem.locator("[data-rail-more]")).toHaveCount(1);
+  await expect(healedItem.locator("[data-rail-toggle]")).toHaveCount(1);
+
+  // Clicking the three-dots more button on the newly running sandbox opens the menu with Delete.
+  await newItem.hover();
+  await newItem.locator("[data-rail-more]").click();
+  const popover = page.locator("#rail-menu-popover");
+  await expect(popover).toBeVisible();
+  await expect(popover.getByRole("menuitem", { name: /Delete/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(popover).toBeHidden();
+
+  // Transition 2: running (3 buttons) -> stopped (2 buttons) preserves both more and toggle.
+  phase = "stopped";
+  await page.evaluate(() => {
+    document.querySelector("[data-sandbox-rail]")?.dispatchEvent(new CustomEvent("sandbox-rail-refresh"));
+  });
+  await expect(newItem).toHaveAttribute("data-rail-sandbox-state", "stopped");
+  await expect(newItem.locator("[data-rail-new-session]")).toHaveCount(0);
+  await expect(newItem.locator("[data-rail-more]")).toHaveCount(1);
+  await expect(newItem.locator("[data-rail-toggle]")).toHaveCount(1);
+
+  const identityAfterStopped = await page.evaluate(() => {
+    const win = window as unknown as Record<string, unknown>;
+    const item = document.querySelector('[data-rail-sandbox-id="env-new"]')!;
+    return {
+      sameMore: item.querySelector("[data-rail-more]") === win.__moreBtn,
+      sameToggle: item.querySelector("[data-rail-toggle]") === win.__toggleBtn,
+    };
+  });
+  expect(identityAfterStopped).toEqual({ sameMore: true, sameToggle: true });
+});
