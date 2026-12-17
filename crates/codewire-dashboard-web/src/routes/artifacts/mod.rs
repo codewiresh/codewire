@@ -22,9 +22,11 @@ use connectrpc::ErrorCode;
 use serde::Deserialize;
 
 use crate::{
-    artifacts_connect, environment_connect,
+    artifacts_connect,
+    auth::{authenticated_identity, enforce_two_factor},
+    environment_connect,
     error::WebError,
-    response::{error_page, login_redirect, redirect, render_page},
+    response::{error_page, login_redirect, redirect, render_page, two_factor_redirect},
     routes::organization_governance::get_context_without_rail,
     security::{
         canonical_cookie, csrf_cookie, page_csrf_token, valid_csrf_token, with_csrf_cookie,
@@ -214,6 +216,43 @@ fn flash_error_text(code: &str) -> String {
     }
 }
 
+#[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
+async fn require_authenticated_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    continuation: &str,
+) -> Result<HeaderValue, Response> {
+    let cookie = canonical_cookie(headers).map_err(|()| {
+        let mut response = login_redirect(continuation, headers);
+        apply_private_artifact_headers(&mut response);
+        response
+    })?;
+    let identity = match authenticated_identity(state, headers).await {
+        Ok(identity) => identity,
+        Err(WebError::Unauthorized) => {
+            let mut response = login_redirect(continuation, headers);
+            apply_private_artifact_headers(&mut response);
+            return Err(response);
+        }
+        Err(WebError::TwoFactorRequired) => {
+            let mut response = two_factor_redirect(continuation, headers);
+            apply_private_artifact_headers(&mut response);
+            return Err(response);
+        }
+        Err(error) => {
+            let mut response = error_page(error);
+            apply_private_artifact_headers(&mut response);
+            return Err(response);
+        }
+    };
+    if enforce_two_factor(&identity).is_err() {
+        let mut response = two_factor_redirect(continuation, headers);
+        apply_private_artifact_headers(&mut response);
+        return Err(response);
+    }
+    Ok(cookie)
+}
+
 /// `GET /a/{artifact_id}` — redirects to the requested `?v=N` or latest
 /// committed version after sign-in and authorization.
 pub(in crate::routes) async fn redirect_latest(
@@ -231,8 +270,9 @@ pub(in crate::routes) async fn redirect_latest(
         return redirect(format!("/a/{artifact_id}/{v}"), &headers);
     }
     let path = format!("/a/{artifact_id}");
-    let Ok(cookie) = canonical_cookie(&headers) else {
-        return login_redirect(&path, &headers);
+    let cookie = match require_authenticated_session(&state, &headers, &path).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
     };
     match artifacts_connect::get_artifact_version(&state, cookie, &artifact_id, 0).await {
         Ok(resp) => {
@@ -259,8 +299,9 @@ pub(in crate::routes) async fn view_version(
         return unavailable_response();
     }
     let path = format!("/a/{artifact_id}/{version}");
-    let Ok(cookie) = canonical_cookie(&headers) else {
-        return login_redirect(&path, &headers);
+    let cookie = match require_authenticated_session(&state, &headers, &path).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
     };
 
     let meta = match artifacts_connect::get_artifact_version(
@@ -381,8 +422,9 @@ pub(in crate::routes) async fn inline_content(
         return unavailable_response();
     }
     let path = format!("/a/{artifact_id}/{version}/content");
-    let Ok(cookie) = canonical_cookie(&headers) else {
-        return login_redirect(&path, &headers);
+    let cookie = match require_authenticated_session(&state, &headers, &path).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
     };
     let (info, bytes) =
         match artifacts_connect::download_artifact_version(&state, cookie, &artifact_id, version)
@@ -424,8 +466,9 @@ pub(in crate::routes) async fn download_version(
         return unavailable_response();
     }
     let path = format!("/a/{artifact_id}/{version}/download");
-    let Ok(cookie) = canonical_cookie(&headers) else {
-        return login_redirect(&path, &headers);
+    let cookie = match require_authenticated_session(&state, &headers, &path).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
     };
     let (info, bytes) =
         match artifacts_connect::download_artifact_version(&state, cookie, &artifact_id, version)
@@ -464,8 +507,9 @@ pub(in crate::routes) async fn share_action(
         return unavailable_response();
     }
     let viewer_path = format!("/a/{artifact_id}/{version}");
-    let Ok(cookie) = canonical_cookie(&headers) else {
-        return login_redirect(&viewer_path, &headers);
+    let cookie = match require_authenticated_session(&state, &headers, &viewer_path).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
     };
     if !valid_csrf_token(&headers, &form.csrf) {
         return redirect(format!("{viewer_path}?error=invalid-csrf"), &headers);
@@ -498,8 +542,9 @@ pub(in crate::routes) async fn send_action(
         return unavailable_response();
     }
     let viewer_path = format!("/a/{artifact_id}/{version}");
-    let Ok(cookie) = canonical_cookie(&headers) else {
-        return login_redirect(&viewer_path, &headers);
+    let cookie = match require_authenticated_session(&state, &headers, &viewer_path).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
     };
     if !valid_csrf_token(&headers, &form.csrf) {
         return redirect(format!("{viewer_path}?error=invalid-csrf"), &headers);
@@ -631,5 +676,255 @@ mod tests {
         assert!(html.contains("codex-box"));
         assert!(!html.contains("onclick="));
         assert!(!html.contains("onchange="));
+    }
+
+    mod two_factor_enforcement_tests {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{
+            Json, Router,
+            http::{StatusCode, header},
+            response::IntoResponse as _,
+            routing::any,
+        };
+
+        const ARTIFACT_ID: &str = "00000000-0000-0000-0000-000000000001";
+        const ORIGIN: &str = "https://dashboard.synthetic.invalid";
+
+        struct TestServer {
+            origin: String,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for TestServer {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        async fn serve(router: Router) -> TestServer {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            TestServer { origin, task }
+        }
+
+        async fn start_upstream(
+            session_mode: &'static str,
+        ) -> (TestServer, Arc<Mutex<Vec<String>>>) {
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let recorded = calls.clone();
+            let router = Router::new().fallback(any(move |request: axum::extract::Request| {
+                let calls = recorded.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    calls.lock().unwrap().push(path.clone());
+                    if path == "/api/auth/get-session" {
+                        return match session_mode {
+                            "revoked" => Json(serde_json::Value::Null).into_response(),
+                            "no-2fa" => Json(serde_json::json!({
+                                "user": {
+                                    "id": "synthetic-user-no-2fa",
+                                    "email": "no2fa@example.test",
+                                    "two_factor_enabled": false,
+                                    "email_verified": true,
+                                },
+                                "skip_2fa_setup": false,
+                            }))
+                            .into_response(),
+                            "with-2fa" => Json(serde_json::json!({
+                                "user": {
+                                    "id": "synthetic-user-2fa",
+                                    "email": "with2fa@example.test",
+                                    "two_factor_enabled": true,
+                                    "email_verified": true,
+                                },
+                                "skip_2fa_setup": false,
+                            }))
+                            .into_response(),
+                            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        };
+                    }
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "code": "not_found",
+                            "message": "artifact not found"
+                        })),
+                    )
+                        .into_response()
+                }
+            }));
+            (serve(router).await, calls)
+        }
+
+        async fn start_app(upstream: &str) -> TestServer {
+            serve(crate::app(crate::Config {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                runtime_mode: crate::RuntimeMode::CurrentThread,
+                public_origin: ORIGIN.into(),
+                api_origin: upstream.parse().unwrap(),
+                credential_origin: upstream.parse().unwrap(),
+                identity_origin_string: upstream.into(),
+                browser_api_origin: ORIGIN.into(),
+                billing_origin: upstream.parse().unwrap(),
+                docs_root: std::path::PathBuf::new(),
+                confidential_storage_enabled: false,
+                turnstile_site_key: String::new(),
+                github_app_slug: String::new(),
+                github_app_client_id: String::new(),
+                support_email: None,
+                updates_site: None,
+                analytics: None,
+            }))
+            .await
+        }
+
+        fn no_redirect_client() -> reqwest::Client {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap()
+        }
+
+        fn assert_private_headers(headers: &reqwest::header::HeaderMap) {
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+            assert_eq!(headers[header::PRAGMA], "no-cache");
+            assert_eq!(headers[header::VARY], "Cookie, Authorization");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        }
+
+        #[tokio::test]
+        async fn non_2fa_session_redirects_to_setup_2fa_on_all_artifact_routes() {
+            let (upstream, calls) = start_upstream("no-2fa").await;
+            let web = start_app(&upstream.origin).await;
+            let client = no_redirect_client();
+
+            let get_cases = [
+                (
+                    format!("/a/{ARTIFACT_ID}"),
+                    format!("/setup-2fa?return_to=%2Fa%2F{ARTIFACT_ID}"),
+                ),
+                (
+                    format!("/a/{ARTIFACT_ID}/1"),
+                    format!("/setup-2fa?return_to=%2Fa%2F{ARTIFACT_ID}%2F1"),
+                ),
+                (
+                    format!("/a/{ARTIFACT_ID}/1/content"),
+                    format!("/setup-2fa?return_to=%2Fa%2F{ARTIFACT_ID}%2F1%2Fcontent"),
+                ),
+                (
+                    format!("/a/{ARTIFACT_ID}/1/download"),
+                    format!("/setup-2fa?return_to=%2Fa%2F{ARTIFACT_ID}%2F1%2Fdownload"),
+                ),
+            ];
+
+            for (path, expected_location) in get_cases {
+                let resp = client
+                    .get(format!("{}{path}", web.origin))
+                    .header(header::COOKIE, "codewire.session_token=synthetic")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "path={path}");
+                assert_eq!(
+                    resp.headers()[header::LOCATION],
+                    expected_location,
+                    "path={path}"
+                );
+                assert_private_headers(resp.headers());
+            }
+
+            let post_cases = [
+                (
+                    format!("/a/{ARTIFACT_ID}/1/share"),
+                    "_csrf=tok&visibility=org_members",
+                ),
+                (
+                    format!("/a/{ARTIFACT_ID}/1/send"),
+                    "_csrf=tok&target_environment_id=env-1&destination_path=/workspace/a.md",
+                ),
+            ];
+            let expected_viewer_redirect = format!("/setup-2fa?return_to=%2Fa%2F{ARTIFACT_ID}%2F1");
+
+            for (path, form_body) in post_cases {
+                let resp = client
+                    .post(format!("{}{path}", web.origin))
+                    .header(header::COOKIE, "codewire.session_token=synthetic")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(form_body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "path={path}");
+                assert_eq!(
+                    resp.headers()[header::LOCATION],
+                    expected_viewer_redirect,
+                    "path={path}"
+                );
+                assert_private_headers(resp.headers());
+            }
+
+            let recorded = calls.lock().unwrap();
+            assert!(
+                recorded
+                    .iter()
+                    .all(|path| !path.contains("ArtifactService")),
+                "non-2FA session must never reach ArtifactService, saw: {recorded:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn revoked_session_redirects_to_login_before_reaching_artifacts() {
+            let (upstream, calls) = start_upstream("revoked").await;
+            let web = start_app(&upstream.origin).await;
+            let client = no_redirect_client();
+
+            let resp = client
+                .get(format!("{}/a/{ARTIFACT_ID}/1", web.origin))
+                .header(header::COOKIE, "codewire.session_token=synthetic")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                resp.headers()[header::LOCATION],
+                format!("/login?return_to=%2Fa%2F{ARTIFACT_ID}%2F1")
+            );
+            assert_private_headers(resp.headers());
+
+            let recorded = calls.lock().unwrap();
+            assert!(
+                recorded
+                    .iter()
+                    .all(|path| !path.contains("ArtifactService")),
+                "revoked session must never reach ArtifactService, saw: {recorded:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn verified_2fa_session_proceeds_to_artifact_service() {
+            let (upstream, calls) = start_upstream("with-2fa").await;
+            let web = start_app(&upstream.origin).await;
+            let client = no_redirect_client();
+
+            let resp = client
+                .get(format!("{}/a/{ARTIFACT_ID}/1", web.origin))
+                .header(header::COOKIE, "codewire.session_token=synthetic")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            assert_private_headers(resp.headers());
+
+            let recorded = calls.lock().unwrap();
+            assert!(
+                recorded
+                    .iter()
+                    .any(|path| path.ends_with("/GetArtifactVersion")),
+                "verified 2FA session should reach GetArtifactVersion, saw: {recorded:?}"
+            );
+        }
     }
 }
