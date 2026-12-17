@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { DevUxError, OwnedUxSandbox, cwFailureClass, failureClassOf, holds, mustHold, setupRowsSeen, uxOrganizationSlug } from "./dev-ux-ownership";
+import { DevUxError, OwnedUxSandbox, cwFailureClass, expectedProfileMenuItems, failureClassOf, holds, mustHold, setupRowsSeen, uxOrganizationSlug } from "./dev-ux-ownership";
 
 const USER = "1".repeat(32);
 const ORG = "2".repeat(32);
@@ -355,4 +355,9 @@ test("a setup list that did not hold is described by its fixed step names and st
     { label: "https://user:secret@example.test", state: "<b>x</b>", instant: false },
   ])).toBe("Checking_sidecar_readiness:completed+instant,Running_install_command:failed,other:other");
   expect(setupRowsSeen([])).toBe("none");
+});
+
+test("profile row menu expectations match default and non-default actions", () => {
+  expect(expectedProfileMenuItems(true)).toBe("Rename,Edit credentials");
+  expect(expectedProfileMenuItems(false)).toBe("Make default,Rename,Edit credentials,Delete");
 });

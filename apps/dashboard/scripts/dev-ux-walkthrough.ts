@@ -1,7 +1,7 @@
 // Runs ONLY inside the existing protected Dev auth helper. No traces, page
 // dumps, screenshots, stored browser sessions, or provider authorizations.
 import { expect, request, type Locator, type Page, type WebSocketRoute } from "@playwright/test";
-import { DevUxError, failureClassOf, holds, mustHold, setupRowsSeen, type Expectation, type OwnedUxSandbox } from "./dev-ux-ownership";
+import { DevUxError, expectedProfileMenuItems, failureClassOf, holds, mustHold, setupRowsSeen, type Expectation, type OwnedUxSandbox } from "./dev-ux-ownership";
 
 const ORIGIN = "https://codewire-dev.sh";
 // Re-attaching a surviving terminal after navigation, reload, reconnect, or
@@ -125,6 +125,11 @@ async function pageTitle(header: Locator, title: string): Promise<void> {
 const CREDENTIAL_MENU = /^(?:(?:Configure GitHub access,)?Reconnect,Disconnect GitHub|Rename(?:,Reconnect)?(?:,Rotate API key)?(?:,Rotate token)?(?:,Replace token)?(?:,Revoke)?,Delete)$/;
 const menuItems = (rows: Locator) => rows.evaluateAll((nodes) => nodes.map((row) => Array.from(
   row.querySelectorAll(":scope > details.cw-menu .cw-menu-item"), (item) => item.textContent?.trim()).join(",")));
+const profileMenus = (rows: Locator) => rows.evaluateAll((nodes) => nodes.map((row) => ({
+  isDefault: Array.from(row.querySelectorAll(":scope > header .cw-badge"))
+    .some((badge) => badge.textContent?.trim() === "Default"),
+  items: Array.from(row.querySelectorAll(":scope > details.cw-menu .cw-menu-item"), (item) => item.textContent?.trim()).join(","),
+})));
 
 // Credential rows show an icon, a name, a status in words and one actions menu
 // holding only that row's actions: no Manage step, generation or revision.
@@ -491,7 +496,9 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     await expect(page.locator('.cw-credentials-tabs a.cw-credentials-tab[aria-current="page"]', { hasText: "Profiles" })).toBeVisible();
     const profiles = page.locator(".cw-profile-row");
     await expect(page.locator(".cw-profile-row > header").filter({ hasText: /Generation|Revision/ })).toHaveCount(0);
-    for (const items of await menuItems(profiles)) expect(items).toBe("Rename,Edit credentials,Delete");
+    for (const { isDefault, items } of await profileMenus(profiles)) {
+      expect(items).toBe(expectedProfileMenuItems(isDefault));
+    }
     await button(page, "Create profile").click();
     const profile = dialog(page, "Create profile");
     await expect(profile.getByLabel("Profile name", { exact: true })).toBeFocused();

@@ -100,6 +100,12 @@ export function setupRowsSeen(rows: SetupRowSeen[]): string {
   ).join(",") || "none";
 }
 
+// Default access profiles cannot be deleted or re-marked default (#8087);
+// non-default profiles offer Make default before Rename and Delete after Edit.
+export function expectedProfileMenuItems(isDefault: boolean): string {
+  return isDefault ? "Rename,Edit credentials" : "Make default,Rename,Edit credentials,Delete";
+}
+
 type Command = (args: string[], deadline: number) => Promise<unknown>;
 type OwnedEnvironment = { id: string; state: string };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
