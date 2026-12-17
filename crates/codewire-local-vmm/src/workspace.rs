@@ -30,9 +30,9 @@ use codewire_vmm_guest_probe::DIRECT_SHARE_PLAN_RELATIVE_PATH;
 
 mod state_disk;
 // The standard Pod's runtime, which runs on Linux only.
-#[cfg(target_os = "linux")]
-pub(crate) use state_disk::ensure_empty_state_disk;
 use state_disk::format_state_disk;
+#[cfg(target_os = "linux")]
+pub(crate) use state_disk::{ensure_block_state_disk, ensure_empty_state_disk};
 
 #[cfg(test)]
 const GIT: &str = "/usr/bin/git";

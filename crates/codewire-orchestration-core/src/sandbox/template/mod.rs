@@ -83,8 +83,9 @@ pub use runtime_policy::{
     RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
     RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec,
-    STANDARD_VMM_CPU_MILLICORES, commodity_runtime_class, confidential_workspace_storage_class,
-    is_commodity_runtime_class, required_workspace_storage_class, runtime_profile_spec,
+    STANDARD_BLOCK_STORAGE_CLASS_ENV, STANDARD_VMM_CPU_MILLICORES, StandardStorageLayout,
+    commodity_runtime_class, confidential_workspace_storage_class, is_commodity_runtime_class,
+    required_workspace_storage_class, runtime_profile_spec, standard_block_storage_class,
     validate_managed_runtime_profile,
 };
 pub(crate) use runtime_policy::{dind_image, docker_data_size_gib};
@@ -370,6 +371,9 @@ pub struct TemplateOpts {
     pub memory_mib: i64,
     pub disk_gib: i64,
     pub workspace_storage_class: String,
+    /// Storage layout for `standard` Sandboxes (`filesystem` default for
+    /// existing Sandboxes, or `block` for raw Block PVCs; #8023).
+    pub standard_storage_layout: StandardStorageLayout,
     /// The `VolumeSnapshot` a new workspace PVC restores from. Only a create
     /// from a hosted snapshot has one; such a claim never comes from a pool.
     pub workspace_source_snapshot: Option<String>,

@@ -82,6 +82,64 @@ pub(crate) fn ensure_empty_state_disk(
     Ok(paths.state_disk)
 }
 
+/// Ensures a `standard` Pod's raw Block PVC device (e.g.
+/// `/dev/codewire-workspace`) holds a valid ext4 filesystem (#8023).
+///
+/// - If an ext4 superblock is already present, returns the device byte length
+///   without modifying it.
+/// - If no ext4 superblock is present and `existing_only` is `true`, fails
+///   closed so an `existing` Sandbox is never formatted empty.
+/// - If no ext4 superblock is present and `existing_only` is `false`, formats
+///   the raw block device directly with ext4 (`-O verity`, empty `workspace/`
+///   and `home/` directories) and returns its byte length.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_block_state_disk(
+    engine_state_root: &Path,
+    vm_id: Uuid,
+    device_path: &Path,
+    existing_only: bool,
+) -> Result<u64, WorkspaceError> {
+    match StateDiskIdentity::capture_block_device(device_path) {
+        Ok(identity) => return Ok(identity.file.size),
+        Err(crate::state::StateError::InvalidExt4(_)) => {
+            if existing_only {
+                return Err(WorkspaceError::State(
+                    crate::state::StateError::InvalidExt4(device_path.to_owned()),
+                ));
+            }
+        }
+        Err(err) => return Err(WorkspaceError::State(err)),
+    }
+    let size = crate::state::block_device_or_file_size(device_path)?;
+    if size < MINIMUM_STATE_DISK_BYTES || size <= MINIMUM_EXT4_HEADROOM {
+        return Err(WorkspaceError::InvalidDiskSize(size));
+    }
+    let engine_root = PrivateRoot::open(engine_state_root)?;
+    cleanup_provisioning_staging(&engine_root, vm_id)?;
+    let staging_dir =
+        engine_root.create_dir(Path::new(&provisioning_staging_name(vm_id)), 0o700)?;
+    for (name, mode) in [("workspace", 0o755), ("home", 0o700)] {
+        let directory = staging_dir.join(name);
+        fs::create_dir(&directory)
+            .and_then(|()| fs::set_permissions(&directory, fs::Permissions::from_mode(mode)))
+            .map_err(|source| WorkspaceError::Io {
+                path: directory,
+                source,
+            })?;
+    }
+    let format_result = format_state_disk(&staging_dir, device_path);
+    let _ = fs::remove_dir_all(&staging_dir); // Staging dir is ephemeral; errors here must not mask format_result.
+    format_result?;
+    File::open(device_path)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| WorkspaceError::Io {
+            path: device_path.to_owned(),
+            source,
+        })?;
+    let identity = StateDiskIdentity::capture_block_device(device_path)?;
+    Ok(identity.file.size)
+}
+
 /// Format a new VM's state disk with the contents of `staging`. It alone has
 /// the ext4 `verity` feature, so the guest can seal files on it; a kernel
 /// without fs-verity mounts such a disk read-only.

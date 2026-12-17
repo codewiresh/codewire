@@ -949,6 +949,7 @@ impl EnvironmentRunnerService for RunnerRpc {
                 root_generation: request.root_generation,
                 root_disk_bytes: request.root_disk_bytes,
                 unified_disk: false,
+                state_disk_block_device: None,
                 vcpus,
                 memory_mib: request.memory_mib,
                 setup,

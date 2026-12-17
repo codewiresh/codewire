@@ -28,6 +28,7 @@ pub mod network_policies;
 pub mod openbao;
 pub mod pause_records;
 pub mod quota;
+pub mod ram_blob;
 pub mod repository_mount;
 pub mod resize_metrics;
 pub mod resize_model;

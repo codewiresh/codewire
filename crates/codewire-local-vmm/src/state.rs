@@ -360,6 +360,89 @@ impl StateDiskIdentity {
         }
         Ok(())
     }
+
+    /// Captures identity and ext4 superblock UUID for a `standard` raw Block
+    /// PVC device (or regular file backing image in tests), refusing symlinks.
+    #[cfg(target_os = "linux")]
+    pub fn capture_block_device(path: &Path) -> Result<Self, StateError> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+        let meta = fs::symlink_metadata(path).map_err(|source| StateError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        let ft = meta.file_type();
+        if ft.is_symlink() || !(ft.is_block_device() || ft.is_file()) {
+            return Err(StateError::InvalidStateDisk(path.to_owned()));
+        }
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|source| StateError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        let size = file
+            .seek(SeekFrom::End(0))
+            .map_err(|source| StateError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        let filesystem_uuid = read_ext4_uuid(&file, path)?;
+        let fmeta = file.metadata().map_err(|source| StateError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Ok(Self {
+            file: FileIdentity {
+                device: fmeta.dev(),
+                inode: fmeta.ino(),
+                size,
+                uid: fmeta.uid(),
+                mode: fmeta.mode() & 0o7777,
+                links: fmeta.nlink(),
+                pin: Default::default(),
+            },
+            filesystem_uuid,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn revalidate_block_device(&self, path: &Path) -> Result<(), StateError> {
+        let current = Self::capture_block_device(path)?;
+        if current.filesystem_uuid != self.filesystem_uuid || current.file.size != self.file.size {
+            return Err(StateError::StateDiskIdentityChanged(path.to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// Returns the byte length of a raw block device (or regular file in tests)
+/// via `SEEK_END`, refusing symlinks.
+#[cfg(target_os = "linux")]
+pub(crate) fn block_device_or_file_size(path: &Path) -> Result<u64, StateError> {
+    use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+    let meta = fs::symlink_metadata(path).map_err(|source| StateError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || !(ft.is_block_device() || ft.is_file()) {
+        return Err(StateError::InvalidStateDisk(path.to_owned()));
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|source| StateError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    file.seek(SeekFrom::End(0))
+        .map_err(|source| StateError::Io {
+            path: path.to_owned(),
+            source,
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

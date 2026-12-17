@@ -234,6 +234,13 @@ pub const POD_RUNTIME_RESTORE_GENERATION_ENV: &str = "CODEWIRE_VM_RESTORE_GENERA
 pub const POD_RUNTIME_IMAGE_DIGEST_ENV: &str = "CODEWIRE_STANDARD_RUNTIME_IMAGE_DIGEST";
 /// The Sandbox's volume, which holds the VM's disks as files.
 pub const POD_RUNTIME_STATE_MOUNT_PATH: &str = "/state";
+/// Optional raw Block PVC device path (e.g. `/dev/codewire-workspace`) for
+/// `standard` Pods using raw Block storage layout (#8023). When set,
+/// `pod-runtime` boots Cloud Hypervisor in unified single-disk mode directly
+/// over this block device without a `state.raw` wrapper file.
+pub const POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV: &str = "CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE";
+/// Default raw Block PVC device path inside `standard` Block Pods (#8023).
+pub const POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH: &str = "/dev/codewire-workspace";
 /// The workspace image's published disk, an image volume mounted read-only.
 pub const POD_RUNTIME_IMAGE_DISK_MOUNT_PATH: &str = "/image";
 /// Selects the hosted daemon's binding mode: the URL of the dedicated

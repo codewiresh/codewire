@@ -294,6 +294,7 @@ mod tests {
             root_generation: "c".repeat(64),
             root_disk_bytes: crate::runner::MINIMUM_ROOT_DISK_BYTES,
             unified_disk: false,
+            state_disk_block_device: None,
             vcpus: 2,
             memory_mib: 1024,
             setup: None,

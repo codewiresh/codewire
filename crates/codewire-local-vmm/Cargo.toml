@@ -23,6 +23,7 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+aes-gcm = { workspace = true }
 axum = { workspace = true }
 async-trait = { workspace = true }
 buffa = { workspace = true }

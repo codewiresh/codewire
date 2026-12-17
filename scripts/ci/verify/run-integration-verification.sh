@@ -1349,6 +1349,12 @@ database_lane_orchestration_access() {
       'confidential_storage::tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "off-disk encrypted RAM blob orphan GC" ram-blob-orphan-gc \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-core --lib \
+      'ram_blob::tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "orchestration activity fencing matrix" orchestration-activity-fencing \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration-worker --lib \

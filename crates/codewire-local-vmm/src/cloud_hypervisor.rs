@@ -91,6 +91,10 @@ pub struct CloudHypervisorConfig {
     pub kernel: PathBuf,
     pub initramfs: PathBuf,
     pub state_disk: PathBuf,
+    /// True when `state_disk` is a raw Block PVC device (e.g.
+    /// `/dev/codewire-workspace`) attached directly with `direct=on,sparse=off`
+    /// in unified single-disk layout (#8023).
+    pub state_disk_is_block: bool,
     pub docker_disk: Option<PathBuf>,
     /// Separate root generation disk (`CWROOT1` / `root.raw`). Always `Some`
     /// for legacy 3-disk and local VMs; always `None` for unified 1-disk
@@ -143,6 +147,7 @@ impl fmt::Debug for CloudHypervisorConfig {
             .field("kernel", &self.kernel)
             .field("initramfs", &self.initramfs)
             .field("state_disk", &self.state_disk)
+            .field("state_disk_is_block", &self.state_disk_is_block)
             .field("docker_disk", &self.docker_disk)
             .field("root_disk", &self.root_disk)
             .field("seed_disk", &self.seed_disk)
@@ -297,6 +302,7 @@ impl CloudHypervisorConfig {
             kernel: artifacts.kernel.path().to_owned(),
             initramfs: artifacts.initramfs.path().to_owned(),
             state_disk,
+            state_disk_is_block: false,
             docker_disk: None,
             root_disk,
             seed_disk,
@@ -320,6 +326,17 @@ impl CloudHypervisorConfig {
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Mark `state_disk` as a raw Block PVC device (`direct=on,sparse=off`),
+    /// admitted only in unified single-disk layout (#8023).
+    pub fn with_state_disk_is_block(
+        mut self,
+        is_block: bool,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        self.state_disk_is_block = is_block;
+        self.validate()?;
+        Ok(self)
     }
 
     /// Let the VMM write VM checkpoints into `directory` and nothing else.
@@ -425,7 +442,7 @@ impl CloudHypervisorConfig {
         }
         match &self.hosted_disk_layout {
             HostedDiskLayout::Legacy => {
-                if self.root_disk.is_none() {
+                if self.root_disk.is_none() || self.state_disk_is_block {
                     return Err(CloudHypervisorConfigError::InvalidDiskLayout);
                 }
             }
@@ -517,11 +534,16 @@ impl CloudHypervisorConfig {
                 }
             ),
         );
+        let (state_direct, state_sparse) = if self.state_disk_is_block {
+            ("on", "off")
+        } else {
+            ("off", "on")
+        };
         push_option(
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct=off,id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full",
+                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse={state_sparse},lock_granularity=full",
                 display(&self.state_disk)?,
                 STATE_DISK_SERIAL,
             ),
@@ -1494,6 +1516,74 @@ mod tests {
         ));
         assert!(matches!(
             unified.with_docker_disk(Some("/state/disks/docker.raw".into())),
+            Err(CloudHypervisorConfigError::InvalidDiskLayout)
+        ));
+    }
+
+    #[test]
+    fn unified_block_disk_config_uses_direct_io_and_rejects_legacy_layout() {
+        let artifacts = AdmittedArtifacts {
+            cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
+            virtiofsd: None,
+            kernel: artifact("/artifacts/kernel"),
+            initramfs: artifact("/artifacts/initramfs"),
+            igvm: None,
+        };
+        let generation = "c".repeat(64);
+        let unified_block = CloudHypervisorConfig::new_unified(
+            &artifacts,
+            "/dev/codewire-workspace".into(),
+            generation,
+            "/state/seed/seed.raw".into(),
+            None,
+            "/state/api/api.sock".into(),
+            "/state/diagnostics/events.json".into(),
+            "/state/vsock/hybrid.sock".into(),
+            "/state/diagnostics/serial.log".into(),
+            "/state/diagnostics/vmm.log".into(),
+            7,
+            DEFAULT_VCPUS,
+            DEFAULT_MEMORY_MIB,
+        )
+        .unwrap()
+        .with_state_disk_is_block(true)
+        .unwrap()
+        .with_hosted_egress(Some(HostedEgressMode::Broker))
+        .with_hosted_workspace_init(Some(HostedWorkspaceInit::Image));
+
+        let command = unified_block.command().unwrap();
+        command.validate_allowlist().unwrap();
+        let disks = command
+            .arguments()
+            .windows(2)
+            .filter(|pair| pair[0] == "--disk")
+            .map(|pair| pair[1].to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            disks[0].contains(
+                "path=/dev/codewire-workspace,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
+            ) && disks[0].contains("sparse=off"),
+            "unexpected state disk arg: {}",
+            disks[0]
+        );
+
+        let legacy = CloudHypervisorConfig::new(
+            &artifacts,
+            "/dev/codewire-workspace".into(),
+            "/state/root.raw".into(),
+            "/state/seed/seed.raw".into(),
+            "/state/api/api.sock".into(),
+            "/state/diagnostics/events.json".into(),
+            "/state/vsock/hybrid.sock".into(),
+            "/state/diagnostics/serial.log".into(),
+            "/state/diagnostics/vmm.log".into(),
+            7,
+            DEFAULT_VCPUS,
+            DEFAULT_MEMORY_MIB,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy.with_state_disk_is_block(true),
             Err(CloudHypervisorConfigError::InvalidDiskLayout)
         ));
     }

@@ -375,8 +375,12 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value
         } else {
             json!({ "name": "workspace" })
         };
+        let standard_block = runtime_spec.profile == super::RUNTIME_PROFILE_STANDARD
+            && opts.standard_storage_layout == super::StandardStorageLayout::Block;
         let access_mode = if confidential {
             "ReadWriteOncePod"
+        } else if standard_block {
+            "ReadWriteMany"
         } else {
             "ReadWriteOnce"
         };
@@ -387,8 +391,9 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value
             "resources": { "requests": { "storage": format!("{claim_gib}Gi") } },
         });
         // Confidential's raw Block device is passed into the SEV-SNP VM; a
-        // commodity one by the guest's `mount-workspace` (#3718).
-        if confidential || block_workspace(opts, &runtime_spec) {
+        // standard Block device is passed directly to Cloud Hypervisor (#8023);
+        // a commodity one by the guest's `mount-workspace` (#3718).
+        if confidential || standard_block || block_workspace(opts, &runtime_spec) {
             claim_spec["volumeMode"] = "Block".into();
         }
         if let Some(snapshot) = &opts.workspace_source_snapshot {

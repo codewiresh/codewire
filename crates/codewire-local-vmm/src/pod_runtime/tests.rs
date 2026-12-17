@@ -565,6 +565,7 @@ fn boot_request_provisions_unified_single_disk_for_new_pvc_and_preserves_legacy_
         restore_generation: None,
         runtime_image_digest: None,
         oci_pull_only: false,
+        workspace_block_device: None,
     };
     assert_eq!(settings.unified_disk_bytes(), 1536 * mib);
 
@@ -760,4 +761,83 @@ fn oci_pull_only_requires_oci_pull_new_state_and_no_restore_generation() {
         ])),
         Err(PodRuntimeError::Setting("CODEWIRE_OCI_PULL_ONLY"))
     ));
+}
+
+#[test]
+fn workspace_block_device_setting_validates_path_and_rejects_oci_pull() {
+    let block = PodSettings::from_environment(environment(&[(
+        codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+        codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH,
+    )]))
+    .unwrap();
+    assert_eq!(
+        block.workspace_block_device,
+        Some(PathBuf::from("/dev/codewire-workspace"))
+    );
+
+    let default_fs = PodSettings::from_environment(environment(&[])).unwrap();
+    assert_eq!(default_fs.workspace_block_device, None);
+
+    for invalid in ["relative/dev", "/dev/../etc/passwd", "/dev/./block"] {
+        assert!(matches!(
+            PodSettings::from_environment(environment(&[(
+                codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+                invalid,
+            )])),
+            Err(PodRuntimeError::Setting(
+                codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV
+            ))
+        ));
+    }
+
+    assert!(matches!(
+        PodSettings::from_environment(environment(&[
+            ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+            ("CODEWIRE_VM_EGRESS_MODE", "broker"),
+            ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+            ("CODEWIRE_IMAGE_DISK_ID", ""),
+            ("CODEWIRE_IMAGE_DISK_BUILD_ID", ""),
+            (
+                codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+                "/dev/codewire-workspace",
+            ),
+        ])),
+        Err(PodRuntimeError::Setting(
+            codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV
+        ))
+    ));
+}
+
+#[test]
+fn ensure_block_state_disk_formats_new_and_fails_closed_on_unformatted_existing() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine_root = ensure_private_dir(&dir.path().join("runtime")).unwrap();
+    let block_file = dir.path().join("workspace.blk");
+    let size_bytes = 256 * 1024 * 1024_u64;
+    let file = std::fs::File::create(&block_file).unwrap();
+    file.set_len(size_bytes).unwrap();
+    drop(file);
+
+    // Unformatted device under Existing must fail closed without formatting.
+    let err = crate::workspace::ensure_block_state_disk(&engine_root, POD_VM_ID, &block_file, true)
+        .expect_err("unformatted block device must fail closed under VmState::Existing");
+    assert!(matches!(
+        err,
+        crate::workspace::WorkspaceError::State(crate::state::StateError::InvalidExt4(_))
+    ));
+
+    // Under New, formats ext4 directly on the block device.
+    let formatted_bytes =
+        crate::workspace::ensure_block_state_disk(&engine_root, POD_VM_ID, &block_file, false)
+            .expect("format new block device");
+    assert_eq!(formatted_bytes, size_bytes);
+    let first_id = crate::state::StateDiskIdentity::capture_block_device(&block_file).unwrap();
+
+    // Under Existing, admits the formatted block device without reformatting.
+    let existing_bytes =
+        crate::workspace::ensure_block_state_disk(&engine_root, POD_VM_ID, &block_file, true)
+            .expect("admit formatted block device");
+    assert_eq!(existing_bytes, size_bytes);
+    let second_id = crate::state::StateDiskIdentity::capture_block_device(&block_file).unwrap();
+    assert_eq!(first_id.filesystem_uuid, second_id.filesystem_uuid);
 }

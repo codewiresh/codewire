@@ -33,6 +33,57 @@ pub const DOCKER_MODE_NONE: &str = "none";
 pub const DOCKER_MODE_LOCAL_DIND_DIRECT: &str = "local-dind-direct";
 pub const DOCKER_MODE_GUEST_DIND: &str = "guest-dind";
 
+/// The StorageClass `standard` workspaces using raw Block PVCs claim
+/// (`volumeMode: Block`, `ReadWriteMany` for migration cutover,
+/// `placementCount: 1` at rest; #8023). Optional at startup.
+pub const STANDARD_BLOCK_STORAGE_CLASS_ENV: &str = "SANDBOX_STANDARD_BLOCK_STORAGE_CLASS";
+
+/// Workspace PVC storage layout for `standard` Sandboxes (#8023).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StandardStorageLayout {
+    /// Legacy/existing ext4 Filesystem PVC mounted at `/state` containing
+    /// `state.raw`.
+    #[default]
+    Filesystem,
+    /// Raw Block PVC (`volumeMode: Block`, `ReadWriteMany`) attached directly
+    /// at `/dev/codewire-workspace` without a host filesystem or `state.raw`
+    /// wrapper.
+    Block,
+}
+
+impl StandardStorageLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Filesystem => "filesystem",
+            Self::Block => "block",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "filesystem" => Ok(Self::Filesystem),
+            "block" => Ok(Self::Block),
+            other => Err(format!(
+                "unsupported standard storage layout {other:?}; expected \"filesystem\" or \"block\""
+            )),
+        }
+    }
+}
+
+/// Validates the configured `standard` raw Block workspace StorageClass at
+/// startup (`SANDBOX_STANDARD_BLOCK_STORAGE_CLASS`). May be empty when raw
+/// Block `standard` Sandboxes are not enabled in this cluster.
+pub fn standard_block_storage_class(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "{STANDARD_BLOCK_STORAGE_CLASS_ENV} must be one StorageClass name"
+        ));
+    }
+    Ok(value.to_owned())
+}
+
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct RuntimeProfileSpec {
     pub profile: String,

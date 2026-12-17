@@ -65,6 +65,11 @@ pub struct PodSettings {
     /// `CODEWIRE_IMAGE_SOURCE=oci-pull`, `CODEWIRE_VM_STATE=new`, and no
     /// `CODEWIRE_VM_RESTORE_GENERATION`.
     pub oci_pull_only: bool,
+    /// `CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE`: optional raw Block PVC device path
+    /// (e.g. `/dev/codewire-workspace`) for `standard` Block layout (#8023).
+    /// When set, the VM boots in unified single-disk mode directly over this
+    /// block device without a `state.raw` wrapper file.
+    pub workspace_block_device: Option<PathBuf>,
 }
 
 /// How the guest's workload reaches the network (#5602).
@@ -231,6 +236,26 @@ impl PodSettings {
                     ));
                 }
             };
+        let workspace_block_device = match variable(
+            codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+        )
+        .as_deref()
+        {
+            None | Some("") => None,
+            Some(raw) => {
+                if matches!(image_source, PodImageSource::OciPull) {
+                    return Err(PodRuntimeError::Setting(
+                        codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+                    ));
+                }
+                if !is_normal_absolute_path_str(raw) {
+                    return Err(PodRuntimeError::Setting(
+                        codewire_daemon_proto::POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+                    ));
+                }
+                Some(PathBuf::from(raw))
+            }
+        };
         let settings = Self {
             vcpus,
             memory_mib,
@@ -265,6 +290,7 @@ impl PodSettings {
                 }
             },
             oci_pull_only,
+            workspace_block_device,
         };
         Ok(settings)
     }
@@ -283,6 +309,15 @@ impl PodSettings {
             .saturating_add(self.docker_disk_bytes.unwrap_or(0))
             .saturating_add(self.root_disk_bytes)
     }
+}
+
+fn is_normal_absolute_path_str(raw: &str) -> bool {
+    if !raw.starts_with('/') || raw.len() < 2 || raw.ends_with('/') {
+        return false;
+    }
+    raw[1..]
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 fn parse_root_disk_bytes(value: Option<String>) -> Result<u64, PodRuntimeError> {

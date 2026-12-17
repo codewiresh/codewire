@@ -1179,3 +1179,89 @@ fn oci_mirror_addr_renders_only_on_oci_pull_standard_pods() {
     assert_eq!(oci_vars["CODEWIRE_IMAGE_SOURCE"], "oci-pull");
     assert_eq!(oci_vars["CODEWIRE_OCI_MIRROR_ADDR"], "10.44.0.50:5000");
 }
+
+#[test]
+fn standard_block_storage_layout_renders_raw_block_rwx_pvc_and_direct_device() {
+    let block_opts = TemplateOpts {
+        disk_gib: 30,
+        memory_mib: 8_192,
+        workspace_storage_class: "linstor-standard-block".into(),
+        standard_storage_layout: super::StandardStorageLayout::Block,
+        ..opts()
+    };
+    super::standard::validate(&block_opts).expect("standard block opts valid");
+    let rendered = render_sandbox_template(NAMESPACE, &block_opts);
+
+    // PVC uses volumeMode: Block, ReadWriteMany, linstor-standard-block, and
+    // exact billed disk_gib with zero hibernate memory-headroom bloat.
+    let claim = &rendered["spec"]["volumeClaimTemplates"][0]["spec"];
+    assert_eq!(claim["volumeMode"], json!("Block"));
+    assert_eq!(claim["accessModes"], json!(["ReadWriteMany"]));
+    assert_eq!(claim["storageClassName"], json!("linstor-standard-block"));
+    assert_eq!(claim["resources"]["requests"]["storage"], json!("30Gi"));
+
+    // Workspace container attaches /dev/codewire-workspace via volumeDevices,
+    // mounts runtime-state emptyDir at /state, and sets the block device env.
+    let ws = &rendered["spec"]["podTemplate"]["spec"]["containers"][0];
+    assert_eq!(
+        ws["volumeDevices"],
+        json!([{ "name": "workspace", "devicePath": "/dev/codewire-workspace" }])
+    );
+    let mounts = ws["volumeMounts"].as_array().unwrap();
+    assert!(
+        mounts
+            .iter()
+            .any(|m| m["name"] == "runtime-state" && m["mountPath"] == "/state"),
+        "runtime-state emptyDir must mount at /state: {mounts:?}"
+    );
+    assert!(
+        !mounts.iter().any(|m| m["name"] == "workspace"),
+        "raw Block PVC must not appear in volumeMounts"
+    );
+    let volumes = rendered["spec"]["podTemplate"]["spec"]["volumes"]
+        .as_array()
+        .unwrap();
+    assert!(
+        volumes.iter().any(|v| {
+            v["name"] == "runtime-state"
+                && v["emptyDir"]["medium"] == "Memory"
+                && v["emptyDir"]["sizeLimit"] == "64Mi"
+        }),
+        "runtime-state memory emptyDir must be declared"
+    );
+    let vars = env(&rendered);
+    assert_eq!(
+        vars["CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE"],
+        "/dev/codewire-workspace"
+    );
+
+    // OciPull is refused fail-closed under Block layout.
+    let oci_block = TemplateOpts {
+        image: "ubuntu:24.04".into(),
+        standard_runtime: Some(runtime().with_arbitrary_images(true)),
+        workspace_storage_class: "linstor-standard-block".into(),
+        standard_storage_layout: super::StandardStorageLayout::Block,
+        ..opts()
+    };
+    assert!(super::standard::validate(&oci_block).is_err());
+
+    // Existing Filesystem layout keeps ReadWriteOnce, no volumeMode/volumeDevices,
+    // and retains hibernate memory headroom.
+    let fs_opts = TemplateOpts {
+        disk_gib: 30,
+        memory_mib: 8_192,
+        standard_storage_layout: super::StandardStorageLayout::Filesystem,
+        ..opts()
+    };
+    let fs_rendered = render_sandbox_template(NAMESPACE, &fs_opts);
+    let fs_claim = &fs_rendered["spec"]["volumeClaimTemplates"][0]["spec"];
+    assert!(fs_claim.get("volumeMode").is_none());
+    assert_eq!(fs_claim["accessModes"], json!(["ReadWriteOnce"]));
+    assert_eq!(fs_claim["resources"]["requests"]["storage"], json!("39Gi"));
+    assert!(
+        fs_rendered["spec"]["podTemplate"]["spec"]["containers"][0]
+            .get("volumeDevices")
+            .is_none()
+    );
+    assert!(!env(&fs_rendered).contains_key("CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE"));
+}

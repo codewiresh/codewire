@@ -141,6 +141,20 @@ pub(super) fn admit_state_disk(
     persisted: Option<&PersistedVmState>,
     hosted: bool,
 ) -> Result<StateDiskIdentity, RunnerError> {
+    #[cfg(target_os = "linux")]
+    if let Some(device_path) = &request.state_disk_block_device {
+        if !hosted || !request.unified_disk || request.docker_disk_bytes.is_some() {
+            return Err(RunnerError::InvalidRequest);
+        }
+        let state_disk = StateDiskIdentity::capture_block_device(device_path)?;
+        if state_disk.file.size < request.state_disk_bytes {
+            return Err(RunnerError::StateDiskSizeMismatch {
+                current: state_disk.file.size,
+                requested: request.state_disk_bytes,
+            });
+        }
+        return Ok(state_disk);
+    }
     if !paths.state_disk.exists() {
         return Err(RunnerError::MissingPreformattedStateDisk);
     }

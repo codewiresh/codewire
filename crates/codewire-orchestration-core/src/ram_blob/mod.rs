@@ -1,0 +1,770 @@
+//! Orchestration-side off-disk encrypted Cloudflare R2 RAM blob presigning,
+//! OpenBao Transit DEK wrapping, and orphan-blob garbage collection (#8023,
+//! Guardrail #4).
+//!
+//! Security invariants:
+//! - Only orchestration holds Cloudflare R2 credentials (`RamBlobR2Config`).
+//!   `pod-runtime` never receives broad R2 credentials; it receives only
+//!   single-object, time-bounded presigned `PUT`/`GET` URLs.
+//! - Each blob gets a fresh per-blob 256-bit DEK wrapped via OpenBao Transit
+//!   with context bound to `(org_id, env_id, checkpoint_id, operation_generation)`.
+//! - Orphaned/aborted uploads and blobs belonging to deleted Sandboxes or
+//!   checkpoints are swept from R2 before their tracking rows are removed.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
+    SigningSettings, sign,
+};
+use aws_sigv4::sign::v4;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, PgPool};
+use tokio::sync::Mutex;
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use codewire_protected_store::openbao_workload_identity::OpenBaoWorkloadIdentity;
+
+use crate::openbao::restricted_http_client;
+
+#[cfg(test)]
+mod tests;
+
+/// Maximum permitted presigned URL validity (15 minutes).
+pub const MAX_PRESIGN_TTL: Duration = Duration::from_secs(15 * 60);
+/// Default presigned URL validity (10 minutes).
+pub const DEFAULT_PRESIGN_TTL: Duration = Duration::from_secs(10 * 60);
+/// Default OpenBao Transit key name for RAM blob DEK wrapping.
+pub const DEFAULT_RAM_BLOB_TRANSIT_KEY: &str = "sandbox-ram-blob-kek";
+const AAD_DOMAIN_PREFIX: &[u8] = b"cwram-v1\0";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum RamBlobStoreError {
+    #[error("invalid RAM blob configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error("invalid RAM blob object key component: {0}")]
+    InvalidKey(&'static str),
+    #[error("presigned URL TTL {0:?} is out of bounds (1s..=15m)")]
+    InvalidTtl(Duration),
+    #[error("SigV4 signing failed: {0}")]
+    Signing(String),
+    #[error("R2 object storage request failed: {0}")]
+    StorageBackend(String),
+    #[error("OpenBao Transit key wrap/unwrap failed: {0}")]
+    Transit(String),
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+/// Cloudflare R2 / S3 configuration held exclusively by orchestration.
+#[derive(Clone)]
+pub struct RamBlobR2Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: Zeroizing<String>,
+}
+
+impl fmt::Debug for RamBlobR2Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RamBlobR2Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &"<redacted>")
+            .field("secret_access_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl RamBlobR2Config {
+    pub fn validate(&self) -> Result<(), RamBlobStoreError> {
+        let parsed = Url::parse(self.endpoint.trim())
+            .map_err(|_| RamBlobStoreError::InvalidConfig("endpoint must be a valid URL"))?;
+        let is_loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+            return Err(RamBlobStoreError::InvalidConfig("endpoint must use https"));
+        }
+        if self.bucket.trim().is_empty()
+            || self.bucket.contains('/')
+            || self.bucket.chars().any(char::is_whitespace)
+        {
+            return Err(RamBlobStoreError::InvalidConfig("invalid bucket name"));
+        }
+        if self.region.trim().is_empty() {
+            return Err(RamBlobStoreError::InvalidConfig("region must be non-empty"));
+        }
+        if self.access_key_id.trim().is_empty() || self.secret_access_key.trim().is_empty() {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "R2 credentials must be non-empty",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic single-object R2 key scoped to `(org_id, env_id,
+/// checkpoint_id, operation_generation)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RamBlobObjectKey {
+    pub org_id: String,
+    pub env_id: String,
+    pub checkpoint_id: Uuid,
+    pub operation_generation: u64,
+    key: String,
+}
+
+impl RamBlobObjectKey {
+    pub fn new(
+        org_id: impl Into<String>,
+        env_id: impl Into<String>,
+        checkpoint_id: Uuid,
+        operation_generation: u64,
+    ) -> Result<Self, RamBlobStoreError> {
+        let org_id = org_id.into();
+        let env_id = env_id.into();
+        validate_key_segment(&org_id, "invalid org_id")?;
+        validate_key_segment(&env_id, "invalid env_id")?;
+        if operation_generation == 0 {
+            return Err(RamBlobStoreError::InvalidKey(
+                "operation_generation must be >= 1",
+            ));
+        }
+        let key = format!(
+            "ram-blobs/orgs/{org_id}/envs/{env_id}/checkpoints/{checkpoint_id}/gen-{operation_generation}.cwram"
+        );
+        Ok(Self {
+            org_id,
+            env_id,
+            checkpoint_id,
+            operation_generation,
+            key,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.key
+    }
+
+    /// Canonical binary Transit context matching `pod_runtime::ram_blob`.
+    pub fn transit_context(&self) -> Vec<u8> {
+        let org_bytes = self.org_id.as_bytes();
+        let env_bytes = self.env_id.as_bytes();
+        let mut out = Vec::with_capacity(
+            AAD_DOMAIN_PREFIX.len() + 4 + org_bytes.len() + 4 + env_bytes.len() + 16 + 8,
+        );
+        out.extend_from_slice(AAD_DOMAIN_PREFIX);
+        out.extend_from_slice(
+            &u32::try_from(org_bytes.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(org_bytes);
+        out.extend_from_slice(
+            &u32::try_from(env_bytes.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(env_bytes);
+        out.extend_from_slice(self.checkpoint_id.as_bytes());
+        out.extend_from_slice(&self.operation_generation.to_le_bytes());
+        out
+    }
+}
+
+fn validate_key_segment(segment: &str, err: &'static str) -> Result<(), RamBlobStoreError> {
+    if segment.is_empty()
+        || segment.len() > 128
+        || segment == "."
+        || segment == ".."
+        || segment.contains("..")
+        || !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(RamBlobStoreError::InvalidKey(err));
+    }
+    Ok(())
+}
+
+/// One time-bounded, single-object presigned URL minted for `pod-runtime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresignedRamBlobUrl {
+    pub url: Url,
+    pub object_key: String,
+    pub expires_at: SystemTime,
+}
+
+/// Mints SigV4 single-object presigned `PUT`/`GET` URLs and executes
+/// authenticated `DELETE` requests for orphan-blob GC against Cloudflare R2.
+pub struct RamBlobPresigner {
+    config: RamBlobR2Config,
+    client: reqwest::Client,
+}
+
+impl RamBlobPresigner {
+    pub fn new(config: RamBlobR2Config) -> Result<Self, RamBlobStoreError> {
+        config.validate()?;
+        let tls = codewire_tls::pq_client_config(true)
+            .map_err(|e| RamBlobStoreError::StorageBackend(e.to_string()))?;
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| RamBlobStoreError::StorageBackend(e.to_string()))?;
+        Ok(Self { config, client })
+    }
+
+    pub fn presign_put(
+        &self,
+        key: &RamBlobObjectKey,
+        ttl: Duration,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        self.presign_at("PUT", key, ttl, SystemTime::now())
+    }
+
+    pub fn presign_get(
+        &self,
+        key: &RamBlobObjectKey,
+        ttl: Duration,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        self.presign_at("GET", key, ttl, SystemTime::now())
+    }
+
+    pub fn presign_at(
+        &self,
+        method: &str,
+        key: &RamBlobObjectKey,
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        if ttl.is_zero() || ttl > MAX_PRESIGN_TTL {
+            return Err(RamBlobStoreError::InvalidTtl(ttl));
+        }
+        let base_url = self.object_url(key.as_str());
+        let identity = Credentials::new(
+            self.config.access_key_id.clone(),
+            self.config.secret_access_key.as_str().to_owned(),
+            None,
+            None,
+            "codewire-ram-blob",
+        )
+        .into();
+        let mut settings = SigningSettings::default();
+        settings.signature_location = SignatureLocation::QueryParams;
+        settings.expires_in = Some(ttl);
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.payload_checksum_kind = PayloadChecksumKind::NoHeader;
+
+        let signing_params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.config.region)
+            .name("s3")
+            .time(now)
+            .settings(settings)
+            .build()
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?
+            .into();
+
+        let signable = SignableRequest::new(
+            method,
+            &base_url,
+            std::iter::empty::<(&str, &str)>(),
+            SignableBody::UnsignedPayload,
+        )
+        .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+
+        let (instructions, _) = sign(signable, &signing_params)
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?
+            .into_parts();
+
+        let mut url =
+            Url::parse(&base_url).map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in instructions.params() {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(PresignedRamBlobUrl {
+            url,
+            object_key: key.as_str().to_owned(),
+            expires_at: now + ttl,
+        })
+    }
+
+    fn object_url(&self, key: &str) -> String {
+        format!(
+            "{}/{}/{}",
+            self.config.endpoint.trim_end_matches('/'),
+            self.config.bucket,
+            key.trim_start_matches('/')
+        )
+    }
+
+    fn sign_delete_headers(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::header::HeaderMap, RamBlobStoreError> {
+        let identity = Credentials::new(
+            self.config.access_key_id.clone(),
+            self.config.secret_access_key.as_str().to_owned(),
+            None,
+            None,
+            "codewire-ram-blob",
+        )
+        .into();
+        let mut settings = SigningSettings::default();
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+
+        let signing_params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.config.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?
+            .into();
+
+        let signable = SignableRequest::new(
+            "DELETE",
+            url,
+            std::iter::empty::<(&str, &str)>(),
+            SignableBody::Bytes(b""),
+        )
+        .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+
+        let (instructions, _) = sign(signable, &signing_params)
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?
+            .into_parts();
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in instructions.headers() {
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+            let header_value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+            headers.append(header_name, header_value);
+        }
+        Ok(headers)
+    }
+}
+
+/// Narrow deletion interface used by [`sweep_orphan_ram_blobs`].
+#[async_trait]
+pub trait RamBlobObjectDeleter: Send + Sync {
+    async fn delete_object(&self, object_key: &str) -> Result<(), RamBlobStoreError>;
+}
+
+#[async_trait]
+impl RamBlobObjectDeleter for RamBlobPresigner {
+    async fn delete_object(&self, object_key: &str) -> Result<(), RamBlobStoreError> {
+        let url = self.object_url(object_key);
+        let headers = self.sign_delete_headers(&url)?;
+        let resp = self
+            .client
+            .delete(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| RamBlobStoreError::StorageBackend(e.to_string()))?;
+        if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(RamBlobStoreError::StorageBackend(format!(
+            "R2 DELETE failed with HTTP {}",
+            resp.status()
+        )))
+    }
+}
+
+/// Wraps and unwraps per-blob 256-bit DEKs bound to a canonical Transit
+/// context derived from `(org_id, env_id, checkpoint_id, operation_generation)`.
+#[async_trait]
+pub trait RamBlobKeyWrapper: Send + Sync {
+    async fn wrap_dek(&self, dek: &[u8; 32], context: &[u8]) -> Result<String, RamBlobStoreError>;
+
+    async fn unwrap_dek(
+        &self,
+        wrapped_dek: &str,
+        context: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, RamBlobStoreError>;
+}
+
+/// Configuration for OpenBao Transit DEK wrapping.
+#[derive(Clone, Debug)]
+pub struct OpenBaoRamBlobTransitConfig {
+    pub address: Url,
+    pub transit_mount: String,
+    pub key_name: String,
+    pub auth_mount: String,
+    pub auth_role: String,
+}
+
+struct CachedTransitToken {
+    value: Zeroizing<String>,
+    expires_at: std::time::Instant,
+}
+
+/// OpenBao Transit client that wraps/unwraps ephemeral RAM blob DEKs via
+/// `POST /v1/{mount}/encrypt/{key}` and `POST /v1/{mount}/decrypt/{key}` using
+/// Kubernetes workload identity auth and context-bound derived keys.
+pub struct OpenBaoTransitRamBlobKeyWrapper {
+    config: OpenBaoRamBlobTransitConfig,
+    identity: Arc<dyn OpenBaoWorkloadIdentity>,
+    http: reqwest::Client,
+    token: Mutex<Option<CachedTransitToken>>,
+}
+
+#[derive(Serialize)]
+struct TransitLoginRequest<'a> {
+    role: &'a str,
+    jwt: &'a str,
+}
+
+#[derive(Deserialize)]
+struct TransitLoginResponse {
+    auth: TransitLoginAuth,
+}
+
+#[derive(Deserialize)]
+struct TransitLoginAuth {
+    client_token: Zeroizing<String>,
+    #[serde(default)]
+    lease_duration: u64,
+}
+
+#[derive(Serialize)]
+struct TransitEncryptRequest {
+    plaintext: String,
+    context: String,
+}
+
+#[derive(Deserialize)]
+struct TransitDataEnvelope<T> {
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct TransitEncryptResponse {
+    ciphertext: String,
+}
+
+#[derive(Serialize)]
+struct TransitDecryptRequest<'a> {
+    ciphertext: &'a str,
+    context: String,
+}
+
+#[derive(Deserialize)]
+struct TransitDecryptResponse {
+    plaintext: Zeroizing<String>,
+}
+
+impl OpenBaoTransitRamBlobKeyWrapper {
+    pub fn new(
+        config: OpenBaoRamBlobTransitConfig,
+        identity: Arc<dyn OpenBaoWorkloadIdentity>,
+    ) -> Result<Self, RamBlobStoreError> {
+        let https_only = config.address.scheme() == "https";
+        let http = restricted_http_client(REQUEST_TIMEOUT, https_only, None)
+            .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?;
+        Ok(Self {
+            config,
+            identity,
+            http,
+            token: Mutex::new(None),
+        })
+    }
+
+    fn endpoint(&self, segments: &[&str]) -> Result<Url, RamBlobStoreError> {
+        let mut url = self.config.address.clone();
+        url.path_segments_mut()
+            .map_err(|()| RamBlobStoreError::Transit("invalid OpenBao address".to_owned()))?
+            .pop_if_empty()
+            .extend(segments);
+        Ok(url)
+    }
+
+    async fn authenticate(&self) -> Result<Zeroizing<String>, RamBlobStoreError> {
+        let mut cached = self.token.lock().await;
+        if let Some(tok) = cached.as_ref()
+            && tok.expires_at > std::time::Instant::now()
+        {
+            return Ok(tok.value.clone());
+        }
+        let jwt =
+            self.identity.token().await.map_err(|e| {
+                RamBlobStoreError::Transit(format!("workload identity failed: {e}"))
+            })?;
+        let url = self.endpoint(&["v1", "auth", &self.config.auth_mount, "login"])?;
+        let resp = self
+            .http
+            .post(url)
+            .json(&TransitLoginRequest {
+                role: &self.config.auth_role,
+                jwt: jwt.as_str(),
+            })
+            .send()
+            .await
+            .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RamBlobStoreError::Transit(format!(
+                "OpenBao login failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        let parsed: TransitLoginResponse = resp
+            .json()
+            .await
+            .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?;
+        let ttl = parsed.auth.lease_duration.saturating_sub(30).max(5);
+        let token = parsed.auth.client_token;
+        *cached = Some(CachedTransitToken {
+            value: token.clone(),
+            expires_at: std::time::Instant::now() + Duration::from_secs(ttl),
+        });
+        Ok(token)
+    }
+}
+
+#[async_trait]
+impl RamBlobKeyWrapper for OpenBaoTransitRamBlobKeyWrapper {
+    async fn wrap_dek(&self, dek: &[u8; 32], context: &[u8]) -> Result<String, RamBlobStoreError> {
+        let token = self.authenticate().await?;
+        let url = self.endpoint(&[
+            "v1",
+            &self.config.transit_mount,
+            "encrypt",
+            &self.config.key_name,
+        ])?;
+        let resp = self
+            .http
+            .post(url)
+            .header("X-Vault-Token", token.as_str())
+            .json(&TransitEncryptRequest {
+                plaintext: base64::engine::general_purpose::STANDARD.encode(dek),
+                context: base64::engine::general_purpose::STANDARD.encode(context),
+            })
+            .send()
+            .await
+            .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RamBlobStoreError::Transit(format!(
+                "OpenBao Transit encrypt failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        let parsed: TransitDataEnvelope<TransitEncryptResponse> = resp
+            .json()
+            .await
+            .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?;
+        if !parsed.data.ciphertext.starts_with("vault:v") {
+            return Err(RamBlobStoreError::Transit(
+                "OpenBao Transit returned invalid ciphertext prefix".to_owned(),
+            ));
+        }
+        Ok(parsed.data.ciphertext)
+    }
+
+    async fn unwrap_dek(
+        &self,
+        wrapped_dek: &str,
+        context: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, RamBlobStoreError> {
+        let token = self.authenticate().await?;
+        let url = self.endpoint(&[
+            "v1",
+            &self.config.transit_mount,
+            "decrypt",
+            &self.config.key_name,
+        ])?;
+        let resp = self
+            .http
+            .post(url)
+            .header("X-Vault-Token", token.as_str())
+            .json(&TransitDecryptRequest {
+                ciphertext: wrapped_dek,
+                context: base64::engine::general_purpose::STANDARD.encode(context),
+            })
+            .send()
+            .await
+            .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RamBlobStoreError::Transit(format!(
+                "OpenBao Transit decrypt failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        let parsed: TransitDataEnvelope<TransitDecryptResponse> = resp
+            .json()
+            .await
+            .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?;
+        let decoded = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(parsed.data.plaintext.as_bytes())
+                .map_err(|e| RamBlobStoreError::Transit(e.to_string()))?,
+        );
+        let dek: [u8; 32] = decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| RamBlobStoreError::Transit("unwrapped DEK is not 32 bytes".to_owned()))?;
+        Ok(Zeroizing::new(dek))
+    }
+}
+
+/// One row from `checkpoint_ram_blobs` eligible for orphan-blob GC.
+#[derive(Debug, Clone, FromRow)]
+pub struct OrphanRamBlobRow {
+    pub id: Uuid,
+    pub object_key: String,
+}
+
+/// Summary of one orphan-blob GC sweep pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OrphanSweepSummary {
+    pub inspected: usize,
+    pub deleted: usize,
+    pub failed: usize,
+}
+
+/// Registers a newly minted presigned upload in `checkpoint_ram_blobs` so an
+/// aborted or crashed upload is guaranteed to be reclaimed by GC.
+pub async fn register_ram_blob_upload(
+    pool: &PgPool,
+    key: &RamBlobObjectKey,
+    wrapped_dek: &str,
+    expires_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Uuid, RamBlobStoreError> {
+    let op_gen = i64::try_from(key.operation_generation)
+        .map_err(|_| RamBlobStoreError::InvalidKey("operation_generation exceeds i64"))?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO checkpoint_ram_blobs \
+         (org_id, environment_id, checkpoint_id, operation_generation, object_key, wrapped_dek, state, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'uploading', $7) \
+         RETURNING id",
+    )
+    .bind(&key.org_id)
+    .bind(&key.env_id)
+    .bind(key.checkpoint_id)
+    .bind(op_gen)
+    .bind(key.as_str())
+    .bind(wrapped_dek)
+    .bind(expires_at)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Marks a RAM blob upload `'ready'` once `pod-runtime` confirms completion.
+pub async fn mark_ram_blob_ready(
+    pool: &PgPool,
+    blob_id: Uuid,
+    ciphertext_bytes: i64,
+    plaintext_bytes: i64,
+) -> Result<bool, RamBlobStoreError> {
+    let result = sqlx::query(
+        "UPDATE checkpoint_ram_blobs \
+         SET state = 'ready', ciphertext_bytes = $2, plaintext_bytes = $3, updated_at = now() \
+         WHERE id = $1 AND state = 'uploading'",
+    )
+    .bind(blob_id)
+    .bind(ciphertext_bytes)
+    .bind(plaintext_bytes)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Marks all RAM blobs belonging to `environment_id` for deletion when the
+/// Sandbox is deleted.
+pub async fn mark_environment_ram_blobs_deleting(
+    pool: &PgPool,
+    org_id: &str,
+    environment_id: &str,
+) -> Result<u64, RamBlobStoreError> {
+    let result = sqlx::query(
+        "UPDATE checkpoint_ram_blobs \
+         SET state = 'deleting', updated_at = now() \
+         WHERE org_id = $1 AND environment_id = $2 AND state <> 'deleting'",
+    )
+    .bind(org_id)
+    .bind(environment_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Marks all RAM blobs belonging to one checkpoint for deletion.
+pub async fn mark_checkpoint_ram_blobs_deleting(
+    pool: &PgPool,
+    org_id: &str,
+    environment_id: &str,
+    checkpoint_id: Uuid,
+) -> Result<u64, RamBlobStoreError> {
+    let result = sqlx::query(
+        "UPDATE checkpoint_ram_blobs \
+         SET state = 'deleting', updated_at = now() \
+         WHERE org_id = $1 AND environment_id = $2 AND checkpoint_id = $3 AND state <> 'deleting'",
+    )
+    .bind(org_id)
+    .bind(environment_id)
+    .bind(checkpoint_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Sweeps up to `limit` orphaned or deleting RAM blobs from R2 and removes
+/// their tracking rows only after R2 confirms deletion (or 404).
+pub async fn sweep_orphan_ram_blobs(
+    pool: &PgPool,
+    deleter: &dyn RamBlobObjectDeleter,
+    limit: i64,
+) -> Result<OrphanSweepSummary, RamBlobStoreError> {
+    let candidates: Vec<OrphanRamBlobRow> = sqlx::query_as(
+        "SELECT b.id, b.object_key \
+         FROM checkpoint_ram_blobs AS b \
+         WHERE b.state = 'deleting' \
+            OR (b.state = 'uploading' AND b.expires_at <= now()) \
+            OR NOT EXISTS (SELECT 1 FROM environments AS e WHERE e.id = b.environment_id) \
+         ORDER BY b.created_at ASC \
+         LIMIT $1",
+    )
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+
+    let mut summary = OrphanSweepSummary {
+        inspected: candidates.len(),
+        deleted: 0,
+        failed: 0,
+    };
+    for row in candidates {
+        match deleter.delete_object(&row.object_key).await {
+            Ok(()) => {
+                sqlx::query("DELETE FROM checkpoint_ram_blobs WHERE id = $1")
+                    .bind(row.id)
+                    .execute(pool)
+                    .await?;
+                summary.deleted += 1;
+            }
+            Err(_) => {
+                summary.failed += 1;
+            }
+        }
+    }
+    Ok(summary)
+}

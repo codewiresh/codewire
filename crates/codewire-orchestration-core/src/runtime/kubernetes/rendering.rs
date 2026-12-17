@@ -726,6 +726,7 @@ impl KubernetesRenderConfig {
                 None
             },
             runtime_profile: runtime_spec.profile.clone(),
+            standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Filesystem,
             docker_mode: runtime_spec.docker_mode.clone(),
             credential_runtime: self.credential_runtime.clone(),
             workspace_binding_url: self.workspace_binding_url.clone(),

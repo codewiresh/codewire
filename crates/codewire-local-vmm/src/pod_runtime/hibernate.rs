@@ -866,6 +866,7 @@ mod tests {
             restore_generation: Some(5),
             runtime_image_digest: runtime_digest.map(str::to_owned),
             oci_pull_only: false,
+            workspace_block_device: None,
         }
     }
 

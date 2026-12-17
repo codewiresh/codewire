@@ -863,6 +863,7 @@ fn snapshot_settings(digest: Option<&str>) -> PodSettings {
         restore_generation: None,
         runtime_image_digest: digest.map(str::to_owned),
         oci_pull_only: false,
+        workspace_block_device: None,
     }
 }
 

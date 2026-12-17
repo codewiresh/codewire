@@ -30,6 +30,7 @@ fn sample_settings(runtime_digest: Option<&str>) -> PodSettings {
         restore_generation: Some(3),
         runtime_image_digest: runtime_digest.map(str::to_owned),
         oci_pull_only: false,
+        workspace_block_device: None,
     }
 }
 

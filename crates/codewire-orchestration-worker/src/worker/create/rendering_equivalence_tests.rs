@@ -213,6 +213,7 @@ fn before_shape_template_opts(
             None
         },
         runtime_profile: runtime_spec.profile.clone(),
+        standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Filesystem,
         docker_mode: runtime_spec.docker_mode.clone(),
         credential_runtime: cfg.credential_runtime.clone(),
         workspace_binding_url,

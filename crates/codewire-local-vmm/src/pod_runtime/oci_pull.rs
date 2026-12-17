@@ -214,6 +214,7 @@ mod tests {
             restore_generation: None,
             runtime_image_digest: None,
             oci_pull_only: pull_only,
+            workspace_block_device: None,
         }
     }
 

@@ -225,6 +225,10 @@ pub struct CreateVmRequest {
     /// ext4 disk (`state.raw` only; no separate `root.raw` or `docker.raw`)
     /// (#7265). Must be `false` for all local VMs and legacy 3-disk Pods.
     pub unified_disk: bool,
+    /// Optional raw Block PVC device path (e.g. `/dev/codewire-workspace`)
+    /// attached directly as `CWSTATE1` with `direct=on,sparse=off` in unified
+    /// single-disk layout (#8023).
+    pub state_disk_block_device: Option<PathBuf>,
     pub vcpus: u8,
     pub memory_mib: u32,
     pub setup: Option<SetupBinding>,
@@ -445,9 +449,13 @@ impl CloudHypervisorRunner {
 
         #[cfg(target_os = "linux")]
         let config = if request.unified_disk {
+            let state_disk_path = request
+                .state_disk_block_device
+                .clone()
+                .unwrap_or_else(|| paths.state_disk.clone());
             CloudHypervisorConfig::new_unified(
                 &self.artifacts,
-                paths.state_disk.clone(),
+                state_disk_path,
                 request.root_generation.clone(),
                 paths.seed_disk.clone(),
                 setup_disk.as_ref().map(|setup| setup.path.clone()),
@@ -460,6 +468,7 @@ impl CloudHypervisorRunner {
                 request.vcpus,
                 request.memory_mib,
             )?
+            .with_state_disk_is_block(request.state_disk_block_device.is_some())?
         } else {
             let root_disk_path = root_disk_path.ok_or(RunnerError::MissingPreformattedRootDisk)?;
             match &setup_disk {
@@ -645,6 +654,13 @@ impl CloudHypervisorRunner {
         #[cfg(target_os = "linux")]
         preflight()?;
         self.artifacts.revalidate()?;
+        #[cfg(target_os = "linux")]
+        if let Some(device_path) = &prepared.request.state_disk_block_device {
+            prepared.state_disk.revalidate_block_device(device_path)?;
+        } else {
+            prepared.state_disk.revalidate(&prepared.paths.state_disk)?;
+        }
+        #[cfg(not(target_os = "linux"))]
         prepared.state_disk.revalidate(&prepared.paths.state_disk)?;
         if let Some(docker_disk) = &prepared.docker_disk {
             docker_disk.revalidate(&prepared.paths.docker_disk)?;
@@ -4909,6 +4925,7 @@ mod tests {
             root_generation: "a".repeat(64),
             root_disk_bytes: MINIMUM_ROOT_DISK_BYTES,
             unified_disk: false,
+            state_disk_block_device: None,
             vcpus,
             memory_mib,
             setup: None,

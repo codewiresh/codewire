@@ -36,7 +36,7 @@ use crate::setup_pack::{
     CustomDiskSetupRequest, PublishedSetupRequest, ensure_custom_disk_setup_pack,
     ensure_published_setup_pack,
 };
-use crate::workspace::ensure_empty_state_disk;
+use crate::workspace::{ensure_block_state_disk, ensure_empty_state_disk};
 use crate::{CloudHypervisorRunner, CreateVmRequest, RunnerConfig, RunnerError};
 
 mod api_proxy;
@@ -47,6 +47,7 @@ mod guest_log;
 mod hibernate;
 mod hosted;
 mod oci_pull;
+pub mod ram_blob;
 mod settings;
 mod snapshot_checkpoint;
 mod suspend;
@@ -598,25 +599,27 @@ pub async fn run_with_tailnet(
     }
 
     let phase = std::time::Instant::now();
-    admit_vm_state(&engine_root, settings.vm_state)?;
-    let volume = rustix::fs::statvfs(&engine_root).map_err(io::Error::from)?;
-    disks_fit(settings, volume.f_blocks.saturating_mul(volume.f_frsize))?;
-    let disk_layout = detect_hosted_disk_layout(&engine_root, POD_VM_ID)?;
-    match disk_layout {
-        HostedVolumeLayout::Unified => {
-            runner
-                .grow_hosted_disks(POD_VM_ID, settings.unified_disk_bytes(), None, None)
-                .await?;
-        }
-        HostedVolumeLayout::Legacy => {
-            runner
-                .grow_hosted_disks(
-                    POD_VM_ID,
-                    settings.state_disk_bytes,
-                    settings.docker_disk_bytes,
-                    Some((&storage_generation, settings.root_disk_bytes)),
-                )
-                .await?;
+    if settings.workspace_block_device.is_none() {
+        admit_vm_state(&engine_root, settings.vm_state)?;
+        let volume = rustix::fs::statvfs(&engine_root).map_err(io::Error::from)?;
+        disks_fit(settings, volume.f_blocks.saturating_mul(volume.f_frsize))?;
+        let disk_layout = detect_hosted_disk_layout(&engine_root, POD_VM_ID)?;
+        match disk_layout {
+            HostedVolumeLayout::Unified => {
+                runner
+                    .grow_hosted_disks(POD_VM_ID, settings.unified_disk_bytes(), None, None)
+                    .await?;
+            }
+            HostedVolumeLayout::Legacy => {
+                runner
+                    .grow_hosted_disks(
+                        POD_VM_ID,
+                        settings.state_disk_bytes,
+                        settings.docker_disk_bytes,
+                        Some((&storage_generation, settings.root_disk_bytes)),
+                    )
+                    .await?;
+            }
         }
     }
     let request = boot_request(
@@ -918,41 +921,71 @@ fn boot_request(
     checkpoint: Option<crate::runner::RestoreBoot>,
     host_tailnet_enabled: bool,
 ) -> Result<CreateVmRequest, PodRuntimeError> {
-    admit_vm_state(engine_root, settings.vm_state)?;
-    // The disks are sparse files on the sandbox's volume, so their sizes must
-    // fit it, or the guest could fill the volume under them.
-    let volume = rustix::fs::statvfs(engine_root).map_err(io::Error::from)?;
-    disks_fit(settings, volume.f_blocks.saturating_mul(volume.f_frsize))?;
-    let disk_layout = detect_hosted_disk_layout(engine_root, POD_VM_ID)?;
     let storage_generation = storage_generation_for_image(image)?;
-    let (state_disk_bytes, root_disk_bytes, root_created) = match disk_layout {
-        HostedVolumeLayout::Unified => {
-            let unified_bytes = settings.unified_disk_bytes();
-            ensure_empty_state_disk(engine_root, POD_VM_ID, unified_bytes)?;
-            let created =
-                ensure_unified_root_generation(engine_root, POD_VM_ID, &storage_generation)?;
-            (unified_bytes, 0, created)
-        }
-        HostedVolumeLayout::Legacy => {
-            ensure_empty_state_disk(engine_root, POD_VM_ID, settings.state_disk_bytes)?;
-            if let Some(bytes) = settings.docker_disk_bytes {
-                crate::workspace::ensure_docker_data_disk(engine_root, POD_VM_ID, bytes)?;
-            }
-            // The root disk is named by the build it sits on, so a new image build
-            // starts a new root over it.
-            let root = ensure_empty_root_generation(
+    let (disk_layout, state_disk_bytes, root_disk_bytes, root_created, docker_disk_bytes) =
+        if let Some(block_device) = &settings.workspace_block_device {
+            let device_bytes = ensure_block_state_disk(
                 engine_root,
                 POD_VM_ID,
-                &storage_generation,
-                settings.root_disk_bytes,
-            )?;
-            (
-                settings.state_disk_bytes,
-                settings.root_disk_bytes,
-                root.created,
+                block_device,
+                settings.vm_state == VmState::Existing,
             )
-        }
-    };
+            .map_err(|err| match err {
+                crate::workspace::WorkspaceError::State(crate::state::StateError::InvalidExt4(
+                    _,
+                )) if settings.vm_state == VmState::Existing => PodRuntimeError::StateDiskMissing,
+                other => PodRuntimeError::Workspace(other),
+            })?;
+            let aligned_bytes = (device_bytes / (1024 * 1024)) * (1024 * 1024);
+            let created = settings.vm_state == VmState::New
+                && ensure_unified_root_generation(engine_root, POD_VM_ID, &storage_generation)?;
+            (HostedVolumeLayout::Unified, aligned_bytes, 0, created, None)
+        } else {
+            admit_vm_state(engine_root, settings.vm_state)?;
+            // The disks are sparse files on the sandbox's volume, so their sizes must
+            // fit it, or the guest could fill the volume under them.
+            let volume = rustix::fs::statvfs(engine_root).map_err(io::Error::from)?;
+            disks_fit(settings, volume.f_blocks.saturating_mul(volume.f_frsize))?;
+            let disk_layout = detect_hosted_disk_layout(engine_root, POD_VM_ID)?;
+            let (state_bytes, root_bytes, created) = match disk_layout {
+                HostedVolumeLayout::Unified => {
+                    let unified_bytes = settings.unified_disk_bytes();
+                    ensure_empty_state_disk(engine_root, POD_VM_ID, unified_bytes)?;
+                    let created = ensure_unified_root_generation(
+                        engine_root,
+                        POD_VM_ID,
+                        &storage_generation,
+                    )?;
+                    (unified_bytes, 0, created)
+                }
+                HostedVolumeLayout::Legacy => {
+                    ensure_empty_state_disk(engine_root, POD_VM_ID, settings.state_disk_bytes)?;
+                    if let Some(bytes) = settings.docker_disk_bytes {
+                        crate::workspace::ensure_docker_data_disk(engine_root, POD_VM_ID, bytes)?;
+                    }
+                    // The root disk is named by the build it sits on, so a new image build
+                    // starts a new root over it.
+                    let root = ensure_empty_root_generation(
+                        engine_root,
+                        POD_VM_ID,
+                        &storage_generation,
+                        settings.root_disk_bytes,
+                    )?;
+                    (
+                        settings.state_disk_bytes,
+                        settings.root_disk_bytes,
+                        root.created,
+                    )
+                }
+            };
+            (
+                disk_layout,
+                state_bytes,
+                root_bytes,
+                created,
+                settings.docker_disk_bytes,
+            )
+        };
     let setup = if root_created && checkpoint.is_none() {
         let pack = match image {
             AdmittedImage::Published {
@@ -1008,10 +1041,11 @@ fn boot_request(
         vsock_cid: vsock_cid(POD_VM_ID),
         daemon_vsock_port: DAEMON_VSOCK_PORT,
         state_disk_bytes,
-        docker_disk_bytes: settings.docker_disk_bytes,
+        docker_disk_bytes,
         root_generation: storage_generation,
         root_disk_bytes,
         unified_disk: disk_layout.is_unified(),
+        state_disk_block_device: settings.workspace_block_device.clone(),
         vcpus: settings.vcpus,
         memory_mib: settings.memory_mib,
         setup,

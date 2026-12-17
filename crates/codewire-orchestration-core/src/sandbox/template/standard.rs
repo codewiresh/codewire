@@ -16,9 +16,11 @@ use codewire_daemon_proto::{
     POD_RUNTIME_PLATFORM_PEERS_ENV, POD_RUNTIME_RESTORE_GENERATION_ENV,
     POD_RUNTIME_ROOT_DISK_MIB_ENV, POD_RUNTIME_STATE_DISK_MIB_ENV, POD_RUNTIME_STATE_MOUNT_PATH,
     POD_RUNTIME_UDP_PEERS_ENV, POD_RUNTIME_VCPUS_ENV, POD_RUNTIME_VM_STATE_ENV,
-    POD_RUNTIME_VM_STATE_EXISTING, POD_RUNTIME_VM_STATE_NEW, POD_RUNTIME_WORKSPACE_IMAGE_ENV,
-    POD_RUNTIME_WORKSPACE_INIT_AUTO, POD_RUNTIME_WORKSPACE_INIT_ENV,
-    POD_RUNTIME_WORKSPACE_INIT_IMAGE, POD_RUNTIME_WORKSPACE_INIT_SYSTEMD, PREWARM_BROWSER_ENV,
+    POD_RUNTIME_VM_STATE_EXISTING, POD_RUNTIME_VM_STATE_NEW,
+    POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV, POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH,
+    POD_RUNTIME_WORKSPACE_IMAGE_ENV, POD_RUNTIME_WORKSPACE_INIT_AUTO,
+    POD_RUNTIME_WORKSPACE_INIT_ENV, POD_RUNTIME_WORKSPACE_INIT_IMAGE,
+    POD_RUNTIME_WORKSPACE_INIT_SYSTEMD, PREWARM_BROWSER_ENV,
 };
 
 use crate::sandbox::runtime_config::{SANDBOX_RUNTIME_CONFIG_JSON_ENV, WorkspaceDiskConfig};
@@ -26,6 +28,7 @@ use crate::sandbox::runtime_images::{RuntimeImages, SystemdWorkspaceImage};
 
 use super::runtime_policy::{
     RUNTIME_CLASS_STANDARD, STANDARD_VMM_CPU_MILLICORES, STANDARD_VMM_MEMORY_MIB,
+    StandardStorageLayout,
 };
 use super::workspace::{
     apply_pod_runtime_ready_probes, apply_pod_runtime_ready_probes_with_timeout,
@@ -65,6 +68,10 @@ pub(crate) const KVM_DEVICE_RESOURCE: &str = "codewire.sh/kvm";
 /// teardown margin).
 pub const TERMINATION_GRACE_SECONDS: i64 = 360;
 pub(super) const IMAGE_DISK_VOLUME: &str = "image-disk";
+/// Ephemeral in-memory host directory mounted at `/state` for VMM sockets and
+/// setup packs in `standard` raw Block Pods (#8023). Persistent guest state
+/// lives exclusively on the raw Block PVC at `/dev/codewire-workspace`.
+pub(super) const STANDARD_RUNTIME_STATE_VOLUME: &str = "runtime-state";
 /// The share of the Sandbox's volume its filesystem keeps for itself, which
 /// the VM process cannot use: it is not root, so ext4's reserved blocks are
 /// not its. The disks are sparse files of the rest, so the guest can never
@@ -619,11 +626,17 @@ pub fn workspace_pvc_target_gib_for_image_source(
 /// `disk_gib` or guest sparse disk budgets (#7157).
 pub(super) fn workspace_claim_gib(opts: &TemplateOpts, runtime_profile: &str) -> i64 {
     let base = if runtime_profile == super::RUNTIME_PROFILE_STANDARD {
-        let oci_pull = opts
-            .standard_runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.uses_oci_pull(&opts.image));
-        standard_pvc_gib_for_image_source(opts.disk_gib, opts.memory_mib, oci_pull)
+        if opts.standard_storage_layout == StandardStorageLayout::Block {
+            // Raw Block standard Sandboxes store hibernate/checkpoint RAM blobs
+            // off-disk in encrypted R2, eliminating memory-headroom PVC bloat.
+            opts.disk_gib
+        } else {
+            let oci_pull = opts
+                .standard_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.uses_oci_pull(&opts.image));
+            standard_pvc_gib_for_image_source(opts.disk_gib, opts.memory_mib, oci_pull)
+        }
     } else {
         opts.disk_gib
     };
@@ -916,6 +929,10 @@ pub(super) fn validate(opts: &TemplateOpts) -> anyhow::Result<()> {
     };
     if matches!(runtime.image_mode(&opts.image), StandardImageMode::OciPull) {
         anyhow::ensure!(
+            opts.standard_storage_layout != StandardStorageLayout::Block,
+            "standard raw Block storage layout requires a published workspace image disk; oci-pull is not supported"
+        );
+        anyhow::ensure!(
             !opts
                 .name
                 .starts_with(crate::sandbox::warm_pool::WARM_POOL_NAME_PREFIX),
@@ -925,6 +942,12 @@ pub(super) fn validate(opts: &TemplateOpts) -> anyhow::Result<()> {
             is_valid_oci_pull_image_ref(&opts.image),
             "standard oci-pull workspace image {:?} is not a valid bounded OCI image reference",
             opts.image
+        );
+    }
+    if opts.standard_storage_layout == StandardStorageLayout::Block {
+        anyhow::ensure!(
+            !opts.workspace_storage_class.trim().is_empty(),
+            "standard raw Block storage layout requires a non-empty workspace StorageClass"
         );
     }
     validate_sizing(opts.cpu_millicores, opts.memory_mib, opts.disk_gib)?;
@@ -978,8 +1001,14 @@ pub(super) fn pod_spec(
         opts.cpu_sharing,
     );
     let image_mode = runtime.image_mode(&opts.image);
+    let block_layout = opts.standard_storage_layout == StandardStorageLayout::Block;
+    let state_volume_name = if block_layout {
+        STANDARD_RUNTIME_STATE_VOLUME
+    } else {
+        "workspace"
+    };
     let mut volume_mounts =
-        vec![json!({ "name": "workspace", "mountPath": POD_RUNTIME_STATE_MOUNT_PATH })];
+        vec![json!({ "name": state_volume_name, "mountPath": POD_RUNTIME_STATE_MOUNT_PATH })];
     if matches!(image_mode, StandardImageMode::ImageDisk(_)) {
         volume_mounts.push(json!({
             "name": IMAGE_DISK_VOLUME,
@@ -1016,12 +1045,26 @@ pub(super) fn pod_spec(
         },
         "volumeMounts": volume_mounts,
     });
+    if block_layout {
+        ws["volumeDevices"] = json!([
+            {
+                "name": "workspace",
+                "devicePath": POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH,
+            },
+        ]);
+    }
     let mut volumes = match image_mode {
         StandardImageMode::ImageDisk(disk) => {
             vec![disk.image_disk_volume(), run_volume(), tmp_volume()]
         }
         StandardImageMode::OciPull => vec![run_volume(), tmp_volume()],
     };
+    if block_layout {
+        volumes.push(json!({
+            "name": STANDARD_RUNTIME_STATE_VOLUME,
+            "emptyDir": { "medium": "Memory", "sizeLimit": "64Mi" },
+        }));
+    }
     identity::mount_identity(opts, &mut ws, &mut volumes, hosted_egress::mount_identity);
     ws["env"]
         .as_array_mut()
@@ -1161,6 +1204,12 @@ fn settings(
     }
     if let Some(generation) = opts.vm_restore_generation.filter(|&g| g > 0) {
         entries.push((POD_RUNTIME_RESTORE_GENERATION_ENV, generation.to_string()));
+    }
+    if opts.standard_storage_layout == StandardStorageLayout::Block {
+        entries.push((
+            POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV,
+            POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH.to_owned(),
+        ));
     }
     if opts.prewarm_browser {
         entries.push((PREWARM_BROWSER_ENV, "true".to_owned()));
