@@ -564,12 +564,10 @@ fn admin_accounts_template_escapes_access_request_fields() {
     assert!(!body.contains("<unsafe@example.test>"));
     assert!(!body.contains("</td><script>"));
     assert!(body.contains("&lt;script&gt;") || body.contains("&#60;script&#62;"));
-    // Admins see each linked identity: provider, login, subject and when.
-    assert!(body.contains("<th scope=\"col\">Sign-in providers</th>"));
-    assert!(body.contains("<li><strong>GitHub</strong><span class=\"cw-access-email\">"));
-    assert!(body.contains(
-        "<code>583231</code> · linked <time datetime=\"2026-11-12T09:30:00\">Nov 12, 2026</time>"
-    ));
+    // Admins see each linked identity: provider, login, subject tooltip and when.
+    assert!(body.contains("<th scope=\"col\">Status</th>"));
+    assert!(body.contains("title=\"583231\">GitHub"));
+    assert!(body.contains("linked <time datetime=\"2026-11-12T09:30:00\">Nov 12, 2026</time>"));
     assert!(body.contains("<time datetime=\"2026-09-08T12:00:00\">Sep 8, 2026</time>"));
 }
 
@@ -757,10 +755,10 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         1
     );
     assert!(body.contains(
-        "<span class=\"cw-status cw-status--quiet\" data-tone=\"warning\">Unverified</span> <span class=\"cw-status cw-status--quiet\" data-tone=\"danger\">Bounced</span><form"
+        "<span class=\"cw-status cw-status--quiet\" data-tone=\"warning\">Unverified</span> <span class=\"cw-status cw-status--quiet\" data-tone=\"danger\">Bounced</span>"
     ));
     assert!(body.contains(
-        "<span class=\"cw-status cw-status--quiet\" data-tone=\"warning\">Unverified</span><form class=\"cw-access-resend\" method=\"post\" action=\"/admin/accounts/_actions/resend-verification\"><input type=\"hidden\" name=\"_csrf\" value=\"csrf-marker\"><input type=\"hidden\" name=\"user_id\" value=\"user-waiting\"><button class=\"cw-text-action\" type=\"submit\">Resend verification email</button></form>"
+        "<form method=\"post\" action=\"/admin/accounts/_actions/resend-verification\"><input type=\"hidden\" name=\"_csrf\" value=\"csrf-marker\"><input type=\"hidden\" name=\"user_id\" value=\"user-waiting\"><button class=\"cw-menu-item\" type=\"submit\">Resend verification email</button></form>"
     ));
 }
 
@@ -869,9 +867,12 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         "<button class=\"cw-button cw-danger-button\" type=\"submit\" form=\"account-1-suspend-form\">Suspend account</button>"
     ));
 
-    // The suspended account says so and offers Unsuspend, not Enable.
+    // The suspended account says so and offers Unsuspend inside its trailing actions menu, not Enable.
     assert!(body.contains(
-        "<span class=\"cw-status cw-status--quiet\" data-tone=\"danger\">Suspended</span><button class=\"cw-text-action\" type=\"button\" data-dialog-open=\"account-2-unsuspend\""
+        "<span class=\"cw-status cw-status--quiet\" data-tone=\"danger\">Suspended</span>"
+    ));
+    assert!(body.contains(
+        "<button class=\"cw-menu-item\" type=\"button\" data-dialog-open=\"account-2-unsuspend\""
     ));
     assert_eq!(
         body.matches("action=\"/admin/accounts/_actions/unsuspend\"")

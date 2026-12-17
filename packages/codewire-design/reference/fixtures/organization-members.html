@@ -35,11 +35,26 @@
           <div class="cw-list-row">
             <div class="cw-person"><span class="cw-avatar" aria-hidden="true">S</span><div class="cw-person-copy"><strong>Synthetic Walk Member</strong><span>success+codewire-dev-personal-walk@simulator.amazonses.com</span><div class="cw-person-assignments"><span class="cw-badge">Viewer</span></div></div></div>
             <div class="cw-row-actions">
-              <form class="cw-inline-form" method="post" action="#role">
-                <input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="user_id" value="member-2">
-                <label class="cw-label" for="role-member-2">Role</label><select class="cw-select cw-select--small" id="role-member-2" name="role"><option value="member" selected>Member</option><option value="admin">Admin</option></select><button class="cw-button cw-button--outline cw-button--small" type="submit">Save</button>
-              </form>
-              <form method="post" action="#remove"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="user_id" value="member-2"><button class="cw-text-action cw-text-action--danger" type="submit" aria-label="Remove Synthetic Walk Member">Remove</button></form>
+              <span class="cw-badge">Member</span>
+              <details class="cw-menu">
+                <summary class="cw-icon-button" aria-label="Actions for Synthetic Walk Member">•••</summary>
+                <div class="cw-menu-panel cw-menu-panel--end">
+                  <ul>
+                    <li><button class="cw-menu-item" type="button" data-dialog-open="member-role-member-2" aria-haspopup="dialog" aria-controls="member-role-member-2">Change role</button></li>
+                    <li><form method="post" action="#remove"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="user_id" value="member-2"><button class="cw-menu-item cw-menu-danger" type="submit" aria-label="Remove Synthetic Walk Member">Remove</button></form></li>
+                  </ul>
+                </div>
+              </details>
+              <dialog class="cw-dialog cw-org-dialog" data-dialog id="member-role-member-2" aria-labelledby="member-role-title-member-2">
+                <header class="cw-dialog-header"><h2 id="member-role-title-member-2">Change role for Synthetic Walk Member</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></header>
+                <form method="post" action="#role">
+                  <input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="user_id" value="member-2">
+                  <div class="cw-dialog-body cw-org-form">
+                    <div class="cw-field"><label class="cw-label" for="role-member-2">Role</label><select class="cw-select" id="role-member-2" name="role"><option value="member" selected>Member</option><option value="admin">Admin</option></select></div>
+                  </div>
+                  <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button><button class="cw-button" type="submit">Save</button></footer>
+                </form>
+              </dialog>
             </div>
           </div>
         </div>

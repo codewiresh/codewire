@@ -69,7 +69,7 @@
     <li><a class="cw-nav-link" href="/docs"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-book"/></svg><span>{{ view.i18n.t("nav.docs") }}</span></a></li>
   </ul>
   <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
-    <a class="cw-mobile-dock-item" href="{{ view.settings_url }}" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg></a>
+    <a class="cw-mobile-dock-item" href="{{ view.settings_url }}" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg></a>
     <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-search"/></svg></button>
     <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
   </div>
@@ -79,7 +79,7 @@
       <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">{{ view.user_initial() }}</span><span class="cw-account-name">{{ view.user_name }}</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevrons-up-down"/></svg></summary>
       <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
         <p class="cw-user-menu-identity">{{ view.user_name }}</p>
-        <a class="cw-menu-item" href="{{ view.settings_url }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg><span>{{ view.i18n.t("nav.settings") }}</span></a>
+        <a class="cw-menu-item" href="{{ view.settings_url }}" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg><span>{{ view.i18n.t("nav.settings") }}</span></a>
         {% if view.is_admin %}<a class="cw-menu-item" href="/admin/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-shield"/></svg><span>{{ view.i18n.t("common.admin") }}</span></a>{% endif %}
         <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-moon"/></svg><span>{{ view.i18n.t("common.theme") }}</span><span class="cw-menu-meta" data-theme-value>{{ view.i18n.t("common.theme.system") }}</span></button>
         <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ view.csrf_token }}"><input type="hidden" name="locale" value="{{ view.i18n.next_locale_code() }}"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>{{ view.i18n.t("common.language") }}</span><span class="cw-menu-meta">{{ view.i18n.native_name() }}</span></button></form>
@@ -105,9 +105,9 @@
         <li><a href="/{{ view.selected_organization_slug }}/secrets/organization/" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
         {% for sandbox in view.sandboxes %}<li><a href="/{{ view.selected_organization_slug }}/{{ sandbox.id }}/" data-search-item data-search-text="sandbox {{ sandbox.name }} {{ sandbox.id }} {{ sandbox.state }}">Sandbox · {{ sandbox.name }}</a></li>{% endfor %}
         {% endif %}
-        <li><a href="{{ view.settings_url }}" data-search-item data-search-text="settings account security sessions">Settings</a></li>
-        <li><a href="/settings/" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
-        <li><a href="/settings/credentials/" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+        <li><a href="{{ view.settings_url }}" data-settings-modal-trigger data-search-item data-search-text="settings account security sessions">Settings</a></li>
+        <li><a href="/settings/" data-settings-modal-trigger data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+        <li><a href="/settings/credentials/" data-settings-modal-trigger data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
         <li><a href="/settings/secrets/" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
         {% if view.is_admin %}
         <li><a href="/admin/" data-search-item data-search-text="admin platform overview stats usage">Admin · Overview</a></li>

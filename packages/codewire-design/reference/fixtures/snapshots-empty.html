@@ -70,7 +70,7 @@
         <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a></li>
       </ul>
       <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
-        <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+        <a class="cw-mobile-dock-item" href="settings-account.html" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
         <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
         <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
       </div>
@@ -80,7 +80,7 @@
           <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">E</span><span class="cw-account-name">Example user</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
           <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
             <p class="cw-user-menu-identity">Example user</p>
-            <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+            <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
             <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
             <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
             <hr class="cw-menu-separator">
@@ -99,9 +99,9 @@
             <li><a href="/example-org/networks/" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
             <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
             <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
-            <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
-            <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
-            <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+            <li><a href="settings-account.html" data-settings-modal-trigger data-search-item data-search-text="settings account security sessions">Settings</a></li>
+            <li><a href="settings-account.html" data-settings-modal-trigger data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+            <li><a href="settings-credentials.html" data-settings-modal-trigger data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
             <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
           </ul>
           <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
@@ -168,7 +168,7 @@
         <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a></li>
       </ul>
       <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
-        <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+        <a class="cw-mobile-dock-item" href="settings-account.html" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
         <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
         <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
       </div>
@@ -178,7 +178,7 @@
           <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">E</span><span class="cw-account-name">Example user</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
           <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
             <p class="cw-user-menu-identity">Example user</p>
-            <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+            <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
             <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
             <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
             <hr class="cw-menu-separator">
@@ -197,9 +197,9 @@
             <li><a href="/example-org/networks/" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
             <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
             <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
-            <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
-            <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
-            <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+            <li><a href="settings-account.html" data-settings-modal-trigger data-search-item data-search-text="settings account security sessions">Settings</a></li>
+            <li><a href="settings-account.html" data-settings-modal-trigger data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+            <li><a href="settings-credentials.html" data-settings-modal-trigger data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
             <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
           </ul>
           <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>

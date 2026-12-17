@@ -30,6 +30,14 @@ UI iteration checkpoint, which gates landing. Do not restate these elsewhere.
 - Keep production templates and editable `packages/codewire-design` fixtures
   on the same tokens, components and route CSS. A fidelity change is incomplete
   when only the fixture or only the production template changes.
+- Never style headers, section labels, menu headings or table headers in all
+  caps (`text-transform: uppercase`). Use natural sentence case throughout the
+  dashboard and settings modal.
+- Reduce boxes-in-boxes: render sections and repeated rows flat on `--bg-base`
+  with `.cw-section`, `.cw-row-list`, hairline `--border-subtle` dividers and
+  `.cw-table-shell--plain`, rather than wrapping groups in extra bordered cards.
+  Inside the Settings modal, render sub-flows as secondary screens with
+  `.cw-back-link` instead of stacking a modal `<dialog>` on top of the modal.
 - Keep user-visible copy updated across every supported language (`en`, `ja`,
   `zh-CN`) in the same commit. Never add or change user-facing copy in English
   only (section 11).

@@ -272,15 +272,16 @@ async fn the_accounts_list_offers_delete_except_for_you_and_other_admins() {
     assert!(!page.body.contains(&delete_link(DELETING)));
     assert!(
         page.body
-            .contains("<span class=\"cw-muted\">Deleting</span>")
+            .contains("<span class=\"cw-access-email\">Deleting</span>")
+    );
+    assert!(
+        page.body.contains(
+            "<span class=\"cw-access-email\">Your account. Delete it in Settings.</span>"
+        )
     );
     assert!(
         page.body
-            .contains("<span class=\"cw-muted\">Your account. Delete it in Settings.</span>")
-    );
-    assert!(
-        page.body
-            .contains("<span class=\"cw-muted\">An admin. Demote them first.</span>")
+            .contains("<span class=\"cw-access-email\">An admin. Demote them first.</span>")
     );
 
     let started = get(

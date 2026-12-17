@@ -445,3 +445,76 @@ test("Members draws no content boxes and truncates long email addresses without 
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
 });
+
+test("settings modal opens via global shortcut, uses secondary screens, and avoids all-caps headers", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.route("**/settings/**", async (route) => {
+    const res = await route.fetch({ url: `${origin}/reference/fixtures/settings-credentials.html` });
+    await route.fulfill({ response: res });
+  });
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+
+  // No all-caps headers on section labels or menu headings.
+  const uppercaseHeaders = await page.evaluate(() =>
+    [...document.querySelectorAll(".cw-section-label, .cw-menu-heading")]
+      .filter((el) => getComputedStyle(el).textTransform === "uppercase")
+      .map((el) => el.textContent?.trim()),
+  );
+  expect(uppercaseHeaders).toEqual([]);
+
+  // Global Super/Cmd/Ctrl+Shift+, shortcut opens the Settings modal.
+  await page.keyboard.press("Control+Shift+,");
+  const modal = page.locator("dialog[data-settings-modal]");
+  await expect(modal).toBeVisible();
+  await expect(modal.locator(".cw-settings-modal-header h2")).toHaveText("Settings");
+  await expect(modal.locator(".cw-settings-modal-body > .cw-context-nav .cw-nav-link svg.cw-icon").first()).toBeVisible();
+
+  // Clicking Add credential opens a secondary screen inside the modal (no nested modal-in-modal).
+  await modal.getByRole("button", { name: "Add credential" }).click();
+  await expect(modal.locator("[data-settings-secondary-screen='add-credential']")).toBeVisible();
+  await expect(page.locator("dialog:modal")).toHaveCount(1);
+  await modal.locator("[data-settings-secondary-back]").click();
+  await expect(modal.locator("[data-settings-secondary-screen]")).toHaveCount(0);
+
+  await page.keyboard.press("Escape");
+  await expect(modal).toBeHidden();
+});
+
+test("settings modal secondary screen preserves wrapping form and hidden inputs on submit", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const membersRes = await page.request.get(`${origin}/reference/fixtures/organization-members.html`);
+  const membersHtml = (await membersRes.text()).replace('action="#role"', 'action="/example-org/members/_actions/role"');
+  const submitted: { url: string; body: string }[] = [];
+  await page.route("**/example-org/members/_actions/role", async (route) => {
+    const entry = { url: route.request().url(), body: route.request().postData() || "" };
+    await route.fulfill({ status: 200, contentType: "text/html", body: membersHtml });
+    submitted.push(entry);
+  });
+  await page.route("**/settings/**", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: membersHtml });
+  });
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+
+  await page.keyboard.press("Control+Shift+,");
+  const modal = page.locator("dialog[data-settings-modal]");
+  await expect(modal).toBeVisible();
+
+  // Open Change role from the trailing '...' menu -> renders as secondary screen with intact <form>.
+  await modal.getByLabel("Actions for Synthetic Walk Member").click();
+  await modal.getByRole("button", { name: "Change role" }).click();
+  const screen = modal.locator("[data-settings-secondary-screen='member-role-member-2']");
+  await expect(screen).toBeVisible();
+  await expect(screen.locator("form input[name='_csrf']")).toHaveValue("design-fixture-only");
+  await expect(screen.locator("form input[name='user_id']")).toHaveValue("member-2");
+  await screen.locator("form select[name='role']").selectOption("admin");
+
+  await screen.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => submitted.length).toBe(1);
+  await expect(modal.locator("[data-settings-secondary-screen]")).toHaveCount(0);
+  const params = new URLSearchParams(submitted[0].body);
+  expect(params.get("_csrf")).toBe("design-fixture-only");
+  expect(params.get("user_id")).toBe("member-2");
+  expect(params.get("role")).toBe("admin");
+});

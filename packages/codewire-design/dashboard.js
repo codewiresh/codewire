@@ -5434,3 +5434,505 @@ if (app) {
     }
   });
 })();
+
+// Settings modal: Anthropic-style centered dialog with unified top bar, icon rail,
+// secondary screens (no modal-inside-modal), and global Super/Cmd/Ctrl+Shift+, shortcut.
+(() => {
+  const app = document.querySelector("[data-dashboard-app]");
+  if (!app) return;
+
+  const MODAL_SHEETS = [
+    "/assets/codewire/routes/settings-v1.css",
+    "/assets/codewire/routes/organizations-v1.css",
+    "/assets/codewire/routes/billing-admin-v1.css",
+  ];
+  const FULL_NAV_ACTION_RE = /\/_actions\/(sign-out|delete-account|sign-in-methods\/connect|github\/(authorize|install)|(gmail|slack|notion)\/start|portal|switch-plan|accept)(\/|$|\?)/;
+  const SETTINGS_URL_RE = /^\/(settings(\/.*)?|[^/]+\/(members|billing|api-keys|presets|secrets|network-policies|tailscale)(\/.*)?)$/;
+  const EXCLUDED_RAIL_RE = /^\/(admin(\/|$)|[^/]+\/(snapshots\/)?$)/;
+  const ICON_SPRITE = "/assets/codewire/icons-v2.svg";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  let modal = null;
+  let railSlot = null;
+  let paneSlot = null;
+  let liveRegion = null;
+  let openerEl = null;
+  let activeController = null;
+  let loadSeq = 0;
+  let currentUrl = "";
+  let returnUrl = "";
+  let pushedHistory = false;
+  let secondaryStack = [];
+  let rootPaneNodes = null;
+  let rootPageTitle = "Settings";
+
+  const isSettingsRoute = (href) => {
+    try {
+      const url = new URL(href, window.location.origin);
+      if (url.origin !== window.location.origin) return false;
+      return SETTINGS_URL_RE.test(url.pathname);
+    } catch {
+      return false;
+    }
+  };
+
+  const iconForPath = (pathname) => {
+    if (pathname === "/settings/" || pathname.startsWith("/settings/delete-account")) return "icon-user";
+    if (pathname.startsWith("/settings/credentials")) return "icon-key";
+    if (pathname.startsWith("/settings/api-keys") || pathname.includes("/api-keys/")) return "icon-code";
+    if (pathname.startsWith("/settings/invitations")) return "icon-chat";
+    if (pathname.includes("/members/")) return "icon-users";
+    if (pathname.includes("/billing/")) return "icon-briefcase";
+    if (pathname.includes("/presets/")) return "icon-sliders";
+    if (pathname.includes("/secrets/")) return "icon-lock";
+    if (pathname.includes("/network-policies/")) return "icon-network";
+    if (pathname.includes("/tailscale/")) return "icon-tailscale";
+    return "icon-settings";
+  };
+
+  const createIcon = (symbolId) => {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "cw-icon");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS(SVG_NS, "use");
+    use.setAttribute("href", `${ICON_SPRITE}#${symbolId}`);
+    svg.appendChild(use);
+    return svg;
+  };
+
+  const ensureStylesheets = () => {
+    if (!["http:", "https:"].includes(window.location.protocol)) return;
+    const loaded = new Set(Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map((l) => l.getAttribute("href")));
+    MODAL_SHEETS.forEach((href) => {
+      if (loaded.has(href)) return;
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = href;
+      document.head.appendChild(link);
+    });
+  };
+
+  const ensureModal = () => {
+    if (modal instanceof HTMLDialogElement) return modal;
+    modal = document.createElement("dialog");
+    modal.className = "cw-dialog cw-settings-modal";
+    modal.setAttribute("data-dialog", "");
+    modal.setAttribute("data-settings-modal", "");
+    modal.setAttribute("aria-labelledby", "settings-modal-title");
+
+    const header = document.createElement("header");
+    header.className = "cw-settings-modal-header";
+    const title = document.createElement("h2");
+    title.id = "settings-modal-title";
+    title.textContent = "Settings";
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "cw-icon-button cw-dialog-close";
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close settings");
+    closeBtn.setAttribute("title", "Close (Esc)");
+    closeBtn.setAttribute("data-settings-modal-close", "");
+    closeBtn.appendChild(createIcon("icon-close"));
+    header.append(title, closeBtn);
+
+    const body = document.createElement("div");
+    body.className = "cw-settings-modal-body";
+
+    railSlot = document.createElement("aside");
+    railSlot.className = "cw-context-nav";
+
+    paneSlot = document.createElement("div");
+    paneSlot.className = "cw-settings-modal-pane";
+    paneSlot.setAttribute("data-settings-modal-pane", "");
+    paneSlot.tabIndex = -1;
+
+    liveRegion = document.createElement("p");
+    liveRegion.className = "cw-sr-only";
+    liveRegion.setAttribute("aria-live", "polite");
+
+    body.append(railSlot, paneSlot);
+    modal.append(header, body, liveRegion);
+    document.body.appendChild(modal);
+
+    let backdropPress = false;
+    const outside = (event) => {
+      const b = modal.getBoundingClientRect();
+      return event.target === modal && (event.clientX < b.left || event.clientX > b.right || event.clientY < b.top || event.clientY > b.bottom);
+    };
+    modal.addEventListener("pointerdown", (event) => { backdropPress = outside(event); });
+    modal.addEventListener("click", (event) => {
+      if (backdropPress && outside(event)) closeModal();
+      backdropPress = false;
+    });
+    modal.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      closeModal();
+    });
+    modal.addEventListener("close", () => {
+      if (activeController) { activeController.abort(); activeController = null; }
+      secondaryStack = [];
+      rootPaneNodes = null;
+      if (openerEl instanceof HTMLElement && openerEl.isConnected) {
+        openerEl.focus({ preventScroll: true });
+      }
+      openerEl = null;
+    });
+    return modal;
+  };
+
+  const announce = (text) => {
+    if (liveRegion) liveRegion.textContent = text;
+  };
+
+  const renderLoading = () => {
+    if (!paneSlot) return;
+    paneSlot.setAttribute("aria-busy", "true");
+    paneSlot.replaceChildren();
+    const wrap = document.createElement("div");
+    wrap.className = "cw-settings-modal-loading";
+    const spin = document.createElement("span");
+    spin.className = "cw-spinner";
+    spin.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = "Loading settings…";
+    wrap.append(spin, label);
+    paneSlot.appendChild(wrap);
+  };
+
+  const buildRailFromDoc = (doc) => {
+    const sourceNav = doc.querySelector(".cw-context-nav-links");
+    if (!sourceNav || !railSlot) return;
+    const nav = sourceNav.cloneNode(true);
+    // Remove Admin section and workspace-only links (Sandboxes, Snapshots) from the modal rail.
+    const adminHeading = nav.querySelector("#settings-admin-title");
+    if (adminHeading) {
+      const adminList = adminHeading.nextElementSibling;
+      adminHeading.remove();
+      if (adminList?.tagName === "UL") adminList.remove();
+    }
+    nav.querySelectorAll("a.cw-nav-link").forEach((link) => {
+      const href = link.getAttribute("href") || "";
+      let pathname = href;
+      try { pathname = new URL(href, window.location.origin).pathname; } catch {}
+      if (EXCLUDED_RAIL_RE.test(pathname)) {
+        link.closest("li")?.remove();
+        return;
+      }
+      if (!link.querySelector(".cw-icon")) {
+        const label = document.createElement("span");
+        label.textContent = link.textContent.trim();
+        link.replaceChildren(createIcon(iconForPath(pathname)), label);
+      }
+    });
+    railSlot.replaceChildren(nav);
+  };
+
+  const renderRootPane = (mainNode, pageTitle) => {
+    if (!paneSlot) return;
+    secondaryStack = [];
+    rootPageTitle = pageTitle || "Settings";
+    rootPaneNodes = mainNode;
+    paneSlot.removeAttribute("aria-busy");
+    paneSlot.replaceChildren(mainNode);
+    paneSlot.scrollTop = 0;
+    if (window.htmx?.process) window.htmx.process(paneSlot);
+    document.dispatchEvent(new Event("htmx:afterSettle"));
+    announce(`Showing ${rootPageTitle}`);
+  };
+
+  const renderSecondaryFromDialog = (dialogId) => {
+    if (!paneSlot || !rootPaneNodes) return false;
+    // Stripe Payment Element requires Billing CSP; navigate directly to Billing page.
+    if (dialogId === "add-card-dialog") {
+      const billingUrl = currentUrl.includes("/billing/") ? `${currentUrl.split("?")[0]}?dialog=add-card` : "/settings/";
+      window.location.assign(billingUrl);
+      return true;
+    }
+    const sourceDialog = rootPaneNodes.querySelector(`dialog#${CSS.escape(dialogId)}`)
+      || paneSlot.querySelector(`dialog#${CSS.escape(dialogId)}`);
+    if (!(sourceDialog instanceof HTMLDialogElement)) return false;
+
+    const prevTitle = secondaryStack.length
+      ? secondaryStack[secondaryStack.length - 1].title
+      : rootPageTitle;
+    const screenTitle = sourceDialog.querySelector(".cw-dialog-header h2")?.textContent?.trim() || "Details";
+
+    const screen = document.createElement("div");
+    screen.className = "cw-context-main cw-settings-content cw-credentials-page";
+    screen.setAttribute("data-settings-secondary-screen", dialogId);
+
+    const back = document.createElement("button");
+    back.className = "cw-back-link";
+    back.type = "button";
+    back.setAttribute("data-settings-secondary-back", "");
+    back.appendChild(createIcon("icon-chevron-left"));
+    const backSpan = document.createElement("span");
+    backSpan.textContent = `Back to ${prevTitle}`;
+    back.appendChild(backSpan);
+    screen.appendChild(back);
+
+    const head = document.createElement("header");
+    head.className = "cw-page-header cw-page-header--stacked";
+    const row = document.createElement("div");
+    row.className = "cw-page-header-row";
+    const h1 = document.createElement("h1");
+    h1.className = "cw-page-title";
+    h1.textContent = screenTitle;
+    row.appendChild(h1);
+    head.appendChild(row);
+    screen.appendChild(head);
+
+    const convertDialogActions = (actionsSrc) => {
+      const actions = document.createElement("div");
+      actions.className = "cw-settings-modal-secondary-actions";
+      Array.from(actionsSrc.children).forEach((child) => {
+        const clone = child.cloneNode(true);
+        if (clone.querySelector?.("[data-dialog-close]") || clone.matches?.("[data-dialog-close]")) {
+          const cancelBtn = document.createElement("button");
+          cancelBtn.className = "cw-button cw-button--outline";
+          cancelBtn.type = "button";
+          cancelBtn.textContent = "Cancel";
+          cancelBtn.setAttribute("data-settings-secondary-back", "");
+          actions.appendChild(cancelBtn);
+        } else {
+          actions.appendChild(clone);
+        }
+      });
+      return actions;
+    };
+
+    const appendDialogContent = (sourceContainer, targetContainer) => {
+      Array.from(sourceContainer.children).forEach((child) => {
+        if (child.matches(".cw-dialog-header")) return;
+        if (child.matches(".cw-dialog-body")) {
+          const bodyClone = child.cloneNode(true);
+          while (bodyClone.firstChild) targetContainer.appendChild(bodyClone.firstChild);
+        } else if (child.matches(".cw-dialog-actions")) {
+          targetContainer.appendChild(convertDialogActions(child));
+        } else if (child instanceof HTMLFormElement) {
+          const formClone = child.cloneNode(false);
+          appendDialogContent(child, formClone);
+          targetContainer.appendChild(formClone);
+        } else {
+          targetContainer.appendChild(child.cloneNode(true));
+        }
+      });
+    };
+
+    appendDialogContent(sourceDialog, screen);
+
+    secondaryStack.push({ id: dialogId, title: screenTitle, node: screen });
+    paneSlot.replaceChildren(screen);
+    paneSlot.scrollTop = 0;
+    paneSlot.focus({ preventScroll: true });
+    announce(screenTitle);
+    return true;
+  };
+
+  const popSecondaryScreen = () => {
+    if (!paneSlot || !rootPaneNodes || !secondaryStack.length) return;
+    secondaryStack.pop();
+    if (secondaryStack.length) {
+      const top = secondaryStack[secondaryStack.length - 1];
+      paneSlot.replaceChildren(top.node);
+      paneSlot.scrollTop = 0;
+      announce(top.title);
+    } else {
+      paneSlot.replaceChildren(rootPaneNodes);
+      paneSlot.scrollTop = 0;
+      announce(`Showing ${rootPageTitle}`);
+    }
+    paneSlot.focus({ preventScroll: true });
+  };
+
+  const loadSettingsUrl = async (href, { historyMode = "replace", formData = null } = {}) => {
+    const targetUrl = new URL(href, window.location.origin);
+    if (targetUrl.origin !== window.location.origin) {
+      window.location.assign(targetUrl.href);
+      return;
+    }
+    ensureStylesheets();
+    const dlg = ensureModal();
+    if (!dlg.open) {
+      returnUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      pushedHistory = false;
+      dlg.showModal();
+    }
+
+    if (activeController) activeController.abort();
+    activeController = new AbortController();
+    const seq = ++loadSeq;
+    renderLoading();
+
+    try {
+      const init = {
+        method: formData ? "POST" : "GET",
+        credentials: "same-origin",
+        headers: { "X-Codewire-Settings-Modal": "1", Accept: "text/html" },
+        signal: activeController.signal,
+      };
+      if (formData) init.body = new URLSearchParams(formData);
+      const response = await fetch(targetUrl.href, init);
+      if (seq !== loadSeq || !dlg.open) return;
+
+      const finalUrl = new URL(response.url || targetUrl.href, window.location.origin);
+      if (finalUrl.origin !== window.location.origin || !isSettingsRoute(finalUrl.href)) {
+        window.location.assign(finalUrl.href);
+        return;
+      }
+
+      const html = await response.text();
+      if (seq !== loadSeq || !dlg.open) return;
+
+      const parsed = new DOMParser().parseFromString(html, "text/html");
+      const mainNode = parsed.querySelector(".cw-context-main, .cw-settings-content");
+      if (!mainNode) {
+        window.location.assign(finalUrl.href);
+        return;
+      }
+
+      currentUrl = `${finalUrl.pathname}${finalUrl.search}${finalUrl.hash}`;
+      buildRailFromDoc(parsed);
+      const pageTitle = mainNode.querySelector(".cw-page-title")?.textContent?.trim() || "Settings";
+      renderRootPane(document.adoptNode(mainNode), pageTitle);
+
+      // If the server returned an auto-open error dialog (e.g. validation error), render it as a secondary screen.
+      const autoOpen = paneSlot.querySelector("dialog[data-dialog-auto-open]");
+      if (autoOpen instanceof HTMLDialogElement && autoOpen.id) {
+        renderSecondaryFromDialog(autoOpen.id);
+      }
+
+      if (historyMode === "push" && !pushedHistory) {
+        window.history.pushState({ codewireSettingsModal: true, returnUrl }, "", currentUrl);
+        pushedHistory = true;
+      } else if (historyMode !== "none") {
+        window.history.replaceState({ codewireSettingsModal: true, returnUrl }, "", currentUrl);
+      }
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      window.location.assign(targetUrl.href);
+    }
+  };
+
+  const closeModal = ({ fromPopstate = false } = {}) => {
+    if (!(modal instanceof HTMLDialogElement) || !modal.open) return;
+    if (!fromPopstate && pushedHistory && window.history.state?.codewireSettingsModal) {
+      pushedHistory = false;
+      window.history.back();
+      return;
+    }
+    pushedHistory = false;
+    modal.close();
+  };
+
+  const defaultSettingsUrl = () => {
+    const href = document.querySelector("[data-settings-modal-trigger]")?.getAttribute("href") || "";
+    return href && isSettingsRoute(href) ? href : "/settings/";
+  };
+
+  // Global shortcut: Super/Cmd/Ctrl + Shift + , works everywhere (including inside xterm.js).
+  // Cmd/Ctrl + , also works when focus is outside xterm.js and editable fields.
+  window.addEventListener("keydown", (event) => {
+    const isComma = event.code === "Comma" || event.key === "," || event.key === "<";
+    if (!isComma || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+    if (event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (modal?.open) closeModal();
+      else {
+        openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        void loadSettingsUrl(defaultSettingsUrl(), { historyMode: "push" });
+      }
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest("input, textarea, select, [contenteditable='true'], .xterm")) return;
+    event.preventDefault();
+    if (modal?.open) closeModal();
+    else {
+      openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      void loadSettingsUrl(defaultSettingsUrl(), { historyMode: "push" });
+    }
+  }, true);
+
+  window.addEventListener("popstate", () => {
+    if (modal?.open && !window.history.state?.codewireSettingsModal) {
+      closeModal({ fromPopstate: true });
+    }
+  });
+
+  // Intercept clicks in capture phase so triggers inside the modal open secondary screens
+  // instead of nested <dialog>s, and Settings triggers on console pages open the modal.
+  document.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+
+    if (modal?.open && modal.contains(target)) {
+      if (target.closest("[data-settings-modal-close]")) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closeModal();
+        return;
+      }
+      if (target.closest("[data-settings-secondary-back]")) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        popSecondaryScreen();
+        return;
+      }
+      const dialogBtn = target.closest("[data-dialog-open]");
+      if (dialogBtn instanceof HTMLElement && dialogBtn.dataset.dialogOpen) {
+        if (renderSecondaryFromDialog(dialogBtn.dataset.dialogOpen)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          return;
+        }
+      }
+      const link = target.closest("a[href]");
+      if (link instanceof HTMLAnchorElement && !link.target && !link.hasAttribute("download")) {
+        if (isSettingsRoute(link.href)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          void loadSettingsUrl(link.href, { historyMode: "replace" });
+          return;
+        }
+      }
+      return;
+    }
+
+    const trigger = target.closest("a[data-settings-modal-trigger]");
+    if (trigger instanceof HTMLAnchorElement && isSettingsRoute(trigger.href)) {
+      // On standalone Settings pages, keep normal link navigation when clicking inside context nav.
+      const quickSearch = trigger.closest("dialog[data-quick-search]");
+      if (quickSearch instanceof HTMLDialogElement && quickSearch.open) quickSearch.close();
+      const openMenu = trigger.closest("details.cw-menu[open]");
+      if (openMenu) openMenu.removeAttribute("open");
+      openerEl = trigger;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void loadSettingsUrl(trigger.href, { historyMode: "push" });
+    }
+  }, true);
+
+  // Submit in-modal POST forms via fetch so the workspace behind the modal stays intact.
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || !modal?.open || !modal.contains(form)) return;
+    const action = form.getAttribute("action") || currentUrl;
+    const method = (form.getAttribute("method") || "get").toLowerCase();
+    if (method === "get") {
+      if (isSettingsRoute(action)) {
+        event.preventDefault();
+        const url = new URL(action, window.location.origin);
+        const params = new URLSearchParams(new FormData(form));
+        url.search = params.toString();
+        void loadSettingsUrl(url.href, { historyMode: "replace" });
+      }
+      return;
+    }
+    if (FULL_NAV_ACTION_RE.test(action) || !isSettingsRoute(action)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    void loadSettingsUrl(action, { historyMode: "replace", formData: new FormData(form) });
+  }, true);
+})();

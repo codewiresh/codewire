@@ -1192,7 +1192,7 @@ test("Admin Account Access contains its table at phone width and formats Created
     const header = document.querySelector(".cw-section-header")!;
     const heading = header.querySelector("div")!.getBoundingClientRect();
     const filters = header.querySelector("nav")!.getBoundingClientRect();
-    const createdDates = [...document.querySelectorAll(".cw-access-table tbody tr td:nth-child(5) time")]
+    const createdDates = [...document.querySelectorAll(".cw-access-table tbody tr td:nth-child(4) time")]
       .map((node) => ({ text: (node.textContent || "").trim(), datetime: node.getAttribute("datetime") || "" }));
     const allTimeTexts = [...document.querySelectorAll(".cw-access-table time")]
       .map((node) => (node.textContent || "").trim());

@@ -384,6 +384,9 @@
   --popover-width: 18rem;
   --popover-max-height: 16rem;
   --dialog-width: 32rem;
+  --settings-modal-width: 68rem;
+  --settings-modal-height: 48rem;
+  --settings-modal-rail-width: 15.5rem;
   --drawer-width: 43.75rem;
   --drawer-width-sm: 33.75rem;
   --menu-min-width: 13rem;
@@ -596,11 +599,9 @@
 .section-label {
   margin: 0 0 var(--space-2);
   padding: 0 var(--space-3) 0 var(--section-label-padding-start);
-  color: var(--fg-tertiary);
-  font-size: var(--text-micro);
-  font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-group);
-  text-transform: uppercase;
+  color: var(--fg-secondary);
+  font-size: var(--text-secondary);
+  font-weight: var(--weight-semibold);
 }
 
 
