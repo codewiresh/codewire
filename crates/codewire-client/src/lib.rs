@@ -33,7 +33,7 @@ use std::sync::Arc;
 pub use codewire::*;
 
 use codewire_proto::codewire::console::v1::BillingServiceClient;
-use codewire_proto::codewire::v1::MeshPeerServiceClient;
+use codewire_proto::codewire::v1::{ArtifactServiceClient, MeshPeerServiceClient};
 
 #[cfg(feature = "desktop-keyring")]
 pub use auth::KeyringCredentialStore;
@@ -169,6 +169,15 @@ impl CodewireClient {
         &self,
     ) -> Result<MeshPeerServiceClient<ReqwestConnectTransport>, ClientError> {
         Ok(MeshPeerServiceClient::new(
+            self.sdk.transport(),
+            self.sdk.config().connect_config()?,
+        ))
+    }
+
+    pub fn artifacts_client(
+        &self,
+    ) -> Result<ArtifactServiceClient<ReqwestConnectTransport>, ClientError> {
+        Ok(ArtifactServiceClient::new(
             self.sdk.transport(),
             self.sdk.config().connect_config()?,
         ))

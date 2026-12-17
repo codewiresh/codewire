@@ -50,6 +50,19 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.ApiKeyService/UpdateApiKey", NeverKey),
     ("/codewire.v1.ApiKeyService/DeleteApiKey", NeverKey),
 
+    // Codewire Artifacts (#8074): reads are EveryKey (scoped by org gate and
+    // visibility), uploads and Sandbox handoff require WriteEnvironments, and
+    // visibility changes require an interactive sign-in.
+    ("/codewire.v1.ArtifactService/BeginArtifactUpload", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.ArtifactService/UploadArtifactChunk", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.ArtifactService/CompleteArtifactUpload", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.ArtifactService/AbortArtifactUpload", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.ArtifactService/GetArtifactVersion", EveryKey),
+    ("/codewire.v1.ArtifactService/DownloadArtifactVersion", EveryKey),
+    ("/codewire.v1.ArtifactService/ListArtifacts", EveryKey),
+    ("/codewire.v1.ArtifactService/UpdateArtifactVisibility", NeverKey),
+    ("/codewire.v1.ArtifactService/SendArtifactToSandbox", Needs(P::WriteEnvironments)),
+
     ("/codewire.v1.AuditService/ListAuditEvents", EveryKey),
 
     ("/codewire.v1.AutomationService/ListAutomations", EveryKey),

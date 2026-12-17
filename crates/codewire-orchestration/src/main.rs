@@ -987,6 +987,17 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     let mesh_network_admission =
         codewire_orchestration::api::create::mesh_admission::MeshNetworkAdmissionClient::from_env()
             .context("configure Mesh network admission client")?;
+    let artifact_store: Option<
+        std::sync::Arc<dyn codewire_orchestration::api::artifacts::storage::ArtifactStore>,
+    > = match codewire_orchestration::api::artifacts::storage::ArtifactS3Config::from_env()
+        .context("configure Artifacts S3/R2 object store")?
+    {
+        Some(cfg) => Some(std::sync::Arc::new(
+            codewire_orchestration::api::artifacts::storage::S3ArtifactStore::new(cfg)
+                .context("init Artifacts S3/R2 object store")?,
+        )),
+        None => None,
+    };
     let api_state = codewire_orchestration::api::ApiState {
         credit_enforcement,
         idle_stop,
@@ -1040,7 +1051,34 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         inline_worker: Some(ctx.clone()),
         agent_mesh_enabled: codewire_server_core::sandbox_api_token::agent_mesh_enabled_from_env(),
         mesh_network_admission,
+        artifact_store: artifact_store.clone(),
     };
+
+    if let Some(store) = artifact_store {
+        let sweep_pool = pool.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                match codewire_orchestration::api::artifacts::cleanup_stale_uploads_core(
+                    &sweep_pool,
+                    &store,
+                    3600,
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(cleaned) => {
+                        tracing::info!(cleaned, "artifacts: cleaned stale incomplete uploads");
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = ?error, "artifacts: stale upload sweep failed");
+                    }
+                }
+            }
+        });
+    }
 
     if let Some(leadership) = leadership {
         if loops.iter().any(|name| name == "abandoned-leases") {
@@ -1346,6 +1384,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         )
         .with_connect_routes_auth(
             codewire_orchestration::connect::exec::router(api_state.clone()),
+            connect_auth.clone(),
+        )
+        .with_connect_routes_auth(
+            codewire_orchestration::connect::artifacts::router(api_state.clone()),
             connect_auth.clone(),
         )
         .with_connect_routes_auth_and_protocol_policy(

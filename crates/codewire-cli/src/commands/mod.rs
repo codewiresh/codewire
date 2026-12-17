@@ -15,6 +15,8 @@
 //! `lib.rs` line positions are historical anchors only.
 
 use super::*;
+pub(crate) mod artifacts;
+pub(crate) use artifacts::*;
 #[cfg(unix)]
 pub(crate) use sessions::agents::*;
 

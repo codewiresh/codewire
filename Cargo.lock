@@ -2524,6 +2524,8 @@ dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
+ "aws-credential-types",
+ "aws-sigv4",
  "axum",
  "base64 0.22.1",
  "buffa",

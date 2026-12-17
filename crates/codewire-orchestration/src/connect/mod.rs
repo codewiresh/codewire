@@ -13,6 +13,7 @@ pub mod account;
 pub mod admin;
 mod admin_rate_limits;
 pub mod api_keys;
+pub mod artifacts;
 pub mod assistant_channels;
 pub mod audit;
 pub mod automations;

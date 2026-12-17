@@ -126,6 +126,9 @@ buffa-types = { workspace = true }
 # Gateway sidecar token issuance.
 sha2 = { workspace = true }
 hmac = { workspace = true }
+# SigV4-signed R2/S3 client for Codewire Artifacts (#8074).
+aws-credential-types = { workspace = true }
+aws-sigv4 = { workspace = true }
 # Host enrollment signatures (#3609).
 ed25519-dalek = { workspace = true }
 base64 = { workspace = true }

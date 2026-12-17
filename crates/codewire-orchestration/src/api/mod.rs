@@ -8,6 +8,7 @@ pub mod abandoned_leases;
 pub(crate) mod account;
 pub mod admin;
 pub mod api_keys;
+pub mod artifacts;
 pub mod assignments;
 pub mod assistant_channels;
 pub mod audit_read;
@@ -179,6 +180,8 @@ pub struct ApiState {
     /// membership before `CreateEnvironment` or `ForkEnvironment` writes any
     /// state (#5639).
     pub mesh_network_admission: Option<create::mesh_admission::MeshNetworkAdmissionClient>,
+    /// Optional private S3/R2 object store for Codewire Artifacts (#8074).
+    pub artifact_store: Option<Arc<dyn artifacts::storage::ArtifactStore>>,
 }
 
 /// The deliberately permanent browser-facing routes.

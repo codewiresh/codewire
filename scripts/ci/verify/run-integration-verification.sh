@@ -1553,6 +1553,12 @@ database_lane_orchestration_admin() {
       'api::admin::artifacts_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "Codewire Artifacts domain matrix" codewire-artifacts-domain \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::artifacts::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization Automations matrix" organization-automations \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

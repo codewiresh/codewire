@@ -340,6 +340,11 @@ enum Command {
     },
     #[command(about = "Send feedback to the Codewire team", long_about = FEEDBACK_LONG_ABOUT)]
     Feedback(FeedbackArgs),
+    #[command(about = "Publish, list, download, and share Codewire Artifacts")]
+    Artifacts {
+        #[command(subcommand)]
+        command: ArtifactsCommand,
+    },
     #[command(
         about = "Let this computer provide VMs for your organization (a host; preview)",
         long_about = HOST_LONG_ABOUT
@@ -1002,6 +1007,7 @@ where
         Command::Whoami(args) => handle_whoami_command(&globals, args).await,
         Command::Auth { command } => handle_auth_command(&globals, command).await,
         Command::Feedback(args) => handle_feedback_command(&globals, args).await,
+        Command::Artifacts { command } => handle_artifacts_command(&globals, command).await,
         Command::Host { command } => handle_host_command(&globals, command).await,
         Command::Hosts(args) => handle_hosts_command(&globals, args).await,
         Command::Use(args) => handle_use_command(&globals, args).await,

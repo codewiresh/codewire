@@ -93,6 +93,22 @@ const SANDBOX_METHOD_CAPABILITIES: &[(&str, SandboxCapability)] = &[
         SandboxCapability::SelfRead,
     ),
     (
+        "/codewire.v1.ArtifactService/BeginArtifactUpload",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.ArtifactService/UploadArtifactChunk",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.ArtifactService/CompleteArtifactUpload",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.ArtifactService/AbortArtifactUpload",
+        SandboxCapability::SelfRead,
+    ),
+    (
         "/codewire.v1.MeshPeerService/ListMeshPeers",
         SandboxCapability::MeshMessage,
     ),
@@ -316,6 +332,29 @@ mod tests {
             require_sandbox_capability(self_only, "/codewire.v1.MeshPeerService/AckSelfInbox")
                 .is_ok()
         );
+        for method in [
+            "/codewire.v1.ArtifactService/BeginArtifactUpload",
+            "/codewire.v1.ArtifactService/UploadArtifactChunk",
+            "/codewire.v1.ArtifactService/CompleteArtifactUpload",
+            "/codewire.v1.ArtifactService/AbortArtifactUpload",
+        ] {
+            assert!(
+                require_sandbox_capability(self_only, method).is_ok(),
+                "expected {method} to be allowed for SelfRead"
+            );
+        }
+        for denied in [
+            "/codewire.v1.ArtifactService/GetArtifactVersion",
+            "/codewire.v1.ArtifactService/DownloadArtifactVersion",
+            "/codewire.v1.ArtifactService/ListArtifacts",
+            "/codewire.v1.ArtifactService/UpdateArtifactVisibility",
+            "/codewire.v1.ArtifactService/SendArtifactToSandbox",
+        ] {
+            assert!(
+                require_sandbox_capability(self_only, denied).is_err(),
+                "expected {denied} to be refused for SandboxPrincipal"
+            );
+        }
 
         let managed = SandboxCapabilities::for_mesh_network_policy(true, Some("managed"));
         assert!(

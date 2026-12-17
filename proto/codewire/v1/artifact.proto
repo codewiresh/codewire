@@ -1,0 +1,239 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// ArtifactService publishes, lists, reads, shares, downloads, and hands off
+// immutable versioned files (docs/dev/ARTIFACTS.md, #8074).
+service ArtifactService {
+  // Reserves a new artifact (or next version of an existing artifact) in
+  // uploading state after checking the organization gate, size limit, and
+  // organization storage quota. Admits both SandboxPrincipal and AuthUser.
+  rpc BeginArtifactUpload(BeginArtifactUploadRequest) returns (BeginArtifactUploadResponse);
+
+  // Uploads one ordered chunk for an active upload session. Admits both
+  // SandboxPrincipal and AuthUser.
+  rpc UploadArtifactChunk(UploadArtifactChunkRequest) returns (UploadArtifactChunkResponse);
+
+  // Verifies SHA-256 and server-side content classification, commits the
+  // immutable version atomically, and returns the durable viewer URL. Admits
+  // both SandboxPrincipal and AuthUser.
+  rpc CompleteArtifactUpload(CompleteArtifactUploadRequest) returns (CompleteArtifactUploadResponse);
+
+  // Aborts an in-progress upload and removes staged bytes. Admits both
+  // SandboxPrincipal and AuthUser.
+  rpc AbortArtifactUpload(AbortArtifactUploadRequest) returns (AbortArtifactUploadResponse);
+
+  // Returns metadata, provenance, and committed version list for one artifact
+  // version. Enforces organization gate and visibility on every call.
+  rpc GetArtifactVersion(GetArtifactVersionRequest) returns (GetArtifactVersionResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Streams the committed bytes of one artifact version.
+  rpc DownloadArtifactVersion(DownloadArtifactVersionRequest)
+      returns (stream DownloadArtifactVersionResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Lists artifacts visible to the caller in an enabled organization,
+  // optionally filtered to one originating Sandbox environment.
+  rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Changes an artifact's visibility between creator-only and organization
+  // members.
+  rpc UpdateArtifactVisibility(UpdateArtifactVisibilityRequest)
+      returns (UpdateArtifactVisibilityResponse);
+
+  // Streams one committed artifact version into a running Sandbox the caller
+  // can operate, writing under the receiving Sandbox's normal workspace
+  // identity.
+  rpc SendArtifactToSandbox(SendArtifactToSandboxRequest) returns (SendArtifactToSandboxResponse);
+}
+
+enum ArtifactVisibility {
+  ARTIFACT_VISIBILITY_UNSPECIFIED = 0;
+  ARTIFACT_VISIBILITY_PRIVATE = 1;
+  ARTIFACT_VISIBILITY_ORG_MEMBERS = 2;
+}
+
+enum ArtifactRenderKind {
+  ARTIFACT_RENDER_KIND_UNSPECIFIED = 0;
+  ARTIFACT_RENDER_KIND_MARKDOWN = 1;
+  ARTIFACT_RENDER_KIND_IMAGE = 2;
+  ARTIFACT_RENDER_KIND_DOWNLOAD = 3;
+}
+
+message ArtifactSummary {
+  string id = 1;
+  string org_id = 2;
+  string creator_user_id = 3;
+  string creator_display_name = 4;
+  string title = 5;
+  ArtifactVisibility visibility = 6;
+  int32 latest_version = 7;
+  string latest_filename = 8;
+  string latest_content_type = 9;
+  ArtifactRenderKind latest_render_kind = 10;
+  int64 latest_size_bytes = 11;
+  string latest_publisher_label = 12;
+  string source_environment_id = 13;
+  string source_environment_name = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp updated_at = 16;
+}
+
+message ArtifactVersionInfo {
+  string id = 1;
+  string artifact_id = 2;
+  int32 version_number = 3;
+  string filename = 4;
+  string content_type = 5;
+  ArtifactRenderKind render_kind = 6;
+  int64 size_bytes = 7;
+  string sha256 = 8;
+  string source_environment_id = 9;
+  string source_environment_name = 10;
+  string source_session_id = 11;
+  string publisher_label = 12;
+  string created_by_user_id = 13;
+  string created_by_display_name = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp committed_at = 16;
+  string viewer_path = 17;
+}
+
+message BeginArtifactUploadRequest {
+  // Optional for AuthUser when the caller belongs to a single organization;
+  // ignored for SandboxPrincipal (derived strictly from live binding).
+  string org_id = 1;
+  // Empty to create a new artifact; set to publish a new immutable version of
+  // an existing artifact owned by the caller in the same organization.
+  string artifact_id = 2;
+  // Sanitized basename (no path separators).
+  string filename = 3;
+  // Optional display title (defaults to filename).
+  string title = 4;
+  // Declared byte length of the file to upload (checked against file and org
+  // quota limits before bytes are accepted).
+  int64 expected_size_bytes = 5;
+  // Optional hint; server-side sniffing determines final content_type and
+  // render_kind.
+  string content_type_hint = 6;
+  // Optional display label (e.g. "Claude Code", "Codex", "cw").
+  string publisher_label = 7;
+  // Optional originating session ID; recorded only when orchestration verifies
+  // it belongs to the live publishing environment.
+  string session_id = 8;
+}
+
+message BeginArtifactUploadResponse {
+  string upload_id = 1;
+  string artifact_id = 2;
+  int32 version_number = 3;
+  int32 max_chunk_bytes = 4;
+}
+
+message UploadArtifactChunkRequest {
+  string upload_id = 1;
+  // Zero-based byte offset matching the bytes already accepted for upload_id.
+  int64 offset = 2;
+  bytes data = 3;
+}
+
+message UploadArtifactChunkResponse {
+  string upload_id = 1;
+  int64 bytes_received = 2;
+}
+
+message CompleteArtifactUploadRequest {
+  string upload_id = 1;
+  // Lowercase hex SHA-256 of the complete file; must match server-computed
+  // SHA-256 before the version commits.
+  string expected_sha256 = 2;
+}
+
+message CompleteArtifactUploadResponse {
+  ArtifactSummary artifact = 1;
+  ArtifactVersionInfo version = 2;
+  // Relative viewer path on the dashboard origin (/a/<artifact-id>/<version>).
+  string viewer_path = 3;
+  // Absolute viewer URL when FRONTEND_URL is configured.
+  string viewer_url = 4;
+}
+
+message AbortArtifactUploadRequest {
+  string upload_id = 1;
+}
+
+message AbortArtifactUploadResponse {}
+
+message GetArtifactVersionRequest {
+  string artifact_id = 1;
+  // 0 selects the latest committed version.
+  int32 version_number = 2;
+}
+
+message GetArtifactVersionResponse {
+  ArtifactSummary artifact = 1;
+  ArtifactVersionInfo version = 2;
+  repeated ArtifactVersionInfo versions = 3;
+  bool can_share = 4;
+  string org_name = 5;
+  string org_slug = 6;
+}
+
+message DownloadArtifactVersionRequest {
+  string artifact_id = 1;
+  // 0 selects the latest committed version.
+  int32 version_number = 2;
+}
+
+message DownloadArtifactVersionResponse {
+  oneof payload {
+    ArtifactVersionInfo info = 1;
+    bytes chunk = 2;
+  }
+}
+
+message ListArtifactsRequest {
+  // Optional for AuthUser when the caller belongs to a single organization.
+  string org_id = 1;
+  // Optional filter to artifacts with at least one committed version published
+  // from this environment.
+  string source_environment_id = 2;
+  int32 limit = 3;
+}
+
+message ListArtifactsResponse {
+  repeated ArtifactSummary artifacts = 1;
+}
+
+message UpdateArtifactVisibilityRequest {
+  string artifact_id = 1;
+  ArtifactVisibility visibility = 2;
+}
+
+message UpdateArtifactVisibilityResponse {
+  ArtifactSummary artifact = 1;
+}
+
+message SendArtifactToSandboxRequest {
+  string artifact_id = 1;
+  // 0 selects the latest committed version.
+  int32 version_number = 2;
+  string target_environment_id = 3;
+  // Optional destination path inside the target Sandbox (defaults to
+  // /workspace/<filename>).
+  string destination_path = 4;
+}
+
+message SendArtifactToSandboxResponse {
+  string target_environment_id = 1;
+  string destination_path = 2;
+  int64 bytes_written = 3;
+  string sha256 = 4;
+}
