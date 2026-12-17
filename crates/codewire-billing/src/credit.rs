@@ -607,6 +607,89 @@ pub async fn complete_top_up(
     Ok(true)
 }
 
+/// Grants the platform's sign-up compute credit once per user account when an
+/// organization they created attaches its first payment method (#3381, #7411),
+/// returning the granted amount in nano-units.
+///
+/// Atomically claims `users.signup_credit_granted_at` on the organization's
+/// creator (`organizations.created_by`) in one statement — row-locking `users`
+/// against concurrent card-setup or multi-org races and surviving card removal
+/// or organization deletion — while leaving eligibility untouched when
+/// `signup_credit_cents` is `0` or when the organization already has a
+/// `signup_credit` ledger entry. `UNIQUE (organization_id, idempotency_key)` on
+/// `billing_credit_ledger` stays as defense-in-depth.
+pub async fn grant_signup_credit_on_card(
+    pool: &PgPool,
+    organization_id: &str,
+) -> anyhow::Result<Option<i64>> {
+    let mut tx = pool.begin().await?;
+    let granted: Option<i64> = sqlx::query_scalar(
+        r#"WITH setting AS (
+               SELECT int_value::int8 * 10000000 AS amount_nano_eur
+                 FROM billing_catalog_settings
+                WHERE setting_key = 'signup_credit_cents'
+                  AND int_value > 0
+           ),
+           org AS (
+               SELECT id, created_by
+                 FROM organizations
+                WHERE id = $1
+                  AND NOT EXISTS (
+                      SELECT 1
+                        FROM billing_credit_ledger
+                       WHERE organization_id = $1
+                         AND idempotency_key = 'signup_credit'
+                  )
+           ),
+           claimed AS (
+               UPDATE users
+                  SET signup_credit_granted_at = NOW()
+                WHERE id = (SELECT created_by FROM org)
+                  AND signup_credit_granted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM setting)
+               RETURNING id
+           ),
+           inserted AS (
+               INSERT INTO billing_credit_ledger
+                   (organization_id, entry_kind, amount_nano_eur, idempotency_key, reason)
+               SELECT $1, 'grant', s.amount_nano_eur, 'signup_credit', 'Sign-up credit'
+                 FROM setting s
+                 JOIN claimed ON TRUE
+               ON CONFLICT (organization_id, idempotency_key) DO NOTHING
+               RETURNING amount_nano_eur
+           )
+           SELECT amount_nano_eur FROM inserted"#,
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if granted.is_some() {
+        clear_exhausted_if_funded(&mut tx, organization_id).await?;
+    }
+    tx.commit().await?;
+    if let Some(amount_nano_eur) = granted {
+        tracing::info!(
+            organization_id,
+            amount_nano_eur,
+            "billing: granted sign-up compute credit on first payment card"
+        );
+    }
+    Ok(granted)
+}
+
+/// Best-effort variant of [`grant_signup_credit_on_card`] for subscription
+/// payment-method backfill paths where a transient DB error must not fail an
+/// already-synced subscription.
+pub(crate) async fn grant_signup_credit_on_card_best_effort(pool: &PgPool, organization_id: &str) {
+    if let Err(error) = grant_signup_credit_on_card(pool, organization_id).await {
+        tracing::warn!(
+            organization_id,
+            %error,
+            "billing: failed to grant sign-up compute credit on payment card"
+        );
+    }
+}
+
 /// Records a declined top-up and, when the organization has no credit, that
 /// it has no way to get it, which starts the 24-hour clock on its running
 /// sandboxes. A refused one-time purchase leaves a funded organization as it

@@ -154,9 +154,10 @@ test.describe.serial("server-rendered billing and administration", () => {
     expect(browserRequests.some((url) => new URL(url).pathname.startsWith("/codewire."))).toBe(false);
   });
 
-  // Owner, 2026-11-10 (#3381): an admin sets the sign-up credit; each new
-  // organization gets the amount current at its creation, once.
-  test("an admin's sign-up credit reaches organizations created after it, once", async ({ page, isMobile }) => {
+  // Owner decision (2026-12-17, #7411): an admin sets the sign-up credit,
+  // audited in Billing Settings; bare organization creation without a payment
+  // card grants $0 (the credit is granted only when the first card is added).
+  test("an admin's sign-up credit setting is audited and bare organization creation grants nothing without a card", async ({ page, isMobile }) => {
     test.skip(!!isMobile, "the setting and the grant do not depend on width");
     await loginAsAdmin(page);
     const setCredit = async (cents: string) => {
@@ -187,15 +188,13 @@ test.describe.serial("server-rendered billing and administration", () => {
     expect(audit.metadata).toMatchObject({ setting_key: "signup_credit_cents", value: 1000 });
 
     await createOrganization("Credit On", `${slug}-credit-on`);
-    expect(await grants(`${slug}-credit-on`)).toEqual([{ amount: "10000000000", key: "signup_credit" }]);
+    expect(await grants(`${slug}-credit-on`)).toEqual([]);
     await page.goto(`/${slug}-credit-on/billing/`);
-    await expect(page.locator(".cw-stat", { hasText: "Balance" }).locator("dd")).toHaveText("$10.00");
+    await expect(page.locator(".cw-balance")).toHaveText("$0.00");
 
     await setCredit("0");
     await createOrganization("Credit Off", `${slug}-credit-off`);
     expect(await grants(`${slug}-credit-off`)).toEqual([]);
-    // The earlier organization keeps exactly its one grant.
-    expect(await grants(`${slug}-credit-on`)).toHaveLength(1);
   });
 });
 

@@ -568,7 +568,7 @@ async fn db_cloud_activation_gates_cloud_compute_and_propagates_on_invite() {
     .unwrap();
 
     // 1. Waiting user creates a waiting organization.
-    let (waiting_org, _) = crate::api::organizations::create_organization(
+    let waiting_org = crate::api::organizations::create_organization(
         pool,
         &waiting_user_id,
         "Waiting Org",

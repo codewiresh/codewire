@@ -688,12 +688,21 @@ async fn purchases(pool: &PgPool, org: &str) -> i64 {
         .unwrap()
 }
 
+async fn mark_signup_credit_granted(pool: &PgPool, user_id: &str) {
+    sqlx::query("UPDATE users SET signup_credit_granted_at = NOW() WHERE id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn db_a_new_card_with_no_credit_and_top_up_on_is_charged_the_top_up_once() {
     let Some(pool) = test_pool().await else {
         return;
     };
     let owner = seed(&pool, "owner").await;
+    mark_signup_credit_granted(&pool, &owner.user_id).await;
     let harness = Harness::enforcing(pool.clone(), &owner, CreditEnforcement::On).await;
     let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
 
@@ -720,6 +729,7 @@ async fn db_credit_bought_with_a_new_card_comes_first_so_top_up_charges_nothing_
         return;
     };
     let owner = seed(&pool, "owner").await;
+    mark_signup_credit_granted(&pool, &owner.user_id).await;
     let harness = Harness::enforcing(pool.clone(), &owner, CreditEnforcement::On).await;
     let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
 
@@ -757,6 +767,7 @@ async fn db_two_finishes_at_once_make_one_purchase_and_one_charge() {
         return;
     };
     let owner = seed(&pool, "owner").await;
+    mark_signup_credit_granted(&pool, &owner.user_id).await;
     let harness = Harness::enforcing(pool.clone(), &owner, CreditEnforcement::On).await;
     let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
     let choices = CardChoices {
@@ -1111,6 +1122,7 @@ async fn db_waiting_pro_onboarding_reserve_plan_and_activation_do_not_charge_top
         return;
     };
     let owner = seed(&pool, "owner").await;
+    mark_signup_credit_granted(&pool, &owner.user_id).await;
     // Waiting capacity-gated account and organization: cloud_activated_at IS NULL.
     sqlx::query("UPDATE users SET cloud_activated_at = NULL WHERE id = $1")
         .bind(&owner.user_id)
@@ -1335,6 +1347,7 @@ async fn db_card_setup_begun_while_waiting_does_not_charge_if_activated_before_f
         return;
     };
     let owner = seed(&pool, "owner").await;
+    mark_signup_credit_granted(&pool, &owner.user_id).await;
     sqlx::query("UPDATE users SET cloud_activated_at = NULL WHERE id = $1")
         .bind(&owner.user_id)
         .execute(&pool)
@@ -1517,4 +1530,191 @@ async fn db_card_setup_removal_and_list_sync_cached_has_payment_method() {
     }
     assert!(!state.stripe.org_has_payment_method(&pool, org).await);
     assert!(!cached_has_payment_method(&pool, org).await);
+}
+
+#[tokio::test]
+async fn db_first_card_grants_20_usd_signup_credit_once_and_blocks_remove_readd_and_multi_org_abuse()
+ {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let owner = seed(&pool, "owner").await;
+    let harness = Harness::enforcing(pool.clone(), &owner, CreditEnforcement::On).await;
+    let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
+
+    // Ensure default setting is 2000 ($20).
+    sqlx::query(
+        "UPDATE billing_catalog_settings SET int_value = 2000 \
+          WHERE setting_key = 'signup_credit_cents'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Before adding a card: $0 balance and no ledger rows.
+    assert_eq!(balance_cents(&pool, org).await, 0);
+
+    // Adding the first card with auto top-up ON grants $20 free compute credit
+    // BEFORE settlement so $0 is charged immediately.
+    let intent = begun(
+        &begin_card_setup(state, &user, org, TOP_UP, ADDRESS)
+            .await
+            .unwrap(),
+    );
+    let finished = finish_card_setup(state, &user, org, &intent).await.unwrap();
+    assert_eq!(finished.settlement, Settlement::Funded);
+    assert!(
+        harness.fake.lock().unwrap().charged.is_empty(),
+        "first card must unlock $20 free credit with $0 charged today"
+    );
+    assert_eq!(balance_cents(&pool, org).await, 2_000);
+    let grant_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM billing_credit_ledger \
+          WHERE organization_id = $1 AND idempotency_key = 'signup_credit'",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grant_count, 1);
+
+    // Card remove + re-add abuse: removing the card and adding a new one must
+    // NOT grant a second $20 credit.
+    remove_card(state, &user, org, "pm_new").await.unwrap();
+    let intent2 = begun(
+        &begin_card_setup(state, &user, org, CARD_ONLY, ADDRESS)
+            .await
+            .unwrap(),
+    );
+    finish_card_setup(state, &user, org, &intent2)
+        .await
+        .unwrap();
+    assert_eq!(balance_cents(&pool, org).await, 2_000);
+    let grant_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM billing_credit_ledger \
+          WHERE organization_id = $1 AND idempotency_key = 'signup_credit'",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grant_count, 1);
+
+    // Multi-org abuse: a second org created by the same user gets $0 on card add.
+    let second_org = format!("{org}_second");
+    let second_slug = format!("cards-second-{}", &owner.customer_id[10..]);
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug, created_by) \
+         VALUES ($1, $1, $2, $3)",
+    )
+    .bind(&second_org)
+    .bind(&second_slug)
+    .bind(&owner.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::credit::grant_signup_credit_on_card(&pool, &second_org)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(balance_cents(&pool, &second_org).await, 0);
+
+    // Concurrent race across two orgs owned by a fresh user: at most one org gets $20.
+    let race_owner = seed(&pool, "owner").await;
+    let race_org_b = format!("{}_b", race_owner.organization_id);
+    let race_slug_b = format!("cards-race-{}", &race_owner.customer_id[10..]);
+    sqlx::query("INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $1, $2, $3)")
+        .bind(&race_org_b)
+        .bind(&race_slug_b)
+        .bind(&race_owner.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (ra, rb) = tokio::join!(
+        crate::credit::grant_signup_credit_on_card(&pool, &race_owner.organization_id),
+        crate::credit::grant_signup_credit_on_card(&pool, &race_org_b),
+    );
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    let granted = usize::from(ra == Some(20_000_000_000)) + usize::from(rb == Some(20_000_000_000));
+    let skipped = usize::from(ra.is_none()) + usize::from(rb.is_none());
+    assert_eq!(
+        (granted, skipped),
+        (1, 1),
+        "concurrent card grants must award $20 to exactly one org: ra={ra:?}, rb={rb:?}"
+    );
+    assert_eq!(
+        balance_cents(&pool, &race_owner.organization_id).await
+            + balance_cents(&pool, &race_org_b).await,
+        2_000
+    );
+
+    // Org delete + recreate abuse: deleting the first org and recreating a new
+    // one still yields $0 because users.signup_credit_granted_at is durable.
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recreated_org = format!("{org}_recreated");
+    let recreated_slug = format!("cards-recreated-{}", &owner.customer_id[10..]);
+    sqlx::query("INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $1, $2, $3)")
+        .bind(&recreated_org)
+        .bind(&recreated_slug)
+        .bind(&owner.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::credit::grant_signup_credit_on_card(&pool, &recreated_org)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(balance_cents(&pool, &recreated_org).await, 0);
+
+    // Off (0): grants nothing and leaves users.signup_credit_granted_at NULL;
+    // enabling $10 afterwards grants $10 once.
+    let off_on_owner = seed(&pool, "owner").await;
+    sqlx::query(
+        "UPDATE billing_catalog_settings SET int_value = 0 \
+          WHERE setting_key = 'signup_credit_cents'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::credit::grant_signup_credit_on_card(&pool, &off_on_owner.organization_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(balance_cents(&pool, &off_on_owner.organization_id).await, 0);
+    sqlx::query(
+        "UPDATE billing_catalog_settings SET int_value = 1000 \
+          WHERE setting_key = 'signup_credit_cents'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::credit::grant_signup_credit_on_card(&pool, &off_on_owner.organization_id)
+            .await
+            .unwrap(),
+        Some(10_000_000_000)
+    );
+    assert_eq!(
+        balance_cents(&pool, &off_on_owner.organization_id).await,
+        1_000
+    );
+
+    // Restore default 2000 ($20).
+    sqlx::query(
+        "UPDATE billing_catalog_settings SET int_value = 2000 \
+          WHERE setting_key = 'signup_credit_cents'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 }

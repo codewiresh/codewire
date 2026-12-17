@@ -2174,13 +2174,14 @@ mod tests {
 
         let on = render(Some("$20"));
         assert!(on.contains(
-            "$20 of free compute when you sign up — no card required to start. Then pay per second, only while your sandboxes run."
+            "Add a card to unlock $20 free compute credit, then pay per second, only while your sandboxes run."
         ));
+        assert!(!on.contains("no card required"));
         assert!(!on.contains("Card required."));
         assert!(on.contains("Start with $20 of free compute<svg"));
-        assert!(on.contains("<h2 id=\"access-title\">Start with $20 of free compute.</h2>"));
+        assert!(on.contains("<h2 id=\"access-title\">Add a card to unlock $20 free compute.</h2>"));
         assert!(on.contains(
-            "$20 of free compute when you sign up (no card required to start), and local sandboxes are always free."
+            "Local sandboxes are always free. Add a card to unlock $20 free compute credit in the cloud ($0 charged when you save your first card)."
         ));
     }
 

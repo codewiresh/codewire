@@ -430,6 +430,7 @@ pub(crate) async fn promote_subscription_default_payment_method(
             Ok(Some(_)) => {
                 crate::cards::sync_org_has_payment_method_best_effort(&state.pool, org_id, true)
                     .await;
+                crate::credit::grant_signup_credit_on_card_best_effort(&state.pool, org_id).await;
                 return;
             }
             Ok(None) => {}
@@ -459,6 +460,7 @@ pub(crate) async fn promote_subscription_default_payment_method(
     {
         Ok(()) => {
             crate::cards::sync_org_has_payment_method_best_effort(&state.pool, org_id, true).await;
+            crate::credit::grant_signup_credit_on_card_best_effort(&state.pool, org_id).await;
             tracing::info!(
                 org_id,
                 customer_id,

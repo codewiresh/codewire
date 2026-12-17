@@ -307,6 +307,7 @@ async fn handle_checkout_completed(
                     Ok(()) => {
                         crate::cards::sync_org_has_payment_method_best_effort(pool, &org_id, true)
                             .await;
+                        crate::credit::grant_signup_credit_on_card(pool, &org_id).await?;
                         tracing::info!(
                             customer_id,
                             "billing: payment method added via setup checkout"
@@ -636,6 +637,7 @@ async fn handle_credit_checkout(
         {
             Ok(()) => {
                 crate::cards::sync_org_has_payment_method_best_effort(pool, org_id, true).await;
+                crate::credit::grant_signup_credit_on_card(pool, org_id).await?;
             }
             Err(error) => {
                 tracing::error!(
@@ -650,8 +652,10 @@ async fn handle_credit_checkout(
 }
 
 /// A new card tops up a balance that ran out (#3381), where this deployment
-/// enforces credit. A card grants no credit (owner, 2026-11-10). An error
-/// fails the delivery, so Stripe retries; the top-up is idempotent.
+/// enforces credit. Eligible first-time accounts receive the one-time sign-up
+/// credit before this runs (#7411), so only an already-ineligible empty balance
+/// triggers an immediate top-up. An error fails the delivery, so Stripe
+/// retries; the top-up is idempotent.
 async fn settle_after_new_card(state: &BillingState, org_id: &str) -> anyhow::Result<()> {
     if !state.credit_enforcement.is_on() {
         return Ok(());

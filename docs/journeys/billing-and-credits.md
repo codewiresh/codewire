@@ -57,7 +57,7 @@ the first Production release after codewire/deploy#245.
 | `billing-plan-switch-and-cancel` | observed 2026-12-08 (`77066b9dfb`, #6659; `past_due` failed renewal not induced live) | not yet observed |
 | `billing-plan-quotas` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
 | `billing-create-rate-limits` | observed 2026-12-07 at `2176b94711` (#7338) | not yet observed |
-| `billing-signup-credit` | observed 2026-12-09 (`7f56e5c277`, #7411) | not yet observed (#7411) |
+| `billing-signup-credit` | not yet observed (card-gated, #7411) | not yet observed (#7411) |
 
 ## Before the walk
 
@@ -925,34 +925,39 @@ Issues: #7338, #7536. The configuration and precedence rules are in
       precedence.
   - Production: not yet observed.
 
-## 18. `billing-signup-credit`: $20 free compute on signup without adding a card
+## 18. `billing-signup-credit`: $20 free compute unlocked on first card addition (not bare signup)
 
 - **Entry points:** creating a new organization during first-run onboarding
-  (`/onboarding/workspace` → `/{slug}/onboarding/plan`), then skipping adding
-  a card (**Skip for now — don’t add a card today** or **Skip adding a card**
-  inside the PAYG card modal), and visiting `/{slug}/billing/` and `/{slug}/`
-  (#7411).
+  (`/onboarding/workspace` → `/{slug}/onboarding/plan`), verifying `$0` before
+  adding a card (including when skipping adding a card), and adding the first
+  payment card either in Step 2 (**Choose PAYG** → **Save card & continue**) or
+  on `/{slug}/billing/` (**Add card**; #7411).
 - **States to exercise:**
-  - default platform setting `signup_credit_cents = 2000` ($20): the user's
-    first organization immediately receives a single idempotent `grant` row of
-    `20_000_000_000` nano-units (`idempotency_key = 'signup_credit'`) in
-    `billing_credit_ledger` and claims `users.signup_credit_granted_at` so
-    additional or recreated organizations by the same user receive `$0`;
-  - onboarding Step 2 shows the `$20` free compute credit, still opens the card
-    modal when choosing **Pay as you go** without a card on file, and allows
-    skipping adding a card;
-  - after skipping the card, the Billing page shows `$20.00` compute credit and
-    no saved payment method, and creating a cloud Sandbox succeeds immediately
-    without a card, drawing usage from the `$20` balance.
-- **Proof:** `billing_credit_ledger` holds exactly one `signup_credit` row for
-  the organization (`amount_nano_eur = 20000000000`), `GetBillingOverview`
-  reports `$20.00` with `has_payment_method = false`, and `CreateEnvironment`
-  admits a cloud Sandbox.
+  - default platform setting `signup_credit_cents = 2000` ($20): bare signup
+    and organization creation without a card grant `$0` (`0` ledger rows,
+    `users.signup_credit_granted_at IS NULL`);
+  - onboarding Step 2 invites the user to add a card to unlock `$20` free
+    compute credit (with `$0` charged today) and still allows skipping adding a
+    card (**Skip for now — don’t add a card today** or **Skip adding a card**
+    inside the PAYG card modal) to browse or use local VMs;
+  - adding the organization's first payment card grants a single idempotent
+    `grant` row of `20_000_000_000` nano-units (`idempotency_key =
+    'signup_credit'`) in `billing_credit_ledger` and atomically claims
+    `users.signup_credit_granted_at` before settlement so `$0` is charged
+    immediately even when automatic top-up is enabled;
+  - removing and re-adding a card, adding a second card, creating a second
+    organization, or deleting and recreating an organization never grants a
+    second credit;
+  - with `signup_credit_cents = 0`, adding a card grants `$0` and leaves
+    `users.signup_credit_granted_at` unclaimed.
+- **Proof:** before adding a card, `billing_credit_ledger` has `0`
+  `signup_credit` rows and `GetBillingOverview` reports `$0.00` with
+  `has_payment_method = false`; after adding the first card,
+  `billing_credit_ledger` holds exactly one `signup_credit` row
+  (`amount_nano_eur = 20000000000`), `users.signup_credit_granted_at` is set,
+  `GetBillingOverview` reports `$20.00` with `has_payment_method = true`, `$0`
+  was charged by automatic top-up, and removing + re-adding a card keeps the
+  ledger at one row.
 - **Observed:**
-  - Dev, 2026-12-09 (`7f56e5c277`, `promote-dev` `#103568`, `dashboard@sha256:2a4e4f03001d`, `services@sha256:279c69897ca9`, migration `0106` applied, `billing_catalog_settings.signup_credit_cents=2000`, headless Chromium at `1440×900` and `390×844`, synthetic verified scratch account `success+cw-7411walk-1209@simulator.amazonses.com`, deleted cleanly afterwards with 0 leftovers):
-    - Creating first organization `cw-7411-a-1209` (`2a0de13589ea4c1e8443a9264f724246`) set `users.signup_credit_granted_at = 2026-12-09 00:17:00.966515+00`, wrote exactly 1 `grant` row (`idempotency_key='signup_credit'`, `amount_nano_eur=20000000000`) to `billing_credit_ledger`, and initialized `billing_credit_balances.balance_nano_eur=20000000000`.
-    - Step 2 (`/cw-7411-a-1209/onboarding/plan`) showed *"You have $20 of free cloud compute ready to use. Add a card or choose a plan now, or skip for now. Local VMs stay free forever."* and `$20 free credit ready` on **Pay as you go**; clicking **Choose PAYG** opened `#payg-card-dialog` (*"You already have $20 of free compute ($0 charged today)"* + **Skip adding a card**); clicking **Skip adding a card** advanced to `/cw-7411-a-1209/onboarding/2fa` with `has_payment_method=false`.
-    - `/cw-7411-a-1209/billing/` displayed `Compute credit: $20.00` and `Payment methods: No card yet.` with 0 overflow (`1440/1440`, `390/390`) and 0 console/page/HTTP errors.
-    - Creating cloud Sandbox `walk-7411-sb` (`f11eb2eb-bf1d-42da-9d76-3b6bd360dbc4`, `2 vCPU · 8 GiB · 120 GiB`) succeeded immediately without a card, reached **Running**, and drew `-886,043` nano-USD from the `$20` balance (`balance_nano_eur=19,999,113,957`) before deletion (`state=destroyed`).
-    - Anti-farming verified: creating a second org `cw-7411-b-1209` (`7578ff97be9c40f5ba735551bdd81570`) and deleting both orgs then recreating a third org `cw-7411-c-1209` (`b74f429d459c4a34bf3d6f747f7fa4c2`) both received `$0` (`0` ledger rows, `0` balance rows, `$0.00` on Billing, no `$20` copy on Step 2) while `users.signup_credit_granted_at` remained set.
+  - Dev: not yet observed (card-gated behavior, #7411; prior bare-signup grant was observed 2026-12-09 on `7f56e5c277` before the 2026-12-17 owner decision moved the grant to first card addition).
   - Production: not yet observed (#7411).

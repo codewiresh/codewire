@@ -152,7 +152,7 @@
           <h3 id="plan-payg-title">{{ i18n.t("pricing.payg.title") }}</h3>
           <p class="pricing-plan-price">{{ i18n.t("pricing.payg.price") }}</p>
         </header>
-        <p class="pricing-plan-copy">{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up — no card required to start. Then pay{% else %}Pay{% endif %} per second, only while your sandboxes run{% if signup_credit.is_none() %}. Card required{% endif %}.</p>
+        <p class="pricing-plan-copy">{% if let Some(credit) = signup_credit %}Add a card to unlock {{ credit }} free compute credit, then pay{% else %}Pay{% endif %} per second, only while your sandboxes run{% if signup_credit.is_none() %}. Card required{% endif %}.</p>
         <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">{{ i18n.t("pricing.payg.cta") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>{{ payg_limits.sandboxes_card_line() }}</li>
@@ -618,7 +618,7 @@
       <div><dt>{{ i18n.t("pricing.faq.q2") }}</dt><dd>{{ i18n.t("pricing.faq.a2") }}</dd></div>
       <div><dt>{{ i18n.t("pricing.faq.q3") }}</dt><dd>{{ i18n.t("pricing.faq.a3") }}</dd></div>
       <div><dt>{{ i18n.t("pricing.faq.q4") }}</dt><dd>{{ i18n.t("pricing.faq.a4") }}</dd></div>
-      <div><dt>{{ i18n.t("pricing.faq.q5") }}</dt><dd>{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up (no card required to start), and local sandboxes are always free.{% else %}Local sandboxes are always free. In the cloud you pay only while your sandboxes run.{% endif %} Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
+      <div><dt>{{ i18n.t("pricing.faq.q5") }}</dt><dd>{% if let Some(credit) = signup_credit %}Local sandboxes are always free. Add a card to unlock {{ credit }} free compute credit in the cloud ($0 charged when you save your first card).{% else %}Local sandboxes are always free. In the cloud you pay only while your sandboxes run.{% endif %} Automatic top-ups add $20 whenever your balance is empty. Change the amount or switch them off on the Billing page.</dd></div>
       <div><dt>{{ i18n.t("pricing.faq.q6") }}</dt><dd>{{ i18n.t("pricing.faq.a6") }}</dd></div>
       <div><dt>{{ i18n.t("pricing.faq.q7") }}</dt><dd>{{ i18n.t("pricing.faq.a7") }}</dd></div>
       <div><dt>{{ i18n.t("pricing.faq.q8") }}</dt><dd>{{ i18n.t("pricing.faq.a8") }}</dd></div>
@@ -629,7 +629,7 @@
   <div class="home-finale" data-st="5" data-st-key="end">
     <section class="tile tile--light cta-strip" aria-labelledby="access-title">
       <div class="cta-left">
-        <h2 id="access-title">{% if let Some(credit) = signup_credit %}Start with {{ credit }} of free compute.{% else %}Start building.{% endif %}</h2>
+        <h2 id="access-title">{% if let Some(credit) = signup_credit %}Add a card to unlock {{ credit }} free compute.{% else %}Start building.{% endif %}</h2>
         <p>{{ i18n.t("pricing.cta.sub") }}</p>
       </div>
       <div class="cta-right">

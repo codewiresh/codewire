@@ -377,6 +377,15 @@ pub async fn finish_card_setup(
     })
     .await?;
     set_org_has_payment_method(&state.pool, org_id, true).await?;
+    // Grant the one-time sign-up credit before settlement so a newly eligible
+    // account receives its free compute credit with $0 charged today (#7411).
+    crate::credit::grant_signup_credit_on_card(&state.pool, org_id)
+        .await
+        .map_err(|error| {
+            AppError::InternalMsg(
+                format!("grant sign-up credit after a new card: {error:#}").into(),
+            )
+        })?;
     let credit = match choices.credit_cents {
         Some(amount_cents) => Some(NewCardCredit {
             amount_cents,

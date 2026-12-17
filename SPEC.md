@@ -67,16 +67,19 @@ balance (`billing_credit_balances`;
 `unlimited` rate card, self-hosted deployments without Stripe configured, and
 local VMs (`cw create --local`) bypass Cloud plan gating.
 
-Each new user account receives the platform's sign-up compute credit once on
-their first organization created while the setting is enabled (default `$20`,
-controlled by `signup_credit_cents = 2000` in `billing_catalog_settings`,
-claimed atomically on `users.signup_credit_granted_at` inside organization
-creation and recorded in `billing_credit_ledger` with
-`idempotency_key = 'signup_credit'` as defense-in-depth; #3381, #7411).
-Deleting or creating additional organizations never resets eligibility.
-First-run onboarding still asks the user to add a payment card or choose a
-monthly plan, and clearly allows skipping adding a card so the organization can
-immediately create and run cloud Sandboxes on its sign-up credit
+Each user account receives the platform's sign-up compute credit once when an
+organization they created adds its first payment card while the setting is
+enabled (default `$20`, controlled by `signup_credit_cents = 2000` in
+`billing_catalog_settings`, claimed atomically on
+`users.signup_credit_granted_at` when the payment method is attached and
+recorded in `billing_credit_ledger` with `idempotency_key = 'signup_credit'` as
+defense-in-depth; #3381, #7411). Bare signup and organization creation without
+a card grant `$0`; removing and re-adding cards, adding additional cards, or
+creating and deleting additional organizations never grants a second credit.
+First-run onboarding asks the user to add a payment card to unlock the `$20`
+free compute credit or choose a monthly plan, and clearly allows skipping
+adding a card to browse the dashboard or use local VMs (`cw create --local`),
+which stay free forever
 ([onboarding.md](docs/journeys/onboarding.md),
 [billing-and-credits.md](docs/journeys/billing-and-credits.md)).
 

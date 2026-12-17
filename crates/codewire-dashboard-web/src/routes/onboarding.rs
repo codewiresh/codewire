@@ -806,12 +806,20 @@ pub(super) async fn plan_page(
     } else {
         ""
     };
+    let signup_credit = if !org_only && !facts.has_payment_method && facts.credit_balance.is_none()
+    {
+        let amount = billing_connect::signup_credit_nano_eur(&state).await;
+        billing_connect::signup_credit_text(amount)
+    } else {
+        None
+    };
     crate::response::with_billing_referrer_policy(with_csrf_cookie(
         render_billing_page(OnboardingPlanTemplate {
             chrome: &chrome,
             billing_enabled: facts.billing_enabled,
             has_payment_method: facts.has_payment_method,
             credit_balance: facts.credit_balance.as_deref(),
+            signup_credit: signup_credit.as_deref(),
             waiting_activation,
             selected_plan,
             stripe_publishable_key: &facts.stripe_publishable_key,

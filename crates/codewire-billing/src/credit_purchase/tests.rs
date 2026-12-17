@@ -1146,8 +1146,10 @@ async fn db_without_a_card_stripe_takes_the_card_and_the_payment_together() {
     assert_eq!(harness.charges(), 0);
     assert!(top_ups(&pool, &fixture).await.is_empty());
 
-    // Stripe reports the paid session: credited once, the card becomes the
-    // default, and the organization is funded again.
+    // Stripe reports the paid session twice: the $250 purchase is credited
+    // once, the card becomes the default and unlocks the one-time $20
+    // first-card sign-up credit (#7411) once, and the organization is funded
+    // again ($250 + $20 = $270).
     let completed = completed_session(&fixture, "cus_fake_new", &top_up_id, 25_000, 25_000);
     let first = fixture.event("checkout_paid");
     harness
@@ -1157,7 +1159,16 @@ async fn db_without_a_card_stripe_takes_the_card_and_the_payment_together() {
     harness
         .deliver(&again, "checkout.session.completed", completed)
         .await;
-    assert_eq!(balance_cents(&pool, &fixture).await, 25_000);
+    assert_eq!(balance_cents(&pool, &fixture).await, 27_000);
+    let signup_grants: Vec<i64> = sqlx::query_scalar(
+        "SELECT amount_nano_eur FROM billing_credit_ledger \
+         WHERE organization_id = $1 AND idempotency_key = 'signup_credit'",
+    )
+    .bind(&fixture.organization_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(signup_grants, [20_000_000_000]);
     assert!(!exhausted(&pool, &fixture).await);
     let saved: Vec<Seen> = harness
         .seen()
@@ -1223,7 +1234,7 @@ async fn db_without_a_card_stripe_takes_the_card_and_the_payment_together() {
             completed_session(&fixture, "cus_someone_else", &other, 5_000, 5_000),
         )
         .await;
-    assert_eq!(balance_cents(&pool, &fixture).await, 25_000);
+    assert_eq!(balance_cents(&pool, &fixture).await, 27_000);
     cleanup(&pool, fixture).await;
 }
 

@@ -1,4 +1,4 @@
-//! Creating an organization: its row, its owner, and its sign-up credit.
+//! Creating an organization: its row and its owner.
 //! Split out of `organizations.rs` (#3297).
 
 use super::*;
@@ -21,8 +21,7 @@ pub(crate) async fn create_organization_core(
     user: AuthUser,
     body: CreateOrgBody,
 ) -> AppResult<Organization> {
-    // An API key acts only inside its own organization, and each new one
-    // brings its own sign-up credit (#5863, docs/dev/AUTH-POLICY.md).
+    // An API key acts only inside its own organization (#5863, docs/dev/AUTH-POLICY.md).
     if user.via_api_key {
         return Err(AppError::Coded {
             status: axum::http::StatusCode::FORBIDDEN,
@@ -45,8 +44,7 @@ pub(crate) async fn create_organization_core(
         ));
     }
 
-    let (organization, signup_credit_nano_eur) =
-        create_organization(&state.pool, &user.user_id, name, slug).await?;
+    let organization = create_organization(&state.pool, &user.user_id, name, slug).await?;
 
     log_audit(
         &state,
@@ -56,7 +54,6 @@ pub(crate) async fn create_organization_core(
             "org_id": organization.id,
             "name": name,
             "slug": slug,
-            "signup_credit_nano_eur": signup_credit_nano_eur.unwrap_or(0),
         }),
         "info",
     )
@@ -65,16 +62,17 @@ pub(crate) async fn create_organization_core(
     Ok(organization)
 }
 
-/// Writes an organization, its owner and its sign-up credit in one
-/// transaction, once the create is admitted. A taken slug is refused
-/// before the create counts, so it never spends one of the day's creates
-/// (#3297).
+/// Writes an organization and its owner in one transaction, once the create is
+/// admitted. A taken slug is refused before the create counts, so it never
+/// spends one of the day's creates (#3297). Sign-up compute credit is granted
+/// only when a payment card is added (#7411), not at bare organization
+/// creation.
 pub(crate) async fn create_organization(
     pool: &sqlx::PgPool,
     user_id: &str,
     name: &str,
     slug: &str,
-) -> AppResult<(Organization, Option<i64>)> {
+) -> AppResult<Organization> {
     let taken: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE slug = $1)")
             .bind(slug)
@@ -149,69 +147,19 @@ pub(crate) async fn create_organization(
         tracing::error!(error = %e, "organizations: add owner failed");
         AppError::InternalMsg("failed to add owner membership".into())
     })?;
-    // It commits with the organization, so neither exists without the other.
-    let signup_credit_nano_eur = grant_signup_credit(&mut tx, &org_id, user_id)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "organizations: sign-up credit failed");
-            AppError::InternalMsg("failed to grant the sign-up credit".into())
-        })?;
     tx.commit().await.map_err(|e| {
         tracing::error!(error = %e, "organizations: create commit failed");
         AppError::InternalMsg("failed to commit transaction".into())
     })?;
 
-    Ok((
-        Organization {
-            id: org_id,
-            name: name.to_string(),
-            slug: slug.to_string(),
-            created_by: user_id.to_owned(),
-            created_at: format_time(now),
-            updated_at: format_time(now),
-            agent_chat: flags.agent_chat,
-            cloud_activation_pending: flags.cloud_activation_pending,
-        },
-        signup_credit_nano_eur,
-    ))
-}
-
-/// Grants a user account the sign-up credit current now, at most once across
-/// all organizations they ever create (#3381, #7411), and returns it in
-/// nano-units. Claims `users.signup_credit_granted_at` atomically in one
-/// statement (row-locking `users` against concurrent multi-org races and
-/// surviving organization deletion) while leaving eligibility untouched when
-/// `signup_credit_cents` is 0. `UNIQUE (organization_id, idempotency_key)` on
-/// `billing_credit_ledger` stays as defense-in-depth.
-pub(super) async fn grant_signup_credit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    organization_id: &str,
-    user_id: &str,
-) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        r#"WITH setting AS (
-               SELECT int_value::int8 * 10000000 AS amount_nano_eur
-                 FROM billing_catalog_settings
-                WHERE setting_key = 'signup_credit_cents'
-                  AND int_value > 0
-           ),
-           claimed AS (
-               UPDATE users
-                  SET signup_credit_granted_at = NOW()
-                WHERE id = $2
-                  AND signup_credit_granted_at IS NULL
-                  AND EXISTS (SELECT 1 FROM setting)
-               RETURNING id
-           )
-           INSERT INTO billing_credit_ledger
-               (organization_id, entry_kind, amount_nano_eur, idempotency_key, reason)
-           SELECT $1, 'grant', s.amount_nano_eur, 'signup_credit', 'Sign-up credit'
-             FROM setting s
-             JOIN claimed ON TRUE
-           RETURNING amount_nano_eur"#,
-    )
-    .bind(organization_id)
-    .bind(user_id)
-    .fetch_optional(&mut **tx)
-    .await
+    Ok(Organization {
+        id: org_id,
+        name: name.to_string(),
+        slug: slug.to_string(),
+        created_by: user_id.to_owned(),
+        created_at: format_time(now),
+        updated_at: format_time(now),
+        agent_chat: flags.agent_chat,
+        cloud_activation_pending: flags.cloud_activation_pending,
+    })
 }

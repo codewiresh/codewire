@@ -42,6 +42,7 @@ pub(crate) struct OnboardingPlanTemplate<'a> {
     pub(crate) billing_enabled: bool,
     pub(crate) has_payment_method: bool,
     pub(crate) credit_balance: Option<&'a str>,
+    pub(crate) signup_credit: Option<&'a str>,
     pub(crate) waiting_activation: bool,
     pub(crate) selected_plan: &'a str,
     pub(crate) stripe_publishable_key: &'a str,

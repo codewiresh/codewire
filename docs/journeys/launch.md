@@ -86,9 +86,8 @@ person signs in. Production and Dev stay in review mode (owner, 2026-11-14,
 #3013: "Stay in review"; this replaces the 2026-11-13 plan to turn review
 off at launch). The review steps for an email sign-up are
 [signup-and-verification.md](signup-and-verification.md),
-`signup-email-review`. The new organization
-is on the Regular rate card with whatever sign-up credit the platform is set
-to give. The email and password steps, from sign-up through verification, are
+`signup-email-review`. The new organization is on the Regular rate card at `$0` until a payment card
+is added, which unlocks whatever sign-up credit the platform is set to give. The email and password steps, from sign-up through verification, are
 [signup-and-verification.md](signup-and-verification.md).
 
 - **Entry points:** the sign-up and login pages in a browser; the browser
@@ -133,7 +132,8 @@ to give. The email and password steps, from sign-up through verification, are
      `cw cost --org not-mine` says `Organization "not-mine" not found` with
      `→ cw org list` and exits 1 (#4717; not yet observed).
 - **Proof:** `cw whoami` names the same account after the second sign-in,
-  and `Balance` equals the sign-up credit the platform is set to give.
+  `Balance` starts at `$0.00` before a card is added, and equals the platform's
+  sign-up credit once the first payment card is added (not yet observed, #7411).
 - **Owner: email arrived:** the verification email and the access-enabled
   email reach a real inbox. Every page and command of this step is a
   session's to prove.
@@ -169,13 +169,12 @@ to give. The email and password steps, from sign-up through verification, are
      walk can sign up with it again.
 - **Gotchas:**
   - The sign-up credit is a platform setting, `signup_credit_cents`, that
-    defaults to `2000` ($20; #7411). Each user account gets it once on their
-    first organization created while the setting is above `0` (recorded durably
-    on `users.signup_credit_granted_at`), and sees it as the balance on its
-    Billing page; skipping adding a card in onboarding lets it create and run
-    cloud Sandboxes on that credit immediately. If an admin sets
-    `signup_credit_cents` to `0`, a balance of 0 is the correct result and
-    proves nothing about the grant.
+    defaults to `2000` ($20; #7411). Each user account gets it once when an
+    organization they created adds its first payment card while the setting is
+    above `0` (recorded durably on `users.signup_credit_granted_at`), and sees
+    it as the balance on its Billing page; bare signup without a card starts at
+    `$0`. If an admin sets `signup_credit_cents` to `0`, a balance of 0 is the
+    correct result and proves nothing about the grant.
   - Only a real GitHub or Google account proves the provider states.
 - **Observed:**
   - Dev, 2026-11-11, at `91d8c52e2` (#4062): the login page showed both
