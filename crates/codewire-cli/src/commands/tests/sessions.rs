@@ -1,33 +1,36 @@
 #[test]
-fn attach_navigation_uses_only_ctrl_b_prefix_and_preserves_literal_input() {
+fn attach_navigation_uses_only_ctrl_right_bracket_prefix_and_preserves_literal_input() {
     let mut decoder = AttachNavigationDecoder::default();
 
     assert_eq!(decoder.feed(b"echo"), (None, b"echo".to_vec()));
-    assert_eq!(decoder.feed(b"\x02"), (None, Vec::new()));
-    assert_eq!(decoder.feed(b"b"), (None, vec![0x02]));
+    assert_eq!(decoder.feed(b"\x1d"), (None, Vec::new()));
+    assert_eq!(decoder.feed(b"]"), (None, vec![0x1d]));
     assert_eq!(
-        decoder.feed(b"\x02l"),
+        decoder.feed(b"\x1dl"),
         (Some(AttachExit::NextSession), Vec::new())
     );
     assert_eq!(
-        decoder.feed(b"\x02k"),
+        decoder.feed(b"\x1dk"),
         (Some(AttachExit::PreviousEnvironment), Vec::new())
     );
-    assert_eq!(decoder.feed(b"\x02x"), (None, vec![0x02, b'x']));
-    assert_eq!(decoder.feed(b"\x02"), (None, Vec::new()));
-    assert_eq!(decoder.finish(), vec![0x02]);
+    assert_eq!(decoder.feed(b"\x1dx"), (None, vec![0x1d, b'x']));
+    assert_eq!(decoder.feed(b"\x1d"), (None, Vec::new()));
+    assert_eq!(decoder.finish(), vec![0x1d]);
 }
 
 #[test]
 fn attach_navigation_recognizes_every_session_action() {
     let cases = [
-        (b"\x02h".as_slice(), AttachExit::PreviousSession),
-        (b"\x02l".as_slice(), AttachExit::NextSession),
-        (b"\x02k".as_slice(), AttachExit::PreviousEnvironment),
-        (b"\x02j".as_slice(), AttachExit::NextEnvironment),
-        (b"\x02w".as_slice(), AttachExit::OpenWorkspaces),
-        (b"\x02r".as_slice(), AttachExit::Restart),
-        (b"\x02d".as_slice(), AttachExit::Detached),
+        (b"\x1dh".as_slice(), AttachExit::PreviousSession),
+        (b"\x1dl".as_slice(), AttachExit::NextSession),
+        (b"\x1dk".as_slice(), AttachExit::PreviousEnvironment),
+        (b"\x1dj".as_slice(), AttachExit::NextEnvironment),
+        (b"\x1dw".as_slice(), AttachExit::OpenWorkspaces),
+        (b"\x1da".as_slice(), AttachExit::AttentionJump),
+        (b"\x1dc".as_slice(), AttachExit::NewSession),
+        (b"\x1dn".as_slice(), AttachExit::NewEnvironment),
+        (b"\x1dr".as_slice(), AttachExit::Restart),
+        (b"\x1dd".as_slice(), AttachExit::Detached),
     ];
     for (input, expected) in cases {
         let mut decoder = AttachNavigationDecoder::default();
@@ -35,18 +38,52 @@ fn attach_navigation_recognizes_every_session_action() {
     }
 }
 
-/// #3185: the hint says "Ctrl-B, then d" (`SessionPlace::detach_hint`), and
-/// that is the key that detaches: a lowercase d, like every prefix key. An
+/// #3185/#8026: the hint says "Ctrl-], then d" (`SessionPlace::detach_hint`),
+/// and that is the key that detaches: a lowercase d, like every prefix key. An
 /// uppercase D reaches the program, as any other unbound key does.
 #[test]
-fn ctrl_b_then_a_lowercase_d_detaches_and_an_uppercase_d_reaches_the_program() {
+fn ctrl_right_bracket_then_lowercase_d_detaches_and_uppercase_d_reaches_program() {
     let mut decoder = AttachNavigationDecoder::default();
     assert_eq!(
-        decoder.feed(b"\x02d"),
+        decoder.feed(b"\x1dd"),
         (Some(AttachExit::Detached), Vec::new())
     );
     let mut decoder = AttachNavigationDecoder::default();
-    assert_eq!(decoder.feed(b"\x02D"), (None, vec![0x02, b'D']));
+    assert_eq!(decoder.feed(b"\x1dD"), (None, vec![0x1d, b'D']));
+}
+
+#[test]
+fn bare_cw_rewrites_to_ui_only_on_interactive_tty_without_subcommand() {
+    let to_os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+    assert_eq!(
+        crate::rewrite_bare_cli_args(to_os(&["cw"]), true),
+        to_os(&["cw", "ui"])
+    );
+    assert_eq!(
+        crate::rewrite_bare_cli_args(to_os(&["cw", "--local"]), true),
+        to_os(&["cw", "--local", "ui"])
+    );
+    assert_eq!(
+        crate::rewrite_bare_cli_args(to_os(&["cw", "-s", "dev"]), true),
+        to_os(&["cw", "-s", "dev", "ui"])
+    );
+    // Non-TTY / piped preserves bare cw for clap help.
+    assert_eq!(
+        crate::rewrite_bare_cli_args(to_os(&["cw"]), false),
+        to_os(&["cw"])
+    );
+    // Explicit help, version, or subcommands are untouched.
+    for argv in [
+        &["cw", "--help"][..],
+        &["cw", "-h"][..],
+        &["cw", "--version"][..],
+        &["cw", "ls"][..],
+    ] {
+        assert_eq!(
+            crate::rewrite_bare_cli_args(to_os(argv), true),
+            to_os(argv)
+        );
+    }
 }
 
 #[test]

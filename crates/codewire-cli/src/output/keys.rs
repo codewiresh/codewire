@@ -6,6 +6,8 @@ const ESC: u8 = 0x1b;
 pub(crate) enum Key {
     Up,
     Down,
+    Left,
+    Right,
     Enter,
     Escape,
     Backspace,
@@ -93,6 +95,8 @@ fn decode_escape(bytes: &[u8]) -> Decoded {
                     let key = match last {
                         b'A' => Key::Up,
                         b'B' => Key::Down,
+                        b'C' => Key::Right,
+                        b'D' => Key::Left,
                         _ => Key::Other,
                     };
                     Decoded::Key(key, 3 + body)
@@ -106,6 +110,8 @@ fn decode_escape(bytes: &[u8]) -> Decoded {
             None => Decoded::Incomplete,
             Some(b'A') => Decoded::Key(Key::Up, 3),
             Some(b'B') => Decoded::Key(Key::Down, 3),
+            Some(b'C') => Decoded::Key(Key::Right, 3),
+            Some(b'D') => Decoded::Key(Key::Left, 3),
             Some(_) => Decoded::Key(Key::Other, 3),
         },
         // ESC ESC: the first is the Escape key.
@@ -148,10 +154,16 @@ mod tests {
 
     #[test]
     fn arrows_decode_in_csi_and_ss3_forms() {
-        assert_eq!(decode_keys(b"\x1b[A\x1b[B"), [Key::Up, Key::Down]);
-        assert_eq!(decode_keys(b"\x1bOA\x1bOB"), [Key::Up, Key::Down]);
+        assert_eq!(
+            decode_keys(b"\x1b[A\x1b[B\x1b[C\x1b[D"),
+            [Key::Up, Key::Down, Key::Right, Key::Left]
+        );
+        assert_eq!(
+            decode_keys(b"\x1bOA\x1bOB\x1bOC\x1bOD"),
+            [Key::Up, Key::Down, Key::Right, Key::Left]
+        );
         assert_eq!(decode_keys(b"\x1b[1;5A"), [Key::Up]);
-        assert_eq!(decode_keys(b"\x1b[C\x1b[3~\x1bOP"), [Key::Other; 3]);
+        assert_eq!(decode_keys(b"\x1b[3~\x1bOP"), [Key::Other; 2]);
         assert_eq!(
             decode_keys(b"\x1b[\x03A"),
             [Key::Other, Key::CtrlC, Key::Char('A')]

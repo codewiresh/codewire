@@ -121,7 +121,7 @@ impl Picker {
                 self.query.push(c);
                 self.refilter();
             }
-            Key::Other => {}
+            Key::Left | Key::Right | Key::Other => {}
         }
         PickerStep::Continue
     }

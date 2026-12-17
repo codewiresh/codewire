@@ -44,12 +44,13 @@ mod pty_tests;
 pub(crate) use self::{
     caps::{Capabilities, Charset, Motion, OutputMode, TerminalFacts},
     checklist::{Checklist, ChecklistItem, ChecklistOutcome, ChecklistStep, run_checklist},
+    interactive::{Interaction, Step, Widget, range_line, run_in_alternate_screen, window},
     keys::{Key, decode_keys, needs_more_input},
     message_input::run_message_input,
     picker::{Picker, PickerOutcome, PickerRow, PickerStep, run_picker},
     spinner::{FRAME_INTERVAL, Spinner},
     status_line::StatusLine,
-    style::{HELP, Role, Status, Style, hyperlink_id, safe_hyperlink, styled_help},
+    style::{HELP, Line, Role, Status, Style, hyperlink_id, safe_hyperlink, styled_help},
     summary::{
         Allocation, CredentialsNote, LifecycleSummary, MeshPlacement, NetworkRef, Outcome,
         SourcePlacement, SourceRef, VmLocation, render_next,

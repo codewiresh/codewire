@@ -6,6 +6,7 @@ use codewire_client::hosted_shell::{InputNotice, InputStream, restart};
 pub(crate) mod agents;
 mod attach_mode;
 mod browser;
+pub(crate) mod console;
 mod desktop;
 mod entry;
 pub(crate) mod exec;
@@ -16,8 +17,11 @@ mod place;
 mod platform_attach;
 pub(crate) mod program_status;
 mod reattach;
+mod status_bar;
+mod switcher;
 pub(crate) use attach_mode::platform_session_is_terminal;
 use attach_mode::{AttachKind, session_is_terminal};
+pub(crate) use console::handle_console_command;
 use place::{SessionPlace, cleanup_unknown_refusal, duplicate_session_name, session_reference};
 use platform_attach::{carry_platform_attachment, follow_platform_attachment};
 pub(crate) use program_status::{ProgramStatusState, ProgramStatusView};
@@ -1266,7 +1270,7 @@ async fn attach_host_environment_session(
         anyhow::bail!("use cw msg or cw steer for managed agents; cw logs reads their output");
     }
     let _raw = mode.enable_raw_mode()?;
-    let mut decoder = AttachNavigationDecoder::new(plain);
+    let mut decoder = AttachNavigationDecoder::from_config(plain);
     let mut stdin = crate::terminal_attach::terminal_input().await;
     let mut buf = [0u8; 4096];
     let mut cursor = offset;
@@ -2099,6 +2103,9 @@ pub(crate) enum AttachExit {
     PreviousEnvironment,
     NextEnvironment,
     OpenWorkspaces,
+    AttentionJump,
+    NewSession,
+    NewEnvironment,
     Restart,
     Terminal,
     StreamEnded {
@@ -2495,7 +2502,12 @@ async fn attach_session_until_detached(
             AttachExit::Restart => {
                 let current = target.get(&session.session_id).await?;
                 if !session_is_terminal(&current) {
-                    anyhow::bail!("Ctrl+B r is available only after the selected session exits");
+                    let label = crate::commands::osc_bridge::load_cli_preferences()
+                        .prefix
+                        .label();
+                    anyhow::bail!(
+                        "restart ({label} r) is available only after the selected session exits"
+                    );
                 }
                 session = target.restart(&session.session_id).await?;
                 output_offset = 0;
@@ -2524,8 +2536,48 @@ async fn attach_session_until_detached(
                 output_offset = 0;
             }
             AttachExit::OpenWorkspaces => {
-                show_workspace_list(globals).await?;
-                return Ok(None);
+                match console::handle_open_workspaces(globals, &target, &session).await? {
+                    console::SwitchOutcome::Switch {
+                        target: next_target,
+                        session: next_session,
+                        other_blocked_count,
+                    } => {
+                        target = *next_target;
+                        session = *next_session;
+                        bridge.update_other_blocked_count(other_blocked_count);
+                        output_offset = 0;
+                    }
+                    console::SwitchOutcome::Stay => {}
+                    console::SwitchOutcome::Exit => return Ok(None),
+                }
+            }
+            AttachExit::AttentionJump => {
+                if let console::SwitchOutcome::Switch {
+                    target: next_target,
+                    session: next_session,
+                    other_blocked_count,
+                } = console::handle_attention_jump(globals, &target, &session).await?
+                {
+                    target = *next_target;
+                    session = *next_session;
+                    bridge.update_other_blocked_count(other_blocked_count);
+                    output_offset = 0;
+                }
+            }
+            AttachExit::NewSession => {
+                if let Some(next_session) = console::handle_new_session_prompt(&target).await? {
+                    session = next_session;
+                    output_offset = 0;
+                }
+            }
+            AttachExit::NewEnvironment => {
+                if let Some((next_target, next_session)) =
+                    console::handle_new_environment_flow(globals).await?
+                {
+                    target = next_target;
+                    session = next_session;
+                    output_offset = 0;
+                }
             }
         }
     }
@@ -3438,7 +3490,7 @@ mod run_output_tests {
         );
         assert_eq!(
             place.detach_hint(&coding, plain),
-            "Detach: Ctrl-B, then d · Reconnect: cw --local attach app --session coding"
+            "Detach: Ctrl-], then d · Reconnect: cw --local attach app --session coding"
         );
         // An unnamed session is named by its ID.
         assert_eq!(

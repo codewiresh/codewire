@@ -251,31 +251,31 @@ fn loopback_link(url: &str) -> bool {
 /// A line built from plain and styled segments, so it can be cut to the
 /// terminal width before any escape sequence is added.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Line {
+pub(crate) struct Line {
     segments: Vec<(Option<Role>, String)>,
 }
 
 impl Line {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(super) fn plain(mut self, text: impl Into<String>) -> Self {
+    pub(crate) fn plain(mut self, text: impl Into<String>) -> Self {
         self.segments.push((None, text.into()));
         self
     }
 
-    pub(super) fn styled(mut self, role: Role, text: impl Into<String>) -> Self {
+    pub(crate) fn styled(mut self, role: Role, text: impl Into<String>) -> Self {
         self.segments.push((Some(role), text.into()));
         self
     }
 
-    pub(super) fn status(self, style: Style, status: Status) -> Self {
+    pub(crate) fn status(self, style: Style, status: Status) -> Self {
         self.styled(status.role(), style.glyph(status))
     }
 
     /// Visible width in characters.
-    pub(super) fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.segments
             .iter()
             .map(|(_, text)| text.chars().count())
@@ -283,7 +283,7 @@ impl Line {
     }
 
     /// Keeps at most `max` characters.
-    pub(super) fn truncate(mut self, max: usize) -> Self {
+    pub(crate) fn truncate(mut self, max: usize) -> Self {
         let mut left = max;
         for (_, text) in &mut self.segments {
             match text.char_indices().nth(left) {
@@ -298,7 +298,7 @@ impl Line {
         self
     }
 
-    pub(super) fn render(&self, style: Style) -> String {
+    pub(crate) fn render(&self, style: Style) -> String {
         self.segments
             .iter()
             .map(|(role, text)| match role {
@@ -309,7 +309,7 @@ impl Line {
     }
 
     /// The text without any styling.
-    pub(super) fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.segments
             .iter()
             .map(|(_, text)| text.as_str())

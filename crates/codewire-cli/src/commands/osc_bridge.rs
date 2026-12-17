@@ -31,6 +31,83 @@ const MAX_PROBE_REPLY_BYTES: usize = 256;
 const MAX_KIND_BYTES: usize = 32;
 const MAX_TEXT_CHARS: usize = 180;
 
+/// Navigation prefix key for `cw attach` and the interactive console
+/// (`[cli] prefix` in `~/.config/codewire/config.toml`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum NavPrefix {
+    #[default]
+    #[serde(rename = "ctrl-]")]
+    CtrlRightBracket,
+    #[serde(rename = "ctrl-b")]
+    CtrlB,
+    #[serde(rename = "ctrl-g")]
+    CtrlG,
+    #[serde(rename = "none")]
+    None,
+}
+
+impl NavPrefix {
+    /// Control byte emitted without the kitty keyboard protocol.
+    pub(crate) const fn control_byte(self) -> Option<u8> {
+        match self {
+            Self::CtrlRightBracket => Some(0x1d),
+            Self::CtrlB => Some(0x02),
+            Self::CtrlG => Some(0x07),
+            Self::None => None,
+        }
+    }
+
+    /// Kitty keyboard protocol Unicode codepoint paired with Ctrl.
+    pub(crate) const fn kitty_codepoint(self) -> Option<u32> {
+        match self {
+            Self::CtrlRightBracket => Some(93), // ']'
+            Self::CtrlB => Some(98),            // 'b'
+            Self::CtrlG => Some(103),           // 'g'
+            Self::None => None,
+        }
+    }
+
+    /// Key pressed after the prefix to forward a literal prefix to the session.
+    pub(crate) const fn passthrough_byte(self) -> Option<u8> {
+        match self {
+            Self::CtrlRightBracket => Some(b']'),
+            Self::CtrlB => Some(b'b'),
+            Self::CtrlG => Some(b'g'),
+            Self::None => None,
+        }
+    }
+
+    /// Human-readable label for hints and error messages (e.g. `Ctrl-]`).
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::CtrlRightBracket => "Ctrl-]",
+            Self::CtrlB => "Ctrl-B",
+            Self::CtrlG => "Ctrl-G",
+            Self::None => "none",
+        }
+    }
+
+    /// Compact caret label for the 1-row status bar (e.g. `^]`).
+    pub(crate) const fn short_label(self) -> Option<&'static str> {
+        match self {
+            Self::CtrlRightBracket => Some("^]"),
+            Self::CtrlB => Some("^B"),
+            Self::CtrlG => Some("^G"),
+            Self::None => None,
+        }
+    }
+}
+
+/// Full-screen status footer visibility (`[cli] status_bar` in `~/.config/codewire/config.toml`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StatusBarMode {
+    #[default]
+    Auto,
+    Always,
+    Hidden,
+}
+
 /// User preference for OSC 7501 emission (`[cli] osc7501` in `~/.config/codewire/config.toml`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,9 +118,13 @@ pub(crate) enum Osc7501Mode {
     Never,
 }
 
-/// CLI terminal bridge preferences read from `[cli]` in `~/.config/codewire/config.toml`.
+/// CLI terminal and navigation preferences read from `[cli]` in `~/.config/codewire/config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct CliOscConfig {
+    #[serde(default)]
+    pub(crate) prefix: NavPrefix,
+    #[serde(default)]
+    pub(crate) status_bar: StatusBarMode,
     #[serde(default)]
     pub(crate) osc7501: Osc7501Mode,
     #[serde(default)]
@@ -297,6 +378,10 @@ impl OscSessionBridge {
         self.emit_window_title();
     }
 
+    pub(crate) fn other_blocked_count(&self) -> usize {
+        self.other_blocked_count
+    }
+
     /// Reports how the session ended, leaves the final OSC 7501 state visible
     /// in the host pane, clears the inbox record, and withdraws OSC 7577.
     pub(crate) fn finish(mut self, state: BridgeState, message: &str) {
@@ -468,6 +553,12 @@ fn cli_config_path(var: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
             .join("codewire")
             .join("config.toml")
     })
+}
+
+/// Loads `[cli]` preferences from `~/.config/codewire/config.toml` using the
+/// process environment, falling back to defaults when absent or malformed.
+pub(crate) fn load_cli_preferences() -> CliOscConfig {
+    load_cli_osc_config(&|name| std::env::var_os(name))
 }
 
 fn load_cli_osc_config(var: &dyn Fn(&str) -> Option<OsString>) -> CliOscConfig {

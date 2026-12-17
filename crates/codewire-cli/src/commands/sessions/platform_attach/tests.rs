@@ -119,16 +119,16 @@ async fn attach_to_ended_session_replays_output_and_waits_for_ctrl_b_r() {
         "ended attach must never send resize or stdin frames"
     );
 
-    stdin_writer.write_all(b"\x02r").await.unwrap();
+    stdin_writer.write_all(b"\x1dr").await.unwrap();
     let (result, stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), handle)
         .await
-        .expect("Ctrl+B r must end the wait")
+        .expect("Ctrl-] r must end the wait")
         .unwrap();
     assert_eq!(result.expect("restart exit"), AttachExit::Restart);
     assert_eq!(stdout, b"hi\r\n");
     let stderr_text = String::from_utf8_lossy(&stderr);
     assert!(
-        stderr_text.contains("[cw] session exited; Ctrl+B r restarts, Ctrl+C leaves"),
+        stderr_text.contains("[cw] session exited; Ctrl-] r restarts, Ctrl+C leaves"),
         "unexpected stderr: {stderr_text:?}"
     );
     assert!(input_rx.try_recv().is_err());
@@ -644,9 +644,9 @@ async fn attach_to_running_non_pty_session_detaches_on_ctrl_b_d_without_forwardi
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // Regular input, Ctrl-C, and unbound Ctrl-B sequences must neither end the
+    // Regular input, Ctrl-C, and unbound Ctrl-] sequences must neither end the
     // attachment nor reach the remote session.
-    stdin_writer.write_all(b"ignored\x03\x02x").await.unwrap();
+    stdin_writer.write_all(b"ignored\x03\x1dx").await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !handle.is_finished(),
@@ -657,10 +657,10 @@ async fn attach_to_running_non_pty_session_detaches_on_ctrl_b_d_without_forwardi
         "non-PTY attach must never forward keystrokes or resizes"
     );
 
-    stdin_writer.write_all(b"\x02d").await.unwrap();
+    stdin_writer.write_all(b"\x1dd").await.unwrap();
     let (result, stdout, _) = tokio::time::timeout(Duration::from_secs(5), handle)
         .await
-        .expect("Ctrl-B d must detach a non-PTY session")
+        .expect("Ctrl-] d must detach a non-PTY session")
         .unwrap();
     assert_eq!(result.expect("detach exit"), AttachExit::Detached);
     assert_eq!(stdout, b"tick 0\ntick 1\n");
@@ -687,12 +687,15 @@ async fn attach_to_running_non_pty_session_detaches_on_ctrl_b_d_without_forwardi
 #[tokio::test]
 async fn attach_to_running_non_pty_session_supports_navigation_keys() {
     let cases = [
-        (b"\x02h".as_slice(), AttachExit::PreviousSession),
-        (b"\x02l".as_slice(), AttachExit::NextSession),
-        (b"\x02k".as_slice(), AttachExit::PreviousEnvironment),
-        (b"\x02j".as_slice(), AttachExit::NextEnvironment),
-        (b"\x02w".as_slice(), AttachExit::OpenWorkspaces),
-        (b"\x02r".as_slice(), AttachExit::Restart),
+        (b"\x1dh".as_slice(), AttachExit::PreviousSession),
+        (b"\x1dl".as_slice(), AttachExit::NextSession),
+        (b"\x1dk".as_slice(), AttachExit::PreviousEnvironment),
+        (b"\x1dj".as_slice(), AttachExit::NextEnvironment),
+        (b"\x1dw".as_slice(), AttachExit::OpenWorkspaces),
+        (b"\x1da".as_slice(), AttachExit::AttentionJump),
+        (b"\x1dc".as_slice(), AttachExit::NewSession),
+        (b"\x1dn".as_slice(), AttachExit::NewEnvironment),
+        (b"\x1dr".as_slice(), AttachExit::Restart),
     ];
     for (keys, expected) in cases {
         let (_output_tx, mut input_rx, attachment) = test_attachment();
@@ -779,16 +782,16 @@ async fn attach_to_non_pty_session_leaves_as_terminal_after_session_exits() {
         "ended non-PTY attach must wait for Ctrl+B r or leave"
     );
 
-    stdin_writer.write_all(b"\x02d").await.unwrap();
+    stdin_writer.write_all(b"\x1dd").await.unwrap();
     let (result, stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), handle)
         .await
-        .expect("Ctrl-B d after exit must leave")
+        .expect("Ctrl-] d after exit must leave")
         .unwrap();
     assert_eq!(result.expect("terminal exit"), AttachExit::Terminal);
     assert_eq!(stdout, b"done\n");
     assert!(
         String::from_utf8_lossy(&stderr)
-            .contains("[cw] session exited; Ctrl+B r restarts, Ctrl+C leaves")
+            .contains("[cw] session exited; Ctrl-] r restarts, Ctrl+C leaves")
     );
     assert!(
         input_rx.try_recv().is_err(),
@@ -911,7 +914,7 @@ fn attach_to_non_pty_session_on_pty_detaches_on_ctrl_b_d_without_caret_echo() {
         .expect("child did not stream non-PTY output before timeout");
 
     let mut writer = pty.master.take_writer().unwrap();
-    writer.write_all(b"unforwarded-keys\x02d").unwrap();
+    writer.write_all(b"unforwarded-keys\x1dd").unwrap();
     writer.flush().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(15);

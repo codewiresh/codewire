@@ -4,7 +4,9 @@
 use std::io::Write;
 
 use super::attach_mode::TerminalMode;
+use super::status_bar::{ScreenStatusBar, StatusBarState};
 use super::*;
+use crate::commands::osc_bridge::load_cli_preferences;
 
 /// Failure from one attachment attempt before caller-level recovery.
 #[derive(Debug)]
@@ -135,7 +137,25 @@ pub(super) async fn carry_platform_attachment(
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<AttachExit>> {
     let mode = TerminalMode::for_session(session, kind);
-    match attach_platform_environment_session(
+    let prefs = load_cli_preferences();
+    let place = SessionPlace::of(target);
+    let mut bar_state = StatusBarState::new(
+        place.location,
+        place.environment,
+        session_reference(session),
+        prefs.prefix,
+    );
+    bar_state.program_status = session.program_status.clone();
+    bar_state.blocked_count = bridge.other_blocked_count();
+    let mut status_bar = ScreenStatusBar::new(
+        prefs.status_bar,
+        kind == AttachKind::Attach
+            && mode.has_live_pty()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal(),
+        bar_state,
+    );
+    match attach_platform_environment_session_with_bar(
         attachment,
         *output_offset,
         input_stream,
@@ -144,6 +164,7 @@ pub(super) async fn carry_platform_attachment(
         true,
         screen,
         Some(bridge),
+        &mut status_bar,
         tailnet_back,
         lost_output,
     )
@@ -196,6 +217,37 @@ pub(super) async fn attach_platform_environment_session(
     tailnet_back: impl std::future::Future<Output = ()>,
     lost_output: &mut u64,
 ) -> Result<AttachExit, AttachFailure> {
+    let mut status_bar = ScreenStatusBar::disabled();
+    attach_platform_environment_session_with_bar(
+        attachment,
+        start_offset,
+        input_stream,
+        mode,
+        kind,
+        raw_output,
+        screen,
+        bridge,
+        &mut status_bar,
+        tailnet_back,
+        lost_output,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attach_platform_environment_session_with_bar(
+    attachment: codewire_client::EnvironmentSessionAttachment,
+    start_offset: u64,
+    input_stream: &mut InputStream,
+    mode: TerminalMode,
+    kind: AttachKind,
+    raw_output: bool,
+    screen: &mut SessionScreen,
+    bridge: Option<&mut OscSessionBridge>,
+    status_bar: &mut ScreenStatusBar,
+    tailnet_back: impl std::future::Future<Output = ()>,
+    lost_output: &mut u64,
+) -> Result<AttachExit, AttachFailure> {
     let mode = mode.with_tty(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
     let _raw = mode.enable_raw_mode().context("enabling raw mode")?;
     let stdin = crate::terminal_attach::terminal_input().await;
@@ -207,7 +259,7 @@ pub(super) async fn attach_platform_environment_session(
         crate::terminal_attach::WindowSizeWatch::new(mode.has_live_pty()),
         screen,
     );
-    drive_platform_attachment(
+    let result = drive_platform_attachment_with_bar(
         attachment,
         start_offset,
         input_stream,
@@ -216,6 +268,8 @@ pub(super) async fn attach_platform_environment_session(
         raw_output,
         screen,
         bridge,
+        status_bar,
+        AttachNavigationDecoder::from_config(kind.plain()),
         sizes,
         stdin,
         &mut stdout,
@@ -223,7 +277,9 @@ pub(super) async fn attach_platform_environment_session(
         tailnet_back,
         lost_output,
     )
-    .await
+    .await;
+    status_bar.clear(&mut stdout);
+    result
 }
 
 struct AttachLoop {
@@ -242,19 +298,26 @@ struct AttachIo<'a, Out, Err> {
     input_stream: &'a mut InputStream,
     screen: &'a mut SessionScreen,
     bridge: Option<&'a mut OscSessionBridge>,
+    status_bar: &'a mut ScreenStatusBar,
     stdout: &'a mut Out,
     stderr: &'a mut Err,
     lost_output: &'a mut u64,
 }
 
 impl AttachLoop {
-    fn new(mode: TerminalMode, kind: AttachKind, raw_output: bool, start_offset: u64) -> Self {
+    fn new(
+        mode: TerminalMode,
+        kind: AttachKind,
+        raw_output: bool,
+        start_offset: u64,
+        decoder: AttachNavigationDecoder,
+    ) -> Self {
         Self {
             mode,
             kind,
             raw_output,
             filter: LogsOutputFilter::default(),
-            decoder: AttachNavigationDecoder::new(kind.plain()),
+            decoder,
             output_offset: start_offset,
             stdin_closed: !mode.takes_terminal(),
             output_open: true,
@@ -343,22 +406,25 @@ impl AttachLoop {
                 }
                 io.screen.release();
                 // Terminal notices are best-effort; a closed stderr does not end the session.
+                let prefix = self.decoder.prefix().label();
                 let _ = write!(
                     io.stderr,
-                    "[cw] session exited; Ctrl+B r restarts, Ctrl+C leaves\r\n"
+                    "[cw] session exited; {prefix} r restarts, Ctrl+C leaves\r\n"
                 );
                 let _ = io.stderr.flush();
             }
             Some(codewire_client::attach_session_response::Event::Status(status)) => {
-                if let Some(bridge) = io.bridge.as_deref_mut()
-                    && let Some(session) = status.session.as_option()
-                {
+                if let Some(session) = status.session.as_option() {
                     let program_status = session
                         .program_status
                         .as_option()
                         .cloned()
                         .and_then(ProgramStatusView::from_platform);
-                    bridge.update_program_status(program_status);
+                    if let Some(bridge) = io.bridge.as_deref_mut() {
+                        bridge.update_program_status(program_status.clone());
+                    }
+                    io.status_bar
+                        .update_program_status(io.stdout, program_status);
                 }
                 let sent = send_stream_status(input, io.input_stream, &status, io.stderr).await;
                 sizes.answered(
@@ -449,8 +515,48 @@ impl StdinSource for tokio::io::DuplexStream {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn drive_platform_attachment(
+    attachment: codewire_client::EnvironmentSessionAttachment,
+    start_offset: u64,
+    input_stream: &mut InputStream,
+    mode: TerminalMode,
+    kind: AttachKind,
+    raw_output: bool,
+    screen: &mut SessionScreen,
+    bridge: Option<&mut OscSessionBridge>,
+    sizes: reattach::PtySizes,
+    stdin: impl StdinSource,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    tailnet_back: impl std::future::Future<Output = ()>,
+    lost_output: &mut u64,
+) -> Result<AttachExit, AttachFailure> {
+    let mut status_bar = ScreenStatusBar::disabled();
+    drive_platform_attachment_with_bar(
+        attachment,
+        start_offset,
+        input_stream,
+        mode,
+        kind,
+        raw_output,
+        screen,
+        bridge,
+        &mut status_bar,
+        AttachNavigationDecoder::new(kind.plain()),
+        sizes,
+        stdin,
+        stdout,
+        stderr,
+        tailnet_back,
+        lost_output,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_platform_attachment_with_bar(
     mut attachment: codewire_client::EnvironmentSessionAttachment,
     start_offset: u64,
     input_stream: &mut InputStream,
@@ -459,6 +565,8 @@ async fn drive_platform_attachment(
     raw_output: bool,
     screen: &mut SessionScreen,
     bridge: Option<&mut OscSessionBridge>,
+    status_bar: &mut ScreenStatusBar,
+    decoder: AttachNavigationDecoder,
     mut sizes: reattach::PtySizes,
     mut stdin: impl StdinSource,
     stdout: &mut impl Write,
@@ -469,18 +577,22 @@ async fn drive_platform_attachment(
     tokio::pin!(tailnet_back);
     let input = attachment.input_handle();
     let mut stdin_buf = [0_u8; 4096];
-    let mut state = AttachLoop::new(mode, kind, raw_output, start_offset);
+    let mut state = AttachLoop::new(mode, kind, raw_output, start_offset, decoder);
     let mut io = AttachIo {
         input_stream,
         screen,
         bridge,
+        status_bar,
         stdout,
         stderr,
         lost_output,
     };
     if let Some(size) = sizes.first() {
+        io.status_bar.on_resize(io.stdout, size);
         // A lost resize is cosmetic; any daemon refusal surfaces on output.
-        let _ = input.send(reattach::resize_request(size)).await;
+        let _ = input
+            .send(reattach::resize_request(io.status_bar.pty_size(size)))
+            .await;
     }
     // Keys wait for this attachment's first status, which says whether the
     // server keeps input offsets (#3993).
@@ -501,8 +613,11 @@ async fn drive_platform_attachment(
             }
             size = sizes.changed(), if state.output_open && !state.terminal => {
                 if let Some(size) = size {
+                    io.status_bar.on_resize(io.stdout, size);
                     // A lost resize is cosmetic.
-                    let _ = input.send(reattach::resize_request(size)).await;
+                    let _ = input
+                        .send(reattach::resize_request(io.status_bar.pty_size(size)))
+                        .await;
                 }
             }
             event = attachment.next_output(), if state.output_open => {

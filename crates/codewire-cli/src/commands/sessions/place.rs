@@ -124,19 +124,35 @@ impl SessionPlace {
     }
 
     /// The key named here is the one [`AttachNavigationDecoder`] detaches
-    /// on: a lowercase `d`, like the other prefix keys (#3185).
+    /// on: a lowercase `d`, like the other prefix keys (#3185, #8026).
     pub(super) fn detach_hint(
         &self,
         session: &EnvironmentSessionView,
         style: crate::output::Style,
     ) -> String {
+        self.detach_hint_for_prefix(
+            session,
+            style,
+            crate::commands::osc_bridge::NavPrefix::default(),
+        )
+    }
+
+    pub(super) fn detach_hint_for_prefix(
+        &self,
+        session: &EnvironmentSessionView,
+        style: crate::output::Style,
+        prefix: crate::commands::osc_bridge::NavPrefix,
+    ) -> String {
         let sep = style.separator();
+        let label = prefix.label();
+        let detach = if prefix == crate::commands::osc_bridge::NavPrefix::None {
+            String::new()
+        } else {
+            format!("Detach: {label}, then d{sep}")
+        };
         style.paint(
             crate::output::Role::Dim,
-            &format!(
-                "Detach: Ctrl-B, then d{sep}Reconnect: {}",
-                self.reconnect(session)
-            ),
+            &format!("{detach}Reconnect: {}", self.reconnect(session)),
         )
     }
 }
@@ -282,7 +298,7 @@ mod tests {
         );
         assert_eq!(
             lines[3],
-            "Detach: Ctrl-B, then d - Reconnect: cw --cloud attach app --session sh"
+            "Detach: Ctrl-], then d - Reconnect: cw --cloud attach app --session sh"
         );
         for line in &lines {
             assert!(line.is_ascii(), "expected pure ASCII line, got: {line}");

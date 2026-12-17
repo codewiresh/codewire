@@ -380,7 +380,7 @@ enum Command {
     Browser(BrowserArgs),
     #[command(
         about = "Open a shell session in the selected or named environment",
-        long_about = "Open a login shell in a new session:\n  cw shell ENV\n  cw shell --in ENV\n  cw shell                         (in the selected environment)\n\nThe shell ends when you leave it, as `ssh` does, and cw exits with its status; every key goes to it, Ctrl-B included. A shell whose connection drops waits 10 minutes for `cw attach ENV --session SESSION` before it ends.\n\nWith --durable, the shell is a named session that keeps running: detach with Ctrl-B, then d, and `cw attach ENV --session SESSION` reconnects."
+        long_about = "Open a login shell in a new session:\n  cw shell ENV\n  cw shell --in ENV\n  cw shell                         (in the selected environment)\n\nThe shell ends when you leave it, as `ssh` does, and cw exits with its status; every key goes to it, Ctrl-] included. A shell whose connection drops waits 10 minutes for `cw attach ENV --session SESSION` before it ends.\n\nWith --durable, the shell is a named session that keeps running: detach with Ctrl-], then d, and `cw attach ENV --session SESSION` reconnects."
     )]
     Shell(EnvironmentShellArgs),
     #[command(name = "ssh", hide = true, about = "OpenSSH integration helpers")]
@@ -390,7 +390,7 @@ enum Command {
     },
     #[command(
         about = "Run a command in an environment, such as a server, tests or an agent",
-        long_about = "Run a command in a new session:\n  cw run npm run dev               (in the selected environment)\n  cw run --in ENV [--env KEY[=VALUE]] npm test\n  cw run --in ENV -- npm test --in x   (after --, every word is the command's)\n\nOpen an agent's own terminal UI in a new session:\n  cw run claude --in ENV [--name SESSION] [-- AGENT_ARGS]\n  cw run codex                     (in the selected environment)\n  cw run                           (asks which agent)\n\nStart a managed conversation (queued messages and recorded results):\n  cw run --in ENV --agent claude --name review --detach [--prompt TEXT]\n\ncw's options go before the command; everything after the command is the command's. An option of cw's written after the command, such as `cw run npm test --in app`, is refused with the line that means it. A first word of claude or codex opens that agent; `cw run -- claude` runs the claude command itself. --name names the new session and never reuses one. Detach with Ctrl-B, then d; reconnect with `cw attach ENV --session SESSION`.\n\nA foreground run returns when its command exits (with the command's status at a terminal), keeping the session and its saved output. A session ends when its command exits, and any process the command left running is ended with it, `nohup` and `disown` jobs included. To keep a server running, run it in its own session, such as `cw run --in ENV --name dev --detach -- npm run dev`, or start it with `setsid`."
+        long_about = "Run a command in a new session:\n  cw run npm run dev               (in the selected environment)\n  cw run --in ENV [--env KEY[=VALUE]] npm test\n  cw run --in ENV -- npm test --in x   (after --, every word is the command's)\n\nOpen an agent's own terminal UI in a new session:\n  cw run claude --in ENV [--name SESSION] [-- AGENT_ARGS]\n  cw run codex                     (in the selected environment)\n  cw run                           (asks which agent)\n\nStart a managed conversation (queued messages and recorded results):\n  cw run --in ENV --agent claude --name review --detach [--prompt TEXT]\n\ncw's options go before the command; everything after the command is the command's. An option of cw's written after the command, such as `cw run npm test --in app`, is refused with the line that means it. A first word of claude or codex opens that agent; `cw run -- claude` runs the claude command itself. --name names the new session and never reuses one. Detach with Ctrl-], then d; reconnect with `cw attach ENV --session SESSION`.\n\nA foreground run returns when its command exits (with the command's status at a terminal), keeping the session and its saved output. A session ends when its command exits, and any process the command left running is ended with it, `nohup` and `disown` jobs included. To keep a server running, run it in its own session, such as `cw run --in ENV --name dev --detach -- npm run dev`, or start it with `setsid`."
     )]
     Run(EnvironmentRunArgs),
     #[command(
@@ -646,9 +646,11 @@ What to do next:
     Ls(ListArgs),
     #[command(
         about = "Attach to a session in an environment",
-        long_about = "Attach to a running or exited session's terminal:\n  cw attach ENV --session SESSION\n  cw attach --session SESSION      (in the selected environment)\n  cw attach ENV                    (its only session, or a choice; scripts name --session)\n\nDetach from a running session with Ctrl-B, then d; restart an exited session with Ctrl-B, then r."
+        long_about = "Attach to a running or exited session's terminal:\n  cw attach ENV --session SESSION\n  cw attach --session SESSION      (in the selected environment)\n  cw attach ENV                    (its only session, or a choice; scripts name --session)\n\nDetach from a running session with Ctrl-], then d; open the VM & sessions switcher with Ctrl-], then w; jump to a blocked session with Ctrl-], then a; restart an exited session with Ctrl-], then r."
     )]
     Attach(AttachArgs),
+    #[command(about = "Open the interactive VM and sessions console")]
+    Ui,
     #[command(
         about = "Show session output with --session, or setup logs with --setup",
         long_about = "Show a session's saved output, or how an environment was set up:\n  cw logs ENV --session SESSION [--follow]\n  cw logs --session SESSION        (in the selected environment)\n  cw logs ENV --setup [--follow]   (cloud or local VM; --follow on cloud)\n\n--setup shows provisioning, repository clones, and install/startup steps on cloud, or the bounded install/startup log (last 64 KiB) and exit status on a local VM.\n\nWithout --session or --setup, an interactive call selects the environment's only session or offers a choice; scripts must name one."
@@ -954,6 +956,10 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let interactive_tty = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+    let args = rewrite_bare_cli_args(args, interactive_tty);
     // `cw run npm test` is `cw run -- npm test`.
     let args = command_line::separate_command(args)?;
     let mut command = cli_command();
@@ -1148,6 +1154,7 @@ where
             let globals = globals.with_org(args.org.clone());
             handle_attach_command(&globals, args).await
         }
+        Command::Ui => commands::sessions::handle_console_command(&globals).await,
         Command::Exec(args) => {
             let globals = globals.with_org(args.org.clone());
             if Box::pin(commands::mesh_peer::try_handle_sandbox_exec(
@@ -1204,6 +1211,38 @@ where
 fn print_version() -> anyhow::Result<()> {
     print!("{}", Cli::command().render_version());
     Ok(())
+}
+
+/// On an interactive TTY, bare `cw` (optionally with global `--local`,
+/// `--cloud`, or `--server` flags and no subcommand or `--help`/`--version`)
+/// enters the interactive VM & Sessions console (`cw ui`). On non-TTY / piped
+/// invocations, `args` is unchanged so clap prints usage/help.
+pub(crate) fn rewrite_bare_cli_args(
+    mut args: Vec<std::ffi::OsString>,
+    interactive_tty: bool,
+) -> Vec<std::ffi::OsString> {
+    if !interactive_tty || args.is_empty() {
+        return args;
+    }
+    let mut idx = 1;
+    while idx < args.len() {
+        let Some(token) = args[idx].to_str() else {
+            return args;
+        };
+        match token {
+            "--local" | "--cloud" => idx += 1,
+            "-s" | "--server" => {
+                if idx + 1 >= args.len() {
+                    return args;
+                }
+                idx += 2;
+            }
+            other if other.starts_with("--server=") => idx += 1,
+            _ => return args,
+        }
+    }
+    args.push(std::ffi::OsString::from("ui"));
+    args
 }
 
 #[cfg(unix)]

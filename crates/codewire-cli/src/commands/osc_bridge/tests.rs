@@ -113,16 +113,21 @@ fn parses_cli_osc_config_and_ignores_future_fields() {
         r#"
 [cli]
 view = "sidebar"
-prefix = "ctrl-]"
+prefix = "ctrl-b"
+status_bar = "hidden"
 osc7501 = "always"
 bell_on_blocked = true
 "#,
     )
     .expect("parse config");
+    assert_eq!(parsed.prefix, NavPrefix::CtrlB);
+    assert_eq!(parsed.status_bar, StatusBarMode::Hidden);
     assert_eq!(parsed.osc7501, Osc7501Mode::Always);
     assert!(parsed.bell_on_blocked);
 
     let defaults = parse_cli_osc_config("").expect("empty config");
+    assert_eq!(defaults.prefix, NavPrefix::CtrlRightBracket);
+    assert_eq!(defaults.status_bar, StatusBarMode::Auto);
     assert_eq!(defaults.osc7501, Osc7501Mode::Auto);
     assert!(!defaults.bell_on_blocked);
 }

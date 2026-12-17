@@ -6,10 +6,10 @@
 //!   termios, and keeps the session listed with its saved output;
 //! - `cw run --tty ENV -- bash` forwards PTY input and returns with the shell's
 //!   exit status when the shell exits;
-//! - detaching with `Ctrl+B d` while a foreground run is still running leaves
+//! - detaching with `Ctrl-] d` while a foreground run is still running leaves
 //!   the session running;
 //! - `cw attach` to an exited session stays attached until `Ctrl+C` and offers
-//!   `Ctrl+B r` to restart it.
+//!   `Ctrl-] r` to restart it.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 // A test reports failure by panicking, so it may unwrap.
 #![allow(clippy::unwrap_used)]
@@ -710,7 +710,7 @@ async fn foreground_cw_run_at_a_terminal_returns_with_command_status_and_retains
         "{screen}"
     );
     assert!(
-        !screen.contains("Ctrl+B r restarts, Ctrl+C leaves"),
+        !screen.contains("Ctrl-] r restarts, Ctrl+C leaves"),
         "foreground cw run must not wait on the cw attach prompt:\n{screen}"
     );
     assert!(
@@ -803,7 +803,7 @@ async fn ctrl_b_d_detaches_running_cw_run_and_cw_attach_keeps_ctrl_b_r_on_exited
     let (url, server) = spawn_server(Arc::clone(&state)).await;
     let root = tempfile::tempdir().unwrap();
 
-    // Detaching with Ctrl+B d while a foreground `cw run` command runs is unchanged.
+    // Detaching with Ctrl-] d while a foreground `cw run` command runs is unchanged.
     let mut live = PtyProcess::spawn(
         &url,
         root.path(),
@@ -812,7 +812,7 @@ async fn ctrl_b_d_detaches_running_cw_run_and_cw_attach_keeps_ctrl_b_r_on_exited
         ],
     );
     live.wait_for_text("live-ready");
-    live.send(b"\x02d");
+    live.send(b"\x1dd");
     let (code, screen) = live.wait_exit();
     assert_eq!(code, Some(0), "{screen}");
     assert!(
@@ -861,14 +861,14 @@ async fn ctrl_b_d_detaches_running_cw_run_and_cw_attach_keeps_ctrl_b_r_on_exited
         root.path(),
         &["--cloud", "attach", "app", "--session", "sh"],
     );
-    attached.wait_for_text("[cw] session exited; Ctrl+B r restarts, Ctrl+C leaves");
+    attached.wait_for_text("[cw] session exited; Ctrl-] r restarts, Ctrl+C leaves");
     assert!(
         attached.child.try_wait().unwrap().is_none(),
-        "cw attach to an exited session must stay open for Ctrl+B r"
+        "cw attach to an exited session must stay open for Ctrl-] r"
     );
 
-    // Ctrl+B r restarts the exited session; Ctrl+C then leaves cleanly.
-    attached.send(b"\x02r");
+    // Ctrl-] r restarts the exited session; Ctrl+C then leaves cleanly.
+    attached.send(b"\x1dr");
     attached.wait_for_text("restarted");
     attached.send(b"\x03");
     let (attach_code, attach_screen) = attached.wait_exit();

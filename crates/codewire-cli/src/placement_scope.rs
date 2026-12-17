@@ -46,6 +46,7 @@ pub(crate) fn validate_placement_scope(
             | Command::Run(_)
             | Command::Exec(_)
             | Command::Attach(_)
+            | Command::Ui
             | Command::Send(_)
             | Command::Wait(_)
             | Command::Shell(_)

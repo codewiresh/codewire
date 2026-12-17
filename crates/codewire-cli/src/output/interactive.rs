@@ -20,7 +20,7 @@ const WRAP_ON: &str = "\x1b[?7h";
 
 /// What one key did to a widget.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Step<T> {
+pub(crate) enum Step<T> {
     Continue,
     Done(T),
     Canceled,
@@ -28,7 +28,7 @@ pub(super) enum Step<T> {
 
 /// How an interactive run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Interaction<T> {
+pub(crate) enum Interaction<T> {
     Done(T),
     /// Escape, Ctrl-C or closed input.
     Canceled,
@@ -37,7 +37,7 @@ pub(super) enum Interaction<T> {
 }
 
 /// A widget the runner can drive.
-pub(super) trait Widget {
+pub(crate) trait Widget {
     type Output;
 
     /// Lines the frame draws besides its rows, used to fit the rows to the
@@ -53,14 +53,14 @@ pub(super) trait Widget {
 
 /// The first and one-past-last row shown for a cursor in a list of `len`,
 /// keeping the cursor visible.
-pub(super) fn window(cursor: usize, len: usize, max_rows: usize) -> (usize, usize) {
+pub(crate) fn window(cursor: usize, len: usize, max_rows: usize) -> (usize, usize) {
     let max_rows = max_rows.max(1);
     let start = cursor.saturating_sub(max_rows - 1);
     (start, (start + max_rows).min(len))
 }
 
 /// `  4–8 of 30` under a list that does not fit.
-pub(super) fn range_line(style: Style, start: usize, end: usize, len: usize) -> Line {
+pub(crate) fn range_line(style: Style, start: usize, end: usize, len: usize) -> Line {
     let dash = match style.charset() {
         Charset::Unicode => "–",
         Charset::Ascii => "-",
@@ -205,6 +205,68 @@ pub(super) fn run<T: Widget>(
 
 #[cfg(not(unix))]
 pub(super) fn run<T: Widget>(
+    _widget: &mut T,
+    _caps: &Capabilities,
+) -> anyhow::Result<Interaction<T::Output>> {
+    Ok(Interaction::Unavailable)
+}
+
+/// Guard that enters the alternate screen buffer on creation and leaves it on
+/// drop, so an overlay drawn over a live PTY never corrupts its scrollback.
+#[cfg(unix)]
+struct AlternateScreenGuard {
+    active: bool,
+}
+
+#[cfg(unix)]
+impl AlternateScreenGuard {
+    fn enter() -> std::io::Result<Self> {
+        let mut stderr = std::io::stderr();
+        stderr.write_all(b"\x1b[?1049h\x1b[H\x1b[2J")?;
+        stderr.flush()?;
+        Ok(Self { active: true })
+    }
+
+    fn leave(&mut self) -> std::io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let mut stderr = std::io::stderr();
+        stderr.write_all(b"\x1b[?1049l")?;
+        stderr.flush()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AlternateScreenGuard {
+    fn drop(&mut self) {
+        // Best-effort cleanup on unwind so the host terminal never stays stuck
+        // on the alternate screen.
+        let _ = self.leave();
+    }
+}
+
+/// Runs `widget` inside the alternate screen buffer so an overlay opened from
+/// a live attached PTY restores the underlying screen cleanly on exit.
+#[cfg(unix)]
+pub(crate) fn run_in_alternate_screen<T: Widget>(
+    widget: &mut T,
+    caps: &Capabilities,
+) -> anyhow::Result<Interaction<T::Output>> {
+    if !(caps.interactive && caps.live) {
+        return Ok(Interaction::Unavailable);
+    }
+    let mut alt = AlternateScreenGuard::enter()?;
+    let outcome = run(widget, caps);
+    let left = alt.leave();
+    let outcome = outcome?;
+    left?;
+    Ok(outcome)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn run_in_alternate_screen<T: Widget>(
     _widget: &mut T,
     _caps: &Capabilities,
 ) -> anyhow::Result<Interaction<T::Output>> {

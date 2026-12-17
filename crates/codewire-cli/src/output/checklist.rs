@@ -92,7 +92,7 @@ impl Checklist {
             }
             Key::Enter => return ChecklistStep::Applied(self.checked()),
             Key::Escape | Key::CtrlC | Key::CtrlD => return ChecklistStep::Canceled,
-            Key::Backspace | Key::CtrlU | Key::Char(_) | Key::Other => {}
+            Key::Left | Key::Right | Key::Backspace | Key::CtrlU | Key::Char(_) | Key::Other => {}
         }
         ChecklistStep::Continue
     }
