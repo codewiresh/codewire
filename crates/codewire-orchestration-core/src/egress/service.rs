@@ -486,6 +486,20 @@ impl EgressServiceState {
         } else {
             None
         };
+        let is_gvisor = runtime_class == Some(crate::sandbox::template::RUNTIME_CLASS_GVISOR)
+            || facts
+                .labels
+                .get(crate::sandbox::RUNTIME_PROFILE_LABEL)
+                .map(String::as_str)
+                == Some(crate::sandbox::template::RUNTIME_PROFILE_GVISOR);
+        let rendered_live_migration = if is_direct && !is_gvisor {
+            Some(crate::runtime::NetworkPolicyFacts {
+                spec: crate::sandbox::template::render_live_migration_network_policy()["spec"]
+                    .clone(),
+            })
+        } else {
+            None
+        };
         let live = self
             .attestation
             .workspace_network_policies(&guest.namespace)
@@ -500,6 +514,7 @@ impl EgressServiceState {
                 warm_bridge: rendered_bridge.as_ref(),
                 direct_pool: rendered_direct_pool.as_ref(),
                 direct_claimed: rendered_direct_claimed.as_ref(),
+                live_migration: rendered_live_migration.as_ref(),
             },
             &live,
         )

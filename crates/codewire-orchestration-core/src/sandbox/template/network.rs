@@ -446,6 +446,101 @@ pub fn render_direct_warm_claimed_network_policy(opts: &TemplateOpts) -> Value {
     })
 }
 
+/// Static cluster-owned NetworkPolicy for Cloud Hypervisor live migration
+/// (#8023), matching `deployments/k8s/orchestration/live-migration-network-policy.yaml`.
+/// Allows Pod-to-Pod TCP strictly on `POD_RUNTIME_MIGRATION_PORT` (7786)
+/// between admitted claimed `standard` direct warm-pool Pods in the same
+/// sandbox namespace, with egress further gated to peers carrying
+/// `codewire.sh/migration-target=true`.
+pub fn render_live_migration_network_policy() -> Value {
+    let standard_claimed_expressions = json!([
+        {
+            "key": crate::sandbox::DIRECT_WARM_POOL_LABEL,
+            "operator": "Exists",
+        },
+        {
+            "key": crate::sandbox::LABEL_ENV_ID,
+            "operator": "Exists",
+        },
+        {
+            "key": crate::sandbox::LABEL_TYPE,
+            "operator": "In",
+            "values": ["workspace"],
+        },
+        {
+            "key": crate::sandbox::RUNTIME_PROFILE_LABEL,
+            "operator": "NotIn",
+            "values": [super::runtime_policy::RUNTIME_PROFILE_GVISOR],
+        },
+        {
+            "key": "codewire.sh/isolation-tier",
+            "operator": "DoesNotExist",
+        },
+    ]);
+    let migration_target_expressions = json!([
+        {
+            "key": crate::sandbox::DIRECT_WARM_POOL_LABEL,
+            "operator": "Exists",
+        },
+        {
+            "key": crate::sandbox::LABEL_ENV_ID,
+            "operator": "Exists",
+        },
+        {
+            "key": crate::sandbox::LABEL_TYPE,
+            "operator": "In",
+            "values": ["workspace"],
+        },
+        {
+            "key": crate::sandbox::MIGRATION_TARGET_LABEL,
+            "operator": "In",
+            "values": ["true"],
+        },
+        {
+            "key": crate::sandbox::RUNTIME_PROFILE_LABEL,
+            "operator": "NotIn",
+            "values": [super::runtime_policy::RUNTIME_PROFILE_GVISOR],
+        },
+        {
+            "key": "codewire.sh/isolation-tier",
+            "operator": "DoesNotExist",
+        },
+    ]);
+    let port = i64::from(codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT);
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "spec": {
+            "podSelector": {
+                "matchExpressions": standard_claimed_expressions,
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [{
+                "from": [{
+                    "podSelector": {
+                        "matchExpressions": standard_claimed_expressions,
+                    },
+                }],
+                "ports": [{
+                    "protocol": "TCP",
+                    "port": port,
+                }],
+            }],
+            "egress": [{
+                "to": [{
+                    "podSelector": {
+                        "matchExpressions": migration_target_expressions,
+                    },
+                }],
+                "ports": [{
+                    "protocol": "TCP",
+                    "port": port,
+                }],
+            }],
+        },
+    })
+}
+
 pub fn render_workspace_daemon_network_policy(namespace: &str, opts: &TemplateOpts) -> Value {
     json!({
         "apiVersion": "networking.k8s.io/v1",

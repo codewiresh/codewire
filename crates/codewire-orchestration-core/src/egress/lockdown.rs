@@ -147,6 +147,7 @@ pub struct LockdownExpected<'a> {
     pub warm_bridge: Option<&'a NetworkPolicyFacts>,
     pub direct_pool: Option<&'a NetworkPolicyFacts>,
     pub direct_claimed: Option<&'a NetworkPolicyFacts>,
+    pub live_migration: Option<&'a NetworkPolicyFacts>,
 }
 
 /// Whether the lockdown orchestration renders is applied to `guest`, which
@@ -173,6 +174,7 @@ pub fn lockdown_applied(
             warm_bridge: rendered_bridge,
             direct_pool: None,
             direct_claimed: None,
+            live_migration: None,
         },
         live,
     )
@@ -232,6 +234,7 @@ pub fn lockdown_applied_with_policies(
             || is_warm_member_bridge(policy, environment_id, expected.warm_bridge)
             || (is_direct && is_direct_pool_policy(policy, expected.direct_pool))
             || (is_direct && is_direct_claimed_policy(policy, expected.direct_claimed))
+            || (is_direct && is_live_migration_policy(policy, expected.live_migration))
         {
             continue;
         }
@@ -273,6 +276,15 @@ fn is_direct_claimed_policy(
 ) -> bool {
     policy.name == crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY
         && rendered.is_some_and(|expected| direct_warm_claimed_facts_match(&policy.facts, expected))
+}
+
+/// Whether `policy` is the cluster-owned `cw-live-migration` NetworkPolicy
+/// with the exact rendered spec (#8023). Never accepted by name alone.
+fn is_live_migration_policy(
+    policy: &NamedNetworkPolicy,
+    rendered: Option<&NetworkPolicyFacts>,
+) -> bool {
+    policy.name == crate::sandbox::LIVE_MIGRATION_NETWORK_POLICY && rendered == Some(&policy.facts)
 }
 
 /// Whether a live `cw-direct-warm-claimed` NetworkPolicy matches `expected`.

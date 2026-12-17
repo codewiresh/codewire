@@ -583,6 +583,7 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
                 warm_bridge: None,
                 direct_pool: Some(&direct_policy),
                 direct_claimed: None,
+                live_migration: None,
             },
             &[own(rendered()), named(name, direct_policy.clone())],
         ),
@@ -600,6 +601,7 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
                 warm_bridge: None,
                 direct_pool: Some(&direct_policy),
                 direct_claimed: None,
+                live_migration: None,
             },
             &[own(rendered()), named(name, tampered_direct_policy)],
         ),
@@ -617,6 +619,7 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
                 warm_bridge: None,
                 direct_pool: None,
                 direct_claimed: None,
+                live_migration: None,
             },
             &[own(rendered()), named(name, direct_policy)],
         ),
@@ -740,6 +743,7 @@ fn direct_warm_claimed_policy_satisfies_lockdown_only_for_exact_direct_pods() {
         warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&claimed_facts),
+        live_migration: None,
     };
 
     // Exact cw-direct-warm-claimed satisfies lockdown without cw-daemon-net-<env>.
@@ -910,6 +914,7 @@ fn gvisor_direct_pod_excluded_from_standard_claimed_policy_passes_lockdown() {
         warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&gvisor_claimed_expected),
+        live_migration: None,
     };
 
     // With NotIn: ["gvisor"] on cw-direct-warm-claimed, the standard claimed
@@ -971,6 +976,7 @@ fn gvisor_direct_pod_excluded_from_standard_claimed_policy_passes_lockdown() {
         warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&standard_claimed_facts),
+        live_migration: None,
     };
     assert_eq!(
         lockdown_applied_with_policies(
@@ -1045,6 +1051,7 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
         warm_bridge: Some(&expected_bridge),
         direct_pool: Some(&expected_pool),
         direct_claimed: Some(&expected_claimed),
+        live_migration: None,
     };
 
     // Legacy cw-direct-warm-claimed (exact pre-#3319 world_peers on UDP 31000) passes during rollout.
@@ -1089,6 +1096,7 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
                 warm_bridge: Some(&expected_bridge),
                 direct_pool: None,
                 direct_claimed: None,
+                live_migration: None,
             },
             &[
                 own(legacy_own),
@@ -1150,6 +1158,7 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
                 warm_bridge: None,
                 direct_pool: Some(&expected_pool),
                 direct_claimed: Some(&expected_commodity_claimed),
+                live_migration: None,
             },
             &[
                 named(pool_name, expected_pool.clone()),
@@ -1157,5 +1166,240 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
             ],
         ),
         differs(claimed_name)
+    );
+}
+
+#[test]
+fn live_migration_network_policy_passes_only_with_exact_spec_on_standard_direct_pods() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_STANDARD,
+        render_direct_warm_claimed_network_policy, render_direct_warm_pool_network_policy,
+        render_live_migration_network_policy, render_workspace_daemon_network_policy,
+    };
+
+    let standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    let mut gvisor_opts = broker_template_opts(RUNTIME_PROFILE_GVISOR);
+    gvisor_opts.environment_id = ENVIRONMENT.into();
+    let pool_facts = NetworkPolicyFacts {
+        spec: render_direct_warm_pool_network_policy(&standard_opts)["spec"].clone(),
+    };
+    let claimed_facts = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_network_policy(&standard_opts)["spec"].clone(),
+    };
+    let live_migration_facts = NetworkPolicyFacts {
+        spec: render_live_migration_network_policy()["spec"].clone(),
+    };
+    let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
+    let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
+    let migration_name = crate::sandbox::LIVE_MIGRATION_NETWORK_POLICY;
+
+    let mut standard_guest = bound();
+    standard_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-2000m-8192mi-120gi-08cb46e0".into(),
+    );
+    let expected_standard = LockdownExpected {
+        own: Some(&rendered()),
+        template: None,
+        warm_bridge: None,
+        direct_pool: Some(&pool_facts),
+        direct_claimed: Some(&claimed_facts),
+        live_migration: Some(&live_migration_facts),
+    };
+
+    // Exact cw-live-migration passes alongside cw-direct-warm-pool and cw-direct-warm-claimed.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &standard_guest,
+            ENVIRONMENT,
+            &expected_standard,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+                named(migration_name, live_migration_facts.clone()),
+            ],
+        ),
+        Ok(())
+    );
+
+    // Widened/tampered cw-live-migration (e.g. extra port or dropped migration-target gate) fails closed.
+    let mut wrong_port = live_migration_facts.clone();
+    wrong_port.spec["egress"][0]["ports"] = json!([{"protocol": "TCP", "port": 7787}]);
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &standard_guest,
+            ENVIRONMENT,
+            &expected_standard,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+                named(migration_name, wrong_port),
+            ],
+        ),
+        differs(migration_name)
+    );
+
+    let mut dropped_target_gate = live_migration_facts.clone();
+    dropped_target_gate.spec["egress"][0]["to"][0]["podSelector"]["matchExpressions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|req| {
+            req.get("key").and_then(serde_json::Value::as_str)
+                != Some(crate::sandbox::MIGRATION_TARGET_LABEL)
+        });
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &standard_guest,
+            ENVIRONMENT,
+            &expected_standard,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+                named(migration_name, dropped_target_gate),
+            ],
+        ),
+        differs(migration_name)
+    );
+
+    // gVisor Pods are excluded by cw-live-migration's NotIn:["gvisor"] selector,
+    // so exact cw-live-migration passes when live_migration is None, while a
+    // tampered policy that drops NotIn:["gvisor"] fails closed.
+    let gvisor_own = NetworkPolicyFacts {
+        spec: render_workspace_daemon_network_policy("dev-sandboxes", &gvisor_opts)["spec"].clone(),
+    };
+    let gvisor_claimed = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_network_policy(&gvisor_opts)["spec"].clone(),
+    };
+    let mut gvisor_guest = standard_guest.clone();
+    gvisor_guest.labels.insert(
+        crate::sandbox::RUNTIME_PROFILE_LABEL.into(),
+        RUNTIME_PROFILE_GVISOR.into(),
+    );
+    let expected_gvisor = LockdownExpected {
+        own: Some(&gvisor_own),
+        template: None,
+        warm_bridge: None,
+        direct_pool: Some(&pool_facts),
+        direct_claimed: Some(&gvisor_claimed),
+        live_migration: None,
+    };
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_guest,
+            ENVIRONMENT,
+            &expected_gvisor,
+            &[
+                own(gvisor_own.clone()),
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+                named(migration_name, live_migration_facts.clone()),
+            ],
+        ),
+        Ok(())
+    );
+
+    let mut gvisor_selecting_migration = live_migration_facts.clone();
+    gvisor_selecting_migration.spec["podSelector"]["matchExpressions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|req| {
+            req.get("key").and_then(serde_json::Value::as_str)
+                != Some(crate::sandbox::RUNTIME_PROFILE_LABEL)
+        });
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_guest,
+            ENVIRONMENT,
+            &expected_gvisor,
+            &[
+                own(gvisor_own.clone()),
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts),
+                named(migration_name, gvisor_selecting_migration),
+            ],
+        ),
+        differs(migration_name)
+    );
+
+    // Rendered cw-live-migration spec must stay in sync with the checked-in K8s manifest.
+    let manifest = include_str!(
+        "../../../../../deployments/k8s/orchestration/live-migration-network-policy.yaml"
+    );
+    let expected_manifest_tail = "\
+metadata:
+  name: cw-live-migration
+  namespace: prod
+  labels:
+    app.kubernetes.io/component: orchestration
+spec:
+  podSelector:
+    matchExpressions:
+      - key: codewire.sh/direct-warm-pool
+        operator: Exists
+      - key: codewire.sh/environment-id
+        operator: Exists
+      - key: codewire.sh/type
+        operator: In
+        values:
+          - workspace
+      - key: codewire.sh/runtime-profile
+        operator: NotIn
+        values:
+          - gvisor
+      - key: codewire.sh/isolation-tier
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: codewire.sh/direct-warm-pool
+                operator: Exists
+              - key: codewire.sh/environment-id
+                operator: Exists
+              - key: codewire.sh/type
+                operator: In
+                values:
+                  - workspace
+              - key: codewire.sh/runtime-profile
+                operator: NotIn
+                values:
+                  - gvisor
+              - key: codewire.sh/isolation-tier
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 7786
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: codewire.sh/direct-warm-pool
+                operator: Exists
+              - key: codewire.sh/environment-id
+                operator: Exists
+              - key: codewire.sh/type
+                operator: In
+                values:
+                  - workspace
+              - key: codewire.sh/migration-target
+                operator: In
+                values:
+                  - \"true\"
+              - key: codewire.sh/runtime-profile
+                operator: NotIn
+                values:
+                  - gvisor
+              - key: codewire.sh/isolation-tier
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 7786
+";
+    assert!(
+        manifest.ends_with(expected_manifest_tail),
+        "live-migration-network-policy.yaml drifted from render_live_migration_network_policy()"
     );
 }

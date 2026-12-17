@@ -73,8 +73,8 @@ pub use naming::{
 pub use network::{
     NON_WORLD_IPV4, NON_WORLD_IPV6, render_direct_udp_service,
     render_direct_warm_claimed_network_policy, render_direct_warm_pool_network_policy,
-    render_template_network_policy, render_warm_member_bridge,
-    render_workspace_daemon_network_policy,
+    render_live_migration_network_policy, render_template_network_policy,
+    render_warm_member_bridge, render_workspace_daemon_network_policy,
 };
 pub(crate) use network::{legacy_world_peers, world_peers};
 pub use runtime_policy::{
