@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -45,6 +46,15 @@ type CommandRunOptions struct {
 	User string
 	// Check returns a [*CommandExitError] when the command exits non-zero.
 	Check bool
+	// Name sets an optional durable session label for background runs
+	// ([SandboxCommands.Start] / [SandboxCommands.StartArgs]).
+	Name string
+	// ParentSessionID links a background session to a canonical parent session
+	// UUID in the same environment.
+	ParentSessionID string
+	// EndAfterDetachedSeconds ends a background session once no client has been
+	// attached for this many seconds (0 means never; at most 604800).
+	EndAfterDetachedSeconds uint32
 }
 
 // CommandWaitOptions configures [CommandHandle.Wait].
@@ -72,22 +82,9 @@ const (
 	SandboxSessionStateInterrupted SandboxSessionState = "interrupted"
 )
 
-// SandboxSession is a snapshot of one durable command or PTY session.
-type SandboxSession struct {
-	SessionID         string              `json:"session_id"`
-	State             SandboxSessionState `json:"state"`
-	Command           []string            `json:"command"`
-	WorkingDir        string              `json:"working_dir"`
-	PTY               bool                `json:"pty"`
-	ExitCode          *int32              `json:"exit_code,omitempty"`
-	OutputStartOffset uint64              `json:"output_start_offset"`
-	OutputEndOffset   uint64              `json:"output_end_offset"`
-	StatusMessage     string              `json:"status_message"`
-	Name              string              `json:"name"`
-	CreatedAt         *string             `json:"created_at,omitempty"`
-	StartedAt         *string             `json:"started_at,omitempty"`
-	FinishedAt        *string             `json:"finished_at,omitempty"`
-}
+// SandboxSession is a snapshot of one durable command or PTY session. It is
+// an alias for [EnvironmentSession].
+type SandboxSession = EnvironmentSession
 
 // SessionOutputStream identifies which output stream produced a chunk.
 type SessionOutputStream string
@@ -114,6 +111,8 @@ type SessionOutputPage struct {
 	NextOffset          uint64               `json:"next_offset"`
 	EOF                 bool                 `json:"eof"`
 	RetainedStartOffset uint64               `json:"retained_start_offset"`
+	OutputStartOffset   uint64               `json:"output_start_offset"`
+	OutputEndOffset     uint64               `json:"output_end_offset"`
 	HistoryGap          bool                 `json:"history_gap"`
 }
 
@@ -140,6 +139,12 @@ type TerminalOpenOptions struct {
 	// Term defaults to "xterm-256color" when empty.
 	Term string
 	Name string
+	// ParentSessionID links the PTY session to a canonical parent session UUID
+	// in the same environment.
+	ParentSessionID string
+	// EndAfterDetachedSeconds ends the PTY session once no client has been
+	// attached for this many seconds (0 means never; at most 604800).
+	EndAfterDetachedSeconds uint32
 }
 
 // CommandHandle is a handle to a durable command session started via
@@ -153,13 +158,38 @@ type CommandHandle struct {
 	envID     string
 	onStdout  func(string)
 	onStderr  func(string)
+	mu        sync.RWMutex
+	session   *EnvironmentSession
 }
 
 // SessionID returns the durable session's stable identifier.
 func (h *CommandHandle) SessionID() string { return h.sessionID }
 
 // Command returns a copy of the session's command vector.
-func (h *CommandHandle) Command() []string { return append([]string(nil), h.command...) }
+func (h *CommandHandle) Command() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return append([]string(nil), h.command...)
+}
+
+// Session returns a copy of the last observed [*EnvironmentSession] metadata.
+func (h *CommandHandle) Session() *EnvironmentSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return cloneEnvironmentSession(h.session)
+}
+
+func (h *CommandHandle) setSession(session *EnvironmentSession) {
+	if session == nil {
+		return
+	}
+	h.mu.Lock()
+	h.session = cloneEnvironmentSession(session)
+	if len(session.Command) > 0 {
+		h.command = append([]string(nil), session.Command...)
+	}
+	h.mu.Unlock()
+}
 
 // Status fetches the latest durable session record from the server.
 func (h *CommandHandle) Status(ctx context.Context) (*SandboxSession, error) {
@@ -175,7 +205,26 @@ func (h *CommandHandle) Status(ctx context.Context) (*SandboxSession, error) {
 		return nil, errors.New("codewire: session response omitted session")
 	}
 	session := fromProtoSession(resp.Msg.GetSession())
+	h.setSession(&session)
 	return &session, nil
+}
+
+// Restart restarts this durable session via RestartSession and updates cached
+// session metadata.
+func (h *CommandHandle) Restart(ctx context.Context, opts ...RestartSessionOptions) (*SandboxSession, error) {
+	sc := &SessionsClient{client: h.client, orgID: h.orgID, envID: h.envID}
+	session, err := sc.Restart(ctx, h.sessionID, opts...)
+	if err != nil {
+		return nil, err
+	}
+	h.setSession(session)
+	return session, nil
+}
+
+// Attach opens a live bidirectional [SessionAttachment] to this session.
+func (h *CommandHandle) Attach(ctx context.Context, opts *AttachSessionOptions) (*SessionAttachment, error) {
+	sc := &SessionsClient{client: h.client, orgID: h.orgID, envID: h.envID}
+	return sc.Attach(ctx, h.sessionID, opts)
 }
 
 // SendStdin writes bytes to the running session's stdin.
@@ -208,24 +257,7 @@ func (h *CommandHandle) ReadOutput(ctx context.Context, opts *SessionOutputOptio
 	if err != nil {
 		return nil, connectSDKError(err)
 	}
-	chunks := make([]SessionOutputChunk, 0, len(resp.Msg.GetChunks()))
-	for _, chunk := range resp.Msg.GetChunks() {
-		raw := append([]byte(nil), chunk.GetData()...)
-		chunks = append(chunks, SessionOutputChunk{
-			Offset:     chunk.GetOffset(),
-			NextOffset: chunk.GetNextOffset(),
-			Stream:     fromProtoOutputStream(chunk.GetStream()),
-			Data:       raw,
-			Text:       string(raw),
-		})
-	}
-	return &SessionOutputPage{
-		Chunks:              chunks,
-		NextOffset:          resp.Msg.GetNextOffset(),
-		EOF:                 resp.Msg.GetEof(),
-		RetainedStartOffset: resp.Msg.GetRetainedStartOffset(),
-		HistoryGap:          resp.Msg.GetHistoryGap(),
-	}, nil
+	return fromProtoOutputPage(resp.Msg), nil
 }
 
 // Kill stops the running session.
@@ -444,10 +476,11 @@ func (c *SandboxCommands) Get(ctx context.Context, sessionID string) (*CommandHa
 	session := fromProtoSession(resp.Msg.GetSession())
 	return &CommandHandle{
 		sessionID: session.SessionID,
-		command:   session.Command,
+		command:   append([]string(nil), session.Command...),
 		client:    c.client,
 		orgID:     c.orgID,
 		envID:     c.envID,
+		session:   cloneEnvironmentSession(&session),
 	}, nil
 }
 
@@ -686,14 +719,21 @@ func (c *SandboxCommands) launchBackground(ctx context.Context, argv []string, o
 	if o.Timeout < 0 {
 		return nil, errors.New("codewire: timeout must be positive")
 	}
-	resp, err := c.client.sessions.LaunchSession(ctx, connect.NewRequest(&codewirev1.LaunchSessionRequest{
-		OrgId:         c.orgID,
-		EnvironmentId: c.envID,
-		Command:       argv,
-		WorkingDir:    o.Cwd,
-		Env:           copyStringMap(o.Env),
-		Pty:           false,
-	}))
+	req := &codewirev1.LaunchSessionRequest{
+		OrgId:                   c.orgID,
+		EnvironmentId:           c.envID,
+		Command:                 argv,
+		WorkingDir:              o.Cwd,
+		Env:                     copyStringMap(o.Env),
+		Pty:                     false,
+		Name:                    o.Name,
+		EndAfterDetachedSeconds: o.EndAfterDetachedSeconds,
+	}
+	if o.ParentSessionID != "" {
+		parentID := o.ParentSessionID
+		req.ParentSessionId = &parentID
+	}
+	resp, err := c.client.sessions.LaunchSession(ctx, connect.NewRequest(req))
 	if err != nil {
 		return nil, connectSDKError(err)
 	}
@@ -703,12 +743,13 @@ func (c *SandboxCommands) launchBackground(ctx context.Context, argv []string, o
 	session := fromProtoSession(resp.Msg.GetSession())
 	handle := &CommandHandle{
 		sessionID: session.SessionID,
-		command:   session.Command,
+		command:   append([]string(nil), session.Command...),
 		client:    c.client,
 		orgID:     c.orgID,
 		envID:     c.envID,
 		onStdout:  o.OnStdout,
 		onStderr:  o.OnStderr,
+		session:   cloneEnvironmentSession(&session),
 	}
 	if len(o.Stdin) > 0 {
 		if err := handle.SendStdin(ctx, o.Stdin); err != nil {
@@ -761,18 +802,24 @@ func (t *SandboxTerminal) Open(ctx context.Context, opts *TerminalOpenOptions) (
 		}
 	}
 
-	resp, err := t.client.sessions.LaunchSession(ctx, connect.NewRequest(&codewirev1.LaunchSessionRequest{
-		OrgId:         t.orgID,
-		EnvironmentId: t.envID,
-		Command:       argv,
-		WorkingDir:    o.Cwd,
-		Env:           copyStringMap(o.Env),
-		Pty:           true,
-		Term:          term,
-		Columns:       cols,
-		Rows:          rows,
-		Name:          o.Name,
-	}))
+	req := &codewirev1.LaunchSessionRequest{
+		OrgId:                   t.orgID,
+		EnvironmentId:           t.envID,
+		Command:                 argv,
+		WorkingDir:              o.Cwd,
+		Env:                     copyStringMap(o.Env),
+		Pty:                     true,
+		Term:                    term,
+		Columns:                 cols,
+		Rows:                    rows,
+		Name:                    o.Name,
+		EndAfterDetachedSeconds: o.EndAfterDetachedSeconds,
+	}
+	if o.ParentSessionID != "" {
+		parentID := o.ParentSessionID
+		req.ParentSessionId = &parentID
+	}
+	resp, err := t.client.sessions.LaunchSession(ctx, connect.NewRequest(req))
 	if err != nil {
 		return nil, connectSDKError(err)
 	}
@@ -782,10 +829,11 @@ func (t *SandboxTerminal) Open(ctx context.Context, opts *TerminalOpenOptions) (
 	session := fromProtoSession(resp.Msg.GetSession())
 	handle := &CommandHandle{
 		sessionID: session.SessionID,
-		command:   session.Command,
+		command:   append([]string(nil), session.Command...),
 		client:    t.client,
 		orgID:     t.orgID,
 		envID:     t.envID,
+		session:   cloneEnvironmentSession(&session),
 	}
 	return &TerminalSession{
 		CommandHandle: handle,
@@ -866,20 +914,28 @@ func fromProtoOutputStream(stream codewirev1.EnvironmentSessionOutputStream) Ses
 	}
 }
 
-func fromProtoSession(session *codewirev1.EnvironmentSession) SandboxSession {
-	out := SandboxSession{
-		SessionID:         session.GetSessionId(),
-		State:             fromProtoSessionState(session.GetState()),
-		Command:           append([]string(nil), session.GetCommand()...),
-		WorkingDir:        session.GetWorkingDir(),
-		PTY:               session.GetPty(),
-		OutputStartOffset: session.GetOutputStartOffset(),
-		OutputEndOffset:   session.GetOutputEndOffset(),
-		StatusMessage:     session.GetStatusMessage(),
-		Name:              session.GetName(),
-		CreatedAt:         formatProtoTimestamp(session.GetCreatedAt()),
-		StartedAt:         formatProtoTimestamp(session.GetStartedAt()),
-		FinishedAt:        formatProtoTimestamp(session.GetFinishedAt()),
+func fromProtoSession(session *codewirev1.EnvironmentSession) EnvironmentSession {
+	id := session.GetSessionId()
+	out := EnvironmentSession{
+		ID:                      id,
+		SessionID:               id,
+		Name:                    session.GetName(),
+		State:                   fromProtoSessionState(session.GetState()),
+		Command:                 append([]string(nil), session.GetCommand()...),
+		WorkingDir:              session.GetWorkingDir(),
+		PTY:                     session.GetPty(),
+		CreatedAt:               formatProtoTimestamp(session.GetCreatedAt()),
+		StartedAt:               formatProtoTimestamp(session.GetStartedAt()),
+		FinishedAt:              formatProtoTimestamp(session.GetFinishedAt()),
+		OutputStartOffset:       session.GetOutputStartOffset(),
+		OutputEndOffset:         session.GetOutputEndOffset(),
+		StatusMessage:           session.GetStatusMessage(),
+		ParentSessionID:         copyStringPointer(session.ParentSessionId),
+		CleanupUnknown:          session.GetCleanupUnknown(),
+		LaunchGeneration:        session.GetLaunchGeneration(),
+		EndAfterDetachedSeconds: session.GetEndAfterDetachedSeconds(),
+		InputEndOffset:          copyUint64Pointer(session.InputEndOffset),
+		ProgramStatus:           fromProtoProgramStatus(session.GetProgramStatus()),
 	}
 	if session.ExitCode != nil {
 		ec := session.GetExitCode()

@@ -289,9 +289,10 @@ type Sandbox struct {
 	Terminal *SandboxTerminal
 	Browser  *Browser
 
-	env    *Environment
-	client *Client
-	orgID  string
+	sessions *SessionsClient
+	env      *Environment
+	client   *Client
+	orgID    string
 }
 
 func newSandbox(env *Environment, client *Client) *Sandbox {
@@ -313,11 +314,15 @@ func newSandbox(env *Environment, client *Client) *Sandbox {
 		Ports:    &SandboxPorts{env: env},
 		Terminal: &SandboxTerminal{client: client, orgID: orgID, envID: env.Id},
 		Browser:  newBrowser(client, orgID, env.Id),
+		sessions: &SessionsClient{client: client, orgID: orgID, envID: env.Id},
 		env:      env,
 		client:   client,
 		orgID:    orgID,
 	}
 }
+
+// Sessions returns the managed run / durable session client for this Sandbox.
+func (s *Sandbox) Sessions() *SessionsClient { return s.sessions }
 
 // Environment returns the underlying [*Environment] handle.
 func (s *Sandbox) Environment() *Environment { return s.env }
