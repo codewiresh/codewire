@@ -13,9 +13,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_daemon_bridge::desktop::DesktopCall;
 use codewire_daemon_proto::DAEMON_CAPABILITY_DESKTOP_VNC;
 use codewire_daemon_proto::daemon::v1 as daemon;
-use codewire_orchestration_worker::worker::create::direct_warm::{
-    configured_browser_prewarm_pool, has_ready_direct_slot,
-};
+use codewire_orchestration_worker::worker::create::direct_warm::configured_browser_prewarm_pool;
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::auth::{ApiKeyPermission, AuthUser, CredentialContext};
 use codewire_server_core::connect::{auth_context, auth_user, oauth_bearer_authority, wire_error};
@@ -59,23 +57,96 @@ fn browser_session_claims_counter() -> &'static IntCounterVec {
     })
 }
 
-async fn select_ready_browser_prewarm_shape(
-    state: &ApiState,
+fn resolve_browser_prewarm_shape(
+    configured: Option<crate::sandbox::warm_pool::WorkspaceShape>,
     headless: bool,
     proxy_server: &str,
 ) -> Option<crate::sandbox::warm_pool::WorkspaceShape> {
     if !headless || !proxy_server.is_empty() {
         return None;
     }
-    let wctx = state.inline_worker.as_ref()?;
-    let (shape, target) = configured_browser_prewarm_pool(&wctx.sandbox_cfg)?;
-    has_ready_direct_slot(&state.pool, &target)
-        .await
-        .then_some(shape)
+    configured
 }
-const CREATE_READY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Select the configured `preload: "browser"` pool shape when eligible
+/// (`headless && proxy_server.is_empty()`).
+///
+/// Keeping the browser pool's shape even when that pool is temporarily empty
+/// isolates regular Sandbox warm pools from browser-session burst traffic:
+/// inline warm create leases a pre-warmed browser slot when available
+/// (`prewarmed_browser_hit`), and overflow cold-creates on the browser shape
+/// (`cold_create`) instead of draining the default Sandbox warm pool (#7979).
+/// When no browser pool is configured (or for headed / custom-proxy sessions),
+/// callers fall back to the default Sandbox shape (`shared_warm_fallback`).
+fn select_browser_prewarm_shape(
+    state: &ApiState,
+    headless: bool,
+    proxy_server: &str,
+) -> Option<crate::sandbox::warm_pool::WorkspaceShape> {
+    let wctx = state.inline_worker.as_ref()?;
+    let (shape, _target) = configured_browser_prewarm_pool(&wctx.sandbox_cfg)?;
+    resolve_browser_prewarm_shape(Some(shape), headless, proxy_server)
+}
+
+/// Bound browser readiness below the 60s Connect/gateway deadline so
+/// orchestration can finish rollback and return a clean timeout error before
+/// the transport drops the request (#7979).
+const CREATE_READY_TIMEOUT: Duration = Duration::from_secs(50);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DESKTOP_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cancellation-safe rollback guard for newly provisioned browser sessions.
+///
+/// If the caller disconnects or hits a shorter transport deadline while
+/// awaiting cold creation, browser boot, or ticket minting, `Drop` schedules
+/// `rollback_failed_browser_session` so orphaned cold-creating sandboxes are
+/// torn down immediately instead of saturating storage provisioning (#7979).
+struct BrowserSessionRollbackGuard {
+    armed: Option<(ApiState, AuthUser, String, String)>,
+}
+
+impl BrowserSessionRollbackGuard {
+    fn new(state: &ApiState, user: &AuthUser, org_id: &str, env_id: &str) -> Self {
+        Self {
+            armed: Some((
+                state.clone(),
+                user.clone(),
+                org_id.to_owned(),
+                env_id.to_owned(),
+            )),
+        }
+    }
+
+    fn disarmed() -> Self {
+        Self { armed: None }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+
+    #[cfg(test)]
+    fn is_armed(&self) -> bool {
+        self.armed.is_some()
+    }
+}
+
+impl Drop for BrowserSessionRollbackGuard {
+    fn drop(&mut self) {
+        let Some((state, user, org_id, env_id)) = self.armed.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tracing::warn!(
+                    environment_id = %env_id,
+                    "rolling back cancelled browser session create"
+                );
+                rollback_failed_browser_session(&state, &user, &org_id, &env_id).await;
+            });
+        }
+    }
+}
 
 pub fn router(state: ApiState) -> connectrpc::Router {
     connectrpc::Router::new().add_service(Arc::new(BrowserSessionConnectService { state }))
@@ -378,7 +449,7 @@ async fn create_browser_session_core(
     let prewarm_shape = if is_idempotent_replay {
         None
     } else {
-        select_ready_browser_prewarm_shape(state, headless, &launch.proxy_server).await
+        select_browser_prewarm_shape(state, headless, &launch.proxy_server)
     };
     let (pending_audit, audit_done) = super::audit::pending_created_audit(Some(credential)).unzip();
     let mut body = build_browser_session_environment_body(
@@ -391,6 +462,11 @@ async fn create_browser_session_core(
     body.inline_created_audit = pending_audit;
 
     let environment = Box::pin(create_environment_core(state, user, &request.org_id, body)).await?;
+    let mut rollback_guard = if is_idempotent_replay {
+        BrowserSessionRollbackGuard::disarmed()
+    } else {
+        BrowserSessionRollbackGuard::new(state, user, &request.org_id, &environment.id)
+    };
     if !is_idempotent_replay {
         let claim_path = match (prewarm_shape.is_some(), environment.state == "running") {
             (true, true) => "prewarmed_browser_hit",
@@ -439,6 +515,7 @@ async fn create_browser_session_core(
     )
     .await;
     if let Err(error) = boot {
+        rollback_guard.disarm();
         if !is_idempotent_replay {
             rollback_failed_browser_session(state, user, &request.org_id, &environment.id).await;
         }
@@ -457,6 +534,7 @@ async fn create_browser_session_core(
     {
         Ok(connect) => connect,
         Err(error) => {
+            rollback_guard.disarm();
             if !is_idempotent_replay {
                 rollback_failed_browser_session(state, user, &request.org_id, &environment.id)
                     .await;
@@ -468,6 +546,7 @@ async fn create_browser_session_core(
     let row = fetch_browser_session_row(&state.pool, &request.org_id, &environment.id)
         .await?
         .ok_or_else(|| AppError::NotFound("browser session not found".into()))?;
+    rollback_guard.disarm();
 
     Ok(proto::CreateBrowserSessionResponse {
         session: Some(proto_browser_session(row)).into(),
@@ -923,6 +1002,40 @@ mod tests {
         assert_eq!(prewarm.project_spec.resources.cpu_millicores, Some(4000));
         assert_eq!(prewarm.project_spec.resources.memory_mib, Some(4096));
         assert_eq!(prewarm.project_spec.resources.disk_gib, Some(120));
+    }
+
+    #[test]
+    fn browser_prewarm_shape_stays_isolated_from_default_sandbox_pool() {
+        let browser_shape = crate::sandbox::warm_pool::WorkspaceShape {
+            cpu_millicores: 4000,
+            memory_mib: 4096,
+            disk_gib: 120,
+        };
+        // Headless direct-egress sessions always keep the dedicated browser pool
+        // shape when one is configured so burst overflow cold-creates on the
+        // browser shape instead of draining the default Sandbox warm pool.
+        assert_eq!(
+            resolve_browser_prewarm_shape(Some(browser_shape), true, ""),
+            Some(browser_shape)
+        );
+        // Headed, proxied, or clusters without a browser pool fall back to default.
+        assert_eq!(
+            resolve_browser_prewarm_shape(Some(browser_shape), false, ""),
+            None
+        );
+        assert_eq!(
+            resolve_browser_prewarm_shape(Some(browser_shape), true, "http://proxy.example:8080"),
+            None
+        );
+        assert_eq!(resolve_browser_prewarm_shape(None, true, ""), None);
+    }
+
+    #[test]
+    fn browser_create_ready_timeout_leaves_rollback_headroom_under_gateway_deadline() {
+        assert!(CREATE_READY_TIMEOUT < Duration::from_secs(60));
+        assert!(CREATE_READY_TIMEOUT >= Duration::from_secs(30));
+        let guard = BrowserSessionRollbackGuard::disarmed();
+        assert!(!guard.is_armed());
     }
 
     #[test]
