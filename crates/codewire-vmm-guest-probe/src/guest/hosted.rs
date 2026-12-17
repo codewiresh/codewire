@@ -146,6 +146,10 @@ pub(super) struct HostedState {
     broker_mode: bool,
     confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
     attestation_receipt: Mutex<Option<crate::confidential::kbs::ConfidentialAttestationReceipt>>,
+    /// Per-boot attested binding bearer token fetched from Trustee KBS inside
+    /// SEV-SNP RAM. When present, host-delivered binding and credential tokens
+    /// are ignored so the untrusted host cannot inject or spoof :8087 auth.
+    attested_binding_token: Option<zeroize::Zeroizing<String>>,
     received: Mutex<Received>,
     changed: Condvar,
 }
@@ -156,12 +160,14 @@ impl HostedState {
         broker_mode: bool,
         confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
         attestation_receipt: Option<crate::confidential::kbs::ConfidentialAttestationReceipt>,
+        attested_binding_token: Option<zeroize::Zeroizing<String>>,
     ) -> Self {
         Self {
             layout,
             broker_mode,
             confidential_init_data,
             attestation_receipt: Mutex::new(attestation_receipt),
+            attested_binding_token,
             received: Mutex::new(Received::default()),
             changed: Condvar::new(),
         }
@@ -202,7 +208,14 @@ impl HostedState {
             .context("publish hosted settings before they arrived")?;
         write_settings(&self.layout, &settings)?;
         if let Some(tokens) = &received.tokens {
-            write_tokens(&self.layout, tokens, self.broker_mode, uid, gid)?;
+            write_tokens(
+                &self.layout,
+                tokens,
+                self.attested_binding_token.as_deref().map(String::as_str),
+                self.broker_mode,
+                uid,
+                gid,
+            )?;
         }
         // Root-owned read-only directory bind-mounted into the workspace
         // container for post-restore settings (#6647).
@@ -329,7 +342,7 @@ impl HostedState {
                 received.settings = Some(settings);
                 received.restore = RestorePhase::AwaitingTokens { generation };
             }
-            HostedMessage::Tokens(tokens) => {
+            HostedMessage::Tokens(mut tokens) => {
                 ensure!(
                     !matches!(
                         received.restore,
@@ -341,6 +354,17 @@ impl HostedState {
                     received.settings.is_some(),
                     "hosted tokens arrived before the settings"
                 );
+                if self.attested_binding_token.is_some() {
+                    // Confidential SEV-SNP guests never accept host-delivered
+                    // binding or credential SA tokens.
+                    tokens.binding.clear();
+                    tokens.credential = None;
+                } else {
+                    ensure!(
+                        !tokens.binding.is_empty(),
+                        "hosted tokens require a non-empty binding token"
+                    );
+                }
                 // The egress token is broker mode's alone, and that mode's
                 // need: the two modes stay apart.
                 ensure!(
@@ -348,7 +372,14 @@ impl HostedState {
                     "the hosted tokens do not match this boot's egress mode"
                 );
                 if let Some((uid, gid)) = received.owner {
-                    write_tokens(&self.layout, &tokens, self.broker_mode, uid, gid)?;
+                    write_tokens(
+                        &self.layout,
+                        &tokens,
+                        self.attested_binding_token.as_deref().map(String::as_str),
+                        self.broker_mode,
+                        uid,
+                        gid,
+                    )?;
                 }
                 received.tokens = Some(tokens);
                 if let RestorePhase::AwaitingTokens { generation } = received.restore {
@@ -399,25 +430,33 @@ pub(super) fn admit_thaw() -> Result<()> {
 /// exchange derives its key from the current boot identity (`checkpoint`), so
 /// a post-restore `Resume` rotates the hosted control key automatically.
 pub(super) fn start(seed: &Seed) -> Result<Arc<HostedState>> {
-    start_with_confidential(seed, None, None)
+    start_with_confidential(seed, None, None, None)
 }
 
 /// Starts the hosted control listener in confidential AMD SEV-SNP mode
 /// (`For #76`), forcing measured `init_data` trust roots and binding URL onto
-/// every received `HostedSettings` and refusing `RestoreSettings`.
+/// every received `HostedSettings`, installing the Trustee-attested binding
+/// token inside guest RAM, and refusing `RestoreSettings`.
 pub(super) fn start_confidential(
     seed: &Seed,
     init_data: crate::confidential::init_data::ConfidentialInitData,
     attestation_receipt: Option<crate::confidential::kbs::ConfidentialAttestationReceipt>,
+    attested_binding_token: zeroize::Zeroizing<String>,
 ) -> Result<Arc<HostedState>> {
     let _ = CONFIDENTIAL.set(());
-    start_with_confidential(seed, Some(init_data), attestation_receipt)
+    start_with_confidential(
+        seed,
+        Some(init_data),
+        attestation_receipt,
+        Some(attested_binding_token),
+    )
 }
 
 fn start_with_confidential(
     _seed: &Seed,
     confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
     attestation_receipt: Option<crate::confidential::kbs::ConfidentialAttestationReceipt>,
+    attested_binding_token: Option<zeroize::Zeroizing<String>>,
 ) -> Result<Arc<HostedState>> {
     // Verify the current boot identity yields a valid key before listening.
     current_control_key()?;
@@ -434,6 +473,7 @@ fn start_with_confidential(
         mode == HostedEgressMode::Broker,
         confidential_init_data,
         attestation_receipt,
+        attested_binding_token,
     ));
     let _ = HOSTED_STATE.set(Arc::clone(&state)); // Set once per boot.
     let served = Arc::clone(&state);
@@ -754,14 +794,19 @@ fn remove_if_present(path: &Path) -> Result<()> {
 fn write_tokens(
     layout: &HostedLayout,
     tokens: &HostedTokens,
+    attested_binding_token: Option<&str>,
     broker_mode: bool,
     uid: u32,
     gid: u32,
 ) -> Result<()> {
+    let (binding_token, credential_token) = match attested_binding_token {
+        Some(attested) => (Some(attested), None),
+        None => (Some(tokens.binding.as_str()), tokens.credential.as_deref()),
+    };
     for (directory, token) in [
-        (&layout.binding_token_dir, Some(&tokens.binding)),
-        (&layout.credential_token_dir, tokens.credential.as_ref()),
-        (&layout.egress_token_dir, tokens.egress.as_ref()),
+        (&layout.binding_token_dir, binding_token),
+        (&layout.credential_token_dir, credential_token),
+        (&layout.egress_token_dir, tokens.egress.as_deref()),
     ] {
         if directory == &layout.egress_token_dir && !broker_mode {
             continue;
@@ -1334,7 +1379,7 @@ mod tests {
     fn init_running_boot(layout: HostedLayout) -> HostedState {
         // SAFETY: getuid and getgid read this process's ids and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let state = HostedState::new(layout, true, None, None);
+        let state = HostedState::new(layout, true, None, None, None);
         state
             .accept(HostedMessage::Settings(test_settings(
                 "old-pod-uid",
@@ -1374,7 +1419,18 @@ mod tests {
             raw_init_data.as_bytes(),
         )
         .unwrap();
-        let state = HostedState::new(test_layout(dir.path()), true, Some(init_data), None);
+        let state = HostedState::new(
+            test_layout(dir.path()),
+            true,
+            Some(init_data),
+            None,
+            Some(zeroize::Zeroizing::new(
+                codewire_daemon_proto::format_confidential_attested_binding_token(
+                    "550e8400-e29b-41d4-a716-446655440000",
+                    &[0x33u8; codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES],
+                ),
+            )),
+        );
 
         let mut hostile = test_settings("pod-uid-1", "rogue.crt", "ROGUE-CA");
         hostile.environment.insert(

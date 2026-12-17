@@ -45,6 +45,7 @@ const KEY_VERSION: i32 = 1;
 const OPENBAO_AUTH_MOUNT: &str = "kubernetes-codewire";
 pub(crate) const KBS_RESOURCE_PREFIX: &str = "default/codewire-workspace-luks";
 const KBS_MANIFEST_RESOURCE_PREFIX: &str = "default/codewire-storage-manifests";
+const KBS_BINDING_RESOURCE_TYPE: &str = "codewire-workspace-binding";
 const OPENBAO_PARENT_PATH: &str = "confidential-storage";
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_INIT_DATA_BYTES: usize = 1024 * 1024;
@@ -255,6 +256,11 @@ pub trait KbsAdmin: Send + Sync {
         manifest_uri: &str,
         manifest: &[u8],
     ) -> Result<(), ProviderError>;
+    async fn set_binding_secret_resource(
+        &self,
+        environment_id: &str,
+        secret: &[u8],
+    ) -> Result<(), ProviderError>;
     async fn set_init_data_authorization(
         &self,
         environment_id: &str,
@@ -262,6 +268,10 @@ pub trait KbsAdmin: Send + Sync {
         init_data_sha256: &str,
     ) -> Result<(), ProviderError>;
     async fn revoke_init_data_authorization(
+        &self,
+        environment_id: &str,
+    ) -> Result<(), ProviderError>;
+    async fn delete_binding_secret_resource(
         &self,
         environment_id: &str,
     ) -> Result<(), ProviderError>;
@@ -287,10 +297,11 @@ pub trait MetadataStore: Send + Sync {
     async fn mark_error(&self, environment_id: &str, error: &str) -> anyhow::Result<()>;
     async fn mark_deleting(&self, environment_id: &str) -> anyhow::Result<Option<String>>;
     async fn mark_deleted(&self, environment_id: &str) -> anyhow::Result<()>;
-    async fn record_init_data_sha256(
+    async fn record_init_data_authorization(
         &self,
         _environment_id: &str,
         _init_data_sha256: &str,
+        _binding_secret_sha256: &str,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -487,7 +498,21 @@ impl ConfidentialStorageManager {
         let storage_manifest_tag = manifest_resource_tag(manifest_uri)
             .ok_or_else(|| anyhow::anyhow!("confidential storage manifest URI is invalid"))?;
         let init_data_sha256 = hex_sha256(init_data);
+        let mut binding_secret = Zeroizing::new([0u8; KEY_BYTES]);
+        rand::rngs::OsRng.fill_bytes(&mut *binding_secret);
+        let binding_secret_sha256 =
+            codewire_daemon_proto::confidential_attested_binding_secret_sha256_hex(&binding_secret);
 
+        // Upload the per-boot binding secret BEFORE authorizing init_data in
+        // RVPS so an attested SEV-SNP guest always finds its secret present.
+        if let Err(error) = self
+            .kbs
+            .set_binding_secret_resource(environment_id, &*binding_secret)
+            .await
+        {
+            self.record_provider_error(environment_id, &error).await;
+            return Err(error.into());
+        }
         if let Err(error) = self
             .kbs
             .set_init_data_authorization(environment_id, storage_manifest_tag, &init_data_sha256)
@@ -497,7 +522,11 @@ impl ConfidentialStorageManager {
             return Err(error.into());
         }
         self.metadata
-            .record_init_data_sha256(environment_id, &init_data_sha256)
+            .record_init_data_authorization(
+                environment_id,
+                &init_data_sha256,
+                &binding_secret_sha256,
+            )
             .await?;
 
         Ok(init_data_sha256)
@@ -506,13 +535,21 @@ impl ConfidentialStorageManager {
     /// Withdraw the environment's init-data authorization once its Pod is
     /// gone (Program #2238 B2c). A stopped confidential environment then
     /// authorizes no guest, so no VM booted from its last init-data receives
-    /// its key until the next start authorizes again. Idempotent.
+    /// its key or binding secret until the next start authorizes again. Idempotent.
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
     pub async fn revoke_init_data(&self, environment_id: &str) -> anyhow::Result<()> {
         validate_environment_id(environment_id)?;
         if let Err(error) = self
             .kbs
             .revoke_init_data_authorization(environment_id)
+            .await
+        {
+            self.record_provider_error(environment_id, &error).await;
+            return Err(error.into());
+        }
+        if let Err(error) = self
+            .kbs
+            .delete_binding_secret_resource(environment_id)
             .await
         {
             self.record_provider_error(environment_id, &error).await;
@@ -532,6 +569,14 @@ impl ConfidentialStorageManager {
         if let Err(error) = self
             .kbs
             .revoke_init_data_authorization(environment_id)
+            .await
+        {
+            self.record_provider_error(environment_id, &error).await;
+            return Err(error.into());
+        }
+        if let Err(error) = self
+            .kbs
+            .delete_binding_secret_resource(environment_id)
             .await
         {
             self.record_provider_error(environment_id, &error).await;
@@ -824,19 +869,23 @@ impl MetadataStore for PgMetadataStore {
         update_metadata_state(&self.pool, environment_id, "deleted", None).await
     }
 
-    async fn record_init_data_sha256(
+    async fn record_init_data_authorization(
         &self,
         environment_id: &str,
         init_data_sha256: &str,
+        binding_secret_sha256: &str,
     ) -> anyhow::Result<()> {
         sqlx::query(
             r#"UPDATE confidential_storage_keys
-               SET init_data_sha256 = $2, updated_at = NOW()
+               SET init_data_sha256 = $2,
+                   binding_secret_sha256 = $3,
+                   updated_at = NOW()
                WHERE environment_id = $1
                  AND state NOT IN ('deleting', 'deleted')"#,
         )
         .bind(environment_id)
         .bind(init_data_sha256)
+        .bind(binding_secret_sha256)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -845,7 +894,9 @@ impl MetadataStore for PgMetadataStore {
     async fn clear_init_data_sha256(&self, environment_id: &str) -> anyhow::Result<()> {
         sqlx::query(
             r#"UPDATE confidential_storage_keys
-               SET init_data_sha256 = NULL, updated_at = NOW()
+               SET init_data_sha256 = NULL,
+                   binding_secret_sha256 = NULL,
+                   updated_at = NOW()
                WHERE environment_id = $1"#,
         )
         .bind(environment_id)
@@ -1483,6 +1534,12 @@ impl TrusteeKbsClient {
         self.resource_url("codewire-workspace-luks", environment_id)
     }
 
+    fn binding_secret_resource_url(&self, environment_id: &str) -> Result<Url, ProviderError> {
+        validate_environment_id(environment_id)
+            .map_err(|_| ProviderError::new("KBS binding secret path validation", None))?;
+        self.resource_url(KBS_BINDING_RESOURCE_TYPE, environment_id)
+    }
+
     fn manifest_resource_url(&self, uri: &str) -> Result<Url, ProviderError> {
         let prefix = format!("kbs:///{KBS_MANIFEST_RESOURCE_PREFIX}/sha256-");
         let fingerprint = uri
@@ -1567,6 +1624,34 @@ impl KbsAdmin for TrusteeKbsClient {
         } else {
             Err(ProviderError::new(
                 "KBS resource provision",
+                Some(response.status()),
+            ))
+        }
+    }
+
+    async fn set_binding_secret_resource(
+        &self,
+        environment_id: &str,
+        secret: &[u8],
+    ) -> Result<(), ProviderError> {
+        if secret.len() != KEY_BYTES {
+            return Err(ProviderError::new("KBS binding secret validation", None));
+        }
+        let token = self.auth.bearer_token(AuthScope::ManifestWrite)?;
+        let response = self
+            .http
+            .post(self.binding_secret_resource_url(environment_id)?)
+            .bearer_auth(token.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(secret.to_vec())
+            .send()
+            .await
+            .map_err(|_| ProviderError::new("KBS binding secret provision", None))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(ProviderError::new(
+                "KBS binding secret provision",
                 Some(response.status()),
             ))
         }
@@ -1665,6 +1750,28 @@ impl KbsAdmin for TrusteeKbsClient {
             "KBS init-data authorization revoke",
         )
         .await
+    }
+
+    async fn delete_binding_secret_resource(
+        &self,
+        environment_id: &str,
+    ) -> Result<(), ProviderError> {
+        let token = self.auth.bearer_token(AuthScope::ResourceDelete)?;
+        let response = self
+            .http
+            .delete(self.binding_secret_resource_url(environment_id)?)
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(|_| ProviderError::new("KBS binding secret delete", None))?;
+        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(ProviderError::new(
+                "KBS binding secret delete",
+                Some(response.status()),
+            ))
+        }
     }
 
     async fn delete_manifest_resource(&self, manifest_uri: &str) -> Result<(), ProviderError> {
@@ -1937,6 +2044,18 @@ mod tests {
             Ok(())
         }
 
+        async fn set_binding_secret_resource(
+            &self,
+            _: &str,
+            secret: &[u8],
+        ) -> Result<(), ProviderError> {
+            self.events.lock().await.push("kbs.binding-secret-set");
+            if self.fail || secret.len() != KEY_BYTES {
+                return Err(ProviderError::new("KBS binding secret provision", None));
+            }
+            Ok(())
+        }
+
         async fn set_init_data_authorization(
             &self,
             environment_id: &str,
@@ -1955,6 +2074,11 @@ mod tests {
         async fn revoke_init_data_authorization(&self, _: &str) -> Result<(), ProviderError> {
             self.events.lock().await.push("kbs.authorization-revoke");
             self.authorizations.lock().await.clear();
+            Ok(())
+        }
+
+        async fn delete_binding_secret_resource(&self, _: &str) -> Result<(), ProviderError> {
+            self.events.lock().await.push("kbs.binding-secret-delete");
             Ok(())
         }
 
@@ -2108,7 +2232,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(digest, hex_sha256(init_data));
-        assert_eq!(events.lock().await.as_slice(), ["kbs.authorization-set"]);
+        assert_eq!(
+            events.lock().await.as_slice(),
+            ["kbs.binding-secret-set", "kbs.authorization-set"]
+        );
         assert_eq!(
             kbs.authorizations.lock().await.as_slice(),
             [(
@@ -2148,14 +2275,22 @@ mod tests {
         events.lock().await.clear();
 
         manager.revoke_init_data(ENVIRONMENT_ID).await.unwrap();
-        assert_eq!(events.lock().await.as_slice(), ["kbs.authorization-revoke"]);
+        assert_eq!(
+            events.lock().await.as_slice(),
+            ["kbs.authorization-revoke", "kbs.binding-secret-delete"]
+        );
         assert!(kbs.authorizations.lock().await.is_empty());
         // Idempotent, and only for a canonical environment UUID.
         manager.revoke_init_data(ENVIRONMENT_ID).await.unwrap();
         assert!(manager.revoke_init_data("env-1").await.is_err());
         assert_eq!(
             events.lock().await.as_slice(),
-            ["kbs.authorization-revoke", "kbs.authorization-revoke"]
+            [
+                "kbs.authorization-revoke",
+                "kbs.binding-secret-delete",
+                "kbs.authorization-revoke",
+                "kbs.binding-secret-delete",
+            ]
         );
     }
 
@@ -2338,6 +2473,7 @@ mod tests {
             [
                 "metadata.deleting",
                 "kbs.authorization-revoke",
+                "kbs.binding-secret-delete",
                 "kbs.manifest-delete",
                 "kbs.key-delete",
                 "openbao.delete",

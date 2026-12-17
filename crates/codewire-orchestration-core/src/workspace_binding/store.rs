@@ -155,6 +155,35 @@ pub enum HostKeyRecord {
     Conflict,
 }
 
+/// Result of verifying a confidential SEV-SNP Pod's per-boot Trustee-released
+/// `WorkspaceBindingService` (:8087) binding secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfidentialBindingAuth {
+    /// Secret digest matched the active confidential environment and its
+    /// recorded Pod binding.
+    Verified {
+        namespace: String,
+        pod_name: String,
+        pod_uid: String,
+    },
+    /// Secret digest matched the active confidential environment, but the
+    /// Pod's `sandbox_workspace_bindings` row has not been committed yet.
+    NotRecordedYet,
+    /// Unknown environment, revoked/deleting secret, or digest mismatch.
+    Unauthenticated,
+}
+
+fn constant_time_eq_ascii(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[async_trait]
 pub trait BindingStore: Send + Sync {
     /// The live binding of the reviewed Pod, if one is recorded and its
@@ -448,6 +477,17 @@ pub trait BindingStore: Send + Sync {
         _environment_id: &str,
     ) -> Result<Option<(String, String)>, BindingStoreUnavailable> {
         Ok(None)
+    }
+
+    /// Verifies a confidential SEV-SNP Pod's per-boot Trustee-released binding
+    /// secret digest against `confidential_storage_keys.binding_secret_sha256`
+    /// in constant time and returns its active Pod coordinates.
+    async fn verify_confidential_binding_secret(
+        &self,
+        _environment_id: &str,
+        _secret_sha256: &str,
+    ) -> Result<ConfidentialBindingAuth, BindingStoreUnavailable> {
+        Ok(ConfidentialBindingAuth::Unauthenticated)
     }
 
     /// Persists a cryptographically verified confidential attestation row
@@ -1306,6 +1346,84 @@ impl BindingStore for PgBindingStore {
             BindingStoreUnavailable
         })?;
         Ok(Some((manifest_sha, init_data_sha)))
+    }
+
+    async fn verify_confidential_binding_secret(
+        &self,
+        environment_id: &str,
+        secret_sha256: &str,
+    ) -> Result<ConfidentialBindingAuth, BindingStoreUnavailable> {
+        let row = sqlx::query(
+            r#"SELECT k.binding_secret_sha256,
+                      w.namespace,
+                      w.pod_name,
+                      w.pod_uid
+                 FROM confidential_storage_keys k
+                 JOIN environments e
+                   ON e.id = k.environment_id
+            LEFT JOIN LATERAL (
+                      SELECT w.namespace, w.pod_name, w.pod_uid
+                        FROM sandbox_workspace_bindings w
+                        JOIN sandbox_environment_backend b
+                          ON b.environment_id = w.environment_id
+                         AND b.pod_uid = w.pod_uid
+                         AND b.namespace = w.namespace
+                         AND b.bound_at IS NOT NULL
+                       WHERE w.environment_id = k.environment_id
+                         AND w.released_at IS NULL
+                       ORDER BY w.bound_at DESC
+                       LIMIT 1
+                 ) w ON TRUE
+                WHERE k.environment_id = $1
+                  AND k.state NOT IN ('deleting', 'deleted')
+                  AND k.binding_secret_sha256 IS NOT NULL
+                  AND e.type = 'sandbox'
+                  AND e.isolation_tier = 'confidential'
+                  AND e.deletion_requested_at IS NULL"#,
+        )
+        .bind(environment_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                environment_id,
+                "confidential attested binding verification query failed"
+            );
+            BindingStoreUnavailable
+        })?;
+        let Some(row) = row else {
+            return Ok(ConfidentialBindingAuth::Unauthenticated);
+        };
+        let stored_sha256: String = row.try_get("binding_secret_sha256").map_err(|error| {
+            tracing::warn!(error = %error, "decode confidential binding_secret_sha256 failed");
+            BindingStoreUnavailable
+        })?;
+        if !constant_time_eq_ascii(stored_sha256.as_bytes(), secret_sha256.as_bytes()) {
+            return Ok(ConfidentialBindingAuth::Unauthenticated);
+        }
+        let namespace: Option<String> = row.try_get("namespace").map_err(|error| {
+            tracing::warn!(error = %error, "decode confidential binding namespace failed");
+            BindingStoreUnavailable
+        })?;
+        let pod_name: Option<String> = row.try_get("pod_name").map_err(|error| {
+            tracing::warn!(error = %error, "decode confidential binding pod_name failed");
+            BindingStoreUnavailable
+        })?;
+        let pod_uid: Option<String> = row.try_get("pod_uid").map_err(|error| {
+            tracing::warn!(error = %error, "decode confidential binding pod_uid failed");
+            BindingStoreUnavailable
+        })?;
+        match (namespace, pod_name, pod_uid) {
+            (Some(namespace), Some(pod_name), Some(pod_uid)) => {
+                Ok(ConfidentialBindingAuth::Verified {
+                    namespace,
+                    pod_name,
+                    pod_uid,
+                })
+            }
+            _ => Ok(ConfidentialBindingAuth::NotRecordedYet),
+        }
     }
 
     async fn record_confidential_attestation(

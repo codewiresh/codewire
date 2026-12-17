@@ -236,6 +236,37 @@ fn hosted_daemon_binding_state_lives_in_one_owner_directory() {
 }
 
 #[test]
+fn confidential_attested_binding_token_round_trips_and_rejects_malformed() {
+    let env_id = "be31063a-8ec8-46d5-aa17-75cda1729370";
+    let secret = [0x5au8; CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES];
+    let token = format_confidential_attested_binding_token(env_id, &secret);
+    assert!(token.starts_with(CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX));
+    let (parsed_env, parsed_secret) = parse_confidential_attested_binding_token(&token).unwrap();
+    assert_eq!(parsed_env, env_id);
+    assert_eq!(parsed_secret, secret);
+    let sha = confidential_attested_binding_secret_sha256_hex(&secret);
+    assert_eq!(sha.len(), 64);
+    assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+    // Reject wrong prefix, uppercase UUID, uppercase hex, truncated secret, or JWT.
+    for bad in [
+        "",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.sig",
+        &token.to_uppercase(),
+        &format!("{CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX}{env_id}.deadbeef"),
+        &format!(
+            "{CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX}not-a-uuid.{}",
+            "aa".repeat(32)
+        ),
+    ] {
+        assert!(
+            parse_confidential_attested_binding_token(bad).is_none(),
+            "unexpectedly accepted {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn credential_bridge_capabilities_are_bounded_canonical_names() {
     for capability in [
         CREDENTIAL_BRIDGE_CAPABILITY_CODEX_LOGIN,

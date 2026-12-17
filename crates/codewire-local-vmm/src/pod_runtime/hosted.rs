@@ -165,6 +165,38 @@ pub(super) fn read_tokens(
     Ok(tokens)
 }
 
+/// Confidential SEV-SNP Pods mount neither `workspace-binding-identity` nor
+/// `credential-workspace-identity` on the host `runc` container; only the
+/// broker-mode `cw-egress` token crosses from the host.
+pub(super) fn read_confidential_tokens(
+    paths: &HostedPaths,
+    mode: EgressMode,
+) -> Result<HostedTokens, PodRuntimeError> {
+    let token = |path: &Path| -> Result<Option<String>, PodRuntimeError> {
+        match read_bounded(path, MAX_TOKEN_BYTES) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map(|text| Some(text.trim_end().to_owned()))
+                .map_err(|_| PodRuntimeError::Setting("a projected token")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(PodRuntimeError::Setting("a projected token")),
+        }
+    };
+    let tokens = HostedTokens {
+        binding: String::new(),
+        credential: None,
+        egress: match mode {
+            EgressMode::GuestCarried => None,
+            EgressMode::Broker => Some(
+                token(&paths.egress_token)?.ok_or(PodRuntimeError::Setting("the egress token"))?,
+            ),
+        },
+    };
+    tokens
+        .validate()
+        .map_err(|_| PodRuntimeError::Setting("a projected token"))?;
+    Ok(tokens)
+}
+
 /// `CODEWIRE_POD_PLATFORM_PEERS`: comma-separated literal `IPv4:port` pairs.
 /// The policy refuses names and the reserved classes; this also refuses any
 /// address on one of the Pod's own interfaces.
@@ -729,6 +761,20 @@ mod tests {
                 .egress,
             None
         );
+        // Confidential SEV-SNP Pods mount neither binding_token nor
+        // credential_token on the host container; read_confidential_tokens
+        // succeeds with those files absent and sends only the egress token.
+        let conf_paths = HostedPaths {
+            binding_tls_roots: directory.path().join("absent"),
+            coordinator_extra_roots: directory.path().join("absent"),
+            binding_token: directory.path().join("absent-binding"),
+            credential_token: directory.path().join("absent-credential"),
+            egress_token: egress.clone(),
+        };
+        let conf_tokens = read_confidential_tokens(&conf_paths, EgressMode::Broker).unwrap();
+        assert!(conf_tokens.binding.is_empty());
+        assert!(conf_tokens.credential.is_none());
+        assert_eq!(conf_tokens.egress.as_deref(), Some("eyJh.eyJl.c2ln"));
         // A rotation is seen as a change, so the refresh resends all three.
         let first = read_tokens(&paths, EgressMode::Broker).unwrap();
         fs::write(&egress, b"eyJh.eyJm.c2ln\n").unwrap();

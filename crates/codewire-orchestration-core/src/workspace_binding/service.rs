@@ -27,7 +27,7 @@ use codewire_proto::codewire::internal::v1::{
 use codewire_server_core::bounded_http1::PeerAddr;
 use codewire_server_core::peer_token::{self, PEER_TOKEN_LIFETIME_SECS};
 use codewire_server_core::pod_identity::{
-    PodIdentityError, VerifiedPodIdentity, pre_review_bearer_filter,
+    PodIdentityError, VerifiedPodIdentity, bearer_token, pre_review_bearer_filter,
 };
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
 use tokio::time::Instant;
@@ -43,9 +43,10 @@ use super::limits::{PodSlot, RequestLimits};
 use super::metrics;
 use super::self_check;
 use super::store::{
-    BindDefaults, BindingNotifications, BindingStore, HostKeyNotifications, HostKeyRecord,
-    InterceptionNotifications, LiveBinding, MeshAttachment, MeshAttachmentReport, MeshIssueOutcome,
-    MeshReplyTarget, TailscaleStatusReport, WorkspaceTailscaleTarget,
+    BindDefaults, BindingNotifications, BindingStore, ConfidentialBindingAuth,
+    HostKeyNotifications, HostKeyRecord, InterceptionNotifications, LiveBinding, MeshAttachment,
+    MeshAttachmentReport, MeshIssueOutcome, MeshReplyTarget, TailscaleStatusReport,
+    WorkspaceTailscaleTarget,
 };
 use super::{BINDING_REQUERY_INTERVAL, MAX_BIND_WAIT};
 use crate::environment_auth::{WorkspaceCredentialScope, issue_workspace_daemon_credential};
@@ -400,43 +401,100 @@ impl WorkspaceBindingState {
             .map_err(|_| BindError::Unavailable)
     }
 
-    /// §4.1–§4.4 and S1, shared by every method, in this order. Garbage and
-    /// an over-budget peer are refused before any TokenReview (§4.1);
-    /// TokenReview is the only authentication (§4.2); the namespace and
-    /// per-Pod slot are checked before any Pod read (§4.3); then the live Pod
-    /// by the reviewed name must be the reviewed incarnation, called from its
-    /// own transport address (§4.4, S1). A missing Pod is `NotFound`, apart
-    /// from a Pod that may not bind.
+    /// §4.1–§4.4 and S1, shared by every method, in this order.
+    ///
+    /// Confidential SEV-SNP Pods authenticate exclusively with their per-boot
+    /// Trustee-released binding secret (`cw-attested-v1.<env_id>.<hex>`) and
+    /// never via Kubernetes `TokenReview`. Non-confidential Pods authenticate
+    /// via Kubernetes `TokenReview` + live Pod + peer IP.
     async fn authenticate(
         &self,
         headers: &HeaderMap,
         peer: Option<IpAddr>,
     ) -> Result<Caller, BindError> {
-        // §4.1: reject before review, at no TokenReview cost.
         let peer = peer.ok_or(BindError::Unavailable)?;
         if !self.limits.allow_peer(peer) {
             return Err(BindError::ResourceExhausted);
         }
-        pre_review_bearer_filter(headers).map_err(identity_error)?;
+        self.authenticate_peer(headers, peer, false, true).await
+    }
 
-        // §4.2: TokenReview is the only authentication.
-        let identity = {
-            let _slot = self
-                .limits
-                .review_slot()
-                .await
-                .ok_or(BindError::Unavailable)?;
-            self.review(headers).await?
+    /// Authenticates `headers` from an already rate-checked `peer`. When
+    /// `live` is true, bypasses positive TokenReview and Pod metadata caches.
+    async fn authenticate_peer(
+        &self,
+        headers: &HeaderMap,
+        peer: IpAddr,
+        live: bool,
+        take_pod_slot: bool,
+    ) -> Result<Caller, BindError> {
+        let raw_token = bearer_token(headers).map_err(identity_error)?;
+        let (identity, attested_confidential) = if raw_token
+            .starts_with(codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX)
+        {
+            let identity = self.verify_attested_confidential(&raw_token).await?;
+            (identity, true)
+        } else {
+            // §4.1: reject garbage before spending a TokenReview slot.
+            pre_review_bearer_filter(headers).map_err(identity_error)?;
+            // §4.2: TokenReview for non-confidential Pods only.
+            let identity = {
+                let _slot = self
+                    .limits
+                    .review_slot()
+                    .await
+                    .ok_or(BindError::Unavailable)?;
+                if live {
+                    self.review_live(headers).await?
+                } else {
+                    self.review(headers).await?
+                }
+            };
+            (identity, false)
         };
 
         // §4.3: the sandbox namespace only, one request per reviewed Pod.
         self.in_sandbox_namespace(&identity)?;
-        let slot = self
-            .limits
-            .pod_slot(identity.pod_uid())
+        let slot = if take_pod_slot {
+            Some(
+                self.limits
+                    .pod_slot(identity.pod_uid())
+                    .await
+                    .ok_or(BindError::ResourceExhausted)?,
+            )
+        } else {
+            None
+        };
+        self.attest_checked(identity, peer, slot, live, attested_confidential)
             .await
-            .ok_or(BindError::ResourceExhausted)?;
-        self.attest(identity, peer, Some(slot)).await
+    }
+
+    async fn verify_attested_confidential(
+        &self,
+        token: &str,
+    ) -> Result<VerifiedPodIdentity, BindError> {
+        let (env_id, raw_secret) =
+            codewire_daemon_proto::parse_confidential_attested_binding_token(token)
+                .ok_or(BindError::Unauthenticated)?;
+        let raw_secret = zeroize::Zeroizing::new(raw_secret);
+        let secret_sha256 =
+            codewire_daemon_proto::confidential_attested_binding_secret_sha256_hex(&raw_secret);
+        match self
+            .store
+            .verify_confidential_binding_secret(env_id, &secret_sha256)
+            .await
+            .map_err(|_| BindError::Unavailable)?
+        {
+            ConfidentialBindingAuth::Verified {
+                namespace,
+                pod_name,
+                pod_uid,
+            } => Ok(VerifiedPodIdentity::from_attested_confidential_binding(
+                namespace, pod_name, pod_uid,
+            )),
+            ConfidentialBindingAuth::NotRecordedYet => Err(BindError::NotFound),
+            ConfidentialBindingAuth::Unauthenticated => Err(BindError::Unauthenticated),
+        }
     }
 
     /// The TokenReview of the request's bearer. The caller holds a review
@@ -470,32 +528,13 @@ impl WorkspaceBindingState {
         Ok(())
     }
 
-    /// §4.4: the live Pod by the reviewed name and UID, called from its own
-    /// address (S1).
-    async fn attest(
-        &self,
-        identity: VerifiedPodIdentity,
-        peer: IpAddr,
-        slot: Option<PodSlot>,
-    ) -> Result<Caller, BindError> {
-        self.attest_checked(identity, peer, slot, false).await
-    }
-
-    async fn attest_live(
-        &self,
-        identity: VerifiedPodIdentity,
-        peer: IpAddr,
-        slot: Option<PodSlot>,
-    ) -> Result<Caller, BindError> {
-        self.attest_checked(identity, peer, slot, true).await
-    }
-
     async fn attest_checked(
         &self,
         identity: VerifiedPodIdentity,
         peer: IpAddr,
         slot: Option<PodSlot>,
         live: bool,
+        attested_confidential: bool,
     ) -> Result<Caller, BindError> {
         let member = if live {
             self.attested_member_live(&identity).await?
@@ -510,6 +549,16 @@ impl WorkspaceBindingState {
         if !authorize::direct_bindable_pod(&member, &identity)
             && authorize::bindable_pod(&member, &identity).is_none()
         {
+            self.runtime()?
+                .invalidate_pod_attestation(identity.pod_uid());
+            return Err(BindError::PermissionDenied);
+        }
+        let is_confidential = member
+            .labels
+            .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL);
+        if is_confidential != attested_confidential {
             self.runtime()?
                 .invalidate_pod_attestation(identity.pod_uid());
             return Err(BindError::PermissionDenied);
@@ -660,7 +709,7 @@ impl WorkspaceBindingState {
         self.bound_caller(caller).await
     }
 
-    /// An already-bound caller authenticated via live TokenReview and live Pod
+    /// An already-bound caller authenticated via live verification and live Pod
     /// read (for credential-minting RPCs).
     async fn bound_live(
         &self,
@@ -671,22 +720,7 @@ impl WorkspaceBindingState {
         if !self.limits.allow_peer(peer) {
             return Err(BindError::ResourceExhausted);
         }
-        pre_review_bearer_filter(headers).map_err(identity_error)?;
-        let identity = {
-            let _slot = self
-                .limits
-                .review_slot()
-                .await
-                .ok_or(BindError::Unavailable)?;
-            self.review_live(headers).await?
-        };
-        self.in_sandbox_namespace(&identity)?;
-        let slot = self
-            .limits
-            .pod_slot(identity.pod_uid())
-            .await
-            .ok_or(BindError::ResourceExhausted)?;
-        let caller = self.attest_live(identity, peer, Some(slot)).await?;
+        let caller = self.authenticate_peer(headers, peer, true, true).await?;
         self.bound_caller(caller).await
     }
 

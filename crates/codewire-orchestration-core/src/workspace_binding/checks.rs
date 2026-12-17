@@ -24,6 +24,11 @@ pub fn credential_scope(member: &MemberFacts) -> Option<WorkspaceCredentialScope
     if !member.has_spec {
         return None;
     }
+    let is_confidential = member
+        .labels
+        .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+        .map(String::as_str)
+        == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL);
     let binding_volume = member.volumes.iter().any(|volume| {
         volume.name == WORKSPACE_BINDING_VOLUME
             && volume
@@ -31,12 +36,26 @@ pub fn credential_scope(member: &MemberFacts) -> Option<WorkspaceCredentialScope
                 .iter()
                 .any(|audience| audience == WORKSPACE_BINDING_TOKEN_AUDIENCE)
     });
+    let binding_url = workspace_container(member).is_some_and(|container| {
+        container
+            .env
+            .iter()
+            .any(|variable| variable.name == codewire_daemon_proto::WORKSPACE_BINDING_URL_ENV)
+    });
     let environment_token = workspace_container(member).is_some_and(|container| {
         container
             .env
             .iter()
             .any(|variable| variable.name == DAEMON_AUTH_TOKEN_ENV)
     });
+    if is_confidential {
+        // Confidential SEV-SNP Pods mount no projected binding SA token on the
+        // host `runc` container; they authenticate via Trustee-released secret.
+        return match (binding_volume, binding_url, environment_token) {
+            (false, true, false) => Some(WorkspaceCredentialScope::Pod),
+            _ => None,
+        };
+    }
     match (binding_volume, environment_token) {
         (true, false) => Some(WorkspaceCredentialScope::Pod),
         (false, true) => Some(WorkspaceCredentialScope::Environment),

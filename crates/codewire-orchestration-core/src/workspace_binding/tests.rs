@@ -512,6 +512,10 @@ pub(super) struct FakeStore {
     bound_secrets: Mutex<HashMap<String, Vec<codewire_access::FirstBindSecret>>>,
     /// The code and sentence a first bind refused for its bound secrets kept.
     refusal: Mutex<Option<(String, String)>>,
+    /// Per-boot Trustee-released attested binding secret digest for
+    /// confidential SEV-SNP Pods (`(environment_id, secret_sha256,
+    /// binding_recorded)`).
+    attested_confidential_secret: Mutex<Option<(String, String, bool)>>,
 }
 
 impl FakeStore {
@@ -538,7 +542,19 @@ impl FakeStore {
             first_bind_secrets: Mutex::new(Ok(Vec::new())),
             bound_secrets: Mutex::new(HashMap::new()),
             refusal: Mutex::new(None),
+            attested_confidential_secret: Mutex::new(None),
         })
+    }
+
+    fn with_attested_confidential_secret(
+        self: Arc<Self>,
+        secret: &[u8; codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES],
+        binding_recorded: bool,
+    ) -> Arc<Self> {
+        let sha = codewire_daemon_proto::confidential_attested_binding_secret_sha256_hex(secret);
+        *self.attested_confidential_secret.lock().unwrap() =
+            Some((ENVIRONMENT_ID.to_owned(), sha, binding_recorded));
+        self
     }
 
     fn attached(self: Arc<Self>) -> Arc<Self> {
@@ -773,6 +789,29 @@ impl BindingStore for FakeStore {
             ));
         }
         Ok(attached)
+    }
+
+    async fn verify_confidential_binding_secret(
+        &self,
+        environment_id: &str,
+        secret_sha256: &str,
+    ) -> Result<super::store::ConfidentialBindingAuth, BindingStoreUnavailable> {
+        let guard = self.attested_confidential_secret.lock().unwrap();
+        let Some((expected_env, expected_sha, binding_recorded)) = guard.as_ref() else {
+            return Ok(super::store::ConfidentialBindingAuth::Unauthenticated);
+        };
+        if expected_env != environment_id || expected_sha != secret_sha256 {
+            return Ok(super::store::ConfidentialBindingAuth::Unauthenticated);
+        }
+        if *binding_recorded {
+            Ok(super::store::ConfidentialBindingAuth::Verified {
+                namespace: NAMESPACE.to_owned(),
+                pod_name: POD_NAME.to_owned(),
+                pod_uid: POD_UID.to_owned(),
+            })
+        } else {
+            Ok(super::store::ConfidentialBindingAuth::NotRecordedYet)
+        }
     }
 }
 
@@ -1139,17 +1178,33 @@ async fn confidential_broker_mode_interception_defaults_off_and_supports_opt_in(
         pod
     };
     let cluster = |pod| FakeCluster::new(valid_review(), vec![Some(pod)], vec![Some(sandbox())]);
+    let conf_secret = [0x42u8; codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES];
+    let attested_headers = bearer(
+        &codewire_daemon_proto::format_confidential_attested_binding_token(
+            ENVIRONMENT_ID,
+            &conf_secret,
+        ),
+    );
 
-    // Default OFF: confidential Pod (by Pod label) gets interception=false,
-    // records false, and does not require front_door_hosts.
-    let store_label_off = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    // Default OFF: confidential Pod (by Pod label) authenticates with its
+    // Trustee-released attested secret, gets interception=false, records
+    // false, and does not require front_door_hosts.
+    let store_label_off = FakeStore::bound(WorkspaceCredentialScope::Pod)
+        .with_attested_confidential_secret(&conf_secret, true);
     let state_label_off = fixture_with(cluster(broker_pod(true)), store_label_off.clone(), |s| {
         s.with_egress(crate::egress::settings::EgressSettings {
             enabled: true,
             confidential_interception: false,
         })
     });
-    assert!(!state_label_off.bind(20).await.unwrap().interception);
+    assert!(
+        !state_label_off
+            .state
+            .bind(&attested_headers, Some(PEER), 20, None)
+            .await
+            .unwrap()
+            .interception
+    );
     assert_eq!(
         store_label_off
             .interception
@@ -1179,14 +1234,22 @@ async fn confidential_broker_mode_interception_defaults_off_and_supports_opt_in(
 
     // Explicit opt-in: confidential broker-mode sandbox intercepts when
     // `confidential_interception` is enabled.
-    let store_opt_in = FakeStore::returning(vec![Ok(Some(conf_binding.clone()))]);
+    let store_opt_in = FakeStore::returning(vec![Ok(Some(conf_binding.clone()))])
+        .with_attested_confidential_secret(&conf_secret, true);
     let state_opt_in = fixture_with(cluster(broker_pod(true)), store_opt_in.clone(), |s| {
         s.with_egress(crate::egress::settings::EgressSettings {
             enabled: true,
             confidential_interception: true,
         })
     });
-    assert!(state_opt_in.bind(20).await.unwrap().interception);
+    assert!(
+        state_opt_in
+            .state
+            .bind(&attested_headers, Some(PEER), 20, None)
+            .await
+            .unwrap()
+            .interception
+    );
     assert_eq!(
         store_opt_in
             .interception
@@ -1201,7 +1264,8 @@ async fn confidential_broker_mode_interception_defaults_off_and_supports_opt_in(
     // even if the deployment toggle changes afterward.
     let mut stored_off = conf_binding;
     stored_off.interception = Some(false);
-    let store_rebind = FakeStore::returning(vec![Ok(Some(stored_off))]);
+    let store_rebind = FakeStore::returning(vec![Ok(Some(stored_off))])
+        .with_attested_confidential_secret(&conf_secret, true);
     store_rebind
         .interception
         .lock()
@@ -1210,7 +1274,122 @@ async fn confidential_broker_mode_interception_defaults_off_and_supports_opt_in(
     let state_rebind = fixture_with(cluster(broker_pod(true)), store_rebind, |s| {
         s.with_confidential_interception(true)
     });
-    assert!(!state_rebind.bind(20).await.unwrap().interception);
+    assert!(
+        !state_rebind
+            .state
+            .bind(&attested_headers, Some(PEER), 20, None)
+            .await
+            .unwrap()
+            .interception
+    );
+}
+
+#[tokio::test]
+async fn confidential_pod_requires_attested_binding_secret_and_refuses_token_review() {
+    let mut conf_pod = workspace_pod();
+    conf_pod.metadata.labels.as_mut().unwrap().insert(
+        crate::sandbox::direct_pool::ISOLATION_TIER_LABEL.into(),
+        crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into(),
+    );
+    let secret = [0x77u8; codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES];
+    let wrong_secret = [0x88u8; codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES];
+    let valid_attested = bearer(
+        &codewire_daemon_proto::format_confidential_attested_binding_token(ENVIRONMENT_ID, &secret),
+    );
+    let wrong_attested = bearer(
+        &codewire_daemon_proto::format_confidential_attested_binding_token(
+            ENVIRONMENT_ID,
+            &wrong_secret,
+        ),
+    );
+
+    // 1. Valid Trustee-released attested secret authenticates confidential Pod
+    //    WITHOUT invoking Kubernetes TokenReview.
+    let cluster = FakeCluster::new(
+        valid_review(),
+        vec![Some(conf_pod.clone())],
+        vec![Some(sandbox())],
+    );
+    let store = FakeStore::bound(WorkspaceCredentialScope::Pod)
+        .with_attested_confidential_secret(&secret, true);
+    let state = fixture(cluster.clone(), store);
+    let bound = state
+        .state
+        .bind(&valid_attested, Some(PEER), 20, None)
+        .await
+        .unwrap();
+    assert_eq!(bound.environment_id, ENVIRONMENT_ID);
+    assert_eq!(
+        cluster.reviews.load(Ordering::SeqCst),
+        0,
+        "attested confidential binding must not call TokenReview"
+    );
+
+    // 2. Kubernetes TokenReview JWT is REFUSED for confidential Pods.
+    let cluster_tr = FakeCluster::new(
+        valid_review(),
+        vec![Some(conf_pod.clone())],
+        vec![Some(sandbox())],
+    );
+    let store_tr = FakeStore::bound(WorkspaceCredentialScope::Pod)
+        .with_attested_confidential_secret(&secret, true);
+    let state_tr = fixture(cluster_tr, store_tr);
+    assert_eq!(
+        state_tr.bind(20).await.unwrap_err(),
+        BindError::PermissionDenied
+    );
+
+    // 3. Wrong attested secret is REFUSED with Unauthenticated.
+    let cluster_bad = FakeCluster::new(
+        valid_review(),
+        vec![Some(conf_pod.clone())],
+        vec![Some(sandbox())],
+    );
+    let store_bad = FakeStore::bound(WorkspaceCredentialScope::Pod)
+        .with_attested_confidential_secret(&secret, true);
+    let state_bad = fixture(cluster_bad, store_bad);
+    assert_eq!(
+        state_bad
+            .state
+            .bind(&wrong_attested, Some(PEER), 20, None)
+            .await
+            .unwrap_err(),
+        BindError::Unauthenticated
+    );
+
+    // 4. Valid attested secret before sandbox_workspace_bindings row is
+    //    committed returns NotFound so the guest retries cleanly.
+    let cluster_early =
+        FakeCluster::new(valid_review(), vec![Some(conf_pod)], vec![Some(sandbox())]);
+    let store_early = FakeStore::bound(WorkspaceCredentialScope::Pod)
+        .with_attested_confidential_secret(&secret, false);
+    let state_early = fixture(cluster_early, store_early);
+    assert_eq!(
+        state_early
+            .state
+            .bind(&valid_attested, Some(PEER), 20, None)
+            .await
+            .unwrap_err(),
+        BindError::NotFound
+    );
+
+    // 5. Non-confidential Pod cannot use an attested confidential token.
+    let cluster_std = FakeCluster::new(
+        valid_review(),
+        vec![Some(workspace_pod())],
+        vec![Some(sandbox())],
+    );
+    let store_std = FakeStore::bound(WorkspaceCredentialScope::Pod)
+        .with_attested_confidential_secret(&secret, true);
+    let state_std = fixture(cluster_std, store_std);
+    assert_eq!(
+        state_std
+            .state
+            .bind(&valid_attested, Some(PEER), 20, None)
+            .await
+            .unwrap_err(),
+        BindError::PermissionDenied
+    );
 }
 
 // With hosted egress on (#4000), a Pod on a VM runtime without broker mode
@@ -2020,6 +2199,7 @@ async fn a_token_that_expires_during_the_wait_gets_no_binding() {
         first_bind_secrets: Mutex::new(Ok(Vec::new())),
         bound_secrets: Mutex::new(HashMap::new()),
         refusal: Mutex::new(None),
+        attested_confidential_secret: Mutex::new(None),
     });
     let fixture = fixture_with(FakeCluster::valid(), store, |state| {
         state.with_timing(Duration::from_secs(5), Duration::from_millis(100))

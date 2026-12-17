@@ -112,6 +112,14 @@ Updated 2026-12-13. Observed on Dev (`e2fd24f47729`, `cw v0.4.80`, `pod-runtime@
      refuses `ExecSession`, `PtySession`, `AttachSession`, and file-access RPCs
      with `PermissionDenied` while user sessions traverse the in-guest
      WireGuard tailnet. (not yet observed)
+  5. Confirm the confidential `pod-runtime` Pod spec mounts neither
+     `workspace-binding-identity` nor `credential-workspace-identity` projected
+     ServiceAccount tokens (enforced by `direct-warm-pool-authz`), the SEV-SNP
+     guest fetches its per-boot `default/codewire-workspace-binding/<env_id>`
+     secret from Trustee KBS inside encrypted RAM, `WorkspaceBindingService`
+     (`:8087`) authenticates the confidential Pod exclusively with that
+     attested secret, and Kubernetes `TokenReview` bearers are refused with
+     `PermissionDenied` for confidential Pods. (not yet observed)
 - **Proof:** Pod manifest inspection (`runtimeClassName: confidential`,
   `handler: runc`, no `kata-agent` or `dind` sidecar), guest WireGuard active
   inside the VM, and egress refusal log entry for the unlisted host.

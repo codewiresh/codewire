@@ -107,6 +107,23 @@ pub struct VerifiedPodIdentity {
 }
 
 impl VerifiedPodIdentity {
+    /// Constructs a [`VerifiedPodIdentity`] for a confidential SEV-SNP Pod
+    /// authenticated via its per-boot Trustee-released binding secret rather
+    /// than Kubernetes `TokenReview`.
+    pub fn from_attested_confidential_binding(
+        namespace: String,
+        pod_name: String,
+        pod_uid: String,
+    ) -> Self {
+        Self {
+            namespace,
+            pod_name,
+            pod_uid,
+            purpose: PodIdentityPurpose::WorkspaceBinding,
+            expires_at_unix: u64::MAX,
+        }
+    }
+
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
@@ -555,6 +572,13 @@ fn audience_bound_token_sha256(purpose: PodIdentityPurpose, token: &str) -> [u8;
 
 fn is_base64url_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+}
+
+/// Extracts one canonical `Authorization: Bearer <token>` value of at most
+/// 16 KiB without assuming compact-JWS shape, so callers can dispatch attested
+/// confidential binding secrets separately from Kubernetes `TokenReview`.
+pub fn bearer_token(headers: &HeaderMap) -> Result<Zeroizing<String>, PodIdentityError> {
+    bearer(headers)
 }
 
 fn bearer(headers: &HeaderMap) -> Result<Zeroizing<String>, PodIdentityError> {

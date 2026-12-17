@@ -21,6 +21,13 @@ use crate::sandbox::client::WorkspacePvc;
 /// `workspace` container. Both or neither is refused.
 pub(crate) fn credential_scope(pod: &Pod) -> Option<WorkspaceCredentialScope> {
     let spec = pod.spec.as_ref()?;
+    let is_confidential = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL))
+        .map(String::as_str)
+        == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL);
     let binding_volume = spec.volumes.iter().flatten().any(|volume| {
         volume.name == WORKSPACE_BINDING_VOLUME
             && volume
@@ -35,11 +42,22 @@ pub(crate) fn credential_scope(pod: &Pod) -> Option<WorkspaceCredentialScope> {
                     })
                 })
     });
+    let binding_url = workspace_container(pod).is_some_and(|container| {
+        env_entries(container, codewire_daemon_proto::WORKSPACE_BINDING_URL_ENV)
+            .next()
+            .is_some()
+    });
     let environment_token = workspace_container(pod).is_some_and(|container| {
         env_entries(container, DAEMON_AUTH_TOKEN_ENV)
             .next()
             .is_some()
     });
+    if is_confidential {
+        return match (binding_volume, binding_url, environment_token) {
+            (false, true, false) => Some(WorkspaceCredentialScope::Pod),
+            _ => None,
+        };
+    }
     match (binding_volume, environment_token) {
         (true, false) => Some(WorkspaceCredentialScope::Pod),
         (false, true) => Some(WorkspaceCredentialScope::Environment),

@@ -308,7 +308,7 @@ pub async fn run_confidential_with_tailnet(
 
     let (hosted_settings, initial_tokens) = if workspace_mode {
         let hs = hosted::read_settings(|name| std::env::var(name).ok(), &paths.hosted, false)?;
-        let tok = hosted::read_tokens(&paths.hosted, settings.egress_mode)?;
+        let tok = hosted::read_confidential_tokens(&paths.hosted, settings.egress_mode)?;
         (Some(hs), Some(tok))
     } else {
         (None, None)
@@ -454,7 +454,7 @@ pub async fn run_confidential_with_tailnet(
                 }
             }
             _ = token_poll.tick(), if workspace_mode => {
-                if let Ok(fresh) = hosted::read_tokens(&paths.hosted, settings.egress_mode)
+                if let Ok(fresh) = hosted::read_confidential_tokens(&paths.hosted, settings.egress_mode)
                     && last_tokens.as_ref() != Some(&fresh)
                 {
                     if let Err(error) = running

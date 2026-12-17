@@ -119,6 +119,18 @@ refuses pod_is_identity_free "$ENVIRONMENT" \
   '.spec.containers[0].env += [{name: "CODEWIRE_DAEMON_AUTH_TOKEN", value: "synthetic"}]' . "a daemon token"
 refuses pod_is_identity_free "$ENVIRONMENT" '.spec.automountServiceAccountToken = true' . "an API token"
 refuses pod_is_identity_free "$ENVIRONMENT" \
+  '.spec.volumes += [{name: "workspace-binding-identity", projected: {sources: [{serviceAccountToken: {audience: "codewire.internal.workspace-binding.v1"}}]}}]' \
+  . "a workspace-binding-identity projected volume on a confidential Pod"
+refuses pod_is_identity_free "$ENVIRONMENT" \
+  '.spec.volumes += [{name: "credential-workspace-identity", projected: {sources: [{serviceAccountToken: {audience: "codewire.internal.credential-workspace.v1"}}]}}]' \
+  . "a credential-workspace-identity projected volume on a confidential Pod"
+refuses pod_is_identity_free "$ENVIRONMENT" \
+  '.spec.containers[0].volumeMounts += [{name: "workspace-binding-identity", mountPath: "/var/run/secrets/codewire/workspace-binding", readOnly: true}]' \
+  . "a workspace-binding-identity mount in the workspace container"
+refuses pod_is_identity_free "$ENVIRONMENT" \
+  '.spec.containers[0].volumeMounts += [{name: "credential-workspace-identity", mountPath: "/run/codewire-credentials/workspace", readOnly: true}]' \
+  . "a credential-workspace-identity mount in the workspace container"
+refuses pod_is_identity_free "$ENVIRONMENT" \
   '.spec.containers += [{name: "sidecar", image: "x", volumeMounts: [{name: "workspace-binding-identity", mountPath: "/x"}]}]' \
   . "the binding token in a sidecar container"
 refuses pod_mounts_no_config_map_and_keeps_state_in_memory "$ENVIRONMENT" \

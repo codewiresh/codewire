@@ -300,11 +300,11 @@ pod_is_identity_free() {
     and ($names | index("CODEWIRE_MANAGED_CREDENTIAL_CLIENTS") | not)
     and ([$w.env[]? | select(.name == "CODEWIRE_POD_UID") | .valueFrom.fieldRef.fieldPath]
          == ["metadata.uid"])
-    and ([.spec.volumes[] | select(.name == "workspace-binding-identity")
-          | .projected.sources[0].serviceAccountToken.audience]
-         == ["codewire.internal.workspace-binding.v1"])
-    and ([.spec.containers[] | select(.name != "workspace")
-          | (.volumeMounts // [])[] | select(.name == "workspace-binding-identity")]
+    and ([.spec.volumes[]
+          | select(.name == "workspace-binding-identity" or .name == "credential-workspace-identity")]
+         | length == 0)
+    and ([.spec.containers[] | (.volumeMounts // [])[]
+          | select(.name == "workspace-binding-identity" or .name == "credential-workspace-identity")]
          | length == 0)
     and (.spec.automountServiceAccountToken == false)
   ' "$TMPDIR_PROOF/pod.json" >/dev/null

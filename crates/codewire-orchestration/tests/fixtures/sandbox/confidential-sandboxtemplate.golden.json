@@ -350,18 +350,8 @@
                 "name": "tmp"
               },
               {
-                "mountPath": "/run/codewire-credentials/workspace",
-                "name": "credential-workspace-identity",
-                "readOnly": true
-              },
-              {
                 "mountPath": "/var/run/secrets/codewire/egress",
                 "name": "workspace-egress-identity",
-                "readOnly": true
-              },
-              {
-                "mountPath": "/var/run/secrets/codewire/workspace-binding",
-                "name": "workspace-binding-identity",
                 "readOnly": true
               }
             ]
@@ -432,21 +422,6 @@
             "name": "tmp"
           },
           {
-            "name": "credential-workspace-identity",
-            "projected": {
-              "defaultMode": 288,
-              "sources": [
-                {
-                  "serviceAccountToken": {
-                    "audience": "codewire.internal.credential-workspace.v1",
-                    "expirationSeconds": 600,
-                    "path": "token"
-                  }
-                }
-              ]
-            }
-          },
-          {
             "name": "workspace-egress-identity",
             "projected": {
               "defaultMode": 288,
@@ -454,21 +429,6 @@
                 {
                   "serviceAccountToken": {
                     "audience": "codewire.internal.egress.v1",
-                    "expirationSeconds": 600,
-                    "path": "token"
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "name": "workspace-binding-identity",
-            "projected": {
-              "defaultMode": 288,
-              "sources": [
-                {
-                  "serviceAccountToken": {
-                    "audience": "codewire.internal.workspace-binding.v1",
                     "expirationSeconds": 600,
                     "path": "token"
                   }

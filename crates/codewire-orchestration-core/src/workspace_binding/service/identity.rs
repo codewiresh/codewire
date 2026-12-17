@@ -11,7 +11,7 @@ use std::net::IpAddr;
 
 use axum::http::HeaderMap;
 use codewire_proto::codewire::internal::v1::IssueIdentityTokenResponse;
-use codewire_server_core::pod_identity::pre_review_bearer_filter;
+use codewire_server_core::pod_identity::{bearer_token, pre_review_bearer_filter};
 use connectrpc::ServiceResult;
 
 use super::{BindError, WorkspaceBindingState, identity_error, still_valid};
@@ -87,22 +87,34 @@ impl WorkspaceBindingState {
             CanonicalAudience::parse(resource).map_err(|_| MintRefusal::InvalidTarget)?;
 
         // Before any TokenReview: the Sandbox's and the replica's limits,
-        // then garbage.
+        // then garbage. Confidential Pods authenticate via their per-boot
+        // Trustee-released binding secret instead of TokenReview.
         let peer = peer.ok_or(BindError::Unavailable)?;
         if !minting.limits().admit_peer(peer) {
             return Err(MintRefusal::ResourceExhausted.into());
         }
-        pre_review_bearer_filter(headers).map_err(identity_error)?;
-        let identity = {
-            let _slot = minting
-                .limits()
-                .review_slot()
-                .await
-                .ok_or(MintRefusal::ResourceExhausted)?;
-            self.review_live(headers).await?
+        let raw_token = bearer_token(headers).map_err(identity_error)?;
+        let (identity, attested_confidential) = if raw_token
+            .starts_with(codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX)
+        {
+            let identity = self.verify_attested_confidential(&raw_token).await?;
+            (identity, true)
+        } else {
+            pre_review_bearer_filter(headers).map_err(identity_error)?;
+            let identity = {
+                let _slot = minting
+                    .limits()
+                    .review_slot()
+                    .await
+                    .ok_or(MintRefusal::ResourceExhausted)?;
+                self.review_live(headers).await?
+            };
+            (identity, false)
         };
         self.in_sandbox_namespace(&identity)?;
-        let caller = self.attest_live(identity, peer, None).await?;
+        let caller = self
+            .attest_checked(identity, peer, None, true, attested_confidential)
+            .await?;
         let bound = self.bound_caller(caller).await?;
         still_valid(&bound.caller.identity)?;
 

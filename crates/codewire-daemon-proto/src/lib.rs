@@ -293,6 +293,101 @@ pub const WORKSPACE_MEASURED_BINDING_ROOTS_ENV: &str = "CODEWIRE_MEASURED_BINDIN
 /// The only environment a confidential workspace may bind as: the UUID its
 /// init-data already measures as the storage key ID.
 pub const WORKSPACE_MEASURED_ENVIRONMENT_ID_ENV: &str = "CODEWIRE_MEASURED_ENVIRONMENT_ID";
+/// Prefix for per-boot attested confidential `WorkspaceBindingService` (:8087)
+/// bearer tokens released by Trustee KBS strictly to an attested SEV-SNP guest.
+/// Wire format: `cw-attested-v1.<environment_uuid>.<64-lowercase-hex-secret>`.
+pub const CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX: &str = "cw-attested-v1.";
+/// Length in bytes of the per-boot Trustee-released binding secret.
+pub const CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES: usize = 32;
+
+/// Formats a per-boot attested confidential binding bearer token from the
+/// measured environment UUID and 32-byte secret released by Trustee KBS.
+#[must_use]
+pub fn format_confidential_attested_binding_token(
+    environment_id: &str,
+    secret: &[u8; CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES],
+) -> String {
+    let mut out = String::with_capacity(
+        CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX.len()
+            + environment_id.len()
+            + 1
+            + CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES * 2,
+    );
+    out.push_str(CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX);
+    out.push_str(environment_id);
+    out.push('.');
+    for byte in secret {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Parses a `cw-attested-v1.<environment_uuid>.<64-lowercase-hex-secret>`
+/// bearer token. Returns `None` if the token does not match the exact attested
+/// confidential token grammar.
+#[must_use]
+pub fn parse_confidential_attested_binding_token(
+    token: &str,
+) -> Option<(&str, [u8; CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES])> {
+    let rest = token.strip_prefix(CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX)?;
+    let (env_id, secret_hex) = rest.split_once('.')?;
+    if !is_canonical_lowercase_uuid(env_id)
+        || secret_hex.len() != CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES * 2
+    {
+        return None;
+    }
+    let mut secret = [0u8; CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES];
+    let bytes = secret_hex.as_bytes();
+    for (idx, slot) in secret.iter_mut().enumerate() {
+        let hi = decode_lower_hex_nibble(bytes[idx * 2])?;
+        let lo = decode_lower_hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some((env_id, secret))
+}
+
+/// Returns the lowercase hex SHA-256 digest of a 32-byte attested binding
+/// secret (stored in PostgreSQL; raw secret bytes are never persisted).
+#[must_use]
+pub fn confidential_attested_binding_secret_sha256_hex(
+    secret: &[u8; CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES],
+) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(secret);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn is_canonical_lowercase_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let expected_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if expected_dash {
+            if byte != b'-' {
+                return false;
+            }
+        } else if decode_lower_hex_nibble(byte).is_none() {
+            return false;
+        }
+    }
+    true
+}
 /// The largest measured roots bundle the daemon accepts.
 pub const WORKSPACE_MEASURED_BINDING_ROOTS_MAX_BYTES: usize = 64 * 1024;
 /// Owner-only (0700) daemon state directory under the Pod's `/codewire/run`.

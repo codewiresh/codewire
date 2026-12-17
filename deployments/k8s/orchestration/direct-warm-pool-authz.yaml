@@ -503,6 +503,7 @@ spec:
         dyn(v.configMap.items[0]).all(k, k in ['key', 'path']) &&
         v.configMap.items[0].key == 'ca.crt' && v.configMap.items[0].path == 'ca.crt')) &&
         (!has(v.projected) || (has(v.projected.sources) && v.projected.sources.all(s,
+        !variables.confidentialPod &&
         dyn(s).all(k, k == 'serviceAccountToken') &&
         has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience in variables.audiences ||
         variables.hostedEgress && v.name == 'workspace-egress-identity' &&

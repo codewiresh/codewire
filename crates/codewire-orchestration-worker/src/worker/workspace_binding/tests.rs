@@ -642,6 +642,15 @@ fn confidential_pod_and_sandbox() -> (Pod, DynamicObject) {
         "persistentVolumeClaim": { "claimName": "workspace-sandbox" },
     }));
     let mut pod = legacy_pod(Vec::new());
+    if let Some(template_labels) = rendered["spec"]["podTemplate"]["metadata"]["labels"].as_object()
+    {
+        let labels = pod.metadata.labels.get_or_insert_with(Default::default);
+        for (key, value) in template_labels {
+            if let Some(val) = value.as_str() {
+                labels.insert(key.clone(), val.to_owned());
+            }
+        }
+    }
     pod.spec = Some(serde_json::from_value(spec.clone()).unwrap());
     let sandbox = serde_json::from_value(json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",

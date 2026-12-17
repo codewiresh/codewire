@@ -276,6 +276,10 @@ impl ConfidentialInitData {
     pub fn storage_key_resource_path(&self) -> String {
         format!("default/codewire-workspace-luks/{}", self.environment_id)
     }
+
+    pub fn binding_secret_resource_path(&self) -> String {
+        format!("default/codewire-workspace-binding/{}", self.environment_id)
+    }
 }
 
 /// Encodes raw `init_data` TOML bytes into a sector-aligned read-only disk

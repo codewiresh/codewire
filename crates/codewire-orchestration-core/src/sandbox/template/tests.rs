@@ -2990,13 +2990,18 @@ mod tests {
             workspace_volume(&template, "codewire-run").unwrap()["emptyDir"],
             json!({ "medium": "Memory", "sizeLimit": "16Mi" })
         );
+        // Confidential SEV-SNP Pods mount neither workspace-binding-identity
+        // nor credential-workspace-identity projected SA tokens on the host
+        // `runc` container: the guest fetches its per-boot binding secret from
+        // Trustee KBS inside encrypted RAM.
         assert!(
             workspace_volume(
                 &template,
                 crate::workspace_binding::WORKSPACE_BINDING_VOLUME
             )
-            .is_some()
+            .is_none()
         );
+        assert!(workspace_volume(&template, "credential-workspace-identity").is_none());
         // It binds like a standard workspace, and stays cold: its template
         // carries no environment label, only its measured claim and volume do.
         assert!(

@@ -572,15 +572,12 @@ def confidential_violations(template: dict[str, Any], label: str) -> list[str]:
             output.append(f"{label}: mounts Secret volume {volume.get('name')}")
     output.extend(run_violations(template, label))
     output.extend(run_mount_violations(template, label))
-    binding = [volume for volume in spec.get("volumes") or [] if volume.get("name") == BINDING_VOLUME]
-    if binding != [{
-        "name": BINDING_VOLUME,
-        "projected": {
-            "defaultMode": 0o440,
-            "sources": [{"serviceAccountToken": {"audience": BINDING_AUDIENCE, "expirationSeconds": 600, "path": "token"}}],
-        },
-    }]:
-        output.append(f"{label}: binding token volume is not exactly the workspace-binding audience")
+    forbidden_sa_tokens = (BINDING_VOLUME, "credential-workspace-identity")
+    for volume in spec.get("volumes") or []:
+        if volume.get("name") in forbidden_sa_tokens:
+            output.append(
+                f"{label}: confidential Pod must not mount projected SA token volume {volume.get('name')}"
+            )
     for container in containers(spec):
         for entry in container.get("env") or []:
             if entry.get("name") in FORBIDDEN_ENVIRONMENT:
@@ -589,11 +586,11 @@ def confidential_violations(template: dict[str, Any], label: str) -> list[str]:
                 output.append(f"{label}: container {container.get('name')} carries a measured anchor")
         if container.get("envFrom"):
             output.append(f"{label}: container {container.get('name')} imports an environment source")
-        mounts_token = [mount for mount in container.get("volumeMounts") or [] if mount.get("name") == BINDING_VOLUME]
-        expected = ([{"name": BINDING_VOLUME, "mountPath": BINDING_MOUNT, "readOnly": True}]
-                    if container.get("name") == "workspace" else [])
-        if mounts_token != expected:
-            output.append(f"{label}: binding token mount is not exactly the workspace container's")
+        for mount in container.get("volumeMounts") or []:
+            if mount.get("name") in forbidden_sa_tokens:
+                output.append(
+                    f"{label}: confidential container {container.get('name')} must not mount {mount.get('name')}"
+                )
     workspace = next((c for c in spec.get("containers") or [] if c.get("name") == "workspace"), {})
     entries: dict[str, list[dict[str, Any]]] = {}
     for entry in workspace.get("env") or []:
@@ -695,6 +692,12 @@ def confidential_self_test(base: dict[str, Any]) -> None:
         "value", "http://codewire-orchestration-workspace-binding.dev.svc.cluster.local:8087"))
     rejected("anchor in sidecar", lambda f: spec(f)["containers"].append(
         {"name": "sidecar", "image": workspace(f)["image"], "env": [dict(env(f, MEASURED_ROOTS_ENV))]}))
+    rejected("binding token volume in confidential pod", lambda f: spec(f)["volumes"].append(
+        {"name": BINDING_VOLUME, "projected": {"defaultMode": 0o440, "sources": [
+            {"serviceAccountToken": {"audience": BINDING_AUDIENCE, "expirationSeconds": 600, "path": "token"}}]}}))
+    rejected("credential token volume in confidential pod", lambda f: spec(f)["volumes"].append(
+        {"name": "credential-workspace-identity", "projected": {"defaultMode": 0o440, "sources": [
+            {"serviceAccountToken": {"audience": "codewire.internal.credential-workspace.v1", "expirationSeconds": 600, "path": "token"}}]}}))
     rejected("token in sidecar", lambda f: spec(f)["containers"].append(
         {"name": "sidecar", "image": workspace(f)["image"], "volumeMounts": [
             {"name": BINDING_VOLUME, "mountPath": BINDING_MOUNT, "readOnly": True}]}))

@@ -22,7 +22,12 @@ pub(super) fn mount_identity(
     volumes: &mut Vec<Value>,
     mount_egress: fn(&mut Value, &mut Vec<Value>, &HostedEgressTemplate),
 ) {
-    if opts.credential_runtime.is_some() {
+    let confidential = opts.runtime_profile_spec().profile == RUNTIME_PROFILE_CONFIDENTIAL;
+    // Confidential SEV-SNP Pods never mount projected workspace-binding or
+    // credential-workspace SA tokens into the untrusted host `runc` container:
+    // the guest fetches its per-boot binding secret directly from Trustee KBS
+    // inside SEV-SNP RAM.
+    if opts.credential_runtime.is_some() && !confidential {
         volumes.extend(credentials::workspace_volumes(opts));
         ws["volumeMounts"]
             .as_array_mut()
@@ -34,20 +39,21 @@ pub(super) fn mount_identity(
     if let Some(egress) = &opts.hosted_egress {
         mount_egress(ws, volumes, egress);
     }
-    // Workspace container only; never DinD or an init container.
-    volumes.push(workspace_binding_token_volume());
-    ws["volumeMounts"]
-        .as_array_mut()
-        .expect("workspace mounts")
-        .push(json!({
-            "name": WORKSPACE_BINDING_VOLUME,
-            "mountPath": WORKSPACE_BINDING_TOKEN_MOUNT_PATH,
-            "readOnly": true,
-        }));
+    // Workspace container only; never DinD, an init container, or confidential.
+    if !confidential {
+        volumes.push(workspace_binding_token_volume());
+        ws["volumeMounts"]
+            .as_array_mut()
+            .expect("workspace mounts")
+            .push(json!({
+                "name": WORKSPACE_BINDING_VOLUME,
+                "mountPath": WORKSPACE_BINDING_TOKEN_MOUNT_PATH,
+                "readOnly": true,
+            }));
+    }
     // The public roots that verify the binding listener's TLS identity. A
     // confidential workspace mounts none: the host supplies every file there,
     // so its daemon trusts only its measured roots (B2c).
-    let confidential = opts.runtime_profile_spec().profile == RUNTIME_PROFILE_CONFIDENTIAL;
     if !confidential {
         volumes.push(workspace_binding_roots_volume());
         ws["volumeMounts"]

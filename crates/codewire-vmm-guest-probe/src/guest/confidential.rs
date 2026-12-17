@@ -433,6 +433,27 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
         return Ok(());
     };
 
+    // Fetch the per-boot attested WorkspaceBindingService (:8087) secret from
+    // Trustee KBS inside SEV-SNP RAM so the untrusted host container never
+    // holds any workspace-binding credential.
+    let raw_binding_secret = kbs
+        .get_resource(&init_data.binding_secret_resource_path())
+        .context("fetch confidential attested binding secret from Trustee KBS")?;
+    let binding_secret: [u8; codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES] =
+        raw_binding_secret.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "confidential attested binding secret must be {} bytes",
+                codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_SECRET_BYTES
+            )
+        })?;
+    let attested_binding_token = zeroize::Zeroizing::new(
+        codewire_daemon_proto::format_confidential_attested_binding_token(
+            &init_data.environment_id.to_string(),
+            &binding_secret,
+        ),
+    );
+    drop(raw_binding_secret);
+
     // Full confidential hosted workspace mode:
     // 1. Replace the early in-RAM tmpfs at /state with the unlocked encrypted
     //    and authenticated dm-crypt+dm-integrity volume so /workspace,
@@ -503,7 +524,12 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     //    WorkspacePlan from the dm-verity-verified image disk and hand off into
     //    the hosted daemon supervision loop with measured init_data overrides
     //    enforced on HostedSettings.
-    let hosted = hosted::start_confidential(&seed, init_data, attestation_receipt)?;
+    let hosted = hosted::start_confidential(
+        &seed,
+        init_data,
+        attestation_receipt,
+        attested_binding_token,
+    )?;
     let verity_root_sha = Sha256Value::parse_hex(&verity.root_hash)
         .context("parse measured workspace verity root hash")?;
     let lower_path = Path::new(root_lower_path());

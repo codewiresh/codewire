@@ -795,7 +795,11 @@ impl HostedTokens {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
         };
-        if !valid(&self.binding)
+        // Confidential SEV-SNP Pods mount no host binding token (`binding` is
+        // empty on the wire; the guest fetches its per-boot binding secret
+        // directly from Trustee KBS inside SEV-SNP RAM). Non-confidential
+        // guests still enforce `!binding.is_empty()` in `HostedState::accept`.
+        if (!self.binding.is_empty() && !valid(&self.binding))
             || [&self.credential, &self.egress]
                 .into_iter()
                 .any(|token| token.as_deref().is_some_and(|token| !valid(token)))
@@ -1142,22 +1146,37 @@ mod tests {
                 Err(HostedControlError::InvalidContent)
             );
         }
-        for token in ["", "has space", &"a".repeat(MAX_TOKEN_BYTES + 1)] {
-            for refused in [
-                HostedTokens {
+        // Confidential SEV-SNP Pods carry an empty host `binding` token on the
+        // wire (the guest obtains its attested binding secret directly from
+        // Trustee KBS), while malformed binding tokens and empty egress tokens
+        // remain refused.
+        assert!(
+            HostedMessage::Tokens(HostedTokens {
+                binding: String::new(),
+                ..tokens()
+            })
+            .encode(&key(1), &challenge)
+            .is_ok()
+        );
+        for token in ["has space", &"a".repeat(MAX_TOKEN_BYTES + 1)] {
+            assert_eq!(
+                HostedMessage::Tokens(HostedTokens {
                     binding: token.to_owned(),
                     ..tokens()
-                },
-                HostedTokens {
+                })
+                .encode(&key(1), &challenge),
+                Err(HostedControlError::InvalidContent)
+            );
+        }
+        for token in ["", "has space", &"a".repeat(MAX_TOKEN_BYTES + 1)] {
+            assert_eq!(
+                HostedMessage::Tokens(HostedTokens {
                     egress: Some(token.to_owned()),
                     ..tokens()
-                },
-            ] {
-                assert_eq!(
-                    HostedMessage::Tokens(refused).encode(&key(1), &challenge),
-                    Err(HostedControlError::InvalidContent)
-                );
-            }
+                })
+                .encode(&key(1), &challenge),
+                Err(HostedControlError::InvalidContent)
+            );
         }
     }
 
