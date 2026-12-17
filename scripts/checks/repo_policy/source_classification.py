@@ -62,6 +62,8 @@ def check_retired_reference_source(_args: argparse.Namespace) -> int:
     retired_coder_pattern = re.compile(r"(?<![A-Za-z])coder(?![A-Za-z])", re.IGNORECASE)
     allowed: list[dict[str, Any]] = []
     for path in [
+        "services/cw-rex-tailnet/go.mod",
+        "services/cw-rex-tailnet/go.sum",
         "tests/contract/go.mod",
         "tests/contract/go.sum",
     ]:
@@ -160,9 +162,15 @@ def check_go_source_classification(_args: argparse.Namespace) -> int:
             "public Go SDK examples",
             re.compile(r"^libs/sdk-examples/[a-z0-9-]+/go/[a-z0-9_]+\.go$"),
         ),
+        (
+            "Tailscale tsnet Rex Hub front-end",
+            re.compile(r"^services/cw-rex-tailnet/.*\.go$"),
+        ),
     ]
-    # A runnable SDK example is its own module's main package (#5109).
-    example_main = re.compile(r"^libs/sdk-examples/[a-z0-9-]+/go/main\.go$")
+    # A runnable SDK example or tsnet front-end binary is its own module's main package (#5109).
+    allowed_main = re.compile(
+        r"^(?:libs/sdk-examples/[a-z0-9-]+/go/main\.go|services/cw-rex-tailnet/.*\.go)$"
+    )
     findings: list[str] = []
     counts = {name: 0 for name, _pattern in categories}
 
@@ -181,7 +189,7 @@ def check_go_source_classification(_args: argparse.Namespace) -> int:
             continue
         counts[category[0]] += 1
         package = package_name(rel)
-        if package == "main" and not example_main.search(rel):
+        if package == "main" and not allowed_main.search(rel):
             findings.append(f"{rel}: package main is not an accepted Go consumer surface")
 
     if findings:

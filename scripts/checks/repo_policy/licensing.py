@@ -279,6 +279,7 @@ def check_license_map(_args: argparse.Namespace) -> int:
         "libs/sdk-examples/quickstart/go/go.mod": "MIT",
         "libs/sdk-examples/run-agent/go/go.mod": "MIT",
         "libs/sdk-go/go.mod": "MIT",
+        "services/cw-rex-tailnet/go.mod": "AGPL-3.0-only",
         "tests/contract/go.mod": "AGPL-3.0-only",
     }
     actual_go_modules = {rel for rel in git_source_files() if rel.endswith("go.mod")}

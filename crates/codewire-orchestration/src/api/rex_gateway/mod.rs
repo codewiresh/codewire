@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -31,6 +32,7 @@ use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::user_org_role;
 use futures_util::StreamExt;
 use rand::RngCore;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -38,10 +40,13 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use super::ApiState;
+use super::create::mesh_admission::{PresentedMeshCredential, extract_presented_credential};
+use super::create::{CreateEnvironmentBody, create_environment_core};
 use super::environment_daemon::{
     attach_environment_daemon_session_core, launch_environment_daemon_session_core,
     list_environment_daemon_sessions_core,
 };
+use super::environments::{EnvironmentVisibility, stop_environment_core};
 use super::mesh_rex::require_rex_hub_enabled;
 
 const CONTROL_PROTOCOL: &str = "rex.control.v1";
@@ -181,6 +186,7 @@ fn runtime() -> Arc<GatewayRuntime> {
 
 pub fn router(state: ApiState) -> Router {
     Router::new()
+        .route("/api/rex/internal/targets", get(list_internal_targets))
         .route(
             "/api/rex/org/{org_id}/mesh/{network_id}/api/control",
             get(control_upgrade),
@@ -190,6 +196,98 @@ pub fn router(state: ApiState) -> Router {
             get(data_upgrade),
         )
         .with_state(state)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InternalRexTailnetTarget {
+    pub org_id: String,
+    pub network_id: String,
+    pub tailnet_hostname: String,
+    pub allow_tailnet_members: bool,
+    pub connection_id: String,
+    pub provider: String,
+    pub control_url: Option<String>,
+    pub auth_mode: String,
+    pub client_id: Option<String>,
+    pub audience: Option<String>,
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct InternalTargetsResponse {
+    targets: Vec<InternalRexTailnetTarget>,
+}
+
+fn verify_internal_secret(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let expected = std::env::var("REX_GATEWAY_INTERNAL_SECRET").unwrap_or_default();
+    if expected.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let presented = headers
+        .get("x-rex-gateway-secret")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ct_eq(presented.as_bytes(), expected.as_bytes()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+/// Internal cluster-only discovery endpoint polled by `cw-rex-tailnet` to
+/// reconcile one `tsnet.Server` per tailnet-enabled Mesh.
+async fn list_internal_targets(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<InternalTargetsResponse>, StatusCode> {
+    verify_internal_secret(&headers)?;
+    let rows = sqlx::query(
+        r#"SELECT m.org_id,
+                  m.network_id,
+                  m.tailnet_hostname,
+                  m.allow_tailnet_members,
+                  c.id AS connection_id,
+                  c.provider,
+                  c.control_url,
+                  c.auth_mode,
+                  c.client_id,
+                  c.audience,
+                  c.tag
+           FROM mesh_rex_configs m
+           INNER JOIN organizations o ON o.id = m.org_id
+           INNER JOIN platform_tailscale_connections c
+                   ON c.id = m.tailscale_connection_id
+                  AND c.org_id = m.org_id
+           WHERE o.rex_hub_enabled = true
+             AND m.enabled = true
+           ORDER BY m.org_id ASC, m.network_id ASC"#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut targets = Vec::with_capacity(rows.len());
+    for r in rows {
+        let org_id: String = r.try_get("org_id").unwrap_or_default();
+        let network_id: String = r.try_get("network_id").unwrap_or_default();
+        let configured_host: Option<String> = r.try_get("tailnet_hostname").unwrap_or(None);
+        let tailnet_hostname = configured_host
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| format!("cw-{network_id}"));
+        targets.push(InternalRexTailnetTarget {
+            org_id,
+            network_id,
+            tailnet_hostname,
+            allow_tailnet_members: r.try_get("allow_tailnet_members").unwrap_or(false),
+            connection_id: r.try_get("connection_id").unwrap_or_default(),
+            provider: r.try_get("provider").unwrap_or_default(),
+            control_url: r.try_get("control_url").unwrap_or(None),
+            auth_mode: r.try_get("auth_mode").unwrap_or_default(),
+            client_id: r.try_get("client_id").unwrap_or(None),
+            audience: r.try_get("audience").unwrap_or(None),
+            tag: r.try_get("tag").unwrap_or(None),
+        });
+    }
+    Ok(Json(InternalTargetsResponse { targets }))
 }
 
 #[derive(Clone, Debug)]
@@ -250,17 +348,7 @@ async fn authenticate_rex_caller(
         u
     } else {
         // Internal tsnet front-end path: require matching shared secret and verified WhoIs email.
-        let expected = std::env::var("REX_GATEWAY_INTERNAL_SECRET").unwrap_or_default();
-        if expected.is_empty() {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let presented = headers
-            .get("x-rex-gateway-secret")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !ct_eq(presented.as_bytes(), expected.as_bytes()) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        verify_internal_secret(headers)?;
         let login = headers
             .get("x-tailscale-user-login")
             .and_then(|v| v.to_str().ok())
@@ -361,6 +449,7 @@ async fn control_upgrade(
     headers: HeaderMap,
     ext_user: Option<axum::Extension<AuthUser>>,
 ) -> Response {
+    let mesh_credential = extract_presented_credential(&headers);
     let user = match authenticate_rex_caller(
         &state,
         &headers,
@@ -376,7 +465,9 @@ async fn control_upgrade(
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .protocols([CONTROL_PROTOCOL])
-        .on_upgrade(move |socket| handle_control(socket, state, user, org_id, network_id))
+        .on_upgrade(move |socket| {
+            handle_control(socket, state, user, org_id, network_id, mesh_credential)
+        })
 }
 
 async fn data_upgrade(
@@ -566,6 +657,7 @@ async fn handle_control(
     user: AuthUser,
     org_id: String,
     network_id: String,
+    mesh_credential: Option<PresentedMeshCredential>,
 ) {
     let client_id = format!("client:{}", uuid::Uuid::new_v4());
     let host_id = host_id_for_mesh(&org_id, &network_id);
@@ -608,8 +700,30 @@ async fn handle_control(
     let mut seq: u64 = 1;
     let mut view_rev: u64 = 1;
     let mut block_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut revocation_tick = tokio::time::interval(Duration::from_secs(15));
+    revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    revocation_tick.tick().await; // consume immediate first tick
 
-    while let Some(Ok(msg)) = ws.next().await {
+    loop {
+        let msg = tokio::select! {
+            _ = revocation_tick.tick() => {
+                if !is_rex_stream_still_authorized(&state, &user, &org_id, &network_id).await {
+                    info!(
+                        org_id = %org_id,
+                        network_id = %network_id,
+                        user_id = %user.user_id,
+                        "rex_gateway closing control socket after access revocation"
+                    );
+                    let _ = ws.send(Message::Close(None)).await;
+                    break;
+                }
+                continue;
+            }
+            next = ws.next() => match next {
+                Some(Ok(m)) => m,
+                _ => break,
+            }
+        };
         let text = match msg {
             Message::Text(t) => t,
             Message::Ping(p) => {
@@ -619,6 +733,16 @@ async fn handle_control(
             Message::Close(_) => break,
             _ => continue,
         };
+        if !is_rex_stream_still_authorized(&state, &user, &org_id, &network_id).await {
+            info!(
+                org_id = %org_id,
+                network_id = %network_id,
+                user_id = %user.user_id,
+                "rex_gateway closing control socket before RPC after access revocation"
+            );
+            let _ = ws.send(Message::Close(None)).await;
+            break;
+        }
         let req: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(_) => continue,
@@ -740,6 +864,99 @@ async fn handle_control(
                         Ok(json!({ "client_id": client_id, "view": view }))
                     } else {
                         Ok(view)
+                    }
+                } else {
+                    Err(("session_not_found", format!("unknown session {sid}"), 404))
+                }
+            }
+            "session.create" => {
+                let row = sqlx::query(
+                    r#"SELECT default_preset_id, default_visibility
+                       FROM mesh_rex_configs
+                       WHERE org_id = $1 AND network_id = $2 AND enabled = true"#,
+                )
+                .bind(&org_id)
+                .bind(&network_id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten();
+
+                let Some(r) = row else {
+                    let envelope = json!({
+                        "type": "response",
+                        "id": id,
+                        "seq": seq,
+                        "error": {
+                            "code": "rex_hub_disabled",
+                            "message": "Rex Hub is disabled for this mesh",
+                            "status": 403
+                        }
+                    });
+                    if !send_text(&mut ws, envelope).await {
+                        break;
+                    }
+                    continue;
+                };
+
+                let default_preset_id = r
+                    .try_get::<Option<String>, _>("default_preset_id")
+                    .unwrap_or(None);
+                let default_visibility = r
+                    .try_get::<String, _>("default_visibility")
+                    .unwrap_or_else(|_| "private".to_owned());
+
+                let label = payload
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
+                let visibility = if default_visibility == "organization" {
+                    EnvironmentVisibility::Organization
+                } else {
+                    EnvironmentVisibility::Private
+                };
+
+                let body = CreateEnvironmentBody {
+                    preset_id: default_preset_id,
+                    name: label,
+                    network: Some(network_id.clone()),
+                    mesh_credential: mesh_credential.clone(),
+                    visibility,
+                    ..Default::default()
+                };
+
+                match create_environment_core(&state, &user, &org_id, body).await {
+                    Ok(env) => Ok(json!({
+                        "session": {
+                            "session_id": session_id_for_env(&env.id),
+                            "label": env.name,
+                        }
+                    })),
+                    Err(err) => Err((
+                        "create_failed",
+                        format!("could not create VM on mesh: {err:?}"),
+                        400,
+                    )),
+                }
+            }
+            "session.destroy" => {
+                // Closing a session in Rex safely stops/hibernates the VM — never destroys it.
+                let sid = payload
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(env) = envs.iter().find(|e| session_id_for_env(&e.id) == sid) {
+                    match stop_environment_core(&state, &user, &org_id, &env.id).await {
+                        Ok(_) => Ok(json!({
+                            "session_id": sid,
+                            "stopped": true,
+                        })),
+                        Err(err) => {
+                            Err(("stop_failed", format!("could not stop VM: {err:?}"), 400))
+                        }
                     }
                 } else {
                     Err(("session_not_found", format!("unknown session {sid}"), 404))
@@ -971,6 +1188,43 @@ async fn handle_control(
     }
 }
 
+/// Periodic revocation check for long-lived `/api/data` streams: terminates
+/// immediately if the org disables Rex Hub, the Mesh disables Rex Hub, or the
+/// user is disabled or removed from the organization.
+async fn is_rex_stream_still_authorized(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    network_id: &str,
+) -> bool {
+    let active_user: Option<bool> =
+        sqlx::query_scalar("SELECT disabled_at IS NULL FROM users WHERE id = $1")
+            .bind(&user.user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+    if active_user != Some(true) {
+        return false;
+    }
+    if require_rex_hub_enabled(&state.pool, user, org_id)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mesh_enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT enabled FROM mesh_rex_configs WHERE org_id = $1 AND network_id = $2",
+    )
+    .bind(org_id)
+    .bind(network_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    mesh_enabled == Some(true)
+}
+
 async fn handle_data(
     mut ws: WebSocket,
     state: ApiState,
@@ -1046,6 +1300,9 @@ async fn handle_data(
     let (_attachment_guard, mut ctrl_rx) = register_block_attachment(&runtime(), block_key);
 
     let (daemon_in, mut daemon_out) = attachment.into_stream_parts();
+    let mut revocation_tick = tokio::time::interval(Duration::from_secs(15));
+    revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    revocation_tick.tick().await; // consume immediate first tick
     info!(
         org_id = %org_id,
         env_id = %ticket.env_id,
@@ -1055,6 +1312,18 @@ async fn handle_data(
 
     loop {
         tokio::select! {
+            _ = revocation_tick.tick() => {
+                if !is_rex_stream_still_authorized(&state, &ticket.user, &org_id, &network_id).await {
+                    info!(
+                        org_id = %org_id,
+                        network_id = %network_id,
+                        user_id = %ticket.user.user_id,
+                        "rex_gateway closing stream after access revocation"
+                    );
+                    let _ = ws.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             msg = daemon_out.message() => match msg {
                 Ok(Some(frame)) => {
                     if let Some(v1::session_attach_message::Payload::Output(chunk)) = frame.payload

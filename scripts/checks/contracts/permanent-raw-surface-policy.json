@@ -60,6 +60,7 @@
     "/api/oauth/token",
     "/api/oauth/userinfo",
     "/api/oidc/callback",
+    "/api/rex/internal/targets",
     "/api/rex/org/{org_id}/mesh/{network_id}/api/control",
     "/api/rex/org/{org_id}/mesh/{network_id}/api/data",
     "/api/v1/organizations/{org_id}/environments/{env_id}/cdp",
