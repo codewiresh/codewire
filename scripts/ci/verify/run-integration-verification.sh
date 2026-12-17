@@ -1559,6 +1559,12 @@ database_lane_orchestration_admin() {
       'api::artifacts::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "admin organization Rex Hub opt-in matrix" admin-organization-rex-hub \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::admin::rex_hub_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization Automations matrix" organization-automations \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

@@ -160,6 +160,11 @@ service AdminService {
   rpc SetOrganizationArtifacts(SetOrganizationArtifactsRequest)
       returns (SetOrganizationArtifactsResponse);
 
+  // SetOrganizationRexHub enables or disables per-Mesh virtual Rex servers
+  // for one organization and writes an audit entry when that value changes.
+  rpc SetOrganizationRexHub(SetOrganizationRexHubRequest)
+      returns (SetOrganizationRexHubResponse);
+
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
   // the deployment's default runtime profile for all organizations. Returns all
@@ -294,6 +299,7 @@ message Organization {
   bool assistant_channels = 11;
   bool tailscale = 12;
   bool artifacts = 13;
+  bool rex_hub = 14;
 }
 
 message ListOrganizationsRequest {}
@@ -758,6 +764,17 @@ message SetOrganizationArtifactsResponse {
   string organization_id = 1;
   bool artifacts = 2;
   bool previous_artifacts = 3;
+}
+
+message SetOrganizationRexHubRequest {
+  string organization_id = 1;
+  bool rex_hub = 2;
+}
+
+message SetOrganizationRexHubResponse {
+  string organization_id = 1;
+  bool rex_hub = 2;
+  bool previous_rex_hub = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

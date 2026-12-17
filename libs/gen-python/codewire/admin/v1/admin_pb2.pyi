@@ -40,7 +40,7 @@ class GetStatsResponse(_message.Message):
     def __init__(self, total_environments: _Optional[int] = ..., active_environments: _Optional[int] = ..., monthly_cpu_hours: _Optional[float] = ..., monthly_memory_gb_hours: _Optional[float] = ..., monthly_cost_cents: _Optional[int] = ..., monthly_usage_nano_eur: _Optional[int] = ...) -> None: ...
 
 class Organization(_message.Message):
-    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels", "tailscale", "artifacts")
+    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels", "tailscale", "artifacts", "rex_hub")
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     SLUG_FIELD_NUMBER: _ClassVar[int]
@@ -54,6 +54,7 @@ class Organization(_message.Message):
     ASSISTANT_CHANNELS_FIELD_NUMBER: _ClassVar[int]
     TAILSCALE_FIELD_NUMBER: _ClassVar[int]
     ARTIFACTS_FIELD_NUMBER: _ClassVar[int]
+    REX_HUB_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     slug: str
@@ -67,7 +68,8 @@ class Organization(_message.Message):
     assistant_channels: bool
     tailscale: bool
     artifacts: bool
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: bool = ..., agent_chat: bool = ..., automations: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ..., artifacts: bool = ...) -> None: ...
+    rex_hub: bool
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: bool = ..., agent_chat: bool = ..., automations: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ..., artifacts: bool = ..., rex_hub: bool = ...) -> None: ...
 
 class ListOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -716,6 +718,24 @@ class SetOrganizationArtifactsResponse(_message.Message):
     artifacts: bool
     previous_artifacts: bool
     def __init__(self, organization_id: _Optional[str] = ..., artifacts: bool = ..., previous_artifacts: bool = ...) -> None: ...
+
+class SetOrganizationRexHubRequest(_message.Message):
+    __slots__ = ("organization_id", "rex_hub")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    REX_HUB_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    rex_hub: bool
+    def __init__(self, organization_id: _Optional[str] = ..., rex_hub: bool = ...) -> None: ...
+
+class SetOrganizationRexHubResponse(_message.Message):
+    __slots__ = ("organization_id", "rex_hub", "previous_rex_hub")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    REX_HUB_FIELD_NUMBER: _ClassVar[int]
+    PREVIOUS_REX_HUB_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    rex_hub: bool
+    previous_rex_hub: bool
+    def __init__(self, organization_id: _Optional[str] = ..., rex_hub: bool = ..., previous_rex_hub: bool = ...) -> None: ...
 
 class ListStandardRuntimeOrganizationsRequest(_message.Message):
     __slots__ = ()

@@ -32,6 +32,8 @@ fn submission(
         tailscale: None,
         artifacts_was: None,
         artifacts: None,
+        rex_hub_was: None,
+        rex_hub: None,
     }
 }
 
@@ -93,6 +95,18 @@ fn artifacts_has_its_own_switch() {
     form.artifacts_was = Some(true);
     form.artifacts = None;
     assert_eq!(changes(&form), [(Feature::Artifacts, false)]);
+}
+
+#[test]
+fn rex_hub_has_its_own_switch() {
+    let mut form = submission((None, false), (None, false), (Some(true), true));
+    form.rex_hub_was = Some(false);
+    form.rex_hub = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::RexHub, true)]);
+
+    form.rex_hub_was = Some(true);
+    form.rex_hub = None;
+    assert_eq!(changes(&form), [(Feature::RexHub, false)]);
 }
 
 #[test]

@@ -101,6 +101,9 @@ const (
 	// AdminServiceSetOrganizationArtifactsProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationArtifacts RPC.
 	AdminServiceSetOrganizationArtifactsProcedure = "/codewire.admin.v1.AdminService/SetOrganizationArtifacts"
+	// AdminServiceSetOrganizationRexHubProcedure is the fully-qualified name of the AdminService's
+	// SetOrganizationRexHub RPC.
+	AdminServiceSetOrganizationRexHubProcedure = "/codewire.admin.v1.AdminService/SetOrganizationRexHub"
 	// AdminServiceListStandardRuntimeOrganizationsProcedure is the fully-qualified name of the
 	// AdminService's ListStandardRuntimeOrganizations RPC.
 	AdminServiceListStandardRuntimeOrganizationsProcedure = "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations"
@@ -231,6 +234,9 @@ type AdminServiceClient interface {
 	// Disabling closes access to existing links while preserving published
 	// versions for re-enable.
 	SetOrganizationArtifacts(context.Context, *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error)
+	// SetOrganizationRexHub enables or disables per-Mesh virtual Rex servers
+	// for one organization and writes an audit entry when that value changes.
+	SetOrganizationRexHub(context.Context, *connect.Request[v1.SetOrganizationRexHubRequest]) (*connect.Response[v1.SetOrganizationRexHubResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -467,6 +473,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationArtifacts")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationRexHub: connect.NewClient[v1.SetOrganizationRexHubRequest, v1.SetOrganizationRexHubResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationRexHubProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationRexHub")),
+			connect.WithClientOptions(opts...),
+		),
 		listStandardRuntimeOrganizations: connect.NewClient[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse](
 			httpClient,
 			baseURL+AdminServiceListStandardRuntimeOrganizationsProcedure,
@@ -581,6 +593,7 @@ type adminServiceClient struct {
 	setOrganizationAssistantChannels  *connect.Client[v1.SetOrganizationAssistantChannelsRequest, v1.SetOrganizationAssistantChannelsResponse]
 	setOrganizationTailscale          *connect.Client[v1.SetOrganizationTailscaleRequest, v1.SetOrganizationTailscaleResponse]
 	setOrganizationArtifacts          *connect.Client[v1.SetOrganizationArtifactsRequest, v1.SetOrganizationArtifactsResponse]
+	setOrganizationRexHub             *connect.Client[v1.SetOrganizationRexHubRequest, v1.SetOrganizationRexHubResponse]
 	listStandardRuntimeOrganizations  *connect.Client[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse]
 	setOrganizationStandardRuntime    *connect.Client[v1.SetOrganizationStandardRuntimeRequest, v1.SetOrganizationStandardRuntimeResponse]
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
@@ -716,6 +729,11 @@ func (c *adminServiceClient) SetOrganizationTailscale(ctx context.Context, req *
 // SetOrganizationArtifacts calls codewire.admin.v1.AdminService.SetOrganizationArtifacts.
 func (c *adminServiceClient) SetOrganizationArtifacts(ctx context.Context, req *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error) {
 	return c.setOrganizationArtifacts.CallUnary(ctx, req)
+}
+
+// SetOrganizationRexHub calls codewire.admin.v1.AdminService.SetOrganizationRexHub.
+func (c *adminServiceClient) SetOrganizationRexHub(ctx context.Context, req *connect.Request[v1.SetOrganizationRexHubRequest]) (*connect.Response[v1.SetOrganizationRexHubResponse], error) {
+	return c.setOrganizationRexHub.CallUnary(ctx, req)
 }
 
 // ListStandardRuntimeOrganizations calls
@@ -880,6 +898,9 @@ type AdminServiceHandler interface {
 	// Disabling closes access to existing links while preserving published
 	// versions for re-enable.
 	SetOrganizationArtifacts(context.Context, *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error)
+	// SetOrganizationRexHub enables or disables per-Mesh virtual Rex servers
+	// for one organization and writes an audit entry when that value changes.
+	SetOrganizationRexHub(context.Context, *connect.Request[v1.SetOrganizationRexHubRequest]) (*connect.Response[v1.SetOrganizationRexHubResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -1112,6 +1133,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationArtifacts")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationRexHubHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationRexHubProcedure,
+		svc.SetOrganizationRexHub,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationRexHub")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceListStandardRuntimeOrganizationsHandler := connect.NewUnaryHandler(
 		AdminServiceListStandardRuntimeOrganizationsProcedure,
 		svc.ListStandardRuntimeOrganizations,
@@ -1246,6 +1273,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetOrganizationTailscaleHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationArtifactsProcedure:
 			adminServiceSetOrganizationArtifactsHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationRexHubProcedure:
+			adminServiceSetOrganizationRexHubHandler.ServeHTTP(w, r)
 		case AdminServiceListStandardRuntimeOrganizationsProcedure:
 			adminServiceListStandardRuntimeOrganizationsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationStandardRuntimeProcedure:
@@ -1373,6 +1402,10 @@ func (UnimplementedAdminServiceHandler) SetOrganizationTailscale(context.Context
 
 func (UnimplementedAdminServiceHandler) SetOrganizationArtifacts(context.Context, *connect.Request[v1.SetOrganizationArtifactsRequest]) (*connect.Response[v1.SetOrganizationArtifactsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationArtifacts is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationRexHub(context.Context, *connect.Request[v1.SetOrganizationRexHubRequest]) (*connect.Response[v1.SetOrganizationRexHubResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationRexHub is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {

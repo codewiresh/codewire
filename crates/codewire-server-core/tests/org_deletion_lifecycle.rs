@@ -2110,6 +2110,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "mesh_agent_messages:cascade",
             "mesh_inbox_cursors:cascade",
             "mesh_network_policies:cascade",
+            // Per-Mesh virtual Rex server settings go with their organization (0136).
+            "mesh_rex_configs:cascade",
             "org_invitations:cascade",
             "org_members:cascade",
             "org_subscriptions:cascade",
@@ -2143,6 +2145,9 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // blocking organization or preset deletion (0073, #6750).
             "automations:set_null",
             "environments:no_action",
+            // Deleting a preset clears a Mesh Rex config's default preset link
+            // without blocking organization or preset deletion (0136).
+            "mesh_rex_configs:set_null",
             "sandbox_template_config:cascade",
         ]
     );

@@ -47,10 +47,10 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest,
     SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest,
     SetOrganizationGvisorEnvironmentsResponse, SetOrganizationRateCardRequest,
-    SetOrganizationRateCardResponse, SetOrganizationStandardRuntimeRequest,
-    SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest,
-    SetOrganizationTailscaleResponse, SetUserRateLimitOverrideRequest,
-    SetUserRateLimitOverrideResponse, ShapeFit,
+    SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse,
+    SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse,
+    SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse,
+    SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, ShapeFit,
     StandardRuntimeOrganization as ProtoStandardRuntimeOrganization, StartupPhaseSummary,
     SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest,
     UnsuspendAccountResponse,
@@ -595,6 +595,31 @@ impl AdminService for AdminConnectService {
         })
     }
 
+    async fn set_organization_rex_hub(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationRexHubRequest>,
+    ) -> ServiceResult<SetOrganizationRexHubResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let previous = admin::set_organization_rex_hub_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.rex_hub,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationRexHubResponse {
+            organization_id: organization_id.to_owned(),
+            rex_hub: request.rex_hub,
+            previous_rex_hub: previous,
+            ..Default::default()
+        })
+    }
+
     async fn list_standard_runtime_organizations(
         &self,
         ctx: RequestContext,
@@ -1006,6 +1031,7 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         assistant_channels: value.assistant_channels,
         tailscale: value.tailscale,
         artifacts: value.artifacts,
+        rex_hub: value.rex_hub,
         ..Default::default()
     })
 }
@@ -1131,6 +1157,7 @@ fn proto_organization_overview(
             assistant_channels: value.assistant_channels,
             tailscale: value.tailscale,
             artifacts: value.artifacts,
+            rex_hub: value.rex_hub,
             ..Default::default()
         })
         .into(),
@@ -1437,6 +1464,7 @@ mod tests {
                 assistant_channels: false,
                 tailscale: enabled,
                 artifacts: enabled,
+                rex_hub: enabled,
                 members: Vec::new(),
                 billing: admin::AdminOrganizationBilling {
                     billing_plan: "none".into(),
@@ -1476,6 +1504,7 @@ mod tests {
                 .expect("overview response carries organization");
             assert_eq!(org.tailscale, enabled);
             assert_eq!(org.artifacts, enabled);
+            assert_eq!(org.rex_hub, enabled);
         }
     }
 }

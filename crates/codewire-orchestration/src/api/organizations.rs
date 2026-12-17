@@ -147,6 +147,7 @@ pub struct OrgWithMembers {
     pub assistant_channels: bool,
     pub tailscale: bool,
     pub artifacts: bool,
+    pub rex_hub: bool,
 }
 
 pub(crate) async fn get_organization_core(
@@ -163,6 +164,7 @@ pub(crate) async fn get_organization_core(
                   deletion_state, deletion_operation_id, deletion_failure_code,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, tailscale_enabled, artifacts_enabled,
+                  rex_hub_enabled,
                   cloud_activated_at IS NULL AS cloud_activation_pending
            FROM organizations WHERE id = $1"#,
     )
@@ -250,6 +252,7 @@ pub(crate) async fn get_organization_core(
         artifacts: org_row
             .try_get("artifacts_enabled")
             .map_err(AppError::from)?,
+        rex_hub: org_row.try_get("rex_hub_enabled").map_err(AppError::from)?,
     })
 }
 
@@ -1260,6 +1263,7 @@ pub struct OrgWithRole {
     pub assistant_channels: bool,
     pub tailscale: bool,
     pub artifacts: bool,
+    pub rex_hub: bool,
 }
 
 #[derive(Debug)]
@@ -1345,7 +1349,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                          o.gvisor_environments_enabled,
                          o.cloud_activated_at IS NULL AS cloud_activation_pending,
                          o.assistant_channels_enabled, o.tailscale_enabled,
-                         o.artifacts_enabled,
+                         o.artifacts_enabled, o.rex_hub_enabled,
                          ARRAY(SELECT a.assignment FROM org_member_assignments a
                                 WHERE a.org_member_id = m.id) AS assignments
                   FROM organizations o
@@ -1400,6 +1404,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                 .map_err(AppError::from)?,
             tailscale: r.try_get("tailscale_enabled").map_err(AppError::from)?,
             artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
+            rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
         });
     }
     Ok(result)
@@ -1487,6 +1492,7 @@ mod tests {
             assistant_channels: false,
             tailscale: false,
             artifacts: false,
+            rex_hub: false,
         }
     }
 

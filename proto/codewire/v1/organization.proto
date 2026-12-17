@@ -121,6 +121,8 @@ message Organization {
   bool tailscale = 15;
   // Whether this organization has access to Codewire Artifacts (#8074).
   bool artifacts = 16;
+  // Whether this organization has access to per-Mesh virtual Rex servers.
+  bool rex_hub = 17;
 }
 
 message OrganizationMembership {
