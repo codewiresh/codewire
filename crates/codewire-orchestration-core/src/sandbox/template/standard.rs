@@ -767,6 +767,7 @@ impl StandardSizing {
         memory_mib: i64,
         disk_gib: i64,
         cpu_sharing: super::CpuSharingRatio,
+        memory_sharing: super::MemorySharingRatio,
     ) -> Self {
         Self {
             cpu_request: format!("{}m", cpu_sharing.request_millicores(cpu_millicores)),
@@ -774,7 +775,7 @@ impl StandardSizing {
                 "{}m",
                 cpu_millicores + i64::from(STANDARD_VMM_CPU_MILLICORES)
             ),
-            memory_request: format!("{memory_mib}Mi"),
+            memory_request: format!("{}Mi", memory_sharing.request_mib(memory_mib)),
             memory_limit: format!("{}Mi", memory_mib + i64::from(STANDARD_VMM_MEMORY_MIB)),
             vcpus: vcpus(cpu_millicores),
             memory_mib,
@@ -999,6 +1000,7 @@ pub(super) fn pod_spec(
         opts.memory_mib,
         opts.disk_gib,
         opts.cpu_sharing,
+        opts.memory_sharing,
     );
     let image_mode = runtime.image_mode(&opts.image);
     let block_layout = opts.standard_storage_layout == StandardStorageLayout::Block;

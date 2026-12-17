@@ -50,8 +50,13 @@ pub fn guest_kernel_cmdline(verbose: bool) -> &'static str {
 }
 const LINUX_SUN_PATH_BYTES: usize = 108;
 
+/// Narrow fixed `virtio-balloon` configuration admitted for hosted
+/// non-confidential `standard` VMs (#8073): zero static balloon inflation,
+/// deflate on guest OOM, and guest free-page reporting so freed guest page
+/// cache is reclaimed via `madvise(MADV_DONTNEED)` while keeping KSM off.
+pub const STANDARD_BALLOON_VALUE: &str = "size=0,deflate_on_oom=on,free_page_reporting=on";
+
 const FORBIDDEN_FLAGS: &[&str] = &[
-    "--balloon",
     "--device",
     "--firmware",
     "--generic-vhost-user",
@@ -73,6 +78,8 @@ const ALLOWED_FLAG_COUNTS: &[(&str, usize)] = &[
     ("--cmdline", 1),
     ("--cpus", 1),
     ("--memory", 1),
+    // Fixed free-page reporting balloon, hosted non-confidential standard VMs only (#8073).
+    ("--balloon", 0),
     ("--disk", 3),
     ("--fs", 0),
     ("--vsock", 1),
@@ -399,6 +406,14 @@ impl CloudHypervisorConfig {
         !self.virtiofs.is_empty() || self.hosted_egress.is_some()
     }
 
+    /// Whether this VM attaches the fixed `virtio-balloon` free-page reporting
+    /// device (`--balloon size=0,deflate_on_oom=on,free_page_reporting=on`).
+    /// Enabled only for hosted non-confidential `standard` VMs (#8073); local
+    /// and confidential SEV-SNP VMs never attach a balloon device.
+    pub fn uses_free_page_reporting(&self) -> bool {
+        self.hosted_egress.is_some()
+    }
+
     pub fn with_hosted_workspace_init(
         mut self,
         hosted_workspace_init: Option<HostedWorkspaceInit>,
@@ -534,6 +549,9 @@ impl CloudHypervisorConfig {
                 }
             ),
         );
+        if self.uses_free_page_reporting() {
+            push_option(&mut arguments, "--balloon", STANDARD_BALLOON_VALUE);
+        }
         let (state_direct, state_sparse) = if self.state_disk_is_block {
             ("on", "off")
         } else {
@@ -636,6 +654,7 @@ impl CloudHypervisorConfig {
                 + usize::from(self.cw_runtime_disk.is_some())
                 + usize::from(self.image_disk.is_some()),
             expected_fs_count: self.virtiofs.len(),
+            expected_balloon: self.uses_free_page_reporting(),
             landlock_rule,
             confidential_sev_snp: false,
         };
@@ -710,6 +729,7 @@ pub struct CommandSpec {
     arguments: Vec<OsString>,
     expected_disk_count: usize,
     expected_fs_count: usize,
+    expected_balloon: bool,
     landlock_rule: Option<String>,
     confidential_sev_snp: bool,
 }
@@ -741,6 +761,7 @@ impl CommandSpec {
             arguments,
             expected_disk_count: 0,
             expected_fs_count: 0,
+            expected_balloon: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         }
@@ -776,6 +797,7 @@ impl CommandSpec {
             ],
             expected_disk_count: 0,
             expected_fs_count: 0,
+            expected_balloon: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         })
@@ -788,6 +810,7 @@ impl CommandSpec {
             arguments: Vec::new(),
             expected_disk_count: 3,
             expected_fs_count: 0,
+            expected_balloon: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         }
@@ -800,6 +823,7 @@ impl CommandSpec {
             arguments,
             expected_disk_count: 3,
             expected_fs_count: 0,
+            expected_balloon: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         }
@@ -836,6 +860,16 @@ impl CommandSpec {
                 if value.is_empty() {
                     return Err(CloudHypervisorConfigError::InvalidArgumentStructure);
                 }
+                if flag == "--memory"
+                    && (!value.contains("mergeable=off") || value.contains("mergeable=on"))
+                {
+                    return Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--memory" });
+                }
+                if flag == "--balloon"
+                    && (!self.expected_balloon || value != STANDARD_BALLOON_VALUE)
+                {
+                    return Err(CloudHypervisorConfigError::ForbiddenDevice(flag.to_owned()));
+                }
                 if flag == "--seccomp" && value != "true" {
                     return Err(CloudHypervisorConfigError::InvalidSeccompValue);
                 }
@@ -847,6 +881,7 @@ impl CommandSpec {
         }
         for (required, expected_count) in ALLOWED_FLAG_COUNTS {
             let expected_count = match *required {
+                "--balloon" => usize::from(self.expected_balloon),
                 "--disk" => self.expected_disk_count,
                 "--fs" => self.expected_fs_count,
                 "--landlock-rules" => usize::from(self.landlock_rule.is_some()),
@@ -1370,9 +1405,10 @@ mod tests {
     }
 
     #[test]
-    fn hosted_standard_vm_enables_shared_memory_for_sparse_snapshots_without_balloon() {
+    fn hosted_standard_vm_enables_shared_memory_and_fixed_free_page_reporting_balloon() {
         let local = config();
         assert!(!local.uses_shared_memory());
+        assert!(!local.uses_free_page_reporting());
         let local_args = local
             .command()
             .unwrap()
@@ -1385,11 +1421,13 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "size=512M,shared=off,mergeable=off")
         );
+        assert!(!local_args.iter().any(|arg| arg == "--balloon"));
 
         for mode in [HostedEgressMode::Broker, HostedEgressMode::GuestCarried] {
             let mut hosted = config().with_hosted_egress(Some(mode));
             hosted.memory_mib = 8_192;
             assert!(hosted.uses_shared_memory());
+            assert!(hosted.uses_free_page_reporting());
             let command = hosted.command().unwrap();
             command.validate_allowlist().unwrap();
             let args = command
@@ -1398,10 +1436,71 @@ mod tests {
                 .map(|argument| argument.to_str().unwrap())
                 .collect::<Vec<_>>();
             assert!(args.contains(&"size=8192M,shared=on,mergeable=off"));
-            assert!(!args.contains(&"--balloon"));
+            let balloon_idx = args
+                .iter()
+                .position(|arg| *arg == "--balloon")
+                .expect("hosted standard VM must pass --balloon");
+            assert_eq!(args[balloon_idx + 1], STANDARD_BALLOON_VALUE);
             assert!(!args.contains(&"--memory-zone"));
             assert!(!args.contains(&"--fs"));
         }
+    }
+
+    #[test]
+    fn balloon_allowlist_enforces_narrow_fixed_value_and_forbids_ksm() {
+        // Local VMs refuse `--balloon` even with the exact standard value.
+        let mut local_cmd = config().command().unwrap();
+        local_cmd.arguments.push(OsString::from("--balloon"));
+        local_cmd
+            .arguments
+            .push(OsString::from(STANDARD_BALLOON_VALUE));
+        assert!(matches!(
+            local_cmd.validate_allowlist(),
+            Err(CloudHypervisorConfigError::ForbiddenDevice(ref flag)) if flag == "--balloon"
+        ));
+
+        // Hosted standard VMs refuse any `--balloon` value other than STANDARD_BALLOON_VALUE.
+        let hosted_cmd = config()
+            .with_hosted_egress(Some(HostedEgressMode::Broker))
+            .command()
+            .unwrap();
+        let balloon_val_idx = hosted_cmd
+            .arguments
+            .iter()
+            .position(|arg| arg == "--balloon")
+            .unwrap()
+            + 1;
+        for unsafe_balloon in [
+            "size=0",
+            "size=128M,deflate_on_oom=on,free_page_reporting=on",
+            "size=0,deflate_on_oom=off,free_page_reporting=on",
+            "size=0,deflate_on_oom=on,free_page_reporting=off",
+            "size=0,deflate_on_oom=on,free_page_reporting=on,free_page_hinting=on",
+        ] {
+            let mut tampered = hosted_cmd.clone();
+            tampered.arguments[balloon_val_idx] = OsString::from(unsafe_balloon);
+            assert!(
+                matches!(
+                    tampered.validate_allowlist(),
+                    Err(CloudHypervisorConfigError::ForbiddenDevice(ref flag)) if flag == "--balloon"
+                ),
+                "expected ForbiddenDevice for --balloon {unsafe_balloon}"
+            );
+        }
+
+        // KSM (`mergeable=on`) is unconditionally refused.
+        let mem_val_idx = hosted_cmd
+            .arguments
+            .iter()
+            .position(|arg| arg == "--memory")
+            .unwrap()
+            + 1;
+        let mut ksm_cmd = hosted_cmd.clone();
+        ksm_cmd.arguments[mem_val_idx] = OsString::from("size=512M,shared=on,mergeable=on");
+        assert!(matches!(
+            ksm_cmd.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--memory" })
+        ));
     }
 
     #[test]

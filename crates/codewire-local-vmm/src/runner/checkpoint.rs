@@ -866,6 +866,7 @@ impl CloudHypervisorRunner {
             vcpus: config.vcpus,
             memory_mib: config.memory_mib,
             shared_memory: config.uses_shared_memory(),
+            free_page_reporting: config.uses_free_page_reporting(),
             vsock_cid: config.vsock_cid,
             disks: Default::default(),
             vsock_socket: config.vsock_socket.clone(),

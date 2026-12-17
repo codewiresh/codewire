@@ -36,9 +36,9 @@ use super::{DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects};
 use crate::cell_control::{CellControlClient, MAX_EXISTENCE_LOOKUP_IDS};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools::{
-    self, Budget, DesiredPool, RenderedPools, Reservation, available_pool_budget, clamp_members,
-    image_cache_gate, member_reservation, node_budget, node_unfit, plan::MEMBER_MAX_AGE,
-    pod_overhead, runtime_classes, selector_of, settle_budget,
+    self, Budget, DesiredPool, RenderedPools, Reservation, available_pool_budget_with_host_memory,
+    clamp_members, image_cache_gate, member_reservation, node_budget, node_unfit,
+    plan::MEMBER_MAX_AGE, pod_overhead, runtime_classes, selector_of, settle_budget,
 };
 use crate::runtime::{
     Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPool, WantedPools,
@@ -173,9 +173,22 @@ pub async fn reconcile_once(
         .iter()
         .filter(|p| is_non_pool_occupancy_pod(p))
         .collect();
+    let warm_pool_pods: Vec<&Pod> = all_pods_list
+        .items
+        .iter()
+        .filter(|p| is_unclaimed_warm_pool_pod(p))
+        .collect();
 
-    let (nodes, allowed_targets) =
-        compute_targets(client, &rendered, &rendered_pools, &non_pool_pods, state).await?;
+    let (nodes, allowed_targets) = compute_targets(
+        client,
+        &rendered,
+        &rendered_pools,
+        &non_pool_pods,
+        &warm_pool_pods,
+        &cfg.capacity_prometheus_url,
+        state,
+    )
+    .await?;
     let cache_warm = if wanted.draining || rendered.is_empty() {
         false
     } else {
@@ -832,11 +845,31 @@ fn is_non_pool_occupancy_pod(pod: &Pod) -> bool {
     !is_direct_pool || is_leased_to_env
 }
 
+/// Whether `pod` in the sandbox namespace is an active, unclaimed direct
+/// warm-pool slot (strictly disjoint from [`is_non_pool_occupancy_pod`]):
+/// carries `DIRECT_WARM_POOL_LABEL`, does not carry `LABEL_ENV_ID`, and is not
+/// in a terminal `Succeeded` or `Failed` phase.
+fn is_unclaimed_warm_pool_pod(pod: &Pod) -> bool {
+    if matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    ) {
+        return false;
+    }
+    let labels = pod.metadata.labels.as_ref();
+    let is_direct_pool = labels.is_some_and(|l| l.contains_key(DIRECT_WARM_POOL_LABEL));
+    let is_leased_to_env = labels.is_some_and(|l| l.contains_key(LABEL_ENV_ID));
+    is_direct_pool && !is_leased_to_env
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn compute_targets(
     client: &kube::Client,
     rendered: &[RenderedDirectPool],
     rendered_pools: &RenderedPools,
     non_pool_pods: &[&Pod],
+    warm_pool_pods: &[&Pod],
+    capacity_prometheus_url: &str,
     state: &mut DirectPoolReconcilerState,
 ) -> anyhow::Result<(BTreeMap<String, Node>, Vec<i32>)> {
     if rendered.is_empty() || rendered_pools.draining {
@@ -874,12 +907,15 @@ async fn compute_targets(
         node_budget(&nodes_list, rendered_pools.max_node_percent, kvm),
     );
     state.budget = Some((settled_budget, lower));
-    let headroom_budget = available_pool_budget(
+    let host_memory = super::host_memory::fetch_host_memory_samples(capacity_prometheus_url).await;
+    let headroom_budget = available_pool_budget_with_host_memory(
         &nodes_list,
         non_pool_pods,
+        warm_pool_pods,
         &overheads,
         rendered_pools.max_node_percent,
         kvm,
+        &host_memory,
     );
     let effective_budget = settled_budget.min_with(headroom_budget);
     let allowed = clamp_members(&rendered_pools.pools, &reservations, effective_budget);
@@ -1782,11 +1818,14 @@ mod tests {
             ..Pod::default()
         };
 
-        // Unclaimed direct warm-pool Pod: excluded from non-pool occupancy.
+        // Unclaimed direct warm-pool Pod: excluded from non-pool occupancy and
+        // included in unclaimed warm-pool occupancy.
         let unclaimed = make_pod(&[(DIRECT_WARM_POOL_LABEL, "cw-pool-test")], Some("Running"));
         assert!(!is_non_pool_occupancy_pod(&unclaimed));
+        assert!(is_unclaimed_warm_pool_pod(&unclaimed));
 
-        // Leased direct warm-pool Pod (carries environment-id): counted as active workload.
+        // Leased direct warm-pool Pod (carries environment-id): counted as active
+        // non-pool workload, never as an unclaimed warm-pool slot.
         let leased = make_pod(
             &[
                 (DIRECT_WARM_POOL_LABEL, "cw-pool-test"),
@@ -1795,16 +1834,25 @@ mod tests {
             Some("Running"),
         );
         assert!(is_non_pool_occupancy_pod(&leased));
+        assert!(!is_unclaimed_warm_pool_pod(&leased));
 
         // Cold workspace Pod (no direct warm-pool label): counted even while Pending.
         let cold_pending = make_pod(&[(LABEL_ENV_ID, "env-456")], Some("Pending"));
         assert!(is_non_pool_occupancy_pod(&cold_pending));
+        assert!(!is_unclaimed_warm_pool_pod(&cold_pending));
 
         // Terminal Pods never hold node resources.
         let succeeded = make_pod(&[(LABEL_ENV_ID, "env-789")], Some("Succeeded"));
         let failed = make_pod(&[(LABEL_ENV_ID, "env-999")], Some("Failed"));
+        let failed_warm = make_pod(&[(DIRECT_WARM_POOL_LABEL, "cw-pool-test")], Some("Failed"));
+        let succeeded_warm = make_pod(
+            &[(DIRECT_WARM_POOL_LABEL, "cw-pool-test")],
+            Some("Succeeded"),
+        );
         assert!(!is_non_pool_occupancy_pod(&succeeded));
         assert!(!is_non_pool_occupancy_pod(&failed));
+        assert!(!is_unclaimed_warm_pool_pod(&failed_warm));
+        assert!(!is_unclaimed_warm_pool_pod(&succeeded_warm));
     }
 
     #[test]

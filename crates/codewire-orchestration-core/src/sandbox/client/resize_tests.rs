@@ -148,7 +148,13 @@ fn warm_claimed_standard_sandbox_8gib_to_16gib_updates_vm_env_and_preserves_vmm_
     assert_eq!(resources["requests"]["ephemeral-storage"], "512Mi");
     assert_eq!(resources["limits"]["ephemeral-storage"], "8Gi");
 
-    let expected = StandardSizing::compute(2_000, 16_384, 120, CpuSharingRatio::NONE);
+    let expected = StandardSizing::compute(
+        2_000,
+        16_384,
+        120,
+        CpuSharingRatio::NONE,
+        crate::sandbox::template::MemorySharingRatio::NONE,
+    );
     let env = workspace_env(&sandbox);
     assert_eq!(env["CODEWIRE_VM_VCPUS"], "2");
     assert_eq!(env["CODEWIRE_VM_MEMORY_MIB"], "16384");

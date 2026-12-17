@@ -78,6 +78,7 @@ pub struct KubernetesRenderConfig {
     /// Relays come from the runtime transport registry, not fixed settings.
     pub uses_runtime_transport_registry: bool,
     pub cpu_sharing_ratio: CpuSharingRatio,
+    pub memory_sharing_ratio: crate::sandbox::template::MemorySharingRatio,
     pub network_policy_management: String,
     pub kata_agent_policy_enabled: bool,
     pub kata_coco_init_data_enabled: bool,
@@ -780,6 +781,13 @@ impl KubernetesRenderConfig {
                 self.cpu_sharing_ratio
             },
             memory_mib: shape.memory_mib,
+            // Memory sharing applies strictly to non-confidential `standard`
+            // VMs (#8073); confidential SEV-SNP VMs stay 1:1 pinned RAM.
+            memory_sharing: if runtime_spec.profile == RUNTIME_PROFILE_STANDARD {
+                self.memory_sharing_ratio
+            } else {
+                crate::sandbox::template::MemorySharingRatio::NONE
+            },
             disk_gib: shape.disk_gib,
             workspace_source_snapshot: None,
             workspace_source_snapshot_min_gib: None,

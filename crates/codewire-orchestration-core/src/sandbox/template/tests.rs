@@ -1001,6 +1001,70 @@ mod tests {
     }
 
     #[test]
+    fn memory_sharing_ratio_caps_at_2_and_floors_requests_at_512_mib() {
+        for off in [None, Some(""), Some(" "), Some("1")] {
+            assert_eq!(
+                MemorySharingRatio::parse(off).unwrap(),
+                MemorySharingRatio::NONE
+            );
+        }
+        assert_eq!(MemorySharingRatio::default(), MemorySharingRatio::NONE);
+
+        let two = MemorySharingRatio::parse(Some(" 2 ")).unwrap();
+        assert_eq!(two.ratio(), 2);
+        // 512 MiB floor prevents under-reserving below real kernel + daemon RSS.
+        assert_eq!(two.request_mib(512), 512);
+        assert_eq!(two.request_mib(1024), 512);
+        assert_eq!(two.request_mib(4096), 2048);
+        assert_eq!(two.request_mib(8192), 4096);
+        assert_eq!(two.request_mib(16384), 8192);
+        // Clamped so request never exceeds guest_memory_mib even for tiny synthetic values.
+        assert_eq!(two.request_mib(256), 256);
+        // Observed ratio recovers 2:1 for any size above the 512 MiB floor.
+        for guest in [1024, 2048, 4096, 8192, 16384] {
+            assert_eq!(
+                MemorySharingRatio::observed(two.request_mib(guest), guest),
+                two
+            );
+        }
+        // Phase 1 strictly forbids ratios above 2 (including 3).
+        for refused in ["0", "-1", "3", "4", "1.5", "2:1", "on"] {
+            let error = MemorySharingRatio::parse(Some(refused)).unwrap_err();
+            assert!(error.contains(MEMORY_SHARING_RATIO_ENV), "{error}");
+        }
+    }
+
+    #[test]
+    fn memory_sharing_applies_only_to_standard_and_never_confidential() {
+        let two = MemorySharingRatio::parse(Some("2")).unwrap();
+        let sizing = StandardSizing::compute(2000, 8192, 20, CpuSharingRatio::NONE, two);
+        assert_eq!(sizing.memory_request, "4096Mi");
+        assert_eq!(
+            sizing.memory_limit,
+            format!("{}Mi", 8192 + i64::from(STANDARD_VMM_MEMORY_MIB))
+        );
+        assert_eq!(sizing.memory_mib, 8192);
+
+        // Confidential workspace template ignores memory_sharing and stays strictly 1:1.
+        let mut confidential = commodity_opts();
+        confidential.runtime_profile = RUNTIME_PROFILE_CONFIDENTIAL.to_owned();
+        confidential.measured_binding_roots =
+            "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n".to_owned();
+        confidential.workspace_binding_url = "https://binding.example.invalid".to_owned();
+        confidential.memory_mib = 8192;
+        confidential.memory_sharing = two;
+        let rendered = render_sandbox_template("dev-sandboxes", &confidential);
+        let ws = rendered["spec"]["podTemplate"]["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "workspace")
+            .unwrap();
+        assert_eq!(ws["resources"]["requests"]["memory"], "8192Mi");
+        assert_eq!(ws["resources"]["limits"]["memory"], "8192Mi");
+    }
+
+    #[test]
     fn a_cpu_request_rounds_up_and_the_observed_ratio_survives_it() {
         let ratio = |value| CpuSharingRatio::parse(Some(value)).unwrap();
         assert_eq!(ratio("2").request_millicores(1500), 750);

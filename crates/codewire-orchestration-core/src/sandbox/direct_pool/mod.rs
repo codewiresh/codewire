@@ -8,6 +8,7 @@ pub mod attest;
 pub mod blank_pvc;
 pub mod blank_pvc_store;
 pub mod cell_pool_db;
+pub(crate) mod host_memory;
 pub mod oci_cache;
 pub mod oci_cache_store;
 pub mod orphan_sweeper;

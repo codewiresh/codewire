@@ -68,7 +68,7 @@ pub const MAX_SEV_SNP_MEMORY_MIB: u32 = 65_536;
 /// Expected length of `--host-data` (SHA-256 hex digest, lowercase ASCII).
 pub const HOST_DATA_HEX_LEN: usize = 64;
 
-const CONFIDENTIAL_FORBIDDEN_FLAGS: &[&str] = &["--fs", "--landlock-rules"];
+const CONFIDENTIAL_FORBIDDEN_FLAGS: &[&str] = &["--balloon", "--fs", "--landlock-rules"];
 
 const CONFIDENTIAL_ALLOWED_FLAG_COUNTS: &[(&str, usize)] = &[
     ("--api-socket", 1),
@@ -260,6 +260,7 @@ impl ConfidentialSnpVmConfig {
             arguments,
             expected_disk_count,
             expected_fs_count: 0,
+            expected_balloon: false,
             landlock_rule: None,
             confidential_sev_snp: true,
         };
@@ -562,6 +563,7 @@ mod tests {
         let valid = config().command().unwrap();
 
         for forbidden in [
+            "--balloon",
             "--net",
             "--fs",
             "--restore",

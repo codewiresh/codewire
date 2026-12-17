@@ -800,3 +800,225 @@ fn available_pool_budget_keeps_full_pool_on_multi_node_cluster_with_free_peer_no
     let effective = static_cap.min_with(available_pool_budget(&nodes, &pods, &overheads, 30, true));
     assert_eq!(effective, static_cap);
 }
+
+#[test]
+fn available_pool_budget_zeroes_node_under_kubernetes_memory_pressure() {
+    use k8s_openapi::api::core::v1::NodeCondition;
+
+    let mut pressured = node("rt-1", "64", "256Gi", true, false);
+    pressured
+        .status
+        .as_mut()
+        .unwrap()
+        .conditions
+        .as_mut()
+        .unwrap()
+        .push(NodeCondition {
+            type_: "MemoryPressure".into(),
+            status: "True".into(),
+            ..NodeCondition::default()
+        });
+    assert!(node_memory_pressured(&pressured));
+
+    let healthy = node("rt-2", "64", "256Gi", true, false);
+    assert!(!node_memory_pressured(&healthy));
+
+    let overheads = ClassOverheads::new();
+    // Single pressured node contributes zero warm-pool budget even with 0 Pods.
+    assert_eq!(
+        available_pool_budget(std::slice::from_ref(&pressured), &[], &overheads, 50, false),
+        Budget::default()
+    );
+
+    // Multi-node cluster: pressured node drops out, healthy peer still contributes.
+    let single_healthy =
+        available_pool_budget(std::slice::from_ref(&healthy), &[], &overheads, 50, false);
+    let mixed = available_pool_budget(&[pressured, healthy], &[], &overheads, 50, false);
+    assert_eq!(mixed, single_healthy);
+}
+
+#[test]
+fn available_pool_budget_guards_real_host_rss_and_psi_under_memory_overcommit() {
+    const GIB: i128 = 1024 * 1024 * 1024;
+    let nodes = [
+        node("rt-1", "64", "100Gi", true, false),
+        node("rt-2", "64", "100Gi", true, false),
+    ];
+    let overheads = ClassOverheads::new();
+
+    // Under 2:1 overcommit, memory.requests is only 40 GiB (45 GiB request
+    // headroom under 85% cap), but real host RSS is 76 GiB (> 75% RSS cap) on
+    // rt-1 -> rt-1 must contribute 0 headroom so warm pools never drive OOM.
+    // On rt-2, 20 GiB of warm-pool requests are already running (their physical
+    // RSS is already inside used_bytes = 60 GiB), leaving 15 GiB of incremental
+    // physical headroom below 75% -> total warm-pool request cap is 20 + 15 = 35 GiB.
+    let pod_rt1 = scheduled_pod(Some("rt-1"), "8", "40Gi", None, None, None, "Running");
+    let warm_rt2 = scheduled_pod(Some("rt-2"), "4", "20Gi", None, None, None, "Running");
+    let mut host_mem = BTreeMap::new();
+    host_mem.insert(
+        "rt-1".to_owned(),
+        HostMemorySample {
+            used_bytes: 76 * GIB,
+            psi_some_avg10: Some(0.5),
+            psi_full_avg10: Some(0.0),
+        },
+    );
+    host_mem.insert(
+        "rt-2".to_owned(),
+        HostMemorySample {
+            used_bytes: 60 * GIB, // 75 - 60 = 15 GiB incremental physical RSS headroom
+            psi_some_avg10: Some(0.5),
+            psi_full_avg10: Some(0.0),
+        },
+    );
+    let budget = available_pool_budget_with_host_memory(
+        &nodes,
+        &[&pod_rt1],
+        &[&warm_rt2],
+        &overheads,
+        50,
+        false,
+        &host_mem,
+    );
+    assert_eq!(budget.memory_bytes, 35 * GIB);
+
+    // PSI `some >= 10%` or `full >= 2%` or NaN zeroes that node immediately
+    // even when RSS is low and warm pools are already running.
+    for (psi_some, psi_full) in [
+        (Some(MAX_HOST_MEMORY_PSI_SOME_AVG10), Some(0.0)),
+        (Some(1.0), Some(MAX_HOST_MEMORY_PSI_FULL_AVG10)),
+        (Some(f64::NAN), Some(0.0)),
+    ] {
+        let mut psi_mem = BTreeMap::new();
+        psi_mem.insert(
+            "rt-1".to_owned(),
+            HostMemorySample {
+                used_bytes: 20 * GIB,
+                psi_some_avg10: psi_some,
+                psi_full_avg10: psi_full,
+            },
+        );
+        let warm_rt1 = scheduled_pod(Some("rt-1"), "4", "20Gi", None, None, None, "Running");
+        let single = available_pool_budget_with_host_memory(
+            &nodes[..1],
+            &[],
+            &[&warm_rt1],
+            &overheads,
+            50,
+            false,
+            &psi_mem,
+        );
+        assert_eq!(
+            single,
+            Budget::default(),
+            "PSI ({psi_some:?}, {psi_full:?}) must zero warm-pool budget"
+        );
+    }
+}
+
+#[test]
+fn available_pool_budget_preserves_dev_256gib_warm_pools_and_avoids_oscillation() {
+    const GIB: i128 = 1024 * 1024 * 1024;
+    let dev = [node("cw-dev-1", "64", "256Gi", true, false)];
+    let overheads = ClassOverheads::new();
+    let static_cap = node_budget(&dev, 84, false); // 256 * 84% = 215.04 GiB
+
+    // Case 1 (Dev 256 GiB, memory sharing OFF / 1:1):
+    // 207 GiB of warm-pool memory.requests already running, consuming ~40 GiB of
+    // real physical RSS (15.6% of 256 GiB). Must NOT clamp/drain any warm pools.
+    let existing_warm_off =
+        scheduled_pod(Some("cw-dev-1"), "20", "207Gi", None, None, None, "Running");
+    let mut host_mem = BTreeMap::new();
+    host_mem.insert(
+        "cw-dev-1".to_owned(),
+        HostMemorySample {
+            used_bytes: 40 * GIB,
+            psi_some_avg10: Some(0.2),
+            psi_full_avg10: Some(0.0),
+        },
+    );
+    let effective_off = static_cap.min_with(available_pool_budget_with_host_memory(
+        &dev,
+        &[],
+        &[&existing_warm_off],
+        &overheads,
+        84,
+        false,
+        &host_mem,
+    ));
+    assert_eq!(
+        effective_off, static_cap,
+        "healthy Dev 256 GiB node with 207 GiB warm-pool requests and 40 GiB RSS must not drain"
+    );
+
+    // Case 2 (Dev 256 GiB, 2:1 memory sharing ON, heavy builds approaching 75% RSS):
+    // Non-pool Pods reserve 100 GiB (so request headroom is 217.6 - 100 = 117.6 GiB),
+    // existing warm pools reserve 20 GiB, and real host RSS is 188 GiB (73.4%,
+    // 4 GiB below 75% = 192 GiB). Total warm-pool cap is 20 + 4 = 24 GiB: preserves
+    // existing warm pools while blocking expansion into OOM.
+    let active_non_pool =
+        scheduled_pod(Some("cw-dev-1"), "16", "100Gi", None, None, None, "Running");
+    let existing_warm_on =
+        scheduled_pod(Some("cw-dev-1"), "4", "20Gi", None, None, None, "Running");
+    host_mem.insert(
+        "cw-dev-1".to_owned(),
+        HostMemorySample {
+            used_bytes: 188 * GIB,
+            psi_some_avg10: Some(1.0),
+            psi_full_avg10: Some(0.0),
+        },
+    );
+    let near_cap = available_pool_budget_with_host_memory(
+        &dev,
+        &[&active_non_pool],
+        &[&existing_warm_on],
+        &overheads,
+        84,
+        false,
+        &host_mem,
+    );
+    assert_eq!(near_cap.memory_bytes, 24 * GIB);
+
+    // Case 3 (Real RSS crosses 75% = 192 GiB): zeroes warm-pool budget so warm
+    // pools drain off the pressured node.
+    host_mem.insert(
+        "cw-dev-1".to_owned(),
+        HostMemorySample {
+            used_bytes: 195 * GIB,
+            psi_some_avg10: Some(1.0),
+            psi_full_avg10: Some(0.0),
+        },
+    );
+    let over_cap = available_pool_budget_with_host_memory(
+        &dev,
+        &[&active_non_pool],
+        &[&existing_warm_on],
+        &overheads,
+        84,
+        false,
+        &host_mem,
+    );
+    assert_eq!(over_cap, Budget::default());
+
+    // Case 4 (Post-drain recovery at 190 GiB = 74.2% RSS with 8 GiB remaining warm
+    // pools): allows only 8 + 2 = 10 GiB rather than oscillating back to 117.6 GiB.
+    let remaining_warm = scheduled_pod(Some("cw-dev-1"), "2", "8Gi", None, None, None, "Running");
+    host_mem.insert(
+        "cw-dev-1".to_owned(),
+        HostMemorySample {
+            used_bytes: 190 * GIB,
+            psi_some_avg10: Some(0.5),
+            psi_full_avg10: Some(0.0),
+        },
+    );
+    let post_drain = available_pool_budget_with_host_memory(
+        &dev,
+        &[&active_non_pool],
+        &[&remaining_warm],
+        &overheads,
+        84,
+        false,
+        &host_mem,
+    );
+    assert_eq!(post_drain.memory_bytes, 10 * GIB);
+}

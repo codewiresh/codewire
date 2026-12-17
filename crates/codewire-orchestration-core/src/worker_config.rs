@@ -297,6 +297,9 @@ pub struct SandboxWorkerCfg {
     /// CPU sharing of standard-tier workspaces
     /// ([`crate::sandbox::template::CPU_SHARING_RATIO_ENV`]).
     pub cpu_sharing_ratio: crate::sandbox::template::CpuSharingRatio,
+    /// Memory sharing of non-confidential `standard` workspaces
+    /// ([`crate::sandbox::template::MEMORY_SHARING_RATIO_ENV`], #8073).
+    pub memory_sharing_ratio: crate::sandbox::template::MemorySharingRatio,
     /// How often an environment's workspace daemon checks its delivered Codex
     /// login. Only the Kind test deployment sets it
     /// ([`KIND_CODEX_LOGIN_CHECK_PERIOD_ENV`], read only when built with
@@ -481,6 +484,12 @@ impl SandboxWorkerCfg {
                 .as_deref(),
         )
         .unwrap_or_else(|error| panic!("{error}"));
+        let memory_sharing_ratio = crate::sandbox::template::MemorySharingRatio::parse(
+            std::env::var(crate::sandbox::template::MEMORY_SHARING_RATIO_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         Self {
             session_secret: getenv("SESSION_SECRET", ""),
             sandbox_namespace,
@@ -581,6 +590,7 @@ impl SandboxWorkerCfg {
             ingress_pod_name: getenv("SANDBOX_INGRESS_POD_NAME", ""),
             egress_bandwidth,
             cpu_sharing_ratio,
+            memory_sharing_ratio,
             codex_login_check_period_seconds: kind_codex_login_check_period_seconds(
                 std::env::var_os(KIND_CODEX_LOGIN_CHECK_PERIOD_ENV),
             ),
@@ -855,6 +865,7 @@ impl From<&SandboxWorkerCfg> for KubernetesRenderConfig {
             udp_relay_bind_addrs: cfg.udp_relay_bind_addrs.clone(),
             uses_runtime_transport_registry: !cfg.runtime_transport_zones_json.trim().is_empty(),
             cpu_sharing_ratio: cfg.cpu_sharing_ratio,
+            memory_sharing_ratio: cfg.memory_sharing_ratio,
             network_policy_management: cfg.network_policy_management.clone(),
             kata_agent_policy_enabled: cfg.kata_agent_policy_enabled,
             kata_coco_init_data_enabled: cfg.kata_coco_init_data_enabled,

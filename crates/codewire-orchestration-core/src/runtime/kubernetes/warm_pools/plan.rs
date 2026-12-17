@@ -41,6 +41,35 @@ pub struct Reservation {
 /// `max_node_percent > 85`, the ceiling rises to `max_node_percent`.
 pub const MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL: u8 = 85;
 
+/// Maximum share of a runtime node's allocatable memory that real physical host
+/// usage (`MemTotal - MemAvailable`) may reach before warm-pool memory headroom
+/// on that node clamps to zero (#8073). Guards against host OOM under 2:1
+/// memory overcommit even when `memory.requests` still shows room.
+pub const MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL: u8 = 75;
+
+/// Linux PSI `/proc/pressure/memory` `some` stall percentage threshold (10s
+/// average or 1m rate * 100) at or above which a node contributes zero
+/// warm-pool headroom (#8073).
+pub const MAX_HOST_MEMORY_PSI_SOME_AVG10: f64 = 10.0;
+
+/// Linux PSI `/proc/pressure/memory` `full` stall percentage threshold (10s
+/// average or 1m rate * 100) at or above which a node contributes zero
+/// warm-pool headroom (#8073).
+pub const MAX_HOST_MEMORY_PSI_FULL_AVG10: f64 = 2.0;
+
+/// Observed physical memory usage and Linux PSI memory pressure for one
+/// runtime node (#8073).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HostMemorySample {
+    /// Physical host memory currently in use (`MemTotal - MemAvailable`), in
+    /// bytes.
+    pub used_bytes: i128,
+    /// Linux PSI memory `some` stall percentage (`0.0..=100.0`).
+    pub psi_some_avg10: Option<f64>,
+    /// Linux PSI memory `full` stall percentage (`0.0..=100.0`).
+    pub psi_full_avg10: Option<f64>,
+}
+
 /// What all pools together may reserve. `kvm_devices` bounds only members
 /// that take a device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -260,6 +289,69 @@ pub fn pod_reservation(pod: &Pod, overheads: &ClassOverheads) -> Reservation {
     }
 }
 
+/// Whether a node reports Kubernetes `MemoryPressure=True` (kubelet eviction
+/// threshold reached). Such a node must contribute zero warm-pool headroom so
+/// warm pools drain off it instead of driving host OOM (#8073).
+pub fn node_memory_pressured(node: &Node) -> bool {
+    node.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .any(|condition| condition.type_ == "MemoryPressure" && condition.status == "True")
+}
+
+/// Whether an observed [`HostMemorySample`] indicates active Linux PSI memory
+/// contention at or above the warm-pool safety thresholds (#8073). Non-finite
+/// values fail closed as pressured.
+pub fn host_memory_psi_pressured(sample: &HostMemorySample) -> bool {
+    let some_pressured = sample
+        .psi_some_avg10
+        .is_some_and(|pct| !pct.is_finite() || pct >= MAX_HOST_MEMORY_PSI_SOME_AVG10);
+    let full_pressured = sample
+        .psi_full_avg10
+        .is_some_and(|pct| !pct.is_finite() || pct >= MAX_HOST_MEMORY_PSI_FULL_AVG10);
+    some_pressured || full_pressured
+}
+
+/// Whether an observed [`HostMemorySample`] has reached or exceeded the
+/// physical host RSS ceiling ([`MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL`])
+/// for a node (#8073).
+pub fn host_memory_rss_pressured(
+    allocatable_memory_bytes: i128,
+    sample: &HostMemorySample,
+) -> bool {
+    if allocatable_memory_bytes <= 0 {
+        return true;
+    }
+    let rss_cap =
+        allocatable_memory_bytes * i128::from(MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL) / 100;
+    sample.used_bytes >= rss_cap
+}
+
+/// Incremental physical host memory headroom (bytes) remaining below
+/// [`MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL`] for warm-pool placement on a
+/// node, or `0` when RSS or PSI memory pressure is active (#8073).
+///
+/// Because `sample.used_bytes` already includes the physical RSS of warm-pool
+/// Pods currently running on the node, callers converting this into a total
+/// warm-pool `memory.requests` budget must add the node's existing warm-pool
+/// `memory.requests` rather than treating this value as a total cap.
+pub fn host_memory_headroom_bytes(
+    allocatable_memory_bytes: i128,
+    sample: &HostMemorySample,
+) -> i128 {
+    if allocatable_memory_bytes <= 0
+        || host_memory_psi_pressured(sample)
+        || host_memory_rss_pressured(allocatable_memory_bytes, sample)
+    {
+        return 0;
+    }
+    let rss_cap =
+        allocatable_memory_bytes * i128::from(MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL) / 100;
+    (rss_cap - sample.used_bytes.max(0)).max(0)
+}
+
 /// Whether a node can take a new member: Ready and not cordoned.
 pub fn node_schedulable(node: &Node) -> bool {
     let cordoned = node
@@ -406,6 +498,41 @@ pub fn available_pool_budget(
     max_node_percent: u8,
     kvm: bool,
 ) -> Budget {
+    available_pool_budget_with_host_memory(
+        runtime_nodes,
+        non_pool_pods,
+        &[],
+        overheads,
+        max_node_percent,
+        kvm,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`available_pool_budget`] additionally guarded by live per-node physical
+/// host memory usage (RSS) and Linux PSI memory pressure (#8073).
+///
+/// Any node reporting Kubernetes `MemoryPressure=True`, or a
+/// [`HostMemorySample`] at or above [`MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL`]
+/// or the PSI thresholds, contributes zero headroom so warm pools drain off
+/// pressured nodes instead of driving host OOM under memory overcommit.
+///
+/// Below the physical RSS ceiling, `sample.used_bytes` already includes the
+/// physical RSS of currently scheduled `warm_pool_pods` on that node, so the
+/// node's total warm-pool `memory.requests` cap is bounded by
+/// `existing_warm_pool_requests + (rss_cap - sample.used_bytes)`, intersected
+/// with the normal request-based headroom. This prevents double-counting
+/// existing warm-pool Pods or draining healthy warm pools whose
+/// `memory.requests` exceed 75% of node RAM while actual physical RSS is low.
+pub fn available_pool_budget_with_host_memory(
+    runtime_nodes: &[Node],
+    non_pool_pods: &[&Pod],
+    warm_pool_pods: &[&Pod],
+    overheads: &ClassOverheads,
+    max_node_percent: u8,
+    kvm: bool,
+    host_memory: &BTreeMap<String, HostMemorySample>,
+) -> Budget {
     let mut occupied_by_node: BTreeMap<&str, Reservation> = BTreeMap::new();
     let mut pending = Reservation::default();
     for pod in non_pool_pods {
@@ -432,6 +559,21 @@ pub fn available_pool_budget(
             }
         }
     }
+    let mut warm_pool_mem_by_node: BTreeMap<&str, i128> = BTreeMap::new();
+    for pod in warm_pool_pods {
+        let res = pod_reservation(pod, overheads);
+        if res.memory_bytes <= 0 {
+            continue;
+        }
+        if let Some(node_name) = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.as_deref())
+            .filter(|name| !name.is_empty())
+        {
+            *warm_pool_mem_by_node.entry(node_name).or_default() += res.memory_bytes;
+        }
+    }
 
     let total_cap_percent = i128::from(max_node_percent.max(MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL));
     let mut cluster_avail = Budget::default();
@@ -456,10 +598,17 @@ pub fn available_pool_budget(
             return Budget::default();
         };
         eligible_nodes += 1;
-        let occupied = node
-            .metadata
-            .name
-            .as_deref()
+        if node_memory_pressured(node) {
+            continue;
+        }
+        let node_name = node.metadata.name.as_deref();
+        let host_sample = node_name.and_then(|name| host_memory.get(name));
+        if host_sample.is_some_and(|sample| {
+            host_memory_psi_pressured(sample) || host_memory_rss_pressured(memory, sample)
+        }) {
+            continue;
+        }
+        let occupied = node_name
             .and_then(|name| occupied_by_node.get(name))
             .copied()
             .unwrap_or_default();
@@ -470,8 +619,24 @@ pub fn available_pool_budget(
         } else {
             0
         };
+        let req_mem_avail = (cap_mem - occupied.memory_bytes).max(0);
+        let mem_avail = match host_sample {
+            Some(sample) => {
+                let existing_warm_mem = node_name
+                    .and_then(|name| warm_pool_mem_by_node.get(name))
+                    .copied()
+                    .unwrap_or(0);
+                let physical_headroom = host_memory_headroom_bytes(memory, sample);
+                let rss_guarded_total_mem = existing_warm_mem.saturating_add(physical_headroom);
+                req_mem_avail.min(rss_guarded_total_mem)
+            }
+            None => req_mem_avail,
+        };
+        if mem_avail == 0 {
+            continue;
+        }
         cluster_avail.cpu_millis += (cap_cpu - occupied.cpu_millis).max(0);
-        cluster_avail.memory_bytes += (cap_mem - occupied.memory_bytes).max(0);
+        cluster_avail.memory_bytes += mem_avail;
         cluster_avail.kvm_devices += (cap_kvm - occupied.kvm_devices).max(0);
     }
     if eligible_nodes == 0 {

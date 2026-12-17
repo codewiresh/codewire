@@ -186,6 +186,7 @@ impl OciPullVmConfig {
             arguments,
             expected_disk_count: 4,
             expected_fs_count: 0,
+            expected_balloon: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         };

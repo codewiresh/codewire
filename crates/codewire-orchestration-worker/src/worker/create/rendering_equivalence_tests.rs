@@ -268,6 +268,13 @@ fn before_shape_template_opts(
             cfg.cpu_sharing_ratio
         },
         memory_mib: shape.memory_mib,
+        memory_sharing: if runtime_spec.profile
+            == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        {
+            cfg.memory_sharing_ratio
+        } else {
+            crate::sandbox::template::MemorySharingRatio::NONE
+        },
         disk_gib: shape.disk_gib,
         workspace_source_snapshot: None,
         workspace_source_snapshot_min_gib: None,

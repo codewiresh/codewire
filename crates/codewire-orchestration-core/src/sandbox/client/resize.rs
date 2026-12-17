@@ -552,6 +552,7 @@ pub(super) fn apply_resize_to_runtime_object(
 ) -> anyhow::Result<WorkspaceCompute> {
     let is_standard = crate::sandbox::template::is_standard_runtime_object(data);
     let sharing = runtime_object_cpu_sharing(data);
+    let memory_sharing = runtime_object_memory_sharing(data);
     let compute = if is_standard {
         crate::sandbox::template::validate_standard_sizing(
             i64::from(cpu_millicores),
@@ -563,6 +564,7 @@ pub(super) fn apply_resize_to_runtime_object(
             i64::from(memory_mb),
             i64::from(disk_gb),
             sharing,
+            memory_sharing,
         );
         let compute = WorkspaceCompute::from_standard(&sizing);
         set_workspace_resources(data, &compute)?;
@@ -638,6 +640,53 @@ pub(super) fn observed_cpu_sharing(
             CpuSharingRatio::observed(request, limit.saturating_sub(overhead))
         }
         _ => CpuSharingRatio::NONE,
+    }
+}
+
+/// The memory sharing ratio a `standard` Sandbox or SandboxTemplate renders
+/// its workspace at (#8073). Non-standard profiles always return `NONE`.
+pub(super) fn runtime_object_memory_sharing(
+    data: &Value,
+) -> crate::sandbox::template::MemorySharingRatio {
+    if !crate::sandbox::template::is_standard_runtime_object(data) {
+        return crate::sandbox::template::MemorySharingRatio::NONE;
+    }
+    let workspace = data
+        .pointer("/spec/podTemplate/spec/containers")
+        .and_then(Value::as_array)
+        .and_then(|containers| {
+            containers.iter().find(|container| {
+                container.get("name").and_then(Value::as_str) == Some("workspace")
+            })
+        });
+    let mem = |path| {
+        workspace
+            .and_then(|workspace| workspace.pointer(path))
+            .and_then(Value::as_str)
+    };
+    observed_memory_sharing(
+        mem("/resources/requests/memory"),
+        mem("/resources/limits/memory"),
+    )
+}
+
+pub(super) fn observed_memory_sharing(
+    request: Option<&str>,
+    limit: Option<&str>,
+) -> crate::sandbox::template::MemorySharingRatio {
+    const MIB: i128 = 1024 * 1024;
+    let mib = |quantity: Option<&str>| {
+        parse_quantity_ratio(quantity?).and_then(|(numerator, denominator)| {
+            i64::try_from(numerator / (denominator * MIB)).ok()
+        })
+    };
+    let overhead = i64::from(crate::sandbox::template::STANDARD_VMM_MEMORY_MIB);
+    match (mib(request), mib(limit)) {
+        (Some(request), Some(limit)) => crate::sandbox::template::MemorySharingRatio::observed(
+            request,
+            limit.saturating_sub(overhead),
+        ),
+        _ => crate::sandbox::template::MemorySharingRatio::NONE,
     }
 }
 

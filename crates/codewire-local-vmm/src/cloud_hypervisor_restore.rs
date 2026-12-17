@@ -27,14 +27,14 @@ pub(crate) const MAXIMUM_CONFIG_BYTES: usize = 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
 /// Devices the local VM command never creates. Each must be absent, null or
-/// empty in an admitted configuration.
-const ABSENT_DEVICES: [&str; 10] = [
+/// empty in an admitted configuration. `balloon` is admitted separately under a
+/// strict free-page-reporting-only rule for hosted `standard` VMs (#8073).
+const ABSENT_DEVICES: [&str; 9] = [
     "net",
     "pmem",
     "devices",
     "user_devices",
     "vdpa",
-    "balloon",
     "tpm",
     "sgx_epc",
     "numa",
@@ -112,6 +112,12 @@ pub(crate) struct RestoreTarget {
     /// virtio-fs, `true` admits both `memory.shared: true` and legacy
     /// `memory.shared: false` checkpoints for upgrade compatibility.
     pub(crate) shared_memory: bool,
+    /// Whether this restoring VM attaches the fixed `virtio-balloon`
+    /// free-page-reporting device (`true` only for hosted non-confidential
+    /// `standard` VMs, #8073). When `true`, admits both the exact
+    /// free-page-reporting balloon object and legacy `balloon: null`
+    /// checkpoints for upgrade compatibility.
+    pub(crate) free_page_reporting: bool,
     pub(crate) vsock_cid: u32,
     /// Every disk the captured VM had, and where the restoring VM's is.
     pub(crate) disks: BTreeMap<&'static str, (RestoreDisk, PathBuf)>,
@@ -141,6 +147,46 @@ fn refuse<T>(reason: &'static str) -> Result<T, RestoreConfigError> {
     Err(RestoreConfigError::Refused(reason))
 }
 
+/// Admit `balloon` only as `null`/absent, or—for hosted non-confidential
+/// `standard` VMs—exactly the fixed zero-size free-page-reporting device
+/// (`size=0, deflate_on_oom=true, free_page_reporting=true`, #8073).
+fn admit_balloon(
+    balloon: Option<&Value>,
+    allow_free_page_reporting: bool,
+) -> Result<(), RestoreConfigError> {
+    match balloon {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(fields)) if allow_free_page_reporting => {
+            let allowed_keys = [
+                "size",
+                "deflate_on_oom",
+                "free_page_reporting",
+                "free_page_hinting",
+                "pci_segment",
+            ];
+            let unknown_key = fields
+                .keys()
+                .any(|key| !allowed_keys.contains(&key.as_str()));
+            let size_ok = fields.get("size").and_then(Value::as_u64) == Some(0);
+            let deflate_ok = fields.get("deflate_on_oom").and_then(Value::as_bool) == Some(true);
+            let reporting_ok =
+                fields.get("free_page_reporting").and_then(Value::as_bool) == Some(true);
+            let hinting_ok = matches!(
+                fields.get("free_page_hinting"),
+                None | Some(Value::Null) | Some(Value::Bool(false))
+            );
+            let segment_ok = matches!(fields.get("pci_segment"), None | Some(Value::Null))
+                || fields.get("pci_segment").and_then(Value::as_u64) == Some(0);
+            if !unknown_key && size_ok && deflate_ok && reporting_ok && hinting_ok && segment_ok {
+                Ok(())
+            } else {
+                refuse("its balloon device is not the admitted free-page-reporting configuration")
+            }
+        }
+        Some(_) => refuse("it has a device the local VM never has"),
+    }
+}
+
 /// Admit `config` against `target` and return it with every host path the
 /// restoring VM's own.
 pub(crate) fn admit_and_rewrite(
@@ -162,6 +208,7 @@ pub(crate) fn admit_and_rewrite(
             Some(_) => return refuse("it has a device the local VM never has"),
         }
     }
+    admit_balloon(root.get("balloon"), target.free_page_reporting)?;
     // Memory: no KSM (`mergeable`), hugepages, or zones, and exact recorded
     // size. `shared` admission:
     // - direct virtio-fs shares always require `shared: true`;
@@ -388,6 +435,7 @@ mod tests {
             vcpus: 2,
             memory_mib: 512,
             shared_memory: false,
+            free_page_reporting: false,
             vsock_cid: 9,
             disks: BTreeMap::new(),
             vsock_socket: "/sock/new/vsock/vsock.sock".into(),
@@ -633,6 +681,58 @@ mod tests {
     }
 
     #[test]
+    fn hosted_standard_restore_admits_fixed_balloon_and_refuses_unsafe_variants() {
+        let mut hosted_target = target();
+        hosted_target.shared_memory = true;
+        hosted_target.free_page_reporting = true;
+
+        let mut with_balloon = captured();
+        with_balloon["memory"]["shared"] = true.into();
+        with_balloon["balloon"] = serde_json::json!({
+            "size": 0,
+            "deflate_on_oom": true,
+            "free_page_reporting": true,
+            "free_page_hinting": false,
+            "pci_segment": 0
+        });
+
+        // Hosted standard target admits the exact fixed free-page-reporting balloon.
+        let admitted: Value = serde_json::from_slice(
+            &admit_and_rewrite(&serde_json::to_vec(&with_balloon).unwrap(), &hosted_target)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(admitted["balloon"]["size"], 0);
+        assert_eq!(admitted["balloon"]["deflate_on_oom"], true);
+        assert_eq!(admitted["balloon"]["free_page_reporting"], true);
+
+        // Hosted standard target remains backward compatible with legacy `balloon: null`.
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &hosted_target).is_ok()
+        );
+
+        // Local target (`free_page_reporting: false`) refuses any non-null balloon.
+        assert!(admit(&with_balloon).is_err());
+
+        // Unsafe balloon variants are refused even on hosted standard targets.
+        for bad_balloon in [
+            serde_json::json!({"size": 1024, "deflate_on_oom": true, "free_page_reporting": true}),
+            serde_json::json!({"size": 0, "deflate_on_oom": false, "free_page_reporting": true}),
+            serde_json::json!({"size": 0, "deflate_on_oom": true, "free_page_reporting": false}),
+            serde_json::json!({"size": 0, "deflate_on_oom": true, "free_page_reporting": true, "free_page_hinting": true}),
+            serde_json::json!({"size": 0, "deflate_on_oom": true, "free_page_reporting": true, "pci_segment": 1}),
+            serde_json::json!({"size": 0, "deflate_on_oom": true, "free_page_reporting": true, "extra": true}),
+        ] {
+            let mut tampered = with_balloon.clone();
+            tampered["balloon"] = bad_balloon.clone();
+            assert!(
+                admit_and_rewrite(&serde_json::to_vec(&tampered).unwrap(), &hosted_target).is_err(),
+                "expected refusal for balloon {bad_balloon}"
+            );
+        }
+    }
+
+    #[test]
     fn the_restore_command_is_exact() {
         let arguments = restore_arguments(
             Path::new("/sock/new/api/api.sock"),
@@ -661,6 +761,7 @@ mod tests {
             vcpus: 2,
             memory_mib: 512,
             shared_memory: true,
+            free_page_reporting: true,
             vsock_cid: 9,
             disks: BTreeMap::new(),
             vsock_socket: "/sock/new/vsock/vsock.sock".into(),

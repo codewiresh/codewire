@@ -83,10 +83,10 @@ pub use runtime_policy::{
     RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
     RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec,
-    STANDARD_BLOCK_STORAGE_CLASS_ENV, STANDARD_VMM_CPU_MILLICORES, StandardStorageLayout,
-    commodity_runtime_class, confidential_workspace_storage_class, is_commodity_runtime_class,
-    required_workspace_storage_class, runtime_profile_spec, standard_block_storage_class,
-    validate_managed_runtime_profile,
+    STANDARD_BLOCK_STORAGE_CLASS_ENV, STANDARD_VMM_CPU_MILLICORES, STANDARD_VMM_MEMORY_MIB,
+    StandardStorageLayout, commodity_runtime_class, confidential_workspace_storage_class,
+    is_commodity_runtime_class, required_workspace_storage_class, runtime_profile_spec,
+    standard_block_storage_class, validate_managed_runtime_profile,
 };
 pub(crate) use runtime_policy::{dind_image, docker_data_size_gib};
 pub use standard::validate_sizing as validate_standard_sizing;
@@ -288,6 +288,84 @@ impl CpuSharingRatio {
     }
 }
 
+/// How many MiB of a `standard` workspace's guest memory share one MiB
+/// reserved on its node (#8073). A whole number from 1 to
+/// [`MAX_MEMORY_SHARING_RATIO`]; unset, empty or 1 is off.
+pub const MEMORY_SHARING_RATIO_ENV: &str = "CODEWIRE_SANDBOX_MEMORY_SHARING_RATIO";
+/// Phase 1 caps memory sharing strictly at 2:1 until Dev mixed-workload
+/// benchmarks prove zero OOM kills and bounded build/browser/canary p95
+/// latency (#8073).
+pub const MAX_MEMORY_SHARING_RATIO: i64 = 2;
+/// Minimum per-Pod memory request (MiB) when memory sharing is active, so
+/// small or idle Pods never under-reserve below real kernel + daemon RSS.
+pub const MIN_MEMORY_REQUEST_MIB: i64 = 512;
+
+/// Memory sharing (#8073): on non-confidential `standard` workspaces, the
+/// workspace container's memory request is `max(MIN_MEMORY_REQUEST_MIB,
+/// ceil(guest_memory / ratio))` (clamped to `guest_memory`). Its limit stays
+/// the full guest memory plus VMM overhead. Confidential SEV-SNP sandboxes
+/// never use memory sharing and stay strictly 1:1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemorySharingRatio(i64);
+
+impl Default for MemorySharingRatio {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl MemorySharingRatio {
+    /// One reserved MiB per guest MiB (1:1).
+    pub const NONE: Self = Self(1);
+
+    /// [`MEMORY_SHARING_RATIO_ENV`]. Anything else than a whole number in
+    /// `1..=MAX_MEMORY_SHARING_RATIO` is refused so a typo or unvetted ratio
+    /// stops orchestration instead of overcommitting host RAM.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        let value = match value.map(str::trim) {
+            None | Some("") => return Ok(Self::NONE),
+            Some(value) => value,
+        };
+        value
+            .parse()
+            .ok()
+            .filter(|ratio| (1..=MAX_MEMORY_SHARING_RATIO).contains(ratio))
+            .map(Self)
+            .ok_or_else(|| {
+                format!(
+                    "{MEMORY_SHARING_RATIO_ENV} must be a whole number from 1 (off) to {MAX_MEMORY_SHARING_RATIO}; got {value:?}"
+                )
+            })
+    }
+
+    /// The configured integer sharing ratio (`1` = off, `2` = 2:1).
+    pub fn ratio(self) -> i64 {
+        self.0
+    }
+
+    /// The ratio a live `standard` workspace runs at, from its memory request
+    /// and guest memory (limit minus VMM overhead).
+    pub fn observed(request_mib: i64, guest_memory_mib: i64) -> Self {
+        if request_mib <= 0 || guest_memory_mib <= 0 || request_mib >= guest_memory_mib {
+            return Self::NONE;
+        }
+        Self(
+            ((guest_memory_mib + request_mib / 2) / request_mib).clamp(1, MAX_MEMORY_SHARING_RATIO),
+        )
+    }
+
+    /// The memory request (MiB) for `guest_memory_mib`, floored at
+    /// [`MIN_MEMORY_REQUEST_MIB`] when sharing is active and never exceeding
+    /// `guest_memory_mib`.
+    pub fn request_mib(self, guest_memory_mib: i64) -> i64 {
+        if self.0 <= 1 {
+            return guest_memory_mib;
+        }
+        let divided = (guest_memory_mib + self.0 - 1) / self.0;
+        divided.max(MIN_MEMORY_REQUEST_MIB).min(guest_memory_mib)
+    }
+}
+
 const APP_PREVIEW_MIN_PORT: i64 = 1;
 const APP_PREVIEW_MAX_PORT: i64 = 65535;
 
@@ -369,6 +447,10 @@ pub struct TemplateOpts {
     /// What `cpu_millicores` is divided by for the CPU request.
     pub cpu_sharing: CpuSharingRatio,
     pub memory_mib: i64,
+    /// What `memory_mib` is divided by for the memory request on
+    /// non-confidential `standard` workspaces (#8073). Always `NONE` on
+    /// confidential SEV-SNP workspaces.
+    pub memory_sharing: MemorySharingRatio,
     pub disk_gib: i64,
     pub workspace_storage_class: String,
     /// Storage layout for `standard` Sandboxes (`filesystem` default for
@@ -527,6 +609,7 @@ impl fmt::Debug for TemplateOpts {
             .field("cpu_millicores", &self.cpu_millicores)
             .field("cpu_sharing", &self.cpu_sharing)
             .field("memory_mib", &self.memory_mib)
+            .field("memory_sharing", &self.memory_sharing)
             .field("disk_gib", &self.disk_gib)
             .field("workspace_source_snapshot", &self.workspace_source_snapshot)
             .field(

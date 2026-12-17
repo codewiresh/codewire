@@ -281,6 +281,7 @@ pub(super) fn pod_spec(
         opts.memory_mib,
         opts.disk_gib,
         CpuSharingRatio::NONE,
+        super::MemorySharingRatio::NONE,
     );
     let disk = runtime.disk_for_or_primary(&opts.image);
     let volume_mounts = vec![

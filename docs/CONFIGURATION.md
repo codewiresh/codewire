@@ -590,6 +590,7 @@ A create the platform ended this way, or for lack of capacity, is destroyed at o
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
 | `CODEWIRE_SANDBOX_CPU_SHARING_RATIO` | No | How many vCPUs share one reserved CPU: a whole number from 1 to 8. A workspace requests its vCPUs divided by this, rounded up. Unset, empty or `1` means off, one reserved CPU per vCPU. Any other form stops orchestration at startup. | `2` |
+| `CODEWIRE_SANDBOX_MEMORY_SHARING_RATIO` | No | How many MiB of guest RAM share one reserved MiB on non-confidential `standard` workspaces: a whole number from 1 to 2 (`max(512 MiB, ceil(guest_memory / ratio))`). Confidential SEV-SNP workspaces stay strictly 1:1. Unset, empty or `1` means off. Any other form stops orchestration at startup. | `2` |
 
 ## Capacity view
 
