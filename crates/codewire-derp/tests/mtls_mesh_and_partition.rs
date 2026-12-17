@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use codewire_derp::{
-    KeyVerifier, MeshKey, MeshTlsFiles, Relay, Verdict, connect_mesh_tls, serve_mesh_tls,
+    KeyVerifier, MeshKey, MeshTlsFiles, MeshTlsServer, Relay, Verdict, connect_mesh_tls,
+    serve_mesh_tls, serve_mesh_tls_reloading,
 };
 use codewire_tailnet::derp::{Client, NodePrivate, NodePublic, ReceivedMessage};
 use rand::rngs::OsRng;
@@ -427,4 +428,144 @@ async fn mesh_mtls_only_disables_mesh_key_admission_bypass_on_public_listener() 
         "public listener must refuse mesh_key admission bypass when mesh_mtls_only is enabled, got {server_err:?}"
     );
     let _ = client_task.await;
+}
+
+#[tokio::test]
+async fn mtls_mesh_server_reloads_rotated_certificates_and_keeps_last_good_on_error() {
+    let pki_v1 = TestPki::generate("mesh-reload-v1");
+    let mesh_key = MeshKey::parse(&"ef".repeat(32)).unwrap();
+
+    let eu_relay =
+        Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key).with_mesh_mtls_only();
+    let mesh_server = Arc::new(MeshTlsServer::new(pki_v1.eu_files.clone()).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let eu_addr = listener.local_addr().unwrap();
+    let eu_task = tokio::spawn(serve_mesh_tls_reloading(
+        listener,
+        eu_relay.clone(),
+        mesh_server.clone(),
+    ));
+
+    // 1. Corrupt the on-disk cert and verify reload fails while keeping the v1 acceptor active.
+    let saved_v1_cert = std::fs::read(&pki_v1.eu_files.cert_file).unwrap();
+    std::fs::write(&pki_v1.eu_files.cert_file, b"not-a-valid-pem").unwrap();
+    assert!(
+        mesh_server.reload().is_err(),
+        "corrupt certificate PEM must fail reload"
+    );
+
+    let us_v1_relay = Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key);
+    let us_v1_files = pki_v1.us_files.clone();
+    let us_v1_conn = tokio::spawn({
+        let relay = us_v1_relay.clone();
+        async move { connect_mesh_tls(relay, eu_addr, "localhost", &us_v1_files).await }
+    });
+
+    let (eu_c_io, eu_s_io) = tokio::io::duplex(64 * 1024);
+    let (us_c_io, us_s_io) = tokio::io::duplex(64 * 1024);
+    let eu_accept = tokio::spawn({
+        let r = eu_relay.clone();
+        async move { r.accept(eu_s_io).await }
+    });
+    let us_accept = tokio::spawn({
+        let r = us_v1_relay.clone();
+        async move { r.accept(us_s_io).await }
+    });
+    let eu_priv = NodePrivate::generate(&mut OsRng);
+    let us_priv = NodePrivate::generate(&mut OsRng);
+    let eu_pub = eu_priv.public();
+    let mut eu_client = Client::handshake(eu_c_io, eu_priv, &mut OsRng)
+        .await
+        .unwrap();
+    let mut us_client = Client::handshake(us_c_io, us_priv, &mut OsRng)
+        .await
+        .unwrap();
+    drain_server_info(&mut eu_client).await;
+    drain_server_info(&mut us_client).await;
+    let mut delivered = false;
+    for _ in 0..20 {
+        us_client.send(&eu_pub, b"v1-still-works").await.unwrap();
+        if let Ok((_, data)) =
+            tokio::time::timeout(Duration::from_millis(100), next_packet(&mut eu_client)).await
+        {
+            assert_eq!(data, b"v1-still-works");
+            delivered = true;
+            break;
+        }
+    }
+    assert!(delivered, "v1 peer failed to relay after failed reload");
+    drop(eu_client);
+    drop(us_client);
+    us_v1_conn.abort();
+    let _ = eu_accept.await;
+    let _ = us_accept.await;
+    std::fs::write(&pki_v1.eu_files.cert_file, saved_v1_cert).unwrap();
+
+    // 2. Rotate to a brand new CA + leaf keypair at the same file paths and reload.
+    let pki_v2 = TestPki::generate("mesh-reload-v2");
+    std::fs::copy(&pki_v2.eu_files.ca_file, &pki_v1.eu_files.ca_file).unwrap();
+    std::fs::copy(&pki_v2.eu_files.cert_file, &pki_v1.eu_files.cert_file).unwrap();
+    std::fs::copy(&pki_v2.eu_files.key_file, &pki_v1.eu_files.key_file).unwrap();
+    mesh_server.reload().unwrap();
+
+    // Old v1 client cert is now rejected by the reloaded v2 CA.
+    let stale_v1_relay = Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key);
+    let stale_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_mesh_tls(stale_v1_relay, eu_addr, "localhost", &pki_v1.us_files),
+    )
+    .await
+    .unwrap();
+    assert!(
+        stale_res.is_err(),
+        "stale v1 peer must be rejected after CA rotation"
+    );
+
+    // New v2 peer connects and relays packets without restarting the listener.
+    let us_v2_relay = Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key);
+    let us_v2_files = pki_v2.us_files.clone();
+    let us_v2_conn = tokio::spawn({
+        let relay = us_v2_relay.clone();
+        async move { connect_mesh_tls(relay, eu_addr, "localhost", &us_v2_files).await }
+    });
+    let (eu_c2_io, eu_s2_io) = tokio::io::duplex(64 * 1024);
+    let (us_c2_io, us_s2_io) = tokio::io::duplex(64 * 1024);
+    let eu_accept2 = tokio::spawn({
+        let r = eu_relay.clone();
+        async move { r.accept(eu_s2_io).await }
+    });
+    let us_accept2 = tokio::spawn({
+        let r = us_v2_relay.clone();
+        async move { r.accept(us_s2_io).await }
+    });
+    let eu_priv2 = NodePrivate::generate(&mut OsRng);
+    let us_priv2 = NodePrivate::generate(&mut OsRng);
+    let eu_pub2 = eu_priv2.public();
+    let mut eu_client2 = Client::handshake(eu_c2_io, eu_priv2, &mut OsRng)
+        .await
+        .unwrap();
+    let mut us_client2 = Client::handshake(us_c2_io, us_priv2, &mut OsRng)
+        .await
+        .unwrap();
+    drain_server_info(&mut eu_client2).await;
+    drain_server_info(&mut us_client2).await;
+    let mut delivered2 = false;
+    for _ in 0..20 {
+        us_client2.send(&eu_pub2, b"v2-rotated").await.unwrap();
+        if let Ok((_, data2)) =
+            tokio::time::timeout(Duration::from_millis(100), next_packet(&mut eu_client2)).await
+        {
+            assert_eq!(data2, b"v2-rotated");
+            delivered2 = true;
+            break;
+        }
+    }
+    assert!(delivered2, "v2 peer failed to relay after cert rotation");
+
+    drop(eu_client2);
+    drop(us_client2);
+    us_v2_conn.abort();
+    eu_task.abort();
+    let _ = eu_accept2.await;
+    let _ = us_accept2.await;
 }

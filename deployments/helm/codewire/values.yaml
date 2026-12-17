@@ -672,6 +672,17 @@ derp:
   imagePullSecrets: null
   # The names DERP's certificate covers.
   tlsHosts: codewire-derp.prod.svc.cluster.local,codewire-derp.dev.svc.cluster.local,codewire-derp.default.svc.cluster.local,127.0.0.1,localhost
+  # Optional override for DERP_VERIFY_CLIENT_URLS (used by remote-region DERP
+  # relays verifying keys against a coordinator/mesh in another cluster).
+  verifyClientUrls: ""
+  # Dedicated mutual-TLS cross-region DERP mesh listener and multi-peer
+  # discovery. Disabled by default (single-region plaintext headless mesh).
+  meshTls:
+    enabled: false
+    port: 8444
+    peers: []
+    secretName: ""
+    mountPath: /var/run/secrets/codewire/derp-mesh-tls
   service:
     type: ClusterIP
     # Node ports by port name (http, https, stun), for a NodePort Service.
@@ -694,6 +705,7 @@ mesh:
     mesh:
       baseURL: ""  # Required: e.g. https://mesh.example.com
       derpURL: ""  # Set when the packet relay is separate from the Mesh API.
+      derpRegionsJson: ""  # Optional JSON array for multi-region DerpMap (CODEWIRE_MESH_DERP_REGIONS_JSON).
       listenAddr: "0.0.0.0:8080"
       # Cluster-internal lookup a Codewire DERP relay uses to serve only keys of
       # live Mesh sessions (DERP_VERIFY_CLIENT_URLS). Never route it through an

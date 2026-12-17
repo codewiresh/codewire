@@ -1061,6 +1061,121 @@ class ChartEquivalence(unittest.TestCase):
         )
         self.assertEqual(len(non_broker_np["spec"]["ingress"]), 2)
 
+    def test_derp_mtls_mesh_and_mesh_multi_region_derp_map_values(self) -> None:
+        regions_json = (
+            '[{"region_id":1,"region_code":"eu","host":"derp.example.test"},'
+            '{"region_id":2,"region_code":"us","host":"derp-us.example.test"}]'
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as values_file:
+            yaml.safe_dump(
+                {
+                    "derp": {
+                        "verifyClientUrls": "http://eu-coord.internal:8097",
+                        "service": {
+                            "type": "NodePort",
+                            "nodePorts": {"http": 30080},
+                        },
+                        "meshTls": {
+                            "enabled": True,
+                            "port": 8444,
+                            "peers": [
+                                "codewire-derp-mesh.prod.svc.cluster.local:8444",
+                                "derp-mesh-eu.internal:8444",
+                            ],
+                            "secretName": "codewire-derp-mesh-tls",
+                        },
+                    },
+                    "mesh": {
+                        "enabled": True,
+                        "values": {
+                            "mesh": {
+                                "baseURL": "https://mesh.example.test",
+                                "derpRegionsJson": regions_json,
+                            }
+                        },
+                    },
+                },
+                values_file,
+            )
+            values_path = Path(values_file.name)
+        try:
+            docs = objects(
+                helm(
+                    "prod",
+                    [SOURCE_VALUES, values_path],
+                    ("--show-only", "templates/derp.yaml", "--show-only", "templates/mesh.yaml"),
+                )
+            )
+        finally:
+            values_path.unlink(missing_ok=True)
+
+        derp_deploy = next(
+            d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "codewire-derp"
+        )
+        derp_container = derp_deploy["spec"]["template"]["spec"]["containers"][0]
+        derp_env = {entry["name"]: entry.get("value") for entry in derp_container["env"]}
+        self.assertEqual(derp_env["DERP_VERIFY_CLIENT_URLS"], "http://eu-coord.internal:8097")
+        self.assertEqual(derp_env["DERP_MESH_TLS_PORT"], "8444")
+        self.assertEqual(
+            derp_env["DERP_MESH_PEERS"],
+            "codewire-derp-mesh.prod.svc.cluster.local:8444,derp-mesh-eu.internal:8444",
+        )
+        self.assertEqual(
+            derp_env["DERP_MESH_TLS_CA_FILE"],
+            "/var/run/secrets/codewire/derp-mesh-tls/ca.crt",
+        )
+        self.assertEqual(
+            derp_env["DERP_MESH_TLS_CERT_FILE"],
+            "/var/run/secrets/codewire/derp-mesh-tls/tls.crt",
+        )
+        self.assertEqual(
+            derp_env["DERP_MESH_TLS_KEY_FILE"],
+            "/var/run/secrets/codewire/derp-mesh-tls/tls.key",
+        )
+        self.assertNotIn("DERP_MESH_HOSTNAME", derp_env)
+        self.assertIn({"containerPort": 8444, "name": "mesh-tls"}, derp_container["ports"])
+        self.assertIn(
+            {
+                "name": "derp-mesh-tls",
+                "mountPath": "/var/run/secrets/codewire/derp-mesh-tls",
+                "readOnly": True,
+            },
+            derp_container["volumeMounts"],
+        )
+        self.assertIn(
+            {
+                "name": "derp-mesh-tls",
+                "secret": {"secretName": "codewire-derp-mesh-tls", "defaultMode": 0o440},
+            },
+            derp_deploy["spec"]["template"]["spec"]["volumes"],
+        )
+
+        derp_svc = next(
+            d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "codewire-derp"
+        )
+        self.assertIn(
+            {"port": 8080, "targetPort": 8080, "name": "http", "nodePort": 30080},
+            derp_svc["spec"]["ports"],
+        )
+        self.assertNotIn("mesh-tls", [p["name"] for p in derp_svc["spec"]["ports"]])
+
+        derp_mesh_svc = next(
+            d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "codewire-derp-mesh"
+        )
+        self.assertIn(
+            {"port": 8444, "targetPort": 8444, "name": "mesh-tls"},
+            derp_mesh_svc["spec"]["ports"],
+        )
+
+        mesh_deploy = next(
+            d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "codewire-mesh"
+        )
+        mesh_env = {
+            entry["name"]: entry.get("value")
+            for entry in mesh_deploy["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(mesh_env["CODEWIRE_MESH_DERP_REGIONS_JSON"], regions_json)
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main(verbosity=2))

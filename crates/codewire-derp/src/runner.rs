@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::{
     Certificates, DEFAULT_MESH_TLS_PORT, HttpKeyVerifier, MeshKey, MeshPeer, MeshTlsFiles,
-    PublicCertificate, RELOAD_INTERVAL, Relay, Reload, parse_mesh_peers, serve_mesh_discovery,
-    serve_mesh_discovery_tls, serve_mesh_tls, serve_plain, serve_stun, serve_tls, tls_config,
+    MeshTlsServer, PublicCertificate, RELOAD_INTERVAL, Relay, Reload, parse_mesh_peers,
+    serve_mesh_discovery, serve_mesh_discovery_tls, serve_mesh_tls_reloading, serve_plain,
+    serve_stun, serve_tls, tls_config,
 };
 use codewire_tailnet::derp::NodePrivate;
 use rand::rngs::OsRng;
@@ -60,7 +61,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Syn
         let files = mesh_tls_files
             .as_ref()
             .ok_or("DERP_MESH_TLS_* files required for mTLS mesh listener")?;
-        let server_config = files.server_config()?;
+        let mesh_server = Arc::new(MeshTlsServer::new(files.clone())?);
         let listener = TcpListener::bind(addr).await?;
         let relay = relay.clone();
         tracing::info!(
@@ -68,7 +69,8 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Syn
             public_key = ?relay.public_key(),
             "codewire derp mTLS mesh listener started"
         );
-        tasks.spawn(serve_mesh_tls(listener, relay, server_config));
+        tasks.spawn(reload_mesh_tls_server(mesh_server.clone()));
+        tasks.spawn(serve_mesh_tls_reloading(listener, relay, mesh_server));
     }
 
     if !mesh_peers.is_empty() {
@@ -204,6 +206,17 @@ async fn reload_certificates(certificates: Arc<Certificates>) -> crate::Result<(
     loop {
         tokio::time::sleep(RELOAD_INTERVAL).await;
         log_reload(&certificates, certificates.reload());
+    }
+}
+
+/// Re-reads the mTLS DERP mesh CA bundle, certificate, and key every
+/// [`RELOAD_INTERVAL`] so rotations take effect without restarting the relay.
+async fn reload_mesh_tls_server(server: Arc<MeshTlsServer>) -> crate::Result<()> {
+    loop {
+        tokio::time::sleep(RELOAD_INTERVAL).await;
+        if let Err(err) = server.reload() {
+            tracing::warn!(error = %err, "codewire derp mTLS mesh certificate reload failed; keeping previous config");
+        }
     }
 }
 

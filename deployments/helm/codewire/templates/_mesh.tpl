@@ -231,6 +231,10 @@ spec:
             - name: CODEWIRE_MESH_DERP_VERIFY_ADDR
               value: {{ printf "0.0.0.0:%v" .Values.mesh.derpVerifyPort | quote }}
             {{- end }}
+            {{- if .Values.mesh.derpRegionsJson }}
+            - name: CODEWIRE_MESH_DERP_REGIONS_JSON
+              value: {{ .Values.mesh.derpRegionsJson | quote }}
+            {{- end }}
             {{- with .Values.stunServers }}
             - name: CODEWIRE_MESH_STUN_SERVERS
               value: {{ join "," . | quote }}

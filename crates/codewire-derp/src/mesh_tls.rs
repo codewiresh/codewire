@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use rustls::server::WebPkiClientVerifier;
@@ -139,8 +139,49 @@ fn parse_nonzero_port(raw: &str) -> Result<u16> {
         .ok_or(Error::Mesh("DERP mesh peer port must be 1..=65535"))
 }
 
-/// Serves inbound DERP mesh connections over mutual TLS. Every connection must
-/// pass client-certificate verification and prove `DERP_MESH_KEY`.
+/// Reloadable mutual-TLS server acceptor backed by PEM files on disk.
+///
+/// Calling [`Self::reload`] rebuilds the [`ServerConfig`] from `DERP_MESH_TLS_*`
+/// so certificate and CA rotations take effect for new inbound mesh connections
+/// without restarting the relay. If a reload fails, the last-good acceptor
+/// stays active.
+pub struct MeshTlsServer {
+    files: MeshTlsFiles,
+    acceptor: RwLock<TlsAcceptor>,
+}
+
+impl MeshTlsServer {
+    /// Loads the initial mutual-TLS server configuration from `files`.
+    pub fn new(files: MeshTlsFiles) -> Result<Self> {
+        let acceptor = TlsAcceptor::from(Arc::new(files.server_config()?));
+        Ok(Self {
+            files,
+            acceptor: RwLock::new(acceptor),
+        })
+    }
+
+    /// Re-reads the CA bundle, certificate chain, and private key from disk and
+    /// swaps the active acceptor if all three parse and validate.
+    pub fn reload(&self) -> Result<()> {
+        let next = TlsAcceptor::from(Arc::new(self.files.server_config()?));
+        *self
+            .acceptor
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next;
+        Ok(())
+    }
+
+    fn acceptor(&self) -> TlsAcceptor {
+        self.acceptor
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Serves inbound DERP mesh connections over mutual TLS with a static
+/// [`ServerConfig`]. Every connection must pass client-certificate verification
+/// and prove `DERP_MESH_KEY`.
 pub async fn serve_mesh_tls(
     listener: TcpListener,
     relay: Relay,
@@ -149,29 +190,51 @@ pub async fn serve_mesh_tls(
     let acceptor = TlsAcceptor::from(Arc::new(config));
     loop {
         let (stream, peer_addr) = listener.accept().await?;
-        let Some(slot) = relay.admit(peer_addr) else {
-            continue;
-        };
-        // A socket reset before nodelay is set fails at its handshake instead
-        // of ending the listener.
-        let _ = stream.set_nodelay(true);
-        let relay = relay.clone();
-        let acceptor = acceptor.clone();
-        tokio::spawn(async move {
-            let _slot = slot;
-            let result = async {
-                let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
-                    .await
-                    .map_err(|_| Error::Limit("mesh tls handshake timed out"))?
-                    .map_err(|err| Error::Tls(err.to_string()))?;
-                accept_mesh_http_io(relay, stream, peer_addr).await
-            }
-            .await;
-            if let Err(err) = result {
-                log_connection_error(&err, peer_addr, "derp mesh tls connection failed");
-            }
-        });
+        spawn_mesh_tls_connection(&relay, acceptor.clone(), stream, peer_addr);
     }
+}
+
+/// Serves inbound DERP mesh connections over mutual TLS using a reloadable
+/// [`MeshTlsServer`]. Each accepted connection snapshots the current acceptor so
+/// rotated certificates and CA bundles apply without dropping active sessions.
+pub async fn serve_mesh_tls_reloading(
+    listener: TcpListener,
+    relay: Relay,
+    server: Arc<MeshTlsServer>,
+) -> Result<()> {
+    loop {
+        let (stream, peer_addr) = listener.accept().await?;
+        spawn_mesh_tls_connection(&relay, server.acceptor(), stream, peer_addr);
+    }
+}
+
+fn spawn_mesh_tls_connection(
+    relay: &Relay,
+    acceptor: TlsAcceptor,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+) {
+    let Some(slot) = relay.admit(peer_addr) else {
+        return;
+    };
+    // A socket reset before nodelay is set fails at its handshake instead
+    // of ending the listener.
+    let _ = stream.set_nodelay(true);
+    let relay = relay.clone();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let result = async {
+            let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                .await
+                .map_err(|_| Error::Limit("mesh tls handshake timed out"))?
+                .map_err(|err| Error::Tls(err.to_string()))?;
+            accept_mesh_http_io(relay, stream, peer_addr).await
+        }
+        .await;
+        if let Err(err) = result {
+            log_connection_error(&err, peer_addr, "derp mesh tls connection failed");
+        }
+    });
 }
 
 /// Periodically resolves all configured mesh peer hostnames and maintains an

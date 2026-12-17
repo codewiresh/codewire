@@ -21,8 +21,8 @@ pub use admission::{
     CHECK_NODE_KEY_PATH, HttpKeyVerifier, KeyVerifier, Verdict, check_node_key_body,
 };
 pub use mesh_tls::{
-    DEFAULT_MESH_TLS_PORT, MeshPeer, MeshTlsFiles, connect_mesh_tls, parse_mesh_peers,
-    serve_mesh_discovery_tls, serve_mesh_tls,
+    DEFAULT_MESH_TLS_PORT, MeshPeer, MeshTlsFiles, MeshTlsServer, connect_mesh_tls,
+    parse_mesh_peers, serve_mesh_discovery_tls, serve_mesh_tls, serve_mesh_tls_reloading,
 };
 pub use runner::run_from_env;
 

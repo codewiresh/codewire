@@ -46,6 +46,10 @@ spec:
               name: http
             - containerPort: 8443
               name: https
+            {{- if .meshTls.enabled }}
+            - containerPort: {{ .meshTls.port }}
+              name: mesh-tls
+            {{- end }}
             - containerPort: 3478
               protocol: UDP
               name: stun
@@ -62,9 +66,29 @@ spec:
             # registered for a live session (#2844). A key either knows is
             # admitted; Mesh may be absent (local Kind).
             - name: DERP_VERIFY_CLIENT_URLS
+              {{- if .verifyClientUrls }}
+              value: {{ .verifyClientUrls | quote }}
+              {{- else }}
               value: http://codewire-coordinator.$(POD_NAMESPACE).svc.cluster.local:8097,http://codewire-mesh-http.$(POD_NAMESPACE).svc.cluster.local:8097
+              {{- end }}
+            {{- if .meshTls.enabled }}
+            {{- $meshTlsSecret := required "derp.meshTls.secretName is required when derp.meshTls.enabled is true" .meshTls.secretName }}
+            - name: DERP_MESH_TLS_PORT
+              value: {{ .meshTls.port | quote }}
+            {{- with .meshTls.peers }}
+            - name: DERP_MESH_PEERS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: DERP_MESH_TLS_CA_FILE
+              value: {{ printf "%s/ca.crt" .meshTls.mountPath | quote }}
+            - name: DERP_MESH_TLS_CERT_FILE
+              value: {{ printf "%s/tls.crt" .meshTls.mountPath | quote }}
+            - name: DERP_MESH_TLS_KEY_FILE
+              value: {{ printf "%s/tls.key" .meshTls.mountPath | quote }}
+            {{- else }}
             - name: DERP_MESH_HOSTNAME
               value: codewire-derp-mesh.{{ $.Release.Namespace }}.svc.cluster.local
+            {{- end }}
             - name: TLS_PORT
               value: "8443"
             - name: TLS_HOSTS
@@ -107,10 +131,23 @@ spec:
               port: http
             initialDelaySeconds: 2
             periodSeconds: 5
+          {{- if .meshTls.enabled }}
+          volumeMounts:
+            - name: derp-mesh-tls
+              mountPath: {{ .meshTls.mountPath | quote }}
+              readOnly: true
+          {{- end }}
           lifecycle:
             preStop:
               exec:
                 command: ["sleep", "15"]
+      {{- if .meshTls.enabled }}
+      volumes:
+        - name: derp-mesh-tls
+          secret:
+            secretName: {{ .meshTls.secretName | quote }}
+            defaultMode: 0440
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -163,6 +200,11 @@ spec:
     - port: 8080
       targetPort: 8080
       name: http
+    {{- if .meshTls.enabled }}
+    - port: {{ .meshTls.port }}
+      targetPort: {{ .meshTls.port }}
+      name: mesh-tls
+    {{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

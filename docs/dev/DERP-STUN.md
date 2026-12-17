@@ -268,6 +268,11 @@ listener (`DERP_MESH_TLS_LISTEN_ADDR` / `DERP_MESH_TLS_PORT`, default `8444`):
   `host[:port]` targets (for example local headless service plus remote regional
   mesh endpoints). The relay resolves all targets every 30 s, skips `MY_POD_IP`,
   and maintains outbound mTLS mesh sessions to each peer.
+- **Certificate renewal:** The inbound mTLS mesh listener re-reads
+  `DERP_MESH_TLS_{CA,CERT,KEY}_FILE` every 60 s (matching public TLS renewal) so
+  certificate and CA rotations take effect for new mesh connections without
+  restarting the relay or dropping active sessions. If a reload fails, the
+  last-good configuration stays active.
 - **Network fencing:** Because mesh peers bypass client admission, the mTLS mesh
   port is fenced by DERP-pod-only CiliumNetworkPolicies so only DERP pods can
   reach it.
