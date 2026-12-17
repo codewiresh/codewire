@@ -10,21 +10,21 @@ const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 /// Version 3 capability sets hold 64 bits.
 const MAXIMUM_CAPABILITY: libc::c_ulong = 63;
 
-const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
-const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+pub(crate) const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+pub(crate) const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+pub(crate) const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+pub(crate) const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+pub(crate) const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+pub(crate) const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
 const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
-const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
-const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
-const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+pub(crate) const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+pub(crate) const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+pub(crate) const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
 const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
 const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
-const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
-const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
-const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+pub(crate) const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+pub(crate) const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+pub(crate) const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 const LANDLOCK_HANDLED_ACCESS_FS_V3: u64 = LANDLOCK_ACCESS_FS_EXECUTE
     | LANDLOCK_ACCESS_FS_WRITE_FILE
     | LANDLOCK_ACCESS_FS_READ_FILE
@@ -81,6 +81,10 @@ const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 pub struct PreparedFilesystemDomain(OwnedFd);
 
 impl PreparedFilesystemDomain {
+    pub(crate) fn from_ruleset(ruleset: OwnedFd) -> Self {
+        Self(ruleset)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn descriptor_for_test(&self) -> RawFd {
         self.0.as_raw_fd()
@@ -239,6 +243,10 @@ pub fn prepare_disk_tool_filesystem_domain(
 pub struct PreparedSyscallFilter(Vec<libc::sock_filter>);
 
 impl PreparedSyscallFilter {
+    pub(crate) fn from_raw(filter: Vec<libc::sock_filter>) -> Self {
+        Self(filter)
+    }
+
     pub fn denying(denied: &[libc::c_long], architecture_denied: &[libc::c_long]) -> Self {
         let mut filter = base_filter();
         append_denials(&mut filter, denied.iter().chain(architecture_denied));
@@ -332,6 +340,25 @@ const _: () = assert!(AARCH64_SYS_KEXEC_FILE_LOAD == libc::SYS_kexec_file_load);
 #[cfg(target_arch = "aarch64")]
 const POD_RUNTIME_ARCH_DENIED_SYSCALLS: &[libc::c_long] = &[AARCH64_SYS_KEXEC_FILE_LOAD];
 
+pub(crate) fn build_pod_runtime_syscall_filter() -> Vec<libc::sock_filter> {
+    let mut filter = base_filter();
+    append_denials(
+        &mut filter,
+        POD_RUNTIME_DENIED_SYSCALLS
+            .iter()
+            .chain(POD_RUNTIME_ARCH_DENIED_SYSCALLS),
+    );
+    filter.extend([
+        bpf_equal(libc::SYS_socket as u32, 0, 4),
+        bpf_statement(BPF_LD_W_ABS, SECCOMP_DATA_ARGUMENT_0_OFFSET),
+        bpf_equal(libc::AF_VSOCK as u32, 1, 0),
+        bpf_equal(libc::AF_PACKET as u32, 0, 1),
+        bpf_statement(BPF_RET_K, SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        bpf_statement(BPF_RET_K, SECCOMP_RET_ALLOW),
+    ]);
+    filter
+}
+
 /// Lock `umask(0o077)` and `PR_SET_NO_NEW_PRIVS`, then install the inherited
 /// `cw __pod-runtime` seccomp floor across every thread in the process via
 /// `SECCOMP_FILTER_FLAG_TSYNC` (#5602).
@@ -352,25 +379,11 @@ pub fn install_pod_runtime_syscall_floor() -> io::Result<()> {
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    let mut filter = base_filter();
-    append_denials(
-        &mut filter,
-        POD_RUNTIME_DENIED_SYSCALLS
-            .iter()
-            .chain(POD_RUNTIME_ARCH_DENIED_SYSCALLS),
-    );
-    filter.extend([
-        bpf_equal(libc::SYS_socket as u32, 0, 4),
-        bpf_statement(BPF_LD_W_ABS, SECCOMP_DATA_ARGUMENT_0_OFFSET),
-        bpf_equal(libc::AF_VSOCK as u32, 1, 0),
-        bpf_equal(libc::AF_PACKET as u32, 0, 1),
-        bpf_statement(BPF_RET_K, SECCOMP_RET_ERRNO | libc::EPERM as u32),
-        bpf_statement(BPF_RET_K, SECCOMP_RET_ALLOW),
-    ]);
+    let mut filter = build_pod_runtime_syscall_filter();
     install_filter_with_flags(&mut filter, SECCOMP_FILTER_FLAG_TSYNC)
 }
 
-fn create_filesystem_ruleset() -> io::Result<OwnedFd> {
+pub(crate) fn create_filesystem_ruleset() -> io::Result<OwnedFd> {
     let attributes = LandlockRulesetAttr {
         handled_access_fs: LANDLOCK_HANDLED_ACCESS_FS_V3,
     };
@@ -396,12 +409,17 @@ fn create_filesystem_ruleset() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor as libc::c_int) })
 }
 
-fn add_opened_rule(ruleset: &OwnedFd, path: &Path, flags: OFlags, access: u64) -> io::Result<()> {
+pub(crate) fn add_opened_rule(
+    ruleset: &OwnedFd,
+    path: &Path,
+    flags: OFlags,
+    access: u64,
+) -> io::Result<()> {
     let descriptor = open(path, flags, Mode::empty())?;
     add_path_beneath_rule(ruleset, descriptor.as_raw_fd(), access)
 }
 
-fn add_path_beneath_rule(
+pub(crate) fn add_path_beneath_rule(
     ruleset: &OwnedFd,
     parent_fd: RawFd,
     allowed_access: u64,
