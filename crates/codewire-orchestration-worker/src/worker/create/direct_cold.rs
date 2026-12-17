@@ -1619,6 +1619,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             runtime_profile: runtime_profile.to_owned(),
+            storage_layout: Default::default(),
             systemd_environments_enabled: false,
             never_ran: true,
             ttl_seconds: None,
@@ -1637,6 +1638,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             runtime_profile: runtime_profile.to_owned(),
+            standard_storage_layout: Default::default(),
             systemd_opted_in: false,
             prewarm_browser: false,
             shape: WorkspaceShape {

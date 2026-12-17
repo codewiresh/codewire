@@ -229,6 +229,14 @@ pub struct SandboxWorkerCfg {
     /// (`SANDBOX_CONFIDENTIAL_WORKSPACE_STORAGE_CLASS`). Empty refuses
     /// confidential templates.
     pub confidential_workspace_storage_class: String,
+    /// The class a `standard` raw Block workspace claim uses
+    /// (`SANDBOX_STANDARD_BLOCK_STORAGE_CLASS`; #8023). Empty disables raw
+    /// Block `standard` Sandboxes.
+    pub standard_block_storage_class: String,
+    /// Default workspace PVC storage layout for newly created `standard`
+    /// Sandboxes and warm-pool members (`SANDBOX_STANDARD_STORAGE_LAYOUT`;
+    /// defaults to `Filesystem`; #8023).
+    pub standard_storage_layout: crate::sandbox::template::StandardStorageLayout,
     pub network_policy_management: String,
     pub dind_enabled: bool,
     pub kata_agent_policy_enabled: bool,
@@ -472,6 +480,18 @@ impl SandboxWorkerCfg {
                     .unwrap_or_default(),
             )
             .unwrap_or_else(|error| panic!("{error}"));
+        let standard_block_storage_class = crate::sandbox::template::standard_block_storage_class(
+            &std::env::var(crate::sandbox::template::STANDARD_BLOCK_STORAGE_CLASS_ENV)
+                .unwrap_or_default(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        let standard_storage_layout = crate::sandbox::template::configured_standard_storage_layout(
+            std::env::var(crate::sandbox::template::STANDARD_STORAGE_LAYOUT_ENV)
+                .ok()
+                .as_deref(),
+            &standard_block_storage_class,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         let egress_bandwidth = crate::sandbox::template::sandbox_egress_bandwidth(
             std::env::var(crate::sandbox::template::EGRESS_BANDWIDTH_ENV)
                 .ok()
@@ -502,6 +522,8 @@ impl SandboxWorkerCfg {
             workspace_storage_class,
             volume_snapshot_class: getenv("SANDBOX_VOLUME_SNAPSHOT_CLASS", ""),
             confidential_workspace_storage_class,
+            standard_block_storage_class,
+            standard_storage_layout,
             network_policy_management: getenv("SANDBOX_NETWORK_POLICY_MANAGEMENT", "Managed"),
             dind_enabled: getenv("SANDBOX_DIND_ENABLED", "false") == "true",
             kata_agent_policy_enabled: getenv("SANDBOX_KATA_AGENT_POLICY_ENABLED", "false")
@@ -830,6 +852,8 @@ impl From<&SandboxWorkerCfg> for KubernetesRenderConfig {
             allow_diagnostic_runtime: cfg.allow_diagnostic_runtime,
             workspace_storage_class: cfg.workspace_storage_class.clone(),
             confidential_workspace_storage_class: cfg.confidential_workspace_storage_class.clone(),
+            standard_block_storage_class: cfg.standard_block_storage_class.clone(),
+            standard_storage_layout: cfg.standard_storage_layout,
             confidential_binding_roots_pem: cfg.confidential_binding_roots_pem.clone(),
             workspace_binding_url: if workspace_binding_configured(cfg) {
                 workspace_binding_url(cfg.pod_namespace.trim())

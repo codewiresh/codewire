@@ -1327,6 +1327,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+            standard_storage_layout: Default::default(),
             systemd_opted_in: false,
             prewarm_browser: false,
             shape: WorkspaceShape {
@@ -1376,6 +1377,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+            standard_storage_layout: Default::default(),
             systemd_opted_in: false,
             prewarm_browser: false,
             shape: WorkspaceShape {
@@ -1530,6 +1532,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+            storage_layout: Default::default(),
             systemd_environments_enabled: false,
             never_ran,
             ttl_seconds: None,

@@ -2550,6 +2550,7 @@ fn bound_intent() -> crate::runtime::RenderingIntent {
         systemd_opted_in: false,
         prewarm_browser: false,
         runtime_profile: "commodity".into(),
+        standard_storage_layout: Default::default(),
         shape: crate::runtime::WorkspaceShape {
             cpu_millicores: 1000,
             memory_mib: 4096,

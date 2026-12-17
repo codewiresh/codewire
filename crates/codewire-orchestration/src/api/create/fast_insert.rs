@@ -109,12 +109,12 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                     labels, visibility,
                     parent_environment_id, root_environment_id,
                     spawn_depth, spawn_max_depth, spawn_max_children,
-                    region, cell_id, dedicated_cpu,
+                    region, cell_id, dedicated_cpu, storage_layout,
                     state, environment_operation_generation)
                SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
                       CASE WHEN $12::int IS NOT NULL THEN NOW() + make_interval(secs => $12::int) END,
                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-                      $25, $26, $27, $28, $29, $48, $49, $51,
+                      $25, $26, $27, $28, $29, $48, $49, $51, $52,
                       CASE WHEN EXISTS (SELECT 1 FROM leased_slot) THEN 'creating' ELSE 'pending' END,
                       CASE WHEN EXISTS (SELECT 1 FROM leased_slot) THEN 1 ELSE 0 END
                  FROM name_free
@@ -260,6 +260,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
         .bind(p.cell_id)
         .bind(&prelease.target.rollout_family)
         .bind(p.body.dedicated_cpu)
+        .bind(p.runtime.storage_layout.as_str())
         .fetch_optional(&mut **transaction)
         .await
         .map_err(insert_refused)?;

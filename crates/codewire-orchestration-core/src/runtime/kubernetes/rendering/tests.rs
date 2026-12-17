@@ -83,6 +83,7 @@ fn intent(isolation: Isolation) -> RenderingIntent {
         systemd_opted_in: false,
         prewarm_browser: false,
         runtime_profile: "gvisor".into(),
+        standard_storage_layout: Default::default(),
         shape: WorkspaceShape {
             cpu_millicores: 2000,
             memory_mib: 8192,
@@ -920,4 +921,105 @@ fn standard_rendering_enables_direct_udp_lb_and_distinguishes_commodity_fallback
         )
         .unwrap();
     assert!(!has_world_ingress(&commodity_policy));
+}
+
+#[test]
+fn configured_standard_storage_layout_defaults_to_filesystem_and_gates_block_on_storage_class() {
+    use crate::sandbox::template::{
+        STANDARD_BLOCK_STORAGE_CLASS_ENV, StandardStorageLayout, configured_standard_storage_layout,
+    };
+
+    assert_eq!(
+        configured_standard_storage_layout(None, "").unwrap(),
+        StandardStorageLayout::Filesystem
+    );
+    assert_eq!(
+        configured_standard_storage_layout(Some(""), "").unwrap(),
+        StandardStorageLayout::Filesystem
+    );
+    assert_eq!(
+        configured_standard_storage_layout(Some("filesystem"), "").unwrap(),
+        StandardStorageLayout::Filesystem
+    );
+    assert_eq!(
+        configured_standard_storage_layout(Some("block"), "linstor-standard-block").unwrap(),
+        StandardStorageLayout::Block
+    );
+    let err = configured_standard_storage_layout(Some("block"), "").unwrap_err();
+    assert!(err.contains(STANDARD_BLOCK_STORAGE_CLASS_ENV));
+    assert!(configured_standard_storage_layout(Some("invalid"), "linstor-standard-block").is_err());
+}
+
+#[test]
+fn standard_block_layout_routes_block_envs_and_pools_without_breaking_existing_filesystem_envs() {
+    use crate::sandbox::template::StandardStorageLayout;
+
+    let canonical = crate::sandbox::canonical_workspace_runtime_image();
+    let (_, digest) = canonical.rsplit_once('@').unwrap();
+    let runtime = crate::sandbox::template::StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        &format!(
+            "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+             3333333333333333333333333333333333333333333333333333333333333333 \
+             44444444444444444444444444444444 \
+             registry.example.invalid/codewire/workspace@{digest}"
+        ),
+    )
+    .unwrap();
+    let mut cfg = KubernetesRenderConfig {
+        runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+        hosted_egress: HostedEgress::on(broker("2")),
+        standard_runtime: runtime,
+        workspace_storage_class: "linstor-local".into(),
+        standard_block_storage_class: "linstor-standard-block".into(),
+        standard_storage_layout: StandardStorageLayout::Block,
+        ..config()
+    };
+
+    // Warm pools render on raw Block + linstor-standard-block when configured.
+    let pool_opts = cfg
+        .pool_for_profile_and_preload(
+            WorkspaceShape {
+                cpu_millicores: 1000,
+                memory_mib: 1024,
+                disk_gib: 20,
+            },
+            Some("standard"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        pool_opts.standard_storage_layout,
+        StandardStorageLayout::Block
+    );
+    assert_eq!(pool_opts.workspace_storage_class, "linstor-standard-block");
+
+    // New Block environment renders on raw Block + linstor-standard-block.
+    let mut block_intent = intent(Isolation::Standard);
+    block_intent.image = canonical.into();
+    block_intent.runtime_profile = "standard".into();
+    block_intent.standard_storage_layout = StandardStorageLayout::Block;
+    let block_opts = cfg.environment(&block_intent).unwrap();
+    assert_eq!(
+        block_opts.standard_storage_layout,
+        StandardStorageLayout::Block
+    );
+    assert_eq!(block_opts.workspace_storage_class, "linstor-standard-block");
+
+    // Pre-existing Filesystem environment stays on linstor-local even when cluster default is Block.
+    let mut fs_intent = intent(Isolation::Standard);
+    fs_intent.image = canonical.into();
+    fs_intent.runtime_profile = "standard".into();
+    fs_intent.standard_storage_layout = StandardStorageLayout::Filesystem;
+    let fs_opts = cfg.environment(&fs_intent).unwrap();
+    assert_eq!(
+        fs_opts.standard_storage_layout,
+        StandardStorageLayout::Filesystem
+    );
+    assert_eq!(fs_opts.workspace_storage_class, "linstor-local");
+
+    // Missing SANDBOX_STANDARD_BLOCK_STORAGE_CLASS refuses a Block environment fail-closed.
+    cfg.standard_block_storage_class.clear();
+    let err = cfg.environment(&block_intent).unwrap_err().to_string();
+    assert!(err.contains("SANDBOX_STANDARD_BLOCK_STORAGE_CLASS"));
 }

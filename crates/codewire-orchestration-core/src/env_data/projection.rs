@@ -34,7 +34,7 @@ macro_rules! environment_query_sql {
            e.isolation_tier, e.ttl_seconds,
            e.project_spec, e.created_by, e.environment_operation_generation,
            (e.dedicated_cpu OR COALESCE((SELECT o.dedicated_cpu FROM organizations AS o WHERE o.id = e.org_id), false)) AS dedicated_cpu,
-           e.systemd_workspace, e.runtime_profile,
+           e.systemd_workspace, e.runtime_profile, e.storage_layout,
            (SELECT o.systemd_environments_enabled FROM organizations AS o
              WHERE o.id = e.org_id) AS systemd_environments_enabled,
            b.profile_id, b.profile_revision,

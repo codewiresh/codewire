@@ -74,6 +74,9 @@ pub struct RenderingIntent {
     /// The profile its create recorded (`environments.runtime_profile`),
     /// which it renders on from then on, whatever the deployment's default.
     pub runtime_profile: String,
+    /// Workspace PVC layout recorded at creation (`environments.storage_layout`;
+    /// defaults to `Filesystem` for pre-existing environments; #8023).
+    pub standard_storage_layout: crate::sandbox::template::StandardStorageLayout,
     /// Its organization's systemd opt-in, which a systemd workspace needs
     /// on `commodity` only.
     pub systemd_opted_in: bool,

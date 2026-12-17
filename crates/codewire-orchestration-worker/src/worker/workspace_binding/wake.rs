@@ -662,6 +662,7 @@ mod tests {
                 dedicated_cpu: false,
                 systemd_workspace: false,
                 runtime_profile: runtime_profile.to_owned(),
+                storage_layout: Default::default(),
                 systemd_environments_enabled: false,
                 ttl_seconds: None,
                 project_spec: codewire_project::ProjectSpec::default(),

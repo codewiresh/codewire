@@ -70,6 +70,7 @@ fn environment(shape: WorkspaceShape) -> EnvironmentRow {
         systemd_workspace: false,
         systemd_environments_enabled: false,
         runtime_profile: "gvisor".into(),
+        storage_layout: Default::default(),
         never_ran: false,
         external_cleanup_completed_at: None,
         cpu_millicores: i32::try_from(shape.cpu_millicores).unwrap(),

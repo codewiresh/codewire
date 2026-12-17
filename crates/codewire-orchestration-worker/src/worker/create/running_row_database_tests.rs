@@ -542,6 +542,7 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
                 dedicated_cpu: false,
                 systemd_workspace: true,
                 runtime_profile: "standard".into(),
+                storage_layout: Default::default(),
                 systemd_environments_enabled: true,
                 ttl_seconds: Some(1800),
                 project_spec: codewire_project::ProjectSpec::default(),

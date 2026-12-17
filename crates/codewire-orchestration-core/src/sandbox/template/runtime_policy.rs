@@ -38,6 +38,11 @@ pub const DOCKER_MODE_GUEST_DIND: &str = "guest-dind";
 /// `placementCount: 1` at rest; #8023). Optional at startup.
 pub const STANDARD_BLOCK_STORAGE_CLASS_ENV: &str = "SANDBOX_STANDARD_BLOCK_STORAGE_CLASS";
 
+/// Default workspace PVC storage layout for newly created `standard`
+/// Sandboxes and warm-pool members (`filesystem` | `block`; defaults to
+/// `filesystem` when unset; #8023).
+pub const STANDARD_STORAGE_LAYOUT_ENV: &str = "SANDBOX_STANDARD_STORAGE_LAYOUT";
+
 /// Workspace PVC storage layout for `standard` Sandboxes (#8023).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -82,6 +87,27 @@ pub fn standard_block_storage_class(value: &str) -> Result<String, String> {
         ));
     }
     Ok(value.to_owned())
+}
+
+/// Validates the configured default `standard` workspace storage layout at
+/// startup (`SANDBOX_STANDARD_STORAGE_LAYOUT`). Defaults to
+/// [`StandardStorageLayout::Filesystem`] when unset or empty; requesting
+/// `block` requires a non-empty [`STANDARD_BLOCK_STORAGE_CLASS_ENV`].
+pub fn configured_standard_storage_layout(
+    raw: Option<&str>,
+    block_storage_class: &str,
+) -> Result<StandardStorageLayout, String> {
+    let layout = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => StandardStorageLayout::Filesystem,
+        Some(value) => StandardStorageLayout::parse(value)
+            .map_err(|err| format!("invalid {STANDARD_STORAGE_LAYOUT_ENV}: {err}"))?,
+    };
+    if layout == StandardStorageLayout::Block && block_storage_class.trim().is_empty() {
+        return Err(format!(
+            "{STANDARD_STORAGE_LAYOUT_ENV}=block requires {STANDARD_BLOCK_STORAGE_CLASS_ENV} to be set"
+        ));
+    }
+    Ok(layout)
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]

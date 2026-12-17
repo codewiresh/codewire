@@ -53,6 +53,7 @@ pub fn environment_rendering_intent(
         dedicated_cpu: env.dedicated_cpu,
         systemd_workspace: env.systemd_workspace,
         runtime_profile: env.runtime_profile.clone(),
+        standard_storage_layout: env.storage_layout,
         // The driver checks it with the profile it renders on.
         systemd_opted_in: env.systemd_environments_enabled,
         prewarm_browser: false,

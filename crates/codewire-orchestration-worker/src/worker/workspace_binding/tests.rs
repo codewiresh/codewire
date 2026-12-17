@@ -474,6 +474,7 @@ async fn a_running_direct_sandbox_is_never_restarted_for_its_egress() {
         systemd_opted_in: false,
         prewarm_browser: false,
         runtime_profile: "commodity".into(),
+        standard_storage_layout: Default::default(),
         shape: crate::sandbox::warm_pool::WorkspaceShape {
             cpu_millicores: 1000,
             memory_mib: 4096,

@@ -631,6 +631,8 @@ pub(super) struct RecordedRuntime {
     /// The profile its create chose under the deployment's default profile
     /// ([`crate::sandbox::standard_move::create_profile`]).
     pub(super) profile: String,
+    /// Workspace PVC layout recorded on `environments.storage_layout` (#8023).
+    pub(super) storage_layout: crate::sandbox::template::StandardStorageLayout,
 }
 
 /// Resolve the normalized image a create stores: on a hosted, standard-tier
@@ -713,9 +715,18 @@ async fn admit_runtime_create(
     };
     let systemd =
         crate::sandbox::systemd_workspace::admit_create(&state.pool, user, org_id, create);
+    let storage_layout = if profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        && body.source_snapshot_id.is_none()
+        && body.placement_host.is_none()
+    {
+        state.sandbox_cfg.standard_storage_layout
+    } else {
+        crate::sandbox::template::StandardStorageLayout::Filesystem
+    };
     Ok(RecordedRuntime {
         systemd_workspace: systemd.await?.is_some(),
         profile: profile.to_owned(),
+        storage_layout,
     })
 }
 
@@ -1065,11 +1076,11 @@ async fn insert_environment_attempt(
                  labels, visibility,
                  parent_environment_id, root_environment_id,
                  spawn_depth, spawn_max_depth, spawn_max_children,
-                 region, cell_id, dedicated_cpu)
+                 region, cell_id, dedicated_cpu, storage_layout)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                  CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                  $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                 $24, $25, $26, $27, $28, $32, $33, $34)
+                 $24, $25, $26, $27, $28, $32, $33, $34, $35)
              RETURNING id
          ),
          lease_ins AS (
@@ -1247,11 +1258,11 @@ async fn insert_environment_attempt(
                             labels, visibility,
                             parent_environment_id, root_environment_id,
                             spawn_depth, spawn_max_depth, spawn_max_children,
-                            region, cell_id, dedicated_cpu)
+                            region, cell_id, dedicated_cpu, storage_layout)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28, $32, $33, $34)
+                            $24, $25, $26, $27, $28, $32, $33, $34, $35)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1307,6 +1318,7 @@ async fn insert_environment_attempt(
                     .bind(&env_region)
                     .bind(&env_cell_id)
                     .bind(p.body.dedicated_cpu)
+                    .bind(p.runtime.storage_layout.as_str())
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1334,11 +1346,11 @@ async fn insert_environment_attempt(
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
                                 spawn_depth, spawn_max_depth, spawn_max_children,
-                                region, cell_id, dedicated_cpu)
+                                region, cell_id, dedicated_cpu, storage_layout)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28, $32, $33, $34)
+                                $24, $25, $26, $27, $28, $32, $33, $34, $35)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1390,6 +1402,7 @@ async fn insert_environment_attempt(
                     .bind(&env_region)
                     .bind(&env_cell_id)
                     .bind(p.body.dedicated_cpu)
+                    .bind(p.runtime.storage_layout.as_str())
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1452,6 +1465,7 @@ async fn insert_environment_attempt(
             .bind(&env_region)
             .bind(&env_cell_id)
             .bind(p.body.dedicated_cpu)
+            .bind(p.runtime.storage_layout.as_str())
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
@@ -1932,14 +1946,20 @@ pub(crate) async fn create_environment_core(
         ))
         .await?
     } else {
+        let profile =
+            crate::sandbox::standard_move::create_profile(&state.sandbox_cfg, isolation_tier, "");
+        let storage_layout = if profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+            && body.source_snapshot_id.is_none()
+            && body.placement_host.is_none()
+        {
+            state.sandbox_cfg.standard_storage_layout
+        } else {
+            crate::sandbox::template::StandardStorageLayout::Filesystem
+        };
         RecordedRuntime {
             systemd_workspace: false,
-            profile: crate::sandbox::standard_move::create_profile(
-                &state.sandbox_cfg,
-                isolation_tier,
-                "",
-            )
-            .to_owned(),
+            profile: profile.to_owned(),
+            storage_layout,
         }
     };
 
@@ -3070,6 +3090,7 @@ credentials: {profile: user/work}
                 runtime: RecordedRuntime {
                     systemd_workspace: false,
                     profile: "commodity".into(),
+                    storage_layout: Default::default(),
                 },
                 quota,
                 standard_runtime: None,
@@ -3915,6 +3936,7 @@ credentials: {profile: user/work}
                     runtime: RecordedRuntime {
                         systemd_workspace: false,
                         profile: "commodity".into(),
+                        storage_layout: Default::default(),
                     },
                     quota,
                     standard_runtime: None,
@@ -4880,6 +4902,7 @@ credentials: {profile: user/work}
                         runtime: RecordedRuntime {
                             systemd_workspace: false,
                             profile: "commodity".into(),
+                            storage_layout: Default::default(),
                         },
                         quota: crate::quota::NO_QUOTA,
                         standard_runtime: None,
@@ -5024,6 +5047,7 @@ credentials: {profile: user/work}
                 runtime: RecordedRuntime {
                     systemd_workspace: false,
                     profile: "standard".to_owned(),
+                    storage_layout: Default::default(),
                 },
                 quota,
                 standard_runtime: None,

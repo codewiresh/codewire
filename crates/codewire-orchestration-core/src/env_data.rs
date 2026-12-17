@@ -33,6 +33,8 @@ pub struct EnvironmentRow {
     pub systemd_workspace: bool,
     /// The profile its create recorded, written once (#5602).
     pub runtime_profile: String,
+    /// Workspace PVC layout recorded at creation (`filesystem` | `block`; #8023).
+    pub storage_layout: crate::sandbox::template::StandardStorageLayout,
     /// The organization's systemd opt-in, read each time a Sandbox is
     /// rendered, so a Pod brought up after the flag goes off is refused.
     pub systemd_environments_enabled: bool,
@@ -74,6 +76,7 @@ pub struct PlainInlineEnvironmentInput {
     pub dedicated_cpu: bool,
     pub systemd_workspace: bool,
     pub runtime_profile: String,
+    pub storage_layout: crate::sandbox::template::StandardStorageLayout,
     pub systemd_environments_enabled: bool,
     pub ttl_seconds: Option<i32>,
     pub project_spec: ProjectSpec,
@@ -128,6 +131,7 @@ impl EnvironmentRow {
             dedicated_cpu: input.dedicated_cpu,
             systemd_workspace: input.systemd_workspace,
             runtime_profile: input.runtime_profile,
+            storage_layout: input.storage_layout,
             systemd_environments_enabled: input.systemd_environments_enabled,
             never_ran: true,
             ttl_seconds: input.ttl_seconds,
@@ -259,6 +263,11 @@ fn decode_environment(
             .unwrap_or(false),
         systemd_workspace: row.try_get("systemd_workspace")?,
         runtime_profile: row.try_get("runtime_profile")?,
+        storage_layout: {
+            let raw: String = row.try_get("storage_layout")?;
+            crate::sandbox::template::StandardStorageLayout::parse(&raw)
+                .map_err(anyhow::Error::msg)?
+        },
         systemd_environments_enabled: row
             .try_get::<Option<bool>, _>("systemd_environments_enabled")?
             .unwrap_or(false),
@@ -398,6 +407,7 @@ mod tests {
             dedicated_cpu: true,
             systemd_workspace: false,
             runtime_profile: "standard".into(),
+            storage_layout: Default::default(),
             systemd_environments_enabled: true,
             ttl_seconds: Some(1800),
             project_spec,

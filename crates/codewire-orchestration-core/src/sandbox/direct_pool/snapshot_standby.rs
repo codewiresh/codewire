@@ -488,6 +488,7 @@ mod tests {
                 dedicated_cpu,
                 systemd_workspace: false,
                 runtime_profile: RUNTIME_PROFILE_STANDARD.to_owned(),
+                standard_storage_layout: Default::default(),
                 systemd_opted_in: false,
                 prewarm_browser: false,
                 shape,

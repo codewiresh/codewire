@@ -10,12 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::SharedStorageReplicaSyncClient;
 use super::storage_sync::{
-    BoxFuture, ReplicaSyncState, StorageReplicaSyncClient, StorageSyncError,
+    BoxFuture, DualPrimaryLease, MAX_DUAL_PRIMARY_TTL, ReplicaSyncState, StorageReplicaSyncClient,
+    StorageSyncError,
 };
 
 /// Base HTTPS URL of the scoped replica-sync service
@@ -325,6 +327,140 @@ impl HttpStorageReplicaSyncClient {
         }
         Err(classify_error_response("remove_replica", status, resp).await)
     }
+
+    async fn enable_dual_primary_inner(
+        &self,
+        namespace: &str,
+        pvc_name: &str,
+        operation_generation: u64,
+        ttl: Duration,
+    ) -> Result<DualPrimaryLease, StorageSyncError> {
+        validate_k8s_segment("namespace", namespace)?;
+        validate_k8s_segment("pvc_name", pvc_name)?;
+        if operation_generation == 0 {
+            return Err(StorageSyncError::InvalidInput(
+                "operation_generation must be >= 1".to_owned(),
+            ));
+        }
+        let ttl_seconds = ttl.as_secs();
+        if ttl.is_zero() || ttl > MAX_DUAL_PRIMARY_TTL || ttl_seconds == 0 {
+            return Err(StorageSyncError::InvalidInput(format!(
+                "dual-primary TTL must be between 1s and {}s",
+                MAX_DUAL_PRIMARY_TTL.as_secs()
+            )));
+        }
+
+        let token = self.read_bearer_token().await?;
+        let url = format!(
+            "{}/v1/namespaces/{namespace}/pvcs/{pvc_name}/dual-primary",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .json(&EnableDualPrimaryRequest {
+                operation_generation,
+                ttl_seconds,
+            })
+            .send()
+            .await
+            .map_err(|err| {
+                StorageSyncError::Transport(format!("enable_dual_primary request: {err}"))
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(classify_error_response("enable_dual_primary", status, resp).await);
+        }
+        let body: EnableDualPrimaryResponse = resp.json().await.map_err(|err| {
+            StorageSyncError::Transport(format!("decode enable_dual_primary response: {err}"))
+        })?;
+        if !body.dual_primary_enabled {
+            return Err(StorageSyncError::Transport(
+                "enable_dual_primary returned dual_primary_enabled=false".to_owned(),
+            ));
+        }
+        let expires_at =
+            DateTime::from_timestamp(body.expires_at_unix_secs, 0).ok_or_else(|| {
+                StorageSyncError::Transport(format!(
+                    "invalid expires_at_unix_secs {} in enable_dual_primary response",
+                    body.expires_at_unix_secs
+                ))
+            })?;
+        Ok(DualPrimaryLease {
+            namespace: namespace.to_owned(),
+            pvc_name: pvc_name.to_owned(),
+            operation_generation,
+            expires_at,
+        })
+    }
+
+    async fn disable_dual_primary_inner(
+        &self,
+        namespace: &str,
+        pvc_name: &str,
+        operation_generation: u64,
+    ) -> Result<(), StorageSyncError> {
+        validate_k8s_segment("namespace", namespace)?;
+        validate_k8s_segment("pvc_name", pvc_name)?;
+        if operation_generation == 0 {
+            return Err(StorageSyncError::InvalidInput(
+                "operation_generation must be >= 1".to_owned(),
+            ));
+        }
+
+        let token = self.read_bearer_token().await?;
+        let url = format!(
+            "{}/v1/namespaces/{namespace}/pvcs/{pvc_name}/dual-primary",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .delete(url)
+            .query(&[("operation_generation", operation_generation.to_string())])
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| {
+                StorageSyncError::Transport(format!("disable_dual_primary request: {err}"))
+            })?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(classify_error_response("disable_dual_primary", status, resp).await)
+    }
+
+    async fn reconcile_expired_dual_primaries_inner(&self) -> Result<usize, StorageSyncError> {
+        let token = self.read_bearer_token().await?;
+        let url = format!("{}/v1/dual-primary/reconcile", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| {
+                StorageSyncError::Transport(format!(
+                    "reconcile_expired_dual_primaries request: {err}"
+                ))
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(
+                classify_error_response("reconcile_expired_dual_primaries", status, resp).await,
+            );
+        }
+        let body: ReconcileDualPrimaryResponse = resp.json().await.map_err(|err| {
+            StorageSyncError::Transport(format!(
+                "decode reconcile_expired_dual_primaries response: {err}"
+            ))
+        })?;
+        Ok(body.reconciled)
+    }
 }
 
 impl StorageReplicaSyncClient for HttpStorageReplicaSyncClient {
@@ -354,6 +490,29 @@ impl StorageReplicaSyncClient for HttpStorageReplicaSyncClient {
     ) -> BoxFuture<'a, Result<(), StorageSyncError>> {
         Box::pin(self.remove_replica_inner(namespace, pvc_name, node))
     }
+
+    fn enable_dual_primary<'a>(
+        &'a self,
+        namespace: &'a str,
+        pvc_name: &'a str,
+        operation_generation: u64,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<DualPrimaryLease, StorageSyncError>> {
+        Box::pin(self.enable_dual_primary_inner(namespace, pvc_name, operation_generation, ttl))
+    }
+
+    fn disable_dual_primary<'a>(
+        &'a self,
+        namespace: &'a str,
+        pvc_name: &'a str,
+        operation_generation: u64,
+    ) -> BoxFuture<'a, Result<(), StorageSyncError>> {
+        Box::pin(self.disable_dual_primary_inner(namespace, pvc_name, operation_generation))
+    }
+
+    fn reconcile_expired_dual_primaries(&self) -> BoxFuture<'_, Result<usize, StorageSyncError>> {
+        Box::pin(self.reconcile_expired_dual_primaries_inner())
+    }
 }
 
 async fn read_token_file(path: &Path) -> Result<String, StorageSyncError> {
@@ -376,6 +535,23 @@ async fn read_token_file(path: &Path) -> Result<String, StorageSyncError> {
 #[derive(Debug, Serialize)]
 struct AddReplicaRequest<'a> {
     target_node: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct EnableDualPrimaryRequest {
+    operation_generation: u64,
+    ttl_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnableDualPrimaryResponse {
+    dual_primary_enabled: bool,
+    expires_at_unix_secs: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReconcileDualPrimaryResponse {
+    reconciled: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -718,5 +894,116 @@ mod tests {
             map_replica_status(&deleting, "worker-2"),
             ReplicaSyncState::Degraded { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn http_client_covers_dual_primary_enable_disable_reconcile_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "token-dual-primary\n").unwrap();
+
+        let (base_url, recorded) = spawn_mock_server(vec![
+            (
+                "200 OK",
+                r#"{"dual_primary_enabled":true,"expires_at_unix_secs":1766000090}"#,
+            ),
+            (
+                "403 Forbidden",
+                r#"{"error":"dual_primary_requires_block_pvc","message":"DRBD allow-two-primaries is permitted only for raw Block PVCs"}"#,
+            ),
+            ("200 OK", r#"{"dual_primary_enabled":false}"#),
+            ("200 OK", r#"{"reconciled":2}"#),
+        ])
+        .await;
+
+        let client = HttpStorageReplicaSyncClient::new_for_loopback_test(base_url, token_path);
+
+        // Local fail-closed validation rejects zero generation and out-of-bounds TTL before network I/O.
+        assert!(matches!(
+            client
+                .enable_dual_primary(
+                    "dev-sandboxes",
+                    "cw-dpool-1-workspace",
+                    0,
+                    Duration::from_secs(60)
+                )
+                .await,
+            Err(StorageSyncError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client
+                .enable_dual_primary(
+                    "dev-sandboxes",
+                    "cw-dpool-1-workspace",
+                    7,
+                    Duration::from_secs(0)
+                )
+                .await,
+            Err(StorageSyncError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client
+                .enable_dual_primary(
+                    "dev-sandboxes",
+                    "cw-dpool-1-workspace",
+                    7,
+                    Duration::from_secs(301)
+                )
+                .await,
+            Err(StorageSyncError::InvalidInput(_))
+        ));
+
+        let lease = client
+            .enable_dual_primary(
+                "dev-sandboxes",
+                "cw-dpool-1-workspace",
+                7,
+                Duration::from_secs(90),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lease.namespace, "dev-sandboxes");
+        assert_eq!(lease.pvc_name, "cw-dpool-1-workspace");
+        assert_eq!(lease.operation_generation, 7);
+        assert_eq!(lease.expires_at.timestamp(), 1_766_000_090);
+
+        let err = client
+            .enable_dual_primary(
+                "dev-sandboxes",
+                "cw-dpool-fs-workspace",
+                7,
+                Duration::from_secs(90),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageSyncError::Transport(ref msg) if msg.contains("403")
+        ));
+
+        client
+            .disable_dual_primary("dev-sandboxes", "cw-dpool-1-workspace", 7)
+            .await
+            .unwrap();
+
+        let reconciled = client.reconcile_expired_dual_primaries().await.unwrap();
+        assert_eq!(reconciled, 2);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(
+            reqs[0].method_and_path,
+            "POST /v1/namespaces/dev-sandboxes/pvcs/cw-dpool-1-workspace/dual-primary HTTP/1.1"
+        );
+        assert!(reqs[0].body.contains(r#""operation_generation":7"#));
+        assert!(reqs[0].body.contains(r#""ttl_seconds":90"#));
+        assert_eq!(
+            reqs[2].method_and_path,
+            "DELETE /v1/namespaces/dev-sandboxes/pvcs/cw-dpool-1-workspace/dual-primary?operation_generation=7 HTTP/1.1"
+        );
+        assert_eq!(
+            reqs[3].method_and_path,
+            "POST /v1/dual-primary/reconcile HTTP/1.1"
+        );
     }
 }

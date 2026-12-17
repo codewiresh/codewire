@@ -39,6 +39,12 @@ pub struct KubernetesRenderConfig {
     /// A confidential environment's raw Block claim class; empty refuses
     /// confidential renderings.
     pub confidential_workspace_storage_class: String,
+    /// A `standard` raw Block workspace claim class; empty refuses raw Block
+    /// `standard` renderings (#8023).
+    pub standard_block_storage_class: String,
+    /// Default workspace PVC storage layout for newly created `standard` warm
+    /// pools (`Filesystem` by default; #8023).
+    pub standard_storage_layout: crate::sandbox::template::StandardStorageLayout,
     /// The binding listener's roots a confidential workspace measures.
     pub confidential_binding_roots_pem: String,
     /// The listener every hosted workspace binds through; empty when this
@@ -241,6 +247,17 @@ impl KubernetesRenderConfig {
             "confidential workspace storage has no StorageClass: set {}",
             crate::sandbox::template::CONFIDENTIAL_WORKSPACE_STORAGE_CLASS_ENV
         );
+        let effective_storage_layout = if runtime_spec.profile == RUNTIME_PROFILE_STANDARD {
+            intent.standard_storage_layout
+        } else {
+            crate::sandbox::template::StandardStorageLayout::Filesystem
+        };
+        anyhow::ensure!(
+            effective_storage_layout != crate::sandbox::template::StandardStorageLayout::Block
+                || !self.standard_block_storage_class.is_empty(),
+            "standard raw Block workspace storage has no StorageClass: set {}",
+            crate::sandbox::template::STANDARD_BLOCK_STORAGE_CLASS_ENV
+        );
         // A systemd workspace renders from its record, and only while the
         // deployment still offers it on the profile it renders on, with its
         // organization's opt-in where that profile needs one: otherwise its
@@ -295,6 +312,16 @@ impl KubernetesRenderConfig {
             systemd_workspace: intent.systemd_workspace,
             prewarm_browser: intent.prewarm_browser
                 && runtime_spec.profile == RUNTIME_PROFILE_STANDARD,
+            standard_storage_layout: effective_storage_layout,
+            workspace_storage_class: if runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL {
+                self.confidential_workspace_storage_class.clone()
+            } else if effective_storage_layout
+                == crate::sandbox::template::StandardStorageLayout::Block
+            {
+                self.standard_block_storage_class.clone()
+            } else {
+                self.workspace_storage_class.clone()
+            },
             ..self.shape(&intent.image, &runtime_spec, intent.shape)
         };
         // gVisor is billed at its budget shared rate ($0.005/vCPU-hr) and must
@@ -727,7 +754,11 @@ impl KubernetesRenderConfig {
                 None
             },
             runtime_profile: runtime_spec.profile.clone(),
-            standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Filesystem,
+            standard_storage_layout: if runtime_spec.profile == RUNTIME_PROFILE_STANDARD {
+                self.standard_storage_layout
+            } else {
+                crate::sandbox::template::StandardStorageLayout::Filesystem
+            },
             docker_mode: runtime_spec.docker_mode.clone(),
             credential_runtime: self.credential_runtime.clone(),
             workspace_binding_url: self.workspace_binding_url.clone(),
@@ -794,6 +825,11 @@ impl KubernetesRenderConfig {
             vm_restore_generation: None,
             workspace_storage_class: if confidential {
                 self.confidential_workspace_storage_class.clone()
+            } else if runtime_spec.profile == RUNTIME_PROFILE_STANDARD
+                && self.standard_storage_layout
+                    == crate::sandbox::template::StandardStorageLayout::Block
+            {
+                self.standard_block_storage_class.clone()
             } else {
                 self.workspace_storage_class.clone()
             },

@@ -3118,6 +3118,7 @@ mod tests {
             systemd_opted_in: false,
             prewarm_browser: false,
             runtime_profile: "runc".into(),
+            standard_storage_layout: Default::default(),
             shape: crate::runtime::WorkspaceShape {
                 cpu_millicores: 1000,
                 memory_mib: 2048,

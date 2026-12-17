@@ -80,6 +80,7 @@ async fn fork(db: &TestDatabase, actor: &str, snapshot_id: &str, name: &str) -> 
             runtime: super::RecordedRuntime {
                 systemd_workspace: false,
                 profile: "commodity".into(),
+                storage_layout: Default::default(),
             },
             standard_runtime: None,
             region: crate::api::regions::DEFAULT_REGION,
